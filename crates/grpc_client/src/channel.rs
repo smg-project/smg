@@ -246,6 +246,42 @@ pub fn is_keep_alive_timeout(status: &tonic::Status) -> bool {
     sources(status).any(|error| error.is::<KeepAliveTimeout>())
 }
 
+/// Whether `status` is a local dial / TCP connect failure produced before a
+/// request reached the peer (refused connect, DNS failure, connect timeout, or
+/// a shared dial failure replayed to queued callers).
+pub fn is_connect_failure(status: &tonic::Status) -> bool {
+    sources(status).any(|error| error.is::<ConnectError>() || DialFailure::of(error).is_some())
+}
+
+/// Origin of a failed RPC [`tonic::Status`] produced by [`Channel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcErrorOrigin {
+    /// The remote gRPC server answered in HTTP/2 headers/trailers (`source()`
+    /// is `None`), regardless of gRPC status code (including `Unimplemented`
+    /// and engine-reported `Unavailable` such as missing load-page geometry).
+    ServerStatus,
+    /// The primary HTTP/2 or TCP transport failed (`h2::Error` such as GOAWAY
+    /// or I/O reset, `KeepAliveTimeout`, or TCP/DNS `ConnectError` /
+    /// `DialFailure`).
+    TransportFailure,
+    /// A local client-side failure that is neither a peer transport outage nor
+    /// a server reply (for example a local send-policy refusal or request-body
+    /// error).
+    LocalError,
+}
+
+/// Classify a failed RPC status from [`Channel`] by inspecting its error source
+/// chain rather than its gRPC status code alone.
+pub fn classify_rpc_error(status: &tonic::Status) -> RpcErrorOrigin {
+    if is_transport_failure(status) || is_keep_alive_timeout(status) || is_connect_failure(status) {
+        return RpcErrorOrigin::TransportFailure;
+    }
+    if std::error::Error::source(status).is_some() {
+        return RpcErrorOrigin::LocalError;
+    }
+    RpcErrorOrigin::ServerStatus
+}
+
 /// The status of a call whose connection this side dropped at the keep-alive
 /// timeout: `UNAVAILABLE` "keep-alive timed out", the answer tonic gave that
 /// case, over the timeout as its source (see [`is_keep_alive_timeout`]).
@@ -442,7 +478,7 @@ impl Channel {
             .ready()
             .await
             .map(|_| ())
-            .map_err(|e| tonic::Status::unavailable(e.to_string()))
+            .map_err(tonic::Status::from_error)
     }
 }
 

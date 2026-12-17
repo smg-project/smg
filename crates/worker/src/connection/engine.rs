@@ -13,6 +13,7 @@
 use std::{
     any::Any,
     collections::HashMap,
+    error::Error as _,
     fmt,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
@@ -26,6 +27,7 @@ use tokio::sync::OnceCell;
 use crate::{
     common_proto::KvEventBatch,
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
+    health::liveness,
     worker::{
         EngineDial, GrpcSendPolicy, ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType,
     },
@@ -137,6 +139,25 @@ pub struct HealthAnswer {
     pub message: String,
 }
 
+/// Classification of an error status returned by [`EngineConnection::get_loads`]
+/// when confirming primary-channel reachability after an isolated KV-event
+/// transport failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryStatusKind {
+    /// The remote server answered cleanly over the primary connection even
+    /// though it does not implement `GetLoads` (`Unimplemented` with no
+    /// client-side transport error source).
+    ServerReply,
+    /// The primary transport itself failed (connect/dial failure, keep-alive
+    /// timeout, or HTTP/2 stream/connection fault such as GOAWAY or I/O reset).
+    TransportFailure,
+    /// Neither a proven `Unimplemented` server reply nor a proven peer
+    /// transport outage (for example an engine-returned `Unavailable` such as
+    /// missing load-page geometry or a connecting backend, a local send-policy
+    /// refusal, or another client-side error); leave worker liveness unchanged.
+    Inconclusive,
+}
+
 /// The label of [`EngineConnection::server_labels`] that carries the KV
 /// transfer engine id.
 const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
@@ -213,6 +234,25 @@ pub trait EngineConnection: Any + Send + Sync {
     /// connect timeout before entering a tighter subscription RPC deadline.
     async fn prepare_kv_events_channel(&self) -> Result<(), tonic::Status> {
         Ok(())
+    }
+
+    /// Classify an error status returned by [`Self::get_loads`] when
+    /// confirming primary-channel reachability after an isolated KV-event
+    /// transport failure.
+    ///
+    /// gRPC adapters override this using the channel's error source chain so
+    /// transport faults (such as GOAWAY `Internal`, keep-alive timeouts, and
+    /// dial failures) are never mistaken for server replies and application
+    /// statuses (such as `Unimplemented` or engine-reported `Unavailable`) are
+    /// not mistaken for primary outages.
+    fn classify_primary_error(&self, status: &tonic::Status) -> PrimaryStatusKind {
+        if status.code() == tonic::Code::Unimplemented && status.source().is_none() {
+            PrimaryStatusKind::ServerReply
+        } else if liveness::is_connection_code(status.code()) {
+            PrimaryStatusKind::TransportFailure
+        } else {
+            PrimaryStatusKind::Inconclusive
+        }
     }
 
     /// Subscribe to the engine's KV cache events from `start_seq` on.

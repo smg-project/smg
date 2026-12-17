@@ -15,6 +15,7 @@
 use std::{
     any::Any,
     collections::HashMap,
+    error::Error as _,
     future::Future,
     sync::{Arc, LazyLock},
     time::Duration,
@@ -30,19 +31,20 @@ use openai_protocol::{
     worker::{ProfileOptions, WorkerLoadResponse},
 };
 use smg_grpc_client::{
-    common_proto, connect_channel_with_timeout,
+    classify_rpc_error, common_proto, connect_channel_with_timeout,
     engine_labels::{ModelInfo, ServerInfo},
     sglang_encoder_proto as sglang_encoder, sglang_proto,
     tokenizer_bundle::StreamBundle,
     tokenspeed_encoder::{tokenspeed_encoder_proto as tokenspeed_encoder, TokenSpeedEncoderClient},
-    tokenspeed_proto, vllm_proto, OutputConstraint, SglangGenerateRequestOptions,
+    tokenspeed_proto, vllm_proto, OutputConstraint, RpcErrorOrigin, SglangGenerateRequestOptions,
     SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient,
 };
 use smg_worker::{
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
-        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
+        HealthAnswer, LoadRecordStream, LoadSource, PrimaryStatusKind, ZmqLink,
     },
+    health::liveness,
     identity::{
         basic::{RuntimeType, Worker},
         builder,
@@ -544,6 +546,29 @@ impl EngineConnection for BackendClient {
         }
     }
 
+    fn classify_primary_error(&self, status: &tonic::Status) -> PrimaryStatusKind {
+        match self {
+            Self::Grpc(_) => match classify_rpc_error(status) {
+                RpcErrorOrigin::TransportFailure => PrimaryStatusKind::TransportFailure,
+                RpcErrorOrigin::ServerStatus if status.code() == tonic::Code::Unimplemented => {
+                    PrimaryStatusKind::ServerReply
+                }
+                RpcErrorOrigin::ServerStatus | RpcErrorOrigin::LocalError => {
+                    PrimaryStatusKind::Inconclusive
+                }
+            },
+            Self::Zmq(_) => {
+                if status.code() == tonic::Code::Unimplemented && status.source().is_none() {
+                    PrimaryStatusKind::ServerReply
+                } else if liveness::is_connection_code(status.code()) {
+                    PrimaryStatusKind::TransportFailure
+                } else {
+                    PrimaryStatusKind::Inconclusive
+                }
+            }
+        }
+    }
+
     /// Load records over gRPC or from the native output cache.
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         self.subscribe_load_records_for(None).await
@@ -913,6 +938,10 @@ impl EngineConnection for Fronted {
 
     async fn prepare_kv_events_channel(&self) -> Result<(), tonic::Status> {
         self.front.prepare_kv_events_channel().await
+    }
+
+    fn classify_primary_error(&self, status: &tonic::Status) -> PrimaryStatusKind {
+        self.front.classify_primary_error(status)
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
@@ -2071,6 +2100,11 @@ mod tests {
             Ok(())
         }
 
+        fn classify_primary_error(&self, status: &tonic::Status) -> PrimaryStatusKind {
+            self.tell("classify_primary_error");
+            NoEngine.classify_primary_error(status)
+        }
+
         async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
             self.tell("subscribe_load_records");
             NoEngine.subscribe_load_records().await
@@ -2111,6 +2145,7 @@ mod tests {
         fronted.subscribe_kv_events(0).await.ok();
         assert!(fronted.isolates_kv_events());
         fronted.prepare_kv_events_channel().await.ok();
+        let _ = fronted.classify_primary_error(&tonic::Status::unimplemented("probe"));
         fronted.subscribe_load_records().await.ok();
         fronted.subscribe_load_records_for(Some(1)).await.ok();
         assert_eq!(
@@ -2130,6 +2165,7 @@ mod tests {
                 "subscribe_kv_events",
                 "isolates_kv_events",
                 "prepare_kv_events_channel",
+                "classify_primary_error",
                 "subscribe_load_records",
                 "subscribe_load_records_for",
             ]
@@ -2223,6 +2259,35 @@ mod tests {
                 accepted.load(Ordering::SeqCst),
                 before + 2,
                 "prepare_kv_events_channel({runtime:?}) must open a second TCP connection before subscribing"
+            );
+            // Primary error classification uses the gRPC error source chain:
+            // server Unimplemented is a ServerReply, server application
+            // Unavailable (no transport source, e.g. TokenSpeed missing
+            // load-page geometry or a connecting backend) is Inconclusive, and
+            // transport errors (keep-alive timeout, h2 GOAWAY) are
+            // TransportFailure regardless of gRPC status code.
+            assert_eq!(
+                conn.classify_primary_error(&tonic::Status::unimplemented("no GetLoads")),
+                PrimaryStatusKind::ServerReply
+            );
+            assert_eq!(
+                conn.classify_primary_error(&tonic::Status::unavailable(
+                    "missing load-page geometry"
+                )),
+                PrimaryStatusKind::Inconclusive
+            );
+            use smg_grpc_client::{
+                h2::{Error as H2Error, Reason},
+                keep_alive_timeout_status,
+            };
+            assert_eq!(
+                conn.classify_primary_error(&keep_alive_timeout_status()),
+                PrimaryStatusKind::TransportFailure
+            );
+            let goaway = tonic::Status::from_error(Box::new(H2Error::from(Reason::NO_ERROR)));
+            assert_eq!(
+                conn.classify_primary_error(&goaway),
+                PrimaryStatusKind::TransportFailure
             );
         }
         proxy.abort();

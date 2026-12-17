@@ -28,14 +28,15 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use smg_worker::{
     connection::engine::{
-        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream,
+        PrimaryStatusKind, ZmqLink,
     },
     worker::{EngineDial, ProfileOptions, RuntimeType, WorkerLoadResponse},
 };
 use tonic::{Status, Streaming};
 
 use crate::{
-    channel::connect_channel_with_timeout,
+    channel::{classify_rpc_error, connect_channel_with_timeout, RpcErrorOrigin},
     common_proto::{FlushCacheResponse, KvEventBatch, ProfileResponse, StartProfileRequest},
     engine_labels::{ModelInfo, ServerInfo},
     engine_load::LOAD_SECTIONS,
@@ -176,6 +177,18 @@ impl EngineConnector for GrpcConnector {
     }
 }
 
+fn classify_primary_status(status: &Status) -> PrimaryStatusKind {
+    match classify_rpc_error(status) {
+        RpcErrorOrigin::TransportFailure => PrimaryStatusKind::TransportFailure,
+        RpcErrorOrigin::ServerStatus if status.code() == tonic::Code::Unimplemented => {
+            PrimaryStatusKind::ServerReply
+        }
+        RpcErrorOrigin::ServerStatus | RpcErrorOrigin::LocalError => {
+            PrimaryStatusKind::Inconclusive
+        }
+    }
+}
+
 #[async_trait]
 impl EngineConnection for SglangSchedulerClient {
     fn carries_admin_calls(&self) -> bool {
@@ -226,6 +239,10 @@ impl EngineConnection for SglangSchedulerClient {
 
     async fn prepare_kv_events_channel(&self) -> Result<(), Status> {
         self.connect_kv_events().await
+    }
+
+    fn classify_primary_error(&self, status: &Status) -> PrimaryStatusKind {
+        classify_primary_status(status)
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
@@ -291,6 +308,10 @@ impl EngineConnection for VllmEngineClient {
         self.connect_kv_events().await
     }
 
+    fn classify_primary_error(&self, status: &Status) -> PrimaryStatusKind {
+        classify_primary_status(status)
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
@@ -352,6 +373,10 @@ impl EngineConnection for TrtllmServiceClient {
         self.connect_kv_events().await
     }
 
+    fn classify_primary_error(&self, status: &Status) -> PrimaryStatusKind {
+        classify_primary_status(status)
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
@@ -403,6 +428,10 @@ impl EngineConnection for MlxEngineClient {
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::Mlx(self.get_server_info().await?).to_labels())
+    }
+
+    fn classify_primary_error(&self, status: &Status) -> PrimaryStatusKind {
+        classify_primary_status(status)
     }
 
     async fn subscribe_kv_events(
@@ -467,6 +496,10 @@ impl EngineConnection for TokenSpeedSchedulerClient {
 
     async fn prepare_kv_events_channel(&self) -> Result<(), Status> {
         self.connect_kv_events().await
+    }
+
+    fn classify_primary_error(&self, status: &Status) -> PrimaryStatusKind {
+        classify_primary_status(status)
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {

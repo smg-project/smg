@@ -17,7 +17,7 @@ use tracing::{error, info, warn};
 use super::port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk};
 use crate::{
     common_proto::{kv_cache_event, EngineLoad, KvEventBatch, KvSnapshotChunk},
-    connection::engine::{EngineConnection, LoadRecordStream},
+    connection::engine::{EngineConnection, LoadRecordStream, PrimaryStatusKind},
     health::liveness,
     identity::{basic::Worker, endpoint::Endpoint},
     load::monitor::WorkerMonitor,
@@ -199,8 +199,8 @@ enum Round {
 enum KvTransportOutcome {
     /// Worker is shutting down while confirming primary reachability.
     Shutdown,
-    /// Primary inference channel is known healthy (fresh contact or passing probe):
-    /// failure is isolated to the sibling KV-event socket.
+    /// Primary inference channel was confirmed reachable by `get_loads()` (not
+    /// necessarily healthy): failure is isolated to the sibling KV-event socket.
     SiblingOnly,
     /// Worker-wide liveness was notified or primary reachability was inconclusive.
     Other,
@@ -792,19 +792,28 @@ impl Rounds {
     ///
     /// When the connection runs KV events on an isolated sibling socket
     /// (`isolates_kv_events()`), confirm primary reachability with a
-    /// lightweight `get_loads()` RPC on the primary channel (which reads
-    /// in-memory servicer state with no GPU generation and is allowed even when
-    /// `--disable-health-check` is set):
-    /// - A reply from the primary server (`Ok` or any non-connection gRPC
-    ///   status such as `Unimplemented`) proves the primary transport is alive:
-    ///   record contact via `on_probe_passed` (clearing any stale unreachable
-    ///   veto without promoting) and return `SiblingOnly` so reconnect uses
-    ///   `BackoffQuiet` without blocking on the stall window.
-    /// - A connection-code error confirms the primary is down too: call
-    ///   `on_contact_failed` at once so liveness vetoes on its normal stall
-    ///   threshold, and return `Other` so renewed contact shortens retry.
-    /// - A timeout is treated as inconclusive so transient slowness does not
-    ///   veto the worker.
+    /// lightweight `get_loads()` RPC on the primary channel (allowed even when
+    /// `--disable-health-check` is set, with no GPU generation; note that while
+    /// the Rust servicers and SGLang/vLLM Python servicers answer from memory,
+    /// TokenSpeed's Python servicer asks the scheduler and can wait up to
+    /// `HEALTH_CHECK_TIMEOUT` during a busy step, so timeouts must stay
+    /// inconclusive):
+    /// - A confirmed primary reply (`Ok` or `PrimaryStatusKind::ServerReply`,
+    ///   such as server-returned `Unimplemented`) proves the primary transport
+    ///   is reachable: record contact via `on_contact` (clearing any stale
+    ///   unreachable veto and signalling `WorkerSignal::Connected` for demoted
+    ///   workers so the health manager schedules an immediate probe) and return
+    ///   `SiblingOnly` so reconnect uses `BackoffQuiet` without blocking on the
+    ///   stall window.
+    /// - `PrimaryStatusKind::TransportFailure` (connect/dial failure,
+    ///   keep-alive timeout, or HTTP/2 fault such as GOAWAY) confirms the
+    ///   primary is down too: call `on_contact_failed` at once so liveness
+    ///   vetoes on its normal stall threshold, and return `Other` so renewed
+    ///   contact shortens retry.
+    /// - `PrimaryStatusKind::Inconclusive` (such as an engine-reported
+    ///   `Unavailable` for missing load-page geometry or a connecting backend,
+    ///   or a local send-policy refusal) or a timeout leaves worker liveness
+    ///   unchanged and returns `Other`.
     async fn maybe_report_kv_transport_failure(
         worker: &Arc<dyn Worker>,
         backend_client: &dyn EngineConnection,
@@ -825,19 +834,28 @@ impl Rounds {
         };
         match probe {
             Ok(Ok(_)) => {
-                liveness::on_probe_passed(worker);
+                liveness::on_contact(worker);
                 KvTransportOutcome::SiblingOnly
             }
-            Ok(Err(status)) if liveness::is_connection_code(status.code()) => {
-                liveness::on_contact_failed(worker, what);
-                KvTransportOutcome::Other
-            }
-            Ok(Err(_)) => {
-                // Any non-connection gRPC status (for example `Unimplemented`)
-                // proves the primary HTTP/2 connection reached the server.
-                liveness::on_probe_passed(worker);
-                KvTransportOutcome::SiblingOnly
-            }
+            Ok(Err(status)) => match backend_client.classify_primary_error(&status) {
+                PrimaryStatusKind::ServerReply => {
+                    liveness::on_contact(worker);
+                    KvTransportOutcome::SiblingOnly
+                }
+                PrimaryStatusKind::TransportFailure => {
+                    liveness::on_contact_failed(worker, what);
+                    KvTransportOutcome::Other
+                }
+                PrimaryStatusKind::Inconclusive => {
+                    tracing::debug!(
+                        worker_url = %Endpoint::redacted_str(worker.url()),
+                        what,
+                        code = ?status.code(),
+                        "Primary get_loads check was inconclusive after isolated KV transport failure; leaving liveness unchanged"
+                    );
+                    KvTransportOutcome::Other
+                }
+            },
             Err(_) => {
                 tracing::debug!(
                     worker_url = %Endpoint::redacted_str(worker.url()),
@@ -2728,8 +2746,9 @@ mod tests {
         };
 
         use crate::{
-            connection::engine::{AdminAnswer, HealthAnswer},
-            worker::{HealthCheckConfig, ProfileOptions, WorkerLoadResponse},
+            connection::engine::{AdminAnswer, HealthAnswer, PrimaryStatusKind},
+            registry::event::WorkerSignal,
+            worker::{HealthCheckConfig, ProfileOptions, WorkerLoadResponse, WorkerStatus},
         };
 
         #[derive(Clone, Copy)]
@@ -2738,6 +2757,9 @@ mod tests {
             Unimplemented,
             Dead,
             SlowTimeout,
+            GoAwayInternal,
+            AppUnavailable,
+            InconclusivePolicy,
         }
 
         struct IsolatedFailEngine {
@@ -2760,6 +2782,27 @@ mod tests {
             async fn prepare_kv_events_channel(&self) -> Result<(), Status> {
                 Err(Status::unavailable("secondary socket refused"))
             }
+            fn classify_primary_error(&self, status: &Status) -> PrimaryStatusKind {
+                match self.mode.load(Ordering::Relaxed) {
+                    x if x == PrimaryMode::GoAwayInternal as u8 => {
+                        PrimaryStatusKind::TransportFailure
+                    }
+                    x if x == PrimaryMode::AppUnavailable as u8
+                        || x == PrimaryMode::InconclusivePolicy as u8 =>
+                    {
+                        PrimaryStatusKind::Inconclusive
+                    }
+                    _ => {
+                        if status.code() == tonic::Code::Unimplemented {
+                            PrimaryStatusKind::ServerReply
+                        } else if liveness::is_connection_code(status.code()) {
+                            PrimaryStatusKind::TransportFailure
+                        } else {
+                            PrimaryStatusKind::Inconclusive
+                        }
+                    }
+                }
+            }
             async fn health_answer(&self) -> Result<HealthAnswer, Status> {
                 self.health_calls.fetch_add(1, Ordering::Relaxed);
                 Err(Status::unimplemented(
@@ -2769,9 +2812,22 @@ mod tests {
             async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
                 self.load_calls.fetch_add(1, Ordering::Relaxed);
                 match self.mode.load(Ordering::Relaxed) {
-                    0 => Ok(WorkerLoadResponse::default()),
-                    1 => Err(Status::unimplemented("server alive without GetLoads")),
-                    2 => Err(Status::unavailable("primary socket dead")),
+                    x if x == PrimaryMode::Healthy as u8 => Ok(WorkerLoadResponse::default()),
+                    x if x == PrimaryMode::Unimplemented as u8 => {
+                        Err(Status::unimplemented("server alive without GetLoads"))
+                    }
+                    x if x == PrimaryMode::Dead as u8 => {
+                        Err(Status::unavailable("primary socket dead"))
+                    }
+                    x if x == PrimaryMode::GoAwayInternal as u8 => {
+                        Err(Status::internal("h2 GOAWAY"))
+                    }
+                    x if x == PrimaryMode::AppUnavailable as u8 => {
+                        Err(Status::unavailable("missing load-page geometry"))
+                    }
+                    x if x == PrimaryMode::InconclusivePolicy as u8 => {
+                        Err(Status::unavailable("plaintext refused by send policy"))
+                    }
                     _ => {
                         tokio::time::sleep(SUBSCRIBE_DEADLINE + Duration::from_millis(200)).await;
                         Ok(WorkerLoadResponse::default())
@@ -2807,6 +2863,16 @@ mod tests {
         let mode = Arc::new(AtomicU8::new(PrimaryMode::Healthy as u8));
         let load_calls = Arc::new(AtomicUsize::new(0));
         let health_calls = Arc::new(AtomicUsize::new(0));
+        use tokio::sync::mpsc;
+        let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
+        let next_connected = |rx: &mut mpsc::UnboundedReceiver<WorkerSignal>| {
+            while let Ok(sig) = rx.try_recv() {
+                if let WorkerSignal::Connected(c) = sig {
+                    return Some(c);
+                }
+            }
+            None
+        };
         let engine = IsolatedFailEngine {
             mode: Arc::clone(&mode),
             load_calls: Arc::clone(&load_calls),
@@ -2816,6 +2882,7 @@ mod tests {
             BasicWorkerBuilder::new(URL)
                 .worker_type(WorkerType::Regular)
                 .connection_mode(ConnectionMode::Grpc)
+                .connect_signal_tx(signal_tx)
                 .engine_connection(engine)
                 .build(),
         );
@@ -2854,7 +2921,7 @@ mod tests {
             .transport_failure_pending());
 
         // 2. Crashed engine right after a KV heartbeat: `get_loads()` fails at
-        //    once with a connection error and immediately notes the transport
+        //    once with a transport error and immediately notes the transport
         //    failure (returning Backoff so recovery contact shortens retry)
         //    without being masked by the fresh pre-failure heartbeat.
         liveness::on_contact(&worker);
@@ -2879,11 +2946,47 @@ mod tests {
             "dead primary must veto worker once stalled"
         );
 
-        // 3. Primary recovers (even if it only answers `Unimplemented`) while
-        //    sibling stays down -> clears prior transport_failure_pending and
-        //    Unreachable veto via `on_probe_passed`, and its queued wake permit
-        //    must NOT cancel a subsequent subscribe_with_deadline header wait.
-        mode.store(PrimaryMode::Unimplemented as u8, Ordering::Relaxed);
+        // 2b. HTTP/2 GOAWAY produces `Code::Internal` classified as
+        //     `TransportFailure`: it must NOT clear the Unreachable veto.
+        mode.store(PrimaryMode::GoAwayInternal as u8, Ordering::Relaxed);
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(matches!(round, Round::Backoff));
+        assert_eq!(
+            worker.stall_reason(),
+            Some(StallReason::Unreachable),
+            "GOAWAY Internal transport failure must not clear Unreachable veto"
+        );
+
+        // 2c. Engine application `Unavailable` (e.g. TokenSpeed missing
+        //     load-page geometry or a connecting backend) and local
+        //     send-policy refusal are `Inconclusive`: they neither falsely
+        //     clear an existing `Unreachable` veto nor falsely veto a healthy
+        //     worker.
+        mode.store(PrimaryMode::AppUnavailable as u8, Ordering::Relaxed);
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(matches!(round, Round::Backoff));
+        assert_eq!(
+            worker.stall_reason(),
+            Some(StallReason::Unreachable),
+            "application Unavailable must leave existing Unreachable veto unchanged"
+        );
+        mode.store(PrimaryMode::InconclusivePolicy as u8, Ordering::Relaxed);
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(matches!(round, Round::Backoff));
+        assert_eq!(
+            worker.stall_reason(),
+            Some(StallReason::Unreachable),
+            "inconclusive primary failure must leave Unreachable veto unchanged"
+        );
+
+        // 3. Demoted (`NotReady`) + `Unreachable` worker recovers when primary
+        //    answers `Ok` (or `Unimplemented`): clears `transport_failure_pending`
+        //    and `Unreachable` via `on_contact`, AND emits `WorkerSignal::Connected`
+        //    so the health manager schedules an immediate probe instead of
+        //    waiting 60 s.
+        worker.set_status(WorkerStatus::NotReady);
+        let _ = next_connected(&mut signal_rx);
+        mode.store(PrimaryMode::Healthy as u8, Ordering::Relaxed);
         let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
         assert!(matches!(round, Round::BackoffQuiet));
         assert!(
@@ -2891,15 +2994,38 @@ mod tests {
                 .runtime_state()
                 .expect("runtime state")
                 .transport_failure_pending(),
-            "reachable primary must clear an earlier pending transport failure"
+            "healthy primary must clear pending transport failure"
         );
         assert_eq!(
             worker.stall_reason(),
             None,
-            "reachable primary must clear the Unreachable veto"
+            "healthy primary must clear the Unreachable veto"
         );
+        let connected = next_connected(&mut signal_rx)
+            .expect("recovering a demoted Unreachable worker via GetLoads must emit Connected");
+        assert_eq!(connected.url, URL);
+
+        // On a healthy Ready worker, TokenSpeed application `Unavailable`
+        // (Inconclusive) must NOT mark `transport_failure_pending` or veto.
+        worker.set_status(WorkerStatus::Ready);
+        mode.store(PrimaryMode::AppUnavailable as u8, Ordering::Relaxed);
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(matches!(round, Round::Backoff));
+        assert!(
+            !worker
+                .runtime_state()
+                .expect("runtime state")
+                .transport_failure_pending(),
+            "application Unavailable (Inconclusive) must not taint a healthy worker"
+        );
+
+        // Also confirm Unimplemented on a fresh Ready worker returns BackoffQuiet
+        // and leaves a wake permit that subscribe_with_deadline drains.
+        mode.store(PrimaryMode::Unimplemented as u8, Ordering::Relaxed);
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(matches!(round, Round::BackoffQuiet));
         // Simulate a slow-but-healthy 650 ms header wait right after BackoffQuiet
-        // (which skipped drain_contact): the stale permit from on_probe_passed
+        // (which skipped drain_contact): the stale permit from on_contact
         // must be drained so subscribe_with_deadline does not cancel at 500 ms.
         struct SlowHeaderEngine;
         #[tonic::async_trait]

@@ -24,14 +24,15 @@ use tokio::{
 use tonic::codegen::{http, Body as _, Bytes, Service};
 
 use super::{
-    bearer,
+    bearer, classify_rpc_error,
     connection::{
         drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
         KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, KV_EVENT_CONNECTION_WINDOW, KV_EVENT_STREAM_WINDOW,
         STREAM_WINDOW,
     },
-    dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
-    normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, DEFAULT_CONNECT_TIMEOUT,
+    dial_failure_without_peer, is_connect_failure, is_keep_alive_timeout, is_transport_failure,
+    keep_alive_timeout_status, normalize_grpc_endpoint, testing, BoxError, Channel, PolicyRefusal,
+    RecvBody, RpcErrorOrigin, DEFAULT_CONNECT_TIMEOUT,
 };
 use crate::{tokenspeed_proto, NoopTraceInjector, TokenSpeedSchedulerClient};
 
@@ -2641,4 +2642,66 @@ async fn diagnostics_name_the_peer_without_the_url_userinfo() {
             "the connect timeout carries the URL's userinfo: {status:?}"
         );
     }
+}
+
+/// `classify_rpc_error` separates transport/dial faults (including GOAWAY
+/// `Internal` and keep-alive timeout), inconclusive local failures (such as
+/// send-policy refusals), and server-returned application statuses (including
+/// `Unavailable` for missing load-page geometry and `Unimplemented`).
+#[tokio::test]
+async fn classify_rpc_error_distinguishes_transport_policy_and_server_statuses() {
+    // 1. Server application statuses (no client-side source) are ServerStatus,
+    //    even when the gRPC code is `Unavailable` (e.g. TokenSpeed missing
+    //    load-page geometry).
+    assert_eq!(
+        classify_rpc_error(&tonic::Status::unimplemented("no GetLoads")),
+        RpcErrorOrigin::ServerStatus
+    );
+    assert_eq!(
+        classify_rpc_error(&tonic::Status::unavailable("missing load-page geometry")),
+        RpcErrorOrigin::ServerStatus
+    );
+
+    // 2. Keep-alive timeout is a TransportFailure.
+    assert_eq!(
+        classify_rpc_error(&keep_alive_timeout_status()),
+        RpcErrorOrigin::TransportFailure
+    );
+
+    // 3. Local send-policy refusal and other unrecognized client-side error
+    //    sources are LocalError (neither peer outage nor server reply).
+    let mut policy_status = tonic::Status::unavailable("plaintext refused");
+    policy_status.set_source(Arc::new(PolicyRefusal("plaintext refused")));
+    assert_eq!(
+        classify_rpc_error(&policy_status),
+        RpcErrorOrigin::LocalError
+    );
+    let mut local_other = tonic::Status::internal("local decode failure");
+    local_other.set_source(Arc::new(io::Error::other("corrupt local state")));
+    assert_eq!(classify_rpc_error(&local_other), RpcErrorOrigin::LocalError);
+
+    // 4. Refused TCP dial through a real Channel is a TransportFailure.
+    let refused = testing::refused_endpoint();
+    let channel = Channel::unconnected(&refused.url, Duration::from_secs(1)).expect("a channel");
+    let mut client =
+        tokenspeed_proto::token_speed_scheduler_client::TokenSpeedSchedulerClient::new(channel);
+    let dial_err = client
+        .health_check(tonic::Request::new(tokenspeed_proto::HealthCheckRequest {}))
+        .await
+        .expect_err("refused endpoint must fail");
+    assert!(is_connect_failure(&dial_err), "{dial_err:?}");
+    assert_eq!(
+        classify_rpc_error(&dial_err),
+        RpcErrorOrigin::TransportFailure
+    );
+
+    // 5. Real HTTP/2 GOAWAY (`Internal` with `h2::Error` source) is a
+    //    TransportFailure, never a ServerReply.
+    let goaway_err = tonic::Status::from_error(Box::new(h2::Error::from(h2::Reason::NO_ERROR)));
+    assert_eq!(goaway_err.code(), tonic::Code::Internal);
+    assert!(is_transport_failure(&goaway_err), "{goaway_err:?}");
+    assert_eq!(
+        classify_rpc_error(&goaway_err),
+        RpcErrorOrigin::TransportFailure
+    );
 }
