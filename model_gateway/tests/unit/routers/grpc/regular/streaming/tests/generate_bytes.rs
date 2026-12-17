@@ -101,6 +101,7 @@ async fn stream_bytes(scenario: &GenerateScenario) -> Vec<u8> {
         model: "fixture-model".to_string(),
         expected_choices: scenario.expected_choices,
         dispatch_wait: None,
+        selection: None,
     };
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let (tx, mut rx) = sse_channel();
@@ -247,6 +248,7 @@ async fn a_generate_stream_writes_each_logprob_row_once() {
         model: "fixture-model".to_string(),
         expected_choices: 1,
         dispatch_wait: None,
+        selection: None,
     };
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let (tx, mut rx) = sse_channel();
@@ -339,6 +341,7 @@ async fn cumulative_logprob_rows_written(chunks: &[Vec<(f32, u32)>]) -> usize {
         model: "fixture-model".to_string(),
         expected_choices: 1,
         dispatch_wait: None,
+        selection: None,
     };
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let (tx, mut rx) = sse_channel();
