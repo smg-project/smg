@@ -46,7 +46,7 @@ script:
               the day hour by hour, and say where the group should rest.
   # `a` queues now and `b` does not. `a` uses 0.7 of its KV cache, `b` 0.1:
   # under the ceiling, affinity holds.
-  - state_load: { worker: a, load: { num_running_reqs: 5, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000, token_usage: 0.7 } }
+  - state_load: { worker: a, load: { num_running_reqs: 5, num_waiting_reqs: 4, num_waiting_uncached_tokens: 1024, token_usage: 0.7 } }
   - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0, token_usage: 0.1 } }
   - until:
       metric:
@@ -65,7 +65,7 @@ script:
           - &answer { role: assistant, content: mock }
           - &next { role: user, content: "Which rest stop has shelter if it rains?" }
   # `a` crosses the ceiling: affinity yields to load.
-  - state_load: { worker: a, load: { num_running_reqs: 7, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000, token_usage: 0.9 } }
+  - state_load: { worker: a, load: { num_running_reqs: 7, num_waiting_reqs: 4, num_waiting_uncached_tokens: 1024, token_usage: 0.9 } }
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio

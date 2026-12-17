@@ -123,7 +123,7 @@ use smg_grand_central::engine::{CacheIndex, TEXT_BYTES_PER_TOKEN};
 use smg_worker::{
     health::liveness,
     identity::{basic::Worker, endpoint::Endpoint},
-    load::state::{LoadReceiver, LoadSnapshot},
+    load::state::{LoadReceiver, LoadSnapshot, SPILL_REPORT_MAX_AGE},
     worker::WorkerLoadResponse,
 };
 use tracing::{debug, error, warn};
@@ -195,13 +195,6 @@ const POOL_TABLES_KEPT: usize = 8;
 /// configured value lowers the margin below it (see
 /// [`CacheAwarePolicy::absolute_margin`]).
 const MIN_ABSOLUTE_MARGIN: f64 = 4.0;
-
-/// Maximum age of a backend load report read by the per-candidate spill gate.
-/// Pushed load streams refresh every 100 ms (`load_tick`) with a 1 s heartbeat
-/// that backs off to 5 s (`heartbeat_backoff`) when idle; a 6 s cutoff keeps
-/// idle peers eligible as spill baselines while rejecting 10 s HTTP polls and
-/// failed-fetch carry-over.
-const SPILL_REPORT_MAX_AGE: Duration = Duration::from_secs(6);
 
 /// Pool-level aggregate across workers with complete fresh DP-rank reports.
 #[derive(Clone, Copy)]

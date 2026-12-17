@@ -196,7 +196,7 @@ const SAMPLING_PICKERS: [&str; 2] = ["power-of-two", "power-of-two-count-first"]
 
 /// The most rows the `best` picker's sample may hold: a row joins the
 /// sample after a search of the rows already in it.
-const MAX_SAMPLE: u32 = 64;
+pub(crate) const MAX_SAMPLE: u32 = 64;
 
 /// The side names of the three plans. A binding's `profile` map names a
 /// side of its own plan by one of them, and any other key is unknown.

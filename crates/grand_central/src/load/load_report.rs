@@ -28,6 +28,8 @@ use crate::{
 /// states and one under zero as none, and nothing wraps.
 /// `source` says where the report came from. Age runs from the oldest rank
 /// to `now`. An unstamped rank or an empty report uses `sampled_at`.
+/// For a hand-built candidate with a multi-worker report, use
+/// [`crate::engine::Live::set_load_report`] to retain per-worker spill estimates.
 pub fn load_row(
     report: &WorkerLoadResponse,
     role: Role,
@@ -35,21 +37,22 @@ pub fn load_row(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
-    let (mut row, oldest) = sampled_row(report, role, sampled_at, source);
+    let (mut row, oldest, ..) = sampled_row(report, role, sampled_at, source);
     let age = now.saturating_duration_since(oldest).as_millis();
     row.report_age_ms = u32::try_from(age).unwrap_or(u32::MAX);
     row
 }
 
-/// The summed row with age zero and the oldest sample in the sum.
-/// A decision sets the age later on its own clock.
+/// The summed row, its oldest sample and whether spill can reuse its
+/// request and queue counts without losing any per-rank information.
 pub(crate) fn sampled_row(
     report: &WorkerLoadResponse,
     role: Role,
     sampled_at: Instant,
     source: SignalSource,
-) -> (LoadRow, Instant) {
+) -> (LoadRow, Instant, bool) {
     let mut oldest = None;
+    let mut nonnegative = true;
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
     let mut uncached: i64 = 0;
@@ -57,14 +60,16 @@ pub(crate) fn sampled_row(
     let mut kv_usage = 0.0f64;
     let mut active_kv = 0.0f64;
     let mut live_rate = 0.0f64;
-    // A rank out of the current ones counts as one the report left out.
-    let counted = report.current_ranks().count();
-    let complete = report.lists_every_rank() && counted == report.loads.len();
-    let mut prefill_rate: Option<f64> = complete.then_some(0.0);
-    let mut resident: Option<i128> = complete.then_some(0);
+    let mut counted = 0;
+    let mut prefill_rate = Some(0.0);
+    let mut resident = Some(0i128);
     for rank in report.current_ranks() {
+        counted += 1;
         let own = rank.sampled_at.unwrap_or(sampled_at);
         oldest = Some(own.min(oldest.unwrap_or(own)));
+        nonnegative &= rank.num_running_reqs >= 0
+            && rank.num_waiting_reqs >= 0
+            && rank.num_waiting_uncached_tokens >= 0;
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
         uncached += i64::from(rank.num_waiting_uncached_tokens);
@@ -87,8 +92,12 @@ pub(crate) fn sampled_row(
             .zip(rank.num_resident_tokens)
             .map(|(sum, count)| sum + i128::from(count));
     }
+    // A rank omitted from the current set makes the load row incomplete.
+    let all_current = counted == report.loads.len();
+    let complete = all_current && report.lists_every_rank();
+    let resident = resident.filter(|_| complete);
     if role == Role::Prefill {
-        live_rate = prefill_rate.unwrap_or(0.0);
+        live_rate = prefill_rate.filter(|_| complete).unwrap_or(0.0);
     }
     let ranks = counted.max(1) as f64;
     let row = LoadRow {
@@ -111,7 +120,14 @@ pub(crate) fn sampled_row(
         source,
         max_running: narrow(max_running),
     };
-    (row, oldest.unwrap_or(sampled_at))
+    // Classic spill reads all ranks still on file. The admission row
+    // cannot supply that sum if a newer poll omitted a rank.
+    let exact = all_current
+        && nonnegative
+        && running == i64::from(row.running)
+        && queued == i64::from(row.queued)
+        && uncached == i64::from(row.waiting_uncached_tokens);
+    (row, oldest.unwrap_or(sampled_at), exact)
 }
 
 /// A summed engine count as the row's field: negative reads as none, and a

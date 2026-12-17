@@ -20,10 +20,14 @@
 //! preset requires. "The classic policy" below is the gateway's own `cache_aware` policy
 //! (`model_gateway/src/policies/cache_aware.rs`).
 
+mod spill;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+pub(crate) use spill::SpillPool;
+use spill::SpillTotals;
 
 use crate::{
     document::spec::{
@@ -36,8 +40,8 @@ use crate::{
         framework::{ScoreFront, ScoreSpread, Scorer, TieBand},
         prefix_pass::{keep_prefix_pass, take_prefix_pass, withdraw_prefix_pass, PrefixStageId},
         view::{
-            blocks_within, mean_in_flight, units_within, AffinityFacts, AffinityRows, Candidate,
-            HashKind, LoadRow, Phase, RequestFacts, TreeMatch, WorkerId, TEXT_BYTES_PER_TOKEN,
+            blocks_within, units_within, AffinityFacts, AffinityRows, Candidate, HashKind, LoadRow,
+            Phase, RequestFacts, TreeMatch, WorkerId, SPILL_MAX_AGE_MS, TEXT_BYTES_PER_TOKEN,
         },
         warm_up::WarmUpRule,
     },
@@ -79,7 +83,7 @@ pub(crate) fn profile() -> ProfileSpec {
 
 /// The floor of the spill gate's swing-sized absolute margin: a handful of
 /// requests above the mean on an otherwise idle pool is not pressure.
-const MIN_ABSOLUTE_MARGIN: f32 = 4.0;
+const MIN_ABSOLUTE_MARGIN: f64 = 4.0;
 
 /// A match of at most this many blocks and under half the request is a miss for the slice: a
 /// chat template's head every holder shares, cheaper to recompute than a warming worker idle.
@@ -144,6 +148,8 @@ pub struct Gates {
     pub kv_ceiling: f32,
     /// Tokens per block.
     pub block_size: u32,
+    /// Age limit for the spill gate, capped at the idle heartbeat plus one second.
+    pub(crate) spill_age_ms: u64,
 }
 
 impl Default for Gates {
@@ -155,6 +161,7 @@ impl Default for Gates {
             kv_spread: 1.0,
             kv_ceiling: 1.0,
             block_size: DEFAULT_BLOCK_SIZE,
+            spill_age_ms: SPILL_MAX_AGE_MS,
         }
     }
 }
@@ -178,6 +185,7 @@ impl Gates {
             kv_spread: kv.and_then(|k| k.spread).unwrap_or(defaults.kv_spread),
             kv_ceiling: kv.and_then(|k| k.ceiling).unwrap_or(defaults.kv_ceiling),
             block_size: block_size.unwrap_or(defaults.block_size).max(1),
+            spill_age_ms: defaults.spill_age_ms,
         }
     }
 
@@ -218,30 +226,20 @@ impl Gates {
     /// count's natural swing (two standard deviations of a Poisson count,
     /// rounded up) and the held prefix's price, never under the floor unless
     /// the configured part is lower.
-    fn margin(&self, avg: f32, held_tokens: f32) -> f32 {
+    fn margin(&self, avg: f64, held_tokens: f32) -> f64 {
         let swing = (2.0 * avg.sqrt()).ceil();
         let price = if self.prefix_margin_tokens == 0 || held_tokens <= 0.0 {
             0.0
         } else {
-            (held_tokens / self.prefix_margin_tokens as f32).ceil()
+            (f64::from(held_tokens) / f64::from(self.prefix_margin_tokens)).ceil()
         };
-        (self.abs as f32).min(swing.max(MIN_ABSOLUTE_MARGIN).max(price))
+        f64::from(self.abs).min(swing.max(MIN_ABSOLUTE_MARGIN).max(price))
     }
 
     /// Whether a candidate with `load` requests in flight is over the spill
     /// gate at the mean `avg`.
-    fn over(&self, load: f32, avg: f32, held_tokens: f32) -> bool {
-        load > avg * self.rel && load > avg + self.margin(avg, held_tokens)
-    }
-
-    /// The spill gate at the mean `avg` for a candidate holding
-    /// `held_tokens` of the request, as [`Self::over`] tests it: the two
-    /// bounds a pass behind a draw takes once.
-    fn spill(&self, avg: f32, held_tokens: f32) -> Spill {
-        Spill {
-            rel: avg * self.rel,
-            abs: avg + self.margin(avg, held_tokens),
-        }
+    fn over(&self, load: f64, avg: f64, held_tokens: f32) -> bool {
+        load > avg * f64::from(self.rel) && load > avg + self.margin(avg, held_tokens)
     }
 
     /// The size of one of the request's blocks: the facts' own when the
@@ -324,24 +322,6 @@ impl Whole {
     }
 }
 
-/// The spill gate at one mean and one held prefix ([`Gates::spill`]).
-#[derive(Clone, Copy, Debug)]
-struct Spill {
-    rel: f32,
-    abs: f32,
-}
-
-impl Spill {
-    /// Whether `load` requests in flight are over the gate, as
-    /// [`Gates::over`] answers. Both bounds are tested whatever the first
-    /// says: over rows a draw chose, a test that stops at the first is a
-    /// branch nothing predicts.
-    #[inline]
-    fn over(self, load: f32) -> bool {
-        (load > self.rel) & (load > self.abs)
-    }
-}
-
 /// How a pass of the warm-up stage tells a warming row: by the stage's own
 /// rule over a host's column, or by the rows the host named.
 #[derive(Clone, Copy)]
@@ -415,20 +395,6 @@ impl Pass<'_> {
         }
         pick.map(|(slot, _)| slot)
     }
-}
-
-/// The mean in flight the spill gate reads: the drawn rows' where the engine set it
-/// ([`AffinityRows::mean_in_flight`]), else the kept rows'.
-// Forced into the stage's passes with the mean it reads
-// ([`mean_in_flight`]): out of line the mean's walk costs a pass a call.
-#[inline(always)]
-fn spill_mean(
-    drawn: Option<f32>,
-    facts: &RequestFacts<'_>,
-    candidates: &[Candidate],
-    kept: &[u32],
-) -> f32 {
-    drawn.unwrap_or_else(|| mean_in_flight(facts, candidates, kept))
 }
 
 /// Every row scores alike: the stage has nothing to say about this request.
@@ -607,8 +573,11 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// Leaves what this pass judges by for the word of the pick
     /// ([`keep_prefix_pass`]). The first stage to judge on a thread keeps
     /// the slot, and a later pass of its own writes over it.
-    fn judge(&self, best: u32, mean: f32) {
-        keep_prefix_pass(self.id, best, mean);
+    fn judge(&self, facts: &RequestFacts<'_>, kept: &[u32], best: u32, pool: SpillPool) {
+        if self.priced(facts) {
+            let drawn = (pool.drawn > 0).then(|| &kept[..pool.drawn]);
+            keep_prefix_pass(self.id, best, pool, drawn);
+        }
     }
 
     /// This pass orders nothing: what an earlier pass of this stage left
@@ -660,181 +629,54 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     ) -> (TieBand, u32) {
         debug_assert_eq!(out.len(), kept.len(), "one score slot a kept row");
         let whole = self.gates.whole(facts);
-        // The kept rows' counts in flight: their sum (for the mean [`mean_in_flight`] takes)
-        // and the largest.
-        let (mut in_flight, mut most) = (0u64, 0u32);
-        let mut count = |row: u32| {
-            let load = facts.in_flight(&candidates[row as usize]);
-            in_flight += u64::from(load);
-            most = most.max(load);
-        };
         let mut best = 0;
         // The shallowest match above zero: read where the stage draws.
         let mut low = u32::MAX;
-        if feed.is_empty() {
-            // Nobody holding anything, the deepest match is zero and no
-            // entry is read.
-            for &i in kept {
-                count(i);
-            }
+        let pool = if feed.is_empty() {
+            SpillPool::gather(&self.gates, facts, candidates, kept)
         } else {
-            // Any other feed answers for every kept row.
+            let mut totals = SpillTotals::new(&self.gates, facts, kept);
             let mut entry = reads();
-            for (o, &i) in out.iter_mut().zip(kept) {
+            for (slot, (o, &i)) in out.iter_mut().zip(kept).enumerate() {
+                totals.add(slot, &candidates[i as usize]);
                 let matched = self.matched(entry(i), whole);
                 *o = f32::from_bits(matched);
                 best = best.max(matched);
                 if TEMPERED && matched > 0 {
                     low = low.min(matched);
                 }
-                count(i);
             }
-        }
+            totals.finish()
+        };
         // Holders of two matches or more: the one that takes the ceiling
         // is drawn, and what follows reads it as the deepest: the price of
         // the held prefix, and each way the pool is scored.
         if TEMPERED && low < best {
             best = self.drawn(facts, candidates, kept, out, low, best);
         }
-        // The mean of the kept rows, zero over none, where no draw set one.
-        let avg = feed.drawn_mean().unwrap_or_else(|| {
-            if kept.is_empty() {
-                0.0
-            } else {
-                in_flight as f32 / kept.len() as f32
-            }
-        });
-        let held = if self.priced(facts) {
-            self.judge(best, avg);
-            self.gates.tokens_of(best, facts)
-        } else {
-            0.0
-        };
-        // Both bounds test a row's count alone and a held prefix only widens the margin
-        // ([`Gates::margin`]): where the most loaded row is not over the gate at no held prefix,
-        // no row is over it at any. Other pools read the counts again.
-        if !self.gates.over(most as f32, avg, 0.0) {
+        self.judge(facts, kept, best, pool);
+        if feed.drawn_mean().is_none() && pool.under(&self.gates) {
             return (TieBand(0.0), under_gate(out, best, self.proportional));
         }
-        let priced = self.priced(facts);
-        let mut ceilings = 0u32;
-        for (o, &i) in out.iter_mut().zip(kept) {
-            let c = &candidates[i as usize];
-            let load = facts.in_flight(c) as f32;
-            // Where the deepest match is above zero, the pass above wrote
-            // this row's match into its slot.
-            let matched = if best > 0 { o.to_bits() } else { 0 };
-            *o = if best > 0 && matched == best && !self.gates.over(load, avg, held) {
-                // Counted where it is written: a row under the ceiling
-                // adds nothing to the pass.
-                ceilings += 1;
-                1.0
-            } else if self.proportional && best > 0 && matched > 0 && matched < best {
-                let runner_held = if priced {
-                    self.gates.tokens_of(matched, facts)
-                } else {
-                    0.0
-                };
-                if self.gates.over(load, avg, runner_held) {
-                    0.0
-                } else {
-                    runner_up_score(matched, best)
-                }
-            } else if !self.gates.over(load, avg, 0.0) {
-                0.5
+        let mut ceilings = 0;
+        for (index, (o, &i)) in out.iter_mut().zip(kept).enumerate() {
+            let matched = if best == 0 { 0 } else { o.to_bits() };
+            let deepest = best > 0 && matched == best;
+            let runner = self.proportional && matched > 0 && matched < best;
+            let held = if deepest || runner {
+                self.gates.tokens_of(matched, facts)
             } else {
                 0.0
             };
-        }
-        (TieBand(0.0), ceilings)
-    }
-
-    /// [`Self::rank`] over the rows a host named behind a draw. They come in the draw's order, and
-    /// a processor predicts none of their tests: each entry is found once by a search, both gate
-    /// bounds are taken once and tested, and a table chooses the score (with proportional runner-up
-    /// scoring handled on a separate loop when enabled); a pool read whole keeps `rank`. Under a
-    /// temperature the draw weighs every holder, each among the rows
-    /// ([`Scorer::weighs_every_holder`]). Only `FRONT` counts the rows written the ceiling.
-    #[inline(never)]
-    fn rank_drawn<const FRONT: bool>(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-        named: AffinityRows<'_>,
-    ) -> (TieBand, u32) {
-        let whole = self.gates.whole(facts);
-        // Nobody holding anything, the deepest match is zero without a
-        // pass.
-        let mut best = 0;
-        // The shallowest match above zero: read where the stage draws.
-        let mut low = u32::MAX;
-        if !named.holders.is_empty() {
-            for (o, &i) in out.iter_mut().zip(kept) {
-                let matched = self.matched(named.entry(i), whole);
-                *o = f32::from_bits(matched);
-                best = best.max(matched);
-                if TEMPERED && matched > 0 {
-                    low = low.min(matched);
-                }
-            }
-        }
-        // Holders of two matches or more: the one that takes the ceiling
-        // is drawn among every holder, each of which stands among the
-        // rows handed.
-        if TEMPERED && low < best {
-            best = self.drawn(facts, candidates, kept, out, low, best);
-        }
-        let avg = spill_mean(named.mean_in_flight, facts, candidates, kept);
-        let held = if self.priced(facts) {
-            self.judge(best, avg);
-            self.gates.tokens_of(best, facts)
-        } else {
-            0.0
-        };
-        let (holder, anyone) = (self.gates.spill(avg, held), self.gates.spill(avg, 0.0));
-        let mut ceilings = 0u32;
-        if !self.proportional {
-            for (o, &i) in out.iter_mut().zip(kept) {
-                let load = facts.in_flight(&candidates[i as usize]) as f32;
-                let deepest = (best > 0) & (o.to_bits() == best);
-                let own = deepest & !holder.over(load);
-                if FRONT {
-                    ceilings += u32::from(own);
-                }
-                let index = (usize::from(own) << 1) | usize::from(!anyone.over(load));
-                *o = [0.0, 0.5, 1.0, 1.0][index];
-            }
-            return (TieBand(0.0), ceilings);
-        }
-        let priced = self.priced(facts);
-        for (o, &i) in out.iter_mut().zip(kept) {
-            let load = facts.in_flight(&candidates[i as usize]) as f32;
-            // A match above zero was read into this slot.
-            let matched = if best > 0 { o.to_bits() } else { 0 };
-            let deepest = best > 0 && matched == best;
-            let own = deepest && !holder.over(load);
-            if FRONT {
-                ceilings += u32::from(own);
-            }
-            *o = if own {
-                1.0
-            } else if best > 0 && matched > 0 && matched < best {
-                let runner_held = if priced {
-                    self.gates.tokens_of(matched, facts)
-                } else {
-                    0.0
-                };
-                if self.gates.over(load, avg, runner_held) {
-                    0.0
-                } else {
-                    runner_up_score(matched, best)
-                }
-            } else if !anyone.over(load) {
-                0.5
-            } else {
+            *o = if pool.over(&self.gates, facts, index, &candidates[i as usize], held) {
                 0.0
+            } else if deepest {
+                ceilings += 1;
+                1.0
+            } else if runner {
+                runner_up_score(matched, best)
+            } else {
+                0.5
             };
         }
         (TieBand(0.0), ceilings)
@@ -859,9 +701,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
 
     /// The stage's scores over the rows a tree's match named, as the classic policy reads it:
     /// where the match is followed ([`Self::followed`]) every row named holds it alike, whatever
-    /// its whole blocks, and scores `1.0` under the spill gate at the match's price. One pass,
-    /// reading no row's entry. Rows are found as in [`Self::rank_drawn`] behind a draw, else by a
-    /// walk beside the kept rows; `FRONT` as there.
+    /// its whole blocks, and scores `1.0` under the spill gate at the match's price.
+    /// Gather the spill baseline first, then score without reading any row's entry.
+    /// Rows are found by a search behind a draw, else by a
+    /// walk beside the kept rows. Only `FRONT` counts the leaders.
     #[inline(never)]
     fn rank_tree<const FRONT: bool>(
         &self,
@@ -873,24 +716,23 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         tree: TreeMatch,
     ) -> (TieBand, u32) {
         let (units, price) = self.followed(tree, facts.hash_kind);
-        let avg = spill_mean(named.mean_in_flight, facts, candidates, kept);
-        let held = if self.priced(facts) {
-            self.judge(units, avg);
-            price
-        } else {
-            0.0
-        };
-        let (holder, anyone) = (self.gates.spill(avg, held), self.gates.spill(avg, 0.0));
+        let pool = SpillPool::gather(&self.gates, facts, candidates, kept);
+        self.judge(facts, kept, units, pool);
         let (drawn, mut walk) = (named.drawn(), named.walk());
         let mut ceilings = 0u32;
-        for (o, &i) in out.iter_mut().zip(kept) {
-            let load = facts.in_flight(&candidates[i as usize]) as f32;
+        for (index, (o, &i)) in out.iter_mut().zip(kept).enumerate() {
             let holds = units > 0 && if drawn { named.names(i) } else { walk.names(i) };
-            let own = holds & !holder.over(load);
-            if FRONT {
-                ceilings += u32::from(own);
-            }
-            *o = [0.0, 0.5, 1.0, 1.0][usize::from(own) << 1 | usize::from(!anyone.over(load))];
+            let held = if holds { price } else { 0.0 };
+            *o = if pool.over(&self.gates, facts, index, &candidates[i as usize], held) {
+                0.0
+            } else if holds {
+                if FRONT {
+                    ceilings += 1;
+                }
+                1.0
+            } else {
+                0.5
+            };
         }
         (TieBand(0.0), ceilings)
     }
@@ -921,7 +763,9 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         // holders that report. Under an accounting time a depth the record states past the
         // index's takes no decay (`SPARED`), and only a holder with an index hit sets the floor.
         let mut least: Option<u32> = None;
-        for (o, &i) in out.iter_mut().zip(kept) {
+        let mut totals = SpillTotals::new(&self.gates, facts, kept);
+        for (slot, (o, &i)) in out.iter_mut().zip(kept).enumerate() {
+            totals.add(slot, &candidates[i as usize]);
             let (matched, floors, spared) = match tree {
                 Some((named, (units, _))) if named.names(i) => (units, units > 0, false),
                 Some(_) => (0, false, false),
@@ -997,12 +841,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 }
             }
         }
-        let avg = spill_mean(feed.drawn_mean(), facts, candidates, kept);
-        let priced = self.priced(facts);
+        let pool = totals.finish();
         let (mut ceilings, mut deepest) = (0u32, 0u32);
-        for (o, &i) in out.iter_mut().zip(kept) {
+        for (index, (o, &i)) in out.iter_mut().zip(kept).enumerate() {
             let candidate = &candidates[i as usize];
-            let count = facts.in_flight(candidate) as f32;
             let slot = o.to_bits();
             let matched = slot & !SPARED;
             let stands = if slot > 0 {
@@ -1013,45 +855,33 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             let leads = slot > 0 && stands == lead;
             // A holder that leads is held to the gate at its own match's
             // price, as the classic policy gates each holder of the group.
+            let runner = self.proportional && slot > 0 && stands > 0.0 && stands < lead;
             let held = match tree {
-                _ if !(leads && priced) => 0.0,
+                _ if !leads && !runner => 0.0,
                 Some((_, (_, price))) => price,
                 None => self.gates.tokens_of(matched, facts),
             };
-            *o = if leads && !self.gates.over(count, avg, held) {
+            *o = if pool.over(&self.gates, facts, index, candidate, held) {
+                0.0
+            } else if leads {
                 ceilings += 1;
                 1.0
-            } else if self.proportional && slot > 0 && stands > 0.0 && stands < lead {
-                let runner_held = match tree {
-                    _ if !priced => 0.0,
-                    Some((_, (_, price))) => price,
-                    None => self.gates.tokens_of(matched, facts),
-                };
-                if self.gates.over(count, avg, runner_held) {
-                    0.0
-                } else {
-                    clamp_runner_up(0.5 + 0.5 * (stands / lead))
-                }
-            } else if !self.gates.over(count, avg, 0.0) {
-                0.5
+            } else if runner {
+                clamp_runner_up(0.5 + 0.5 * (stands / lead))
             } else {
-                0.0
+                0.5
             };
             if leads {
                 deepest = deepest.max(matched);
             }
         }
-        if priced {
-            // The deepest match among the holders that lead is the pass's
-            // word.
-            self.judge(deepest, avg);
-        }
+        self.judge(facts, kept, deepest, pool);
         (TieBand(0.0), ceilings)
     }
 
     /// The stage's scores over the rows a host named, the pool read whole: the first pass walks
     /// the holders beside the kept rows. Rows behind a draw and a tree's match go to
-    /// [`Self::rank_drawn`] and [`Self::rank_tree`]. `FRONT` as in [`Self::rank_drawn`].
+    /// a search and [`Self::rank_tree`], respectively. Only `FRONT` counts the leaders.
     #[inline(never)]
     fn rank_named<const FRONT: bool>(
         &self,
@@ -1082,7 +912,11 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     ) -> (TieBand, u32) {
         match named.tree {
             Some(tree) => self.rank_tree::<FRONT>(facts, candidates, kept, out, named, tree),
-            None if named.drawn() => self.rank_drawn::<FRONT>(facts, candidates, kept, out, named),
+            None if named.drawn() => {
+                self.rank(facts, candidates, kept, out, Feed::Named(named), || {
+                    move |i| named.entry(i)
+                })
+            }
             None => self.rank_named::<FRONT>(facts, candidates, kept, out, named),
         }
     }
@@ -1135,8 +969,7 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
         false
     }
 
-    /// The spill gate (`Gates::spill`) moves a request off a holder that
-    /// stands over it: one loaded past the pool's mean by both its bounds.
+    /// A holder yields to a peer under count or queue pressure.
     fn balances_load_against_affinity(&self) -> bool {
         true
     }
@@ -1204,12 +1037,16 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
         // The pass's word is taken whichever row is asked about: it is
         // the word of one decision.
         let judged = take_prefix_pass(self.id);
-        let margin_held = depth > 0
-            && judged.is_some_and(|(best, mean)| {
-                best == depth
+        let margin_held = self.priced(facts)
+            && depth > 0
+            && judged.is_some_and(|pass| {
+                pass.deepest == depth
                     && candidates.get(row as usize).is_some_and(|candidate| {
-                        let load = facts.in_flight(candidate) as f32;
-                        self.gates.over(load, mean, 0.0) && !self.gates.over(load, mean, price)
+                        let mut unpriced = self.gates;
+                        unpriced.prefix_margin_tokens = 0;
+                        let sampled = || pass.sampled(row);
+                        pass.pool.exceeds(&unpriced, candidate, price, sampled)
+                            && !pass.pool.exceeds(&self.gates, candidate, price, sampled)
                     })
             });
         if let Some((_, tree)) = tree.filter(|_| depth > 0) {
@@ -1259,9 +1096,8 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
             // A sent prefix's share is taken of the prompt's size: a host
             // that can send a request on unread reads it under this stage.
             prompt_size: true,
-            // The KV gate reads every row's report, and a decay each
-            // holder's.
-            loads: self.gates.kv_configured() || self.decays(),
+            // The spill gate reads counts and queues even without KV pressure or decay.
+            loads: true,
             ..Needs::default()
         }
     }
@@ -1527,13 +1363,21 @@ impl WarmupSlice {
     ) -> TieBand {
         let request_blocks = self.gates.request_blocks(facts);
         let mut reads = feed.reads();
-        let best = kept
-            .iter()
-            .map(|&i| feed.read::<DRAWN>(&mut reads, i).overlap_blocks)
-            .max()
-            .unwrap_or(0);
-        let thin_overlap = best as f32 / request_blocks as f32 <= self.miss_share
-            || (best <= WARMUP_MISS_BLOCKS && best * 2 < request_blocks);
+        // Once a hit rules out the miss slice, no later match can undo it.
+        let mut totals = SpillTotals::new(&self.gates, facts, kept);
+        let mut best = 0;
+        let mut thin_overlap = true;
+        for (slot, &i) in kept.iter().enumerate() {
+            let matched = feed.read::<DRAWN>(&mut reads, i).overlap_blocks;
+            if matched > best {
+                best = matched;
+                thin_overlap = best as f32 / request_blocks as f32 <= self.miss_share
+                    || (best <= WARMUP_MISS_BLOCKS && best * 2 < request_blocks);
+            }
+            if thin_overlap {
+                totals.add(slot, &candidates[i as usize]);
+            }
+        }
         let mut pass = Pass {
             facts,
             candidates,
@@ -1545,7 +1389,7 @@ impl WarmupSlice {
             draw: Draw::new(facts.seed ^ 0x77a7_2d5e_6f1c_3b09),
         };
         let slot = if thin_overlap {
-            self.slice::<DRAWN>(&mut pass)
+            self.slice::<DRAWN>(&mut pass, totals.finish())
         } else if warm.thin() {
             self.divert::<DRAWN>(&mut pass, facts.now_micros)
         } else {
@@ -1629,16 +1473,11 @@ impl WarmupSlice {
     }
 
     /// The slot of the kept row the slice sends this miss to, if it is due.
-    fn slice<const DRAWN: bool>(&self, pass: &mut Pass<'_>) -> Option<usize> {
-        let avg = spill_mean(
-            pass.feed.drawn_mean(),
-            pass.facts,
-            pass.candidates,
-            pass.kept,
-        );
+    fn slice<const DRAWN: bool>(&self, pass: &mut Pass<'_>, pool: SpillPool) -> Option<usize> {
+        let facts = pass.facts;
         let mut warming = self.warming::<DRAWN>(pass.warm, pass.feed);
-        let slot =
-            pass.least_loaded(|i, _, load| warming(i) && !self.gates.over(load as f32, avg, 0.0))?;
+        let slot = pass
+            .least_loaded(|i, row, _| warming(i) && !pool.over(&self.gates, facts, 0, row, 0.0))?;
         let seen = self.misses.fetch_add(1, Ordering::Relaxed);
         seen.is_multiple_of(self.period()).then_some(slot)
     }

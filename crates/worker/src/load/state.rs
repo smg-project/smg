@@ -46,6 +46,7 @@ use std::{
     time::Instant,
 };
 
+use indexmap::IndexMap;
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 
@@ -58,6 +59,11 @@ use crate::{
     value_bounds::MAX_RANKS,
     worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus},
 };
+
+/// Maximum age of a rank sample for cache-aware spill. Idle streams can
+/// space heartbeats five seconds apart. During a longer HTTP poll interval
+/// both routers fall back to local counts once the sample expires.
+pub const SPILL_REPORT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// Subscription handle to the published load snapshots. `borrow().clone()`
 /// yields an `Arc<LoadSnapshot>`; the watch guard must not be held across a
@@ -104,6 +110,138 @@ enum SampleState {
     AdmissionOnly,
 }
 
+/// Queue measurements across the selected ranks of a load report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueWork {
+    /// Uncached waiting tokens reported by downstream workers.
+    pub measured: u64,
+    /// Waiting requests on workers without a positive token count.
+    pub unpriced: u64,
+    /// Running and waiting requests, including those with measured tokens.
+    pub requests: u64,
+}
+
+#[derive(Default)]
+struct WorkerQueue {
+    measured: bool,
+    unpriced: u64,
+}
+
+#[derive(Default)]
+struct QueueGroups<'a> {
+    workers: HashMap<&'a str, WorkerQueue>,
+    unnamed: WorkerQueue,
+    total: QueueWork,
+}
+
+impl<'a> QueueGroups<'a> {
+    fn add(&mut self, rank: &'a SchedulerLoadSnapshot) {
+        let worker = match rank.worker.as_deref() {
+            Some(url) => self.workers.entry(url).or_default(),
+            None => &mut self.unnamed,
+        };
+        let positive = |n: i32| u64::from(n.max(0).cast_unsigned());
+        let waiting = positive(rank.num_waiting_reqs);
+        let tokens = positive(rank.num_waiting_uncached_tokens);
+        self.total.requests += positive(rank.num_running_reqs) + waiting;
+        if tokens > 0 {
+            // The first measurement replaces the estimate for this worker alone.
+            self.total.measured += tokens;
+            self.total.unpriced -= worker.unpriced;
+            worker.unpriced = 0;
+            worker.measured = true;
+        } else if !worker.measured {
+            self.total.unpriced += waiting;
+            worker.unpriced += waiting;
+        }
+    }
+}
+
+impl QueueWork {
+    /// Resolve queue units per worker before publishing a report.
+    fn from_report(report: &WorkerLoadResponse, fresh: impl Fn(Option<Instant>) -> bool) -> Self {
+        let mut groups = QueueGroups::default();
+        for rank in &report.loads {
+            if fresh(rank.sampled_at) {
+                groups.add(rank);
+            }
+        }
+        groups.total
+    }
+}
+
+/// Precomputed queue totals for a gateway rollup or a single engine
+/// whose ranks were sampled at different times.
+#[derive(Clone, Debug)]
+pub struct QueueHistory {
+    suffixes: Arc<[(Instant, QueueWork)]>,
+    rollup: bool,
+}
+
+impl QueueHistory {
+    /// The first queue observation to expire, including any rank the
+    /// latest poll omitted from admission checks.
+    pub fn oldest(&self) -> Instant {
+        self.suffixes[0].0
+    }
+
+    /// Whether the fresh ranks can change before the entire report expires.
+    pub fn is_staggered(&self) -> bool {
+        self.suffixes.len() > 1
+    }
+
+    /// All ranks in the original report.
+    pub fn full(&self) -> QueueWork {
+        self.suffixes[0].1
+    }
+
+    /// Ranks sampled at or after `cutoff`, if any.
+    pub fn after(&self, cutoff: Instant) -> Option<QueueWork> {
+        let index = self.suffixes.partition_point(|&(at, _)| at < cutoff);
+        self.suffixes.get(index).map(|&(_, work)| work)
+    }
+
+    /// Whether the report names downstream workers.
+    pub fn is_rollup(&self) -> bool {
+        self.rollup
+    }
+
+    /// Each timestamp indexes the queue of all ranks sampled then or later.
+    /// Build newest first so a worker's token count only needs to displace
+    /// its request estimate once, even when ranks expire independently.
+    fn new(report: &WorkerLoadResponse, sampled_at: Instant) -> Option<Self> {
+        let at = |rank: &SchedulerLoadSnapshot| rank.sampled_at.unwrap_or(sampled_at);
+        let first = at(report.loads.first()?);
+        let rollup = !report.ranks_are_dp_ranks();
+        if report.loads.iter().all(|rank| at(rank) == first) {
+            if !rollup {
+                return None;
+            }
+            let work = QueueWork::from_report(report, |_| true);
+            return Some(Self {
+                suffixes: Arc::from([(first, work)]),
+                rollup,
+            });
+        }
+
+        let mut ranks: Vec<_> = report.loads.iter().map(|rank| (at(rank), rank)).collect();
+        ranks.sort_unstable_by_key(|&(at, _)| at);
+        let mut groups = QueueGroups::default();
+        let mut suffixes = Vec::new();
+        for rows in ranks.chunk_by(|a, b| a.0 == b.0).rev() {
+            for &(_, rank) in rows {
+                groups.add(rank);
+            }
+            suffixes.push((rows[0].0, groups.total));
+        }
+        suffixes.reverse();
+        Some(Self {
+            suffixes: suffixes.into(),
+            rollup,
+        })
+    }
+}
+
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
 pub(super) struct Reading {
@@ -112,6 +250,7 @@ pub(super) struct Reading {
     /// Reconciled local in-flight baseline for this sample (or `None` when
     /// unknown or built from synthetic test fixtures without live workers).
     local_at_sample: Option<usize>,
+    queue: Option<QueueHistory>,
     state: SampleState,
     busy: bool,
 }
@@ -123,10 +262,12 @@ impl Reading {
             && load
                 .current_ranks()
                 .any(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0);
+        let queue = QueueHistory::new(&load, sampled_at);
         Self {
             load,
             sampled_at,
             local_at_sample: None,
+            queue,
             state,
             busy,
         }
@@ -248,10 +389,24 @@ pub struct LoadSample<'a> {
     pub starting: bool,
 }
 
+/// The live part of a scoring report. A retained report still estimates
+/// waiting time, but cannot provide a spill baseline or queue pressure.
+#[derive(Clone, Copy, Debug)]
+pub struct LivePressure<'a> {
+    /// Position in this immutable snapshot, valid only while reading it.
+    pub position: usize,
+    /// The local count at the sample, when the monitor could reconcile it.
+    pub local_at_sample: Option<usize>,
+    /// Worker-owned queue totals for rollups and staggered DP samples.
+    pub queue: Option<&'a QueueHistory>,
+}
+
 /// An immutable point-in-time view of every published worker load.
 #[derive(Default)]
 pub struct LoadSnapshot {
-    entries: HashMap<Arc<str>, LoadEntry>,
+    // A reader resolves a URL and incarnation once, then can read a
+    // staggered queue by position while it holds this exact snapshot.
+    entries: IndexMap<Arc<str>, LoadEntry>,
 }
 
 impl std::fmt::Debug for LoadSnapshot {
@@ -281,6 +436,12 @@ impl LoadSnapshot {
             .map(|sample| (sample.load, sample.sampled_at))
     }
 
+    #[inline]
+    fn live_for_worker(&self, worker: &Arc<dyn Worker>) -> Option<&Reading> {
+        let entry = self.entries.get(worker.url())?;
+        entry.live().filter(|_| entry.matches_worker(worker))
+    }
+
     /// Live report of `worker` with its sample instant and reconciled local
     /// in-flight baseline, verified against `worker`'s incarnation.
     #[inline]
@@ -288,12 +449,44 @@ impl LoadSnapshot {
         &self,
         worker: &Arc<dyn Worker>,
     ) -> Option<(&WorkerLoadResponse, Instant, Option<usize>)> {
-        let entry = self.entries.get(worker.url())?;
-        let sample = entry.live().filter(|_| entry.matches_worker(worker))?;
+        let sample = self.live_for_worker(worker)?;
         Some((
             sample.load.as_ref(),
             sample.sampled_at,
             sample.local_at_sample,
+        ))
+    }
+
+    /// The report available for scoring and, only while live, its pressure.
+    /// Resolve the worker's identity once even after a failed poll.
+    #[inline]
+    pub fn scoring_report_for(
+        &self,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<(&WorkerLoadResponse, Instant, Option<LivePressure<'_>>)> {
+        let (position, _, entry) = self.entries.get_full(worker.url())?;
+        let sample = entry.sample.as_ref()?;
+        if !entry.matches_worker(worker) || !sample.scored() {
+            return None;
+        }
+        let pressure = (sample.state == SampleState::Live).then_some(LivePressure {
+            position,
+            local_at_sample: sample.local_at_sample,
+            queue: sample.queue.as_ref(),
+        });
+        Some((&sample.load, sample.sampled_at, pressure))
+    }
+
+    /// Read the queue by the position returned by [`Self::scoring_report_for`]
+    /// on this same snapshot. A new publication may reorder the positions.
+    #[inline]
+    pub fn queue_at(&self, position: usize) -> Option<(&QueueHistory, Option<usize>, bool)> {
+        let sample = self.entries.get_index(position)?.1.live()?;
+        let queue = sample.queue.as_ref()?;
+        Some((
+            queue,
+            sample.local_at_sample,
+            !queue.is_rollup() && sample.load.lists_every_rank(),
         ))
     }
 
@@ -668,7 +861,7 @@ impl<G: Generation> LoadState<G> {
                         changed |= old.sample.as_mut().is_some_and(|s| s.retain(Some(now)));
                     } else {
                         replaced.extend(old.engine_row());
-                        snapshot.entries.remove(url);
+                        snapshot.entries.swap_remove(url);
                         changed = true;
                     }
                     continue;
@@ -760,7 +953,7 @@ impl<G: Generation> LoadState<G> {
                 if let Some(load) = entry.engine_load() {
                     ended.push((Arc::clone(worker), Some(Arc::clone(load))));
                 }
-                snapshot.entries.remove(url);
+                snapshot.entries.swap_remove(url);
                 changed = true;
             }
             changed
@@ -961,6 +1154,151 @@ mod tests {
         let registry = Arc::new(WorkerRegistry::new());
         let state = LoadState::new(Arc::clone(&registry));
         (registry, state)
+    }
+
+    #[test]
+    fn rollup_queues_restore_request_estimates_as_measurements_expire() {
+        let worker = ready_worker("http://gateway:8080", "m");
+        let at = Instant::now();
+        let later = |n| at + std::time::Duration::from_secs(n);
+        let rank = |url: &str, sampled_at, waiting, tokens| SchedulerLoadSnapshot {
+            worker: Some(url.to_owned()),
+            sampled_at,
+            num_running_reqs: 1,
+            num_waiting_reqs: waiting,
+            num_waiting_uncached_tokens: tokens,
+            ..Default::default()
+        };
+        let report = WorkerLoadResponse {
+            sampled_at: Some(at),
+            loads: vec![
+                rank("a", Some(later(3)), 7, 0),
+                rank("b", Some(later(1)), 2, 20),
+                rank("a", None, 3, 100),
+                rank("c", Some(later(1)), 5, -1),
+                rank("b", Some(later(3)), -1, 10),
+            ],
+            ..Default::default()
+        };
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![(worker.url().to_owned(), report)]);
+        let (load, sampled_at, live) = snapshot.scoring_report_for(&worker).unwrap();
+        let live = live.unwrap();
+        let queue = live.queue.unwrap();
+        assert!(queue.is_rollup());
+        assert_eq!((sampled_at, live.local_at_sample), (at, None));
+        for (cutoff, measured, unpriced, requests) in [
+            (0, 130, 5, 22),
+            (1, 30, 12, 18),
+            (2, 10, 7, 9),
+            (3, 10, 7, 9),
+        ] {
+            let work = QueueWork {
+                measured,
+                unpriced,
+                requests,
+            };
+            if cutoff == 0 {
+                assert_eq!(queue.full(), work);
+            }
+            let cutoff = later(cutoff);
+            assert_eq!(queue.after(cutoff), Some(work));
+            assert_eq!(
+                QueueWork::from_report(load, |t| t.unwrap_or(at) >= cutoff),
+                work
+            );
+        }
+        assert_eq!(queue.after(later(4)), None);
+    }
+
+    #[test]
+    fn mixed_dp_queue_expires_ranks_within_one_engine() {
+        let worker = ready_worker("http://worker:8080", "m");
+        let at = Instant::now();
+        let later = at + std::time::Duration::from_secs(1);
+        let mut report = one_rank_load(120, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        report.dp_rank_count = 2;
+        report.loads.push(SchedulerLoadSnapshot {
+            dp_rank: 1,
+            sampled_at: Some(later),
+            num_waiting_reqs: 7,
+            ..Default::default()
+        });
+
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![(worker.url().to_owned(), report)]);
+        let (_, _, live) = snapshot.scoring_report_for(&worker).unwrap();
+        let live = live.unwrap();
+        let queue = live.queue.unwrap();
+        assert!(!queue.is_rollup());
+        assert!(queue.is_staggered());
+        let (prepared, baseline, complete) = snapshot.queue_at(live.position).unwrap();
+        assert!(ptr::eq(prepared, queue));
+        assert_eq!(baseline, live.local_at_sample);
+        assert!(complete);
+        assert!(snapshot.queue_at(usize::MAX).is_none());
+        assert_eq!(
+            queue.full(),
+            QueueWork {
+                measured: 120,
+                unpriced: 0,
+                requests: 8,
+            }
+        );
+        assert_eq!(queue.after(at), Some(queue.full()));
+        assert_eq!(
+            queue.after(later),
+            Some(QueueWork {
+                measured: 0,
+                unpriced: 7,
+                requests: 7,
+            })
+        );
+    }
+
+    #[test]
+    fn only_live_rollups_cache_wide_queue_totals_at_one_instant() {
+        let (_registry, state, worker) = setup_timeline_worker("http://gateway:8080");
+        let mut report = one_rank_load(i32::MAX, 0.0, 0.0);
+        report.loads[0].num_waiting_reqs = i32::MAX;
+        report.loads[0].num_running_reqs = -1;
+        report.loads.resize(3, report.loads[0].clone());
+        let _ = publish_baseline(&state, &worker, Arc::new(report.clone()));
+        assert!(state
+            .snapshot()
+            .scoring_report_for(&worker)
+            .unwrap()
+            .2
+            .unwrap()
+            .queue
+            .is_none());
+
+        for rank in &mut report.loads {
+            rank.worker = Some("a".to_owned());
+        }
+        let _ = publish_baseline(&state, &worker, Arc::new(report));
+        let snapshot = state.snapshot();
+        let (_, at, live) = snapshot.scoring_report_for(&worker).unwrap();
+        let live = live.unwrap();
+        let queue = live.queue.unwrap();
+        assert!(queue.is_rollup());
+        assert!(!queue.is_staggered());
+        let wide = 3 * u64::from(i32::MAX.cast_unsigned());
+        assert_eq!(
+            queue.full(),
+            QueueWork {
+                measured: wide,
+                unpriced: 0,
+                requests: wide,
+            }
+        );
+        assert_eq!(queue.after(at), Some(queue.full()));
+        let replacement = ready_worker(worker.url(), "m");
+        assert!(snapshot.scoring_report_for(&replacement).is_none());
+
+        let _ = state.publish(vec![(Arc::clone(&worker), Failed)]);
+        let kept = state.snapshot();
+        assert!(kept.report_or_kept(worker.url()).is_some());
+        assert!(kept.scoring_report_for(&worker).unwrap().2.is_none());
     }
 
     #[tokio::test(start_paused = true)]

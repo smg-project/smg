@@ -33,7 +33,7 @@ script:
   - send: { as: repeats, count: 4, prompt_tokens: 512 }
 
   # 1 + 0.3 against 0.5 + 1: `b` takes the next, then holds the prompt too.
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 2, num_resident_tokens: 70000 } }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 2, num_waiting_uncached_tokens: 1024, num_resident_tokens: 70000 } }
   - until:
       report_read: { worker: a, running: 1, waiting: 2 }
   - send: { as: outweighed, count: 4, prompt_tokens: 512 }

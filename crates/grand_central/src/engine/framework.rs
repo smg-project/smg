@@ -5827,6 +5827,7 @@ fn order_joined<const AGAIN: bool>(
     buf: &mut Buffers,
     out: &mut Targets,
 ) {
+    let drawn = buf.kept.len();
     let mean = if AGAIN {
         let Some(mean) = buf.join_or_none(after, &named, candidates, keep) else {
             return;
@@ -5838,6 +5839,7 @@ fn order_joined<const AGAIN: bool>(
     let joined = RequestFacts {
         named: Some(AffinityRows {
             mean_in_flight: Some(mean),
+            drawn_count: u16::try_from(drawn).unwrap_or(u16::MAX),
             ..named
         }),
         ..*after
@@ -8017,7 +8019,7 @@ pub struct Engine {
     /// The age limit of load reports a decision by rank checks a report
     /// by: the limit its document's build started under
     /// ([`Engine::built`]), and none for an engine made in code.
-    max_report_age_ms: Option<u64>,
+    pub(super) max_report_age_ms: Option<u64>,
     /// The stages that keep a number of the reports
     /// ([`Lifecycle::keeps_loads`]), each by its place: listed once at the
     /// build, so a publication asks no stage whether it keeps them.

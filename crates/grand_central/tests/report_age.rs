@@ -452,3 +452,226 @@ fn no_stock_stage_or_policy_names_a_rows_report_age() {
         "the walk finds the view that reads the age"
     );
 }
+
+/// The spill gate accepts the exact view limit and never uses a report
+/// beyond six seconds even if the view permits it.
+#[test]
+fn spill_honors_the_shorter_of_the_view_limit_and_six_seconds() {
+    let mut facts = request();
+    facts.now_micros = 10_000_000;
+    let mut affinity = [AffinityFacts::default(); 2];
+    affinity[0].overlap_blocks = 8;
+    facts.affinity = &affinity;
+    for (age, limit) in [(LIMIT_MS, Some(LIMIT_MS)), (6000, None), (6000, Some(9000))] {
+        let engine = policy(r#""prefix-affinity""#, limit);
+        let mut rows = [
+            candidate(0, facts.now_micros - age * 1000),
+            candidate(1, facts.now_micros),
+        ];
+        rows[0].load.as_mut().expect("report").running = 48;
+        assert_eq!(scores(&engine, &facts, &rows), [0.0, 0.5]);
+        rows[0].load_sampled_at_micros -= 1;
+        assert_eq!(scores(&engine, &facts, &rows), [1.0, 0.5]);
+    }
+}
+
+/// A hand-built row can carry a fresh subset across engines. The consuming
+/// engine must never use the producer's more permissive age limit.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_projected_queue_requires_the_scoring_window() {
+    use std::time::{Duration, Instant};
+
+    use smg_grand_central::engine::{DecisionClock, Live};
+    use smg_worker::load::state::{one_rank_load, LoadSnapshot};
+
+    let normal = policy(r#""prefix-affinity""#, None);
+    let strict = policy(r#""prefix-affinity""#, Some(500));
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let worker = smg_worker::test_support::ready_worker("http://example:8000", "model");
+    let mut report = one_rank_load(0, 0.1, 1000.0);
+    report.dp_rank_count = 2;
+    report.loads[0].sampled_at = Some(now - Duration::from_secs(7));
+    let mut busy = report.loads[0].clone();
+    busy.dp_rank = 1;
+    busy.num_waiting_uncached_tokens = 2048;
+    busy.sampled_at = Some(now - Duration::from_secs(1));
+    report.loads.push(busy);
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![(worker.url().to_owned(), report)]);
+    let mut facts = request();
+    facts.now_micros = clock.micros(now);
+    let mut affinity = [AffinityFacts::default(); 2];
+    affinity[0].overlap_blocks = 8;
+    facts.affinity = &affinity;
+    let mut rows = [
+        candidate(0, facts.now_micros),
+        candidate(1, facts.now_micros),
+    ];
+    Live::at(&normal, &clock, now, Some(&snapshot), None).set_load_report(&mut rows[0], &worker);
+    assert_eq!(scores(&normal, &facts, &rows), [0.0, 0.5]);
+    assert_eq!(scores(&strict, &facts, &rows), [1.0, 0.5]);
+    Live::at(&strict, &clock, now, Some(&snapshot), None).set_load_report(&mut rows[0], &worker);
+    assert_eq!(scores(&strict, &facts, &rows), [1.0, 0.5]);
+}
+
+/// The external host API preserves measured work for wait scoring while
+/// counting depth-only workers separately for spill.
+#[cfg(feature = "in-process")]
+#[test]
+fn mixed_rollups_spill_without_changing_the_measured_queue() {
+    use std::time::Instant;
+
+    use smg_grand_central::engine::{DecisionClock, Live};
+    use smg_worker::load::state::{one_rank_load, LoadSnapshot};
+
+    let engine = policy(r#""prefix-affinity""#, None);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let worker = smg_worker::test_support::ready_worker("http://example:8000", "model");
+    let set = |row: &mut Candidate, report| {
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![(worker.url().to_owned(), report)]);
+        Live::at(&engine, &clock, now, Some(&snapshot), None).set_load_report(row, &worker);
+    };
+    let mut facts = request();
+    facts.now_micros = clock.micros(now);
+    let mut affinity = [AffinityFacts::default(); 2];
+    affinity[0].overlap_blocks = 8;
+    facts.affinity = &affinity;
+    let mut rows = [
+        candidate(0, facts.now_micros),
+        candidate(1, facts.now_micros),
+    ];
+    let mut report = one_rank_load(400, 0.1, 1000.0);
+    report.loads[0].worker = Some("a".to_owned());
+    let mut depth = report.loads[0].clone();
+    depth.num_waiting_reqs = 2;
+    depth.num_waiting_uncached_tokens = 0;
+    report.loads.push(depth);
+    set(&mut rows[0], report.clone());
+    assert_eq!(scores(&engine, &facts, &rows), [1.0, 0.5]);
+    report.loads[1].worker = Some("b".to_owned());
+    set(&mut rows[0], report.clone());
+    assert_eq!(rows[0].load.expect("report").waiting_uncached_tokens, 400);
+    assert_eq!(scores(&engine, &facts, &rows), [0.0, 0.5]);
+    report.loads.clear();
+    set(&mut rows[0], report);
+    assert!(rows[0].load.is_none());
+    assert_eq!(rows[0].load_sampled_at_micros, 0);
+    assert_eq!(scores(&engine, &facts, &rows), [1.0, 0.5]);
+}
+
+/// A measured queue near u32::MAX must leave room for a second
+/// downstream worker's depth-only queue when comparing a short hit.
+#[cfg(feature = "in-process")]
+#[test]
+fn rollup_backlog_preserves_the_gap_past_u32() {
+    use std::time::Instant;
+
+    use smg_grand_central::engine::{DecisionClock, Live};
+    use smg_worker::load::state::{one_rank_load, LoadSnapshot};
+
+    let engine = policy(r#""prefix-affinity""#, None);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let worker = smg_worker::test_support::ready_worker("http://example:8000", "model");
+    let set = |row: &mut Candidate, report| {
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![(worker.url().to_owned(), report)]);
+        Live::at(&engine, &clock, now, Some(&snapshot), None).set_load_report(row, &worker);
+    };
+    let mut facts = request();
+    facts.now_micros = clock.micros(now);
+    let mut affinity = [AffinityFacts::default(); 2];
+    affinity[0].overlap_blocks = 8;
+    facts.affinity = &affinity;
+    let mut rows = [
+        candidate(0, facts.now_micros),
+        candidate(1, facts.now_micros),
+    ];
+    let mut report = one_rank_load(i32::MAX, 0.1, 1000.0);
+    report.dp_rank_count = 2;
+    report.loads[0].num_waiting_reqs = 16_384;
+    let mut next = report.loads[0].clone();
+    next.dp_rank = 1;
+    next.num_waiting_uncached_tokens -= 511;
+    report.loads.push(next);
+    set(&mut rows[1], report.clone());
+    for rank in &mut report.loads {
+        rank.worker = Some("measured".to_owned());
+    }
+    let mut depth = report.loads[0].clone();
+    depth.worker = Some("depth".to_owned());
+    depth.num_running_reqs = 0;
+    depth.num_waiting_uncached_tokens = 0;
+    report.loads.push(depth);
+    for (waiting, expected) in [(1, 1.0), (2, 0.0)] {
+        report.loads[2].num_waiting_reqs = waiting;
+        set(&mut rows[0], report.clone());
+        assert_eq!(scores(&engine, &facts, &rows), [expected, 0.5]);
+    }
+}
+
+/// One engine's measured row sums signed counters and narrows to u32.
+/// Spill compares the nonnegative work of its ranks before narrowing.
+#[cfg(feature = "in-process")]
+#[test]
+fn single_engine_spill_survives_rank_cancellation_and_row_saturation() {
+    use std::time::Instant;
+
+    use smg_grand_central::engine::{DecisionClock, Live};
+    use smg_worker::load::state::{one_rank_load, LoadSnapshot};
+
+    let engine = policy(r#""prefix-affinity""#, None);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let mut facts = request();
+    facts.now_micros = clock.micros(now);
+    let mut affinity = [AffinityFacts::default(); 2];
+    affinity[0].overlap_blocks = 8;
+    facts.affinity = &affinity;
+    let worker = smg_worker::test_support::ready_worker("http://example:8000", "model");
+    let row = |position, [first, second, third]: [i32; 3]| {
+        let mut report = one_rank_load(first, 0.1, 1000.0);
+        report.sampled_at = Some(now);
+        report.dp_rank_count = 3;
+        for (rank, tokens) in [(1, second), (2, third)] {
+            let mut next = report.loads[0].clone();
+            next.dp_rank = rank;
+            next.num_waiting_uncached_tokens = tokens;
+            report.loads.push(next);
+        }
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![(worker.url().to_owned(), report)]);
+        let mut row = candidate(position, facts.now_micros);
+        Live::at(&engine, &clock, now, Some(&snapshot), None).set_load_report(&mut row, &worker);
+        row
+    };
+
+    // Both rows look identical. Only a gap strictly above one prefill spills.
+    let max = i32::MAX;
+    for (gap, expected) in [(1024, 0), (1025, 1)] {
+        for (holder, peer, measured) in [
+            ([gap, -gap, 0], [0; 3], 0),
+            ([max, max, 2 + gap], [max, max, 2], u32::MAX),
+        ] {
+            let rows = [row(0, holder), row(1, peer)];
+            for candidate in &rows {
+                let load = candidate.load.expect("report");
+                assert_eq!(load.waiting_uncached_tokens, measured);
+            }
+            let Decision::Pick(pick) = engine.decide(
+                &facts,
+                &PoolFacts::default(),
+                &rows,
+                &Constraints::default(),
+                &mut Scratch::new(),
+            ) else {
+                panic!("both workers were available");
+            };
+            assert_eq!(
+                pick.targets.first().expect("a target").position,
+                expected,
+                "holder {holder:?}, peer {peer:?}"
+            );
+        }
+    }
+}

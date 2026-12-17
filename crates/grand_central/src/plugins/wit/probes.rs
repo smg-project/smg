@@ -23,7 +23,7 @@ use crate::{
         view::{
             AffinityFacts, AffinityRows, Candidate, Engines, HashKind, Header, Health, Identity,
             LoadRow, MediaCounts, ModelFingerprint, OverloadRegime, Phase, PoolFacts, RequestFacts,
-            Role, Session, SignalSource, WireModes, WorkerId, ZoneCapacity,
+            Role, Session, SignalSource, SpillSample, WireModes, WorkerId, ZoneCapacity,
         },
     },
     policies::consistent_hashing::LentRing,
@@ -83,6 +83,7 @@ wit! {
     DecodeVerdict => "host-only",
     DecodePlacing => "host-only",
     ModelFingerprint => "host-only",
+    SpillSample => "host-only",
     // Host-only: a guest reads the request's affinity column as five fields
     // of each candidate.
     &[AffinityFacts] => "host-only",
@@ -199,7 +200,7 @@ pub(crate) fn all() -> Vec<Probe> {
         probe!("candidate", before [],
             Candidate {
                 position, id, role, dp_rank, dp_size, health, wire_modes, engine_kind, connector,
-                in_flight, load, load_sampled_at_micros, session_hit, session_in_flight,
+                in_flight, load, load_sampled_at_micros, spill, session_hit, session_in_flight,
                 pair_class, has_capacity, has_room, zone, labels, ec_compatible, vision,
                 host_local, active_sessions, key, engine,
             } = &candidate,
@@ -211,7 +212,7 @@ pub(crate) fn all() -> Vec<Probe> {
                 load, overlap_blocks, predicted_blocks, session_hit, session_in_flight,
                 pair_class, has_capacity, has_room, admitted_age_ms, indexed_growth, zone,
                 labels, ec_compatible, vision, host_local, active_sessions, key, indexed_blocks,
-            ] host [position, load_sampled_at_micros, engine]),
+            ] host [position, load_sampled_at_micros, spill, engine]),
         probe!("media", before [], MediaCounts { images, audio, video, bytes } host [], &media),
         probe!("request", before [], RequestFacts {
             model, namespace_seed, tenant, priority, streaming, max_output_tokens,

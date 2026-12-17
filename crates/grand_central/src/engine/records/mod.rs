@@ -50,7 +50,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
-    load::state::LoadSnapshot,
+    load::state::{LivePressure, LoadSnapshot, QueueHistory, QueueWork},
     runtime::{published_word, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
@@ -71,7 +71,8 @@ use super::{
     framework::{Engine, Scratch},
     view::{
         Candidate, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
-        SignalSource, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        SignalSource, SpillSample, SpillSource, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        SPILL_MAX_AGE_MS,
     },
 };
 use crate::{
@@ -194,6 +195,10 @@ pub struct Live<'a> {
     verdicts: Option<&'a dyn WorkerVerdict>,
     role: Role,
     now_micros: u64,
+    /// The spill gate's oldest usable rank, on this decision's clock.
+    spill_cutoff: u64,
+    /// Whether the engine needs spill evidence when reading an uncached row.
+    needs_spill: bool,
     loads: Option<&'a Arc<LoadSnapshot>>,
     /// The name the request's session key is counted under on a worker
     /// object, where a stage of the spec reads the key's in-flight count.
@@ -257,6 +262,8 @@ thread_local! {
     /// How many records the decisions of this thread wrote: a case reads
     /// it to tell a pair decided by its draws from one decided whole.
     pub(crate) static RECORDS_WRITTEN: Cell<u32> = const { Cell::new(0) };
+    /// Count snapshot lookups separately from writes of cached rows.
+    static REPORT_LOOKUPS: Cell<usize> = const { Cell::new(0) };
 }
 
 impl<'a> Live<'a> {
@@ -318,6 +325,14 @@ impl<'a> Live<'a> {
             verdicts: None,
             role: Role::Single,
             now_micros: clock.micros(now),
+            spill_cutoff: clock.micros(now).saturating_sub(
+                engine
+                    .max_report_age_ms
+                    .unwrap_or(SPILL_MAX_AGE_MS)
+                    .min(SPILL_MAX_AGE_MS)
+                    * 1000,
+            ),
+            needs_spill: needs.affinity,
             loads,
             counted_key: session_key.filter(|_| needs.session_in_flight),
             row,
@@ -484,15 +499,15 @@ impl<'a> Live<'a> {
     /// Writes the live half of `worker`'s record into `row`, whose fixed
     /// half stands, and says whether the worker carries a report: what the
     /// object says ([`Self::object_as`], `REST` as there), the report by one
-    /// look-up of its address ([`report_into`]), and its age at the
+    /// look-up of its address ([`scoring_report`]), and its age at the
     /// decision ([`Self::stamp`]). For a record written alone, where its
     /// list holds no rows of the decision's snapshot ([`Reported`]); a
     /// record read from its worker's state is [`Self::write_counted`]'s.
     /// Out of line, so a caller's frame holds only what its own rows need.
     #[inline(never)]
-    fn write<const REST: bool>(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
-        self.object_as::<REST>(None, worker, row);
-        self.report_and_age(worker, row)
+    fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
+        self.object_as::<REST>(None, worker.as_ref(), row);
+        self.report_and_age(worker, row, self.needs_spill)
     }
 
     /// [`Self::write`] for a record not at rest whose list stands: with
@@ -502,24 +517,30 @@ impl<'a> Live<'a> {
     fn write_counted(
         &self,
         state: &WorkerRuntime,
-        worker: &dyn Worker,
+        worker: &Arc<dyn Worker>,
         row: &mut Candidate,
     ) -> bool {
-        self.object_as::<false>(Some(state), worker, row);
-        self.report_and_age(worker, row)
+        self.object_as::<false>(Some(state), worker.as_ref(), row);
+        self.report_and_age(worker, row, self.needs_spill)
     }
 
     /// The report half of a record written alone, and whether the worker
-    /// carries one: one look-up of its address ([`report_into`]) and the
+    /// carries one: one look-up of its address ([`scoring_report`]) and the
     /// report's age ([`Self::stamp`]). Stamped under every decision, with
     /// no question of [`Self::stamps`]: a record is looked up alone under a
     /// snapshot only until one decision converts its list's reports, and
     /// the question cost two or three instructions a record.
     #[inline(always)]
-    fn report_and_age(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
+    fn report_and_age(
+        &self,
+        worker: &Arc<dyn Worker>,
+        row: &mut Candidate,
+        needs_spill: bool,
+    ) -> bool {
         let reported = self
             .loads
-            .is_some_and(|loads| report_into(worker, loads, self.clock, row));
+            .and_then(|loads| scoring_report(loads, worker, needs_spill))
+            .is_some_and(|sample| report_into(sample, self, row, None));
         self.stamp(row);
         reported
     }
@@ -578,6 +599,27 @@ impl<'a> Live<'a> {
             };
             row.active_sessions = u16::try_from(keys).unwrap_or(u16::MAX);
         }
+    }
+
+    /// Read only the suffix the worker prepared for the still-fresh ranks.
+    /// If the clock moves back, start from the original reported sample.
+    fn project(&self, row: &mut Candidate, original: SpillSample, history: &QueueHistory) {
+        let queue_at = self.clock.micros(history.oldest());
+        row.spill = if queue_at >= self.spill_cutoff {
+            original
+        } else {
+            let cutoff = self.clock.origin + Duration::from_micros(self.spill_cutoff);
+            history
+                .after(cutoff)
+                .map_or_else(SpillSample::unavailable, |queue| {
+                    let mut subset =
+                        SpillSample::partial(original.local, queue, SpillSource::FreshSubset);
+                    // No discount applies to a subset. Its waiting count is
+                    // already in the total, leaving room for the age window.
+                    subset.waiting = (self.now_micros - self.spill_cutoff) as u32;
+                    subset
+                })
+        };
     }
 
     /// Whether a stage of the spec reads either session count, the request
@@ -652,6 +694,25 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// Attach a snapshot report to a hand-built [`Candidate`].
+    /// Scoring reads the final local count independently.
+    /// Call once per decision using the scoring engine, its clock and the
+    /// decision instant. Repeat for another engine with a different age
+    /// limit. A subset prepared for another window cannot supply pressure.
+    /// Missing and withdrawn reports clear any earlier report.
+    ///
+    /// Unlike assigning [`crate::load::load_row`] alone, this uses the
+    /// monitor's rank coverage, local baseline and prepared queue history.
+    /// Other scorers still read the measured waiting token count.
+    pub fn set_load_report(&self, row: &mut Candidate, worker: &Arc<dyn Worker>) {
+        // A host can hand this row to an affinity stage outside this engine.
+        if !self.report_and_age(worker, row, true) {
+            row.load = None;
+            row.load_sampled_at_micros = 0;
+            row.spill = SpillSample::unavailable();
+        }
+    }
+
     /// Writes the age of `row`'s report, where it carries one: the
     /// decision's instant less the sample's, both on the engine's clock
     /// ([`RequestFacts::now_micros`], [`Candidate::load_sampled_at_micros`]),
@@ -702,24 +763,141 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
     (health, u32::try_from(state.load).unwrap_or(u32::MAX))
 }
 
-/// Writes `worker`'s report into `row` and returns whether it found one.
-/// One lookup takes the current report or the last one kept after a failed
-/// fetch ([`LoadSnapshot::report_or_kept`]). The decision sets its age
-/// ([`Live::age`]).
+type ScoringReport<'a> = (&'a WorkerLoadResponse, Instant, Option<LivePressure<'a>>);
+
+/// One identity-checked lookup supplies the load row and its named values.
+#[inline]
+fn scoring_report<'a>(
+    loads: &'a LoadSnapshot,
+    worker: &Arc<dyn Worker>,
+    needs_spill: bool,
+) -> Option<ScoringReport<'a>> {
+    #[cfg(test)]
+    REPORT_LOOKUPS.set(REPORT_LOOKUPS.get() + 1);
+    let (report, at, pressure) = loads.scoring_report_for(worker)?;
+    Some((report, at, pressure.filter(|_| needs_spill)))
+}
+
+/// Only live reports from this worker contribute to spill. Expected wait
+/// can still use a retained report after a failed poll.
 #[inline]
 fn report_into(
-    worker: &dyn Worker,
-    loads: &LoadSnapshot,
-    clock: &DecisionClock,
+    (report, sampled_at, pressure): ScoringReport<'_>,
+    live: &Live<'_>,
     row: &mut Candidate,
+    head: Option<&mut Option<u32>>,
 ) -> bool {
-    let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
+    if report.loads.is_empty() {
         return false;
-    };
-    let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
+    }
+    let (load, oldest, exact) = sampled_row(report, row.role, sampled_at, SignalSource::Poll);
     row.load = Some(load);
-    row.load_sampled_at_micros = sampled_at_micros;
+    row.load_sampled_at_micros = live.clock.micros(oldest);
+    let Some(pressure) = pressure else {
+        row.spill = SpillSample::unavailable();
+        return true;
+    };
+    let local = pressure
+        .local_at_sample
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(u32::MAX);
+    row.spill = if let Some(rollup) = pressure.queue.filter(|q| q.is_rollup()) {
+        SpillSample::partial(local, rollup.full(), SpillSource::Partial)
+    } else if exact {
+        SpillSample {
+            local,
+            source: if report.lists_every_rank() {
+                SpillSource::LoadRow
+            } else {
+                SpillSource::PartialRow
+            },
+            ..Default::default()
+        }
+    } else {
+        rank_sample(report, local)
+    };
+    if let Some(history) = pressure.queue.filter(|q| q.is_staggered()) {
+        if let Some(head) = head {
+            row.spill
+                .link(head.replace(row.position), pressure.position);
+        } else {
+            live.project(row, row.spill, history);
+        }
+    }
     true
+}
+
+impl SpillSample {
+    /// Only cached rows carry links. The snapshot provides the queue
+    /// and local baseline together, so these fields can hold both positions.
+    fn link(&mut self, previous: Option<u32>, position: usize) {
+        self.source = match self.source {
+            SpillSource::LoadRow => SpillSource::HistoryRow,
+            SpillSource::PartialRow => SpillSource::PartialHistoryRow,
+            _ => SpillSource::History,
+        };
+        // Every previous position is strictly smaller than this row's.
+        self.local = previous.unwrap_or(u32::MAX);
+        self.tokens = position as u64;
+    }
+
+    /// An empty or retained sample supplies no spill pressure.
+    fn unavailable() -> Self {
+        Self {
+            source: SpillSource::Unavailable,
+            ..Self::default()
+        }
+    }
+
+    /// A gateway rollup or a fresh subset is a lower bound and never
+    /// receives a discount. The worker already grouped its queue units.
+    fn partial(local: u32, queue: QueueWork, source: SpillSource) -> Self {
+        Self {
+            local,
+            source,
+            running: u32::try_from(queue.requests).unwrap_or(u32::MAX),
+            waiting: 0,
+            tokens: Self::queued_tokens(queue),
+        }
+    }
+
+    fn queued_tokens(queue: QueueWork) -> u64 {
+        use crate::stages::DEFAULT_MEAN_PREFILL_TOKENS;
+        queue.measured.saturating_add(
+            queue
+                .unpriced
+                .saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS)),
+        )
+    }
+}
+
+/// A single engine's ranks share a single queue estimate. Negative
+/// counters on one rank cannot cancel positive counts on another.
+fn rank_sample(report: &WorkerLoadResponse, local: u32) -> SpillSample {
+    use crate::stages::DEFAULT_MEAN_PREFILL_TOKENS;
+    let mut running = 0u32;
+    let mut waiting = 0u64;
+    let mut tokens = 0u64;
+    let complete = report.lists_every_rank();
+    for rank in &report.loads {
+        running = running.saturating_add(rank.num_running_reqs.max(0).cast_unsigned());
+        waiting += u64::from(rank.num_waiting_reqs.max(0).cast_unsigned());
+        tokens += u64::from(rank.num_waiting_uncached_tokens.max(0).cast_unsigned());
+    }
+    if tokens == 0 {
+        tokens = waiting.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS));
+    }
+    SpillSample {
+        source: if complete {
+            SpillSource::Complete
+        } else {
+            SpillSource::Partial
+        },
+        running,
+        waiting: u32::try_from(waiting).unwrap_or(u32::MAX),
+        tokens,
+        local,
+    }
 }
 
 /// A worker's role as its record states it, by its registration: one
@@ -755,7 +933,7 @@ pub(super) fn stated_report(
     role: Role,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    let (row, oldest) = sampled_row(report, role, sampled_at, SignalSource::Poll);
+    let (row, oldest, _) = sampled_row(report, role, sampled_at, SignalSource::Poll);
     (row, clock.micros(oldest))
 }
 
@@ -819,6 +997,9 @@ pub(super) fn stated_signals<'c>(
 /// ([`Live::object_as`], [`Live::age`]).
 #[derive(Debug)]
 struct Reported {
+    /// Last staggered row in this list. Earlier positions are linked in
+    /// the cached rows themselves. No second per-worker table is built.
+    last_staggered: Option<u32>,
     /// The snapshot the reports were read from, named and not held. The
     /// name keeps the snapshot's place in memory from any later snapshot,
     /// so the rows are never taken for another snapshot's.
@@ -844,6 +1025,44 @@ struct Reported {
 }
 
 impl Reported {
+    /// The caller matched the snapshot with [`Self::is_of`]. Its positions
+    /// still refer to the same workers, even if a newer snapshot has evicted
+    /// a worker or reused a URL. A draw reads only its own queue.
+    fn project_one(&self, live: &Live<'_>, row: &mut Candidate) -> Option<u32> {
+        let mut original = self.rows[row.position as usize].spill;
+        match original.source {
+            SpillSource::HistoryRow | SpillSource::PartialHistoryRow | SpillSource::History => {}
+            _ => return None,
+        }
+        let previous = (original.local != u32::MAX).then_some(original.local);
+        let Some((queue, local, complete)) = live
+            .loads
+            .and_then(|loads| loads.queue_at(original.tokens as usize))
+        else {
+            row.spill = SpillSample::unavailable();
+            return previous;
+        };
+        original.local = local
+            .and_then(|count| u32::try_from(count).ok())
+            .unwrap_or(u32::MAX);
+        original.source = match original.source {
+            SpillSource::HistoryRow => SpillSource::LoadRow,
+            SpillSource::PartialHistoryRow => SpillSource::PartialRow,
+            _ if complete => SpillSource::Complete,
+            _ => SpillSource::Partial,
+        };
+        original.tokens = if matches!(
+            original.source,
+            SpillSource::LoadRow | SpillSource::PartialRow
+        ) {
+            0
+        } else {
+            SpillSample::queued_tokens(queue.full())
+        };
+        live.project(row, original, queue);
+        previous
+    }
+
     /// Whether the rows are those of `loads`.
     #[inline]
     fn is_of(&self, loads: &Arc<LoadSnapshot>) -> bool {
@@ -900,6 +1119,9 @@ pub struct PoolRecords {
     fixed: Box<[Candidate]>,
     /// Whether every worker of the list is a regular one.
     regular: bool,
+    /// The whole spec decides what to cache, independent of the profile
+    /// that first converts the snapshot.
+    needs_spill: bool,
     /// Each worker's id, by position.
     ids: Box<[WorkerId]>,
     /// What each worker states for a request's hard demands, by position
@@ -1134,6 +1356,7 @@ impl PoolRecords {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
+            needs_spill: spec.needs().affinity,
             fixed,
             ids,
             demand_facts,
@@ -1682,8 +1905,8 @@ impl PoolRecords {
     ///
     /// No lock is waited for beyond what a read of a worker object takes,
     /// and nothing is allocated once `rows` has grown to the list, but for
-    /// the conversion: one allocation, by one decision, at most once a
-    /// published snapshot a list (`Self::convert`).
+    /// the conversion of the rows by one decision at most once a published
+    /// snapshot a list (`Self::convert`).
     #[inline]
     pub fn write<'a, 'f>(
         &'f self,
@@ -1704,9 +1927,9 @@ impl PoolRecords {
     /// of a pair between its decisions ([`KeptRows`]). Where the rows there
     /// are the ones this decision would copy, none is copied
     /// ([`Self::write_over`]): a decision at rest after one at rest writes
-    /// each report's age where it stamps one and reads no worker, and one
-    /// read whole after one read whole writes what each worker's state or
-    /// object says over its row.
+    /// each report's age where it stamps one and refreshes staggered
+    /// queues from the snapshot. A whole read after a whole read writes
+    /// what each worker's state or object says over its row.
     ///
     /// A row is the row [`Self::write`] hands, but for what the caller
     /// wrote on it behind the write before: its pair class and its two
@@ -1763,9 +1986,8 @@ impl PoolRecords {
     ///
     /// `REST`: whether the decision's records are written at rest
     /// ([`Live::rested_where`]), asked once a list and of no row. Rows
-    /// stand at rest only after a write at rest ([`Self::write_kept`]): only
-    /// the report's age is written over them, and nothing where the decision
-    /// stamps none.
+    /// stand at rest only after a write at rest ([`Self::write_kept`]).
+    /// Only the report's age and staggered queues can change then.
     fn write_over<'a, 'f, const KEEPS: bool, const REST: bool>(
         &'f self,
         workers: &[Arc<dyn Worker>],
@@ -1830,8 +2052,8 @@ impl PoolRecords {
                                 .and_then(|states| states.get(fixed.position as usize))
                                 .map(|state| state.as_ref());
                             all &= match state {
-                                Some(state) => live.write_counted(state, worker.as_ref(), &mut row),
-                                None => live.write::<REST>(worker.as_ref(), &mut row),
+                                Some(state) => live.write_counted(state, worker, &mut row),
+                                None => live.write::<REST>(worker, &mut row),
                             };
                             row
                         }));
@@ -1884,8 +2106,8 @@ impl PoolRecords {
     /// decision's snapshot, compiled with the age stamp where `AGED` and
     /// with none where not (asked once a list, [`Live::stamps`]). `of` is
     /// the word of the rows this write leaves standing, and `counted` the
-    /// list's states where it hands them ([`Self::counted`]). Rows at rest
-    /// that stand are left as they are where no age is stamped.
+    /// list's states where it hands them ([`Self::counted`]). At rest with
+    /// no age stamp, only rows with staggered timestamps need revisiting.
     #[inline(always)]
     fn reported_over<const KEEPS: bool, const REST: bool, const AGED: bool>(
         workers: &[Arc<dyn Worker>],
@@ -1935,6 +2157,11 @@ impl PoolRecords {
                     row
                 }));
             }
+        }
+        let mut next = reported.last_staggered;
+        while let Some(position) = next {
+            let at = position as usize;
+            next = reported.project_one(live, &mut rows[at]);
         }
     }
 
@@ -1991,11 +2218,10 @@ impl PoolRecords {
         // word on the reports: the list's rows of its snapshot, or its
         // fixed rows where it reads no snapshot. A list that holds no rows
         // of the snapshot is the whole write's, which converts them.
+        let held = live.loads.map(|_| self.reported.load());
+        let listed = held.as_deref().and_then(|reported| reported.as_deref());
         let source = match live.loads {
-            Some(loads) => self
-                .reported
-                .load()
-                .as_deref()
+            Some(loads) => listed
                 .filter(|reported| reported.is_of(loads))
                 .map(|reported| (reported.serial, reported.all)),
             None => Some((self.serial, self.fixed.is_empty())),
@@ -2047,6 +2273,13 @@ impl PoolRecords {
                 }
             }
         }
+        if let Some(listed) = listed.filter(|reported| reported.last_staggered.is_some()) {
+            for &place in places {
+                if let Some(row) = rows.get_mut(place as usize) {
+                    listed.project_one(live, row);
+                }
+            }
+        }
         (rows.as_mut_slice(), self.facts(live, reported))
     }
 
@@ -2071,10 +2304,8 @@ impl PoolRecords {
     ///   the rows read as `held` and for those found under the claim.
     ///
     /// The conversion is one look-up of each worker's address, one
-    /// conversion of each report and one allocation of the rows, left in the
-    /// slot by one atomic store of the whole value: the one allocation of a
-    /// decision over records once its thread's buffer has grown, at most
-    /// once a published snapshot a list, by one decision.
+    /// conversion of each report and one allocation of the rows. Queue
+    /// histories stay in the snapshot that prepared them.
     #[inline(never)]
     fn convert(
         &self,
@@ -2107,23 +2338,27 @@ impl PoolRecords {
             return None;
         }
         let mut all = true;
+        let mut last_staggered = None;
+        let mut cells = SignalCells::default();
+        if !self.signals.is_empty() {
+            cells.blank(self.fixed.len(), self.signals.len());
+        }
         let rows = self
             .fixed
             .iter()
             .zip(workers)
             .map(|(fixed, worker)| {
                 let mut row = *fixed;
-                all &= report_into(worker.as_ref(), loads, live.clock, &mut row);
+                all &= self
+                    .write_cells(worker, loads, live.clock, fixed.position, &mut cells)
+                    .is_some_and(|sample| {
+                        report_into(sample, live, &mut row, Some(&mut last_staggered))
+                    });
                 row
             })
             .collect();
-        // The list's signal cells stand with its rows: one conversion a
-        // snapshot makes both, under a spec a stage of which reads one.
-        let mut cells = SignalCells::default();
-        if !self.signals.is_empty() {
-            self.write_cells(workers, loads, live.clock, &mut cells);
-        }
         let converted = Arc::new(Reported {
+            last_staggered,
             snapshot: Arc::downgrade(loads),
             since_micros: live.now_micros,
             rows,
@@ -2187,30 +2422,23 @@ impl PoolRecords {
         Some(row)
     }
 
-    /// Writes into `cells` the list's signal cells as the reports of
-    /// `loads` state them, and no value of an earlier snapshot: one cell a
-    /// worker a signal the spec declares, by the worker's place, each sample
-    /// instant on `clock`, written as a record states them
-    /// ([`write_signals`]). A worker the snapshot holds no report of, a name
-    /// its report does not state, and a worker whose report is not its
-    /// whole ([`whole`], by the ranks its object stands for,
-    /// [`stated_ranks`]) keep a cell with no value.
-    fn write_cells(
+    /// Read a worker's report once, writing the named values a stage
+    /// reads into its position. Missing and partial reports leave empty cells.
+    fn write_cells<'a>(
         &self,
-        workers: &[Arc<dyn Worker>],
-        loads: &LoadSnapshot,
+        worker: &Arc<dyn Worker>,
+        loads: &'a LoadSnapshot,
         clock: &DecisionClock,
+        position: u32,
         cells: &mut SignalCells,
-    ) {
-        cells.blank(self.fixed.len(), self.signals.len());
-        for (fixed, worker) in self.fixed.iter().zip(workers) {
-            let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
-                continue;
-            };
+    ) -> Option<ScoringReport<'a>> {
+        let sample @ (report, at, _) = scoring_report(loads, worker, self.needs_spill)?;
+        let columns = &self.signals;
+        if !columns.is_empty() {
             let ranks = || stated_ranks(&worker.metadata().spec);
-            let (columns, position) = (&self.signals, fixed.position);
-            write_signals(report, sampled_at, ranks, columns, clock, position, cells);
+            write_signals(report, at, ranks, columns, clock, position, cells);
         }
+        Some(sample)
     }
 
     /// The list's signal cells for one decision whose profile reads a
@@ -2243,7 +2471,10 @@ impl PoolRecords {
             return Some(HeldCells(Cells::Converted(converted)));
         }
         let mut own = CELLS.with(Cell::take);
-        self.write_cells(workers, loads, live.clock, &mut own);
+        own.blank(self.fixed.len(), self.signals.len());
+        for (fixed, worker) in self.fixed.iter().zip(workers) {
+            let _ = self.write_cells(worker, loads, live.clock, fixed.position, &mut own);
+        }
         Some(HeldCells(Cells::Own(own)))
     }
 }
@@ -2494,20 +2725,23 @@ impl<'a> Singly<'a> {
             .held
             .as_deref()
             .and_then(|held| held.as_deref())
-            .and_then(|reported| reported.rows.get(at));
+            .filter(|reported| at < reported.rows.len());
         let state = if REST { None } else { self.state_at(at) };
         match reported {
             Some(reported) => {
-                *row = *reported;
+                *row = reported.rows[at];
                 self.live.object_as::<REST>(state, worker.as_ref(), row);
+                if reported.last_staggered.is_some() {
+                    reported.project_one(self.live, row);
+                }
                 self.live.age(row);
             }
             None => {
                 *row = *fixed;
                 self.looked_up.set(self.looked_up.get() + 1);
                 match state {
-                    Some(state) => self.live.write_counted(state, worker.as_ref(), row),
-                    None => self.live.write::<REST>(worker.as_ref(), row),
+                    Some(state) => self.live.write_counted(state, worker, row),
+                    None => self.live.write::<REST>(worker, row),
                 };
             }
         }

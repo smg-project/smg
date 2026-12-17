@@ -27,7 +27,7 @@ script:
               eight, walk north past the lighthouse, and stop for lunch at the village with
               the stone bridge. In the afternoon they follow the cliff top to the bay, where
               a bus takes them back. Plan the day hour by hour and say where to rest.
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 1024 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
       report_read: { worker: a, waiting: 4 }

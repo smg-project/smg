@@ -877,9 +877,15 @@ fn the_cache_aware_preset_decides_by_rank_its_whole_pass_under_mixed_reports() {
                 let rated = !matches!(mix, 1 | 3) || draw.below(3) != 0;
                 if reports {
                     row.load = Some(view::LoadRow {
-                        running: draw.below(8) as u32,
+                        running: draw.below(4) as u32,
                         queued: draw.below(4) as u32,
-                        waiting_uncached_tokens: draw.below(8192) as u32,
+                        // Most rounds exercise the ranked front. In the others,
+                        // queue pressure removes some of the deepest holders.
+                        waiting_uncached_tokens: 1 + draw.below(if round % 80 < 4 {
+                            8192
+                        } else {
+                            1024
+                        }) as u32,
                         live_rate: match (rated, row.health.healthy) {
                             (false, _) => 0,
                             (true, true) => 500 + draw.below(4000) as u32,

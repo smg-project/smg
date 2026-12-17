@@ -45,7 +45,7 @@ script:
   # Now `b` is the one worker not busy. The limit reads reported running
   # counts alone, so a send adds nothing: one stale report gives a total of
   # 6, and only both new reports give 8.
-  - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 4, num_waiting_uncached_tokens: 1024 } }
   - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
       report_read: { worker: a, running: 4, waiting: 4 }

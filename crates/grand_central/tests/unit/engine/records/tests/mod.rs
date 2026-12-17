@@ -877,6 +877,61 @@ fn text(row: &Candidate) -> String {
     format!("{row:?}")
 }
 
+/// A replaced worker's signals must disappear with its load row, both
+/// during a competing conversion and when the list caches the snapshot.
+#[test]
+fn a_replacement_at_the_same_url_inherits_no_signal_cells() {
+    let document = r#"{"apiVersion":"smg.policy/v1",
+        "signals":{"kv_tokens_capacity":{"unit":"tokens"},"kv_tokens_used":{"unit":"tokens"}},
+        "profiles":{"p":{"filter":["healthy",{"has-room":{"used":{"signal.kv_tokens_used":1},
+            "capacity_per_worker":"signal.kv_tokens_capacity"}}],"pick":"random"}}}"#;
+    let spec = applied_of(serde_json::from_str(document).expect("a signal profile"));
+    let clock = DecisionClock::new();
+    let original = fleet(2);
+    let workers = [
+        ready_worker(original[0].url(), MODEL),
+        Arc::clone(&original[1]),
+    ];
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let mut report = one_rank_load(0, 0.1, 1000.0);
+    report.loads[0].max_total_num_tokens = 1000;
+    report.loads[0].num_used_tokens = 200;
+    let snapshot = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(url(0), report.clone()), (url(1), report)],
+        |address| original.iter().find(|w| w.url() == address).cloned(),
+    );
+    let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&snapshot), None);
+    for busy in [true, false] {
+        let _claim = busy.then(|| pool.converting.lock());
+        let before = REPORT_LOOKUPS.get();
+        let held = pool.cells(&workers, &live).expect("snapshot");
+        assert_eq!(
+            REPORT_LOOKUPS.get() - before,
+            workers.len(),
+            "one lookup per worker"
+        );
+        let cells = held.cells().expect("signal cells");
+        let replaced = cells.row(0).expect("replacement");
+        assert!(replaced.iter().all(|cell| cell.is_none()));
+        let peer = cells.row(1).expect("unchanged worker");
+        assert_eq!((peer[0].value, peer[1].value), (1000.0, 200.0));
+        assert!(pool
+            .read(&workers, &live, 0)
+            .expect("replacement")
+            .load
+            .is_none());
+    }
+    assert_eq!(pool.conversions(), 1);
+    let before = REPORT_LOOKUPS.get();
+    let _ = pool.cells(&workers, &live).expect("cached cells");
+    let _ = pool.read(&workers, &live, 1).expect("cached row");
+    assert_eq!(
+        REPORT_LOOKUPS.get(),
+        before,
+        "both reads reuse the conversion"
+    );
+}
+
 #[test]
 fn what_a_worker_object_says_and_a_reports_age_are_read_at_every_decision() {
     let spec = applied("least_load");
@@ -1217,4 +1272,358 @@ fn a_lists_records_answer_a_demand_every_worker_meets_with_no_walk() {
 
     let plain = PoolRecords::new(&fleet(2), &spec, &clock);
     assert!(plain.all_meet(fits) && !plain.all_meet(stays));
+}
+
+/// Reusing a snapshot must not freeze the fresh subset of a DP report.
+/// The full report stays available for the other scorers.
+#[test]
+fn an_expiring_rank_leaves_only_the_fresh_pressure_on_its_worker() {
+    let spec = applied("cache_aware");
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let now = Instant::now();
+    let mut report = one_rank_load(300, 0.1, 1000.0);
+    report.dp_rank_count = 2;
+    report.loads[0].sampled_at = Some(now - Duration::from_secs(5));
+    let mut next = report.loads[0].clone();
+    next.dp_rank = 1;
+    next.sampled_at = Some(now);
+    next.num_running_reqs = 12;
+    next.num_waiting_uncached_tokens = 2048;
+    report.loads.push(next);
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![(url(1), report)]);
+    let mut rows = KeptRows::default();
+    let mut read = |elapsed| {
+        let at = now + Duration::from_secs(elapsed);
+        let live = Live::at(spec.engine(), &clock, at, Some(&snapshot), None);
+        let (written, _) = pool.write_kept(&workers, &live, &mut rows);
+        assert_eq!(written[1].load.expect("full row").running, 13);
+        written[1].spill
+    };
+    assert!(matches!(
+        read(0),
+        SpillSample {
+            source: SpillSource::LoadRow,
+            running: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        read(2),
+        SpillSample {
+            source: SpillSource::FreshSubset,
+            running: 12,
+            tokens: 2048,
+            ..
+        }
+    ));
+    assert!(matches!(read(7).source, SpillSource::Unavailable));
+    assert!(matches!(read(0).source, SpillSource::LoadRow));
+    let expired = Live::at(
+        spec.engine(),
+        &clock,
+        now + Duration::from_secs(2),
+        Some(&snapshot),
+        None,
+    );
+    for i in [0, 2] {
+        assert!(pool
+            .read(&workers, &expired, i)
+            .expect("a peer")
+            .load
+            .is_none());
+    }
+    let drawn = pool.read(&workers, &expired, 1).expect("the mixed worker");
+    assert!(matches!(
+        drawn.spill,
+        SpillSample {
+            source: SpillSource::FreshSubset,
+            tokens: 2048,
+            ..
+        }
+    ));
+    assert_eq!(pool.conversions(), 1);
+}
+
+/// After conversion a drawn worker's queue needs no further URL lookup,
+/// even when the oldest rank expires and the decision time moves back.
+#[test]
+fn a_draw_projects_expiring_ranks_without_another_lookup() {
+    let spec = applied("cache_aware");
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let now = Instant::now();
+    let mut report = one_rank_load(300, 0.1, 1000.0);
+    report.dp_rank_count = 3;
+    report.loads[0].sampled_at = Some(now - Duration::from_secs(5));
+    let mut next = report.loads[0].clone();
+    next.dp_rank = 1;
+    next.sampled_at = Some(now);
+    report.loads.push(next);
+    let snapshot =
+        LoadSnapshot::from_loads_for_test(vec![(url(0), report.clone()), (url(2), report)]);
+    let mut kept = KeptRows::default();
+    let live = Live::at(spec.engine(), &clock, now, Some(&snapshot), None);
+    let (rows, _) = pool.write_kept(&workers, &live, &mut kept);
+    assert_eq!(rows[0].spill.source, SpillSource::PartialRow);
+    for (elapsed, source) in [
+        (0, SpillSource::PartialRow),
+        (2, SpillSource::FreshSubset),
+        (0, SpillSource::PartialRow),
+    ] {
+        let live = Live::at(
+            spec.engine(),
+            &clock,
+            now + Duration::from_secs(elapsed),
+            Some(&snapshot),
+            None,
+        );
+        let before = REPORT_LOOKUPS.get();
+        let drawn = pool
+            .read(&workers, &live, 2)
+            .expect("the second mixed worker");
+        assert_eq!(drawn.spill.source, source);
+        assert_eq!(REPORT_LOOKUPS.get(), before);
+    }
+}
+
+/// A depth estimate and a measured sum can each exceed u32. Expiring
+/// an older rank must not truncate the queue of the remaining ranks.
+#[test]
+fn a_wide_backlog_survives_partial_expiry() {
+    let spec = applied("cache_aware");
+    let clock = DecisionClock::new();
+    let first = Instant::now();
+    let at = |second| first + Duration::from_secs(second);
+    let workers = fleet(1);
+    for depth in [true, false] {
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let mut report = one_rank_load(0, 0.1, 1000.0);
+        report.loads[0].sampled_at = Some(first);
+        let mut busy = report.loads[0].clone();
+        busy.sampled_at = Some(at(9));
+        let counts: &[i32] = if depth {
+            &[0]
+        } else {
+            &[i32::MAX, i32::MAX, 2]
+        };
+        for &tokens in counts {
+            busy.dp_rank = report.loads.len() as i32;
+            busy.num_waiting_reqs = if depth { 1 << 22 } else { 1 };
+            busy.num_waiting_uncached_tokens = tokens;
+            report.loads.push(busy.clone());
+        }
+        report.dp_rank_count = report.loads.len() as i32;
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![(url(0), report)]);
+        let mut kept = KeptRows::default();
+        for second in [10, 16, 10] {
+            let live = Live::at(spec.engine(), &clock, at(second), Some(&snapshot), None);
+            let (rows, _) = pool.write_kept(&workers, &live, &mut kept);
+            let drawn = pool.read(&workers, &live, 0).expect("the grouped worker");
+            for row in [&rows[0], &drawn] {
+                assert_eq!(row.load_sampled_at_micros, clock.micros(first));
+                if second == 10 {
+                    assert_eq!(row.spill.source, SpillSource::FreshSubset);
+                    let tokens = row.spill.tokens;
+                    assert_eq!(tokens, 1_u64 << 32);
+                } else {
+                    assert_eq!(row.spill.source, SpillSource::Unavailable);
+                }
+            }
+        }
+    }
+}
+
+/// A late mixed report does not pad the list a whole-pool write visits.
+/// Draws still find either report by its original position.
+#[test]
+fn sparse_histories_project_only_staggered_workers_on_reuse() {
+    let spec = applied("cache_aware");
+    let clock = DecisionClock::new();
+    let workers = fleet(32);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let now = Instant::now();
+    let rollup = |waiting| {
+        let mut report = one_rank_load(400, 0.1, 1000.0);
+        report.loads[0].worker = Some("measured".to_owned());
+        report.loads[0].sampled_at = Some(now - Duration::from_secs(5));
+        let mut depth = report.loads[0].clone();
+        depth.worker = Some("depth".to_owned());
+        depth.sampled_at = Some(now);
+        depth.num_waiting_reqs = waiting;
+        depth.num_waiting_uncached_tokens = 0;
+        report.loads.push(depth);
+        report
+    };
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![
+        (url(3), rollup(2)),
+        (url(17), one_rank_load(900, 0.1, 1000.0)),
+        (url(31), rollup(16_384)),
+    ]);
+    let mut kept = KeptRows::default();
+    let before = REPORT_LOOKUPS.get();
+    for (elapsed, measured) in [(0, 400), (2, 0), (0, 400)] {
+        let at = now + Duration::from_secs(elapsed);
+        let mut live = Live::of_front(spec.engine(), &clock, at, Some(&snapshot), None);
+        live.rest = true;
+        let (rows, _) = pool.write_kept(&workers, &live, &mut kept);
+        let reported = held(&pool).expect("converted once");
+        assert_eq!(reported.last_staggered, Some(31));
+        assert_eq!(reported.rows[3].spill.source, SpillSource::History);
+        assert_ne!(reported.rows[17].spill.source, SpillSource::History);
+        assert_eq!(reported.rows[31].spill.source, SpillSource::History);
+        for (position, waiting) in [(3, 2), (31, 16_384)] {
+            let drawn = pool.read(&workers, &live, position).expect("mixed worker");
+            let tokens = rows[position as usize].spill.tokens;
+            let drawn_tokens = drawn.spill.tokens;
+            assert_eq!(tokens, measured + waiting * 1024);
+            assert_eq!(drawn_tokens, tokens);
+            assert_eq!(drawn.load.expect("raw report").waiting_uncached_tokens, 400);
+        }
+    }
+    // Refresh just one held position after its working row has already
+    // been projected, including after all of its ranks have expired.
+    let mut stands = Standing::default();
+    let mut rows = Vec::new();
+    for (elapsed, expected) in [
+        (0, 400 + 16_384 * 1024),
+        (2, 16_384 * 1024),
+        (7, 0),
+        (0, 400 + 16_384 * 1024),
+    ] {
+        let at = now + Duration::from_secs(elapsed);
+        let live = Live::of_front(spec.engine(), &clock, at, Some(&snapshot), None);
+        let (written, _) = pool.write_held(&workers, &live, &mut rows, &mut stands, &[31]);
+        let sample = written[31].spill;
+        assert_ne!(sample.source, SpillSource::History);
+        let tokens = sample.tokens;
+        assert_eq!(tokens, expected);
+    }
+    assert_eq!(pool.conversions(), 1);
+    assert_eq!(REPORT_LOOKUPS.get() - before, workers.len());
+
+    // A later publication can reorder the slots. A decision still holding
+    // the first snapshot must keep using its own queues.
+    let reordered =
+        LoadSnapshot::from_loads_for_test(vec![(url(31), rollup(5)), (url(3), rollup(9))]);
+    for (loads, elapsed, expected) in [
+        (&reordered, 3, [9, 5]),
+        (&snapshot, 2, [2, 16_384]),
+        (&reordered, 4, [9, 5]),
+    ] {
+        let at = now + Duration::from_secs(elapsed);
+        let live = Live::of_front(spec.engine(), &clock, at, Some(loads), None);
+        let (written, _) = pool.write_kept(&workers, &live, &mut kept);
+        for (position, waiting) in [3, 31].into_iter().zip(expected) {
+            let drawn = pool.read(&workers, &live, position).unwrap();
+            let tokens = written[position as usize].spill.tokens;
+            let drawn_tokens = drawn.spill.tokens;
+            assert_eq!(tokens, waiting * 1024);
+            assert_eq!(drawn_tokens, tokens);
+        }
+    }
+}
+
+/// A load-only pool never needs queue history. A hand-built candidate
+/// may still be passed to an affinity stage outside its engine.
+#[test]
+fn a_load_only_pool_skips_staggered_histories_but_a_host_can_still_project_one() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(1);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let now = Instant::now();
+    let mut report = one_rank_load(400, 0.1, 1000.0);
+    report.dp_rank_count = 2;
+    let mut next = report.loads[0].clone();
+    report.loads[0].sampled_at = Some(now - Duration::from_secs(7));
+    next.dp_rank = 1;
+    next.sampled_at = Some(now);
+    report.loads.push(next);
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![(url(0), report)]);
+    let live = Live::at(spec.engine(), &clock, now, Some(&snapshot), None);
+
+    let mut row = pool.read(&workers, &live, 0).expect("uncached row");
+    assert_eq!(row.spill.source, SpillSource::Unavailable);
+    let mut rows = Vec::new();
+    let (written, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        written[0].load.expect("report").waiting_uncached_tokens,
+        800
+    );
+    assert_eq!(written[0].spill.source, SpillSource::Unavailable);
+    assert_eq!(held(&pool).expect("converted").last_staggered, None);
+
+    live.set_load_report(&mut row, &workers[0]);
+    assert!(matches!(
+        row.spill,
+        SpillSample {
+            source: SpillSource::FreshSubset,
+            tokens: 400,
+            ..
+        }
+    ));
+}
+
+/// Admission ignores an omitted push. Classic spill keeps its queue
+/// until that rank's own timestamp expires.
+#[test]
+fn an_omitted_rank_ages_out_of_spill_independently_of_admission() {
+    let spec = applied("cache_aware");
+    let clock = DecisionClock::new();
+    let first = Instant::now();
+    let now = first + Duration::from_secs(3);
+    let workers = fleet(1);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let mut report = one_rank_load(0, 0.1, 1000.0);
+    report.dp_rank_count = 2;
+    report.loads[0].sampled_at = Some(now);
+    let mut omitted = report.loads[0].clone();
+    omitted.dp_rank = 1;
+    omitted.sampled_at = Some(first);
+    omitted.verdict_excluded = true;
+    omitted.num_waiting_reqs = 8;
+    report.loads.push(omitted);
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![(url(0), report)]);
+    let mut kept = KeptRows::default();
+    for (age, source, tokens) in [
+        (3, SpillSource::Complete, 8192),
+        (7, SpillSource::FreshSubset, 0),
+        (10, SpillSource::Unavailable, 0),
+    ] {
+        let at = first + Duration::from_secs(age);
+        let live = Live::at(spec.engine(), &clock, at, Some(&snapshot), None);
+        let (written, _) = pool.write_kept(&workers, &live, &mut kept);
+        let row = &written[0];
+        assert_eq!(row.load.unwrap().queued, 0);
+        assert_eq!(row.load_sampled_at_micros, clock.micros(now));
+        assert_eq!(row.spill.source, source);
+        if source != SpillSource::Unavailable {
+            let work = row.spill.tokens;
+            assert_eq!(work, tokens);
+        }
+    }
+}
+
+/// A negative counter from one rank cannot hide pressure on a sibling.
+#[test]
+fn spill_clamps_counts_before_adding_ranks() {
+    let mut report = one_rank_load(2048, 0.1, 1000.0);
+    report.dp_rank_count = 2;
+    let mut next = report.loads[0].clone();
+    next.dp_rank = 1;
+    next.num_running_reqs = -1;
+    next.num_waiting_uncached_tokens = -2048;
+    report.loads.push(next);
+    assert!(matches!(
+        rank_sample(&report, 0),
+        SpillSample {
+            source: SpillSource::Complete,
+            running: 1,
+            tokens: 2048,
+            ..
+        }
+    ));
 }

@@ -32,7 +32,7 @@ script:
   # Now `a` is busy. The default source would bring the prompt back to `a`.
   # A total of 2 running, which no mix of old and new reports gives, marks
   # both new reports read.
-  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 1024 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
       metric:

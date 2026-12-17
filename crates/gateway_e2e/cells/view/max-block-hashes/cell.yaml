@@ -40,8 +40,8 @@ script:
   - until:
       metric: { name: smg_kv_event_blocks_total, labels: { worker: "${c}", op: stored }, min: 1 }
   # Running count 2 on all three marks the reports for the engine barrier: 3 - 6/192 = 2.96875.
-  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
-  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 1, num_waiting_uncached_tokens: 4000 } }
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 1024 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 1, num_waiting_uncached_tokens: 64 } }
   - state_load: { worker: c, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
       report_read: { worker: a, running: 2, waiting: 4 }

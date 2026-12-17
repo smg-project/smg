@@ -25,11 +25,11 @@ script:
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
       report_read: { worker: b, running: 0, waiting: 0 }
-  # From here on `a` states the queue `b` stated: least-load alone would
-  # send every walk to `b`. Its running count stays its own.
-  - state_load: { worker: a, load: { num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  # With one short request waiting on `a`, least-load alone would send
+  # every walk to `b`. The worker still reports its own running count.
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1024 } }
   - until:
-      report_read: { worker: a, running: 0, waiting: 4 }
+      report_read: { worker: a, running: 0, waiting: 1 }
   # The walk's first three sentences, a prefix `a` holds: this prompt and
   # the spilled one are the same, so the spill is no miss of the lookup.
   - send:
@@ -53,12 +53,11 @@ script:
         max_tokens: 1
         messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour." }]
   - until:
-      report_read: { worker: a, running: 4, waiting: 4 }
+      report_read: { worker: a, running: 4, waiting: 1 }
   - until:
-      report_read: { worker: a, running: 0, waiting: 4 }
+      report_read: { worker: a, running: 0, waiting: 1 }
       within_ms: 15000
-  # Wait for the gateway's own hold guards to drop: the spill gate reads
-  # in-flight guards rather than the worker's reported running count.
+  # The spill gate also counts the requests the gateway still holds.
   - until:
       metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 0 }
       within_ms: 15000
@@ -73,7 +72,7 @@ script:
 expect:
   - answers: { of: walk-first, status: 200, worker: { a: 1 } }
   - answers: { of: walk-kept, status: 200, worker: { a: 1 } }
-  # `a` holds 4 in flight over a mean of 2: past the gate of 1.
+  # The four requests in flight put `a` more than one above the mean.
   - answers: { of: walk-spilled, status: 200, worker: { b: 1 } }
   - answers: { of: walk-back, status: 200, worker: { a: 3 } }
   - received: { a: 9, b: 1 }

@@ -535,3 +535,17 @@ fn a_host_that_names_warming_rows_enters_the_stages_own_ruling() {
     let narrow = narrow.warm_up_rule().expect("the stage rules who warms");
     assert_eq!(named_by(&narrow, &fleet, NOW).0, Vec::<u32>::new());
 }
+
+/// A thin worker with an external queue cannot take a warm-up miss.
+#[test]
+fn warmup_checks_the_same_queue_gate_as_affinity() {
+    let mut pool = [sized(0, 0, 0, 64), sized(1, 0, 0, 64), sized(2, 0, 0, 0)];
+    for (row, _) in &mut pool {
+        row.load = Some(LoadRow::default());
+    }
+    let stage = warmup(1.0, 0);
+    let request = facts(16);
+    assert_eq!(scores(&stage, &request, &pool), [0.0, 0.0, 1.0]);
+    pool[2].0.load.as_mut().expect("report").queued = 2;
+    assert_eq!(scores(&stage, &request, &pool), [1.0; 3]);
+}

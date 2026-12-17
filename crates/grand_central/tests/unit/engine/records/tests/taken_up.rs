@@ -27,6 +27,7 @@ fn named(holders: &[AffinityHolder], cap: Cap) -> AffinityRows<'_> {
         warming: &[],
         thin: false,
         mean_in_flight: None,
+        drawn_count: 0,
         tree: None,
         cap,
     }
@@ -68,7 +69,7 @@ fn a_draw_that_made_no_decision_is_taken_up_by_the_next_ask() {
         let unsaid = pool.facts(&live, false);
         let mut write = |fixed: &Candidate, row: &mut Candidate| {
             *row = *fixed;
-            live.write::<false>(workers[fixed.position as usize].as_ref(), row);
+            live.write::<false>(&workers[fixed.position as usize], row);
         };
         for seed in 0..32 {
             let mut facts = single();
@@ -142,7 +143,7 @@ fn a_draw_that_kept_nobody_asks_the_filters_about_the_holders_named() {
     let unsaid = pool.facts(&live, false);
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         *row = *fixed;
-        live.write::<false>(workers[fixed.position as usize].as_ref(), row);
+        live.write::<false>(&workers[fixed.position as usize], row);
     };
     for seed in 0..32 {
         let mut facts = single();
@@ -203,7 +204,7 @@ fn a_draw_is_taken_up_by_no_other_ask() {
     let unsaid = pool.facts(&live, false);
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         *row = *fixed;
-        live.write::<false>(workers[fixed.position as usize].as_ref(), row);
+        live.write::<false>(&workers[fixed.position as usize], row);
     };
     let (full, behind) = ([holder(0, 4), holder(1, 4)], [holder(5, 2)]);
     let mut facts = single();
@@ -255,7 +256,7 @@ fn a_draw_is_taken_up_by_no_other_ask() {
     let unsaid = short.facts(&live, false);
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         *row = *fixed;
-        live.write::<false>(apart[fixed.position as usize].as_ref(), row);
+        live.write::<false>(&apart[fixed.position as usize], row);
     };
     let drawn = engine.drawn_for(&again, &unsaid, short.len());
     let drawn = drawn.expect("a request that names rows is its draw's");

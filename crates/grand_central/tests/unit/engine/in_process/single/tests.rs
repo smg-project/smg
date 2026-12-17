@@ -2351,7 +2351,7 @@ fn a_lent_map_is_read_and_written_at_the_decisions_instant() {
 /// Under KV pressure a hash request is placed over every admitted worker
 /// ahead of any holder, and its pick is still written at every boundary
 /// the request reaches. With no pressure a conversation's next turn goes
-/// back to its holder, whatever the queues read. Then the holder reports
+/// back to its holder when the queues stay within the spill bound. Then the holder reports
 /// a KV use over the ceiling: the next turn goes to the worker with the
 /// shortest queue, which held nothing of it, and the map names that
 /// worker beside the holder at both heads. The classic policy sheds
@@ -2369,7 +2369,7 @@ fn under_kv_pressure_a_hash_request_goes_by_load_and_is_still_written() {
     let light = (holder + 1) % 4;
     let reports = |pressed: bool| {
         let reports = (0..4_u32).map(|at| {
-            let queued = if at == light { 0 } else { 90_000 };
+            let queued = if at == light { 0 } else { 1_024 };
             let used = if pressed && at == holder { 0.95 } else { 0.1 };
             let url = format!("http://worker-{at}:8000");
             (url, one_rank_load(queued, used, 1_000.0))
@@ -2397,7 +2397,7 @@ fn under_kv_pressure_a_hash_request_goes_by_load_and_is_still_written() {
 /// name: beside a hash index the settings write no decay, so a decay of
 /// 0.01 and of 1.0 decide as none does. Regular workers drain at
 /// `default_throughput` (2,000 tokens a second): the quick holder waits on
-/// 10,000 tokens at 10% KV (about 5.5 s), while the slow one waits on 2,000
+/// 3,000 tokens at 10% KV (about 1.7 s), while the slow one waits on 2,000
 /// at 99% KV, whose KV-pressure barrier (about 15 s) outweighs the shorter
 /// backlog (which a decay written into the stage would rank first). The
 /// classic policy's hash decision reads no decay: it picks among the live
@@ -2434,7 +2434,7 @@ fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_dec
         let reports = || {
             let reports = (0..4_u32).map(|at| {
                 let (queued, kv) = if at == quick {
-                    (10_000, 0.1)
+                    (3_000, 0.1)
                 } else if at == slow {
                     (2_000, 0.99)
                 } else {

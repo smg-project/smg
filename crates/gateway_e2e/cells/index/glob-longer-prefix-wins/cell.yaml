@@ -8,7 +8,7 @@ workers:
 script:
   # `a` is busy before the prefix is placed, so no step waits between
   # `first` and `before`.
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 1024 } }
   - until:
       report_read: { worker: a, waiting: 4 }
   - until:

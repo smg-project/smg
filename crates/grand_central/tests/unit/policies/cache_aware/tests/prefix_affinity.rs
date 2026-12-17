@@ -670,6 +670,7 @@ fn the_margin_held_is_the_price_alone_keeping_a_row_in_front() {
         let whole = named(&holders, &[], false);
         let drawn = AffinityRows {
             mean_in_flight: Some(mean_in_flight(&RequestFacts::default(), &pool, &order)),
+            drawn_count: order.len() as u16,
             ..whole
         };
         // Named rows, named rows behind a draw, a column.
@@ -754,6 +755,7 @@ fn behind_a_draw_the_prefix_stage_scores_as_the_whole_pass_does() {
         let whole = named(&holders, &[], false);
         let drawn = AffinityRows {
             mean_in_flight: Some(mean_in_flight(&RequestFacts::default(), &pool, &order)),
+            drawn_count: order.len() as u16,
             ..whole
         };
         let stage = &stages[round as usize % stages.len()];
@@ -1004,4 +1006,359 @@ bindings:
         saw_128_draw,
         "expected at least one draw on 128-block depth"
     );
+}
+
+/// A fresh count is the larger of local work and reported work plus local
+/// growth. Stale or missing peers never lower the reported mean.
+#[test]
+fn spill_compares_reported_and_local_counts_separately() {
+    let stage = affinity(None);
+    let request = RequestFacts {
+        now_micros: 6_000_000,
+        ..facts(16)
+    };
+    let mut pool = [candidate(0, 0, 8), candidate(1, 0, 0)];
+    let check = |pool: &[Held], expected| assert_eq!(scores(&stage, &request, pool)[0], expected);
+    pool[0].0.load = Some(LoadRow {
+        running: 12,
+        ..LoadRow::default()
+    });
+    check(&pool, 1.0);
+    pool[1].0.load = Some(LoadRow::default());
+    check(&pool, 0.0);
+    let stale = RequestFacts {
+        now_micros: request.now_micros + 1,
+        ..request
+    };
+    assert_eq!(scores(&stage, &stale, &pool), [1.0, 0.5]);
+
+    pool[0].0.in_flight = 12;
+    pool[1].0.load = pool[0].0.load;
+    check(&pool, 1.0);
+    pool[1].0.load = None;
+    check(&pool, 0.0);
+
+    // Equal engine counts. The same twelve local requests are either
+    // already in the report or new since the poll.
+    pool[1].0.load = pool[0].0.load;
+    pool[0].0.spill.local = 12;
+    check(&pool, 1.0);
+    pool[0].0.in_flight = 26;
+    check(&pool, 1.0);
+    pool[0].0.spill.local = 0;
+    check(&pool, 0.0);
+}
+
+/// Queue pressure is strict, falls back to depth, and charges decode and
+/// misses for no prefix. The default count margin has no prefix price.
+#[test]
+fn queue_work_and_short_waits_respect_the_prefix_without_a_count_price() {
+    let stage = affinity(None);
+    let mut pool = [candidate(0, 0, 128), candidate(1, 0, 0)];
+    pool[1].0.load = Some(LoadRow::default());
+    let hit = RequestFacts {
+        prompt_tokens: 2048,
+        ..facts(16)
+    };
+    let decode = RequestFacts {
+        phase: Phase::Decode,
+        ..hit
+    };
+    for (queued, tokens, prefill, decoding) in [
+        (1, 0, 1.0, 1.0),
+        (2, 0, 1.0, 0.0),
+        (3, 0, 0.0, 0.0),
+        (2, 1024, 1.0, 1.0),
+        (2, 1025, 1.0, 0.0),
+        (20, 2048, 1.0, 0.0),
+        (1, 2049, 0.0, 0.0),
+    ] {
+        pool[0].0.load = Some(LoadRow {
+            queued,
+            waiting_uncached_tokens: tokens,
+            ..LoadRow::default()
+        });
+        assert_eq!(
+            scores(&stage, &hit, &pool),
+            [prefill, 0.5],
+            "{queued}/{tokens}"
+        );
+        assert_eq!(
+            scores(&stage, &decode, &pool),
+            [decoding, 0.5],
+            "{queued}/{tokens}"
+        );
+    }
+    pool[0].1.overlap_blocks = 0;
+    assert_eq!(scores(&stage, &hit, &pool), [0.0, 0.5]);
+}
+
+/// An old idle rank cannot establish the baseline for a fresh busy peer.
+#[cfg(feature = "in-process")]
+#[test]
+fn idle_peers_expire_on_their_own_scheduler_timestamp() {
+    use std::time::{Duration, Instant};
+
+    use smg_worker::{
+        load::state::{one_rank_load, LoadSnapshot},
+        test_support::ready_worker,
+    };
+
+    use crate::engine::{DecisionClock, Live};
+
+    let engine = built_in();
+    let stage = affinity(None);
+    let clock = DecisionClock::new();
+    let worker = ready_worker("http://example:8000", "model");
+    let old = Instant::now();
+    let now = old + Duration::from_secs(10);
+    let mut pool = [candidate(0, 0, 64), candidate(1, 0, 0)];
+    pool[0].0.load = Some(LoadRow {
+        queued: 2,
+        waiting_uncached_tokens: 8192,
+        ..LoadRow::default()
+    });
+    for (sampled_at, expected) in [(old, 1.0), (now, 0.0)] {
+        let mut report = one_rank_load(0, 0.1, 0.0);
+        report.loads[0].num_running_reqs = 0;
+        report.loads[0].sampled_at = Some(sampled_at);
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![(worker.url().to_owned(), report)]);
+        let live = Live::at(&engine, &clock, now, Some(&snapshot), None);
+        live.set_load_report(&mut pool[1].0, &worker);
+        pool[0].0.load_sampled_at_micros = live.now_micros();
+        let request = RequestFacts {
+            now_micros: live.now_micros(),
+            ..facts(64)
+        };
+        assert_eq!(
+            scores(&stage, &request, &pool)[0],
+            expected,
+            "{sampled_at:?}"
+        );
+    }
+}
+
+/// The host can set its local count before or after attaching a report.
+/// Only the still-fresh rank contributes to the reported count.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_hand_built_row_counts_local_arrivals_at_scoring_time() {
+    use std::time::{Duration, Instant};
+
+    use smg_worker::{
+        load::state::{one_rank_load, TestFeed},
+        test_support::ready_worker,
+    };
+
+    use crate::engine::{DecisionClock, Live};
+
+    let worker = ready_worker("http://example:8000", "model");
+    worker.enable_load_timeline();
+    let clock = DecisionClock::new();
+    let first = Instant::now();
+    let at = |second| first + Duration::from_secs(second);
+    let mut report = one_rank_load(0, 0.1, 1000.0);
+    report.dp_rank_count = 2;
+    report.loads[0].sampled_at = Some(first);
+    let mut busy = report.loads[0].clone();
+    busy.dp_rank = 1;
+    busy.sampled_at = Some(at(9));
+    busy.num_running_reqs = 4;
+    report.loads.push(busy);
+    let mut rx = None;
+    let feed = TestFeed::attached_to(|receiver| rx = receiver);
+    feed.publish_with_workers(
+        std::slice::from_ref(&worker),
+        &[(worker.url().to_owned(), report)].into(),
+    );
+    let snapshot = rx.unwrap().borrow().clone();
+    let engine = built_in();
+    let live = Live::at(&engine, &clock, at(10), Some(&snapshot), None);
+    let request = RequestFacts {
+        now_micros: live.now_micros(),
+        ..facts(64)
+    };
+    let stage = affinity(None);
+    let mut pool = [candidate(0, 0, 64), candidate(1, 0, 0)];
+    pool[1].0.load = Some(LoadRow::default());
+    pool[1].0.load_sampled_at_micros = live.now_micros();
+    for (count, expected) in [(1, 0.0), (0, 1.0), (1, 0.0)] {
+        live.set_load_report(&mut pool[0].0, &worker);
+        pool[0].0.in_flight = count;
+        assert_eq!(scores(&stage, &request, &pool)[0], expected);
+        live.set_load_report(&mut pool[0].0, &worker);
+        assert_eq!(scores(&stage, &request, &pool)[0], expected);
+    }
+}
+
+/// Classic adds local growth only when the sample has a known baseline.
+/// Expiring one busy rank cannot turn an unknown count into zero.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_fresh_subset_keeps_the_reports_local_baseline() {
+    use crate::engine::view::{SpillSample, SpillSource};
+
+    let mut pool = [candidate(0, 1, 64), candidate(1, 0, 0)];
+    pool[0].0.load = Some(LoadRow {
+        running: 12,
+        ..LoadRow::default()
+    });
+    pool[1].0.load = Some(LoadRow::default());
+    pool[0].0.spill = SpillSample {
+        source: SpillSource::FreshSubset,
+        running: 4,
+        ..SpillSample::default()
+    };
+    let stage = affinity(None);
+    let request = facts(64);
+    for (baseline, expected) in [(u32::MAX, 1.0), (1, 1.0), (0, 0.0)] {
+        pool[0].0.spill.local = baseline;
+        assert_eq!(scores(&stage, &request, &pool)[0], expected);
+    }
+}
+
+/// The classic gate subtracts a holder's discount from the computed mean.
+/// Moving the subtraction before the division changes this strict boundary.
+#[test]
+fn a_discount_adjusts_only_a_mean_that_included_the_holder() {
+    let mut pool = [candidate(0, 0, 64), candidate(1, 0, 0), candidate(2, 0, 0)];
+    for (i, running) in [28, 14, 14].into_iter().enumerate() {
+        pool[i].0.load = Some(LoadRow {
+            running,
+            ..LoadRow::default()
+        });
+    }
+    let stage = affinity(None);
+    let request = facts(64);
+    assert_eq!(scores(&stage, &request, &pool)[0], 1.0);
+    pool[0].0.load = Some(LoadRow {
+        running: 28,
+        queued: 2,
+        waiting_uncached_tokens: 512,
+        ..LoadRow::default()
+    });
+    assert_eq!(scores(&stage, &request, &pool)[0], 0.0);
+
+    // The holder joined two workers running 14 each. Charging its
+    // discount to their mean would put 21 over the relative threshold.
+    pool[0].0.load.as_mut().expect("holder").running = 21;
+    let holders = [holder(0, 64)];
+    let draw = AffinityRows {
+        mean_in_flight: Some(0.0),
+        drawn_count: 2,
+        ..named(&holders, &[], false)
+    };
+    let request = RequestFacts {
+        named: Some(draw),
+        ..request
+    };
+    let mut out = [0.0; 3];
+    stage.score(&request, &rows(&pool), &[1, 2, 0], &mut out);
+    assert_eq!(out, [0.5, 0.5, 1.0]);
+}
+
+/// A pool whose local counts match each worker's running count.
+fn running_pool(counts: &[u32]) -> Vec<Held> {
+    let mut pool = Vec::new();
+    for (i, &running) in (0..).zip(counts) {
+        let mut row = candidate(i, running, 0);
+        row.0.load = Some(LoadRow {
+            running,
+            ..LoadRow::default()
+        });
+        pool.push(row);
+    }
+    pool
+}
+
+/// At a ratio of 1.75 the discounted relative bound is exactly 31.
+/// Rounding the mean to f32 first would spill the holder even on a hit.
+#[test]
+fn a_discount_can_land_exactly_on_the_relative_bound() {
+    let stage = affinity(Some(SpillParams {
+        rel: Some(1.75),
+        ..SpillParams::default()
+    }));
+    let mut pool = running_pool(&[31, 16, 16, 16, 15, 15, 15]);
+    let report = pool[0].0.load.as_mut().expect("holder");
+    report.queued = 1;
+    report.waiting_uncached_tokens = 512;
+    assert_eq!(scores(&stage, &facts(64), &pool)[0], 0.0);
+    pool[0].1.overlap_blocks = 64;
+    assert_eq!(scores(&stage, &facts(64), &pool)[0], 1.0);
+}
+
+/// The configured f32 ratio is promoted before multiplication, as in
+/// Classic. Expiring a report with the same count must leave the gate alone.
+#[test]
+fn the_same_counts_spill_on_both_sides_of_expiry() {
+    let stage = affinity(Some(SpillParams {
+        rel: Some(1.8),
+        ..SpillParams::default()
+    }));
+    for counts in [&[18, 2][..], &[15, 5, 5]] {
+        let mut pool = running_pool(counts);
+        pool[0].1.overlap_blocks = 8;
+        for now_micros in [6_000_000, 6_000_001] {
+            let request = RequestFacts {
+                now_micros,
+                ..facts(16)
+            };
+            let expected = &[0.0, 0.5, 0.5][..counts.len()];
+            assert_eq!(scores(&stage, &request, &pool), expected, "{counts:?}");
+        }
+    }
+}
+
+/// A partial report supplies pressure only against the complete peer's
+/// baseline. Its four running requests and one short wait exceed the
+/// four-request margin even though the holder covers the queued tokens.
+#[cfg(feature = "in-process")]
+#[test]
+fn losing_one_rank_costs_the_holder_its_wait_discount() {
+    use std::time::{Duration, Instant};
+
+    use smg_worker::{
+        load::state::{one_rank_load, LoadSnapshot},
+        test_support::ready_worker,
+    };
+
+    use crate::engine::{DecisionClock, Live};
+
+    let clock = DecisionClock::new();
+    let first = Instant::now();
+    let mut report = one_rank_load(0, 0.1, 1000.0);
+    report.dp_rank_count = 2;
+    report.loads[0].sampled_at = Some(first);
+    let mut next = report.loads[0].clone();
+    next.dp_rank = 1;
+    next.sampled_at = Some(first + Duration::from_secs(1));
+    report.sampled_at = next.sampled_at;
+    next.num_running_reqs = 4;
+    next.num_waiting_reqs = 1;
+    next.num_waiting_uncached_tokens = 512;
+    report.loads.push(next);
+
+    let engine = built_in();
+    let stage = affinity(None);
+    let worker = ready_worker("http://example:8000", "model");
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![(worker.url().to_owned(), report)]);
+    let mut pool = [candidate(0, 0, 64), candidate(1, 0, 0)];
+    pool[1].0.load = Some(LoadRow::default());
+    for (elapsed, expected) in [
+        (6_000_000, 1.0),
+        (6_000_001, 0.0),
+        (7_000_000, 0.0),
+        (7_000_001, 1.0),
+    ] {
+        let now = first + Duration::from_micros(elapsed);
+        let live = Live::at(&engine, &clock, now, Some(&snapshot), None);
+        live.set_load_report(&mut pool[0].0, &worker);
+        pool[1].0.load_sampled_at_micros = live.now_micros();
+        let request = RequestFacts {
+            now_micros: live.now_micros(),
+            ..facts(64)
+        };
+        assert_eq!(scores(&stage, &request, &pool)[0], expected, "{elapsed}");
+    }
 }

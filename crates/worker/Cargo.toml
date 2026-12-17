@@ -46,6 +46,7 @@ runtime = [
     "dep:blake3",
     "dep:chrono",
     "dep:futures",
+    "dep:indexmap",
     "dep:kv-index",
     "dep:metrics",
     "dep:metrics-exporter-prometheus",
@@ -82,6 +83,7 @@ blake3 = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 dashmap = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
+indexmap = { version = "2", optional = true }
 kv-index = { workspace = true, optional = true }
 metrics = { version = "0.24.6", optional = true }
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false, optional = true }

@@ -1436,7 +1436,7 @@ fn a_second_decode_call_behind_one_that_took_no_decode_keeps_the_keys_first_pin(
 /// the view's boundaries. Between two prefills that hold a conversation's
 /// deepest head a turn goes to the one with the least expected wait,
 /// whatever overlap decay the settings name: beside a hash index they
-/// write none. The quick holder waits on 10,000 tokens at 100,000 a
+/// write none. The quick holder waits on 3,000 tokens at 30,000 a
 /// second, a tenth of a second. The slow one waits on 2,000 at 1,000 a
 /// second, two seconds: the shorter backlog, which a decay written into
 /// the stage would rank first.
@@ -1499,7 +1499,7 @@ async fn two_prefills_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_
         let reports: HashMap<_, _> = (0..3)
             .map(|at| {
                 let (queued, rate) = if at == quick {
-                    (10_000, 100_000.0)
+                    (3_000, 30_000.0)
                 } else if at == slow {
                     (2_000, 1_000.0)
                 } else {

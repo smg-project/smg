@@ -121,14 +121,26 @@ A standalone service follows the same rule for a worker that it discovered itsel
 | `temperature` | 0: off | The stage picks at random which match comes first, favoring the longest. |
 | `source` | `merged` | As in the table above. |
 | `accounting_ttl_ms` | 0: off | A sent prefix counts for its worker for this many milliseconds, before the worker reports it. |
-| `spill.rel` | 1.5 | The first spill bound: this multiple of the workers' mean of requests in flight. |
+| `spill.rel` | 1.5 | The multiplier for the mean request count. |
 | `spill.abs` | 64 requests | The cap of the second bound's margin, which is twice the mean's square root, rounded up, and 4 at the least. |
-| `spill.prefix_margin_tokens` | 0 | Raises a holder's margin to one request for every N tokens of its match, N being this setting, under the same cap; at 0 the match is not counted. |
+| `spill.prefix_margin_tokens` | 0 | Raises a holder's margin to one request for every N tokens of its match, N being this setting, under the same cap. Zero disables only this extra margin. |
 | `spill.uncached_credit` | `false` | With `true`, a send to a holder counts only its prompt's part outside the match, for `least-load`, the `sent.` terms of `least-cost` and `has-room`, and a stage its host [registers](extending.md#register-a-rust-stage). |
 
-A holder stops being preferred where its requests in flight pass both spill bounds: `spill.rel` times the mean, and the mean plus the margin.
-At a mean of 16 requests in flight both bounds are 24: 1.5 times 16, and 16 plus a margin of 8.
-Load then decides where the request goes.
+A holder yields when its request count exceeds both `spill.rel` times the mean and the mean plus the margin.
+At a mean of 16 requests, both bounds are 24.
+A count of 25 spills.
+
+The gateway counts running and waiting requests reported by each worker, plus growth in local requests since the sample.
+It uses at least the current local count.
+Only complete reports up to six seconds old (or the shorter `view.max_report_age_ms`) set the reported mean and minimum backlog.
+With missing reports, the gateway also compares local counts against the local mean.
+A partial report can still show that its worker is busy.
+
+A holder also yields when its queued work exceeds the minimum backlog by more than both 1,024 tokens and the matched prefix.
+A queue reported only in requests costs 1,024 tokens per request.
+The backlog includes local work the report has yet to count.
+When a complete queue fits within the matched prefix, the count comparison leaves those waiting requests out of both the holder's count and its contribution to the mean.
+Decode, misses and warm-up misses take no prefix discount.
 
 `spill.uncached_credit` changes no spill bound: it changes what a sent request adds to [the count of sent tokens](route-by-load.md#requests-sent-since-the-last-report).
 The part that it counts is never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.

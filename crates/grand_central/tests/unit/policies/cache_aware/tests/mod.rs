@@ -5,7 +5,7 @@ use crate::{
         decision::OverlapSource,
         framework::{Engine, Scratch},
         prefix_pass::tests::forget_prefix_pass,
-        view::{AffinityHolder, Cap, Constraints, Health, LoadRow, PoolFacts},
+        view::{mean_in_flight, AffinityHolder, Cap, Constraints, Health, LoadRow, PoolFacts},
     },
 };
 
@@ -583,6 +583,7 @@ fn named<'a>(holders: &'a [AffinityHolder], warming: &'a [u32], thin: bool) -> A
         warming,
         thin,
         mean_in_flight: None,
+        drawn_count: 0,
         tree: None,
         cap: Cap::Unsaid,
     }

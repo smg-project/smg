@@ -395,6 +395,10 @@ fn scorer_of(
     at: &At,
 ) -> Result<Box<dyn Scorer>, SpecError> {
     let max_age = from.reports.max_age_ms();
+    let mut gates = gates;
+    if let Some(limit) = max_age {
+        gates.spill_age_ms = gates.spill_age_ms.min(limit);
+    }
     Ok(match stage {
         ScoreStage::LeastLoad(p) => with_load_report_age_limit(
             LeastLoad::of_profile(

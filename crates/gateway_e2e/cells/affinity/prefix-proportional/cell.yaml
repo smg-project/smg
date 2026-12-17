@@ -33,13 +33,15 @@ script:
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106" }] }
   - until:
       metric: { name: smg_kv_event_blocks_total, labels: { worker: "${b}", op: stored }, min: 8 }
-  # Running count 2 on all three marks the reports for the engine barrier (3 - 6/192 = 2.96875)
-  # and keeps least-load exact: `a` 0.0, `b` 0.9, `c` 1.0.
-  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 8, num_waiting_uncached_tokens: 100000 } }
-  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 1, num_waiting_uncached_tokens: 10000 } }
+  # Twelve running requests mark the reports for the engine (3 - 12/192).
+  # Above `c`, `a` owes 6 * 1024 + 856 = 7000 tokens and `b` owes 700.
+  # Each queue fits in one mean prefill. The 7000-token span keeps `b`
+  # ahead even if every probe adds dispatch credit before the next report.
+  - state_load: { worker: a, load: { num_running_reqs: 8, num_waiting_reqs: 1, num_waiting_uncached_tokens: 856 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 1, num_waiting_uncached_tokens: 700 } }
   - state_load: { worker: c, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
-      report_read: { worker: a, running: 2, waiting: 8 }
+      report_read: { worker: a, running: 8, waiting: 1 }
   - until:
       report_read: { worker: b, running: 2, waiting: 1 }
   - until:
@@ -48,7 +50,7 @@ script:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: setup }
-        is: 2.96875
+        is: 2.9375
   # Equal weights: `a` 1.0 + 0.0 = 1.0, `c` 0.5 + 1.0 = 1.5;
   # `b` is 0.9 + 0.9 = 1.8 (> c) when proportional, 0.5 + 0.9 = 1.4 (< c) when flat.
   - send:

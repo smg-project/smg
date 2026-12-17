@@ -46,7 +46,7 @@ script:
               the day hour by hour, and say where the group should rest.
   # `a` queues now and `b` does not. The workers use 0.5 and 0.3 of their KV
   # caches: a spread of 0.2, under the limit, so affinity holds.
-  - state_load: { worker: a, load: { num_running_reqs: 5, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000, token_usage: 0.5 } }
+  - state_load: { worker: a, load: { num_running_reqs: 5, num_waiting_reqs: 4, num_waiting_uncached_tokens: 1024, token_usage: 0.5 } }
   - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0, token_usage: 0.3 } }
   - until:
       metric:
@@ -66,7 +66,7 @@ script:
           - &next { role: user, content: "Which rest stop has shelter if it rains?" }
   # A spread of 0.45 is past the limit: affinity yields to load. No
   # ceiling is written, so 0.75 alone would open no gate.
-  - state_load: { worker: a, load: { num_running_reqs: 7, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000, token_usage: 0.75 } }
+  - state_load: { worker: a, load: { num_running_reqs: 7, num_waiting_reqs: 4, num_waiting_uncached_tokens: 1024, token_usage: 0.75 } }
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio

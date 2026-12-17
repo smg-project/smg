@@ -145,9 +145,9 @@ A fraction's range includes its ends unless its line says otherwise.
 | `least-requests` | Requests in flight. | The lowest count. |
 | `fewest-sessions` | Each worker's count of active sessions. | The fewest keys with requests in flight. |
 | `session-affinity` | The request's pin from the host. | The pinned worker: it scores 1 and the others 0. |
-| `prefix-affinity` | The matched prefix depth and the request's size, with requests in flight and an optional gate on active KV usage. Under a temperature, the request's seed. | The deepest holders that meet its spill and pressure rules. Under a temperature, the holders of a match drawn by depth. |
+| `prefix-affinity` | The matched prefix depth and the request's size, with local and reported counts, queued work and an optional gate on active KV usage. Under a temperature, the request's seed. | The deepest holders that meet its spill and pressure rules. Under a temperature, the holders of a match drawn by depth. |
 | `kv-pressure` | Nothing of its own: its score is flat. | No worker. It sets the gate that `prefix-affinity` and `warmup-slice` read. |
-| `warmup-slice` | A worker's admission age, its cache's growth and size, the prefix depth and requests in flight. | Young or thin workers, for a share of the misses. Some single requests warm nobody: see [below](#warmup-slice). |
+| `warmup-slice` | A worker's admission age, its cache's growth and size, the prefix depth, local and reported counts and queued work. | Young or thin workers, for a share of the misses. Some single requests warm nobody: see [below](#warmup-slice). |
 | `bucket` | The prefill prompt's size and the tokens booked on each worker. | The owner of the prompt's size range, or a usable owner near it. |
 | `consistent-hash` | The routing key, or a prefix key where the stage sets one. | The key's owner on a ring, then its successors. |
 | `resident-work` | Reported resident context, requests, the host's counts and the sends no report shows yet. | The lowest total work. |
@@ -158,9 +158,11 @@ A fraction's range includes its ends unless its line says otherwise.
 
 ### A request that states a route's rule
 
-A host can state a rule with a request: which workers the request may be sent to.
+A host can specify which workers may receive a request.
+
 Six scorers compare a worker with the others they are handed.
-`prefix-affinity` and `warmup-slice` read the mean of the requests in flight at their spill gate, and `consistent-hash` for its bound where it sets `bounded_load`.
+`prefix-affinity` and `warmup-slice` compare request counts and queued work at their [spill gate](route-by-cache.md).
+`consistent-hash` reads the mean in flight when it sets `bounded_load`.
 `least-load`, `resident-work` and `least-cost` cost a worker with no report over the least cost among the workers that report.
 `least-cost` does so where its `unreported` says `over-least`, and it ties the workers within its `margin` of the least cost.
 
@@ -391,7 +393,7 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 - It favors a warming worker on a miss only while that worker is under the profile's spill gate.
 
-- The gate is the `spill.rel` and `spill.abs` of the profile's `prefix-affinity` entries: the defaults for a bare name.
+- The slice uses the queue rule and the `spill.rel` and `spill.abs` bounds of the profile's `prefix-affinity` entries, with their defaults for a bare name.
 
 - Beside a `warmup-slice` those entries write the same two limits, or the document is refused.
 

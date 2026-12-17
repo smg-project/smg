@@ -4315,6 +4315,7 @@ impl Table {
             warming: &buffers.warming,
             thin: self.ruled.thin,
             mean_in_flight: None,
+            drawn_count: 0,
             tree: None,
             cap: Cap::Unsaid,
         }

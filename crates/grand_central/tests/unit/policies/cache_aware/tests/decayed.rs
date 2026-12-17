@@ -72,17 +72,16 @@ fn a_backlog_divides_a_holders_match_and_the_highest_decayed_match_leads() {
     // At a decay of 0.1 the eight stand at 8 / 1.2, over the six.
     let tenth = decayed(0.1, None, None);
     assert_eq!(scores(&tenth, &request, &pool), [1.0, 0.5, 0.5]);
-    // The floor is the least backlog among the holders: one backlog on
-    // every holder decays nobody, whatever a row that holds nothing waits
-    // on.
+    // Equal backlogs decay nobody. Stay on the queue gate's boundary
+    // against the idle non-holder.
     let level = [
-        waiting(0, 0, 8, 4_096),
-        waiting(1, 0, 6, 4_096),
+        waiting(0, 0, 8, 1_024),
+        waiting(1, 0, 6, 1_024),
         waiting(2, 0, 0, 0),
     ];
     assert_eq!(scores(&half, &request, &level), [1.0, 0.5, 0.5]);
     // A lone holder is its own floor.
-    let lone = [waiting(0, 0, 8, u32::MAX), waiting(1, 0, 0, 0)];
+    let lone = [waiting(0, 0, 8, u32::MAX), candidate(1, 0, 0)];
     assert_eq!(
         scores(&decayed(8.0, None, None), &request, &lone),
         [1.0, 0.5]
@@ -164,6 +163,7 @@ fn with_no_backlog_to_tell_holders_apart_the_stage_scores_as_it_did() {
         let whole = named(&holders, &[], false);
         let drawn = AffinityRows {
             mean_in_flight: Some(mean_in_flight(&RequestFacts::default(), &rows, &order)),
+            drawn_count: order.len() as u16,
             ..whole
         };
         let gate = &gates[round as usize % gates.len()];
@@ -266,13 +266,13 @@ fn the_rows_a_trees_match_named_decay_from_one_standing() {
 }
 
 /// The stage under a decay reads each holder's report, and says so. The
-/// stage with none reads no report where no KV gate is configured.
+/// spill gate also needs reports when decay and the KV gate are off.
 #[test]
 fn a_stage_under_a_decay_declares_the_loads_it_reads() {
     assert!(decayed(0.5, None, None).needs().loads);
-    assert!(!decayed(0.0, None, None).needs().loads);
-    assert!(!affinity(None).needs().loads);
-    assert!(!tempered(1.0, None).needs().loads);
+    assert!(decayed(0.0, None, None).needs().loads);
+    assert!(affinity(None).needs().loads);
+    assert!(tempered(1.0, None).needs().loads);
 }
 
 /// A decay weighs every holder of the request, as the classic policy
@@ -408,10 +408,10 @@ fn proportional_decayed_runner_ups_stay_strictly_inside_open_unit_half_interval(
     // 3. Rounding near 0.5: extreme decay with positive standing must stay strictly above 0.5.
     let near_half = [
         waiting(0, 0, 10, 0),
-        waiting(1, 0, 10, 65_536),
+        waiting(1, 0, 10, 1_024),
         waiting(2, 0, 0, 0),
     ];
-    let scored_near_half = scores(&stage(1e6, None), &facts(16), &near_half);
+    let scored_near_half = scores(&stage(64e6, None), &facts(16), &near_half);
     assert_eq!(scored_near_half[0], 1.0);
     assert!(
         scored_near_half[1] > 0.5 && scored_near_half[1] < 1.0,

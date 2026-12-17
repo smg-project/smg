@@ -26,7 +26,7 @@ script:
   # Now `b` is the one worker not busy. `a` stands between `b` and `c`, so
   # its load scores above zero: with two workers a full match at weight one
   # would only tie least load's one.
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 1024 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
       report_read: { worker: a, running: 1, waiting: 4 }

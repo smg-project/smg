@@ -1,4 +1,4 @@
-shows: Under a binding of the cache_aware preset's scorers the later turns of a conversation return to the worker of its first turn though another worker is less loaded, and a new conversation leaves a filled worker. Another model's later turns follow load alone.
+shows: The cache_aware profile keeps each conversation on its first worker until that worker reports high concurrency. Another model follows load alone.
 
 workers:
   - name: a
@@ -64,14 +64,15 @@ script:
           - &beta-head { role: system, content: "You answer the questions of conversation beta ${n}." }
           - *question
 
-  # Now `c` is the one worker not busy, and the later turns return to
-  # their first turn's worker all the same: a holder under the spill gate
-  # ranks first, and the gate counts the requests in flight, which stay
-  # under one here.
-  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  # Both holders have work, but neither exceeds the spill margin.
+  # Least load alone would send the second turns to `c`.
+  - state_load: { worker: a, load: { num_running_reqs: 5 } }
+  - state_load: { worker: b, load: { num_running_reqs: 5 } }
   - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
-      gateway_reads: { worker: b, waiting: 4 }
+      gateway_reads: { worker: a, running: 5, waiting: 0 }
+  - until:
+      gateway_reads: { worker: b, running: 5, waiting: 0 }
   - until:
       gateway_reads: { worker: c, running: 0, waiting: 0 }
   - send:
@@ -92,6 +93,12 @@ script:
         model: llama-chat
         max_tokens: 1
         messages: [*beta-head, *question, *answer, *second]
+
+  # With no requests left in flight here and no queue, only the running
+  # count reported by `a` spills alpha to `c`. Beta stays on `b`.
+  - state_load: { worker: a, load: { num_running_reqs: 48 } }
+  - until:
+      report_read: { worker: a, running: 48, waiting: 0 }
   - send:
       as: alpha-third
       count: 3
@@ -164,16 +171,15 @@ script:
 expect:
   - answers: { of: alpha-first, status: 200, worker: { a: 3 } }
   - answers: { of: beta-first, status: 200, worker: { b: 3 } }
-  # Least load alone would send every later turn to `c`.
   - answers: { of: alpha-second, status: 200, worker: { a: 3 } }
   - answers: { of: beta-second, status: 200, worker: { b: 3 } }
-  - answers: { of: alpha-third, status: 200, worker: { a: 3 } }
+  - answers: { of: alpha-third, status: 200, worker: { c: 3 } }
   - answers: { of: beta-third, status: 200, worker: { b: 3 } }
   - answers: { of: gamma-first, status: 200, worker: { a: 0 } }
   - answers: { of: delta-first, status: 200, worker: { d: 3 } }
   # The `cache` profile would send them back to `d`.
   - answers: { of: delta-second, status: 200, worker: { e: 3 } }
-  - received: { a: 9, d: 3, e: 3 }
+  - received: { a: 6, d: 3, e: 3 }
   - metric:
       name: smg_worker_selection_total
       labels: { policy: cache }

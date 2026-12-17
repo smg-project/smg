@@ -9,6 +9,8 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::{document::spec::MAX_SAMPLE, policies::cache_aware::SpillPool};
+
 /// The number of one prefix stage, by which what its pass measured is told
 /// from another stage's: a profile may hold two. Only [`PrefixStageId::next`]
 /// makes one, so a stage is handed no other stage's number, and none is `0`,
@@ -30,58 +32,66 @@ impl PrefixStageId {
 /// What a pass of a prefix stage measured, kept for what the stage says of
 /// the pick made behind its decision ([`Scorer::said`]). A scorer's call is
 /// handed no scratch of its decision's, and the pick is made behind it, so
-/// the two numbers wait in a slot of the thread. That rests on a decision
+/// the measurements wait in a slot of the thread. That rests on a decision
 /// that runs on one thread from its priced pass to its end, which holds
 /// while the engine's decision never waits.
 ///
-/// The slot and this type are private to the module: beside this file, its
-/// cases alone name them. A stage reaches the slot by three calls
+/// A stage reaches the thread-local slot by three calls
 /// ([`keep_prefix_pass`], [`withdraw_prefix_pass`], [`take_prefix_pass`]). A
 /// pass keeps its numbers only where it prices the held prefix, and one that
 /// orders nothing under the fleet's KV gate withdraws them, so what the slot
 /// holds is of the stage's last pass.
 ///
 /// [`Scorer::said`]: crate::engine::framework::Scorer::said
-#[derive(Clone, Copy)]
-struct PrefixPass {
-    /// The stage whose pass it was, by its number ([`PrefixStageId`]): a
-    /// profile may hold two, and one's pass says nothing of the other's.
-    /// Zero is no stage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PrefixPass {
     stage: u32,
-    /// The deepest match of the pass's rows, in blocks.
-    deepest: u32,
-    /// The mean in flight the spill gate read.
-    mean_in_flight: f32,
+    pub(crate) deepest: u32,
+    pub(crate) pool: SpillPool,
+    drawn: [u32; MAX_SAMPLE as usize],
+    count: usize,
 }
 
 impl PrefixPass {
-    /// No pass: no stage's number, and a match no row holds.
-    const NONE: Self = Self {
-        stage: 0,
-        deepest: 0,
-        mean_in_flight: 0.0,
-    };
+    /// A worker outside the original sample never affected its mean.
+    pub(crate) fn sampled(&self, row: u32) -> bool {
+        self.count == 0 || self.drawn[..self.count].contains(&row)
+    }
 }
 
 thread_local! {
-    static LAST_PASS: std::cell::Cell<PrefixPass> = const { std::cell::Cell::new(PrefixPass::NONE) };
+    static LAST_PASS: std::cell::Cell<Option<PrefixPass>> = const { std::cell::Cell::new(None) };
 }
 
 /// Keeps what a pass of `stage` measured: the deepest match of its rows, in
-/// blocks, and the mean in flight its spill gate read. The first stage to
+/// blocks, and the baselines its spill gate read. The first stage to
 /// keep on a thread holds the slot until it withdraws its pass or its word
 /// is taken, and a later stage's pass says nothing of that one: no entry of
 /// the engine empties the slot between decisions now. A later pass of the
 /// same stage writes over its own numbers.
 #[inline]
-pub(crate) fn keep_prefix_pass(stage: PrefixStageId, deepest: u32, mean_in_flight: f32) {
-    let stands = LAST_PASS.get().stage;
-    if stands == 0 || stands == stage.0 {
-        LAST_PASS.set(PrefixPass {
+pub(crate) fn keep_prefix_pass(
+    stage: PrefixStageId,
+    deepest: u32,
+    pool: SpillPool,
+    rows: Option<&[u32]>,
+) {
+    if LAST_PASS.get().is_none_or(|pass| pass.stage == stage.0) {
+        let mut drawn = [0; MAX_SAMPLE as usize];
+        let rows = rows.unwrap_or_default();
+        if rows.len() > drawn.len() {
+            // A custom picker may exceed the document limit. Skip the optional explanation.
+            withdraw_prefix_pass(stage);
+            return;
+        }
+        drawn[..rows.len()].copy_from_slice(rows);
+        LAST_PASS.set(Some(PrefixPass {
             stage: stage.0,
             deepest,
-            mean_in_flight,
-        });
+            pool,
+            drawn,
+            count: rows.len(),
+        }));
     }
 }
 
@@ -89,17 +99,16 @@ pub(crate) fn keep_prefix_pass(stage: PrefixStageId, deepest: u32, mean_in_fligh
 /// nothing. What another stage's pass left stays.
 #[inline]
 pub(crate) fn withdraw_prefix_pass(stage: PrefixStageId) {
-    if LAST_PASS.get().stage == stage.0 {
-        LAST_PASS.set(PrefixPass::NONE);
+    if LAST_PASS.get().is_some_and(|pass| pass.stage == stage.0) {
+        LAST_PASS.set(None);
     }
 }
 
 /// Empties the slot, whichever stage wrote it, and returns the deepest match
-/// and the mean in flight where a pass of `stage` left them.
+/// and spill baselines where a pass of `stage` left them.
 #[inline]
-pub(crate) fn take_prefix_pass(stage: PrefixStageId) -> Option<(u32, f32)> {
-    let pass = LAST_PASS.replace(PrefixPass::NONE);
-    (pass.stage == stage.0).then_some((pass.deepest, pass.mean_in_flight))
+pub(crate) fn take_prefix_pass(stage: PrefixStageId) -> Option<PrefixPass> {
+    LAST_PASS.take().filter(|pass| pass.stage == stage.0)
 }
 
 #[cfg(test)]

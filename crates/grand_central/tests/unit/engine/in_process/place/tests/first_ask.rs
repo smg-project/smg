@@ -92,7 +92,7 @@ fn noting(issue: bool, healthy: bool) -> ((InProcess, Arc<TokenTree>), Releases)
 /// An engine under a host that lends its token tree, over workers that each
 /// report, and the engine's task: its decisions are said that every row
 /// holds a report, as a gateway's are. The worker at place `at` reports a
-/// wait of `at` seconds, so the load orders every two of them.
+/// wait of `at` times 64 milliseconds, so the load orders every two of them.
 struct Reporting {
     engine: &'static InProcess,
     list: Arc<[Arc<dyn Worker>]>,
@@ -109,7 +109,7 @@ impl Reporting {
         let reports: HashMap<_, _> = (0..workers)
             .map(|at| {
                 let url = format!("http://worker-{at}:8000");
-                (url, one_rank_load(1_000 * at as i32, 0.1, 1_000.0))
+                (url, one_rank_load(64 * at as i32, 0.1, 1_000.0))
             })
             .collect();
         let mut channel = None;

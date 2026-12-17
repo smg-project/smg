@@ -36,6 +36,7 @@ fn candidate_row() -> Candidate {
             max_running: 16,
         }),
         load_sampled_at_micros: 99,
+        spill: Default::default(),
         session_hit: true,
         session_in_flight: 19,
         pair_class: 20,

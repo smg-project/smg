@@ -123,6 +123,7 @@ fn with_no_temperature_the_stage_scores_as_it_did() {
         let whole = named(&holders, &[], false);
         let drawn = AffinityRows {
             mean_in_flight: Some(mean_in_flight(&RequestFacts::default(), &pool, &order)),
+            drawn_count: order.len() as u16,
             ..whole
         };
         let gate = &gates[round as usize % gates.len()];
@@ -223,10 +224,14 @@ fn the_match_drawn_turns_on_no_order_and_no_feed() {
         let held: Vec<u32> = (0..n)
             .map(|_| [0, 0, 1 + draw.below(16) as u32][draw.below(3)])
             .collect();
-        let pool: Vec<Held> = (0u32..)
+        let mut pool: Vec<Held> = (0u32..)
             .zip(&held)
             .map(|(row, &blocks)| candidate(row, draw.below(40) as u32, blocks))
             .collect();
+        // This synthetic draw supplies the full pool's mean through the
+        // public f32 field. Make it exact so both feeds use the same mean.
+        let total: u32 = pool.iter().map(|(row, _)| row.in_flight).sum();
+        pool[0].0.in_flight += (n - total % n) % n;
         let (rows, column) = (rows(&pool), column(&pool));
         let holders: Vec<AffinityHolder> = (0u32..)
             .zip(&held)

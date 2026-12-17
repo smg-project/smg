@@ -9,6 +9,9 @@
 
 use std::sync::atomic::AtomicU64;
 
+#[cfg(feature = "in-process")]
+use smg_worker::load::state::SPILL_REPORT_MAX_AGE;
+
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
 
@@ -593,6 +596,8 @@ pub struct AffinityRows<'a> {
     /// leaves `None`, which reads as the mean of the rows a stage is
     /// handed, and a debug build asserts that it did.
     pub mean_in_flight: Option<f32>,
+    /// The original draw, before named holders and warming rows joined.
+    pub(crate) drawn_count: u16,
     /// The match the holders were named from, where a tree or a placement
     /// map a host lends named them ([`TreeMatch`]): every holder holds
     /// that match. `None` from any other naming, whose holders say what
@@ -826,8 +831,67 @@ impl AffinityHolder {
     }
 }
 
+/// Use the worker's cache-aware age limit when linked to its runtime.
+#[cfg(feature = "in-process")]
+pub(crate) const SPILL_MAX_AGE_MS: u64 = SPILL_REPORT_MAX_AGE.as_millis() as u64;
+#[cfg(not(feature = "in-process"))]
+pub(crate) const SPILL_MAX_AGE_MS: u64 = 6_000;
+
+#[cfg(feature = "in-process")]
+/// Which counts the spill gate can use. Only mixed samples need to
+/// revisit the worker snapshot when their oldest rank expires.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SpillSource {
+    #[default]
+    LoadRow,
+    PartialRow,
+    /// A cached row with staggered ranks, projected before scoring.
+    History,
+    HistoryRow,
+    PartialHistoryRow,
+    Unavailable,
+    Complete,
+    Partial,
+    FreshSubset,
+}
+
+/// Ordinary DP reports use the load row directly. Only rollups, fresh
+/// subsets and counts the row cannot represent need separate totals.
+/// These fit in the candidate's 21 spare bytes.
+/// Read these fields by value. Queued work can exceed the load row's u32
+/// even when every individual rank reports an ordinary signed count.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, packed)]
+pub(crate) struct SpillSample {
+    pub(crate) local: u32,
+    #[cfg(feature = "in-process")]
+    pub(crate) source: SpillSource,
+    #[cfg(feature = "in-process")]
+    pub(crate) running: u32,
+    #[cfg(feature = "in-process")]
+    pub(crate) waiting: u32,
+    #[cfg(feature = "in-process")]
+    pub(crate) tokens: u64,
+}
+
+impl Default for SpillSample {
+    fn default() -> Self {
+        Self {
+            local: u32::MAX,
+            #[cfg(feature = "in-process")]
+            source: SpillSource::LoadRow,
+            #[cfg(feature = "in-process")]
+            running: 0,
+            #[cfg(feature = "in-process")]
+            waiting: 0,
+            #[cfg(feature = "in-process")]
+            tokens: 0,
+        }
+    }
+}
+
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 107 bytes, and the row is
+/// what every decision reads. The row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -901,6 +965,9 @@ pub struct Candidate {
     /// dispatch a row has folded leaves with the newest of its fold.
     /// In-process only; the wire carries the row's age.
     pub load_sampled_at_micros: u64,
+    /// Host-only evidence for cache-aware spill. A retained report remains
+    /// available for expected wait without contributing to spill pressure.
+    pub(crate) spill: SpillSample,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,

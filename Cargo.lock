@@ -7861,6 +7861,7 @@ dependencies = [
  "dashmap",
  "futures",
  "http",
+ "indexmap 2.15.0",
  "kv-index",
  "metrics",
  "metrics-exporter-prometheus",
