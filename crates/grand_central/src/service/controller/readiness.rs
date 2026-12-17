@@ -162,8 +162,7 @@ impl Readiness {
     /// first, into `out` (cleared first), as [`Log::read`] answers them.
     /// They are the membership and status writes the replica's store
     /// journaled, in the order written. The log's own marks stand among
-    /// them ([`Event::Term`](crate::service::replication::Event::Term),
-    /// [`Event::Generation`](crate::service::replication::Event::Generation)).
+    /// them for term starts, policy generations and rate-limit samples.
     ///
     /// A call reads at most `at_most` and never more than [`Log::BATCH`],
     /// all under one term. So a short batch is not the head. A host reads

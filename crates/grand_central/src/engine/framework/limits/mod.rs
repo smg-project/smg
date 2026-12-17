@@ -95,6 +95,8 @@ use crate::{
 };
 
 mod charged;
+#[cfg(feature = "controller")]
+pub(crate) mod spending;
 
 pub(crate) use charged::{true_up, untrued, Charged, EndCounts, Held};
 
@@ -776,15 +778,13 @@ impl<const N: usize> Judged<N> {
 #[repr(align(128))]
 struct Shard<const N: usize>(Mutex<Counted<N>>);
 
-/// What one shard holds under its lock: its tenants' counters, the answers
-/// of the requests judged there, the new tenants that passed there
-/// uncounted past the table's bound, and the tokens that its tenants' ends
-/// told, by kind ([`Told`]).
+/// A shard inherits the refund restriction separately from its local count.
 #[derive(Debug)]
 struct Counted<const N: usize> {
     counters: FxHashMap<u64, Counter<N>>,
     judged: Judged<N>,
     past_bound: u64,
+    inherited: bool,
     told: Told,
 }
 
@@ -794,6 +794,7 @@ impl<const N: usize> Default for Counted<N> {
             counters: FxHashMap::default(),
             judged: Judged::default(),
             past_bound: 0,
+            inherited: false,
             told: Told::default(),
         }
     }
@@ -829,12 +830,13 @@ struct Tenants<const N: usize> {
 }
 
 impl<const N: usize> Tenants<N> {
-    /// The shard of `tenant`, by the bits of its fingerprint above its low
-    /// word: a fingerprint is mixed over all its bits, and the shard's own
-    /// map buckets a key by other bits than these.
+    /// The same high bits name a shard in a replicated refund mask.
+    fn index(tenant: u64) -> usize {
+        (tenant >> 32) as usize & (SHARDS - 1)
+    }
+
     fn shard(&self, tenant: u64) -> &Shard<N> {
-        // A power of two of shards, so the mask names one of them.
-        &self.shards[(tenant >> 32) as usize & (SHARDS - 1)]
+        &self.shards[Self::index(tenant)]
     }
 
     /// Judges one request of `tenant` with `tokens` tokens at `now` under
@@ -951,15 +953,14 @@ impl<const N: usize> Tenants<N> {
     /// say whether the table counted its request. So a shard that has
     /// passed a tenant uncounted gives such a word nothing back: the
     /// tenant's counter there may be another request's, made since. The
-    /// shard's count of those passes never falls, so the rule stands there
-    /// for as long as the limit keeps its counters. A debt is taken as
-    /// ever ([`TakingAlone`]), and a shard that has counted every tenant
-    /// settles both ways.
+    /// rule also covers passes on the preceding leader. A debt is taken
+    /// as ever ([`TakingAlone`]).
     fn true_up(&self, tenant: u64, budget: &Budget, end: impl End, now: u64, again: bool) {
         let mut shard = self.shard(tenant).0.lock();
         let Counted {
             counters,
             past_bound,
+            inherited,
             told,
             ..
         } = &mut *shard;
@@ -967,7 +968,7 @@ impl<const N: usize> Tenants<N> {
         if N == EVERY {
             tell(told, end);
         }
-        if again && *past_bound != 0 {
+        if again && (*past_bound != 0 || *inherited) {
             self.settle_taking(counters, tenant, budget, end, now);
         } else {
             self.settle_end(counters, tenant, budget, end, now);
@@ -1039,11 +1040,10 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// The upkeep's pass at `now`: drops every counter that has filled
-    /// again under `budget`, one shard's lock at a time, and gives the
-    /// places back. A shard that falls to a quarter of its slots gives the
-    /// rest of them back too, so a limit's table follows the tenants it
-    /// counts down as well as up.
+    /// Drop refilled counters one shard at a time. Return places under its
+    /// lock so a concurrent install cannot replace `held` before the debit.
+    /// A shard down to a quarter of its slots releases spare capacity so
+    /// the table shrinks as tenants leave.
     fn sweep(&self, budget: &Budget, now: u64) {
         for shard in &self.shards {
             let mut shard = shard.0.lock();
@@ -1054,7 +1054,6 @@ impl<const N: usize> Tenants<N> {
             if dropped != 0 && counters.len().saturating_mul(4) <= counters.capacity() {
                 counters.shrink_to_fit();
             }
-            drop(shard);
             if dropped != 0 {
                 self.held.fetch_sub(dropped, Relaxed);
             }
@@ -1772,8 +1771,8 @@ impl Limit {
     /// length of the engine's own pass over its limits, at the most.
     pub(crate) fn settle(&self, now: u64) {
         match self.state.get().map(|state| &state.counters) {
-            Some(Slot::Plain(counters)) => Self::settle_in(counters, &self.budget, now),
-            Some(Slot::ByKind(counters)) => Self::settle_in(counters, &self.budget, now),
+            Some(Slot::Plain(counters)) => self.settle_in(counters, now),
+            Some(Slot::ByKind(counters)) => self.settle_in(counters, now),
             None => {}
         }
     }
@@ -1819,12 +1818,11 @@ impl Limit {
         });
     }
 
-    /// Settles `counters`, the limit's own, at `now` under `budget`
-    /// ([`Self::settle`]).
-    fn settle_in<const N: usize>(counters: &Counters<N>, budget: &Budget, now: u64) {
+    /// The same budget settles both live counters and an incoming copy.
+    fn settle_in<const N: usize>(&self, counters: &Counters<N>, now: u64) {
         match counters {
-            Counters::Admission(counter) => counter.lock().0.refill(budget, now),
-            Counters::Tenants(tenants) => tenants.sweep(budget, now),
+            Counters::Admission(counter) => counter.lock().0.refill(&self.budget, now),
+            Counters::Tenants(tenants) => tenants.sweep(&self.budget, now),
         }
     }
 
