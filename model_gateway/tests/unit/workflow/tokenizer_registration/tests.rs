@@ -139,6 +139,7 @@ fn test_tokenizer_config_request_serialization() {
         cache_config: None,
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -174,6 +175,7 @@ fn test_tokenizer_config_request_fail_on_duplicate_true() {
         cache_config: None,
         fail_on_duplicate: true,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -197,6 +199,7 @@ fn test_tokenizer_config_request_with_cache() {
         }),
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -406,6 +409,7 @@ async fn load(app_context: &Arc<AppContext>, id: &str, name: &str, source: &str,
         cache_config: None,
         fail_on_duplicate: false,
         for_worker,
+        inferred_from_model_id: false,
     };
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),
@@ -505,7 +509,33 @@ fn request(name: &str, source: &std::path::Path) -> TokenizerConfigRequest {
         cache_config: None,
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
     }
+}
+
+/// An inferred worker model ID that looks like an OpenAI model (`org/gpt-4o`) must not silently
+/// succeed via the built-in tiktoken name heuristic when no worker bundle or checkpoint exists.
+#[tokio::test]
+async fn inferred_openai_named_model_without_worker_bundle_does_not_load_builtin_tiktoken() {
+    let home = tempfile::tempdir().unwrap();
+    let refused = smg_worker::test_support::RefusedAddress::reserve();
+    let endpoint = format!("http://{}", refused.addr());
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let app_context = app_context(WorkerRegistry::new());
+    let mut req = request("org/gpt-4o", std::path::Path::new("org/gpt-4o"));
+    req.for_worker = true;
+    req.inferred_from_model_id = true;
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(req, Arc::clone(&app_context)),
+    );
+    let result = LoadTokenizerStep.execute(&mut context).await;
+    assert!(
+        result.is_err(),
+        "inferred OpenAI-style model id must fail when neither worker bundle nor Hub checkpoint is available"
+    );
+    assert!(!app_context.tokenizer_registry.contains("org/gpt-4o"));
 }
 
 /// The registration step run for `request`; the entry it left.

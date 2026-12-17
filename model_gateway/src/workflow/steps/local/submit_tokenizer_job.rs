@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
-use smg_worker::{identity::basic::ConnectionMode, workflow::WorkerKind, UNKNOWN_MODEL_ID};
+use smg_worker::{
+    identity::basic::ConnectionMode, registry::worker_model_ids, workflow::WorkerKind,
+    UNKNOWN_MODEL_ID,
+};
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -54,23 +57,33 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
             }
         };
 
-        let chat_template = context
-            .data
-            .config
-            .models
-            .primary()
-            .and_then(|m| m.chat_template.clone())
-            .or_else(|| app_context.router_config.chat_template.clone());
-
         for worker in workers {
-            submit_tokenizer_job(
-                app_context,
-                job_queue,
-                worker.model_id(),
-                labels,
-                chat_template.clone(),
-            )
-            .await;
+            let spec = &worker.metadata().spec;
+            for model_id in worker_model_ids(worker) {
+                let config_card = context.data.config.models.find(&model_id);
+                let worker_card = spec.models.find(&model_id);
+                let card_tokenizer_path = config_card
+                    .and_then(|m| m.tokenizer_path.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        worker_card
+                            .and_then(|m| m.tokenizer_path.as_deref())
+                            .filter(|s| !s.is_empty())
+                    });
+                let chat_template = config_card
+                    .and_then(|m| m.chat_template.clone())
+                    .or_else(|| worker_card.and_then(|m| m.chat_template.clone()))
+                    .or_else(|| app_context.router_config.chat_template.clone());
+                submit_tokenizer_job(
+                    app_context,
+                    job_queue,
+                    &model_id,
+                    card_tokenizer_path,
+                    labels,
+                    chat_template,
+                )
+                .await;
+            }
         }
 
         Ok(StepResult::Success)
@@ -86,16 +99,18 @@ pub(crate) async fn submit_tokenizer_job(
     app_context: &AppContext,
     job_queue: &JobQueue,
     model_id: &str,
+    card_tokenizer_path: Option<&str>,
     labels: &HashMap<String, String>,
     chat_template: Option<String>,
 ) {
-    let tokenizer_path: String = if let Some(source) = tokenizer_source(
+    let resolved = if let Some(resolved) = tokenizer_source(
         model_id,
+        card_tokenizer_path,
         labels,
         app_context.router_config.tokenizer_path.as_deref(),
         app_context.router_config.model_path.as_deref(),
     ) {
-        source.to_string()
+        resolved
     } else {
         // The queue counts accepted loads per model. Only replace the retry hint with a
         // missing source error when the model has neither a tokenizer nor a load in flight.
@@ -104,7 +119,7 @@ pub(crate) async fn submit_tokenizer_job(
                 .tokenizer_load_failures
                 .record(model_id, TokenizerLoadFailure::NoSource);
         warn!(
-            "No tokenizer source for model {} (checked the worker's tokenizer_path, model_path and model_id labels, the router config, and the worker's model id){}",
+            "No tokenizer source for model {} (checked the model card's tokenizer_path, the worker's tokenizer_path, model_path and model_id labels, the router config, and the worker's model id){}",
             model_id,
             if recorded {
                 "; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
@@ -115,6 +130,7 @@ pub(crate) async fn submit_tokenizer_job(
         return;
     };
 
+    let tokenizer_path = resolved.source.to_string();
     info!(
         "Submitting tokenizer registration job for model {} from {}",
         model_id, tokenizer_path
@@ -128,6 +144,7 @@ pub(crate) async fn submit_tokenizer_job(
         cache_config: app_context.router_config.tokenizer_cache.to_option(),
         fail_on_duplicate: false,
         for_worker: true,
+        inferred_from_model_id: resolved.inferred_from_model_id,
     };
 
     if let Err(e) = job_queue
@@ -147,26 +164,48 @@ pub(crate) async fn submit_tokenizer_job(
     }
 }
 
-/// Some workers name their model only by `model_id` (in labels or `spec.models`). Use it after
-/// the worker's path labels and the router's `--tokenizer-path` and `--model-path`, ignoring
-/// empty values and `UNKNOWN_MODEL_ID`. If loading that ID fails, the gateway may fetch a gRPC
-/// worker's bundle. For ZMQ, the gateway must be able to load the fallback ID itself as a path
-/// or Hub ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedTokenizerSource<'a> {
+    source: &'a str,
+    inferred_from_model_id: bool,
+}
+
+/// Resolve a worker model's tokenizer source: explicit paths first (`ModelCard.tokenizer_path`,
+/// worker `tokenizer_path`/`model_path` labels, router `--tokenizer-path`/`--model-path`), then
+/// inferred model IDs (`labels["model_id"]` and the worker's canonical `model_id`), ignoring
+/// empty values and `UNKNOWN_MODEL_ID`. Inferred IDs ask a gRPC worker's `GetTokenizer` bundle
+/// before local/Hub loading and skip the built-in OpenAI name heuristic.
 fn tokenizer_source<'a>(
     model_id: &'a str,
+    card_tokenizer_path: Option<&'a str>,
     labels: &'a HashMap<String, String>,
     router_tokenizer_path: Option<&'a str>,
     router_model_path: Option<&'a str>,
-) -> Option<&'a str> {
+) -> Option<ResolvedTokenizerSource<'a>> {
     let usable = |path: &&str| !path.is_empty();
+    let known = |id: &&str| !id.is_empty() && *id != UNKNOWN_MODEL_ID;
     let label = |key: &str| labels.get(key).map(String::as_str).filter(usable);
-    let named = (!model_id.is_empty() && model_id != UNKNOWN_MODEL_ID).then_some(model_id);
-    label("tokenizer_path")
+
+    if let Some(source) = card_tokenizer_path
+        .filter(usable)
+        .or_else(|| label("tokenizer_path"))
         .or_else(|| label("model_path"))
         .or_else(|| router_tokenizer_path.filter(usable))
         .or_else(|| router_model_path.filter(usable))
-        .or_else(|| label("model_id"))
-        .or(named)
+    {
+        return Some(ResolvedTokenizerSource {
+            source,
+            inferred_from_model_id: false,
+        });
+    }
+
+    label("model_id")
+        .filter(known)
+        .or_else(|| Some(model_id).filter(known))
+        .map(|source| ResolvedTokenizerSource {
+            source,
+            inferred_from_model_id: true,
+        })
 }
 
 #[cfg(test)]

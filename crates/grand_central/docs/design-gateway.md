@@ -784,8 +784,9 @@ It polls no worker's load, so `GET /loads` and its alias `GET /get_loads` answer
 Its `/readiness` is not ready before the follower has taken the controller's first list whole.
 From then readiness is the registry's answer, also while the controller is away.
 Under a pushed spec that follows the count of gateways it also waits for its controller's first count ([Under a controller](admission.md#under-a-controller)).
-A gRPC worker of the list gets its model's tokenizer as a mesh peer's worker does.
-The task on the registry's events submits the load, from the row's labels or the gateway's own tokenizer path.
+A gRPC worker of the list gets each advertised model's tokenizer as a mesh peer's worker does.
+The task on the registry's events loads from the card or row path labels, else the gateway's `--tokenizer-path` or `--model-path`.
+Without those, it uses the `model_id` label or advertised model id, fetching over `GetTokenizer` before trying a local path or Hub checkpoint.
 The gateway opens no cache-event stream to such a worker: a registration's steps open one, and the list does not.
 Under `cache_aware` the engine then reads only the prefixes this gateway sent it.
 

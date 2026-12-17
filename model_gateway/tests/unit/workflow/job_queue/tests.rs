@@ -54,6 +54,7 @@ async fn a_tokenizer_job_notes_its_load_when_it_is_accepted() {
             cache_config: None,
             fail_on_duplicate: false,
             for_worker: false,
+            inferred_from_model_id: false,
         }),
     };
 

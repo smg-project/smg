@@ -273,12 +273,10 @@ impl ModelReadiness {
         {
             Some("no_compatible_epd_pipeline")
         } else if !router_config.disable_tokenizer_autoload
-            && !workers
+            && workers
                 .iter()
-                .filter(|worker| {
-                    worker.is_healthy() && worker.connection_mode().uses_grpc_pipeline()
-                })
-                .all(|worker| tokenizer_registered(worker.model_id()))
+                .any(|worker| worker.is_healthy() && worker.connection_mode().uses_grpc_pipeline())
+            && !tokenizer_registered(&model)
         {
             Some("tokenizer_not_ready")
         } else {
@@ -527,7 +525,14 @@ impl ProbeState {
             || healthy_workers
                 .iter()
                 .filter(|w| w.connection_mode().uses_grpc_pipeline())
-                .all(|w| tokenizer_registered(w.model_id()));
+                .all(|w| {
+                    let cards = w.metadata().spec.models.all();
+                    if cards.is_empty() {
+                        tokenizer_registered(w.model_id())
+                    } else {
+                        cards.iter().all(|card| tokenizer_registered(&card.id))
+                    }
+                });
 
         // Under worker-side media placement, a model whose workers report a
         // vision encoder and none of which processes media references refuses

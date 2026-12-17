@@ -2,7 +2,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use async_trait::async_trait;
 use llm_tokenizer::{registry::TokenizerEntry, LoadOutcome};
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, registry::worker_model_ids};
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -11,10 +11,9 @@ use crate::{
     workflow::data::{require_app_context, WorkerRemovalWorkflowData},
 };
 
-/// Registration autoloads tokenizers only for the gRPC pipeline, under primary model IDs.
-/// After registry removal, check the primary ID even for HTTP workers. Either kind of worker
-/// can be the last to serve a model. A worker that merely lists it can keep its entry alive
-/// but removing that worker alone doesn't trigger a check for it.
+/// Registration autoloads tokenizers only for the gRPC pipeline, under each advertised
+/// canonical model ID. After registry removal, check every advertised model ID even for HTTP
+/// workers: either kind of worker can be the last to serve a model.
 /// Release unserved models' worker-loaded tokenizers and multimodal configs so they don't
 /// accumulate. Startup and operator entries stay. A later registration can reload a tokenizer.
 pub struct ReleaseTokenizerStep;
@@ -62,24 +61,25 @@ impl ReleaseTokenizerStep {
         let mut asked: HashSet<String> = HashSet::new();
         let mut candidates = Vec::new();
         for worker in removed {
-            let model_id = worker.model_id().to_string();
-            if !asked.insert(model_id.clone())
-                || app_context.worker_registry.contains_model(&model_id)
-            {
-                continue;
+            for model_id in worker_model_ids(worker) {
+                if !asked.insert(model_id.clone())
+                    || app_context.worker_registry.contains_model(&model_id)
+                {
+                    continue;
+                }
+                let Some(entry) = app_context.tokenizer_registry.get_by_name(&model_id) else {
+                    continue;
+                };
+                if !app_context.worker_loaded_tokenizers.contains(&entry.id) {
+                    debug!(
+                        model = %model_id,
+                        tokenizer_id = %entry.id,
+                        "Tokenizer of a model no worker serves kept: no worker's registration loaded it"
+                    );
+                    continue;
+                }
+                candidates.push((model_id, entry.id));
             }
-            let Some(entry) = app_context.tokenizer_registry.get_by_name(&model_id) else {
-                continue;
-            };
-            if !app_context.worker_loaded_tokenizers.contains(&entry.id) {
-                debug!(
-                    model = %model_id,
-                    tokenizer_id = %entry.id,
-                    "Tokenizer of a model no worker serves kept: no worker's registration loaded it"
-                );
-                continue;
-            }
-            candidates.push((model_id, entry.id));
         }
         candidates
     }

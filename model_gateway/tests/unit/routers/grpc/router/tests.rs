@@ -564,12 +564,12 @@ fn tokenizer_step_input(
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// A served model whose worker registered without a tokenizer path (and
-/// none in the router configuration) gets no tokenizer from the autoload,
-/// ever: its requests are answered a 503 of its own code without a
-/// `Retry-After`, not the not-ready 503 of a load in flight.
+/// A served model whose fallback tokenizer load fails (here because workflow
+/// engines are unset) records `Failed`: its requests are answered 503
+/// `tokenizer_load_failed` without a `Retry-After`, not the not-ready 503 of a
+/// load in flight.
 #[tokio::test]
-async fn count_tokens_answers_load_failed_without_retry_after_for_a_worker_without_a_tokenizer_path(
+async fn count_tokens_answers_load_failed_without_retry_after_for_a_worker_whose_tokenizer_load_failed(
 ) {
     let ctx = grpc_ctx(regular_routing_mode()).await;
     ctx.worker_job_queue
@@ -718,10 +718,10 @@ async fn a_tokenizer_registered_after_a_failed_load_clears_the_failure() {
 }
 
 /// Two registrations of one model: while worker A's tokenizer load is in
-/// flight (held here on the registry's per-name lock), worker B
-/// registering without a path does not turn the model's answer into a
-/// final failure; the model stays not ready with its retry hint, and
-/// answers once A's load ends.
+/// flight (held here on the registry's per-name lock), worker B registering
+/// without path labels submits a fallback load that waits on the same per-name
+/// lock without turning the model's answer into a final failure; the model
+/// stays not ready with its retry hint, and answers once A's load ends.
 #[tokio::test]
 async fn a_registration_without_a_path_defers_to_the_models_load_in_flight() {
     let (ctx, worker, router, tenant_meta) = router_with_a_job_queue().await;

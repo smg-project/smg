@@ -418,6 +418,56 @@ fn grpc_workers_gate_readiness_on_tokenizer_registration() {
     assert!(state.readiness().tokenizers_ready);
 }
 
+#[tokio::test]
+async fn multi_model_grpc_worker_requires_every_advertised_model_tokenizer() {
+    let state = probe_state();
+    let registry = WorkerRegistry::new();
+    let router_config = regular_config();
+
+    let multi: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://multi:9000")
+            .models(vec![ModelCard::new("m1"), ModelCard::new("m2")])
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    registry.register(multi).unwrap();
+
+    // Only m1 has a tokenizer: gateway and m2 must stay not ready.
+    state.recompute_with(
+        &registry,
+        &router_config,
+        |model_id| model_id == "m1",
+        MmProcessingMode::Auto,
+    );
+    assert!(
+        !state.readiness().tokenizers_ready,
+        "tokenizers_ready must be false while secondary model m2 lacks a tokenizer"
+    );
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = json_of(response).await;
+    assert_eq!(
+        body["models"],
+        json!([
+            {"model": "m1", "ready": true, "healthy_workers": 1, "total_workers": 1},
+            {"model": "m2", "ready": false, "reason": "tokenizer_not_ready",
+             "healthy_workers": 1, "total_workers": 1},
+        ])
+    );
+
+    // Both m1 and m2 have tokenizers: ready.
+    state.recompute_with(
+        &registry,
+        &router_config,
+        |model_id| model_id == "m1" || model_id == "m2",
+        MmProcessingMode::Auto,
+    );
+    assert!(state.readiness().tokenizers_ready);
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
+}
+
 /// ZMQ workers ride the same gRPC pipeline and the same fire-and-forget
 /// tokenizer autoload, and their wire is token-only, so they must gate
 /// readiness exactly like gRPC workers.
