@@ -99,7 +99,7 @@ impl RouterConfig {
     }
 
     /// `document` with the priority scheduler's caps in its `tenants`, so the spec cuts a request's
-    /// priority where the scheduler cuts its class. `"*"` takes
+    /// priority where the scheduler cuts its class, with the scheduler on or off. `"*"` takes
     /// `priority_scheduler_default_max_class` (by [`Class::band`]) unless it is `default` (0, the
     /// number of a spec with no cap). Each tenant of the scheduler's file takes its own class,
     /// unless no request of this gateway resolves to it. A supplied spec takes none.
@@ -249,7 +249,7 @@ impl RouterConfig {
     /// force and the validator's refusal of a document.
     ///
     /// A supplied document is never dropped in silence: beside one the answer is yes under a
-    /// provider's mode too, and the start then refuses the document by the mode's name
+    /// provider's mode alone too, and the start then refuses the document by the mode's name
     /// ([`Self::policy_document_in_force`]). So a yes may still end in a refused start.
     pub(crate) fn engine_decides(&self) -> bool {
         self.grand_central
@@ -588,7 +588,7 @@ impl RouterConfig {
         };
         // The caps the maker read once, as the start's own document takes them: a label rebuilds
         // the spec and lifts no tenant's cap. Where the settings could not be read the start's
-        // document took no cap and said so, and so does this one.
+        // document took no cap and said so; this one takes none either.
         let mut document = Self::capped_with(document, caps);
         document.generation = generation;
         let spec = self
@@ -1264,8 +1264,9 @@ mod tests {
         );
     }
 
-    /// A supplied document's overload thresholds off their default are refused by name; at their
-    /// defaults they say the document of a gateway that sets none, so the supplied one is in force.
+    /// Beside a supplied document, the gateway's own overload thresholds off their default are
+    /// refused by name, as the document states its own limits; at their defaults they say the
+    /// document of a gateway that sets none, so the supplied one is in force.
     #[test]
     fn an_overload_threshold_off_its_default_beside_a_document_is_refused() {
         let given = preset("round_robin");
