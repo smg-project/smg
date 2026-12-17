@@ -1,33 +1,20 @@
-//! Socket addresses for the ZMQ topology: the data plane SMG binds (`ipc://`
-//! for a same-host engine, `tcp://` for one on another host), the `tcp://`
-//! handshake the engine dials, and the owner-only socket directory the
-//! `ipc://` sockets live in.
+//! ZMQ handshake and data addresses, IPC directory checks and stale socket cleanup.
 
 use std::path::Path;
 
-/// Loopback host for the same-host ZMQ transport (TCP handshake and local
-/// binds). Shared with the worker-side socket derivation.
+/// Worker-side socket derivation shares this host for local binds and TCP handshakes.
 pub(crate) const ZMQ_LOOPBACK_HOST: &str = "127.0.0.1";
 
-/// Derive a deterministic TCP handshake port from the ipc data-plane path.
-///
-/// vLLM's headless engine dials a *TCP* handshake (`--data-parallel-address` +
-/// `--data-parallel-rpc-port`); making the port a pure function of the worker
-/// URL lets the operator compute the same `--data-parallel-rpc-port` without a
-/// side channel. FNV-1a keeps it stable across processes and builds. Mapped
-/// into 20000..=29999 to avoid well-known and typical ephemeral ranges.
-///
-/// `_zmq_handshake_port` in `bindings/python/src/smg/serve.py` mirrors this
-/// function — keep them in sync.
+/// Keep FNV-1a and the test vectors in sync with `_zmq_handshake_port` in
+/// `bindings/python/src/smg/serve.py`. Operators can derive vLLM's headless
+/// `--data-parallel-rpc-port` from the IPC path across builds and processes.
+/// Ports 20000..=29999 avoid well-known ports and Linux's default ephemeral range.
 pub(crate) fn derive_handshake_port(path: &str) -> u16 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in path.as_bytes() {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    // Map into 20000..=29999: below the Linux default ephemeral range
-    // (`net.ipv4.ip_local_port_range` = 32768..60999) so an outbound socket
-    // can't already hold the port. `hash % 10000` always fits u16.
     20000 + (hash % 10000) as u16
 }
 
@@ -36,51 +23,27 @@ pub(crate) fn derive_handshake_port(path: &str) -> u16 {
 pub enum Handshake<'a> {
     /// The loopback `tcp://` address derived from the worker's `ipc://` base.
     Derived,
-    /// A registered worker's `zmq_handshake_address` override: `tcp://` only,
-    /// since the engine dials a TCP handshake and can reach nothing else.
+    /// On an IPC base, a registered worker's `zmq_handshake_address` must use TCP.
     Tcp(&'a str),
-    /// A servicer's own engine link: `tcp://`, or an `ipc://` socket for a
-    /// loopback engine (the test harness binds one per test instead of a
-    /// probed port two tests can share).
+    /// A servicer may also use IPC for a local engine. One socket per test avoids port races.
     TcpOrIpc(&'a str),
 }
 
 impl<'a> Handshake<'a> {
-    /// A registered worker's handshake: its override, or the derived address.
     pub fn registered(handshake_override: Option<&'a str>) -> Self {
         handshake_override.map_or(Self::Derived, Self::Tcp)
     }
 }
 
-/// Derive the ZMQ socket addresses for a worker from its base URL.
+/// Return `(handshake, input, output)`. SMG binds the sockets and sends data addresses in INIT.
+/// For TCP handshakes, engines dial `--data-parallel-address` and `--data-parallel-rpc-port`.
 ///
-/// A `tcp://<host>:<port>` base serves engines on other hosts: the gateway
-/// binds its handshake at that address itself and its input/output sockets
-/// on ephemeral ports of the same host, which the INIT hands the engines, so
-/// the host must be one they can reach (not a wildcard). The engines dial
-/// `--data-parallel-address <host> --data-parallel-rpc-port <port>`. These
-/// sockets carry no authentication: such a worker belongs on a trusted
-/// network. The rest of this describes the same-host `ipc://` base.
-///
-/// Mirrors vLLM's headless topology: the **handshake is TCP** (the engine dials
-/// it, so it matches `vllm serve --headless --data-parallel-rpc-port`), while
-/// the **data plane is `ipc://`** for the same-host fast path (SMG chooses these
-/// and hands them to the engine during the handshake INIT). The operator gives a
-/// single `ipc://<path>` base; SMG binds the ipc input/output at
-/// `<path>-in.sock` / `-out.sock` and derives the TCP handshake port from the
-/// path. A `WorkerSpec.zmq_handshake_address` override replaces the derived
-/// handshake address verbatim (it must be `tcp://`), for engines that dial a
-/// fixed, pre-agreed address — e.g. TokenSpeed's default dial target is
-/// `tcp://127.0.0.1:30500` (its `--data-parallel-address`/
-/// `--data-parallel-rpc-port` defaults, outside the derived 20000..=29999
-/// band), so setting the override to that value pairs a bare
-/// `ts serve --headless` with a manually registered worker. A servicer's own
-/// link may name an `ipc://` handshake instead ([`Handshake::TcpOrIpc`]): its
-/// engine is on the same host, and the test harness binds one socket per test.
-/// Returns `(handshake, input, output)`.
-///
-/// [`zmq_handshake_address`] exposes just the handshake half, for the
-/// registration-time validation of that address.
+/// - A remote `tcp://<host>:<port>` base is the handshake and takes no override.
+///   Data sockets use ephemeral ports on the same host. Engines must resolve and reach it,
+///   so wildcards are invalid. Use a trusted network because these sockets lack authentication.
+/// - A local `ipc://<path>` base gives `<path>-in.sock` and `<path>-out.sock`.
+///   [`Handshake`] overrides replace only the derived handshake, verbatim. TokenSpeed's
+///   headless default, `tcp://127.0.0.1:30500`, lies outside the derived port range.
 pub(crate) fn zmq_socket_addresses(
     base_url: &str,
     handshake: Handshake<'_>,
@@ -116,8 +79,7 @@ pub(crate) fn zmq_socket_addresses(
             address.to_string()
         }
     };
-    // The override is what the engines dial: a userinfo has no meaning there
-    // either, and would otherwise be bound as written.
+    // TCP userinfo has no meaning to the engine and would be bound verbatim.
     if handshake
         .strip_prefix("tcp://")
         .is_some_and(|authority| authority.contains('@'))
@@ -132,9 +94,7 @@ pub(crate) fn zmq_socket_addresses(
     Ok((handshake, input, output))
 }
 
-/// [`zmq_socket_addresses`] for a `tcp://<host>:<port>` base (`authority` is
-/// what follows the scheme): the handshake at the base itself, the data plane
-/// on ephemeral ports of its host.
+/// Pass the portion of the TCP base after `tcp://` as `authority`.
 fn tcp_socket_addresses(
     base_url: &str,
     authority: &str,
@@ -147,8 +107,7 @@ fn tcp_socket_addresses(
             masked(base_url)
         ));
     }
-    // The URL is what the sockets bind: a userinfo (`user:secret@`) has no
-    // meaning there, and the one with a colon would read as the host below.
+    // Userinfo could be mistaken for part of the host or bound verbatim.
     if authority.contains('@') {
         return Err(format!(
             "ZMQ worker URL must be tcp://<host>:<port> without userinfo, got '{}'",
@@ -158,8 +117,7 @@ fn tcp_socket_addresses(
     let (host, _port) = authority
         .rsplit_once(':')
         .filter(|(host, port)| {
-            // An IPv6 literal rides in brackets: a bare one cannot be told
-            // apart from its port, since the split is at the last colon.
+            // Bare IPv6 makes the final colon ambiguous.
             let bracketed = host.starts_with('[') && host.ends_with(']');
             !host.is_empty()
                 && (bracketed || !host.contains(':'))
@@ -187,14 +145,10 @@ fn tcp_socket_addresses(
     Ok((base_url.to_string(), data_plane.clone(), data_plane))
 }
 
-/// A worker URL as a refusal may show it: its userinfo, when it has one,
-/// masked whole (`tcp://***@host:port`), since the text reaches the start-up
-/// log and the add-worker route's answer, and a userinfo may be a secret.
+/// Mask all userinfo in refusals. Secrets could reach startup logs and add-worker responses.
 fn masked(url: &str) -> String {
-    // The first `://` is the scheme separator only when what precedes it is
-    // made of scheme characters alone (letters, digits, `+`, `-`, `.`): a
-    // schemeless string may carry `://` later, in its path or inside its
-    // userinfo, and that one must not move the split past the userinfo.
+    // A schemeless URL may contain `://` in its path or userinfo.
+    // Only a scheme prefix may move the split past the start of the string.
     let (prefix, authority) = match url.split_once("://") {
         Some((scheme, rest))
             if !scheme.is_empty()
@@ -213,12 +167,8 @@ fn masked(url: &str) -> String {
     }
 }
 
-/// The TCP handshake address a ZMQ worker will bind.
-///
-/// Carries `zmq_socket_addresses`'s error verbatim rather than flattening it
-/// to "no address": an unusable `ipc://` base or a non-`tcp://` override is a
-/// misconfiguration registration must reject, not a value to skip past and
-/// rediscover at every later connect attempt.
+/// Return the registered worker's TCP handshake address. Registration must reject
+/// misconfiguration before repeated connection attempts, so propagate errors verbatim.
 pub fn zmq_handshake_address(
     base_url: &str,
     handshake_override: Option<&str>,
@@ -227,25 +177,18 @@ pub fn zmq_handshake_address(
         .map(|(handshake, _, _)| handshake)
 }
 
-/// Create the parent directory for a worker's `ipc://` sockets. Kept off the
-/// address computation (which is pure) and async so it doesn't block a runtime
-/// thread.
-///
-/// The ipc:// data-plane sockets SMG binds here carry no authentication, so the
-/// directory must be owner-controlled: when this call creates it, it is created
-/// 0700 (mode applied at mkdir time — no chmod window); when it already exists,
-/// its permissions are left untouched (never chmod a shared dir like `/tmp`)
-/// and it is rejected unless it is a real directory owned by the current user.
+/// Keep address derivation pure and use async I/O to avoid blocking a runtime thread.
+/// Unauthenticated IPC sockets require a real parent directory. On Unix, check ownership
+/// against the effective user and request mode 0700 at creation to avoid a chmod window.
+/// Leave existing permissions alone because the directory may be shared.
 pub(crate) async fn ensure_ipc_socket_dir(base_url: &str) -> Result<(), String> {
-    // A `tcp://` worker binds no socket files.
     let Some(path) = base_url.strip_prefix("ipc://") else {
         return Ok(());
     };
     let Some(parent) = Path::new(path).parent() else {
         return Ok(());
     };
-    // symlink_metadata: a symlinked parent must not redirect the checks (or the
-    // sockets) into a directory we did not verify.
+    // A symlinked parent could redirect the sockets to an unverified directory.
     let meta = match tokio::fs::symlink_metadata(parent).await {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -285,30 +228,20 @@ pub(crate) async fn ensure_ipc_socket_dir(base_url: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// One connect to the socket file at `path`, closed at once: `Ok` when a
-/// listener answers, `ConnectionRefused` when none is behind the file. The
-/// connect never waits: on Linux a listener whose backlog is full fails it
-/// with `WouldBlock`; macOS and the BSDs refuse it, so there a live listener
-/// whose backlog is full reads as gone.
+/// Try one nonblocking connect and close on success. A socket without a listener
+/// returns `ConnectionRefused`. A full backlog returns `WouldBlock` on Linux
+/// but can also cause refusal on macOS and the BSDs.
 #[cfg(unix)]
 pub async fn knock_ipc_socket(path: &Path) -> std::io::Result<()> {
     tokio::net::UnixStream::connect(path).await.map(drop)
 }
 
-/// Whether the bind sequence sweeps the socket file at this handshake
-/// address before it binds: an `ipc://` socket of this user's own, in a
-/// directory this user owns, that refuses a connect. Such a file is the
-/// leftover of a process of this user that died without cleanup. A socket
-/// that answers has a live listener (nothing keeps a handshake address to
-/// one process): it is never removed, and it fails the bind as in use. The
-/// data sockets' directory is created or refused before their sweep; a
-/// handshake's is of the caller's choosing and may be shared, so the
-/// socket's own owner is read too: a file of another owner is never removed
-/// either. Nor is a leftover in a directory of another owner, a leftover at
-/// an address with no directory part (no directory is read for it), or
-/// anything at the path that is not a socket. Linux alone sweeps: elsewhere
-/// a refusal may come from a live listener whose backlog is full (see
-/// [`knock_ipc_socket`]), so no file counts as a leftover there.
+/// Only Linux sweeps stale IPC handshakes before binding (see [`knock_ipc_socket`]).
+/// The data directory is checked earlier. The caller chooses the handshake directory
+/// and may share it, so require a directory component and verify that the effective
+/// user owns both directory and socket. Neither may be a symlink.
+/// Only `ConnectionRefused` qualifies. Another process may be listening on the same
+/// address, in which case leave the socket in place so the bind fails as in use.
 #[cfg(target_os = "linux")]
 pub async fn is_leftover_handshake_socket(address: &str) -> bool {
     let uid = rustix::process::geteuid().as_raw();
@@ -320,8 +253,7 @@ pub fn is_leftover_handshake_socket(_address: &str) -> std::future::Ready<bool> 
     std::future::ready(false)
 }
 
-/// The two owners are one user outside the tests, which cannot make a file
-/// of another owner and read each clause as a user who is not the owner.
+/// Separate IDs let unprivileged tests exercise each ownership check independently.
 #[cfg(target_os = "linux")]
 async fn leftover_handshake_socket_of(address: &str, dir_owner: u32, socket_owner: u32) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -331,25 +263,20 @@ async fn leftover_handshake_socket_of(address: &str, dir_owner: u32, socket_owne
     let Some(dir) = path.parent() else {
         return false;
     };
-    // symlink_metadata: neither a symlinked directory nor a symlink at the
-    // path may point the sweep at a file this check did not read.
     let own = tokio::fs::symlink_metadata(dir)
         .await
         .is_ok_and(|dir| dir.is_dir() && dir.uid() == dir_owner)
         && tokio::fs::symlink_metadata(path)
             .await
             .is_ok_and(|file| file.file_type().is_socket() && file.uid() == socket_owner);
-    // Only a refusal says no listener is behind the file: an answer, and a
-    // connect that fails any other way, leave it alone.
     own && knock_ipc_socket(path)
         .await
         .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
-/// Remove a stale ipc socket file left by a previous gateway process, if any.
-/// Only ever unlinks sockets (never a regular file at the path), inside the
-/// owner-verified socket dir. A socket that disappears between the stat and
-/// the unlink counts as removed: the step's job is a free path, and it is.
+/// For IPC, verify directory ownership and staleness before calling. Refuse non-sockets.
+/// A retry may race a previous bind's teardown or another sweep. If the socket
+/// vanishes between stat and unlink, the path is already free.
 #[cfg(unix)]
 pub(crate) async fn unlink_stale_socket(address: &str) -> Result<(), String> {
     let Some(path) = address.strip_prefix("ipc://") else {
@@ -368,9 +295,6 @@ pub(crate) async fn unlink_stale_socket(address: &str) -> Result<(), String> {
             tracing::info!("Removing stale ipc socket {path} from a previous gateway run");
             match tokio::fs::remove_file(path).await {
                 Ok(()) => Ok(()),
-                // Gone between the stat and the unlink (a previous bind's
-                // teardown task, or a sweep beside this one, took it): the
-                // path is free, which is all the bind needs.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(format!("failed to remove stale ipc socket {path}: {e}")),
             }
@@ -400,14 +324,11 @@ mod tests {
 
         let listener = UnixListener::bind(&path).unwrap();
         assert!(!leftover(&address, uid, uid).await, "a listener answers");
-        // A dropped listener leaves the socket file behind, as a process
-        // that died without cleanup does.
+        // Dropping the listener simulates a process that died without cleanup.
         drop(listener);
         assert!(leftover(&address, uid, uid).await);
         assert!(is_leftover_handshake_socket(&address).await);
 
-        // No test can make a file of another owner without privileges, so
-        // each owner clause is read as a user who is not the owner.
         let other = uid.wrapping_add(1);
         assert!(
             !leftover(&address, uid, other).await,
@@ -446,29 +367,20 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("stale.sock");
-        // A bound-then-dropped listener leaves the socket file behind, exactly
-        // like a dead gateway does.
         drop(UnixListener::bind(&sock_path).unwrap());
         assert!(sock_path.exists());
         let addr = format!("ipc://{}", sock_path.display());
         unlink_stale_socket(&addr).await.unwrap();
         assert!(!sock_path.exists(), "stale socket must be removed");
 
-        // Missing file: fine.
         unlink_stale_socket(&addr).await.unwrap();
 
-        // A regular file at the path is not ours to delete.
         std::fs::write(&sock_path, b"not a socket").unwrap();
         let err = unlink_stale_socket(&addr).await.unwrap_err();
         assert!(err.contains("not a socket"), "{err}");
         assert!(sock_path.exists(), "regular file must survive");
     }
 
-    /// The step's job is a free path, so a socket that vanishes between the
-    /// stat and the unlink counts as removed. A previous bind's teardown
-    /// unlinks its socket files on their own tasks, and a connect retry sweeps
-    /// the same paths while those tasks may still be running: the sweep used
-    /// to fail the whole connect with NotFound although the path was free.
     #[cfg(unix)]
     #[tokio::test]
     async fn unlink_stale_socket_counts_a_socket_that_vanishes_under_it_as_removed() {
@@ -486,17 +398,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("vanishing.sock");
         let addr = format!("ipc://{}", sock_path.display());
-        // A thread creates and unlinks the socket as fast as it can, so the
-        // helper's stat keeps finding a socket that its unlink then misses.
+        // Churn the socket to race the helper's stat and unlink.
         let stop = Arc::new(AtomicBool::new(false));
         let cycles = Arc::new(AtomicU32::new(0));
         let churn = std::thread::spawn({
             let (path, stop, cycles) = (sock_path.clone(), Arc::clone(&stop), Arc::clone(&cycles));
             move || {
                 while !stop.load(Ordering::Relaxed) {
-                    // Only this thread creates the file, and it is unlinked
-                    // (here or by the helper) before the next bind, so the
-                    // bind never finds the path taken.
+                    // Only this thread binds. It or the helper unlinks before the next bind.
                     drop(UnixListener::bind(&path).expect("bind the churned socket"));
                     let _ = std::fs::remove_file(&path);
                     cycles.fetch_add(1, Ordering::Relaxed);
@@ -532,12 +441,8 @@ mod tests {
 
     #[test]
     fn derive_handshake_port_matches_pinned_vectors() {
-        // Fixed vectors shared with `_zmq_handshake_port` in
-        // bindings/python/src/smg/serve.py — a change on either side breaks the
-        // engine/router port agreement, so these must stay in sync.
         assert_eq!(derive_handshake_port("/tmp/smg-zmq/ts0.ipc"), 25152);
         assert_eq!(derive_handshake_port("/tmp/smg-zmq/engine-31000"), 22714);
-        // Range invariant: every path maps into 20000..=29999.
         for p in ["", "a", "/x/y/z.ipc", "very/long/path/with/segments.sock"] {
             let port = derive_handshake_port(p);
             assert!(
@@ -558,8 +463,6 @@ mod tests {
 
     #[test]
     fn a_servicers_handshake_may_be_ipc_and_nothing_else_beyond_tcp() {
-        // The servicer's own link binds an ipc:// socket for a loopback engine
-        // (one per test); any other scheme is still a misconfiguration.
         let (handshake, input, _) = zmq_socket_addresses(
             "ipc:///tmp/smg-zmq/ts0.ipc",
             Handshake::TcpOrIpc("ipc:///tmp/t/handshake"),
@@ -577,9 +480,6 @@ mod tests {
 
     #[test]
     fn zmq_socket_addresses_reject_non_tcp_override() {
-        // The engine dials a TCP handshake; a non-tcp override on a registered
-        // worker is a config error and must fail loudly rather than bind
-        // something no engine can reach.
         let err = zmq_socket_addresses(
             "ipc:///tmp/smg-zmq/ts0.ipc",
             Handshake::Tcp("ipc:///tmp/hs.sock"),
@@ -598,8 +498,6 @@ mod tests {
 
     #[test]
     fn zmq_socket_addresses_honor_handshake_override() {
-        // TokenSpeed's default dial target — outside the derived band; the
-        // override must be bound verbatim while the data plane stays derived.
         let (handshake, input, output) = zmq_socket_addresses(
             "ipc:///tmp/smg-zmq/ts0.ipc",
             Handshake::Tcp("tcp://127.0.0.1:30500"),
@@ -610,8 +508,6 @@ mod tests {
         assert_eq!(output, "ipc:///tmp/smg-zmq/ts0.ipc-out.sock");
     }
 
-    /// A `tcp://` worker binds its handshake at its own address and its data
-    /// plane on ephemeral ports of the same host, for engines on other hosts.
     #[test]
     fn a_tcp_worker_binds_its_handshake_at_its_url_and_its_data_plane_beside_it() {
         let (handshake, input, output) =
@@ -628,8 +524,6 @@ mod tests {
         );
     }
 
-    /// A `tcp://` worker named by hostname keeps the name on its data plane:
-    /// the engines resolve it as they resolved the handshake address.
     #[test]
     fn a_tcp_worker_named_by_hostname_keeps_the_name_on_its_data_plane() {
         let (handshake, input, output) =
@@ -639,10 +533,6 @@ mod tests {
         assert_eq!(output, "tcp://node0:0");
     }
 
-    /// The INIT hands the engines the bound addresses, so a wildcard host (no
-    /// engine can dial it), a missing port, a bare IPv6 host without brackets
-    /// (it cannot be told apart from its port), and a second handshake address
-    /// are each refused.
     #[test]
     fn a_tcp_worker_refuses_a_wildcard_host_a_missing_port_and_an_override() {
         for url in ["tcp://*:31000", "tcp://0.0.0.0:31000", "tcp://[::]:31000"] {
@@ -665,11 +555,6 @@ mod tests {
         assert!(err.contains("takes no separate handshake address"), "{err}");
     }
 
-    /// A `tcp://` URL with userinfo is refused whatever the userinfo's shape
-    /// (one with a colon would otherwise read as the host, one without would
-    /// be bound raw), so is a `tcp://` handshake override with one, and no
-    /// refusal writes a userinfo as written: the address is shown with it
-    /// masked, in every refusal text.
     #[test]
     fn a_tcp_worker_url_with_userinfo_is_refused_and_never_shown_raw() {
         for url in [
@@ -710,10 +595,6 @@ mod tests {
         assert!(err.contains("without userinfo"), "{err}");
     }
 
-    /// A schemeless override that carries `://` later in the string (in its
-    /// path, or inside its userinfo) is still masked at its userinfo: the
-    /// later separator does not move the split, so the refusal never writes
-    /// the secret.
     #[test]
     fn a_schemeless_override_with_a_later_separator_is_masked() {
         assert_eq!(masked("user:secret@host/x://y"), "***@host/x://y");
@@ -728,8 +609,6 @@ mod tests {
         assert!(!err.contains("secret"), "{err}");
     }
 
-    /// A `://` inside a `tcp://` URL's path leaves the mask at the userinfo,
-    /// and the URL is refused for the userinfo with the secret masked.
     #[test]
     fn a_separator_inside_the_path_does_not_move_the_mask() {
         assert_eq!(
