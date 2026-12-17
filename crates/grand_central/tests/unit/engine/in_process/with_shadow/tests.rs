@@ -1345,6 +1345,7 @@ fn a_shadow_runs_beside_the_rows_a_requests_host_named() {
         warming: &[],
         thin: false,
         mean_in_flight: None,
+        drawn_idle_peer: false,
         tree: Some(TreeMatch::head(matched, 256)),
         cap: Cap::Unsaid,
     };

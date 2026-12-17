@@ -62,7 +62,34 @@ pub(crate) fn sampled_row(
     let complete = report.lists_every_rank() && counted == report.loads.len();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
+    let mut queue_complete = complete
+        && !report.dp_rank_count_unverified
+        && usize::try_from(report.dp_rank_count).ok() == Some(counted);
+    // Ordinary rows can be reordered. An ordered listing can prove uniqueness
+    // at any rank number; unordered listings outside the bitset stay unknown.
+    let (mut queue_ranks, mut last_rank) = (0u64, -1);
+    let (mut queue_ordered, mut queue_distinct) = (true, true);
     for rank in report.current_ranks() {
+        if queue_complete {
+            let id = rank.dp_rank;
+            queue_complete = id >= 0
+                && rank.worker.is_none()
+                && !rank.is_placeholder
+                && rank.num_running_reqs >= 0
+                && rank.num_waiting_reqs >= 0
+                && rank.num_waiting_uncached_tokens >= 0
+                // Zero work with a nonempty queue can mean an omitted metric.
+                && (rank.num_waiting_uncached_tokens > 0 || rank.num_waiting_reqs == 0);
+            queue_ordered &= last_rank < id;
+            last_rank = id;
+            if (0..64).contains(&id) {
+                let bit = 1u64 << id;
+                queue_distinct &= queue_ranks & bit == 0;
+                queue_ranks |= bit;
+            } else {
+                queue_distinct = false;
+            }
+        }
         let own = rank.sampled_at.unwrap_or(sampled_at);
         oldest = Some(own.min(oldest.unwrap_or(own)));
         running += i64::from(rank.num_running_reqs);
@@ -94,6 +121,7 @@ pub(crate) fn sampled_row(
     let row = LoadRow {
         running: narrow(running),
         queued: narrow(queued),
+        queue_complete: queue_complete && (queue_ordered || queue_distinct),
         waiting_uncached_tokens: narrow(uncached),
         kv_usage_permille: permille(kv_usage / ranks),
         active_kv_permille: permille(active_kv / ranks),

@@ -2498,8 +2498,9 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-    ) -> f32 {
-        join_named(facts, named, candidates, keep, &mut self.kept)
+        cutoff: LoadReportCutoff,
+    ) -> (f32, bool) {
+        join_named(facts, named, candidates, keep, &mut self.kept, cutoff)
     }
 
     /// [`Self::join_named`] for a host that may ask to be asked again
@@ -2511,8 +2512,9 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-    ) -> Option<f32> {
-        join_or_none(facts, named, candidates, keep, &mut self.kept)
+        cutoff: LoadReportCutoff,
+    ) -> Option<(f32, bool)> {
+        join_or_none(facts, named, candidates, keep, &mut self.kept, cutoff)
     }
 
     /// The rows kept that `keep` keeps, by their numbers: the others leave.
@@ -5682,21 +5684,49 @@ fn draws_first(profile: &Profile) -> bool {
 /// Returns the mean in flight of the rows drawn, which the spill gate reads
 /// in place of the mean of the rows handed. A named row past the pool names
 /// no candidate and is passed over.
+/// Local-count mean and presence of a verified idle peer, over the same already drawn rows.
+#[inline(always)]
+fn drawn_spill_load(
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    kept: &[u32],
+    cutoff: LoadReportCutoff,
+    has_holders: bool,
+) -> (f32, bool) {
+    if !has_holders {
+        return (mean_in_flight(facts, candidates, kept), false);
+    }
+    let mut sum = 0u64;
+    let mut idle = false;
+    for &i in kept {
+        let row = &candidates[i as usize];
+        let local = facts.in_flight(row);
+        sum += u64::from(local);
+        idle |= !idle
+            && local == 0
+            && cutoff
+                .load(row)
+                .is_some_and(crate::engine::view::LoadRow::queue_idle);
+    }
+    (sum as f32 / kept.len().max(1) as f32, idle)
+}
+
 fn join_named(
     facts: &RequestFacts<'_>,
     named: &AffinityRows<'_>,
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-) -> f32 {
-    let mean = mean_in_flight(facts, candidates, kept);
+    cutoff: LoadReportCutoff,
+) -> (f32, bool) {
+    let loads = drawn_spill_load(facts, candidates, kept, cutoff, !named.holders.is_empty());
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
         if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
             kept.push(row);
         }
     }
-    mean
+    loads
 }
 
 /// [`join_named`] for a host that may ask to be asked again
@@ -5715,8 +5745,9 @@ fn join_or_none(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-) -> Option<f32> {
-    let mean = mean_in_flight(facts, candidates, kept);
+    cutoff: LoadReportCutoff,
+) -> Option<(f32, bool)> {
+    let loads = drawn_spill_load(facts, candidates, kept, cutoff, !named.holders.is_empty());
     let drawn = kept.len();
     for holder in named.holders {
         let row = holder.row;
@@ -5732,7 +5763,7 @@ fn join_or_none(
             kept.push(row);
         }
     }
-    Some(mean)
+    Some(loads)
 }
 
 /// Whether a row of `kept` is a holder `named` names: the draw itself kept
@@ -5826,18 +5857,20 @@ fn order_joined<const AGAIN: bool>(
     keep: &mut dyn FnMut(&Candidate) -> bool,
     buf: &mut Buffers,
     out: &mut Targets,
+    cutoff: LoadReportCutoff,
 ) {
-    let mean = if AGAIN {
-        let Some(mean) = buf.join_or_none(after, &named, candidates, keep) else {
+    let (mean, drawn_idle_peer) = if AGAIN {
+        let Some(loads) = buf.join_or_none(after, &named, candidates, keep, cutoff) else {
             return;
         };
-        mean
+        loads
     } else {
-        buf.join_named(after, &named, candidates, keep)
+        buf.join_named(after, &named, candidates, keep, cutoff)
     };
     let joined = RequestFacts {
         named: Some(AffinityRows {
             mean_in_flight: Some(mean),
+            drawn_idle_peer,
             ..named
         }),
         ..*after
@@ -5966,6 +5999,11 @@ fn run_drawn(
                     &mut keep,
                     buf,
                     &mut targets,
+                    engine
+                        .max_report_age_ms
+                        .map_or(LoadReportCutoff::ANY_AGE, |ms| {
+                            LoadReportCutoff::new(after.now_micros, ms)
+                        }),
                 );
             }
             _ => {
@@ -6643,7 +6681,20 @@ fn run_drawn_written<const AGAIN: bool>(
                     }
                 }
                 let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
-                order_joined::<AGAIN>(profile, after, named, rows, &mut keep, buf, &mut targets);
+                order_joined::<AGAIN>(
+                    profile,
+                    after,
+                    named,
+                    rows,
+                    &mut keep,
+                    buf,
+                    &mut targets,
+                    engine
+                        .max_report_age_ms
+                        .map_or(LoadReportCutoff::ANY_AGE, |ms| {
+                            LoadReportCutoff::new(after.now_micros, ms)
+                        }),
+                );
             }
             // No row named joins this picker's draw, so no filter is asked
             // about a holder here: a host that asks to be asked again is

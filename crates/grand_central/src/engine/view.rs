@@ -348,6 +348,8 @@ pub struct LoadRow {
     pub running: u32,
     /// Requests queued on the engine.
     pub queued: u32,
+    /// Whether these queue values cover every serving rank (host-only).
+    pub(crate) queue_complete: bool,
     /// Token-work of the queue, when the engine reports it (`0` when it
     /// reports a depth alone).
     pub waiting_uncached_tokens: u32,
@@ -378,6 +380,19 @@ pub struct LoadRow {
 }
 
 impl LoadRow {
+    /// Backend queue work only where the report covers the worker, not where a partial
+    /// report merely happened to contain an idle rank.
+    pub(crate) fn complete_queue_tokens(&self) -> Option<u32> {
+        self.queue_complete.then_some(self.waiting_uncached_tokens)
+    }
+
+    pub(crate) fn queue_idle(&self) -> bool {
+        self.queue_complete
+            && self.running == 0
+            && self.queued == 0
+            && self.waiting_uncached_tokens == 0
+    }
+
     /// KV-cache usage as a ratio, `0.0` to `1.0`.
     pub fn kv_usage(&self) -> f32 {
         f32::from(self.kv_usage_permille) / 1000.0
@@ -593,6 +608,8 @@ pub struct AffinityRows<'a> {
     /// leaves `None`, which reads as the mean of the rows a stage is
     /// handed, and a debug build asserts that it did.
     pub mean_in_flight: Option<f32>,
+    /// Whether the same draw contained a verified idle peer before named rows joined.
+    pub(crate) drawn_idle_peer: bool,
     /// The match the holders were named from, where a tree or a placement
     /// map a host lends named them ([`TreeMatch`]): every holder holds
     /// that match. `None` from any other naming, whose holders say what

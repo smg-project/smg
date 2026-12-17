@@ -83,6 +83,7 @@ impl State {
 /// work. Throughput is tokens per second, with zero meaning unknown.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Report {
+    dp_rank_count: Option<i32>,
     running: u32,
     queued: u32,
     resident_tokens: Option<u32>,
@@ -258,7 +259,7 @@ fn ids(prompt: &[[u32; 2]]) -> Vec<u32> {
 fn wire(report: Report) -> WorkerLoadResponse {
     let count = |n: u32| i32::try_from(n).expect("a recorded count fits the wire's field");
     WorkerLoadResponse {
-        dp_rank_count: 1,
+        dp_rank_count: report.dp_rank_count.unwrap_or(1),
         loads: vec![SchedulerLoadSnapshot {
             num_running_reqs: count(report.running),
             num_waiting_reqs: count(report.queued),
@@ -1262,5 +1263,113 @@ fn a_request_placed_nowhere_fails_its_row() {
         }
         Replayed::Ran(outcome) => panic!("the draws were counted: {outcome:?}"),
         Replayed::Refused(why) => panic!("{why}"),
+    }
+}
+
+#[test]
+fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
+    let idle = Report {
+        dp_rank_count: None,
+        running: 0,
+        queued: 0,
+        resident_tokens: None,
+        waiting_tokens: 0,
+        throughput: 0,
+        kv_usage_permille: 100,
+    };
+    // One queued request cannot trip the count gate. Its uncached work can.
+    let short_queue = Report { queued: 1, ..idle };
+    let long_queue = Report {
+        waiting_tokens: 8 * 1024,
+        ..short_queue
+    };
+    let unmeasured_queue = Report {
+        queued: 100,
+        ..idle
+    };
+    let queue_free_but_running = Report { running: 1, ..idle };
+    let partial_idle = Report {
+        dp_rank_count: Some(2),
+        ..idle
+    };
+    let prompt = vec![[1000, 64]];
+    for (case, reports, expected) in [
+        ("healthy hit", [Some(idle), Some(idle)], 0usize),
+        ("missing reports", [None, None], 0),
+        (
+            "same queue depth, little work",
+            [Some(short_queue), Some(idle)],
+            0,
+        ),
+        (
+            "partial peer is not an idle baseline",
+            [Some(long_queue), Some(partial_idle)],
+            0,
+        ),
+        (
+            "depth without known uncached work",
+            [Some(unmeasured_queue), Some(idle)],
+            0,
+        ),
+        (
+            "existing local-count decision",
+            [Some(long_queue), Some(idle)],
+            0,
+        ),
+        (
+            "queue-free peer still running",
+            [Some(long_queue), Some(queue_free_but_running)],
+            0,
+        ),
+        ("external queue", [Some(long_queue), Some(idle)], 1),
+    ] {
+        let pick = |tried| Step::Pick {
+            prompt: prompt.clone(),
+            tried,
+        };
+        let mut row = Row {
+            name: case.to_owned(),
+            matcher: Matcher::Events,
+            config: Config {
+                selection_accounting_ttl_ms: 1000,
+                ..NAMED
+            },
+            workers: reports
+                .into_iter()
+                .enumerate()
+                .map(|(worker, report)| WorkerState {
+                    in_flight: u32::from(worker == 0 && case == "existing local-count decision"),
+                    state: State::Free,
+                    report,
+                })
+                .collect(),
+            steps: vec![
+                Step::Stored {
+                    worker: 0,
+                    prompt: prompt.clone(),
+                },
+                pick(Vec::new()),
+            ],
+            outcome: Outcome::Sequence(vec![expected]),
+        };
+        let spec = row.spec().expect("valid cache-aware policy");
+        if case == "external queue" {
+            // Under the exact same report, each worker remains selectable when
+            // the other was tried. The preference is not a hard exclusion.
+            for eligible in 0..2 {
+                row.steps[1] = pick(vec![1 - eligible]);
+                assert_eq!(
+                    run(&row, &spec, 0).expect("one placement"),
+                    [eligible],
+                    "worker {eligible} must still be eligible"
+                );
+            }
+            row.steps[1] = pick(Vec::new());
+        }
+        assert_eq!(
+            run(&row, &spec, 0).expect("one placement"),
+            [expected],
+            "{case}"
+        );
     }
 }

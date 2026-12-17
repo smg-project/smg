@@ -27,12 +27,20 @@ fn the_affinity_pass_reads_a_kept_rows_entry_once() {
     let reads = std::cell::Cell::new(0u32);
     let mut out = [0.0; 2];
     let feed = Feed::Column(&column);
-    affinity(None).rank(&facts, &rows, &kept(2), &mut out, feed, || {
-        |i: u32| {
-            reads.set(reads.get() + 1);
-            column[i as usize]
-        }
-    });
+    affinity(None).rank(
+        &facts,
+        &rows,
+        &kept(2),
+        &mut out,
+        feed,
+        |_| None,
+        || {
+            |i: u32| {
+                reads.set(reads.get() + 1);
+                column[i as usize]
+            }
+        },
+    );
     assert_eq!(out, [0.5, 1.0], "the deeper holder leads");
     assert_eq!(reads.get(), 2, "one read a kept row");
 }
