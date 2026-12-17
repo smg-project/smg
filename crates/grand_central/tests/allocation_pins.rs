@@ -801,19 +801,16 @@ fn a_pinned_session_key_stays_within_its_byte_bound() {
         request.session_key = Identity::hashed(index);
         let decision = engine.decide(&request, &pool, &view, &cx, &mut scratch);
         let pick = decision.pick().expect("a keyed request routes");
-        let target = *pick.targets.first().expect("a pick names a target");
-        let dispatched = if index == keys as u64 {
-            let other = view
-                .iter()
-                .find(|row| row.id != target.id)
-                .expect("a second candidate");
-            alternate.position = other.position;
-            alternate.id = other.id;
-            alternate.dp_rank = other.dp_rank;
-            alternate
+        let targets = pick.targets.as_slice();
+        let primary = *targets.first().expect("a pick names a target");
+        let (target_index, dispatched) = if index == keys as u64 {
+            alternate = *targets.get(1).expect("a pick names an alternate target");
+            (1, alternate)
         } else {
-            target
+            (0, primary)
         };
+        lease.booked = primary.id;
+        lease.target_index = target_index;
         lease.session = request.session();
         lease.session_verdict = pick.session_verdict;
         lease.issued_micros = request.now_micros;
