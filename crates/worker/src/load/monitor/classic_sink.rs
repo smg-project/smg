@@ -292,8 +292,8 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
             self.worker_registry.set_worker_overloaded(worker, false);
         }
         self.worker_load_manager.remove_worker(url);
-        // The receipts go with the worker: a replacement reads as idle
-        // until its own stream pushes.
+        // The receipts go with the worker: a gRPC replacement reads as idle,
+        // and a polled one is asked, until its own stream pushes.
         self.pushed_at.lock().remove(url);
     }
 
@@ -308,7 +308,8 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
         // written, so this clears nothing and stays silent. The line keeps
         // the monitor's log target. The receipts stay: the collector said
         // `forget` for every pusher an event it lost would have evicted,
-        // and a worker that stays keeps its load from its next push.
+        // and a worker that stays keeps its load from its next push or, when
+        // polled, falls back once its receipt is older than a tick.
         let cleared = self.worker_registry.clear_all_overload_flags();
         if cleared > 0 {
             warn!(

@@ -1622,6 +1622,28 @@ impl<G: Generation> WorkerMonitor<G> {
         routing_needs_load || self.engine_metrics || overload_needs_load
     }
 
+    fn poll_mode_for(
+        &self,
+        worker: &Arc<dyn Worker>,
+        now: Instant,
+        interval: Duration,
+    ) -> PollMode {
+        let mode = self.sink.poll_mode(worker, now, interval);
+        if mode == PollMode::Poll || self.classic.is_none() {
+            return mode;
+        }
+        // A replacement can be polled before eviction drops its predecessor's receipts.
+        let reports = self.pushed_reports.lock();
+        if reports
+            .get(worker.url())
+            .is_some_and(|file| file.pushed_by(worker))
+        {
+            mode
+        } else {
+            PollMode::Poll
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn poll_mode(&self, url: &str, now: Instant, interval: Duration) -> PollMode {
         self.classic.as_ref().map_or(PollMode::Poll, |classic| {
@@ -2417,9 +2439,10 @@ impl<G: Generation> WorkerMonitor<G> {
     /// Ready is still judged by its stream. The next push marks it again.
     ///
     /// A stopped or never-started monitor still accepts pushes
-    /// ([`Self::apply_pushed_load`]). Without one the worker reads as idle
-    /// until its next push. With one the worker can carry an
-    /// overload veto until the next start resets the sink.
+    /// ([`Self::apply_pushed_load`]). Without one a gRPC worker reads as idle
+    /// until its next push and a polled worker is asked at the next start. With
+    /// one the worker can carry an overload veto until the next start resets
+    /// the sink.
     ///
     /// A stop dropped at its first wait puts the event task's handle back.
     /// That task was told to end, and a poll of it that still runs can
@@ -2693,10 +2716,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
             if reports.get(url).is_none_or(|file| file.pushed_by(worker)) {
-                // The pushed report goes with the worker that pushed it: a
-                // replacement reads as idle until its own stream pushes. The
-                // sink forgets under this hold, so a record of the next
-                // worker at the URL lands behind it and keeps its receipt.
+                // The pushed report goes with the worker that pushed it: a gRPC
+                // replacement reads as idle, and a polled one is asked, until
+                // its own stream pushes. The sink forgets under this hold, so a
+                // record of the next worker at the URL lands behind it and
+                // keeps its receipt.
                 let report = reports.remove(url);
                 self.sink.forget(worker);
                 // The series go with the report, under this hold and with
@@ -4154,7 +4178,7 @@ impl OpenFetches {
             // A member asked in another group is asked behind that answer.
             let mut members = self.claims.claim(engine);
             members.retain(|worker| {
-                let mode = monitor.sink.poll_mode(worker, now, interval);
+                let mode = monitor.poll_mode_for(worker, now, interval);
                 monitor
                     .poll_counts
                     .decided(worker.url(), mode, on_connection);

@@ -19,7 +19,10 @@ use crate::{
     common_proto::{kv_cache_event, EngineLoad, KvEventBatch, KvSnapshotChunk},
     connection::engine::{EngineConnection, LoadRecordStream},
     health::liveness,
-    identity::{basic::Worker, endpoint::Endpoint},
+    identity::{
+        basic::{ConnectionMode, Worker},
+        endpoint::Endpoint,
+    },
     load::monitor::WorkerMonitor,
     metrics::writers::Metrics,
     registry::Generation,
@@ -605,12 +608,20 @@ impl Rounds {
                              prefix tree only when no worker of it publishes \
                              events"
                         ),
-                        Role::Loads => warn!(
+                        Role::Loads if *sub.worker.connection_mode() == ConnectionMode::Grpc => {
+                            warn!(
+                                worker_url = %Endpoint::redacted_str(worker_url),
+                                "Backend does not implement SubscribeKvEvents, \
+                                 disabling the load stream for this worker; this host \
+                                 gets no load for it, so load-aware routing and \
+                                 overload protection read it as idle"
+                            );
+                        }
+                        Role::Loads => info!(
                             worker_url = %Endpoint::redacted_str(worker_url),
                             "Backend does not implement SubscribeKvEvents, \
-                             disabling the load stream for this worker; this host \
-                             gets no load for it, so load-aware routing and \
-                             overload protection read it as idle"
+                             disabling the load stream for this worker; its load \
+                             stays polled"
                         ),
                     }
                     return Round::Unsupported;
@@ -1025,7 +1036,7 @@ mod tests {
     use crate::{
         common_proto as common,
         connection::engine::{EngineConnector, ZmqLink},
-        identity::basic::{ConnectionMode, StallReason},
+        identity::basic::StallReason,
         test_support::{
             no_health_check, BasicWorkerBuilder, LoadReaders, Script, ScriptedEngine,
             WorkerMonitor, WorkerRegistry,
@@ -1904,6 +1915,39 @@ mod tests {
             said,
             ["opened", "rank 0", "rank 1", "opened", "rank 0", "rank 1"]
         );
+    }
+
+    #[traced_test]
+    #[tokio::test]
+    async fn a_loads_refusal_keeps_zmq_polled_and_warns_idle_for_grpc() {
+        let run = |url: &'static str, mode: ConnectionMode| async move {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(mode)
+                    .engine_connection(ScriptedEngine::new(Script::Refuse(Status::unimplemented(
+                        "no stream",
+                    ))))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            let (_leave, leaving) = oneshot::channel();
+            Rounds::subscription_loop(
+                Arc::clone(&worker),
+                worker.url().to_string(),
+                None::<KvEventFeed<Said>>,
+                "m".to_string(),
+                leaving,
+                None,
+            )
+            .await;
+        };
+        run("tcp://zmq-w:5555", ConnectionMode::Zmq).await;
+        assert!(logs_contain("its load stays polled"));
+        assert!(!logs_contain("read it as idle"));
+
+        run("grpc://grpc-w:50051", ConnectionMode::Grpc).await;
+        assert!(logs_contain("read it as idle"));
     }
 
     /// A connector whose connect never answers, as a dial does to an address

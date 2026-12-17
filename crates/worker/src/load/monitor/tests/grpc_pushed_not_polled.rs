@@ -139,3 +139,50 @@ async fn a_tick_polls_an_http_worker_every_time() {
     let asked = totals.scrapes + failures.transport + failures.answer + failures.deadline;
     assert_eq!(asked, 2);
 }
+
+#[tokio::test]
+async fn a_zmq_replacement_ahead_of_eviction_is_polled() {
+    let (registry, monitor) = build_monitor();
+    let zmq = |url| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .engine_connection(ScriptedAnswers::answering_loads(answer_of(0, 3)))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+    let first = zmq("tcp://engine-a.invalid:5555");
+    first.set_status(WorkerStatus::Ready);
+    let id = registry.register(Arc::clone(&first)).unwrap();
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+    monitor.apply_pushed_load(&first, 0, &pushed(7), t0);
+    monitor.flush_pushed();
+
+    let next = zmq("tcp://engine-a.invalid:5555");
+    next.set_status(WorkerStatus::Ready);
+    assert!(registry.replace(&id, Arc::clone(&next)));
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        t0 + interval / 2,
+    )
+    .await;
+    assert_eq!(
+        monitor.poll_totals(),
+        PollTotals {
+            polls: 1,
+            rows: 1,
+            ..PollTotals::default()
+        }
+    );
+    let snapshot = monitor.load_state.snapshot();
+    let report = snapshot.get(next.url()).expect("polled");
+    assert_eq!(report.loads[0].num_running_reqs, 3);
+}
