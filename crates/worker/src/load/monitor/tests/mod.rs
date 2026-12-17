@@ -824,6 +824,8 @@ async fn a_grpc_replay_discarded_by_a_poll_cannot_narrow_a_partial_increase() {
     poll_window(&monitor, &worker, 2, &[]);
     monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 0), at);
     check_window(&monitor, &worker, 8);
+    monitor.apply_pushed_load(&worker, 2, &window_record(3, 4, 0), at);
+    check_window(&monitor, &worker, 24);
 }
 
 #[tokio::test]
@@ -861,6 +863,88 @@ async fn a_grpc_replay_tying_a_deferred_redistribution_keeps_covered_changes() {
     check_window(&monitor, &worker, 20);
     monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 0), at);
     check_window(&monitor, &worker, 20);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_a_partial_poll_cannot_double_count_slots() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 50, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+    poll_window(&monitor, &worker, 2, &[(1, 4)]);
+    monitor.apply_pushed_load(&worker, 1, &window_record(3, 16, 0), at);
+    push_window(&monitor, &worker, at, 100, &[4, 16]);
+    check_window(&monitor, &worker, 20);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_use_a_new_placeholder_to_lose_its_baseline() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &window_record(3, 16, 0), at);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 50), at);
+    check_window(&monitor, &worker, 4);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 12, 100), at);
+    monitor.apply_pushed_load(&worker, 1, &window_record(0, 0, 0), at);
+    check_window(&monitor, &worker, 4);
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 4, 0), at);
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_of_a_tied_redistribution_is_repeatable() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 50, &[4, 16]);
+    monitor.apply_pushed_load(&worker, 1, &window_record(3, 16, 25), at);
+    for _ in 0..2 {
+        push_window(&monitor, &worker, at, 100, &[16, 4]);
+        check_window(&monitor, &worker, 20);
+    }
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_use_a_discarded_increase_over_a_partial_limit() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 50), at);
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 16, 0), at);
+    poll_window(&monitor, &worker, 2, &[]);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 12, 100), at);
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 4, 0), at);
+    check_window(&monitor, &worker, 8);
+}
+
+/// An empty poll excludes the quiet peer. A replay must not raise
+/// either the full window or the sum of the rows still visible.
+#[tokio::test]
+async fn a_grpc_replay_keeps_reductions_on_either_side_of_a_discarded_batch() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 100, &[4, 16]);
+    check_window(&monitor, &worker, 20);
+    push_window(&monitor, &worker, at, 0, &[8, 4]);
+    poll_window(&monitor, &worker, 2, &[]);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 50), at);
+    check_window(&monitor, &worker, 8);
+
+    let (monitor, worker) = window_worker();
+    push_window(&monitor, &worker, at, 100, &[8, 8]);
+    check_window(&monitor, &worker, 16);
+    push_window(&monitor, &worker, at, 0, &[16, 4]);
+    poll_window(&monitor, &worker, 2, &[]);
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 4, 50), at);
+    monitor.flush_pushed();
+    let snapshot = monitor.load_state.snapshot();
+    let report = snapshot.get(worker.url()).unwrap();
+    assert_eq!(
+        report
+            .current_ranks()
+            .map(|r| r.max_running_requests)
+            .sum::<i32>(),
+        4
+    );
 }
 
 /// A lower total cannot promote a stale increase on just one rank.

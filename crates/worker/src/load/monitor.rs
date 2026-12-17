@@ -805,13 +805,23 @@ impl PushedFile {
         if *self.pusher.connection_mode() != ConnectionMode::Grpc {
             return;
         }
-        let ranks = rank_mask(load);
+        let ranks = load
+            .loads
+            .iter()
+            .filter(|row| !row.is_placeholder)
+            .fold(0, |mask, row| mask | rank_bit(row.dp_rank));
         let present = load.loads.iter().filter(|row| !row.is_placeholder).count();
         let partial = !load.lists_every_rank() || present != load.loads.len();
-        let same_set = self.accepted_ranks == Some(ranks);
+        // A placeholder neither adds a contributing rank nor retires a
+        // previously accepted peer while the report is partial.
+        let same_set = self
+            .accepted_ranks
+            .is_some_and(|old| old == ranks || (partial && ranks & !old == 0));
         let discarded = load.current_ranks().next().is_none();
         let mut complete = !partial;
         let mut deferred = false;
+        let mut missing = false;
+        let (mut incoming_delta, mut visible_delta) = (0_i64, 0_i64);
         let (mut total, mut visible) = (0_i64, 0_i64);
         for row in &load.loads {
             complete &= row.max_running_requests > 0;
@@ -825,7 +835,7 @@ impl PushedFile {
             if discarded {
                 // Keep the real sample and its time. A discarded batch
                 // cannot authorize an increase on a later replay.
-                limit.pending_width = None;
+                limit.discard();
                 continue;
             }
             if row.is_placeholder || row.max_running_requests <= 0 {
@@ -834,17 +844,30 @@ impl PushedFile {
             complete &= limit.value > 0;
             deferred |= limit.pending_width.is_some_and(|width| width > present);
             let ceiling = limit.ceiling(present, sample.pushed_width, partial, same_set, row);
+            missing |= limit.accepted.is_none();
+            let incoming = i64::from(row.max_running_requests) - i64::from(ceiling);
+            incoming_delta += incoming;
             let delta = i64::from(limit.value) - i64::from(ceiling);
             total += delta;
             if !row.verdict_excluded {
                 visible += delta;
+                visible_delta += incoming;
             }
         }
         if discarded {
             return;
         }
+        // A polled peer can rejoin without a push baseline. Never build
+        // a larger window by combining its row with old contributions.
+        let use_incoming = same_set && missing && incoming_delta < 0;
+        if use_incoming {
+            total -= incoming_delta;
+            visible -= visible_delta;
+        }
         let tied = total == 0 && deferred;
-        let ordered = total <= 0 && visible <= 0 && !tied;
+        // If the two sums move in opposite directions, a single choice
+        // would raise one of them. Keep the reduction on each side.
+        let split = (total < 0 && visible > 0) || (total > 0 && visible < 0);
         for row in &mut load.loads {
             if row.is_placeholder || row.max_running_requests <= 0 {
                 continue;
@@ -856,17 +879,27 @@ impl PushedFile {
             let Some(limit) = &mut sample.pushed_limit else {
                 continue;
             };
+            let ordered = if split {
+                row.verdict_excluded == (total < 0)
+            } else {
+                total <= 0 && visible <= 0 && !tied
+            };
             row.max_running_requests = if ordered {
                 limit.value
+            } else if use_incoming && limit.value > 0 {
+                row.max_running_requests
             } else {
                 limit.ceiling(present, sample.pushed_width, partial, same_set, row)
             };
             if complete {
                 limit.accepted = Some(row.max_running_requests);
-                if !tied && limit.pending_width.is_some_and(|needed| needed <= present) {
+                if (!tied || limit.value <= row.max_running_requests)
+                    && limit.pending_width.is_some_and(|needed| needed <= present)
+                {
                     limit.pending_width = None;
                 }
             }
+            limit.published = Some((limit.value, limit.pending_width));
             self.report.loads[i].max_running_requests = row.max_running_requests;
         }
         if complete {
@@ -997,9 +1030,23 @@ struct PushedLimit {
     value: i32,
     accepted: Option<i32>,
     pending_width: Option<usize>,
+    /// Sample and required width at the last publication, even if partial.
+    published: Option<(i32, Option<usize>)>,
 }
 
 impl PushedLimit {
+    fn discard(&mut self) {
+        self.pending_width = None;
+        if let Some((value, width)) = self.published {
+            if self.accepted.is_none() && self.value >= value {
+                self.value = value;
+                self.pending_width = width;
+            } else if self.value == value {
+                self.pending_width = width;
+            }
+        }
+    }
+
     fn ceiling(
         self,
         present: usize,
@@ -1577,6 +1624,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     value,
                     accepted,
                     pending_width: (accepted != Some(value)).then_some(stated.pushed_width),
+                    published: stated.pushed_limit.and_then(|limit| limit.published),
                 });
             }
         }
