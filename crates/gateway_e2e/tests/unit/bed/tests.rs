@@ -140,6 +140,7 @@ async fn a_program_that_ended_is_named_with_the_end_of_its_log() {
     // A program that ends at once, and thirty lines in its log.
     let mut bed = bed_of(&[]);
     bed.spawn("gateway".to_string(), Command::new("true"), dir.path())
+        .await
         .unwrap();
     let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
     fs::write(dir.path().join("gateway.log"), lines.join("\n")).unwrap();
@@ -157,6 +158,7 @@ async fn a_program_that_ended_is_named_with_the_end_of_its_log() {
     let mut sleeper = Command::new("sleep");
     sleeper.arg("30");
     bed.spawn("worker-a".to_string(), sleeper, dir.path())
+        .await
         .unwrap();
     bed.all_alive().unwrap();
     assert!(dir.path().join("worker-a.log").is_file());
@@ -176,6 +178,7 @@ async fn a_run_writes_through_no_link_that_its_run_folder_holds() {
     symlink(&kept, &log).unwrap();
     let mut bed = bed_of(&[]);
     bed.spawn("gateway".to_string(), Command::new("true"), &dir)
+        .await
         .unwrap();
     bed.programs[0].child.wait().await.unwrap();
     // The log is a file of the run's own, and the linked file is whole.
@@ -591,6 +594,7 @@ async fn a_program_that_lives_on_without_its_port_ends_the_wait_at_once() {
     let mut sleeper = Command::new("sleep");
     sleeper.arg("30");
     bed.spawn("worker-a".to_string(), sleeper, dir.path())
+        .await
         .unwrap();
     fs::write(
         dir.path().join("worker-a.log"),
@@ -643,6 +647,7 @@ async fn a_program_is_handed_no_proxy_and_no_gateway_key_of_the_environment() {
     printer.env_clear().env("KEPT", "c");
     printer.envs(names.map(|name| (name, "a")));
     bed.spawn("gateway".to_string(), printer, dir.path())
+        .await
         .unwrap();
     bed.programs[0].child.wait().await.unwrap();
     let handed = fs::read_to_string(dir.path().join("gateway.log")).unwrap();
@@ -980,7 +985,9 @@ async fn a_bed_is_started_again_only_where_each_end_is_of_a_taken_port() {
             if !ends {
                 command.arg("30");
             }
-            bed.spawn((*name).to_string(), command, dir.path()).unwrap();
+            bed.spawn((*name).to_string(), command, dir.path())
+                .await
+                .unwrap();
             let mut log = format!("{name} log\n");
             if matches!(
                 stand_in,
@@ -1568,7 +1575,9 @@ async fn each_program_writes_its_pid_file_and_removes_it_on_stop_or_drop() {
     let mut bed = bed_of(&[]);
     let mut sleeper = Command::new("sleep");
     sleeper.arg("30");
-    bed.spawn("worker-a".to_string(), sleeper, &dir).unwrap();
+    bed.spawn("worker-a".to_string(), sleeper, &dir)
+        .await
+        .unwrap();
     let pid_file = dir.join("worker-a.pid");
     let pid = bed.programs[0].child.id().unwrap();
     assert!(!pid_file.is_symlink());
@@ -1583,7 +1592,9 @@ async fn each_program_writes_its_pid_file_and_removes_it_on_stop_or_drop() {
     let mut bed = bed_of(&[]);
     let mut sleeper = Command::new("sleep");
     sleeper.arg("30");
-    bed.spawn("worker-a".to_string(), sleeper, &dir).unwrap();
+    bed.spawn("worker-a".to_string(), sleeper, &dir)
+        .await
+        .unwrap();
     assert!(pid_file.is_file());
     drop(bed);
     assert!(!pid_file.exists());
@@ -1610,6 +1621,7 @@ async fn reaping_an_exited_program_in_all_alive_or_standing_removes_its_pid_file
 
     let mut bed = bed_of(&[]);
     bed.spawn("worker-a".to_string(), Command::new("true"), &dir)
+        .await
         .unwrap();
     assert!(pid_file.is_file());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1625,6 +1637,7 @@ async fn reaping_an_exited_program_in_all_alive_or_standing_removes_its_pid_file
 
     let mut bed = bed_of(&[]);
     bed.spawn("worker-a".to_string(), Command::new("true"), &dir)
+        .await
         .unwrap();
     assert!(pid_file.is_file());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1674,6 +1687,7 @@ async fn reusing_a_run_folder_refuses_live_pid_files() {
     let spawn_err = format!(
         "{:#}",
         bed.spawn("gateway".to_string(), Command::new("true"), &dir)
+            .await
             .unwrap_err()
     );
     assert!(
@@ -1706,7 +1720,9 @@ async fn clear_pid_preserves_replacement_folder_and_file() {
     let mut bed = bed_of(&[]);
     let mut sleeper = Command::new("sleep");
     sleeper.arg("30");
-    bed.spawn("worker-a".to_string(), sleeper, &dir).unwrap();
+    bed.spawn("worker-a".to_string(), sleeper, &dir)
+        .await
+        .unwrap();
     let moved = root.path().join("run-old");
     fs::rename(&dir, &moved).unwrap();
     fs::create_dir(&dir).unwrap();
@@ -1729,6 +1745,7 @@ async fn clear_pid_preserves_replacement_folder_and_file() {
     let mut sleeper = Command::new("sleep");
     sleeper.arg("30");
     bed.spawn("worker-a".to_string(), sleeper, &in_place)
+        .await
         .unwrap();
     fs::remove_file(in_place.join("worker-a.pid")).unwrap();
     fs::write(in_place.join("worker-a.pid"), "54321\n").unwrap();
@@ -1749,7 +1766,9 @@ async fn clear_pid_preserves_replacement_folder_and_file() {
         bed.cleanup_errors = Some(Arc::clone(&errors));
         let mut sleeper = Command::new("sleep");
         sleeper.arg("30");
-        bed.spawn("worker-a".to_string(), sleeper, &locked).unwrap();
+        bed.spawn("worker-a".to_string(), sleeper, &locked)
+            .await
+            .unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
         drop(bed);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1795,7 +1814,9 @@ async fn reap_reports_timeout_and_wait_error_while_continuing_cleanup() {
     let mut bed = bed_of(&[]);
     let mut sleeper = Command::new("sleep");
     sleeper.arg("30");
-    bed.spawn("worker-a".to_string(), sleeper, &dir).unwrap();
+    bed.spawn("worker-a".to_string(), sleeper, &dir)
+        .await
+        .unwrap();
     let pid = bed.programs[0].pid.unwrap();
     let timeout_err = format!(
         "{:#}",
@@ -1820,11 +1841,14 @@ async fn reap_reports_timeout_and_wait_error_while_continuing_cleanup() {
     let mut bed = bed_of(&[]);
     bed.cleanup_errors = Some(Arc::clone(&errors));
     bed.spawn("worker-a".to_string(), Command::new("true"), &dir)
+        .await
         .unwrap();
     let a_pid = bed.programs[0].pid.unwrap();
     let mut sleeper = Command::new("sleep");
     sleeper.arg("30");
-    bed.spawn("worker-b".to_string(), sleeper, &dir).unwrap();
+    bed.spawn("worker-b".to_string(), sleeper, &dir)
+        .await
+        .unwrap();
     reap_externally(a_pid);
     drop(bed);
 
