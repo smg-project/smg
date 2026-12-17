@@ -49,6 +49,7 @@ pub enum ClientEvent {
         event_id: Option<String>,
     },
 
+    /// Truncates a previous assistant message's audio.
     #[serde(rename = "conversation.item.truncate")]
     ConversationItemTruncate {
         audio_end_ms: u32,
@@ -68,6 +69,7 @@ pub enum ClientEvent {
     #[serde(rename = "input_audio_buffer.clear")]
     InputAudioBufferClear { event_id: Option<String> },
 
+    /// Commits the buffer as a user message.
     #[serde(rename = "input_audio_buffer.commit")]
     InputAudioBufferCommit { event_id: Option<String> },
 
@@ -198,6 +200,7 @@ pub enum ServerEvent {
         item: RealtimeConversationItem,
     },
 
+    /// An assistant audio message item was truncated.
     #[serde(rename = "conversation.item.truncated")]
     ConversationItemTruncated {
         audio_end_ms: u32,
@@ -277,6 +280,7 @@ pub enum ServerEvent {
         item_id: String,
     },
 
+    /// The server VAD idle timeout (`idle_timeout_ms`) fired.
     #[serde(rename = "input_audio_buffer.timeout_triggered")]
     InputAudioBufferTimeoutTriggered {
         audio_end_ms: u32,

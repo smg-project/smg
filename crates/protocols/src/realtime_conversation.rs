@@ -14,7 +14,8 @@ use crate::common::Redacted;
 ///
 /// The OpenAI spec allows only `input_text` for `system`; `input_text`, `input_audio` and
 /// `input_image` for `user`; and `output_text` and `output_audio` for `assistant`. Serde does
-/// not enforce this; request validation checks it, not deserialization.
+/// not enforce this; only `RealtimeResponseCreateParams` validation checks it, for the
+/// `input` items of a `response.create`.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
