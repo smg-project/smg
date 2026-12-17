@@ -5,8 +5,8 @@ use std::{collections::VecDeque, ops::Range};
 
 use super::{Atom, Class, End, Pattern, Slot};
 
-/// The most a matcher holds undecided by default, in bytes (8 KiB); a pattern needing more is no
-/// match.
+/// The most a matcher holds undecided by default, in bytes (8 KiB); a pattern needing more, a
+/// header longer than any a template writes, is no match.
 pub const HOLD_CAP: usize = 8 * 1024;
 
 /// What the text fed so far says about the pattern.
@@ -55,13 +55,13 @@ impl Match {
     }
 }
 
-/// A pattern run over text as it arrives. The answer is Python's `regex` one: `match` under
-/// `DOTALL` of the pattern, then one of its ends, at the start of the whole text. That is the first
-/// match in backtracking order: a greedy run takes one more character where a lazy one stops, an
-/// optional literal is taken before it is skipped, the first end in the list is tried first. Every
-/// alternative stays alive at once, one thread per place in the pattern (a small Pike VM), so each
-/// character is read once and no text is held but what is fed. Fed past its answer, it keeps the
-/// text and gives the same answer.
+/// A pattern run over text as it arrives. The answer is Python's `regex` one, the dialect response
+/// templates are written in: `match` of the pattern, then one of its ends, under `DOTALL`, at the
+/// start of the whole text. That is the first match in backtracking order: a greedy run takes one
+/// more character where a lazy one stops, an optional literal is taken before it is skipped, the
+/// first end in the list is tried first. Every alternative stays alive at once, one thread per
+/// place in the pattern (a small Pike VM), so each character is read once and no text is held but
+/// what is fed. Fed past its answer, it keeps the text and gives the same answer.
 ///
 /// # Invariants
 ///
@@ -538,11 +538,11 @@ impl<'p> Matcher<'p> {
     /// With a new matcher read beside this one, `fresh` holding its leaves at this place: if this
     /// matcher's leaves just followed are those, one for one in order ([`Thread::stands_as`]), no
     /// match is found yet, and each slot's span stands as its counterpart's, or every thread here
-    /// noted it before this place and every new thread holds the same one (kept for
-    /// [`restart`](Self::restart) to put in; no instruction reads a span), the two read alike from
-    /// here and the place is one `restart` can move to. Otherwise the new one reads `next` too,
-    /// until a match of either parts them for good or an opener fed later starts another: no
-    /// character is read more than twice.
+    /// noted it before the place the new one started at (`fresh_from`) and every new thread holds
+    /// the same one (kept for [`restart`](Self::restart) to put in; no instruction reads a span),
+    /// the two read alike from here and `fresh_from` is a place `restart` can move to. Otherwise
+    /// the new one reads `next` too, until a match of either parts them for good or an opener fed
+    /// later starts another: no character is read more than twice.
     fn read_beside(&mut self, next: char) {
         let machine = &self.machine;
         let from = self.fresh_from;
@@ -645,12 +645,12 @@ fn take_span(span: &mut Option<(usize, usize)>, taken: Option<(usize, usize)>, p
 /// pattern at every place and says where the earliest match that ends exactly at the text's end
 /// starts, given the next character (which a `\b` at the end reads). That is the start Python's
 /// `regex` gives searching for the pattern followed by what comes next (`DOTALL`, that next part
-/// matched where the text ends): a region whose
-/// closing pattern is text before a marker (`</function>\s*` before `</tool_call>`) closes there
-/// only where that text ends right at it. The first-starting of two matches wins; nothing is
-/// captured. Of two threads at one place in the pattern only the earlier-started is kept, so each
-/// character is read once and one thread per place is held. A match longer than the cap
-/// ([`HOLD_CAP`] by default) is none: its threads are dropped once the text has run past it.
+/// matched where the text ends): a region whose closing pattern is text before a marker
+/// (`</function>\s*` before `</tool_call>`) closes at the marker only where that text ends right
+/// at it. The first-starting of two matches wins; nothing is captured. Of two threads at one place
+/// in the pattern only the earlier-started is kept, so each character is read once and one thread
+/// per place is held. A match longer than the cap ([`HOLD_CAP`] by default) is none: its threads
+/// are dropped once the text has run past it.
 #[derive(Clone, Debug)]
 pub struct Suffix<'p> {
     machine: Machine<'p>,

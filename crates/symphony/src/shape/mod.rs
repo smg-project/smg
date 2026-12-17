@@ -5,7 +5,8 @@
 //! them to the assembler its call syntax names. A model whose template publishes its own reader (a
 //! Hugging Face response template) says more as regular expressions, such as
 //! `<function=(?P<name>[^>\n]+)>` or `<parameter=(?P<key>\w+)>\s*(?P<value>.*?)\s*</parameter>`.
-//! This module holds them as data and runs them over streaming text.
+//! This module holds them as data and runs them over streaming text, so that a call syntax can be
+//! given as data rather than written as one more assembler.
 //!
 //! - [`Pattern`]: [`Atom`]s matched in turn: a literal, a run of one [`Class`] of characters
 //!   (greedy or lazy, bounded or not, captured per its [`Slot`]), `\b`, or an optional literal. A
@@ -319,7 +320,7 @@ pub enum ShapeError {
     /// The arguments are an object that names the call, and the name comes from elsewhere too.
     #[error("the envelope names the call, and the name comes from elsewhere too")]
     NamedTwice,
-    /// JSON in a dialect other than plain JSON, which no reader here takes.
+    /// JSON in a dialect other than plain JSON, which no reader here takes yet.
     #[error("JSON in a dialect other than plain JSON")]
     Dialect,
     /// An envelope path the envelope reader does not take: it reads the name from `name` or

@@ -157,7 +157,8 @@ impl Written {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CallLayout {
     /// Before the call's terminal where the call is the first thing written after the prompt or a
-    /// thought, or nothing; may name the tool (Muse Glimmer: ` to=NAME<|message|>…`).
+    /// thought, or nothing: a message header the response template reads as text outside every
+    /// field. It may name the tool (Muse Glimmer: ` to=NAME<|message|>…`).
     pub lead: Written,
     /// The header, after the terminal, with the tool's name in its place where the header captures
     /// it (`\n<function=NAME>` for the `\s*<function=(?P<name>…)>` of Qwen 3.5's).
@@ -228,8 +229,12 @@ pub struct Spellings {
 }
 
 /// How a chat template writes a turn of a table where the response template's patterns leave the
-/// text open, as it rendered one (the module doc says why). The tags are written from it;
-/// parsing does not read it. [`Layout::check`] says whether it fits a table.
+/// text open, as it rendered one. A structural tag writes one spelling, and it has to be the one
+/// the chat template renders, or the constraint pushes the model off the text it was trained on.
+/// Whoever compiles a table gives it its layout ([`Format::with_layout`]); the tags are written
+/// from it, and parsing does not read it. [`Layout::check`] says whether it fits a table.
+///
+/// [`Format::with_layout`]: crate::Format::with_layout
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Layout {
     /// How it writes one call.

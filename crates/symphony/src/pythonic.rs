@@ -1791,7 +1791,8 @@ mod tests {
     }
 
     /// A call cut by the stream's end inside a member, under the three dialects: the member is the
-    /// fragment, a cut key or separator is wrapping, a no-byte `Malformed` ends it.
+    /// fragment, a cut key or separator is wrapping, nothing is content, and a no-byte `Malformed`
+    /// comes right before the call's end.
     #[test]
     fn a_member_the_stream_end_cuts_leaves_as_the_calls_own_fragment_and_nothing_as_content() {
         let cases: [(Dialect, &str, &str, &[&str]); 31] = [
