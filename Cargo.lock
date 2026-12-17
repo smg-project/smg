@@ -2090,6 +2090,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "openai-protocol",
+ "parking_lot 0.13.0",
  "portpicker",
  "prost",
  "prost-types",
@@ -2124,6 +2125,7 @@ dependencies = [
  "openai-protocol",
  "prost",
  "prost-types",
+ "regex",
  "rustix",
  "serde_json",
  "sha2 0.11.3",
@@ -7518,30 +7520,6 @@ dependencies = [
  "wfaas",
  "xxhash-rust",
  "zip",
-]
-
-[[package]]
-name = "smg-golang"
-version = "1.18.0-dev"
-dependencies = [
- "async-trait",
- "futures-util",
- "libc",
- "llm-tokenizer",
- "once_cell",
- "openai-protocol",
- "reqwest 0.13.4",
- "serde",
- "serde_json",
- "smg",
- "smg-grpc-client",
- "smg-symphony",
- "smg-worker",
- "tikv-jemalloc-ctl",
- "tikv-jemallocator",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]
