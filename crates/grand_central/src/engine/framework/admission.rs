@@ -3026,14 +3026,20 @@ impl Admitted {
         }
     }
 
+    /// Each active limit in policy order, with its admission and position.
+    pub(crate) fn rate_limits(&self) -> impl Iterator<Item = (&str, usize, &Limit)> {
+        self.limited.iter().flat_map(|list| {
+            let limits = list.limits.iter().enumerate();
+            limits.map(move |(at, limit)| (list.name.as_ref(), at, limit))
+        })
+    }
+
     /// Report each admission's rate limits by name and position. Include zero counts in
     /// [`limits::RESULTS`] order, both refusal counts by first exhausted amount, current
     /// counters and, for kind budgets, tokens reported by kind at request end.
     pub(crate) fn limit_counts(&self, mut each: impl FnMut(&str, usize, &limits::Counts)) {
-        for limited in &self.limited {
-            for (place, limit) in limited.limits.iter().enumerate() {
-                each(&limited.name, place, &limit.read());
-            }
+        for (name, place, limit) in self.rate_limits() {
+            each(name, place, &limit.read());
         }
     }
 
