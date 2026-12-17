@@ -178,6 +178,35 @@ impl Shared {
         })
     }
 
+    fn live_engine(&self) -> Result<&ZmqEngineClient, Status> {
+        let client = self.engine()?;
+        if !client.is_alive() {
+            return Err(Status::unavailable("engine is not alive"));
+        }
+        Ok(client)
+    }
+
+    /// The live engine link for load reads; stays readable while draining.
+    pub(crate) fn loads_engine(&self) -> Result<&ZmqEngineClient, Status> {
+        let client = self.live_engine()?;
+        if self.registry.is_warming() {
+            return Err(Status::unavailable("servicer is warming up"));
+        }
+        Ok(client)
+    }
+
+    /// The live engine link when the servicer can serve client traffic.
+    pub(crate) fn serving_engine(&self) -> Result<&ZmqEngineClient, Status> {
+        let client = self.live_engine()?;
+        if !self.registry.is_accepting() {
+            return Err(Status::unavailable("servicer is draining"));
+        }
+        if self.registry.is_warming() || !self.serving.load(Ordering::Acquire) {
+            return Err(Status::unavailable("servicer is warming up"));
+        }
+        Ok(client)
+    }
+
     /// The engine's handshake answer, once the link is up.
     pub(crate) fn ready(&self) -> Option<&EngineCoreReadyResponse> {
         self.engine

@@ -8,17 +8,16 @@
 //! optional, the comma between two present pairs only (the `schema` module's `joined`), or, where
 //! those would pass its node bound and the same pairs as alternatives, any number of them (its
 //! `alternatives`), take fewer nodes (its `takes_alternatives`), those alternatives. A value
-//! follows the property's type in the dialect's spelling of a value,
-//! which is
-//! the template's: LFM2.5 writes Python, a string in either quote (`"Paris"`, `'Paris'`), a
-//! string `enum` as one of its values quoted the same way, a boolean as `True` or `False`, `null`
-//! as `None`; Olmo 3 writes every value through `tojson`, so JSON, a string in double quotes, an
-//! `enum` value the same, `true`, `false` and `null`; Llama 4's template quotes every value, and
-//! its tags write Python's, the spelling its model card gives the model. A number, an object or
-//! an array is the JSON the property's schema accepts under every dialect, which the templates
-//! write with `tojson` and the assembler reads as it reads a Python literal. An `enum` behind a `$ref` is the target's, as
-//! every keyword is. A property that pins no type, or a schema without properties, takes any text
-//! up to the call's `)`.
+//! follows the property's type in the dialect's spelling of a value, which is the template's:
+//! LFM2.5 writes Python, a string in either quote (`"Paris"`, `'Paris'`), a string `enum` as one
+//! of its values quoted the same way, a boolean as `True` or `False`, `null` as `None`; Olmo 3
+//! writes every value through `tojson`, so JSON, a string in double quotes, an `enum` value the
+//! same, `true`, `false` and `null`; Llama 4's template quotes every value, and its tags write
+//! Python's, the spelling its model card gives the model. A number, an object or an array is the
+//! JSON the property's schema accepts under every dialect, which the templates write with
+//! `tojson` and the assembler reads as it reads a Python literal. An `enum` behind a `$ref` is
+//! the target's, as every keyword is. A property that pins no type, or a schema without
+//! properties, takes any text up to the call's `)`.
 
 use std::sync::Arc;
 
@@ -184,7 +183,6 @@ fn calls_joined(dialect: Dialect, tools: &[&Tool], count: Count<'_>, between: &s
     count.calls_between(one_call, between)
 }
 
-/// One call: the name and `(`, the arguments, `)`.
 fn call(name: &str, parameters: &Value, values: Values) -> Grammar {
     Grammar::Sequence(vec![
         Grammar::ConstString(format!("{name}(")),
@@ -199,11 +197,11 @@ fn arguments(parameters: &Value, values: Values) -> Grammar {
     pairs(parameters, values, Keys::Keyword).unwrap_or_else(any_arguments)
 }
 
-/// The pairs the tool's schema asks for, joined by `, `: every pair the schema requires, and
-/// each other pair optional, the comma between two present pairs only ([`joined`]). Where the
-/// joined pairs would pass the node bound and the same pairs as alternatives, any number of
-/// them ([`alternatives`]), take fewer ([`takes_alternatives`] counts both first), the
-/// alternatives. None where the schema has no properties: the call then takes the open form.
+/// The pairs the tool's schema asks for, joined by `, `: every required pair, each other pair
+/// optional, the comma between two present pairs only ([`joined`]). Where the joined pairs would
+/// pass the node bound and the same pairs as alternatives, any number of them ([`alternatives`]),
+/// take fewer ([`takes_alternatives`] counts both first), the alternatives. None where the schema
+/// has no properties: the call then takes the open form.
 fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
     let properties = parameters
         .get("properties")
@@ -272,10 +270,9 @@ fn value(schema: &Value, definitions: Definitions<'_>, values: Values) -> Gramma
 
 /// A value as the dialect writes one: a string `enum` as one of its values quoted the dialect's
 /// way, a string, a boolean and `null` in the dialect's spelling, the rest as the JSON the schema
-/// accepts; none where the schema pins nothing. The `enum` is read
-/// through the property's `$ref`, as [`shape`] reads every keyword, so that a reference to a
-/// definition holding one (an `Enum` field in Pydantic's schemas) is quoted as the template
-/// quotes it and not written bare.
+/// accepts; none where the schema pins nothing. The `enum` is read through the property's `$ref`,
+/// as [`shape`] reads every keyword, so a reference to a definition holding one (Pydantic's
+/// `Enum` field) is quoted as the template quotes it, not written bare.
 fn pinned(schema: &Value, definitions: Definitions<'_>, values: Values) -> Option<Grammar> {
     let target = definitions.target_of(schema);
     if let Some(options) = keyword(schema, target, "enum").and_then(Value::as_array) {
@@ -348,7 +345,6 @@ fn as_written_or_python(option: &str, quote: char) -> Vec<Grammar> {
     forms
 }
 
-/// The quote of Python's two that is not `quote`.
 fn other_quote(quote: char) -> char {
     if quote == '"' {
         '\''
@@ -397,11 +393,10 @@ fn any_arguments() -> Grammar {
 }
 
 /// What a dict's schema leaves open, as the JSON `schema` accepts. The reader takes JSON's words
-/// and double-quoted strings as JSON has them, a nested value and a bracket or a parenthesis
-/// inside a string included, and nothing is written past the value's end. A double-quoted
-/// string that is a JSON string it reads by the strict JSON read first, so JSON's escapes are
-/// JSON's there: a character written as two escaped halves is that one character, and an
-/// escaped slash is the slash.
+/// and double-quoted strings as JSON has them, nested values and brackets or parentheses inside
+/// a string included, and nothing is written past the value's end. A double-quoted string that
+/// is a JSON string is read by the strict JSON read first, so JSON's escapes are JSON's there:
+/// two escaped halves of one character are that character, an escaped slash is the slash.
 fn open_json(schema: Value) -> Grammar {
     Grammar::JsonSchema {
         schema: Arc::new(schema),
@@ -555,9 +550,8 @@ mod tests {
 
     #[test]
     fn olmo3_frames_one_call_per_line_and_types_each_argument() {
-        // Olmo 3's template: `<function_calls>`, one call per line, `</function_calls>`; a call is
-        // the name, `(`, `key=value` pairs joined by `, `, `)`, every value through `tojson`: a
-        // string and an enum value as JSON strings, a number as JSON.
+        // Olmo 3's template: `<function_calls>`, one call per line, `</function_calls>`; every
+        // value through `tojson`.
         let payload = formats::olmo3()
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
@@ -884,9 +878,9 @@ mod tests {
         assert!(!payload.contains("any_text"), "{payload}");
     }
 
-    /// A dict's value whose schema names no one type the dialect spells, a list of types or an
-    /// `anyOf`, is the JSON that schema accepts, with the definitions it reaches. One whose
-    /// pointer names nothing stays any JSON value: no grammar compiles such a pointer.
+    /// A dict's value whose schema names no one type the dialect spells (a list of types, an
+    /// `anyOf`) is the JSON it accepts, with the definitions it reaches; a pointer at nothing
+    /// stays any JSON value.
     #[test]
     fn a_dicts_value_typed_by_a_list_or_by_any_of_is_the_json_its_schema_accepts() {
         let schema = value!({
@@ -943,9 +937,9 @@ mod tests {
         );
     }
 
-    /// The single-quoted spelling writes what its reader reads, the quoted dialect's rule with the
-    /// quotes the other way round: between single quotes the text as it stands, and an option
-    /// that holds a single quote only as a Python string between double quotes.
+    /// The single-quoted spelling is the double-quoted rule the other way round: between single
+    /// quotes the text as it stands, and an option holding a single quote only as a Python string
+    /// between double quotes.
     #[test]
     fn the_single_quoted_spelling_writes_strings_as_its_reader_reads_them() {
         let root = value!({});
@@ -1001,9 +995,9 @@ mod tests {
     }
 
     /// The quoted dialect writes what its reader reads: between double quotes the text as it
-    /// stands (the reader decodes no escape there), so an option with a backslash is written raw,
-    /// one with a double quote only in the single-quoted form, and a free string allows any text
-    /// but a double quote between double quotes, a backslash before the closing quote included.
+    /// stands (no escape is decoded), so an option with a backslash is written raw, one with a
+    /// double quote only in the single-quoted form, and a free string allows any text but a
+    /// double quote, a backslash before the closing quote included.
     #[test]
     fn the_quoted_dialect_writes_strings_as_its_reader_reads_them() {
         let root = value!({});

@@ -360,6 +360,7 @@ fn item_decided(
         encoders_held: &[],
         facts: columns.facts(),
         prefill_classes: columns.prefill_classes(),
+        prepared_input: columns.prepared_input(),
     };
     let mut request = Request {
         id: b"encode",
@@ -559,4 +560,51 @@ fn an_item_that_forwards_an_image_is_placed_where_its_decodes_runtime_is_held_to
     let ends = (push(Role::Encode, "c"), push(Role::Prefill, "c"));
     let (pushed, _) = decided(RuntimeType::Vllm, ends.0, ends.1);
     assert_eq!(pushed, Err(Some("decode-vision")), "a decode held to it");
+}
+
+/// `EncodeColumns::prepared_input` is derived once per generation and tracks membership changes.
+#[test]
+fn encode_columns_prepared_input_tracks_membership_and_is_derived_once() {
+    let prepared_offer = EncodeOffer {
+        handoff: EncodeHandoff::PreparedInput,
+        contract: Some("c1".to_string()),
+        ..EncodeOffer::default()
+    };
+    for count in [4usize, 64] {
+        let replica = Replica::new();
+        for at in 0..count {
+            let url = format!("http://enc-{at}:8000");
+            state(&replica, end(&url, Role::Encode, "one", rendezvous()));
+        }
+        let plain = replica.generation();
+        let columns = replica.objects.encode_columns(&plain);
+        assert!(!columns.prepared_input(), "count={count}");
+        assert!(ptr::eq(replica.objects.encode_columns(&plain), columns));
+
+        state(
+            &replica,
+            end(
+                "http://enc-prep:8000",
+                Role::Encode,
+                "one",
+                prepared_offer.clone(),
+            ),
+        );
+        let with_prepared = replica.generation();
+        let columns = replica.objects.encode_columns(&with_prepared);
+        assert!(columns.prepared_input(), "count={count}");
+        assert!(ptr::eq(
+            replica.objects.encode_columns(&with_prepared),
+            columns
+        ));
+
+        replica.remove("http://enc-prep:8000");
+        let after_remove = replica.generation();
+        let columns = replica.objects.encode_columns(&after_remove);
+        assert!(!columns.prepared_input(), "count={count}");
+        assert!(ptr::eq(
+            replica.objects.encode_columns(&after_remove),
+            columns
+        ));
+    }
 }

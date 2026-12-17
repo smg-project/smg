@@ -14,7 +14,10 @@ use tokio::{
 };
 use tracing::{error, info, warn};
 
-use super::port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk};
+use super::{
+    port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk},
+    stats::{kv_stream_error_slot, KvBatchDisposition, KvGapOutcome, KV_STREAM_ERRORS},
+};
 use crate::{
     common_proto::{kv_cache_event, EngineLoad, KvEventBatch, KvSnapshotChunk},
     connection::engine::{EngineConnection, LoadRecordStream},
@@ -23,6 +26,7 @@ use crate::{
     load::monitor::WorkerMonitor,
     metrics::writers::Metrics,
     registry::Generation,
+    runtime::WorkerRuntime,
 };
 
 /// What a worker's stream is for.
@@ -88,9 +92,8 @@ async fn woken(wake: Option<&Arc<tokio::sync::Notify>>) {
 }
 
 /// Take a contact noted before now (`notify_one` keeps one until it is
-/// awaited), so that only a contact after this point ends a wait: the
-/// connect of a stream that then failed was a contact, and says nothing
-/// about the worker now.
+/// awaited), so that only a contact after this point ends a wait: a contact
+/// from a stream that then failed says nothing about the worker now.
 fn drain_contact(wake: Option<&Arc<tokio::sync::Notify>>) {
     if let Some(notify) = wake {
         let mut notified = std::pin::pin!(notify.notified());
@@ -156,25 +159,7 @@ struct SnapshotMismatch {
 
 /// The label a stream error is counted under: its gRPC status code.
 fn error_class(code: tonic::Code) -> &'static str {
-    match code {
-        tonic::Code::Ok => "ok",
-        tonic::Code::Cancelled => "cancelled",
-        tonic::Code::Unknown => "unknown",
-        tonic::Code::InvalidArgument => "invalid_argument",
-        tonic::Code::DeadlineExceeded => "deadline_exceeded",
-        tonic::Code::NotFound => "not_found",
-        tonic::Code::AlreadyExists => "already_exists",
-        tonic::Code::PermissionDenied => "permission_denied",
-        tonic::Code::ResourceExhausted => "resource_exhausted",
-        tonic::Code::FailedPrecondition => "failed_precondition",
-        tonic::Code::Aborted => "aborted",
-        tonic::Code::OutOfRange => "out_of_range",
-        tonic::Code::Unimplemented => "unimplemented",
-        tonic::Code::Internal => "internal",
-        tonic::Code::Unavailable => "unavailable",
-        tonic::Code::DataLoss => "data_loss",
-        tonic::Code::Unauthenticated => "unauthenticated",
-    }
+    KV_STREAM_ERRORS[kv_stream_error_slot(code)]
 }
 
 /// What a round of a worker's subscription asks the loop to do next.
@@ -292,8 +277,8 @@ struct WorkerSubscription<'a, S: KvEventSink> {
 
 /// Sleep `delay`, unless the worker leaves first: `true` when it did. A
 /// contact with the worker ends the sleep early, but never before
-/// `RECONNECT_FLOOR`, and only one made after the sleep began: the connect
-/// of a stream that then failed does not count.
+/// `RECONNECT_FLOOR`, and only one made after the sleep began: a contact
+/// from a stream that then failed does not count.
 async fn sleep_or_shutdown(
     delay: Duration,
     wake: Option<&Arc<tokio::sync::Notify>>,
@@ -448,6 +433,9 @@ impl Rounds {
         // fallback.
         if unsupported && events {
             Metrics::set_kv_events_unavailable(&worker_url, true);
+            if let Some(state) = worker.runtime_state() {
+                state.set_kv_events_unavailable(true);
+            }
         }
     }
 
@@ -545,14 +533,13 @@ impl Rounds {
                     "KV event stream connected"
                 );
                 Metrics::record_kv_event_subscription(worker_url);
-                // The backoff is not reset here: a connect is no proof of
-                // a working stream (one that fails on its first message
-                // would be retried at the initial delay forever); it is
-                // reset once the stream has delivered a batch.
+                // Neither backoff nor liveness contact resets here: a connect
+                // is no proof of a working stream (one that fails on its first
+                // message would retry at the initial delay and clear an
+                // unreachable veto); both wait for a delivered batch or record.
                 if let Role::Index { sink, id } = sub.role {
                     sink.reconnected(id);
                 }
-                liveness::on_contact(sub.worker);
                 stream
             }
             Subscribed::Contacted => return Round::Again,
@@ -598,6 +585,9 @@ impl Rounds {
                     );
                     if let Role::Index { sink, id } = sub.role {
                         sink.resync(id, None, ResyncReason::OutOfRange);
+                        if let Some(state) = sub.worker.runtime_state() {
+                            state.record_kv_event_resync(ResyncReason::OutOfRange);
+                        }
                     }
                     backoff.reset();
                     return Round::Again;
@@ -629,6 +619,9 @@ impl Rounds {
         if snapshot.is_some() {
             if let Role::Index { sink, id } = sub.role {
                 sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+                if let Some(state) = sub.worker.runtime_state() {
+                    state.record_kv_event_resync(ResyncReason::SnapshotAbandoned);
+                }
             }
             warn!(
                 worker_url = %Endpoint::redacted_str(worker_url),
@@ -650,6 +643,9 @@ impl Rounds {
             }
             StreamResult::Error(e) => {
                 Metrics::record_kv_event_stream_error(worker_url, error_class(e.code()));
+                if let Some(state) = sub.worker.runtime_state() {
+                    state.record_kv_event_stream_error(e.code());
+                }
                 if e.code() == tonic::Code::DataLoss {
                     warn!(
                         worker_url = %Endpoint::redacted_str(worker_url),
@@ -659,6 +655,9 @@ impl Rounds {
                     );
                     if let Role::Index { sink, id } = sub.role {
                         sink.resync(id, None, ResyncReason::DataLoss);
+                        if let Some(state) = sub.worker.runtime_state() {
+                            state.record_kv_event_resync(ResyncReason::DataLoss);
+                        }
                     }
                     backoff.reset();
                     return Round::Again;
@@ -702,6 +701,9 @@ impl Rounds {
                 );
                 if let Role::Index { sink, id } = sub.role {
                     sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+                    if let Some(state) = sub.worker.runtime_state() {
+                        state.record_kv_event_resync(ResyncReason::SnapshotAbandoned);
+                    }
                 }
                 Round::Backoff
             }
@@ -744,6 +746,7 @@ impl Rounds {
         shutdown_rx: &mut oneshot::Receiver<()>,
     ) -> Drained {
         let mut applied = false;
+        let runtime = sub.worker.runtime_state();
         let on_load =
             |batch: &KvEventBatch, load: &EngineLoad| Self::forward_record(sub, batch, load);
         let result = match sub.role {
@@ -754,7 +757,7 @@ impl Rounds {
                 };
                 tokio::select! {
                     result = Self::process_stream(
-                        stream, sub.worker_url, sink, id, snapshot, on_batch, on_load,
+                        stream, runtime.as_deref(), sub.worker_url, sink, id, snapshot, on_batch, on_load,
                     ) => result,
                     _ = &mut *shutdown_rx => return Drained::Shutdown,
                 }
@@ -762,7 +765,9 @@ impl Rounds {
             Role::Loads => {
                 let on_batch = |_: &KvEventBatch| applied = true;
                 tokio::select! {
-                    result = Self::process_records(stream, sub.worker_url, on_batch, on_load) => result,
+                    result = Self::process_records(
+                        stream, runtime.as_deref(), sub.worker_url, on_batch, on_load,
+                    ) => result,
                     _ = &mut *shutdown_rx => return Drained::Shutdown,
                 }
             }
@@ -776,6 +781,7 @@ impl Rounds {
     /// stream has no cursor.
     async fn process_records(
         mut stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
+        runtime: Option<&WorkerRuntime>,
         worker_url: &str,
         mut on_batch: impl FnMut(&KvEventBatch),
         mut on_load: impl FnMut(&KvEventBatch, &EngineLoad),
@@ -795,11 +801,14 @@ impl Rounds {
                 on_load(&batch, load);
             }
             let disposition = if Self::is_load_only(&batch) {
-                "load_only"
+                KvBatchDisposition::LoadOnly
             } else {
-                "not_indexed"
+                KvBatchDisposition::NotIndexed
             };
-            Metrics::record_kv_event_batch(worker_url, disposition);
+            Metrics::record_kv_event_batch(worker_url, disposition.as_str());
+            if let Some(state) = runtime {
+                state.record_kv_event_batch(disposition);
+            }
         }
 
         StreamResult::Ended
@@ -811,8 +820,13 @@ impl Rounds {
     /// rank fits none goes to no sink, and the first such batch of the stream
     /// is said to the operator. A batch the sink took is `on_batch`'s;
     /// a gap ends the stream, for a replay.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stream loop passes runtime stats handle alongside sink and callbacks"
+    )]
     async fn process_stream<S: KvEventSink<Batch = KvEventBatch>>(
         mut stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
+        runtime: Option<&WorkerRuntime>,
         worker_url: &str,
         sink: &S,
         id: S::Id,
@@ -834,7 +848,13 @@ impl Rounds {
             if let Some(load) = &batch.load {
                 on_load(&batch, load);
                 if Self::is_load_only(&batch) {
-                    Metrics::record_kv_event_batch(worker_url, "load_only");
+                    Metrics::record_kv_event_batch(
+                        worker_url,
+                        KvBatchDisposition::LoadOnly.as_str(),
+                    );
+                    if let Some(state) = runtime {
+                        state.record_kv_event_batch(KvBatchDisposition::LoadOnly);
+                    }
                     continue;
                 }
             }
@@ -851,12 +871,20 @@ impl Rounds {
                          this stream's batches of such a rank are dropped"
                     );
                 }
-                Metrics::record_kv_event_batch(worker_url, "not_indexed");
+                Metrics::record_kv_event_batch(worker_url, KvBatchDisposition::NotIndexed.as_str());
+                if let Some(state) = runtime {
+                    state.record_kv_event_batch(KvBatchDisposition::NotIndexed);
+                }
                 continue;
             };
             if let Some(chunk) = &batch.snapshot {
                 match count_snapshot_chunk(snapshot, chunk) {
-                    Ok(true) => sink.resync(id, None, ResyncReason::Snapshot),
+                    Ok(true) => {
+                        sink.resync(id, None, ResyncReason::Snapshot);
+                        if let Some(state) = runtime {
+                            state.record_kv_event_resync(ResyncReason::Snapshot);
+                        }
+                    }
                     Ok(false) => {}
                     Err(mismatch) => {
                         *snapshot = None;
@@ -865,9 +893,22 @@ impl Rounds {
                 }
             }
             match admit_batch(sink, id, rank, &batch) {
-                BatchOutcome::Applied => on_batch(),
+                BatchOutcome::Applied => {
+                    on_batch();
+                    if let Some(state) = runtime {
+                        let disposition = if batch.snapshot.is_some() {
+                            KvBatchDisposition::Snapshot
+                        } else {
+                            KvBatchDisposition::Applied
+                        };
+                        state.record_kv_event_batch(disposition);
+                    }
+                }
                 BatchOutcome::Skipped => {}
                 BatchOutcome::Gap { expected, received } => {
+                    if let Some(state) = runtime {
+                        state.record_kv_event_gap(KvGapOutcome::ReplayRequested, 0);
+                    }
                     return StreamResult::GapDetected { expected, received };
                 }
             }
@@ -990,6 +1031,8 @@ fn count_snapshot_chunk(
 
 #[cfg(test)]
 mod tests {
+    mod contact_tests;
+
     use std::sync::Mutex;
 
     use tonic::Status;
@@ -2231,7 +2274,8 @@ mod tests {
                 reason = "the case awaits the task to its end"
             )]
             let drain = tokio::spawn(async move {
-                Rounds::process_stream(stream, URL, &sink, 7, &mut None, || {}, |_, _| {}).await
+                Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, || {}, |_, _| {})
+                    .await
             });
             assert!(
                 matches!(drain.await, Ok(StreamResult::Ended)),
@@ -2254,7 +2298,7 @@ mod tests {
         let stream = event_stream(&client).await;
         let sink = Said::default();
         let ended =
-            Rounds::process_stream(stream, URL, &sink, 7, &mut None, || {}, |_, _| {}).await;
+            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, || {}, |_, _| {}).await;
         assert!(matches!(ended, StreamResult::Ended), "the stream ends");
         assert_eq!(sink.calls(), ["admit 7 rank 0 seq 1"]);
     }
@@ -2426,6 +2470,7 @@ mod tests {
                         let (sink, mut snapshot) = (Said::default(), None);
                         let drain = Rounds::process_stream(
                             stream,
+                            None,
                             URL,
                             &sink,
                             7,
@@ -2438,6 +2483,7 @@ mod tests {
                     SubscriptionKind::Loads => {
                         let drain = Rounds::process_records(
                             stream,
+                            None,
                             URL,
                             |_| taken.set(taken.get() + 1),
                             |_, _| {},

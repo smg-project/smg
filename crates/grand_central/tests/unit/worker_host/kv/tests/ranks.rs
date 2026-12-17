@@ -5,17 +5,17 @@
 
 use super::*;
 
-const UPPER: &str = "http://a:8000#1";
+pub(super) const UPPER: &str = "http://a:8000#1";
 /// A second key at rank 0 of the first engine's address.
 const BESIDE: &str = "http://a:8000#0";
 
-const OTHER: &str = "http://b:8000";
+pub(super) const OTHER: &str = "http://b:8000";
 const THIRD: &str = "http://a:8000#2";
 const FOURTH: &str = "http://b:8000#1";
 const FIFTH: &str = "http://b:8000#2";
 
 /// The row of one rank of the engine at `engine`, which asks for events.
-fn rank_facts(key: &str, engine: &str, dp_rank: u16) -> WorkerFacts {
+pub(super) fn rank_facts(key: &str, engine: &str, dp_rank: u16) -> WorkerFacts {
     WorkerFacts {
         key: key.into(),
         engine: engine.into(),
@@ -33,18 +33,18 @@ fn rank_facts(key: &str, engine: &str, dp_rank: u16) -> WorkerFacts {
 
 /// An engine of three ranks: its rank 0 row, the host whose holder
 /// writes the store, and the feed the host opened for that row.
-struct Ranked {
+pub(super) struct Ranked {
     store: Arc<MemoryStore>,
     /// The tables the holder was handed: it makes each row's lane.
-    tables: Arc<KvTables>,
-    host: KvHost<Members>,
-    sink: Arc<KvAdapter>,
-    lower: WorkerId,
+    pub(super) tables: Arc<KvTables>,
+    pub(super) host: KvHost<Members>,
+    pub(super) sink: Arc<KvAdapter>,
+    pub(super) lower: WorkerId,
 }
 
 impl Ranked {
     /// Rank 0's row alone: rank 1's is laid by [`Self::upper`].
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let store = Arc::new(MemoryStore::new());
         let tables = Arc::new(KvTables::default());
         let objects = Arc::new(
@@ -72,20 +72,20 @@ impl Ranked {
     }
 
     /// Write the row `facts` state through the host's holder: its id.
-    fn write(&self, facts: WorkerFacts) -> WorkerId {
+    pub(super) fn write(&self, facts: WorkerFacts) -> WorkerId {
         let objects = &self.host.objects;
         let written = objects.upsert(&self.store, facts, Registrant::Control);
         written.expect("the store takes the write").id()
     }
 
     /// Rank 1's row, laid where it is not yet.
-    fn upper(&self) -> WorkerId {
+    pub(super) fn upper(&self) -> WorkerId {
         self.write(rank_facts(UPPER, URL, 1))
     }
 
     /// The rank 0 row of another engine at `key`, laid, with its feed
     /// opened by the host.
-    fn other(&self, key: &str) -> WorkerId {
+    pub(super) fn other(&self, key: &str) -> WorkerId {
         self.lowest(key, key)
     }
 

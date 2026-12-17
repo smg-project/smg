@@ -749,6 +749,7 @@ fn a_controllers_pair_leaves_its_word_with_its_thread() {
                 encoders_held: &[],
                 facts: &[],
                 prefill_classes: &[],
+                prepared_input: false,
             })
         } else {
             WorkerLists::Pair(pair)

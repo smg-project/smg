@@ -5,7 +5,11 @@ use std::{
     net::TcpListener,
     sync::{Mutex, PoisonError},
 };
+#[cfg(test)]
+use std::{collections::VecDeque, sync::Arc};
 
+#[cfg(test)]
+use anyhow::ensure;
 use anyhow::{Context, Result};
 
 use super::HOST;
@@ -34,7 +38,7 @@ impl Handed {
         // lock below is let go.
         let mut ports = Ports {
             numbers: Vec::with_capacity(count),
-            from: self,
+            from: Source::Handed(self),
         };
         let mut handed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut listeners = Vec::new();
@@ -50,12 +54,52 @@ impl Handed {
     }
 }
 
-/// The ports handed to one bed. They go back when the bed is gone.
+/// Where a bed draws its loopback ports from: free ports from a shared set, or
+/// ports a test has already bound.
+#[derive(Debug, Clone)]
+pub(super) enum Source {
+    Handed(&'static Handed),
+    #[cfg(test)]
+    Fixed(Arc<Mutex<VecDeque<u16>>>),
+}
+
+impl Source {
+    /// Picks `count` loopback ports from this source.
+    pub(super) fn pick(&self, count: usize) -> Result<Ports> {
+        match self {
+            Self::Handed(handed) => handed.pick(count),
+            #[cfg(test)]
+            Self::Fixed(queue) => {
+                let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                ensure!(
+                    queue.len() >= count,
+                    "too few preset ports: needed {count}, had {}",
+                    queue.len()
+                );
+                let numbers = queue.drain(..count).collect();
+                Ok(Ports {
+                    numbers,
+                    from: self.clone(),
+                })
+            }
+        }
+    }
+}
+
+/// A port source yielding `numbers` in order, for a test whose listeners
+/// already hold those ports bound.
+#[cfg(test)]
+pub(super) fn preset(numbers: impl IntoIterator<Item = u16>) -> Source {
+    Source::Fixed(Arc::new(Mutex::new(numbers.into_iter().collect())))
+}
+
+/// The ports handed to one bed. Handed ports go back when the bed is gone.
 #[derive(Debug)]
 pub(crate) struct Ports {
     numbers: Vec<u16>,
-    /// Where they were handed, and where they go back.
-    from: &'static Handed,
+    /// Where they were handed, and where they go back. A preset source takes
+    /// none back: the test whose listeners hold them keeps them.
+    from: Source,
 }
 
 impl Ports {
@@ -76,9 +120,15 @@ impl Ports {
 
 impl Drop for Ports {
     fn drop(&mut self) {
-        let mut handed = self.from.0.lock().unwrap_or_else(PoisonError::into_inner);
-        for port in &self.numbers {
-            handed.remove(port);
+        match &self.from {
+            Source::Handed(from) => {
+                let mut handed = from.0.lock().unwrap_or_else(PoisonError::into_inner);
+                for port in &self.numbers {
+                    handed.remove(port);
+                }
+            }
+            #[cfg(test)]
+            Source::Fixed(_) => {}
         }
     }
 }
