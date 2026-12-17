@@ -1566,10 +1566,12 @@ mod tests {
 
         // Multi-image large-conversion peak decline: a batch of 2 large
         // converting images (or gray behind RGB) declines to two-pass (`None`),
-        // while a single converting image and a batch of 2 RGB images stay on
-        // the one-pass road.
+        // while a single converting image and a passthrough RGB batch stay on
+        // the one-pass road (and a resized RGB batch stays one-pass on x86-64's
+        // banded resize, declining on portable unbanded resize).
         let big_gray = DynamicImage::ImageLuma8(image::GrayImage::new(2048, 2048));
         let big_rgb = DynamicImage::ImageRgb8(RgbImage::new(2048, 2048));
+        let pass_rgb = DynamicImage::ImageRgb8(RgbImage::new(512, 512));
         for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
             let before = wire_road_counts();
             assert!(
@@ -1587,8 +1589,15 @@ mod tests {
             assert_eq!(delta(before, wire_road_counts()), (0, 0));
             assert!(default_proc.preprocess_wire(&[&big_gray], dtype).is_some());
             assert!(default_proc
-                .preprocess_wire(&[&big_rgb, &big_rgb], dtype)
+                .preprocess_wire(&[&pass_rgb, &pass_rgb], dtype)
                 .is_some());
+            assert_eq!(
+                default_proc
+                    .preprocess_wire(&[&big_rgb, &big_rgb], dtype)
+                    .is_some(),
+                cfg!(target_arch = "x86_64"),
+                "2x 2048x2048 rgb ({dtype}) matches target banded vs unbanded scratch"
+            );
         }
     }
 }
