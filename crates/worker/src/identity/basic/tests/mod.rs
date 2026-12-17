@@ -1,5 +1,6 @@
 mod engine_connection;
 mod no_client;
+mod published_routing;
 mod running_window_label;
 
 use std::{thread, time::Duration};
@@ -13,6 +14,7 @@ use crate::{
         overload::OverloadThresholds,
     },
     identity::metadata::DecodingLabels,
+    runtime::CIRCUIT_OPEN_CODE,
     test_support::{no_health_check, BasicWorkerBuilder, RefusedAddress},
     worker::{HealthCheckConfig, WorkerSpec},
 };

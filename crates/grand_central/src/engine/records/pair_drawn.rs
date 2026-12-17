@@ -16,6 +16,10 @@ use crate::engine::{
 /// repeat attempts on that prefill list to ten per second, except for draws in flight.
 const NO_DRAW_BEHIND_A_REFUSAL_MICROS: u64 = 100_000;
 
+/// One side's records, worker handles, and live reads for an O(1) overload shed check.
+#[cfg(feature = "in-process")]
+type SideState<'a> = (&'a PoolRecords, &'a [Arc<dyn Worker>], &'a Live<'a>);
+
 /// The stamp asks the host whether it admits a drawn place.
 type DrawnWorkers<'a> = (
     &'a [Arc<dyn Worker>],
@@ -169,5 +173,50 @@ impl PoolRecords {
         } else {
             Err(PairFallback::NoRetry)
         }
+    }
+
+    /// Answer an all-overloaded pair refusal in O(1) from both lists' cached
+    /// published routing summaries, without writing any records or calling gates.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn decide_pair_overloaded_shed(
+        engine: &Engine,
+        facts: &RequestFacts<'_>,
+        cx: &Constraints<'_>,
+        classes: &PartnerClasses,
+        [prefills, decodes]: [SideState<'_>; 2],
+        (scratch, room): (&mut Scratch, &mut Decision),
+    ) -> bool {
+        let (prefills, prefill_workers, prefill_live) = prefills;
+        let (decodes, decode_workers, decode_live) = decodes;
+        if prefill_live.verdicts.is_some()
+            || decode_live.verdicts.is_some()
+            || prefills.is_empty()
+            || decodes.is_empty()
+            || !classes.one_pair_over(prefills.len(), decodes.len())
+        {
+            return false;
+        }
+        let word = published_word();
+        let prefill_state = prefills.standing_state(prefill_workers, word);
+        let decode_state = decodes.standing_state(decode_workers, word);
+        let prefills_overloaded = prefill_state == Self::STAND_ALL_OVERLOADED;
+        let prefills_have_available =
+            prefill_state & (Self::STAND_ALL_AVAILABLE | Self::STAND_ANY_AVAILABLE) != 0;
+        let decodes_overloaded = decode_state == Self::STAND_ALL_OVERLOADED;
+        if !prefills_overloaded && !(prefills_have_available && decodes_overloaded) {
+            return false;
+        }
+        engine.decide_pair_overloaded_shed(
+            facts,
+            cx,
+            prefills.generation,
+            prefills_overloaded,
+            prefills_have_available,
+            decodes_overloaded,
+            scratch,
+            room,
+        )
     }
 }

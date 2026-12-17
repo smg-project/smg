@@ -779,17 +779,10 @@ impl<'a> PairLists<'a> {
             let apart;
             let came = facts.seed;
             let mut facts = facts;
-            if spec.engine().pairs_drawn()
+            if spec.engine().pairs_drawn_or_sheds()
                 && held.is_none()
-                && PoolRecords::pair_drawn_now(
-                    spec.engine(),
-                    live.rests(),
-                    [prefill_records, decode_records],
-                    facts,
-                    cx,
-                    self.classes,
-                )
                 && said.is_none()
+                && !stepped.sizes()
                 && facts.tried.is_empty()
                 && cx.excluded.is_empty()
                 && cx.places.is_none()
@@ -803,67 +796,95 @@ impl<'a> PairLists<'a> {
                 && self.decode_stalled.is_empty()
                 && self.prefill_held.is_empty()
                 && self.decode_held.is_empty()
-                && !spec.needs().signal_cells
-                && !spec.engine().needs_for_phase(Phase::Prefill).affinity
-                && !spec.engine().needs_for_phase(Phase::Decode).affinity
             {
-                let (classes, admission) = (self.classes, self.admission);
-                let GatesRead {
-                    prefills: asked_prefills,
-                    decodes: asked_decodes,
-                } = &mut buffers.gates;
-                asked_prefills.clear();
-                asked_decodes.clear();
-                let mut prefill_stamp = |row: &mut Candidate| {
-                    let at = row.position as usize;
-                    row.pair_class = classes.prefills().get(at).copied().unwrap_or(0);
-                    let asks = || admission.has_capacity(at);
-                    row.has_capacity = GatesRead::once(asked_prefills, row.position, asks);
-                };
-                let mut decode_stamp = |row: &mut Candidate| {
-                    let at = row.position as usize;
-                    row.pair_class = classes.decodes().get(at).copied().unwrap_or(0);
-                    let asks = || admission.has_room(at);
-                    row.has_room = GatesRead::once(asked_decodes, row.position, asks);
-                };
-                let Err(fallback) = PoolRecords::decide_pair_drawn(
-                    spec.engine(),
-                    facts,
-                    cx,
-                    [
-                        (prefill_records, (workers, &live, &mut prefill_stamp)),
-                        (
-                            decode_records,
-                            (decode_workers, &decode_live, &mut decode_stamp),
-                        ),
-                    ],
-                    || admission.refused_places(),
-                    [prefills.taken(), decodes.taken()],
-                    (&mut buffers.scratch, room),
-                ) else {
-                    // Neither phase reads holders here. Clear both columns and
-                    // record no sent prefixes.
+                if !live.rests()
+                    && spec.engine().pairs_shed_overloaded()
+                    && PoolRecords::decide_pair_overloaded_shed(
+                        spec.engine(),
+                        facts,
+                        cx,
+                        self.classes,
+                        [
+                            (prefill_records, workers, &live),
+                            (decode_records, decode_workers, &decode_live),
+                        ],
+                        (&mut buffers.scratch, room),
+                    )
+                {
                     buffers.columns.iter_mut().for_each(overlap::Column::rest);
                     return;
-                };
-                if buffers.gates.asked() {
-                    read = Some(&buffers.gates);
-                    // Gate calls can change availability on either list.
-                    live = live.rested_where(live.rests(), |word| {
-                        prefill_records.stands(workers, word)
-                            && decode_records.stands(decode_workers, word)
-                    });
-                    decode_live = live.for_side(Role::Decode, decode_key);
-                    if buffers.gates.refused() {
-                        prefill_records.refused_draw(&fallback, facts.now_micros);
-                    }
                 }
-                if fallback.retried() {
-                    apart = RequestFacts {
-                        seed: facts.seed ^ REFUSED_DRAW_STREAM,
-                        ..*facts
+                if spec.engine().pairs_drawn()
+                    && PoolRecords::pair_drawn_now(
+                        spec.engine(),
+                        live.rests(),
+                        [prefill_records, decode_records],
+                        facts,
+                        cx,
+                        self.classes,
+                    )
+                    && !spec.needs().signal_cells
+                    && !spec.engine().needs_for_phase(Phase::Prefill).affinity
+                    && !spec.engine().needs_for_phase(Phase::Decode).affinity
+                {
+                    let (classes, admission) = (self.classes, self.admission);
+                    let GatesRead {
+                        prefills: asked_prefills,
+                        decodes: asked_decodes,
+                    } = &mut buffers.gates;
+                    asked_prefills.clear();
+                    asked_decodes.clear();
+                    let mut prefill_stamp = |row: &mut Candidate| {
+                        let at = row.position as usize;
+                        row.pair_class = classes.prefills().get(at).copied().unwrap_or(0);
+                        let asks = || admission.has_capacity(at);
+                        row.has_capacity = GatesRead::once(asked_prefills, row.position, asks);
                     };
-                    facts = &apart;
+                    let mut decode_stamp = |row: &mut Candidate| {
+                        let at = row.position as usize;
+                        row.pair_class = classes.decodes().get(at).copied().unwrap_or(0);
+                        let asks = || admission.has_room(at);
+                        row.has_room = GatesRead::once(asked_decodes, row.position, asks);
+                    };
+                    let Err(fallback) = PoolRecords::decide_pair_drawn(
+                        spec.engine(),
+                        facts,
+                        cx,
+                        [
+                            (prefill_records, (workers, &live, &mut prefill_stamp)),
+                            (
+                                decode_records,
+                                (decode_workers, &decode_live, &mut decode_stamp),
+                            ),
+                        ],
+                        || admission.refused_places(),
+                        [prefills.taken(), decodes.taken()],
+                        (&mut buffers.scratch, room),
+                    ) else {
+                        // Neither phase reads holders here. Clear both columns and
+                        // record no sent prefixes.
+                        buffers.columns.iter_mut().for_each(overlap::Column::rest);
+                        return;
+                    };
+                    if buffers.gates.asked() {
+                        read = Some(&buffers.gates);
+                        // Gate calls can change availability on either list.
+                        live = live.rested_where(live.rests(), |word| {
+                            prefill_records.stands(workers, word)
+                                && decode_records.stands(decode_workers, word)
+                        });
+                        decode_live = live.for_side(Role::Decode, decode_key);
+                        if buffers.gates.refused() {
+                            prefill_records.refused_draw(&fallback, facts.now_micros);
+                        }
+                    }
+                    if fallback.retried() {
+                        apart = RequestFacts {
+                            seed: facts.seed ^ REFUSED_DRAW_STREAM,
+                            ..*facts
+                        };
+                        facts = &apart;
+                    }
                 }
             }
             // At rest, recheck both lists after any intervening host call before

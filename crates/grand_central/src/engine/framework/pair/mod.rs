@@ -31,7 +31,7 @@ use super::{
 #[cfg(feature = "in-process")]
 use super::{
     pair_classes::PartnerClasses, run_side_drawn_written, DrawnPair, DrawnSide, Marks, PairDrawn,
-    PairFallback, RefusedPlaces, RowTests, WRITTEN_PAIR_FROM,
+    PairFallback, Plan, RefusedPlaces, RowTests, WRITTEN_PAIR_FROM,
 };
 // The two imports under `cfg(doc)` hold names that only doc links of this
 // module use.
@@ -40,7 +40,10 @@ use super::{PairTable, Picker, Scorer};
 #[cfg(doc)]
 use crate::{document::spec::Needs, tracking::lease::Lease};
 #[cfg(feature = "in-process")]
-use crate::{engine::view::Phase, Draw};
+use crate::{
+    engine::{decision::Survivors, view::Phase},
+    Draw,
+};
 use crate::{
     engine::{
         decision::{
@@ -95,6 +98,11 @@ pub(crate) enum FollowsBy {
     /// ([`Engine::decide_decode`]).
     Request,
 }
+
+#[cfg(feature = "in-process")]
+pub(super) const PAIRS_DRAWN: u8 = 1;
+#[cfg(feature = "in-process")]
+const PAIRS_SHED: u8 = 2;
 
 impl Engine {
     /// The `pd-pair` plan, and the pair half of `epd`: the prefill profile
@@ -936,8 +944,116 @@ impl Engine {
     /// decision asks first, at one load ([`Self::pair_drawn_for`] asks the
     /// rest of the request's own binding).
     #[cfg(feature = "in-process")]
+    #[inline(always)]
     pub(crate) const fn pairs_drawn(&self) -> bool {
-        self.pairs_drawn
+        self.pair_fast & PAIRS_DRAWN != 0
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn pairs_shed_overloaded(&self) -> bool {
+        self.pair_fast & PAIRS_SHED != 0
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn pairs_drawn_or_sheds(&self) -> bool {
+        self.pair_fast != 0
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(super) fn refresh_pairs_drawn(&mut self) {
+        let drawn = |kind| self.bindings.iter().any(|entry| entry.pair_drawn == kind);
+        self.pairs_drawn_in = [drawn(DrawnPair::Two), drawn(DrawnPair::ItsPass)];
+        if self.pairs_drawn_in == [false; 2] {
+            self.pair_fast &= !PAIRS_DRAWN;
+        } else {
+            self.pair_fast |= PAIRS_DRAWN;
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(super) fn refresh_pairs_shed(&mut self) {
+        let sheds = self
+            .bindings
+            .iter()
+            .any(|entry| entry.binding.plan != Plan::Single && entry.vetoed == AllVetoed::Shed);
+        if sheds {
+            self.pair_fast |= PAIRS_SHED;
+        } else {
+            self.pair_fast &= !PAIRS_SHED;
+        }
+    }
+
+    /// Answer an all-overloaded pair refusal in O(1) when the binding sheds,
+    /// both profiles use stock row filters with no scope, and published routing
+    /// summaries guarantee saturation.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pair inputs, published side summaries, scratch and room"
+    )]
+    pub(crate) fn decide_pair_overloaded_shed(
+        &self,
+        facts: &RequestFacts<'_>,
+        cx: &Constraints<'_>,
+        generation: u64,
+        prefills_overloaded: bool,
+        prefills_have_available: bool,
+        decodes_overloaded: bool,
+        scratch: &mut Scratch,
+        room: &mut Decision,
+    ) -> bool {
+        if cx.overload_lifted || states_more_than_its_lists(facts, cx) {
+            return false;
+        }
+        let Some(entry) = self.pair_entry_of(facts) else {
+            return false;
+        };
+        if entry.vetoed != AllVetoed::Shed || entry.labels != 0 || entry.canary.is_some() {
+            return false;
+        }
+        let [prefill_index, decode_index] = live_sides(&entry.binding);
+        let (prefill_at, decode_at) = (usize::from(prefill_index), usize::from(decode_index));
+        let (Some(prefill_tests), Some(decode_tests)) = (
+            self.row_tests.get(prefill_at).copied().flatten(),
+            self.row_tests.get(decode_at).copied().flatten(),
+        ) else {
+            return false;
+        };
+        if self.marks[prefill_at].scoped()
+            || self.marks[decode_at].scoped()
+            || self.places_side(entry, prefill_index, PairSide::Prefill, facts)
+            || self.places_side(entry, decode_index, PairSide::Decode, facts)
+        {
+            return false;
+        }
+        let (side, over) =
+            if prefills_overloaded && prefill_tests.hard().health_test_left_out().is_none() {
+                (PairSide::Prefill, ShedOver::Prefills)
+            } else if prefills_have_available
+                && decodes_overloaded
+                && decode_tests.hard().health_test_left_out().is_none()
+            {
+                (PairSide::Decode, ShedOver::Decodes)
+            } else {
+                return false;
+            };
+        scratch.found = entry.sides;
+        scratch.single.no_lift();
+        scratch.shed_over = Some(over);
+        let trace = Trace {
+            profile: prefill_index,
+            survivors: Survivors::counted(0),
+            seed: facts.seed,
+            generation,
+            ..Trace::default()
+        };
+        let veto = NotOverloaded.name();
+        *room = shed(reason_of(veto), veto, trace).of_side(side);
+        true
     }
 
     /// Whether some binding's pair may be asked by its draws in this kind

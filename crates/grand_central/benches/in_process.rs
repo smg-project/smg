@@ -2684,7 +2684,10 @@ fn measure(
         }
         _ => false,
     };
-    let check_list = spec.needs().loads && !one_pick && !admitted::refuses_before_pick(run);
+    let check_list = spec.needs().loads
+        && !one_pick
+        && !admitted::refuses_before_pick(run)
+        && run.refused != pair::Refused::Overload;
     if let Some(read) = converted.as_ref().filter(|_| check_list) {
         assert!(read() > 0, "the list converted its reports during warm-up");
     }

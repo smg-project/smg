@@ -557,10 +557,8 @@ impl Engine {
         // So were its flags of drawn pairs, per kind: read again without
         // this binding's.
         #[cfg(feature = "in-process")]
-        if self.pairs_drawn {
-            let drawn = |kind| self.bindings.iter().any(|entry| entry.pair_drawn == kind);
-            self.pairs_drawn_in = [drawn(DrawnPair::Two), drawn(DrawnPair::ItsPass)];
-            self.pairs_drawn = self.pairs_drawn_in != [false; 2];
+        if self.pairs_drawn() {
+            self.refresh_pairs_drawn();
         }
         Ok(())
     }

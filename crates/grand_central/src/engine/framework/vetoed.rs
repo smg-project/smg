@@ -68,6 +68,7 @@ impl Engine {
         for (variant, live) in self.shadow_rules.iter_mut().zip(&source.shadow_rules) {
             variant.1 = live.1;
         }
+        self.refresh_pairs_shed();
     }
 
     /// The validator supplies both rules in binding order. Hand-built engines steer.
@@ -87,6 +88,8 @@ impl Engine {
         if let Some((_, vetoed)) = self.shadow_rules.get_mut(at) {
             *vetoed = rule(shadow);
         }
+        #[cfg(feature = "in-process")]
+        self.refresh_pairs_shed();
     }
 
     /// Whether binding `at` and its shadow refuse where every worker is vetoed.

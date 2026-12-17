@@ -51,7 +51,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     load::state::LoadSnapshot,
-    runtime::{published_word, WorkerRuntime},
+    runtime::{published_word, PublishedRouting, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
@@ -954,10 +954,10 @@ pub struct PoolRecords {
     /// The number the list's fixed rows are known by ([`serial`]).
     serial: NonZeroU64,
     /// The process's word of published routing states the list's workers
-    /// were last asked under, shifted left by one, and in the low bit
-    /// whether every one of them said available ([`Self::stands`]). Zero
-    /// before the first question: the word starts at one. A word of two
-    /// to the 63rd or more equals no kept value: every decision asks.
+    /// were last asked under, shifted left by three, with the low three bits
+    /// summarizing the list (`STAND_OTHER`, `STAND_ALL_AVAILABLE`,
+    /// `STAND_ANY_AVAILABLE`, `STAND_ALL_OVERLOADED`). Zero before the first
+    /// question: the word starts at one.
     standing: AtomicU64,
     /// The claim to ask the list's workers ([`Self::ask`]): taken by one
     /// compare and exchange and never waited for, as the conversion's is.
@@ -1179,6 +1179,21 @@ impl PoolRecords {
             .then_some(&*self.states)
     }
 
+    const STAND_OTHER: u64 = 0;
+    const STAND_ALL_AVAILABLE: u64 = 1;
+    const STAND_ANY_AVAILABLE: u64 = 2;
+    const STAND_ALL_OVERLOADED: u64 = 4;
+    const STAND_MASK: u64 = 7;
+
+    #[inline]
+    pub(crate) fn standing_state(&self, workers: &[Arc<dyn Worker>], word: u64) -> u64 {
+        let standing = self.standing.load(Ordering::Acquire);
+        if standing >> 3 == word {
+            return standing & Self::STAND_MASK;
+        }
+        self.ask(workers, word)
+    }
+
     /// Whether every worker of the list, `workers`, says that its published
     /// routing state is available ([`Worker::published_available`]), as
     /// asked under `word`, a value of the process's word of published
@@ -1195,10 +1210,10 @@ impl PoolRecords {
     #[inline]
     pub(crate) fn stands(&self, workers: &[Arc<dyn Worker>], word: u64) -> bool {
         let standing = self.standing.load(Ordering::Acquire);
-        if standing >> 1 == word {
-            return standing & 1 == 1;
+        if standing >> 3 == word {
+            return standing & Self::STAND_ALL_AVAILABLE != 0;
         }
-        self.ask(workers, word)
+        self.ask(workers, word) == Self::STAND_ALL_AVAILABLE
     }
 
     /// [`Self::stands`] by the list's kept answer alone: no worker is
@@ -1209,25 +1224,61 @@ impl PoolRecords {
     #[inline]
     pub(crate) fn stood(&self, word: u64) -> bool {
         let standing = self.standing.load(Ordering::Acquire);
-        standing >> 1 == word && standing & 1 == 1
+        standing >> 3 == word && standing & Self::STAND_ALL_AVAILABLE != 0
     }
 
-    /// Asks every worker of the list whether its published state is
-    /// available, under the list's claim, and leaves the answer with
-    /// `word` ([`Self::stands`]). The word was read before the workers are
-    /// asked, so an answer left under it is never newer than it says: a
-    /// state that moves behind a worker's answer moves the process's word
-    /// past it.
+    /// Summarize the list's published routing states under the list's claim
+    /// and store the result with `word` if the process word stayed unchanged.
     #[cold]
     #[inline(never)]
-    fn ask(&self, workers: &[Arc<dyn Worker>], word: u64) -> bool {
+    fn ask(&self, workers: &[Arc<dyn Worker>], word: u64) -> u64 {
         let Some(_claim) = self.asking.try_lock() else {
-            return false;
+            return Self::STAND_OTHER;
         };
-        let available = workers.iter().all(|worker| worker.published_available());
-        self.standing
-            .store(word << 1 | u64::from(available), Ordering::Release);
-        available
+        let state = if self.states.len() == workers.len() && !workers.is_empty() {
+            let mut all_available = true;
+            let mut any_available = false;
+            let mut any_overloaded = false;
+            let mut all_overloaded_or_unavailable = true;
+            for rt in &self.states {
+                match rt.published_routing() {
+                    PublishedRouting::Available => {
+                        any_available = true;
+                        all_overloaded_or_unavailable = false;
+                    }
+                    PublishedRouting::Overloaded => {
+                        all_available = false;
+                        any_overloaded = true;
+                    }
+                    PublishedRouting::Unavailable => {
+                        all_available = false;
+                    }
+                    _ => {
+                        all_available = false;
+                        all_overloaded_or_unavailable = false;
+                    }
+                }
+            }
+            if all_available {
+                Self::STAND_ALL_AVAILABLE
+            } else if any_available {
+                Self::STAND_ANY_AVAILABLE
+            } else if any_overloaded && all_overloaded_or_unavailable {
+                Self::STAND_ALL_OVERLOADED
+            } else {
+                Self::STAND_OTHER
+            }
+        } else if workers.iter().all(|worker| worker.published_available()) {
+            Self::STAND_ALL_AVAILABLE
+        } else {
+            Self::STAND_OTHER
+        };
+        // Reject a torn all-overloaded scan if any published state moved during the pass.
+        if state == Self::STAND_ALL_OVERLOADED && published_word() != word {
+            return Self::STAND_OTHER;
+        }
+        self.standing.store(word << 3 | state, Ordering::Release);
+        state
     }
 
     /// How many picks ahead of a whole decision leave their pass out

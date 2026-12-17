@@ -133,12 +133,20 @@ pub(super) const ROUTING_STATE_SERIES: [(&str, &str); 9] = [
     ("excluded", "circuit_open"),
 ];
 
+/// Set alongside a series code when the circuit breaker is open so tripping an
+/// overloaded worker's breaker moves [`published_word`] and `breaker_allows`
+/// checks both `circuit_open` and overloaded+open with one bitmask test.
+pub(super) const BREAKER_OPEN_BIT: u8 = 0x40;
+
+const CIRCUIT_OPEN_SERIES: u8 = 9;
+
 /// The published-state code of the `circuit_open` series (its index plus
-/// one): the one series a read of the breaker can end, when the breaker's
-/// timeout moves it from open to half-open.
-pub(super) const CIRCUIT_OPEN_CODE: u8 = 9;
+/// one, with [`BREAKER_OPEN_BIT`] set): the series a read of the breaker
+/// can end when the breaker's timeout moves it from open to half-open.
+#[cfg(test)]
+pub(super) const CIRCUIT_OPEN_CODE: u8 = CIRCUIT_OPEN_SERIES | BREAKER_OPEN_BIT;
 const _: () = assert!(matches!(
-    ROUTING_STATE_SERIES[CIRCUIT_OPEN_CODE as usize - 1]
+    ROUTING_STATE_SERIES[CIRCUIT_OPEN_SERIES as usize - 1]
         .1
         .as_bytes(),
     b"circuit_open"
@@ -156,6 +164,22 @@ const _: () = assert!(matches!(
     b"available"
 ));
 
+const PENDING_CODE: u8 = 2;
+const DRAINING_CODE: u8 = 5;
+const OVERLOADED_CODE: u8 = 6;
+const _: () = assert!(matches!(
+    (
+        ROUTING_STATE_SERIES[PENDING_CODE as usize - 1].1.as_bytes(),
+        ROUTING_STATE_SERIES[DRAINING_CODE as usize - 1]
+            .1
+            .as_bytes(),
+        ROUTING_STATE_SERIES[OVERLOADED_CODE as usize - 1]
+            .1
+            .as_bytes(),
+    ),
+    (b"pending", b"draining", b"overloaded")
+));
+
 /// The bit an instance the registry retired sets on the published code when
 /// a fact it still writes moves (a trip of the breaker it may share with its
 /// replacement, a stall or an overload on the shared runtime). It can assert
@@ -164,7 +188,29 @@ const _: () = assert!(matches!(
 /// first read by an instance the registry holds publishes again from the
 /// facts, which clears the bit.
 pub(super) const STALE_BIT: u8 = 0x80;
-const _: () = assert!(STALE_BIT as usize > ROUTING_STATE_SERIES.len());
+pub(super) const SERIES_MASK: u8 = !(STALE_BIT | BREAKER_OPEN_BIT);
+const _: () = assert!(
+    BREAKER_OPEN_BIT as usize > ROUTING_STATE_SERIES.len()
+        && STALE_BIT as usize > ROUTING_STATE_SERIES.len()
+        && BREAKER_OPEN_BIT & STALE_BIT == 0
+);
+
+/// Summary of a worker's published routing state for O(1) pool checks.
+///
+/// Every transition out of `Available`, `Overloaded`, or `Unavailable` moves
+/// [`published_word`], so a cached summary remains valid while that word stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PublishedRouting {
+    /// Unpublished, stale, stalled-only, or breaker-open without overload.
+    Other,
+    /// Ready with no overload, stall, or open circuit breaker.
+    Available,
+    /// Ready and overloaded, with the circuit breaker permitting execution.
+    Overloaded,
+    /// Not ready, or ready and overloaded with an open circuit breaker.
+    Unavailable,
+}
 
 /// The process's count of moves of a published code, alone on its cache
 /// lines: every routing decision may load it, and a write beside it would
@@ -928,6 +974,29 @@ impl WorkerRuntime {
     /// instance marked it.
     pub fn published_state(&self) -> u8 {
         self.published_state.load(Ordering::Acquire)
+    }
+
+    /// Classify the last published routing state for O(1) pool-level checks.
+    #[inline]
+    pub fn published_routing(&self) -> PublishedRouting {
+        let code = self.published_state();
+        if code == AVAILABLE_CODE {
+            return PublishedRouting::Available;
+        }
+        if code == OVERLOADED_CODE {
+            return PublishedRouting::Overloaded;
+        }
+        if code & STALE_BIT != 0 {
+            return PublishedRouting::Other;
+        }
+        let series = code & SERIES_MASK;
+        if (PENDING_CODE..=DRAINING_CODE).contains(&series)
+            || code == (OVERLOADED_CODE | BREAKER_OPEN_BIT)
+        {
+            PublishedRouting::Unavailable
+        } else {
+            PublishedRouting::Other
+        }
     }
 
     /// Mark the published code stale (the `STALE_BIT`). Called under

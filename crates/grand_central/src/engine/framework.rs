@@ -7956,11 +7956,11 @@ pub struct Engine {
     /// request's binding is resolved.
     #[cfg(feature = "in-process")]
     written_least: usize,
-    /// Whether some binding's pair may be asked by its draw
-    /// ([`Entry::pair_drawn`]): a document with no such binding is told so
-    /// at one load, before a pair's decision asks anything of its request.
+    /// Bit flags for fast pair paths: bit 0 (`PAIRS_DRAWN`) means some pair
+    /// binding may draw; bit 1 (`PAIRS_SHED`) means some pair binding sheds
+    /// when all workers are overloaded.
     #[cfg(feature = "in-process")]
-    pairs_drawn: bool,
+    pair_fast: u8,
     /// [`Self::pairs_drawn`] of each kind of decision: first of one that
     /// reads its records whole, where a pick of two's pair is asked, then
     /// of one whose records rest, where a pair whose draws are their
@@ -10210,7 +10210,7 @@ impl Engine {
             #[cfg(feature = "in-process")]
             written_least,
             #[cfg(feature = "in-process")]
-            pairs_drawn: pairs_drawn_in[0] || pairs_drawn_in[1],
+            pair_fast: u8::from(pairs_drawn_in[0] || pairs_drawn_in[1]) * pair::PAIRS_DRAWN,
             #[cfg(feature = "in-process")]
             pairs_drawn_in,
             // Under a document that stands whole every binding does: no

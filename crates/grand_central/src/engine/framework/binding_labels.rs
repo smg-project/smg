@@ -37,9 +37,7 @@ impl Engine {
         #[cfg(feature = "in-process")]
         {
             entry.pair_drawn = DrawnPair::No;
-            let drawn = |kind| self.bindings.iter().any(|entry| entry.pair_drawn == kind);
-            self.pairs_drawn_in = [drawn(DrawnPair::Two), drawn(DrawnPair::ItsPass)];
-            self.pairs_drawn = self.pairs_drawn_in.contains(&true);
+            self.refresh_pairs_drawn();
             if let Err(at) = self.held_masks.binary_search(&mask) {
                 self.held_masks.insert(at, mask);
             }
