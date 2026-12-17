@@ -2853,9 +2853,12 @@ impl Relaying<'_> {
     /// The trade-off: until that live batch comes, the record ends where
     /// the pages stopped. An engine that goes idle right after a start
     /// replay cut short publishes nothing that would expose the tail, so
-    /// the window reads as whole from its first batch and a subscriber from
-    /// zero is served that prefix from the history, without the tail and
-    /// without a mark that it is missing. The engine's next batch fills the
+    /// nothing marks it missing: a replay that reached back to the
+    /// publisher's first batch leaves a window that reads as whole from it,
+    /// and a subscriber from zero is served that prefix from the history
+    /// without the tail; one that did not leaves holes before its start, and
+    /// the subscriber's snapshot marks those as unknown, but not the tail.
+    /// The engine's next batch fills the
     /// tail as a gap (live subscribers get it in order). A restart in that
     /// time is read as usual.
     async fn prime_from_replay(&mut self) -> bool {
