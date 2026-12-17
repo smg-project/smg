@@ -720,10 +720,19 @@ impl WidthAnchor {
 
     // A partial listing can be the only record of the old membership.
     // A resolved departure dates survivors even at constant width.
-    fn dates_departure(&self, poll: &PolledWidth) -> bool {
-        self.conflict.is_some()
-            || self.coverage.expected > poll.polled
+    fn dates_departure(&self, poll: &PolledWidth, dropped: bool) -> bool {
+        (dropped && (self.conflict.is_some() || self.coverage.expected > poll.polled))
             || (self.floor_at.is_some() && self.coverage.observed & !poll.mask != 0)
+    }
+
+    // A measured push can postdate the reply even though its transport
+    // margin places capacity before the join. Only active members vote.
+    fn current_pressure(&self, rank: i32, at: Instant) -> bool {
+        self.confirmed_mask & self.polled_mask & rank_bit(rank) != 0
+            && self.floor_at.is_some_and(|(_, received)| {
+                at.checked_add(PUSHED_ONE_WAY_MARGIN)
+                    .is_some_and(|end| end > received && !self.retired(rank, end))
+            })
     }
 
     /// Update width expectations, verified poll anchor, and barrier from one poll.
@@ -748,7 +757,7 @@ impl WidthAnchor {
             self.conflict = None;
             return self.bump(samples, asked, false, None);
         }
-        let date_departure = departed && self.dates_departure(w);
+        let date_departure = self.dates_departure(w, departed);
         let previous = self.coverage;
         let full_listing = w.verified.is_some() && ranks == w.mask;
         let reset_width = w.complete || departed;
@@ -1380,15 +1389,18 @@ impl RankSample {
             row.max_running_requests = polled.max_running_requests;
         }
         let at = row.sampled_at.unwrap_or(received);
+        // An age cannot encode a time later than this row. Keep the
+        // same absolute time the first publication could represent.
+        let measured = (polled.max_total_num_tokens > 0).then_some(received.min(at));
         if self.used.is_none_or(|t| t < asked) {
             row.num_used_tokens = polled.num_used_tokens;
-            self.used = (polled.max_total_num_tokens > 0).then_some(received);
+            self.used = measured;
             row.kept.insert(LoadTelemetry::USED_TOKENS);
             row.kept_used_tokens_age_ms = age_at(&mut self.used, true, at);
         }
         if self.total.is_none_or(|t| t < asked) {
             row.max_total_num_tokens = polled.max_total_num_tokens;
-            self.total = (polled.max_total_num_tokens > 0).then_some(received);
+            self.total = measured;
             row.kept.insert(LoadTelemetry::TOTAL_TOKENS);
             row.kept_total_tokens_age_ms = age_at(&mut self.total, true, at);
         }
@@ -1906,15 +1918,20 @@ impl<G: Generation> WorkerMonitor<G> {
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank);
         let retired = file.width.retired(dp_rank, sampled_at);
+        let exclude = retired
+            && (record.dp_rank_count() == Some(0)
+                || !file.width.current_pressure(dp_rank, sampled_at));
         // An older push proves liveness but cannot overwrite or vote
         // again on behalf of a later sample of this generation.
         let superseded = slot.is_ok_and(|i| {
             let sample = &file.samples[i];
             sample.belongs_to(version) && sample.verdict_floor.is_some_and(|at| sampled_at < at)
         });
+        let keep_live = superseded
+            || (exclude && slot.is_ok_and(|i| file.samples[i].counts_for_verdict(version)));
         let at = match slot {
             Ok(at) if file.samples[at].keeps_rank(version, false) => return,
-            Ok(at) if superseded => {
+            Ok(at) if keep_live => {
                 if !retired && record.dp_rank_count() != Some(0) {
                     file.samples[at].merge_counts(
                         &mut report.loads[at],
@@ -1947,7 +1964,7 @@ impl<G: Generation> WorkerMonitor<G> {
         });
         let s = &mut file.samples[at];
         // A superseded reading can still supply independent width evidence.
-        if let Some(n) = stated.filter(|&n| n > 0) {
+        if let Some(n) = stated.filter(|&n| !retired && n > 0) {
             // A late smaller width must not redate the inherited floor.
             if s.explicit_width
                 .is_none_or(|(old, at)| (sampled_at, n) >= (at, old))
@@ -1955,11 +1972,17 @@ impl<G: Generation> WorkerMonitor<G> {
                 s.explicit_width = Some((n, sampled_at));
             }
         }
-        if superseded {
+        if keep_live {
             s.rejected = true;
-            s.width = RowWidth::Unverified(s.width.pushed_floor().max(stated.unwrap_or(0)));
+            let floor = s.width.pushed_floor();
+            s.width = RowWidth::Unverified(if retired {
+                floor
+            } else {
+                floor.max(stated.unwrap_or(0))
+            });
         } else {
-            let stale = file.width.barrier.is_some_and(|b| sampled_at < b)
+            let stale = retired
+                || file.width.barrier.is_some_and(|b| sampled_at < b)
                 || s.last_pushed_at.is_some_and(|p| sampled_at < p);
             let prev = if pinned { 0 } else { s.width.pushed_floor() };
             // A shrink racing a contradictory poll cannot retire a wider
@@ -1978,7 +2001,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     pushed_floor: n,
                 },
             };
-            if !pinned {
+            if !pinned && !retired {
                 file.width.coverage.observed |= rank_bit(dp_rank);
             }
             if !stale && !racing_shrink {
@@ -1987,7 +2010,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let row = &mut report.loads[at];
             row.is_placeholder = stated == Some(0);
             s.date(row, (sampled_at, received_at), version, width);
-            s.verdict_excluded = retired;
+            s.verdict_excluded = exclude;
             report.sampled_at = Some(sampled_at);
         }
         report.timestamp.clear();
@@ -1998,7 +2021,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // Keep the receipt and its row under the same lock. Skip `for_verdict`
         // cloning when overload protection is disabled on this worker.
         if let Some(classic) = &self.classic {
-            if retired || superseded {
+            if exclude || superseded {
                 classic.record_receipt(worker.url(), dp_rank, received_at);
             } else {
                 let reading = if worker.metadata().overload.is_enabled() {
@@ -2359,9 +2382,8 @@ impl<G: Generation> WorkerMonitor<G> {
             && (width.complete || can_remap)
         {
             if (file.width.confirmed_mask | file.width.polled_mask) & !width.mask != 0
-                || (omitted != 0
-                    && (file.width.conflict.is_some()
-                        || (!unresolved && file.width.dates_departure(&width))))
+                || (omitted != 0 && file.width.conflict.is_some())
+                || (!unresolved && file.width.dates_departure(&width, omitted != 0))
             {
                 width.mask
             } else {
@@ -2569,7 +2591,12 @@ impl<G: Generation> WorkerMonitor<G> {
         // A rejected receipt can flush the file again. Preserve the
         // poll time when it replaced every push on the file.
         if !stale && file.samples.iter().all(|s| s.pushed_sample_at.is_none()) {
-            file.report.sampled_at = load.sampled_at.or(Some(received));
+            file.report.sampled_at = file
+                .report
+                .loads
+                .iter()
+                .filter_map(|row| row.sampled_at)
+                .min();
         }
         let dropped = excluded || departed;
         // A smaller set can cross a pressure threshold without a new

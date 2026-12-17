@@ -131,6 +131,7 @@ pub(crate) enum ReportSample {
         used: (i32, Option<u32>),
         total: (i32, Option<u32>),
         kept: u8,
+        max_running: i32,
     },
 }
 
@@ -153,6 +154,7 @@ pub(crate) fn report_samples(
             at: rank.sampled_at,
             // A late heartbeat can correct a held count without
             // advancing the request sample or refreshing dispatch credit.
+            max_running: rank.max_running_requests,
             used: (rank.num_used_tokens, rank.kept_used_tokens_age_ms),
             total: (rank.max_total_num_tokens, rank.kept_total_tokens_age_ms),
             kept: (rank.kept & (LoadTelemetry::USED_TOKENS | LoadTelemetry::TOTAL_TOKENS)).bits(),
