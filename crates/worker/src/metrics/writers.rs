@@ -1214,6 +1214,35 @@ impl Metrics {
         lag: Option<f64>,
         disposition: &'static str,
     ) {
+        Self::record_kv_event_batch_complete(
+            worker_url,
+            stored_op,
+            stored_blocks,
+            removed_blocks,
+            lag,
+            disposition,
+            None,
+            None,
+        );
+    }
+
+    /// Record every per-batch KV-event series through a single lookup of the
+    /// worker's handles: applied blocks, batch lag, disposition, apply latency
+    /// (live batches), and the worker's index-blocks gauge.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "combines the batch's four event metrics with apply latency and index blocks into one TLS handle lookup"
+    )]
+    pub fn record_kv_event_batch_complete(
+        worker_url: &str,
+        stored_op: &'static str,
+        stored_blocks: usize,
+        removed_blocks: usize,
+        lag: Option<f64>,
+        disposition: &'static str,
+        apply_seconds: Option<f64>,
+        index_blocks: Option<usize>,
+    ) {
         Self::with_kv_event_handles(worker_url, |kept| {
             if stored_blocks > 0 {
                 Self::count_kv_event_blocks(kept, worker_url, stored_op, stored_blocks);
@@ -1225,6 +1254,20 @@ impl Metrics {
                 Self::observe_kv_event_lag(kept, worker_url, seconds);
             }
             Self::count_kv_event_batch(kept, worker_url, disposition);
+            if let Some(seconds) = apply_seconds {
+                kept.apply
+                    .get_or_insert_with(|| {
+                        histogram!(KV_EVENT_APPLY_SECONDS, "worker" => intern_string(worker_url))
+                    })
+                    .record(seconds);
+            }
+            if let Some(blocks) = index_blocks {
+                kept.index_blocks
+                    .get_or_insert_with(
+                        || gauge!("smg_kv_index_blocks", "worker" => intern_string(worker_url)),
+                    )
+                    .set(blocks as f64);
+            }
         });
     }
 

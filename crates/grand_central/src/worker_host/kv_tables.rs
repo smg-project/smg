@@ -27,7 +27,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -222,6 +222,13 @@ fn admitted<B: Blocks>(
     }
 }
 
+/// Cached handle to a row's lane held by [`KvAdapter`](super::kv::KvAdapter) so steady-state
+/// batches skip the global `KvTables` table lock.
+pub(super) struct CachedLane {
+    rank: u16,
+    lane: Arc<Mutex<Lane>>,
+}
+
 /// One row's writer.
 struct Lane {
     cursor: RankCursor,
@@ -391,6 +398,10 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
 pub struct KvTables {
     table: Mutex<Table>,
     resyncs: [AtomicU64; REASONS],
+    /// Bumped whenever `block_sizes` changes so [`KvAdapter`] can skip its
+    /// `learn()` lock path on steady-state stores without missing updates from
+    /// registrations, departures, or other hosts.
+    block_sizes_epoch: AtomicU32,
 }
 
 impl KvTables {
@@ -515,6 +526,7 @@ impl KvTables {
     /// batch that carries the engine's own clear says so in
     /// [`BatchFacts::clears`]. The body runs under the lane's lock and
     /// calls nothing of the tables for its own row.
+    #[cfg(test)]
     pub(super) fn admit_through(
         &self,
         id: WorkerId,
@@ -522,16 +534,56 @@ impl KvTables {
         facts: BatchFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> BatchOutcome {
-        let Some(lane) = self.lane(id, Some(rank)) else {
+        self.admit_through_cached(id, rank, &mut None, facts, body)
+    }
+
+    /// As [`Self::admit_through`], reusing `cached` to avoid the global table lock on steady-state
+    /// batches. If the cached lane has left (`held.is_none()`) or changed rank, it is dropped and
+    /// re-fetched once from the table.
+    pub(super) fn admit_through_cached(
+        &self,
+        id: WorkerId,
+        rank: u16,
+        cached: &mut Option<CachedLane>,
+        facts: BatchFacts,
+        body: &mut dyn FnMut(&mut LaneWriter<'_>),
+    ) -> BatchOutcome {
+        if let Some(entry) = cached.as_ref().filter(|entry| entry.rank == rank) {
+            let mut lane = entry.lane.lock();
+            if lane.held.is_some() {
+                return self.admit_locked(&mut lane, facts, body);
+            }
+            drop(lane);
+            *cached = None;
+        }
+        let Some(lane_arc) = self.lane(id, Some(rank)) else {
             return BatchOutcome::Skipped;
         };
-        let mut lane = lane.lock();
+        let mut lane = lane_arc.lock();
+        if lane.held.is_none() {
+            return BatchOutcome::Skipped;
+        }
+        let outcome = self.admit_locked(&mut lane, facts, body);
+        drop(lane);
+        *cached = Some(CachedLane {
+            rank,
+            lane: lane_arc,
+        });
+        outcome
+    }
+
+    fn admit_locked(
+        &self,
+        lane: &mut Lane,
+        facts: BatchFacts,
+        body: &mut dyn FnMut(&mut LaneWriter<'_>),
+    ) -> BatchOutcome {
         let Lane {
             cursor,
             heard,
             held,
             ..
-        } = &mut *lane;
+        } = lane;
         let Some(held) = held else {
             return BatchOutcome::Skipped;
         };
@@ -543,11 +595,7 @@ impl KvTables {
         if let Some(reason) = emptied {
             self.note(reason);
         }
-        Lent {
-            lane: &mut lane,
-            whole: false,
-        }
-        .lend(body);
+        Lent { lane, whole: false }.lend(body);
         BatchOutcome::Applied
     }
 
@@ -619,6 +667,12 @@ impl KvTables {
         sizes.map(|(model, size)| (model.clone(), *size)).collect()
     }
 
+    /// Monotonic counter bumped whenever `block_sizes` is updated or cleared.
+    #[inline]
+    pub(super) fn block_sizes_epoch(&self) -> u32 {
+        self.block_sizes_epoch.load(Ordering::Acquire)
+    }
+
     /// Name a model's block size: provisional until a stored block confirms
     /// it, and only ever raised.
     pub(super) fn set_block_size(&self, model: &str, size: u32) {
@@ -626,12 +680,14 @@ impl KvTables {
         let of_record = table.block_sizes.get(model).copied();
         if of_record.is_none_or(|of_record| size > of_record) {
             table.block_sizes.insert(model.to_string(), size);
+            self.block_sizes_epoch.fetch_add(1, Ordering::Release);
         }
     }
 
     /// Drop the size of record so a returning model can set it anew.
     pub(super) fn forget_block_size(&self, model: &str) {
         self.table.lock().block_sizes.remove(model);
+        self.block_sizes_epoch.fetch_add(1, Ordering::Release);
     }
 
     fn note(&self, reason: ResyncReason) {
