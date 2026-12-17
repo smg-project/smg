@@ -84,6 +84,8 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
             token_usage: record.token_usage,
             gen_throughput: record.gen_throughput,
             prefill_throughput: record.prefill_throughput,
+            estimated_running_prefill_tokens: record.estimated_running_prefill_tokens,
+            estimated_prefill_token_rate: record.estimated_prefill_token_rate,
             cache_hit_rate: record.cache_hit_rate.unwrap_or(0.0),
             utilization: record.token_usage,
             max_running_requests: signed(record.max_running_requests),
