@@ -566,18 +566,24 @@ fn ask_in_band_zero(
 async fn a_bands_own_wait_refuses_its_ticket_while_another_bands_waits_on() {
     let words = serde_json::json!({ "timeout_ms": BAND_WAIT_MS });
     let (registry, policies) = banded(words);
+    // Ticket deadlines use `std::time::Instant`, so bracket issuance on that clock.
+    let before = Instant::now();
     let (first, own) = held_behind(&registry, &policies);
+    let after = Instant::now();
     let other = RequestHold::default();
     assert!(ask_in_band_zero(&registry, &policies, &other).is_err());
     let mut other = turn(other, &policies).expect("the band zero waits");
-    let began = tokio::time::Instant::now();
     let refusal = own.await.err().expect("no turn came");
     let limit = StatusCode::TOO_MANY_REQUESTS;
     assert_eq!(read(&refusal), (limit, HOLD_TIMEOUT_CODE, Some("3")));
-    let waited = began.elapsed();
+    let ended = tokio::time::Instant::now().into_std();
     let band = Duration::from_millis(BAND_WAIT_MS.into());
-    let at_its_time = (band..Duration::from_secs(1)).contains(&waited);
-    assert!(at_its_time, "the band's own wait: {waited:?}");
+    let at_its_time = ended >= before + band && ended < after + Duration::from_secs(1);
+    assert!(
+        at_its_time,
+        "the band's own wait: {:?}",
+        ended.saturating_duration_since(before)
+    );
     let waits = futures::poll!(&mut other).is_pending();
     assert!(waits, "the other band's ticket still waits");
     drop(first);
