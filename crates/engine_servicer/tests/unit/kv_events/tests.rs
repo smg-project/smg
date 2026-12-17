@@ -4718,3 +4718,85 @@ fn fallback_refusal_reason_guards_unroutable_and_ephemeral_port_zero_endpoints()
         fallback_refusal_reason("tcp://*:5557", "", EndpointLocality::LoopbackTcp, 2).is_some()
     );
 }
+
+/// A residency-agent (`ownership: "kvcr"`) `AllBlocksCleared` is dropped by the
+/// normalizer and must not count as an engine startup clear that skips start
+/// replay.
+#[tokio::test]
+async fn kvcr_all_blocks_cleared_does_not_skip_start_replay() {
+    let mut lab = start_lab(100, true).await;
+    let kvcr_clear = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {"type": "AllBlocksCleared", "ownership": "kvcr"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [20],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+
+    let mut requested = None;
+    let router = lab.router.as_mut().expect("router");
+    for _ in 0..50 {
+        lab.publisher
+            .send(golden::frame(b"kv", 2, &kvcr_clear))
+            .await
+            .expect("publish");
+        if let Ok(Ok(request)) = timeout(Duration::from_millis(20), router.recv()).await {
+            requested = Some(replay_request_frames(&request, 0));
+            break;
+        }
+        if lab.relay.counts().relayed >= 1 {
+            break;
+        }
+    }
+    let frames = requested.expect("kvcr AllBlocksCleared must not skip recover_start replay");
+    lab.send_replay(
+        &frames,
+        &[
+            (0, store_payload(0.0, &[10], None)),
+            (1, store_payload(1.0, &[11], Some(10))),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().unknown_before_start, 0);
+}
+
+/// A lagged subscriber must receive `DATA_LOSS` across a publisher restart even
+/// when the new incarnation has already filled history past the subscriber's
+/// last sent sequence.
+#[tokio::test]
+async fn lag_refill_rejects_publisher_restart_when_new_incarnation_reaches_sent() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(2));
+    let mut lab = start_rank_lab(1, 100).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[10], None)).await;
+    lab.publish(0, 2, &store_payload(2.0, &[20], Some(10)))
+        .await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let mut live = lab.subscribe(0).expect("live");
+    assert_eq!(tagged(&mut live, 3).await.len(), 3);
+
+    // Publisher restarts at 0 and publishes 1..=3, overflowing the 2-slot live
+    // channel past Live::Restart and covering the subscriber's old sent=2.
+    lab.publish(0, 0, &store_payload(3.0, &[30], None)).await;
+    lab.publish(0, 1, &store_payload(4.0, &[31], None)).await;
+    lab.publish(0, 2, &store_payload(5.0, &[32], None)).await;
+    lab.publish(0, 3, &store_payload(6.0, &[33], None)).await;
+    wait_relayed(&lab.relay, 7).await;
+
+    let status = read_error(&mut live).await;
+    assert_eq!(
+        status.code(),
+        tonic::Code::DataLoss,
+        "lag refill across publisher restart must return DATA_LOSS"
+    );
+}

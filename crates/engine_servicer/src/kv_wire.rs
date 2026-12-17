@@ -822,6 +822,15 @@ fn is_residency_agent(ownership: Option<&str>) -> bool {
     ownership.is_some_and(|owner| owner.eq_ignore_ascii_case("kvcr"))
 }
 
+/// Whether `event` is an engine-owned `AllBlocksCleared`, excluding
+/// residency-agent clears dropped by [`Normalizer::normalize`].
+pub(crate) fn is_engine_clear(event: &WireEvent) -> bool {
+    matches!(
+        event,
+        WireEvent::AllBlocksCleared { ownership } if !is_residency_agent(ownership.as_deref())
+    )
+}
+
 fn extra_key_proto(key: ExtraKey) -> Option<common::KvBlockExtraKey> {
     let key = match key {
         ExtraKey::Text(text) => kv_block_extra_key::Key::Text(text),
@@ -937,6 +946,16 @@ impl Normalizer {
         }
     }
 
+    /// Clear per-rank block metadata after a confirmed cache flush while
+    /// keeping learned cache groups and cumulative counters intact.
+    pub(crate) fn clear_blocks(&mut self, dp_rank: Option<i32>) {
+        let rank = dp_rank.unwrap_or(-1);
+        if let Some(state) = self.ranks.get_mut(&rank) {
+            state.tiers.clear();
+            state.window_forwarded.clear();
+        }
+    }
+
     pub fn normalize(
         &mut self,
         event: WireEvent,
@@ -956,10 +975,7 @@ impl Normalizer {
                 }
                 // Groups describe the model and persist for the rank's life. A clear can share
                 // this batch with new stores that still need the same group policy.
-                if let Some(state) = self.ranks.get_mut(&rank) {
-                    state.tiers.clear();
-                    state.window_forwarded.clear();
-                }
+                self.clear_blocks(dp_rank);
                 self.counts.forwarded_cleared += 1;
                 kv_cache_event::Data::Cleared(common::KvCacheCleared { ownership })
             }
