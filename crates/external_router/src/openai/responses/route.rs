@@ -10,6 +10,7 @@ use axum::{http::HeaderMap, response::Response};
 use openai_protocol::{
     common::to_value_exact,
     model_type::Endpoint,
+    profile::ProviderProfile,
     responses::{ResponseInput, ResponseInputOutputItem, ResponsesRequest},
 };
 
@@ -79,6 +80,27 @@ pub(in crate::openai) async fn route_responses(
             return response;
         }
     };
+
+    // Validate reasoning.effort against the selected worker's matching model
+    // card without rewriting the caller's outbound `model_id` / `body.model`.
+    if let Some(effort) = body.reasoning.as_ref().and_then(|r| r.effort) {
+        let canonical = worker.canonical_model_id(model);
+        let resolved = canonical.as_deref().unwrap_or(model);
+        if !ProviderProfile::for_resolved_model(resolved, model)
+            .allows_responses_reasoning_effort(effort)
+        {
+            super::record_error(
+                model,
+                metrics_labels::ERROR_VALIDATION,
+                metrics_labels::REASON_INVALID_REQUEST,
+            );
+            return error::bad_request_param(
+                "reasoning_effort_not_allowed",
+                "reasoning.effort",
+                "reasoning.effort 'ultra' is not supported for this model",
+            );
+        }
+    }
 
     // Validate mutual exclusivity of conversation and previous_response_id
     // Treat empty strings as unset to match other metadata paths. The

@@ -22,6 +22,11 @@ pub trait ExternalWorker: Send + Sync + Debug {
     fn redacted_url(&self) -> &str;
     fn api_key(&self) -> Option<&String>;
     fn model_id(&self) -> &str;
+    /// Canonical model ID of the worker card matching `model_id` (`None` when
+    /// no card matches, e.g. wildcard passthrough workers).
+    fn canonical_model_id(&self, _model_id: &str) -> Option<String> {
+        None
+    }
     fn is_healthy(&self) -> bool;
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType>;
     /// Report the upstream status so health and circuit state follow it.

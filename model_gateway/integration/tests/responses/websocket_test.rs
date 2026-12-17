@@ -341,17 +341,22 @@ async fn prewarm_discovers_openai_models_before_the_first_generation() {
     }
 }
 
+#[cfg(feature = "provider-openai")]
 #[expect(
     clippy::disallowed_methods,
     reason = "synthetic CPU fixture: failed startup or protocol assertions must fail the test"
 )]
 #[tokio::test]
 async fn responses_websocket_prewarm_rejects_ultra_for_preserved_zai_slot() {
-    use openai_protocol::profile::ProviderProfile;
+    use openai_protocol::{profile::ProviderProfile, worker::WorkerStatus};
     use smg_test_harness::test_app::create_test_app_context_with_config;
+    use smg_worker::identity::basic::Worker;
 
     let slot = "ws-prewarm-ultra-test/slot";
     let ds = "ws-prewarm-ultra-test/deepseek-v4-pro";
+    let shared_fast = "ws-prewarm-ultra-test/shared-fast";
+    let shared_glm = "ws-prewarm-ultra-test/shared/glm-5.3";
+    let shared_ds = "ws-prewarm-ultra-test/shared/deepseek-v4-pro";
     ProviderProfile::register_model_aliases([("ws-prewarm-ultra-test/glm-5.3", slot), (slot, ds)]);
 
     let mut config = RouterConfig::builder()
@@ -369,6 +374,38 @@ async fn responses_websocket_prewarm_rejects_ultra_for_preserved_zai_slot() {
                 .connection_mode(ConnectionMode::Http)
                 .runtime_type(RuntimeType::External)
                 .model(ModelCard::new(slot))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .unwrap();
+    // Register an unavailable GLM worker claiming `shared_fast` FIRST, then an
+    // available DeepSeek worker claiming the same alias. Prewarm must inspect
+    // available candidates rather than the first-claimant registry alias.
+    let unavailable_glm: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://external-prewarm-glm-down.example")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new(shared_glm).with_alias(shared_fast))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    unavailable_glm.set_status(WorkerStatus::NotReady);
+    context.worker_registry.register(unavailable_glm).unwrap();
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("https://external-prewarm-ds-up.example")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new(shared_ds).with_alias(shared_fast))
                 .health_config(HealthCheckConfig {
                     disable_health_check: true,
                     ..Default::default()
@@ -417,32 +454,238 @@ async fn responses_websocket_prewarm_rejects_ultra_for_preserved_zai_slot() {
     assert_eq!(refusal["error"]["code"], "reasoning_effort_not_allowed");
     assert_eq!(refusal["error"]["param"], "reasoning.effort");
 
-    // Allowed effort still completes prewarm cleanly.
-    socket
-        .send(Message::Text(
-            json!({
-                "type": "response.create",
-                "generate": false,
-                "model": slot,
-                "input": "fixture",
-                "reasoning": { "effort": "high" }
-            })
-            .to_string()
-            .into(),
-        ))
+    // Allowed effort on `slot` and `ultra` on `shared_fast` (where the only
+    // available candidate is DeepSeek) both complete prewarm cleanly.
+    for (req_model, effort) in [(slot, "high"), (shared_fast, "ultra")] {
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "response.create",
+                    "generate": false,
+                    "model": req_model,
+                    "input": "fixture",
+                    "reasoning": { "effort": effort }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let completed = timeout(Duration::from_secs(3), async {
+            loop {
+                let event = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                let value: Value = serde_json::from_str(&event).unwrap();
+                if value["type"] != "response.created" {
+                    break value;
+                }
+            }
+        })
         .await
         .unwrap();
-    let completed = timeout(Duration::from_secs(3), async {
-        loop {
-            let event = socket.next().await.unwrap().unwrap().into_text().unwrap();
-            let value: Value = serde_json::from_str(&event).unwrap();
-            if value["type"] != "response.created" {
-                break value;
-            }
+        assert_eq!(
+            completed["type"], "response.completed",
+            "{req_model}/{effort}: {completed}"
+        );
+        assert_eq!(completed["response"]["usage"]["total_tokens"], 0);
+    }
+}
+
+#[cfg(feature = "provider-openai")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synthetic loopback servers are owned by the fixture"
+)]
+#[tokio::test]
+async fn external_openai_responses_validates_effort_against_selected_worker_card() {
+    use std::sync::Mutex;
+
+    use axum::{body::to_bytes, http::StatusCode, routing::post, Json, Router};
+    use openai_protocol::{profile::ProviderProfile, worker::WorkerStatus};
+    use smg_test_harness::test_app::create_test_app_context_with_config;
+    use smg_worker::identity::basic::Worker;
+
+    let slot = "ext-openai-ultra-test/slot";
+    let ds = "ext-openai-ultra-test/deepseek-v4-pro";
+    let shared_fast = "ext-openai-ultra-test/shared-fast";
+    let shared_glm = "ext-openai-ultra-test/shared/glm-5.3";
+    let shared_ds = "ext-openai-ultra-test/shared/deepseek-v4-pro";
+    ProviderProfile::register_model_aliases([("ext-openai-ultra-test/glm-5.3", slot), (slot, ds)]);
+
+    let spawn_stub = |recorded: Arc<Mutex<Vec<Value>>>| async move {
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move |Json(payload): Json<Value>| {
+                let recorded = Arc::clone(&recorded);
+                async move {
+                    let model = payload["model"].as_str().unwrap_or("m").to_owned();
+                    recorded.lock().unwrap().push(payload);
+                    Json(json!({
+                        "id": "resp_stub",
+                        "object": "response",
+                        "created_at": 1,
+                        "status": "completed",
+                        "model": model,
+                        "output": [],
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, handle.abort_handle())
+    };
+
+    let slot_recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let glm_recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let ds_recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let (slot_url, slot_abort) = spawn_stub(Arc::clone(&slot_recorded)).await;
+    let (glm_url, glm_abort) = spawn_stub(Arc::clone(&glm_recorded)).await;
+    let (ds_url, ds_abort) = spawn_stub(Arc::clone(&ds_recorded)).await;
+    let _servers = Servers(vec![slot_abort, glm_abort, ds_abort]);
+
+    let mut config = RouterConfig::builder()
+        .openai_mode(vec![])
+        .build_unchecked();
+    config.health_check.disable_health_check = true;
+    let context = create_test_app_context_with_config(&config).await;
+
+    let slot_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(slot_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new(slot))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    context.worker_registry.register(slot_worker).unwrap();
+
+    // Register the GLM worker claiming `shared_fast` FIRST (so it owns the
+    // registry's first-claimant alias entry) and mark it unavailable, then
+    // register an available DeepSeek worker advertising the same `shared_fast`
+    // alias.
+    let glm_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(glm_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new(shared_glm).with_alias(shared_fast))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    glm_worker.set_status(WorkerStatus::NotReady);
+    context
+        .worker_registry
+        .register(Arc::clone(&glm_worker))
+        .unwrap();
+
+    let ds_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(ds_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new(shared_ds).with_alias(shared_fast))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    context
+        .worker_registry
+        .register(Arc::clone(&ds_worker))
+        .unwrap();
+    assert_eq!(
+        context
+            .worker_registry
+            .resolve_model_alias(shared_fast)
+            .as_deref(),
+        Some(shared_glm),
+        "first-claimant registry alias must point to the unavailable GLM card"
+    );
+
+    let router = RouterFactory::create_router(&context).await.unwrap();
+    let app = create_test_app_with_context(router.into(), context);
+
+    let post_responses = |payload: Value| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, body)
         }
-    })
-    .await
-    .unwrap();
-    assert_eq!(completed["type"], "response.completed", "{completed}");
-    assert_eq!(completed["response"]["usage"]["total_tokens"], 0);
+    };
+
+    // 1. Preserved Z.ai `slot` rejects `ultra` with 400 and never hits upstream.
+    let (status, err) = post_responses(json!({
+        "model": slot,
+        "input": "hello",
+        "reasoning": { "effort": "ultra" }
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["code"], "reasoning_effort_not_allowed");
+    assert_eq!(err["error"]["param"], "reasoning.effort");
+    assert!(slot_recorded.lock().unwrap().is_empty());
+
+    // 2. Allowed effort on `slot` reaches upstream with `model` unchanged.
+    let (status, ok) = post_responses(json!({
+        "model": slot,
+        "input": "hello",
+        "reasoning": { "effort": "high" }
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ok}");
+    {
+        let calls = slot_recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["model"], slot);
+    }
+
+    // 3. `shared_fast` + `ultra` selects the available DeepSeek worker, passes
+    //    validation against its card (not the unavailable GLM claimant), and
+    //    forwards `model == shared_fast` verbatim.
+    let (status, ok) = post_responses(json!({
+        "model": shared_fast,
+        "input": "hello",
+        "reasoning": { "effort": "ultra" }
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ok}");
+    {
+        let calls = ds_recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["model"], shared_fast);
+    }
+    assert!(glm_recorded.lock().unwrap().is_empty());
+
+    // 4. Flip availability: GLM is now the only available worker for
+    //    `shared_fast`, so `ultra` is rejected with 400 and GLM is never hit.
+    ds_worker.set_status(WorkerStatus::NotReady);
+    glm_worker.set_status(WorkerStatus::Ready);
+    let (status, err) = post_responses(json!({
+        "model": shared_fast,
+        "input": "hello",
+        "reasoning": { "effort": "ultra" }
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["code"], "reasoning_effort_not_allowed");
+    assert_eq!(err["error"]["param"], "reasoning.effort");
+    assert!(glm_recorded.lock().unwrap().is_empty());
 }

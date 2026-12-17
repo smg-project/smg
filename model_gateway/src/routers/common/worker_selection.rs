@@ -9,7 +9,10 @@ use std::{
 
 use axum::{http::HeaderValue, response::Response};
 use futures_util::future::join_all;
-use openai_protocol::{models::ListModelsResponse, worker::ProviderType};
+use openai_protocol::{
+    models::ListModelsResponse, profile::ProviderProfile, responses::ResponsesRequest,
+    worker::ProviderType,
+};
 use parking_lot::Mutex;
 use smg_external_router::ExternalRouterSpec;
 use smg_worker::{
@@ -25,10 +28,31 @@ use crate::routers::{
     common::{
         header_utils::{apply_provider_headers, extract_auth_header},
         overload,
+        responses_compat::reject_unsupported_responses_effort,
         snapshot::{WorkerRegistry, WorkerRegistryExt},
     },
     error,
 };
+
+/// Canonical model ID of `worker`'s card matching `model_id` (preferring an
+/// exact `card.id` match over an alias match), or `None` when no card matches
+/// (for example, a wildcard external worker).
+pub(crate) fn canonical_model_id_of(worker: &dyn Worker, model_id: &str) -> Option<String> {
+    let mut alias_match = None;
+    let mut exact_match = None;
+    worker.any_model(&mut |card| {
+        if card.id == model_id {
+            exact_match = Some(card.id.clone());
+            true
+        } else {
+            if alias_match.is_none() && card.matches(model_id) {
+                alias_match = Some(card.id.clone());
+            }
+            false
+        }
+    });
+    exact_match.or(alias_match)
+}
 
 /// Holds references to shared infrastructure needed for worker selection.
 ///
@@ -146,6 +170,50 @@ impl<'a> WorkerSelector<'a> {
             Err(_) if has_model(&workers_now()) => Ok(()),
             Err(_) => Err(unavailable()),
         }
+    }
+
+    /// Enforce resolved-model `reasoning.effort` support for WebSocket prewarm
+    /// (`generate: false`) after [`Self::discover_openai_model`] succeeds.
+    ///
+    /// Mirrors `openai::responses::route::route_responses` by inspecting the
+    /// candidate OpenAI workers that can actually serve `model_id` (preferring
+    /// currently available workers, falling back to all matching OpenAI
+    /// workers, then the registry alias table when only non-OpenAI workers
+    /// serve `model_id`), allowing prewarm whenever at least one candidate's
+    /// matching card supports the requested effort.
+    pub(crate) fn reject_unsupported_openai_prewarm_effort(
+        &self,
+        model_id: &str,
+        request: &ResponsesRequest,
+    ) -> Option<Response> {
+        let effort = request.reasoning.as_ref().and_then(|r| r.effort)?;
+        let req = SelectWorkerRequest {
+            model_id,
+            router: Some(smg_external_router::known::OPENAI),
+            ..Default::default()
+        };
+        let mut candidates = self.candidate_pool(&req, true);
+        if candidates.is_empty() {
+            candidates = self.candidate_pool(&req, false);
+        }
+        if candidates.is_empty() {
+            let canonical = self.registry.resolve_model_alias(model_id);
+            let resolved = canonical.as_deref().unwrap_or(model_id);
+            return reject_unsupported_responses_effort(resolved, model_id, request);
+        }
+        let any_allows = candidates.iter().any(|worker| {
+            let canonical = canonical_model_id_of(worker.as_ref(), model_id);
+            let resolved = canonical.as_deref().unwrap_or(model_id);
+            ProviderProfile::for_resolved_model(resolved, model_id)
+                .allows_responses_reasoning_effort(effort)
+        });
+        (!any_allows).then(|| {
+            error::bad_request_param(
+                "reasoning_effort_not_allowed",
+                "reasoning.effort",
+                "reasoning.effort 'ultra' is not supported for this model",
+            )
+        })
     }
 
     fn matches_worker_filters(worker: &Arc<dyn Worker>, req: &SelectWorkerRequest<'_>) -> bool {

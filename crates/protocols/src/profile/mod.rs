@@ -198,32 +198,35 @@ impl ProviderProfile {
     /// Whether `effort` is allowed for `model` during Responses body validation
     /// (before worker resolution).
     ///
-    /// Allowed when [`Self::for_resolved_model`] permits `effort` for `model`
-    /// itself (a worker serving that name directly) or for the served model its
-    /// configured alias names. Card-only aliases and conflicting overlapping
-    /// aliases are judged authoritatively by the router after worker-registry
-    /// resolution.
+    /// Allowed when either [`Self::for_resolved_model`] or [`Self::for_model`]
+    /// permits `effort` for `model` itself or any configured alias target
+    /// reachable from `model`. Card-only aliases and conflicting overlapping
+    /// aliases are judged authoritatively by the router after worker selection.
     pub(crate) fn allows_responses_reasoning_effort_on_validation(
         model: &str,
         effort: ReasoningEffort,
     ) -> bool {
-        let served = match registry()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .get(model)
+        let mut candidates: Vec<Arc<str>> = Vec::new();
         {
-            Some(Registered::Alias { served, .. }) => Some(Arc::clone(served)),
-            _ => None,
+            let table = registry().read().unwrap_or_else(|e| e.into_inner());
+            let mut cursor = model;
+            while let Some(Registered::Alias { served, .. }) = table.entries.get(cursor) {
+                if served.as_ref() == model
+                    || candidates
+                        .iter()
+                        .any(|seen| seen.as_ref() == served.as_ref())
+                {
+                    break;
+                }
+                candidates.push(Arc::clone(served));
+                cursor = candidates.last().map_or("", Arc::as_ref);
+            }
+        }
+        let allows = |candidate: &str| {
+            Self::for_resolved_model(candidate, model).allows_responses_reasoning_effort(effort)
+                || Self::for_model(candidate).allows_responses_reasoning_effort(effort)
         };
-        // The canonical ids the configured aliases can resolve `model` to:
-        // `model` itself, when a worker serves that name, and the served model
-        // its alias names. Card aliases, which this table does not record, are
-        // judged by the router after resolution.
-        let allows = |canonical: &str| {
-            Self::for_resolved_model(canonical, model).allows_responses_reasoning_effort(effort)
-        };
-        allows(model) || served.as_deref().is_some_and(allows)
+        allows(model) || candidates.iter().any(|candidate| allows(candidate))
     }
 
     /// Provider profile for a canonical model id after worker-registry alias
@@ -1699,6 +1702,38 @@ mod tests {
                 ReasoningEffort::Ultra
             ),
             "chained opaque alias targeting a slot must pass body validation regardless of order"
+        );
+
+        // Chained overlap where an OpenAI name aliases a Z.ai name which itself
+        // aliases DeepSeek (`gpt-4o=glm-5.3` + `glm-5.3=deepseek-v4-pro`) must
+        // pass body validation in either registration order so a DeepSeek
+        // worker advertising the first name as a card alias is judged at
+        // routing time instead of receiving a premature 400.
+        let chain_oai_a = "resolved-model-test/chain-a/gpt-4o";
+        let chain_zai_a = "resolved-model-test/chain-a/glm-5.3";
+        ProviderProfile::register_model_aliases([
+            (chain_oai_a, chain_zai_a),
+            (chain_zai_a, "resolved-model-test/chain-a/deepseek-v4-pro"),
+        ]);
+        assert!(
+            ProviderProfile::allows_responses_reasoning_effort_on_validation(
+                chain_oai_a,
+                ReasoningEffort::Ultra
+            ),
+            "chained gpt-4o=glm-5.3 + glm-5.3=deepseek-v4-pro must defer to routing (order A)"
+        );
+        let chain_oai_b = "resolved-model-test/chain-b/gpt-4o";
+        let chain_zai_b = "resolved-model-test/chain-b/glm-5.3";
+        ProviderProfile::register_model_aliases([
+            (chain_zai_b, "resolved-model-test/chain-b/deepseek-v4-pro"),
+            (chain_oai_b, chain_zai_b),
+        ]);
+        assert!(
+            ProviderProfile::allows_responses_reasoning_effort_on_validation(
+                chain_oai_b,
+                ReasoningEffort::Ultra
+            ),
+            "chained gpt-4o=glm-5.3 + glm-5.3=deepseek-v4-pro must defer to routing (order B)"
         );
 
         // A chained alias whose target is an opaque non-vendor model: the

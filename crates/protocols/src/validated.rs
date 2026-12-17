@@ -2558,8 +2558,29 @@ mod tests {
             ("validated-ultra-test/c/glm-5.3", both_refuse),
             (both_refuse, "gpt-5"),
         ]);
+        let chain_oai_a = "validated-ultra-test/chain-a/gpt-4o";
+        let chain_zai_a = "validated-ultra-test/chain-a/glm-5.3";
+        ProviderProfile::register_model_aliases([
+            (chain_oai_a, chain_zai_a),
+            (chain_zai_a, "validated-ultra-test/chain-a/deepseek-v4-pro"),
+        ]);
+        let chain_oai_b = "validated-ultra-test/chain-b/gpt-4o";
+        let chain_zai_b = "validated-ultra-test/chain-b/glm-5.3";
+        ProviderProfile::register_model_aliases([
+            (chain_zai_b, "validated-ultra-test/chain-b/deepseek-v4-pro"),
+            (chain_oai_b, chain_zai_b),
+        ]);
 
-        for model in [fast_a, local_a, fast_b, local_b, live_ds_a, live_ds_b] {
+        for model in [
+            fast_a,
+            local_a,
+            fast_b,
+            local_b,
+            live_ds_a,
+            live_ds_b,
+            chain_oai_a,
+            chain_oai_b,
+        ] {
             let body = serde_json::json!({
                 "model": model,
                 "input": "hello",

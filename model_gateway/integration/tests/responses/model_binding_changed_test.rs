@@ -349,8 +349,19 @@ async fn streamed_mcp_tool_loop_model_swap_emits_and_persists_failed_response_wi
 #[tokio::test]
 async fn mcp_tool_loop_uses_resolved_deepseek_profile_for_tool_history_validation() {
     const SLOT: &str = "mcp-ds-history-test/slot";
-    const DS: &str = "mcp-ds-history-test/deepseek-v4-pro";
-    ProviderProfile::register_model_aliases([("mcp-ds-history-test/glm-5.3", SLOT)]);
+    // `for_model(SLOT)` reads SLOT's own alias (Z.ai, no pairing check);
+    // `for_resolved_model(SLOT, SLOT)` reads the preserved DeepSeek contract
+    // so dropping `ctx.resolved_provider` at either MCP conversion call site
+    // lets the orphan `function_call_output` reach the worker and fails.
+    ProviderProfile::register_model_aliases([
+        ("mcp-ds-history-test/deepseek-v4-pro", SLOT),
+        (SLOT, "mcp-ds-history-test/glm-5.3"),
+    ]);
+    assert_eq!(ProviderProfile::for_model(SLOT), ProviderProfile::Zai);
+    assert_eq!(
+        ProviderProfile::for_resolved_model(SLOT, SLOT),
+        ProviderProfile::DeepSeek
+    );
 
     let mut tasks = GuardedTasks(Vec::new());
     let mcp_server = MockMCPServer::start().await.unwrap();
@@ -384,7 +395,7 @@ async fn mcp_tool_loop_uses_resolved_deepseek_profile_for_tool_history_validatio
     let tokenizers = Arc::new(TokenizerRegistry::new());
     let tok: Arc<dyn Tokenizer> = Arc::new(ScriptedTokenizer::new("unused"));
     tokenizers
-        .load("tok-ds", DS, "test", || async move { Ok(tok) })
+        .load("tok-slot", SLOT, "test", || async move { Ok(tok) })
         .await
         .unwrap();
     let context = common::create_test_context_with_tokenizer_registry(config, tokenizers).await;
@@ -395,7 +406,7 @@ async fn mcp_tool_loop_uses_resolved_deepseek_profile_for_tool_history_validatio
                 .worker_type(WorkerType::Regular)
                 .connection_mode(ConnectionMode::Grpc)
                 .runtime_type(RuntimeType::TokenSpeed)
-                .model(ModelCard::new(DS).with_alias(SLOT))
+                .model(ModelCard::new(SLOT))
                 .health_config(HealthCheckConfig {
                     disable_health_check: true,
                     ..Default::default()
