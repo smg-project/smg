@@ -2563,7 +2563,7 @@ async fn rank_width_a_pinned_reconnect_restores_the_native_cache_row() {
             .dp_config(1, 2)
             .overload_defaults(OverloadThresholds {
                 waiting_requests: Some(8),
-                token_usage: None,
+                token_usage: Some(0.8),
             })
             .build(),
     );
@@ -2584,7 +2584,7 @@ async fn rank_width_a_pinned_reconnect_restores_the_native_cache_row() {
     assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 0);
 
     // A replacement cache may have been sampled just before the empty poll.
-    for (empty, early) in [(200, false), (400, true)] {
+    for (empty, early, busy_kv) in [(200, false, false), (400, true, false), (600, true, true)] {
         polled_at(&monitor, &w, at(empty), WorkerLoadResponse::default());
         let mut poll = poll_response(&[(1, 0)], 1, false);
         poll.loads[0].num_waiting_reqs = 8;
@@ -2593,7 +2593,9 @@ async fn rank_width_a_pinned_reconnect_restores_the_native_cache_row() {
             monitor.apply_load_observation(
                 &w,
                 1,
-                &rank_push(2, 4).with_requests(0, 0),
+                &rank_push(2, 4)
+                    .with_requests(0, 0)
+                    .token_usage(if busy_kv { 0.9 } else { 0.2 }),
                 at(empty + if early { 40 } else { 60 }),
                 Some(LoadObservation {
                     sampled_at: at(empty - 1),
@@ -2603,6 +2605,8 @@ async fn rank_width_a_pinned_reconnect_restores_the_native_cache_row() {
         };
         if early {
             clear();
+            monitor.flush_pushed();
+            assert!(monitor.load_state.snapshot().get(w.url()).is_none());
         }
         polled_at(&monitor, &w, at(empty + 50), poll);
         if !early {
@@ -2611,7 +2615,7 @@ async fn rank_width_a_pinned_reconnect_restores_the_native_cache_row() {
         }
         monitor.flush_pushed();
         assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 0);
-        assert!(!w.is_overloaded());
+        assert_eq!(w.is_overloaded(), busy_kv);
     }
 }
 
@@ -2803,4 +2807,106 @@ async fn rank_width_a_token_correction_keeps_the_polled_peer() {
     assert_eq!(after.loads[0].num_running_reqs, 2);
     assert_eq!(after.loads.len(), 2);
     assert_eq!(after.sampled_at, before.sampled_at);
+    late.age = Duration::from_millis(90);
+    monitor.apply_pushed_load(&w, 0, &late.dp_rank_count(3).used_tokens(950), at(1110));
+    monitor.flush_pushed();
+    let wider = published_report(&monitor, w.url());
+    assert_eq!(wider.loads[0].num_used_tokens, 950);
+    assert_eq!(wider.loads.len(), 2);
+    assert_eq!(wider.sampled_at, before.sampled_at);
+    assert_eq!(wider.dp_rank_count, 3);
+}
+
+#[tokio::test]
+async fn rank_width_a_late_count_during_a_poll_cannot_refresh_pressure_or_membership() {
+    for rank in [0, 1] {
+        let (monitor, w) = rank_monitor("grpc://correction-during-poll:9000");
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let ranks = [(0, 1000), (1, 1000)];
+        polled_at(
+            &monitor,
+            &w,
+            t,
+            poll_response(&ranks[..rank as usize + 1], rank + 1, false),
+        );
+        monitor.apply_pushed_load(&w, rank, &pushed(2).with_requests(2, 9), at(1000));
+        monitor.flush_pushed();
+        let mut late = pushed(7).used_tokens(900);
+        late.age = Duration::from_millis(320);
+        monitor.apply_pushed_load(&w, rank, &late, at(1230));
+        let mut reply = poll_response(&ranks[..1], 1, false);
+        reply.loads[0].num_running_reqs = 5;
+        polled_between(&monitor, &w, (at(1220), at(1250)), reply);
+        let report = published_report(&monitor, w.url());
+        assert_eq!(report.loads.len(), 1);
+        assert_eq!(report.loads[0].num_running_reqs, 5);
+        assert_eq!(report.verified_dp_rank_count(), Some(1));
+    }
+}
+
+#[tokio::test]
+async fn rank_width_a_late_count_can_establish_a_floor_for_legacy_rows() {
+    let (monitor, w) = rank_monitor("grpc://late-floor:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut core = pushed(1);
+    core.snapshot.max_running_requests = 4;
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &core, at(100));
+    }
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+    let mut late = rank_push(2, 4).used_tokens(900);
+    late.age = Duration::from_millis(60);
+    monitor.apply_pushed_load(&w, 0, &late, at(120));
+    monitor.flush_pushed();
+    let mut reply = poll_with_slots(&[(0, 1000)], 1, 16);
+    reply.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, at(200), reply);
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_push_only_departure_retires_delayed_joiners() {
+    let (monitor, w) = rank_monitor("grpc://first-swap:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(3, 4), t);
+    }
+    monitor.flush_pushed();
+    let mut old = pushed(1);
+    old.snapshot.max_running_requests = 16;
+    old.age = Duration::from_millis(200);
+    monitor.apply_pushed_load(&w, 0, &old, at(1030));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1080)),
+        poll_with_slots(&[(0, 1000), (2, 1000)], 2, 4),
+    );
+    assert_eq!(w.max_running_requests(), Some(8));
+    monitor.apply_pushed_load(&w, 2, &old, at(1100));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_poll_replaying_only_grpc_pushes_preserves_the_dispatch_cutoff() {
+    let (monitor, w) = rank_monitor("grpc://push-cutoff:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let response = poll_response(&[(0, 1000), (1, 1000)], 2, false);
+    polled_at(&monitor, &w, t, response.clone());
+    monitor.apply_pushed_load(&w, 0, &pushed(0), at(1030));
+    monitor.apply_pushed_load(&w, 1, &pushed(1), at(1060));
+    monitor.flush_pushed();
+    let before = published_report(&monitor, w.url());
+    assert_eq!(before.sampled_at, Some(at(1040)));
+    polled_between(&monitor, &w, (at(1000), at(1080)), response);
+    assert_eq!(
+        published_report(&monitor, w.url()).sampled_at,
+        before.sampled_at
+    );
 }

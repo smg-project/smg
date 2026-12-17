@@ -1274,7 +1274,7 @@ impl PushedFile {
 
     fn take_queued(
         &mut self,
-        state: &LoadState<impl Generation>,
+        monitor: &WorkerMonitor<impl Generation>,
         timestamp: &mut Option<String>,
     ) -> Option<LoadOutcome> {
         self.queued = false;
@@ -1294,7 +1294,8 @@ impl PushedFile {
         // A late correction can be newer than the token counts on a
         // copied push. Preserve the poll's queues and pressure clock.
         if correction_only {
-            if let Some(published) = state
+            if let Some(published) = monitor
+                .load_state
                 .snapshot()
                 .get(self.pusher.url())
                 .filter(|p| rank_mask(p) & !rank_mask(&self.report) != 0)
@@ -1312,6 +1313,8 @@ impl PushedFile {
                         row.kept_total_tokens_age_ms = source.kept_total_tokens_age_ms;
                     }
                 }
+                let rows = load.loads.len();
+                monitor.floor_rank_count(&self.pusher, Some(self), &mut load, rows);
                 return Some(LoadOutcome::report(Arc::new(load)));
             }
         }
@@ -1323,6 +1326,9 @@ impl PushedFile {
             let mut samples = self.samples.iter();
             load.loads
                 .retain(|_| samples.next().is_some_and(|s| !s.verdict_excluded));
+            if load.loads.is_empty() {
+                return None;
+            }
             load.sampled_at = load.loads.iter().filter_map(|r| r.sampled_at).min();
         }
         Some(LoadOutcome::report(Arc::new(load)))
@@ -1482,6 +1488,9 @@ struct RankSample {
     verdict_excluded: bool,
     /// A delayed receipt left the previously accepted reading intact.
     rejected: bool,
+    /// The stream advanced without a new pressure reading. A token
+    /// correction can do this without invalidating rank membership.
+    receipt_only: bool,
     width: RowWidth,
 }
 
@@ -1615,6 +1624,7 @@ impl RankSample {
             total: measured,
             verdict_excluded: false,
             rejected: false,
+            receipt_only: false,
             width,
         }
     }
@@ -1633,6 +1643,7 @@ impl RankSample {
         self.last_pushed_at = Some(self.last_pushed_at.map_or(at, |prev| prev.max(at)));
         self.unpublished = true;
         self.rejected = false;
+        self.receipt_only = false;
         self.width = width;
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
@@ -2210,6 +2221,16 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         let count_only =
             corrected && stated.is_none_or(|n| n > 0 && n == report.dp_rank_count as usize);
+        if let Some(n) = stated.filter(|_| count_only) {
+            // A matching count is still independent evidence when the
+            // accepted readings had no explicit width of their own.
+            let floor = match &mut s.width {
+                RowWidth::Unknown(n) | RowWidth::Unverified(n) => n,
+                RowWidth::Verified { pushed_floor, .. } => pushed_floor,
+            };
+            *floor = (*floor).max(n);
+        }
+        s.receipt_only |= keep_live;
         if keep_live && !count_only {
             // Ordering pressure against a poll must not discard the
             // first usable width advertisement after a cold start.
@@ -2629,9 +2650,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
             };
-            // A rejected receipt dates stream liveness only. Classify
+            // A late heartbeat dates stream liveness only. Classify
             // both freshness and departure using the accepted reading.
-            if (sample.rejected || native) && host.is_none() {
+            let receipt_only = sample.rejected || sample.receipt_only;
+            if (receipt_only || native) && host.is_none() {
                 let fresh = sample.received.is_some_and(|at| at >= asked);
                 return (
                     fresh,
@@ -2639,7 +2661,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 );
             }
             (
-                newer && (!sample.rejected || sample.received.is_some_and(|at| at >= asked)),
+                newer && (!receipt_only || sample.received.is_some_and(|at| at >= asked)),
                 leaving,
             )
         };
@@ -2710,6 +2732,7 @@ impl<G: Generation> WorkerMonitor<G> {
             && thresholds.is_enabled()
             && thresholds.is_overloaded(&file.for_verdict(&file.report, version));
         let mut excluded = false;
+        let mut restored_voter = false;
         let mut dropped_legacy_floor = false;
         let poll_target = usize::try_from(load.dp_rank_count).unwrap_or(0);
         file.retain_rows(|row, sample| {
@@ -2730,6 +2753,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 })
                 && sample.belongs_to(version)
             {
+                restored_voter |= sample.verdict_excluded;
                 sample.verdict_excluded = false;
             }
             let current_native = cache.is_some()
@@ -2918,6 +2942,10 @@ impl<G: Generation> WorkerMonitor<G> {
             file.retain_rows(|row, _| width.mask & rank_bit(row.dp_rank) != 0);
         }
         let departed = file.report.loads.len() < on_file;
+        if departed && dated != 0 && dated == width.mask {
+            // A push-only departure can predate the first poll anchor.
+            file.width.retire_before(asked);
+        }
         // An undersized poll can attest its own rows without retiring the
         // omitted ones. Include only ranks still on file after remapping.
         let ranks = ranks | rank_mask(&file.report);
@@ -2964,7 +2992,11 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         // A discarded push cannot date the surviving pressure rows.
-        if pushed > 0 || copied_pressure > 0 {
+        // Replaying the same gRPC pushes keeps their publication cutoff.
+        let replay = !native && pushed == on_file && pushed == load.loads.len();
+        if replay && pushed > 0 {
+            load.sampled_at = report.sampled_at;
+        } else if pushed > 0 || copied_pressure > 0 {
             load.sampled_at = load.loads.iter().filter_map(|row| row.sampled_at).min();
         }
         // A rejected receipt can flush the file again. An omitted,
@@ -2978,12 +3010,12 @@ impl<G: Generation> WorkerMonitor<G> {
                 load.sampled_at
             };
         }
-        let dropped = excluded || departed;
+        let voters_changed = excluded || restored_voter || departed;
         // A smaller set can cross a pressure threshold without a new
         // push. Only a new veto may replay a versioned pressure vote.
-        let rejudge = dropped
+        let rejudge = voters_changed
             && (version.is_none()
-                || (departed
+                || ((restored_voter || departed)
                     && !prior_veto
                     && thresholds.is_enabled()
                     && thresholds.is_overloaded(&file.for_verdict(load, version))));
@@ -3356,7 +3388,7 @@ impl<G: Generation> WorkerMonitor<G> {
             .get_mut(worker.url())
             .filter(|f| f.queued && f.pushed_by(worker))?;
         self.unqueue(file);
-        file.take_queued(&self.load_state, timestamp)
+        file.take_queued(self, timestamp)
     }
 
     /// A join takes its own queued push under the same lock as the flusher.
@@ -3399,7 +3431,7 @@ impl<G: Generation> WorkerMonitor<G> {
             if file.series_held && !self.load_state.is_current_incarnation(worker) {
                 return true;
             }
-            if let Some(report) = file.take_queued(&self.load_state, &mut timestamp) {
+            if let Some(report) = file.take_queued(self, &mut timestamp) {
                 fresh.push((Arc::clone(worker), report));
             }
             false
