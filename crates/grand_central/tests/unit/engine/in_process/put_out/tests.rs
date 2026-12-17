@@ -59,3 +59,16 @@ fn a_call_that_unwinds_clears_its_word() {
     assert!(unwound.is_err());
     assert!(!CONSENTS.get());
 }
+
+/// A cancelled end is put out where it states no time to a first token, and
+/// not where it states one: a byte of its answer went.
+#[cfg(feature = "controller")]
+#[test]
+fn a_cancelled_end_is_put_out_only_with_no_time_to_a_first_token() {
+    use crate::tracking::{lease::Said, Outcome, TransportClass};
+
+    let mut outcome = Outcome::reported(499, TransportClass::Cancelled);
+    assert!(sent_no_byte(&Said::Completed(outcome)));
+    outcome.ttft_micros = 1500;
+    assert!(!sent_no_byte(&Said::Completed(outcome)));
+}
