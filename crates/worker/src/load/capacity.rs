@@ -397,8 +397,7 @@ pub(super) fn recompute(
         return (capped, CapacitySource::WorkerReported);
     }
 
-    // Tier 3: reporters give their value, the rest `slots_per_worker`. Also covers
-    // zero reporters, since `non_reporters > 0` here.
+    // Tier 3 (`CapacitySource::Mixed`), zero reporters included: `non_reporters > 0` here.
     let from_non_reporters =
         (non_reporters as u32).saturating_mul(u32::from(settings.slots_per_worker));
     let total = sum_reported.saturating_add(from_non_reporters);

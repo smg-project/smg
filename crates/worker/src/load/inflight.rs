@@ -150,7 +150,7 @@ pub trait GuardKept: Any + Send + Sync {
         any.type_id() == type_id && visit(any)
     }
 
-    /// Runs on drop, before the load decrement (see the trait).
+    /// Runs at the guard's drop, before the load decrement (see the trait).
     fn before_release(&mut self) {}
 
     /// Runs release bookkeeping around the worker load decrement (`decrement`),
@@ -297,7 +297,7 @@ impl GuardKept for ChainedKept {
 /// A guard can keep one value of its maker's to the request's end
 /// ([`WorkerLoadGuard::keeping`], [`WorkerLoadGuard::keeping_with_release`]).
 /// The guard never reads it: it hands it back to its maker's question
-/// ([`WorkerLoadGuard::kept`]) and lets it go in `Drop`, behind the worker's load.
+/// ([`WorkerLoadGuard::kept`]) and lets it go as the guard drops, behind the worker's load.
 pub struct WorkerLoadGuard {
     worker: Arc<dyn Worker>,
     routing_key: Option<String>,
@@ -434,7 +434,7 @@ impl WorkerLoadGuard {
     /// guard stands: the plain payload from [`Self::keeping`] if present (so
     /// internal release hooks do not shadow a host's payload), otherwise the most
     /// recently attached [`Self::keeping_with_release`] payload.
-    /// [`Self::kept_ref`] finds any payload type across chained hooks. `None`
+    /// [`Self::kept_ref`] finds a payload by its type across chained hooks. `None`
     /// for a guard that keeps nothing.
     #[inline]
     #[must_use]
