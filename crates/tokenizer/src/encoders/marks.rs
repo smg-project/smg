@@ -790,6 +790,106 @@ mod tests {
                 read(&format!("{plain}{USER}{plain}\u{FDD0}{plain}"));
             }
         }
+
+        /// Verifies `pieces_long` -> `next_mark_long` handoffs on malformed and dense marks.
+        #[test]
+        fn dense_handoffs_and_malformed_marks_match_search_oracle() {
+            let text = |error: anyhow::Error| error.to_string();
+            let check = |marked: &str| {
+                assert_eq!(
+                    flatten(marked).map_err(text),
+                    flatten_by_searches(marked).map_err(text),
+                    "flatten mismatch on len={}",
+                    marked.len()
+                );
+                assert_eq!(
+                    segments(marked).map_err(text),
+                    segments_by_searches(marked).map_err(text),
+                    "segments mismatch on len={}",
+                    marked.len()
+                );
+            };
+
+            // Explicit malformed forms through both memchr (`η`) and scalar (`\u{F437}`) handoffs.
+            for dense in ["η".repeat(20), "\u{F437}".repeat(20)] {
+                let pad = "a".repeat(80);
+                // 1. END without BEGIN.
+                let end_only = format!("{dense}{pad}\u{FDD1}{pad}");
+                assert_eq!(
+                    flatten(&end_only).unwrap_err().to_string(),
+                    flatten("<|a|>\u{FDD1}").unwrap_err().to_string()
+                );
+                check(&end_only);
+                // 2. BEGIN left open.
+                let open_only = format!("{dense}{pad}\u{FDD0}<|a|>{pad}");
+                assert_eq!(
+                    flatten(&open_only).unwrap_err().to_string(),
+                    flatten("\u{FDD0}<|a|>").unwrap_err().to_string()
+                );
+                check(&open_only);
+                // 3. Nested BEGIN.
+                let nested = format!("{dense}{pad}\u{FDD0}x\u{FDD0}y\u{FDD1}{pad}");
+                assert_eq!(
+                    flatten(&nested).unwrap_err().to_string(),
+                    flatten("\u{FDD0}x\u{FDD0}y\u{FDD1}")
+                        .unwrap_err()
+                        .to_string()
+                );
+                check(&nested);
+                // 4. Empty mark pair.
+                let empty = format!("{dense}{pad}\u{FDD0}\u{FDD1}{pad}");
+                assert_eq!(
+                    flatten(&empty).unwrap_err().to_string(),
+                    flatten("\u{FDD0}\u{FDD1}").unwrap_err().to_string()
+                );
+                check(&empty);
+            }
+
+            // First mark found after a handoff is END (memchr path and scalar path) or START.
+            for inner in ["η".repeat(5), "\u{F437}".repeat(20)] {
+                let s = format!("{}{}{}", "a".repeat(10), mark(&inner), "a".repeat(70));
+                assert_eq!(flatten(&s).unwrap().1, vec![10..10 + inner.len()]);
+                check(&s);
+                let after_dense = format!("{}{}{}", inner, mark("tok"), "a".repeat(70));
+                assert_eq!(
+                    flatten(&after_dense).unwrap().1,
+                    vec![inner.len()..inner.len() + 3]
+                );
+                check(&after_dense);
+            }
+
+            // 600 generated dense strings mixing valid, unpaired, and nested marks across handoffs.
+            const CHUNKS: &[&str] = &[
+                "\u{F437}\u{F437}\u{F437}\u{F437}",
+                "\u{FDD2}\u{FDD2}\u{FDD2}\u{FDD2}",
+                "\u{00B7}\u{00B7}\u{00B7}\u{00B7}\u{00B7}\u{00B7}",
+                "ηηηηηη",
+                "aaaaaaaaaaaa",
+                "\u{FDD0}",
+                "\u{FDD1}",
+            ];
+            let mut st = 0xD1B5_4A32_D192_ED03u64;
+            let mut buf = String::with_capacity(640);
+            for _ in 0..600 {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                let n = 10 + (st as usize) % 35;
+                buf.clear();
+                for _ in 0..n {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    let idx = if (st & 15) == 0 {
+                        5 + ((st >> 4) as usize & 1)
+                    } else {
+                        (st as usize) % 5
+                    };
+                    buf.push_str(CHUNKS[idx]);
+                }
+                check(&buf);
+            }
+        }
     }
 
     #[test]
@@ -885,55 +985,109 @@ mod tests {
         assert!(has_marks(&meg));
         check(&meg);
 
-        // Seeded sweep of 1,000,000 strings reusing one buffer.
+        // Seeded sweep of 1,000,000 strings spanning short, >=64, >=80, >=256, and >=2048 B.
         const ATOMS: &[&str] = &[
-            "a", "bc", "01234567", "η", "з", "\u{FF01}", "\u{FEFF}", "\u{FDD2}", "\u{FDCF}",
-            "中文", "\u{FDD0}", "\u{FDD1}",
+            "a",
+            "bc",
+            "01234567",
+            "η",
+            "з",
+            "\u{FF01}",
+            "\u{FEFF}",
+            "\u{FDD2}",
+            "\u{FDCF}",
+            "中文",
+            "\u{F437}\u{F437}\u{F437}\u{F437}",
+            "aaaaaaaaaaaaaaaa",
+            "ηηηηηηηη",
+            "\u{FDD2}\u{FDD2}\u{FDD2}\u{FDD2}",
+            "\u{00B7}\u{00B7}\u{00B7}\u{00B7}\u{00B7}\u{00B7}\u{00B7}\u{00B7}",
+            "0123456789abcdef0123456789abcdef",
         ];
         let mut st = 0x517C_C1B7_2722_0A95u64;
-        for _ in 0..1_000_000 {
+        let (mut ge64, mut ge80, mut ge256, mut ge2048) =
+            ((0u32, 0u32), (0u32, 0u32), (0u32, 0u32), (0u32, 0u32));
+        for i in 0..1_000_000usize {
             st ^= st << 13;
             st ^= st >> 7;
             st ^= st << 17;
-            let n = (st as usize) % 10;
+            // Stratified lengths so every threshold (64, 80, 256, 2048) is reached in number.
+            let target = match i & 255 {
+                0 => 2048 + ((st as usize) & 511),
+                1..=7 => 256 + ((st as usize) & 511),
+                8..=63 => 64 + ((st as usize) & 127),
+                _ => (st as usize) % 64,
+            };
             buf.clear();
-            for _ in 0..n {
+            while buf.len() < target {
                 st ^= st << 13;
                 st ^= st >> 7;
                 st ^= st << 17;
-                // Keep marks rarer (~1/24 per atom) so both unmarked and marked strings hit.
-                let idx = if (st & 31) == 0 {
-                    10 + ((st >> 5) as usize & 1)
+                let atom = if target >= 64 {
+                    ATOMS[10 + ((st as usize) % 6)]
                 } else {
-                    (st as usize) % 10
+                    ATOMS[(st as usize) % 10]
                 };
-                buf.push_str(ATOMS[idx]);
+                buf.push_str(atom);
             }
-            assert_eq!(has_marks(&buf), has_marks_oracle(&buf));
+            if (((i >> 8) ^ i) & 3) == 0 && !buf.is_empty() {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                let mark_ch = if (st & 1) == 0 { START } else { END };
+                let at = buf.floor_char_boundary((st as usize) % (buf.len() + 1));
+                buf.insert(at, mark_ch);
+            }
+            let got = has_marks(&buf);
+            let want = has_marks_oracle(&buf);
+            assert_eq!(got, want, "has_marks mismatch on len={}", buf.len());
             assert_eq!(
                 middle(buf.as_bytes()),
                 buf.as_bytes().iter().position(|&b| b == MIDDLE)
             );
+            let len = buf.len();
+            let bump = |pair: &mut (u32, u32)| {
+                if want {
+                    pair.1 += 1;
+                } else {
+                    pair.0 += 1;
+                }
+            };
+            if len >= 64 {
+                bump(&mut ge64);
+            }
+            if len >= 80 {
+                bump(&mut ge80);
+            }
+            if len >= 256 {
+                bump(&mut ge256);
+            }
+            if len >= 2048 {
+                bump(&mut ge2048);
+            }
         }
+        // Reached of 1M: >=64 279,584, >=80 238,012, >=256 31,256, >=2048 3,907 (unmarked/marked).
+        assert!(ge64.0 > 100_000 && ge64.1 > 40_000, "ge64={ge64:?}");
+        assert!(ge80.0 > 100_000 && ge80.1 > 40_000, "ge80={ge80:?}");
+        assert!(ge256.0 > 20_000 && ge256.1 > 5_000, "ge256={ge256:?}");
+        assert!(ge2048.0 > 2_000 && ge2048.1 > 500, "ge2048={ge2048:?}");
     }
 
-    /// Verifies `has_marks`, `flatten`, and `segments` across dense runs and mode switches.
+    /// Verifies `has_marks`, `flatten`, and `segments` across dense runs, exits, and thresholds.
     #[test]
     fn dense_runs_and_mode_switches_match_oracle_at_every_boundary_offset() {
         let carriers = ["\u{00B7}", "\u{03B7}", "\u{FDD2}", "\u{FF0C}", "\u{F437}"];
         let marked_ctrl = mark("<|c|>");
 
-        // Dense-to-sparse and sparse-to-dense with a mark at every offset around transitions.
         for &carrier in &carriers {
             let dense_block = carrier.repeat(320 / carrier.len());
             let sparse_block = "a".repeat(160);
-            // Unmarked dense and alternating strings must report false.
             let alt = format!("{dense_block}{sparse_block}{dense_block}");
             assert!(!has_marks(&alt));
             assert_eq!(flatten(&alt).unwrap().0, alt);
 
-            // Insert mark at every character boundary across mode rotations, scalar stretch
-            // (0..=300), scalar-to-SIMD exit (250..=280), and tail threshold (last 40 bytes).
+            // Check five boundary windows: start (<=48), scalar exit (240..=295), dense->sparse
+            // (310..=345), sparse->dense (465..=505), and tail (last 40 bytes).
             let base = format!("{dense_block}{sparse_block}{dense_block}{sparse_block}");
             let mut boundaries: Vec<usize> = base.char_indices().map(|(i, _)| i).collect();
             boundaries.push(base.len());
@@ -972,20 +1126,45 @@ mod tests {
             }
         }
 
-        // Threshold boundaries (63/64/65 for has_marks, 79/80/81 for pieces), a mark at every
-        // offset.
-        for pad_len in [
-            0usize, 1, 2, 16, 30, 31, 32, 60, 61, 62, 63, 64, 65, 76, 77, 78, 79, 80, 81,
+        // Scalar-stretch exit pins: marks at stop-1, stop, stop+1, stop+2 after 1 and 2 stretches.
+        let end_at_stop = format!("{}{}\u{FDD1}", "\u{F437}".repeat(10), "a".repeat(238));
+        assert!(has_marks(&end_at_stop));
+        assert_eq!(
+            strip(&end_at_stop),
+            format!("{}{}", "\u{F437}".repeat(10), "a".repeat(238))
+        );
+        for reps in [10usize, 100] {
+            let prefix = "\u{F437}".repeat(reps);
+            for gap in 0..=700 {
+                let mut s = String::with_capacity(prefix.len() + gap + 3);
+                s.push_str(&prefix);
+                for _ in 0..gap {
+                    s.push('a');
+                }
+                for mark_ch in [START, END] {
+                    s.push(mark_ch);
+                    assert!(has_marks(&s), "missed {mark_ch:?} reps={reps} gap={gap}");
+                    assert_eq!(strip(&s).len(), prefix.len() + gap);
+                    s.pop();
+                }
+            }
+        }
+
+        // Exact total-length threshold sweep (63/64/65 for has_marks, 79/80/81 for pieces).
+        for target_len in [
+            11usize, 12, 13, 27, 31, 32, 33, 62, 63, 64, 65, 66, 78, 79, 80, 81, 82,
         ] {
+            let pad_len = target_len - marked_ctrl.len();
             for pos in 0..=pad_len {
                 let mut s = "a".repeat(pad_len);
                 s.insert_str(pos, &marked_ctrl);
-                assert!(has_marks(&s), "missed mark at pos={pos} pad={pad_len}");
+                assert_eq!(s.len(), target_len);
+                assert!(has_marks(&s), "missed mark at pos={pos} len={target_len}");
                 let (flat, ranges) = flatten(&s).unwrap();
                 assert_eq!(
                     ranges,
                     vec![pos..pos + 5],
-                    "flatten pos={pos} pad={pad_len}"
+                    "flatten pos={pos} len={target_len}"
                 );
                 assert_eq!(flat.len(), pad_len + 5);
             }
