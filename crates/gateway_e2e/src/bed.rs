@@ -284,7 +284,7 @@ impl Bed {
     }
 
     /// Starts one program with its output in `<name>.log` of the run folder.
-    fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
+    async fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
         let log = dir.join(format!("{name}.log"));
         make_way(&log)?;
         let out =
@@ -300,6 +300,7 @@ impl Bed {
             .stderr(err)
             .kill_on_drop(true);
         let child = spawn_past_busy_file(&mut command)
+            .await
             .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
         self.programs.push(Program { name, log, child });
         Ok(())
@@ -431,7 +432,7 @@ fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
 /// be held open for writing by a child that another thread forked and that
 /// has not yet become its own program: the start then fails with "text file
 /// busy" until that child has gone on, which takes no more than a moment.
-pub(crate) fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
+pub(crate) async fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
     let mut tries = 0;
     loop {
         match command.spawn() {
@@ -439,7 +440,7 @@ pub(crate) fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Chi
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < BUSY_TRIES =>
             {
                 tries += 1;
-                std::thread::sleep(BUSY_PAUSE);
+                sleep(BUSY_PAUSE).await;
             }
             started => return started,
         }
