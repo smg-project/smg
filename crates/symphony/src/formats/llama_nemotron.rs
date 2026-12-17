@@ -122,7 +122,8 @@ mod tests {
     }
 
     /// A marker the table ignores is dropped inside a call's object where markers frame the list;
-    /// with no markers around the list the reader keeps it as the call's text. It builds its table.
+    /// with no markers around the list the reader keeps it as the call's text. No registry table
+    /// that frames its list ignores a marker, so the case builds its own.
     #[test]
     fn a_marker_the_table_ignores_is_dropped_inside_a_call_of_the_list_between_markers() {
         let format = llama_nemotron().ignores("pad", "<pad>");

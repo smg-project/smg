@@ -14,12 +14,13 @@
 //! writes `<escape>` around a string and `None` for a null: the table names its [`Spelling`].
 //!
 //! The assembler writes the arguments as JSON while they arrive: a key quoted, `": "` after it and
-//! `", "` between members, a string's text escaped as JSON requires and streamed as it comes, a
-//! bare value as it is. A trailing start of the string token is held until the next bytes say.
-//! Every byte lands in one event: the `call:NAME{` header is the start's source, the closing
-//! marker the end's. A header that is not `call:NAME{` is reported and no call starts. A member
-//! without a key or a value, which the template never writes, is reported and not written; the
-//! object closes whole without it, as the tagged assemblers leave such a member.
+//! `", "` between members, as the engines' parsers spell them; a string's text escaped as JSON
+//! requires and streamed as it comes; a bare value as it is. A trailing start of the string token
+//! is held until the next bytes say. Every byte lands in one event: the `call:NAME{` header is the
+//! start's source, the closing marker the end's. A header that is not `call:NAME{` is reported and
+//! no call starts. A member without a key or a value, which the template never writes, is reported
+//! and not written; the object closes whole without it, as the tagged assemblers leave such a
+//! member.
 //!
 //! [`formats::gemma4`]: crate::formats::gemma4()
 
@@ -84,11 +85,11 @@ const DEEPEST: usize = PartialJson::DEFAULT_MAX_DEPTH;
 pub(crate) struct Assembler {
     index: u32,
     id: String,
-    /// Bytes read into no event yet: a header before its `{`, a key and colon before the value, a
-    /// bare value before its end, or a trailing start of the string token.
+    /// Bytes read into no event yet: a header before its `{`, a key before its `:` and then
+    /// before the value, a bare value before its end, or a trailing start of the string token.
     carried: String,
-    /// Whitespace counted at the front of the held bytes, so a hold reads each byte once; zero
-    /// again, as `searched` is, once a byte is taken or the stage turns.
+    /// Whitespace counted at the front of what the stage reads (behind a held key), so a hold
+    /// reads each byte once; zero again, as `searched` is, once a byte is taken or the stage turns.
     blank: usize,
     /// How far behind that whitespace the stage in force has searched for the byte that ends
     /// its hold, and found none.
@@ -315,10 +316,10 @@ impl Assembler {
     }
 
     /// The member the end of the stream cut where its value stands ([`Self::finish`]): the key held
-    /// for the value opens the member (`"key": `), then the bytes follow as the JSON they stand for
-    /// so far, as [`push_bare`] writes the whole value (other text opens the string it is written
-    /// as), so the arguments stay a strict prefix and keep the type the closed member would have.
-    /// Returns a held start of the string token, which leaves as wrapping.
+    /// for the value, when one is, opens the member (`"key": `), then the bytes follow as the JSON
+    /// they stand for so far, as [`push_bare`] writes the whole value (other text opens the string
+    /// it is written as), so the arguments stay a strict prefix and keep the type the closed member
+    /// would have. Returns a held start of the string token, which leaves as wrapping.
     fn cut_member(&mut self, out: &mut Events) -> Option<String> {
         let key = self.key.unwrap_or(0);
         let held = self.take_held();
@@ -1694,8 +1695,9 @@ mod tests {
         assert_eq!(arguments(&events), r#"{"mode": "fast", "n": 12}"#);
     }
 
-    /// A call the end of the stream cuts inside its arguments leaves what was written as its own fragment,
-    /// closes no container and ends after one empty `Malformed` event; no content reaches a client.
+    /// The stream's end inside the arguments leaves what was written as the call's own, but a key
+    /// cut short, whitespace after a value and a string token's start after a key are wrapping; no
+    /// container closes, the call ends after one empty `Malformed` event, and no content leaks.
     #[test]
     fn a_member_the_stream_end_cuts_leaves_as_the_calls_own_bytes_and_nothing_closes() {
         let cases: [(&str, &str, &[&str]); 25] = [
