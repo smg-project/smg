@@ -119,7 +119,18 @@ fields.update(entry.get("override_fields", {}))
 print(" ".join(f"{k}={v}" for k, v in fields.items()))
 if os.environ.get("_RJEM_MALLOC_CONF"):
     if "je_by_decisions" in entry:
-        nreq = int(entry["je_by_decisions"][str(decisions)])
+        spec = entry["je_by_decisions"][str(decisions)]
+        if isinstance(spec, list):
+            seen = sum(
+                1
+                for ln in log.read_text().splitlines()
+                if (row := json.loads(ln))[row.index("--path") + 1] == path_name
+                and row[row.index("--policy") + 1] == policy
+                and int(row[row.index("--decisions") + 1]) == decisions
+            )
+            nreq = int(spec[seen - 1])
+        else:
+            nreq = int(spec)
     else:
         base = entry.get("je_base", 1000)
         per = entry.get("je_per_decision", 0)
@@ -293,7 +304,7 @@ def test_verdict_scales_with_bar_and_fails_separated_regressions(mod):
     assert mod.verdict_of(make("sep05", [100.0, 100.0], [51.0, 99.0]), 0.50) == "fail"
     # Overlapped exceedance inside spread is suspect (never pass).
     assert mod.verdict_of(make("overlap", [100.0, 100.0], [100.0, 110.0]), 1.00) == "suspect"
-    # Zero classic with positive engine is always fail.
+    # Zero classic with strictly positive engine fails.
     assert mod.verdict_of(make("inf", [0.0, 0.0], [3.0, 3.0]), 1.00) == "fail"
     # At or below bar passes.
     assert mod.verdict_of(make("ok", [100.0, 100.0], [95.0, 95.0]), 1.00) == "pass"
@@ -963,7 +974,21 @@ def test_per_decision_preserves_unrounded_allocation_slopes_and_raw_alloc_bytes(
         ]
     )
     assert rc == 0
-    assert "ratio=1.0000" in capsys.readouterr().out
+    assert "ratio=1.0000" in _cell_result_tokens(
+        capsys.readouterr().out, "grpc/round_robin/8/reports"
+    )
+
+
+def _cell_result_tokens(stdout: str, cell_id: str) -> list[str]:
+    matches = [
+        line.split()
+        for line in stdout.splitlines()
+        if line.startswith("RESULT ")
+        and f"cell={cell_id}" in line.split()
+        and not line.split()[1].endswith("_worst")
+    ]
+    assert len(matches) == 1, f"expected one RESULT line for {cell_id}, got {matches!r}"
+    return matches[0]
 
 
 def test_noise_floor_zeroes_pair_below_floor_and_preserves_slopes_at_floor(
@@ -1033,7 +1058,9 @@ def test_noise_floor_zeroes_pair_below_floor_and_preserves_slopes_at_floor(
         ]
     )
     assert rc_je == 0
-    assert "ratio=1.0050" in capsys.readouterr().out
+    assert "ratio=1.0050" in _cell_result_tokens(
+        capsys.readouterr().out, "grpc/round_robin/8/reports"
+    )
 
     # 1999 vs 2000 extra alloc-bytes must preserve both slopes (ratio ~1.0005, pass at 1.03).
     bench_cfg.write_text(
@@ -1070,7 +1097,9 @@ def test_noise_floor_zeroes_pair_below_floor_and_preserves_slopes_at_floor(
         ]
     )
     assert rc_ab == 0
-    assert "ratio=1.0005" in capsys.readouterr().out
+    assert "ratio=1.0005" in _cell_result_tokens(
+        capsys.readouterr().out, "grpc/round_robin/8/reports"
+    )
 
     # Noise below the floor on both sides (0 vs 24 jemalloc requests) still zeroes to ratio=1.0000.
     bench_cfg.write_text(
@@ -1106,7 +1135,9 @@ def test_noise_floor_zeroes_pair_below_floor_and_preserves_slopes_at_floor(
         ]
     )
     assert rc_noise == 0
-    assert "ratio=1.0000" in capsys.readouterr().out
+    assert "ratio=1.0000" in _cell_result_tokens(
+        capsys.readouterr().out, "grpc/round_robin/8/reports"
+    )
 
 
 def test_zero_instruction_count_rejected_in_run_once_and_per_decision(
@@ -1180,6 +1211,94 @@ def test_verdict_infinite_spread_overlapped_reports_suspect(mod):
     )
     assert math.isinf(row.spread)
     assert mod.verdict_of(row, 0.9) == "suspect"
+
+
+def test_verdict_infinite_ratio_checks_separation_and_excess(mod, tmp_path, monkeypatch, capsys):
+    # Single outlier on classic ([0, 0, 200]) vs sub-floor repeats on engine ([0, 24, 24]):
+    # ratio=inf, spread=inf, and samples overlap -> suspect, not fail.
+    side_a = [0.0, 0.0, 200 / 40_000]
+    side_b = [0.0, 24 / 40_000, 24 / 40_000]
+    row_overlap = mod.CellResult(
+        "inf_overlap",
+        side_a,
+        side_b,
+        0.0,
+        24 / 40_000,
+        mod.ratio_of(0.0, 24 / 40_000),
+        mod.spread_of(side_a, side_b),
+        {},
+    )
+    assert math.isinf(row_overlap.ratio) and math.isinf(row_overlap.spread)
+    assert mod.verdict_of(row_overlap, 1.03) == "suspect"
+
+    # Separated infinite ratio (every right repeat > 1.03 * 0.005) still fails.
+    side_b_sep = [400 / 40_000] * 3
+    row_sep = mod.CellResult(
+        "inf_sep",
+        side_a,
+        side_b_sep,
+        0.0,
+        400 / 40_000,
+        mod.ratio_of(0.0, 400 / 40_000),
+        mod.spread_of(side_a, side_b_sep),
+        {},
+    )
+    assert mod.verdict_of(row_sep, 1.03) == "fail"
+
+    # Finite spread with infinite ratio fails because excess (inf) > spread.
+    row_fin = mod.CellResult(
+        "inf_finite_spread",
+        [0.0, 0.0],
+        [0.0, 3.0, 3.0],
+        0.0,
+        3.0,
+        mod.ratio_of(0.0, 3.0),
+        mod.spread_of([0.0, 0.0], [0.0, 3.0, 3.0]),
+        {},
+    )
+    assert math.isfinite(row_fin.spread)
+    assert mod.verdict_of(row_fin, 1.03) == "fail"
+
+    # End-to-end CLI with --repeats 3 and jemalloc deltas [0, 0, 200] vs [0, 24, 24].
+    bench = _make_fake_bench(tmp_path / "decision_paths")
+    bench_cfg = tmp_path / "bench.json"
+    bench_cfg.write_text(
+        json.dumps(
+            {
+                "classic": {"je_by_decisions": {"20000": 1_000, "60000": [1_000, 1_000, 1_200]}},
+                "engine": {"je_by_decisions": {"20000": 1_000, "60000": [1_000, 1_024, 1_024]}},
+            }
+        )
+    )
+    monkeypatch.setenv("FAKE_BENCH_CFG", str(bench_cfg))
+    monkeypatch.setenv("FAKE_BENCH_LOG", str(tmp_path / "bench.log"))
+    rc = mod.main(
+        [
+            "--bin",
+            str(bench),
+            "--out",
+            str(tmp_path / "out_inf_overlap"),
+            "--routes",
+            "grpc",
+            "--policies",
+            "round_robin",
+            "--sizes",
+            "8",
+            "--reports",
+            "true",
+            "--kinds",
+            "single",
+            "--repeats",
+            "3",
+            "--counters",
+            "jemalloc",
+            "--max-ratio",
+            "1.03",
+        ]
+    )
+    assert rc == 0
+    tokens = _cell_result_tokens(capsys.readouterr().out, "grpc/round_robin/8/reports")
+    assert "ratio=inf" in tokens and "spread=inf" in tokens and "verdict=suspect" in tokens
 
 
 def test_results_json_labels_reversed_self_and_records_bench_args(mod, tmp_path, monkeypatch):
@@ -1359,7 +1478,7 @@ def _pid_is_alive(pid: int) -> bool:
     except PermissionError:
         return True
     stat_path = Path(f"/proc/{pid}/stat")
-    if stat_path.exists():
+    if stat_path.is_file():
         try:
             fields = stat_path.read_text().rsplit(")", 1)[1].split()
             if fields and fields[0] in ("Z", "X"):
@@ -1369,10 +1488,15 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
-def test_perf_timeout_kills_grandchild_process_group(mod, tmp_path, monkeypatch):
-    # Verify the liveness helper distinguishes a zombie (state Z) from a live process.
+@pytest.mark.skipif(
+    sys.platform != "linux" or not Path("/proc/self/stat").is_file(),
+    reason="requires Linux /proc process states",
+)
+def test_pid_is_alive_treats_zombie_as_dead():
     zombie = subprocess.Popen([sys.executable, "-c", "pass"])
     try:
+        if not Path(f"/proc/{zombie.pid}/stat").is_file():
+            pytest.skip("requires /proc/<pid>/stat")
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and _pid_is_alive(zombie.pid):
             time.sleep(0.01)
@@ -1380,6 +1504,8 @@ def test_perf_timeout_kills_grandchild_process_group(mod, tmp_path, monkeypatch)
     finally:
         zombie.wait(timeout=5.0)
 
+
+def test_perf_timeout_kills_grandchild_process_group(mod, tmp_path, monkeypatch):
     tools = tmp_path / "tools"
     tools.mkdir()
     _make_fake_perf(tools)
@@ -1452,7 +1578,12 @@ def test_sigint_and_sigterm_kill_grandchild_process_group(tmp_path):
     tool_cfg = tmp_path / "tool.json"
     tool_cfg.write_text(json.dumps({"classic": {"per": 1000}, "engine": {"per": 1000}}))
 
-    for sig, send_to_pgrp in ((signal.SIGINT, True), (signal.SIGTERM, False)):
+    for sig, send_to_pgrp in (
+        (signal.SIGINT, True),
+        (signal.SIGTERM, False),
+        (signal.SIGHUP, True),
+        (signal.SIGQUIT, True),
+    ):
         pid_file = tmp_path / f"grandchild_{sig.name}.pid"
         env = dict(
             os.environ,
@@ -1512,8 +1643,8 @@ def test_sigint_and_sigterm_kill_grandchild_process_group(tmp_path):
             driver.wait(timeout=3.0)
             elapsed = time.monotonic() - sent_at
             assert elapsed < 3.0
-            if sig == signal.SIGTERM:
-                assert driver.returncode == 128 + signal.SIGTERM
+            if sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+                assert driver.returncode == 128 + sig
             else:
                 assert driver.returncode != 0
 
@@ -1536,6 +1667,114 @@ def test_sigint_and_sigterm_kill_grandchild_process_group(tmp_path):
                     os.kill(grandchild, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+def test_sigint_kills_grandchild_after_counter_leader_exits(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    leader_done = tmp_path / "leader.done"
+    pid_file = tmp_path / "grandchild.pid"
+    _write_exec(
+        tools / "perf",
+        f"#!{sys.executable}\n"
+        + """import os, subprocess, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+cmd = args[args.index("--") + 1 :]
+if cmd == ["true"]:
+    print("12345,,instructions:u,100,100.00,,", file=sys.stderr)
+    sys.exit(0)
+subprocess.Popen(cmd)
+pid_file = Path(os.environ["FAKE_BENCH_PID_FILE"])
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline and not pid_file.exists():
+    time.sleep(0.01)
+Path(os.environ["FAKE_LEADER_DONE"]).write_text(str(os.getpid()))
+sys.exit(0)
+""",
+    )
+    bench = _make_fake_bench(tmp_path / "decision_paths")
+    bench_cfg = tmp_path / "bench.json"
+    bench_cfg.write_text(json.dumps({"classic": {"sleep": 10.0}, "engine": {}}))
+    env = dict(
+        os.environ,
+        PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
+        FAKE_BENCH_CFG=str(bench_cfg),
+        FAKE_BENCH_LOG=str(tmp_path / "bench.log"),
+        FAKE_BENCH_PID_FILE=str(pid_file),
+        FAKE_LEADER_DONE=str(leader_done),
+    )
+    driver = subprocess.Popen(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--bin",
+            str(bench),
+            "--out",
+            str(tmp_path / "out_leader_exit"),
+            "--routes",
+            "grpc",
+            "--policies",
+            "round_robin",
+            "--sizes",
+            "8",
+            "--reports",
+            "true",
+            "--kinds",
+            "single",
+            "--repeats",
+            "1",
+            "--counters",
+            "perf",
+            "--timeout",
+            "30",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    grandchild: int | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if (
+                leader_done.exists()
+                and pid_file.exists()
+                and (raw := pid_file.read_text().strip()).isdigit()
+            ):
+                grandchild = int(raw)
+                break
+            time.sleep(0.02)
+        assert grandchild is not None, "grandchild pid never appeared"
+        time.sleep(0.1)
+        assert _pid_is_alive(grandchild)
+
+        sent_at = time.monotonic()
+        os.killpg(driver.pid, signal.SIGINT)
+        driver.wait(timeout=3.0)
+        assert time.monotonic() - sent_at < 3.0
+
+        alive = True
+        for _ in range(25):
+            if not _pid_is_alive(grandchild):
+                alive = False
+                break
+            time.sleep(0.02)
+        assert not alive, f"grandchild pid {grandchild} survived SIGINT after leader exit"
+    finally:
+        if driver.poll() is None:
+            try:
+                os.killpg(driver.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            driver.wait(timeout=5.0)
+        if grandchild is not None and _pid_is_alive(grandchild):
+            try:
+                os.kill(grandchild, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def test_verdict_exact_ratio_tolerance_passes_at_bar_and_fails_above(mod, tmp_path, monkeypatch):

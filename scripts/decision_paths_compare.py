@@ -288,10 +288,9 @@ def run_once(
         try:
             stdout, stderr = proc.communicate(timeout=cfg.timeout)
         except BaseException as err:
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-            proc.communicate()
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
             if isinstance(err, subprocess.TimeoutExpired):
                 raise RuntimeError(
                     f"{cell.cell_id} ({path}, n={decisions}) timed out ({cfg.timeout:g} s)"
@@ -364,11 +363,11 @@ def verdict_of(row: CellResult, max_ratio: float | None) -> str:
     if (
         not all(math.isfinite(v) for v in (*row.side_a, *row.side_b, row.median_a, row.median_b))
         or math.isnan(row.ratio)
+        or row.ratio == -math.inf
         or math.isnan(row.spread)
+        or row.spread == -math.inf
     ):
         raise ValueError(f"{row.cell_id}: non-finite reading")
-    if math.isinf(row.ratio):
-        return "fail"
     if row.ratio <= max_ratio or math.isclose(
         row.ratio, max_ratio, rel_tol=RATIO_EQ_REL_TOL, abs_tol=0.0
     ):
@@ -565,10 +564,12 @@ def main(argv: list[str]) -> int:
         return 2
 
 
-def _handle_sigterm(signum: int, _frame: object) -> None:
+def _handle_term_signal(signum: int, _frame: object) -> None:
     raise SystemExit(128 + signum)
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, _handle_sigterm)
+    for _sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        if signal.getsignal(_sig) != signal.SIG_IGN:
+            signal.signal(_sig, _handle_term_signal)
     sys.exit(main(sys.argv[1:]))
