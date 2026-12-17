@@ -105,3 +105,55 @@ fn a_spread_reads_the_encoders_counts_under_a_document_that_reads_none() {
         assert_eq!(taken, [1], "request {request}");
     }
 }
+
+/// `EncodeLists::of` defaults `prepared_input` to `true` so callers that omit it still read live counts.
+#[test]
+fn encode_lists_of_defaults_prepared_input_so_multi_item_spreads_read_counts() {
+    let turns = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let spec = AppliedSpec::validate(&turns.expect("the presets")).expect("a valid document");
+    let encoders = vec![
+        encoder(0, 2, None),
+        encoder(1, 0, None),
+        encoder(2, 1, Some(1)),
+    ];
+    let mut host = Host::under(spec, 1, 1, encoders.len());
+    host.lists[2] = PublishedList::with_facts(encoders.into(), |_| FixedFacts::default());
+    let [prefill, decode, enc] = &host.lists;
+    let pair = PairLists::of(prefill.lent(), decode.lent(), &host.partners, &host.gates);
+    let facts = [PREPARED; 3];
+    let prefill_classes = [1];
+    let lists = EncodeLists::of(pair, enc.lent(), &facts, &prefill_classes);
+    assert!(lists.prepared_input);
+    let keys = [Identity::plain("item-0"), Identity::plain("item-1")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let mut placed = EncodePlaced::new();
+    for request in 0..4 {
+        let mut req = Request {
+            id: b"encode",
+            facts: RequestFacts {
+                model: "model-a",
+                phase: Phase::Prefill,
+                ..RequestFacts::default()
+            },
+            constraints: Constraints::default(),
+        };
+        let decision = lists.decide(
+            &host.engine,
+            None,
+            Instant::now(),
+            &mut req,
+            items,
+            &mut placed,
+        );
+        assert!(decision.pick().is_some(), "{decision:?}");
+        let taken: Vec<usize> = placed
+            .encoders()
+            .iter()
+            .map(|e| e.position as usize)
+            .collect();
+        assert_eq!(taken, [1], "request {request}");
+    }
+}

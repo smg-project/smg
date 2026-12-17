@@ -6,6 +6,7 @@
 mod cache_partition;
 mod lora;
 mod running_window;
+mod subscribe_readiness;
 
 use std::{
     collections::BTreeMap,
@@ -5944,12 +5945,9 @@ async fn start_tcp_sglang_servicer(
     }
 }
 
-/// Multi-node attention-DP over `tcp://`: before handshake the KV relay is
-/// pending (`SubscribeKvEvents` returns retryable `UNAVAILABLE` while
-/// `loads_only` succeeds); once both ranks handshake over TCP, pinned
-/// `Generate` routes to each rank with `routed_dp_rank` and
-/// `SubscribeKvEvents` discovers each rank's independent PUB socket and topic
-/// from `EngineCoreReadyResponse.kv_events_config`.
+/// Multi-node attention-DP over `tcp://`: before handshake `SubscribeKvEvents`
+/// is `UNAVAILABLE` (full and `loads_only`); after handshake pinned `Generate`
+/// sets `routed_dp_rank` and `SubscribeKvEvents` uses handshake PUB sockets.
 #[tokio::test]
 async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() {
     use zeromq::{
@@ -5974,13 +5972,14 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         .await
         .expect_err("early SubscribeKvEvents before TCP handshake must be UNAVAILABLE");
     assert_eq!(early.code(), Code::Unavailable);
-    let _loads_only = client
+    let early_loads = client
         .subscribe_kv_events(common::SubscribeKvEventsRequest {
             loads_only: true,
             ..Default::default()
         })
         .await
-        .expect("loads_only succeeds even while KV relay is Pending");
+        .expect_err("early loads_only before TCP handshake must be UNAVAILABLE");
+    assert_eq!(early_loads.code(), Code::Unavailable);
 
     let dial = |rank: u32, ep: &str, topic: &str| {
         connect_to_frontend(
