@@ -266,15 +266,13 @@ impl TemplateAnswers<'_> {
     }
 }
 
-/// Whether a marked render of the V4 family ends in an assistant header: the
-/// assistant token and the think token that opens or closes the reasoning,
-/// with the action task's token after them for an action task. The encoders
-/// write it as the generation header at the final transition, and V4.1's
-/// also after a conversation that ends where DeepSeek's API writes one; an
-/// empty message the V4.1 encoder continues ends on its own header, which
-/// the caller tells apart. Read from the render, so it follows the encoder's
-/// own preprocessing (merged tool turns, dropped messages), and request text
-/// cannot forge a mark.
+/// Whether a marked render of the DeepSeek V4 encoder ends in the generation
+/// header it writes at the final transition: the assistant token and the
+/// think token that opens or closes the reasoning, with the action task's
+/// token after them for an action task. Read from the render, so it follows
+/// the encoder's own preprocessing (merged tool turns, dropped messages),
+/// and request text cannot forge a mark. The V4.1 encoder says how it ended
+/// its prompt instead (`deepseek_v41::Ending`).
 pub(crate) fn ends_with_generation_header(marked: &str) -> bool {
     let tail = deepseek_common::task_sp_token("action")
         .and_then(|action| marked.strip_suffix(action))
