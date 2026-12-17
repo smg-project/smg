@@ -1,0 +1,18 @@
+# Under power-of-two with both workers overloaded and shedding off, the
+# overload filter lifts and least-load orders the drawn pair.
+apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, reopen_at_percent: 100, metrics: [{ name: load.queued }] }
+        - { limit: 800, reopen_at_percent: 100, metrics: [{ name: load.active_kv_permille }] }
+profiles:
+  two:
+    filter: [healthy, not-overloaded]
+    score: [least-load]
+    pick: power-of-two
+bindings:
+  - match: { model: "*" }
+    profile: two
+    admission: worker_load

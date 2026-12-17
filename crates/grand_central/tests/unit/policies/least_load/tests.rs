@@ -364,7 +364,7 @@ fn reclaimable_prefix_cache_does_not_make_an_idle_worker_busy() {
 }
 
 #[test]
-fn the_kv_barrier_reads_the_active_share_at_the_legacy_clamp() {
+fn the_kv_barrier_reads_the_active_share_at_its_clamp() {
     let scorer = LeastLoad::new(0.15, 1024, 2000.0);
     let row = |active: u16, total: u16, queued: u32| LoadRow {
         active_kv_permille: active,
@@ -374,16 +374,17 @@ fn the_kv_barrier_reads_the_active_share_at_the_legacy_clamp() {
         ..LoadRow::default()
     };
     let facts = RequestFacts::default();
-    // A saturated row prices its barrier at 999 times the weight (150 s
-    // at 0.15), so a queue of 400 requests at the mean prefill (205 s)
-    // loses to it; at a clamp of 0.999999 the barrier would be 150,000 s
-    // and the queue would win.
+    // Clamped at 0.97 (4.85 s at weight 0.15): a 10-request queue (5.12 s)
+    // loses to a saturated row, while a 9-request queue (4.61 s) beats it.
     let mut pool = [candidate(0, 0), candidate(1, 0)];
     pool[0].load = Some(row(1000, 1000, 0));
-    pool[1].load = Some(row(0, 0, 400));
+    pool[1].load = Some(row(0, 0, 10));
     let mut scores = [0.0f32; 2];
     scorer.score(&facts, &pool, &kept(2), &mut scores);
     assert!(scores[0] > scores[1], "{scores:?}");
+    pool[1].load = Some(row(0, 0, 9));
+    scorer.score(&facts, &pool, &kept(2), &mut scores);
+    assert!(scores[1] > scores[0], "{scores:?}");
     // The barrier reads the active share: a cache full of evictable
     // blocks (total 1.0, active 0.1) is lighter than one half held by
     // running requests.
@@ -1398,4 +1399,76 @@ fn single_rows_drain_at_default_throughput_and_ignore_live_rate() {
         scores[1] > scores[0],
         "light single worker must beat busy single worker despite lower gen_throughput: {scores:?}"
     );
+}
+
+/// Bounded KV pressure keeps a much deeper queue at 0.935 KV from beating a shallower queue at 0.997-1.0 KV.
+#[test]
+fn near_full_kv_pressure_does_not_outweigh_a_deeper_queue() {
+    use crate::{
+        document::PolicySpec,
+        engine::{
+            decision::LiftedVeto,
+            view::{Constraints, PoolFacts},
+            Scratch,
+        },
+    };
+
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let make_row = |at: u32, queued: u32, active_kv_permille: u16| {
+        let mut row = candidate(at, 48 + queued);
+        row.role = Role::Single;
+        row.health.overloaded = true;
+        row.load = Some(LoadRow {
+            running: 48,
+            queued,
+            kv_usage_permille: active_kv_permille,
+            active_kv_permille,
+            ..LoadRow::default()
+        });
+        row
+    };
+
+    let facts = RequestFacts::default();
+    for (deep_q, shallow_q, high_kv) in [(650, 580, 997), (680, 580, 1000)] {
+        let pool = [make_row(0, deep_q, 935), make_row(1, shallow_q, high_kv)];
+        let mut scores = [0.0f32; 2];
+        ll.score(&facts, &pool, &kept(2), &mut scores);
+        assert!(
+            scores[1] > scores[0],
+            "shallow queue ({shallow_q} at {high_kv} permille) must beat deeper queue ({deep_q} at 935 permille): {scores:?}"
+        );
+    }
+
+    let engine = PolicySpec::preset("power_of_two")
+        .expect("preset exists")
+        .validate()
+        .expect("preset validates");
+    let pool = [make_row(0, 650, 935), make_row(1, 580, 997)];
+    let pool_facts = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    for seed in 1..=8 {
+        let req = RequestFacts {
+            model: "m",
+            seed,
+            ..RequestFacts::default()
+        };
+        let decision = engine.decide(
+            &req,
+            &pool_facts,
+            &pool,
+            &Constraints::default(),
+            &mut scratch,
+        );
+        let pick = decision.pick().expect("steered pick");
+        assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+        assert_eq!(
+            pick.targets.first().map(|t| t.position),
+            Some(1),
+            "seed {seed}: power_of_two under AllVetoed::Steer must pick shallower queue"
+        );
+    }
 }

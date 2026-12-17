@@ -1,0 +1,29 @@
+shows: Under power-of-two when every worker is overloaded, near-full KV pressure does not steer traffic onto a much deeper queue.
+
+workers:
+  - name: deep
+  - name: shallow
+
+script:
+  # Both workers cross the overload thresholds (waiting >= 8, active KV >= 0.8),
+  # so not-overloaded lifts and least-load orders the pair. `deep` holds 70
+  # more queued requests at 0.935 KV than `shallow` at 0.997 KV.
+  - state_load: { worker: deep, load: { num_running_reqs: 48, num_waiting_reqs: 650, token_usage: 0.935 } }
+  - state_load: { worker: shallow, load: { num_running_reqs: 48, num_waiting_reqs: 580, token_usage: 0.997 } }
+  - until:
+      report_read: { worker: deep, running: 48, waiting: 650 }
+  - until:
+      report_read: { worker: shallow, running: 48, waiting: 580 }
+  - send: { as: steered, count: 6 }
+
+expect:
+  - answers: { of: steered, status: 200, worker: { shallow: 6 } }
+  - received: { deep: 0, shallow: 6 }
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 6
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 0
