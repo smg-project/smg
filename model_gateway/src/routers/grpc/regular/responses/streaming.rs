@@ -921,10 +921,11 @@ async fn execute_tool_loop_streaming_internal(
             mcp_list_tools_emitted = true;
         }
 
-        let mut chat_request = match conversions::responses_to_chat_in_tool_loop(
+        let mut chat_request = match conversions::responses_to_chat_in_tool_loop_for(
             &current_request,
             &mcp_chat_tools,
             &mut folded,
+            ctx.resolved_provider,
         ) {
             Ok(request) => request,
             Err(e) => {

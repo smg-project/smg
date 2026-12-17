@@ -86,14 +86,15 @@ async fn execute_without_mcp(
     original_request: &ResponsesRequest,
     params: ResponsesCallContext,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
-    let chat_request = conversions::responses_to_chat(modified_request).map_err(|e| {
-        warn!(
-            function = "execute_without_mcp",
-            error = %e,
-            "Failed to convert ResponsesRequest to ChatCompletionRequest"
-        );
-        utils::reported(error::bad_request(e.code(), e.to_string()))
-    })?;
+    let chat_request = conversions::responses_to_chat_for(modified_request, ctx.resolved_provider)
+        .map_err(|e| {
+            warn!(
+                function = "execute_without_mcp",
+                error = %e,
+                "Failed to convert ResponsesRequest to ChatCompletionRequest"
+            );
+            utils::reported(error::bad_request(e.code(), e.to_string()))
+        })?;
 
     let (chat_response, issued) = ctx
         .pipeline
@@ -173,10 +174,11 @@ pub(super) async fn execute_tool_loop(
     let mut folded = conversions::FoldedInput::default();
 
     loop {
-        let mut chat_request = conversions::responses_to_chat_in_tool_loop(
+        let mut chat_request = conversions::responses_to_chat_in_tool_loop_for(
             &current_request,
             &mcp_chat_tools,
             &mut folded,
+            ctx.resolved_provider,
         )
         .map_err(|e| {
             warn!(

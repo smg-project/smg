@@ -266,10 +266,13 @@ pub(crate) struct ProcessingState {
     /// itself.
     pub parser_names: Option<Names>,
 
-    /// The provider profile of the request's model (`ProviderProfile::for_model`), derived once
-    /// by the chat and Messages preparations and read by the later stages in place of a
-    /// derivation of their own (the constraint's tool-call reading, request building, the
-    /// response spec). `None` on the other endpoints; a read then derives it itself.
+    /// The provider profile of the request's model: seeded by the Responses route
+    /// with `ProviderProfile::for_resolved_model` before preparation (which keeps
+    /// that value), otherwise derived once by the chat and Messages preparations
+    /// via `ProviderProfile::for_model` and read by the later stages in place of
+    /// a derivation of their own (the constraint's tool-call reading, request
+    /// building, the response spec). `None` on the other endpoints; a read then
+    /// derives it itself.
     pub provider: Option<ProviderProfile>,
     /// The table's replay of the rendered prompt, as preparation read it for the forced call's
     /// tag (`reading::prepare`): request building's reasoning decision takes it in place of a

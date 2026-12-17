@@ -195,28 +195,54 @@ impl ProviderProfile {
         registered.unwrap_or_else(|| Self::from_model_segments(model))
     }
 
-    /// Provider profile used at Responses body-validation time, before the
-    /// router resolves `model` against registered workers. Consults preserved
-    /// canonical contracts for `model` and for its alias target so an
-    /// overlapping alias of the same name cannot mask a served model's vendor
-    /// contract in either registration order; otherwise matches
-    /// [`Self::for_model`].
-    pub fn for_responses_validation(model: &str) -> Self {
+    /// Whether `effort` is allowed for `model` during Responses body validation
+    /// (before worker resolution).
+    ///
+    /// Refuses at deserialization only when every profile `model` could resolve
+    /// to — its live alias/segment profile, any preserved canonical contract
+    /// for `model`, and for an alias any preserved canonical contract or live
+    /// entry of its served target — refuses `effort`. Conflicting overlapping
+    /// aliases are deferred to the router's authoritative worker-resolved
+    /// check so neither registration order nor worker topology triggers a
+    /// false 400 before routing.
+    pub fn allows_responses_reasoning_effort_on_validation(
+        model: &str,
+        effort: ReasoningEffort,
+    ) -> bool {
         let reg = registry().read().unwrap_or_else(|e| e.into_inner());
-        if let Some(&contract) = reg.canonical_contracts.get(model) {
-            return contract;
+        let live = match reg.entries.get(model) {
+            Some(Registered::Alias { profile, .. } | Registered::Contract { profile, .. }) => {
+                *profile
+            }
+            None => Self::from_model_segments(model),
+        };
+        if live.allows_responses_reasoning_effort(effort) {
+            return true;
         }
-        match reg.entries.get(model) {
-            Some(Registered::Alias {
-                served, profile, ..
-            }) => reg
+        if reg
+            .canonical_contracts
+            .get(model)
+            .is_some_and(|p| p.allows_responses_reasoning_effort(effort))
+        {
+            return true;
+        }
+        if let Some(Registered::Alias { served, .. }) = reg.entries.get(model) {
+            if reg
                 .canonical_contracts
                 .get(served.as_ref())
-                .copied()
-                .unwrap_or(*profile),
-            Some(Registered::Contract { profile, .. }) => *profile,
-            None => Self::from_model_segments(model),
+                .is_some_and(|p| p.allows_responses_reasoning_effort(effort))
+            {
+                return true;
+            }
+            if let Some(Registered::Alias { profile, .. } | Registered::Contract { profile, .. }) =
+                reg.entries.get(served.as_ref())
+            {
+                if profile.allows_responses_reasoning_effort(effort) {
+                    return true;
+                }
+            }
         }
+        false
     }
 
     /// Provider profile for a canonical model id after worker-registry alias
@@ -1608,14 +1634,18 @@ mod tests {
             served_under(overlap_fast, |name| name == overlap_local),
             "an alias of an overwritten contract is read as its served name"
         );
-        assert_eq!(
-            ProviderProfile::for_responses_validation(overlap_fast),
-            ProviderProfile::DeepSeek,
+        assert!(
+            ProviderProfile::allows_responses_reasoning_effort_on_validation(
+                overlap_fast,
+                ReasoningEffort::Ultra
+            ),
             "Responses validation must see the alias target's preserved canonical DeepSeek contract"
         );
-        assert_eq!(
-            ProviderProfile::for_responses_validation(overlap_local),
-            ProviderProfile::DeepSeek,
+        assert!(
+            ProviderProfile::allows_responses_reasoning_effort_on_validation(
+                overlap_local,
+                ReasoningEffort::Ultra
+            ),
             "Responses validation must see a shadowed canonical model's DeepSeek contract"
         );
 
@@ -1627,10 +1657,42 @@ mod tests {
             (rev_fast, rev_local),
             (rev_local, "zai-org/GLM-5.3"),
         ]);
-        assert_eq!(
-            ProviderProfile::for_responses_validation(rev_fast),
-            ProviderProfile::DeepSeek,
+        assert!(
+            ProviderProfile::allows_responses_reasoning_effort_on_validation(
+                rev_fast,
+                ReasoningEffort::Ultra
+            ),
             "Responses validation must see DeepSeek in reverse alias registration order too"
+        );
+
+        // Mirror image: preserved Z.ai contract shadowed by a live DeepSeek
+        // alias (`glm-5.3=slot`, `slot=deepseek-v4-flash`) must allow ultra at
+        // deserialization so a registered DeepSeek worker is not falsely 400'd.
+        let live_ds_slot = "resolved-model-test/live-ds-slot";
+        ProviderProfile::register_model_aliases([
+            ("zai-org/GLM-5.3", live_ds_slot),
+            (live_ds_slot, "resolved-model-test/deepseek-v4-flash"),
+        ]);
+        assert!(
+            ProviderProfile::allows_responses_reasoning_effort_on_validation(
+                live_ds_slot,
+                ReasoningEffort::Ultra
+            ),
+            "live DeepSeek alias shadowing an inactive Z.ai contract must pass body validation"
+        );
+        // When both contracts refuse ultra (`glm-5.3=slot`, `slot=gpt-5`),
+        // body validation still rejects ultra up front.
+        let both_refuse_slot = "resolved-model-test/both-refuse-slot";
+        ProviderProfile::register_model_aliases([
+            ("zai-org/GLM-5.3", both_refuse_slot),
+            (both_refuse_slot, "gpt-5"),
+        ]);
+        assert!(
+            !ProviderProfile::allows_responses_reasoning_effort_on_validation(
+                both_refuse_slot,
+                ReasoningEffort::Ultra
+            ),
+            "overlapping Z.ai and OpenAI aliases must still reject ultra at body validation"
         );
 
         // A chained alias whose target is an opaque non-vendor model: the

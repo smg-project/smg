@@ -2540,7 +2540,23 @@ mod tests {
             (local_b, "zai-org/GLM-5.3"),
         ]);
 
-        for model in [fast_a, local_a, fast_b, local_b] {
+        let live_ds_a = "validated-ultra-test/live-ds-order-a";
+        ProviderProfile::register_model_aliases([
+            ("zai-org/GLM-5.3", live_ds_a),
+            (live_ds_a, "validated-ultra-test/a/deepseek-v4-flash"),
+        ]);
+        let live_ds_b = "validated-ultra-test/live-ds-order-b";
+        ProviderProfile::register_model_aliases([
+            (live_ds_b, "validated-ultra-test/b/deepseek-v4-flash"),
+            ("zai-org/GLM-5.3", live_ds_b),
+        ]);
+        let both_refuse = "validated-ultra-test/both-refuse-slot";
+        ProviderProfile::register_model_aliases([
+            ("zai-org/GLM-5.3", both_refuse),
+            (both_refuse, "gpt-5"),
+        ]);
+
+        for model in [fast_a, local_a, fast_b, local_b, live_ds_a, live_ds_b] {
             let body = serde_json::json!({
                 "model": model,
                 "input": "hello",
@@ -2559,6 +2575,24 @@ mod tests {
                 "{model} with ultra effort must pass ValidatedJson in both alias orders"
             );
         }
+
+        let refused_body = serde_json::json!({
+            "model": both_refuse,
+            "input": "hello",
+            "reasoning": { "effort": "ultra" }
+        })
+        .to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json")
+            .body(Body::from(refused_body))
+            .unwrap();
+        let extracted = ValidatedJson::<ResponsesRequest>::from_request(req, &()).await;
+        assert!(
+            extracted.is_err(),
+            "overlapping Z.ai and OpenAI aliases must still fail ValidatedJson for ultra"
+        );
     }
 
     /// A rule checked across fields names its field, which the envelope

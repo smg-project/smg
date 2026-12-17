@@ -2845,6 +2845,209 @@ async fn route_responses_carries_resolved_deepseek_profile_into_grpc_prompt_rend
     }
 }
 
+#[tokio::test]
+async fn route_responses_uses_resolved_deepseek_profile_for_tool_history_validation() {
+    use openai_protocol::profile::ProviderProfile;
+
+    let slot = "grpc-tool-history-test/slot";
+    ProviderProfile::register_model_aliases([
+        ("grpc-tool-history-test/deepseek-v4-pro", slot),
+        (slot, "zai-org/GLM-5.3"),
+    ]);
+    assert_eq!(ProviderProfile::for_model(slot), ProviderProfile::Zai);
+    assert_eq!(
+        ProviderProfile::for_resolved_model(slot, slot),
+        ProviderProfile::DeepSeek
+    );
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    register_tokenizer_for(&ctx, slot, "{{ messages[0].content }}", ("Hello", 11)).await;
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let port = spawn_recording_engine(Arc::clone(&seen), None).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port}"),
+        WorkerType::Regular,
+        ModelCard::new(slot),
+    );
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    for stream in [false, true] {
+        let body: ResponsesRequest = serde_json::from_value(json!({
+            "model": slot,
+            "stream": stream,
+            "input": [
+                { "type": "message", "role": "user", "content": "hi" },
+                { "type": "function_call_output", "call_id": "call_orphan", "output": "ok" }
+            ],
+            "reasoning": { "effort": "ultra" }
+        }))
+        .expect("responses request");
+        let response = router.route_responses(None, &tenant_meta, body, slot).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "stream={stream}: resolved DeepSeek profile must reject orphan function_call_output with 400"
+        );
+    }
+    assert!(
+        seen.lock().expect("seen").is_none(),
+        "orphan function_call_output must be rejected before reaching the engine"
+    );
+
+    // Also verify the MCP tool-loop conversion helper enforces the resolved
+    // DeepSeek profile instead of falling back to `for_model(slot)` (Z.ai).
+    let mcp_body: ResponsesRequest = serde_json::from_value(json!({
+        "model": slot,
+        "input": [
+            { "type": "message", "role": "user", "content": "hi" },
+            { "type": "function_call_output", "call_id": "call_orphan_mcp", "output": "ok" }
+        ]
+    }))
+    .expect("mcp responses request");
+    use crate::routers::grpc::regular::responses::responses_to_chat_in_tool_loop_for;
+    let mut folded = Default::default();
+    let mcp_err = responses_to_chat_in_tool_loop_for(
+        &mcp_body,
+        &[],
+        &mut folded,
+        Some(ProviderProfile::DeepSeek),
+    );
+    assert!(
+        mcp_err.is_err(),
+        "MCP tool-loop conversion must reject orphan function_call_output under resolved DeepSeek profile"
+    );
+}
+
+#[tokio::test]
+async fn route_responses_handles_live_deepseek_alias_vs_inactive_zai_slot_for_ultra() {
+    use openai_protocol::profile::ProviderProfile;
+
+    let slot = "grpc-live-ds-slot-test/slot";
+    let ds = "grpc-live-ds-slot-test/deepseek-v4-pro";
+    ProviderProfile::register_model_aliases([("zai-org/GLM-5.3", slot), (slot, ds)]);
+
+    // Configuration A: only the DeepSeek worker is registered (serving `slot` as
+    // an alias) -> `ultra` must succeed.
+    let ctx_ds = grpc_ctx(regular_routing_mode()).await;
+    register_tokenizer_for(&ctx_ds, ds, "{{ messages[0].content }}", ("Hello", 11)).await;
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let port = spawn_recording_engine(Arc::clone(&seen), None).await;
+    register_worker(
+        &ctx_ds,
+        &format!("grpc://127.0.0.1:{port}"),
+        WorkerType::Regular,
+        ModelCard::new(ds).with_alias(slot),
+    );
+    let router_ds = GrpcRouter::new(&ctx_ds, Mode::Regular).expect("regular router");
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body: ResponsesRequest = serde_json::from_value(json!({
+        "model": slot,
+        "input": "hi",
+        "reasoning": { "effort": "ultra" }
+    }))
+    .expect("responses request");
+    let resp_ds = router_ds
+        .route_responses(None, &tenant_meta, body.clone(), slot)
+        .await;
+    assert_eq!(
+        resp_ds.status(),
+        StatusCode::OK,
+        "live DeepSeek worker aliasing slot must accept ultra"
+    );
+
+    // Configuration B: only a `slot` worker is registered (preserving the Z.ai
+    // contract) -> `ultra` must be rejected with 400.
+    let ctx_zai = grpc_ctx(regular_routing_mode()).await;
+    register_tokenizer_for(&ctx_zai, slot, "{{ messages[0].content }}", ("Hello", 11)).await;
+    let port_zai = spawn_recording_engine(Arc::clone(&seen), None).await;
+    register_worker(
+        &ctx_zai,
+        &format!("grpc://127.0.0.1:{port_zai}"),
+        WorkerType::Regular,
+        ModelCard::new(slot),
+    );
+    let router_zai = GrpcRouter::new(&ctx_zai, Mode::Regular).expect("regular router");
+    let resp_zai = router_zai
+        .route_responses(None, &tenant_meta, body, slot)
+        .await;
+    assert_eq!(
+        resp_zai.status(),
+        StatusCode::BAD_REQUEST,
+        "registered slot worker preserving Z.ai contract must reject ultra"
+    );
+}
+
+#[tokio::test]
+async fn route_responses_rejects_stale_provider_after_worker_alias_swap() {
+    use openai_protocol::{chat::ChatCompletionRequest, profile::ProviderProfile};
+
+    let swapped_name = "grpc-swap-test/MiniMax-M3";
+    let ds = "grpc-swap-test/deepseek-v4-pro";
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    register_tokenizer_for(&ctx, ds, "{{ messages[0].content }}", ("Hello", 11)).await;
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let port = spawn_recording_engine(Arc::clone(&seen), None).await;
+    // Simulate MiniMax-M3 having left and DeepSeek V4 now serving that name as
+    // an alias after `route_responses_impl` had captured `Minimax`.
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port}"),
+        WorkerType::Regular,
+        ModelCard::new(ds).with_alias(swapped_name),
+    );
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let responses_ctx = router
+        .responses_context
+        .as_ref()
+        .expect("responses context");
+    let chat_req: Arc<ChatCompletionRequest> = Arc::new(
+        serde_json::from_value(json!({
+            "model": swapped_name,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "reasoning_effort": "ultra"
+        }))
+        .expect("chat request"),
+    );
+
+    let Err(non_stream_err) = responses_ctx
+        .pipeline
+        .execute_chat_for_responses(
+            Arc::clone(&chat_req),
+            None,
+            swapped_name.to_string(),
+            responses_ctx.components.clone(),
+            None,
+            Some(ProviderProfile::Minimax),
+        )
+        .await
+    else {
+        panic!("changed canonical binding must be rejected");
+    };
+    assert_eq!(non_stream_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let stream_resp = responses_ctx
+        .pipeline
+        .execute_chat_with_provider(
+            chat_req,
+            None,
+            swapped_name.to_string(),
+            responses_ctx.components.clone(),
+            None,
+            None,
+            None,
+            None,
+            Some(ProviderProfile::Minimax),
+        )
+        .await;
+    assert_eq!(stream_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        seen.lock().expect("seen").is_none(),
+        "stale provider after worker swap must never dispatch to the new engine"
+    );
+}
+
 /// The router is built at start-up, outside any request: the storage context
 /// its Responses contexts store is `None` by construction, not a read of
 /// whatever task-local happens to cover the constructor. Every Responses

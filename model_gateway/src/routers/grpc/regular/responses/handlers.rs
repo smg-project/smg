@@ -148,12 +148,13 @@ async fn route_responses_streaming(
         .await;
     }
 
-    let chat_request = match conversions::responses_to_chat(&modified_request) {
-        Ok(req) => Arc::new(req),
-        Err(e) => {
-            return error::bad_request(e.code(), e.to_string());
-        }
-    };
+    let chat_request =
+        match conversions::responses_to_chat_for(&modified_request, ctx.resolved_provider) {
+            Ok(req) => Arc::new(req),
+            Err(e) => {
+                return error::bad_request(e.code(), e.to_string());
+            }
+        };
 
     streaming::convert_chat_stream_to_responses_stream(
         ctx,

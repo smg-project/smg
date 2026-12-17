@@ -1109,6 +1109,13 @@ impl RequestPipeline {
         .await
     }
 
+    fn binding_changed_response(expected_model: &str) -> Response {
+        error::service_unavailable(
+            "model_binding_changed",
+            format!("Model '{expected_model}' binding changed during request execution"),
+        )
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn execute_chat_with_provider(
         &self,
@@ -1124,12 +1131,26 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
         let run = {
+            let bound_model = provider.is_some().then(|| model_id.clone());
             let mut ctx = Box::new(RequestContext::for_chat(
                 request, headers, model_id, components,
             ));
+            if let (Some(expected_model), Some(resolved_provider)) = (bound_model, provider) {
+                if ctx.input.model_id != expected_model {
+                    let failure = Self::binding_changed_response(&expected_model);
+                    if let Some(startup) = stream_start {
+                        let _ = startup.send(Err(failure));
+                        return error::internal_error(
+                            "responses_stream_startup_failed",
+                            "Streaming response failed before backend request startup",
+                        );
+                    }
+                    return failure;
+                }
+                ctx.state.provider = Some(resolved_provider);
+            }
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
-            ctx.state.provider = provider;
             self.run_signalling(ctx, Some(ENDPOINT), retry_config, stream_start)
         };
         match run.await {
@@ -1539,12 +1560,18 @@ impl RequestPipeline {
     ) -> Result<(ChatCompletionResponse, Option<IssuedHeader>), Response> {
         let rate_limit_cell = Arc::new(RateLimitCell::new());
         let run = {
+            let bound_model = provider.is_some().then(|| model_id.clone());
             let mut ctx = Box::new(RequestContext::for_chat(
                 request, headers, model_id, components,
             ));
+            if let (Some(expected_model), Some(resolved_provider)) = (bound_model, provider) {
+                if ctx.input.model_id != expected_model {
+                    return Err(Self::binding_changed_response(&expected_model));
+                }
+                ctx.state.provider = Some(resolved_provider);
+            }
             ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
-            ctx.state.provider = provider;
             self.run(ctx, None, None)
         };
         let run = processor::SCORE_LAYOUT.scope(Default::default(), run);
