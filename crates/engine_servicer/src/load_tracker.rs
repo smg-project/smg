@@ -99,8 +99,9 @@ struct PrefillEntry {
     observed: Instant,
     samples: u32,
     tokens: u64,
-    /// The union of the samples' intervals, on their clock; entries may overlap, and these
-    /// seconds stay with these tokens until the entry expires.
+    /// The union of the samples' intervals, on their clock: one interval, since every merged
+    /// sample overlapped it. Entries may overlap, and these seconds stay with these tokens until
+    /// the entry expires.
     start: f64,
     end: f64,
 }
@@ -424,9 +425,10 @@ pub(crate) fn rank_of(engine_index: Option<u32>) -> i32 {
 /// One engine request's servicer-clock prefill sample on a wire without engine timing: armed at
 /// the submit, taken once at its first output with its prompt figures. The interval holds more
 /// than the prefill: the wire hops, the wait for the scheduler's current step, and the queue (the
-/// prefills ahead; a decode peer's bootstrap or KV backpressure on a prefill-role worker; a full
-/// running window on a co-located one). A prefill-role worker also adds the bootstrap wait and KV
-/// transfer, which grow with the prompt (likewise an encoder's embeddings awaited on a
+/// prefills ahead; a decode peer's bootstrap or KV backpressure on a prefill-role worker or a
+/// full running window on a co-located one, where the figure follows that bottleneck). A
+/// prefill-role worker, the one the gateway reads this field for, also adds the bootstrap wait
+/// and KV transfer, which grow with the prompt (likewise an encoder's embeddings awaited on a
 /// language-side worker). The reading is therefore low, never high: nothing is taken out of the
 /// union, so tokens over seconds is at or below the rate in a steady regime.
 #[derive(Clone, Copy, Debug, Default)]

@@ -49,9 +49,10 @@ pub(crate) fn record_error(slot: &SharedError, message: String) {
 /// per-token sends end on the gateway's one HTTP/2 connection, whose stream store is one mutex
 /// that each send takes several times, so with several workers that lock bounces between cores:
 /// at 32 to 128 concurrent streams a fifth to a quarter of the servicer's CPU. One worker does
-/// the same work in about 40 % less CPU per token at the same inter-token latency. Tokio's
-/// default (one worker per hardware thread) was worse still: at 512 streams about 18 cores
-/// where four threads burned under one, at the same throughput.
+/// the same work in about 40 % less CPU per token at the same inter-token latency, and carries
+/// tens of thousands of tokens per second. Tokio's default (one worker per hardware thread, 144
+/// on a large host) was worse still: at 512 streams about 18 cores where four threads burned
+/// under one, at the same throughput.
 const DEFAULT_WORKER_THREADS: usize = 1;
 const WORKER_THREADS_ENV: &str = "SMG_SERVICER_WORKER_THREADS";
 
