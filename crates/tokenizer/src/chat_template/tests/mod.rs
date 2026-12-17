@@ -771,6 +771,550 @@ fn a_prepared_set_keeps_its_key_sorted_form_once() {
     assert_eq!(prepared.kept_tojson_texts(), vec![1, 0]);
 }
 
+/// Whole-list and shallow nested `tojson` caches match live output across
+/// indents, deeper uncached nodes, `sort_keys`, and template-mutated copies.
+#[test]
+fn prepared_tools_tojson_cache_matches_live_across_levels_indents_and_mutations() {
+    let tools = vec![
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "emoji \u{1F600} search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "z_key": {"type": "string", "description": "last"},
+                        "a_key": {"type": "integer", "description": "first"}
+                    },
+                    "required": ["z_key"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "health check",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }),
+    ];
+    let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+    let prepared = PreparedTools::new(tools.clone());
+
+    let templates = [
+        "{{ tools | tojson }}",
+        "{{ tools | tojson(indent=2) }}",
+        "{{ tools | tojson(indent=4) }}",
+        "{{ tools | tojson(ensure_ascii=true) }}",
+        "{{ tools | tojson(sort_keys=true) }}",
+        "{% for t in tools %}{{ t | tojson }}|{{ t.function | tojson }}|{{ t.function.parameters | tojson }}|{{ t.function.parameters.properties | tojson }}{% endfor %}",
+        "{{ (tools[1:]) | tojson }}",
+        "{{ (tools + [{'type': 'extra'}]) | tojson }}",
+        "{% set copy = dict(tools[0], extra=1) %}{{ copy | tojson }}",
+        "{% set ns = namespace(t=dict(tools[0].function, name='changed')) %}{{ ns.t | tojson }}",
+    ];
+    for tpl in templates {
+        let state = ChatTemplateState::new(Some(tpl.to_string())).unwrap();
+        let raw = state
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let cached = state
+                .apply(
+                    &messages,
+                    ChatTemplateParams {
+                        tools: Some(prepared.tools()),
+                        prepared_tools: Some(&prepared),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(cached, raw, "template: {tpl}");
+            if tpl.contains("'changed'") {
+                assert!(cached.contains("changed"), "mutated copy used cached text");
+            }
+        }
+    }
+    assert_eq!(prepared.kept_list_tojson_texts(), 4);
+    assert_eq!(prepared.kept_tojson_texts(), vec![1, 1]);
+    // Depth 3 (`properties`) holds no per-map cache and always falls through live.
+    let props = prepared
+        .value
+        .get_item(&Value::from(0))
+        .unwrap()
+        .get_attr("function")
+        .unwrap()
+        .get_attr("parameters")
+        .unwrap()
+        .get_attr("properties")
+        .unwrap();
+    let props_map = props.downcast_object_ref::<PreparedMap>().unwrap();
+    assert!(props_map.texts.is_none());
+}
+
+/// Prepared maps match `Value::from_serialize` across key order, duplicates,
+/// missing/non-string/empty/1000-byte keys, equality, and wide hashed maps.
+#[test]
+fn prepared_map_matches_serialized_map_semantics_and_crossover() {
+    let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+    let long_a = format!("{}a", "k".repeat(999));
+    let long_b = format!("{}b", "k".repeat(999));
+    let dup_json: JsonValue =
+        serde_json::from_str(r#"{"z": 1, "a": 2, "z": 3, "": "empty"}"#).unwrap();
+
+    let make_wide = |n: usize| -> JsonValue {
+        let mut map = serde_json::Map::with_capacity(n + 2);
+        map.insert(long_a.clone(), serde_json::json!("la"));
+        map.insert(long_b.clone(), serde_json::json!("lb"));
+        for i in (0..n).rev() {
+            map.insert(format!("key_{i:04}"), serde_json::json!(i));
+        }
+        JsonValue::Object(map)
+    };
+
+    let tools = vec![
+        dup_json,
+        make_wide(1),
+        make_wide(22),
+        make_wide(23),
+        make_wide(200),
+    ];
+    let prepared = PreparedTools::new(tools.clone());
+
+    // Boundary check: <= LINEAR_MAP_MAX uses linear scan, > LINEAR_MAP_MAX uses hashed map.
+    let map_24 = prepared.value.get_item(&Value::from(2)).unwrap();
+    let map_25 = prepared.value.get_item(&Value::from(3)).unwrap();
+    let map_202 = prepared.value.get_item(&Value::from(4)).unwrap();
+    assert!(matches!(
+        map_24.downcast_object_ref::<PreparedMap>().unwrap().inner,
+        PreparedMapInner::Linear(_)
+    ));
+    assert!(matches!(
+        map_25.downcast_object_ref::<PreparedMap>().unwrap().inner,
+        PreparedMapInner::Hashed(_)
+    ));
+    assert!(matches!(
+        map_202.downcast_object_ref::<PreparedMap>().unwrap().inner,
+        PreparedMapInner::Hashed(_)
+    ));
+
+    let raw_tools = Value::from_serialize(&tools);
+    let mut kwargs = HashMap::new();
+    kwargs.insert(
+        "raw_tools".to_string(),
+        serde_json::Value::Array(tools.clone()),
+    );
+    kwargs.insert("long_a".to_string(), serde_json::Value::String(long_a));
+    kwargs.insert("long_b".to_string(), serde_json::Value::String(long_b));
+
+    let tpl = concat!(
+        "{%- for t in tools -%}",
+        "{{ t is mapping }}|",
+        "{{ t == raw_tools[loop.index0] }}|",
+        "{{ t | length }}|",
+        "{{ t.get('missing', 'fb') }}|",
+        "{{ t.get(0, 'ns') }}|",
+        "{{ 0 in t }}|",
+        "{{ 'z' in t }}|",
+        "{{ t[''] | default('none') }}|",
+        "{{ t[long_a] | default('none') }}|",
+        "{{ t[long_b] | default('none') }}|",
+        "{{ t.get('key_0000', 'm') }}|",
+        "{{ t.get('key_0199', 'm') }}|",
+        "{{ t.keys() | list | join(',') }}|",
+        "{{ t | items | length }}|",
+        "{{ t | dictsort | length }}|",
+        "{%- for k in t -%}{{ k }};{%- endfor -%}",
+        "\n{%- endfor -%}"
+    )
+    .to_string();
+    let state = ChatTemplateState::new(Some(tpl)).unwrap();
+    let raw_out = state
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&tools),
+                template_kwargs: Some(&kwargs),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let prep_out = state
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(prepared.tools()),
+                prepared_tools: Some(&prepared),
+                template_kwargs: Some(&kwargs),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(prep_out, raw_out);
+    assert_eq!(prepared.value, raw_tools);
+}
+
+/// Hostile schemas (depth 64, 10,000 properties, 1 MB description, `$ref` strings,
+/// and 10,000 shallow sibling maps) keep exact output and bounded cache metadata.
+#[test]
+fn prepared_tools_handles_hostile_deep_wide_large_and_ref_schemas() {
+    let mut deep = serde_json::json!({"$ref": "#/definitions/Self"});
+    for _ in 0..64 {
+        deep = serde_json::json!({"nested": deep});
+    }
+    let mut props = serde_json::Map::with_capacity(10_000);
+    for i in 0..10_000 {
+        props.insert(format!("p_{i:05}"), serde_json::json!({"type": "string"}));
+    }
+    let mut shallow_siblings = serde_json::Map::with_capacity(10_000);
+    for i in 0..10_000 {
+        shallow_siblings.insert(format!("s_{i:05}"), serde_json::json!({"v": i}));
+    }
+    let mut budget_siblings = serde_json::Map::new();
+    for i in 0..8 {
+        budget_siblings.insert(format!("b{i}"), serde_json::json!({"v": i}));
+    }
+    let tools = vec![
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "hostile",
+                "description": "d".repeat(1 << 20),
+                "parameters": {
+                    "type": "object",
+                    "properties": JsonValue::Object(props),
+                    "deep": deep,
+                    "$ref": "#/definitions/Self"
+                }
+            }
+        }),
+        JsonValue::Object(shallow_siblings),
+        JsonValue::Object(budget_siblings),
+    ];
+    let prepared = PreparedTools::new(tools.clone());
+
+    // Hostile tool #1 with 10,000 depth-1 sibling objects falls back to hashed storage
+    // without allocating per-sibling caches, and tool #2 caps shallow caches at the budget.
+    let sib_root = prepared.value.get_item(&Value::from(1)).unwrap();
+    let sib_map = sib_root.downcast_object_ref::<PreparedMap>().unwrap();
+    assert!(matches!(sib_map.inner, PreparedMapInner::Hashed(_)));
+    let bud_root = prepared.value.get_item(&Value::from(2)).unwrap();
+    let bud_map = bud_root.downcast_object_ref::<PreparedMap>().unwrap();
+    let PreparedMapInner::Linear(entries) = &bud_map.inner else {
+        panic!("expected linear map");
+    };
+    let cached_children = entries
+        .iter()
+        .filter(|(_, v)| {
+            v.downcast_object_ref::<PreparedMap>()
+                .is_some_and(|m| m.texts.is_some())
+        })
+        .count();
+    assert_eq!(cached_children, MAX_CACHED_MAPS_PER_TOOL - 1);
+    let wide_props = prepared
+        .value
+        .get_item(&Value::from(0))
+        .unwrap()
+        .get_attr("function")
+        .unwrap()
+        .get_attr("parameters")
+        .unwrap()
+        .get_attr("properties")
+        .unwrap();
+    assert!(wide_props.downcast_object_ref::<PreparedMap>().is_none());
+
+    let tpl = concat!(
+        "{{ tools[0].function.description | length }}|",
+        "{{ tools[0].function.parameters['$ref'] }}|",
+        "{{ tools[0].function.parameters.properties | length }}|",
+        "{{ tools[0].function.parameters.properties['p_00000']['type'] }}|",
+        "{{ tools[0].function.parameters.properties['p_05000']['type'] }}|",
+        "{{ tools[0].function.parameters.properties['p_09999']['type'] }}|",
+        "{{ tools[0].function.parameters.properties.get('missing', 'ok') }}|",
+        "{{ tools[1]['s_09999']['v'] }}"
+    );
+    let state = ChatTemplateState::new(Some(tpl.to_string())).unwrap();
+    let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+    let raw = state
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let got = state
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(prepared.tools()),
+                prepared_tools: Some(&prepared),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(got, raw);
+    assert_eq!(
+        got,
+        "1048576|#/definitions/Self|10000|string|string|string|ok|9999"
+    );
+}
+
+/// Prepared tools match raw serialization across owned/borrowed messages,
+/// `add_generation_prompt` both ways, `template_kwargs`, and `PreparedMap` methods.
+#[test]
+fn prepared_tools_match_raw_across_entry_modes_and_map_methods() {
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "query",
+            "description": "run query",
+            "parameters": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+                "required": ["q"]
+            }
+        }
+    })];
+    let prepared = PreparedTools::new(tools.clone());
+    let tpl = concat!(
+        "{% if tools %}",
+        "{{ tools | tojson }}|",
+        "{{ tools[0].function.keys() | list | join(',') }}|",
+        "{{ tools[0].function.values() | list | length }}|",
+        "{{ tools[0].function.items() | list | length }}|",
+        "{{ tools[0].function.get('name') }}|",
+        "{{ tools[0].function.get('nope', 'd') }}",
+        "{% endif %}|",
+        "{{ add_generation_prompt }}|{{ tag | default('none') }}|",
+        "{% for m in messages %}{{ m.role }}:{{ m.content }};{% endfor %}"
+    );
+    let state = ChatTemplateState::new(Some(tpl.to_string())).unwrap();
+    let messages = vec![
+        serde_json::json!({"role": "user", "content": "hi"}),
+        serde_json::json!({"role": "assistant", "content": "ok"}),
+    ];
+    let mut kwargs = HashMap::new();
+    kwargs.insert("tag".to_string(), serde_json::json!("k"));
+
+    for add_gen in [false, true] {
+        for with_tools in [false, true] {
+            for with_kw in [false, true] {
+                let raw_borrowed = state
+                    .apply_messages(
+                        Cow::Borrowed(&messages),
+                        ChatTemplateParams {
+                            add_generation_prompt: add_gen,
+                            tools: with_tools.then_some(tools.as_slice()),
+                            template_kwargs: with_kw.then_some(&kwargs),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                let prep_borrowed = state
+                    .apply_messages(
+                        Cow::Borrowed(&messages),
+                        ChatTemplateParams {
+                            add_generation_prompt: add_gen,
+                            tools: with_tools.then_some(prepared.tools()),
+                            prepared_tools: with_tools.then_some(&prepared),
+                            template_kwargs: with_kw.then_some(&kwargs),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                let prep_owned = state
+                    .apply_messages(
+                        Cow::Owned(messages.clone()),
+                        ChatTemplateParams {
+                            add_generation_prompt: add_gen,
+                            tools: with_tools.then_some(prepared.tools()),
+                            prepared_tools: with_tools.then_some(&prepared),
+                            template_kwargs: with_kw.then_some(&kwargs),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(prep_borrowed, raw_borrowed);
+                assert_eq!(prep_owned, raw_borrowed);
+            }
+        }
+    }
+}
+
+/// Direct `PreparedMap::call_method` matches `pycompat` across 0/1/24 (linear) and
+/// 25 (hashed) key maps for every value probe and error on `get`/`keys`/`values`/`items`.
+#[test]
+fn prepared_map_call_method_matches_pycompat_across_linear_and_hashed_forms() {
+    let make_map = |n: usize| -> JsonValue {
+        let mut map = serde_json::Map::with_capacity(n);
+        if n > 0 {
+            map.insert("a".to_string(), serde_json::json!("alpha"));
+        }
+        for i in 1..n {
+            map.insert(format!("k{i:02}"), serde_json::json!(i));
+        }
+        JsonValue::Object(map)
+    };
+    let tools = vec![make_map(0), make_map(1), make_map(24), make_map(25)];
+    let prepared = PreparedTools::new(tools.clone());
+    assert!(matches!(
+        prepared
+            .value
+            .get_item(&Value::from(0))
+            .unwrap()
+            .downcast_object_ref::<PreparedMap>()
+            .unwrap()
+            .inner,
+        PreparedMapInner::Linear(_)
+    ));
+    assert!(matches!(
+        prepared
+            .value
+            .get_item(&Value::from(2))
+            .unwrap()
+            .downcast_object_ref::<PreparedMap>()
+            .unwrap()
+            .inner,
+        PreparedMapInner::Linear(_)
+    ));
+    assert!(matches!(
+        prepared
+            .value
+            .get_item(&Value::from(3))
+            .unwrap()
+            .downcast_object_ref::<PreparedMap>()
+            .unwrap()
+            .inner,
+        PreparedMapInner::Hashed(_)
+    ));
+
+    let value_cases = [
+        "m.get('a')",
+        "m.get('missing')",
+        "m.get('missing', no_such_var)",
+        "m.get('a', no_such_var)",
+        "m.get('missing', none)",
+        "m.get('missing', false)",
+        "m.get('missing', 0)",
+        "m.get('missing', '')",
+        "m.get('missing', 'fb')",
+        "m.get('missing', [1, 2])",
+        "m.get(no_such_var)",
+        "m.get(no_such_var, no_such_var)",
+        "m.get(no_such_var, 'fb')",
+        "m.get(none)",
+        "m.get(none, 'fb')",
+        "m.get(0)",
+        "m.get(0, 'fb')",
+        "m.get([1, 2], 'fb')",
+        "m.keys() | list",
+        "m.values() | list",
+        "m.items() | list",
+    ];
+    let error_cases = [
+        "m.get()",
+        "m.get('a', 'b', 'c')",
+        "m.get(key='a')",
+        "m.get('a', default='b')",
+        "m.keys(1)",
+        "m.keys(no_such_var)",
+        "m.keys(a=1)",
+        "m.values(1)",
+        "m.values(none)",
+        "m.items(1)",
+        "m.items(a=1)",
+        "m.pop('a')",
+    ];
+
+    let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+    for idx in 0..tools.len() {
+        for expr in value_cases {
+            let tpl = format!(
+                "{{%- set m = tools[{idx}] -%}}\
+                 {{%- set r = {expr} -%}}\
+                 none={{{{ r is none }}}}|\
+                 def={{{{ r is defined }}}}|\
+                 undef={{{{ r is undefined }}}}|\
+                 truth={{{{ true if r else false }}}}|\
+                 str={{{{ r | string }}}}|\
+                 json={{{{ r | tojson }}}}|\
+                 eqnone={{{{ r == none }}}}"
+            );
+            let state = ChatTemplateState::new(Some(tpl)).unwrap();
+            let raw = state
+                .apply(
+                    &messages,
+                    ChatTemplateParams {
+                        tools: Some(&tools),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let got = state
+                .apply(
+                    &messages,
+                    ChatTemplateParams {
+                        tools: Some(prepared.tools()),
+                        prepared_tools: Some(&prepared),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(got, raw, "size_idx={idx} expr={expr}");
+            if expr == "m.get('missing', no_such_var)" {
+                assert_eq!(
+                    got,
+                    "none=True|def=True|undef=False|truth=False|str=None|json=null|eqnone=True"
+                );
+            }
+        }
+        for expr in error_cases {
+            let tpl = format!(
+                "{{%- set m = tools[{idx}] -%}}\
+                 {{%- set r = {expr} -%}}\
+                 none={{{{ r is none }}}}|def={{{{ r is defined }}}}|str={{{{ r | string }}}}|json={{{{ r | tojson }}}}"
+            );
+            let state = ChatTemplateState::new(Some(tpl)).unwrap();
+            let raw = state.apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            );
+            let got = state.apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prepared.tools()),
+                    prepared_tools: Some(&prepared),
+                    ..Default::default()
+                },
+            );
+            match (raw, got) {
+                (Ok(r), Ok(g)) => assert_eq!(g, r, "size_idx={idx} ok expr={expr}"),
+                (Err(r), Err(g)) => {
+                    assert_eq!(
+                        g.to_string(),
+                        r.to_string(),
+                        "size_idx={idx} err expr={expr}"
+                    );
+                }
+                (r, g) => panic!("size_idx={idx} expr={expr} mismatch: raw={r:?} got={g:?}"),
+            }
+        }
+    }
+}
+
 /// A checkpoint's processor template renders the requests that declare no
 /// tools and the configuration's templates the ones that do, as the
 /// engine's server resolves them; the content format answers for the
