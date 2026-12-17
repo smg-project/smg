@@ -102,6 +102,7 @@ A cell is one line of one of Grand Central's own bench programs.
 | `eviction` | An arrival that puts a placed request out, takes a ticket and is placed in its turn. |
 | `sessions`, `sessions-first` | A session that comes back, and a session's first request. |
 | `sessions-no-key` | That document with a request that carries no session header. |
+| `consistent-hashing`, `consistent-hashing-no-key` | A keyed decision on the `consistent_hashing` preset's ring, and an unkeyed one through `place`. |
 
 The rest of the table measures individual stages, composed profiles and the work around a decision.
 Only `--cell composed` accepts `--profile`, `--keep-all`, `--constant` and `--plain-stages`.
