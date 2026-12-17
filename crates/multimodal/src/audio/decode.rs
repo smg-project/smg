@@ -333,6 +333,7 @@ static DIRECT_WAV_WATCH_HITS: std::sync::atomic::AtomicUsize =
 thread_local! {
     static DIRECT_WAV_DEADLINE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_WAV_EXPIRE_ON_CHECK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECT_WAV_RESERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn check_direct_wav_deadline(started: Instant, timeout: Duration) -> Result<(), TransformError> {
@@ -493,6 +494,8 @@ fn try_decode_wav_pcm_mono_f32(
     }
 
     let mut mono = Vec::new();
+    #[cfg(test)]
+    DIRECT_WAV_RESERVATIONS.with(|c| c.set(c.get() + 1));
     if let Err(error) = mono.try_reserve_exact(num_frames) {
         return Some(Err(reserve_refused(
             format_args!("failed to reserve {num_frames} decoded audio samples"),
@@ -2180,54 +2183,61 @@ mod tests {
             &[0; 8],
             &[],
         );
+        DIRECT_WAV_RESERVATIONS.with(|c| c.set(0));
         let e1 = try_decode_wav_pcm_mono_f32(&hi, cap, Instant::now(), to)
             .unwrap()
             .unwrap_err();
+        assert_eq!(DIRECT_WAV_RESERVATIONS.with(std::cell::Cell::get), 0);
         let e2 = decode_audio_mono_f32_symphonia_only(Bytes::from(hi), cap, Instant::now(), to)
             .unwrap_err();
         assert_eq!(e1.to_string(), e2.to_string());
 
-        // Single-allocation 64 MiB WAV so VmPeak sits at current VmSize before the cap check.
-        let data_len: u32 = 64 * 1024 * 1024;
-        let mut big = make_wav((1, 1, 16_000, 16), &[], &[], &[], &[]);
-        big[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
-        big[40..44].copy_from_slice(&data_len.to_le_bytes());
-        big.resize(44 + data_len as usize, 0);
-        #[cfg(target_os = "linux")]
-        let vm_peak = || -> usize {
-            std::fs::read_to_string("/proc/self/status")
-                .ok()
-                .and_then(|s| {
-                    s.lines().find_map(|l| {
-                        l.strip_prefix("VmPeak:")?
-                            .split_whitespace()
-                            .next()?
-                            .parse()
-                            .ok()
-                    })
-                })
-                .unwrap_or(0)
-        };
-        #[cfg(target_os = "linux")]
-        let before_kb = vm_peak();
-        let ce = try_decode_wav_pcm_mono_f32(&big, 64, Instant::now(), to)
+        // Every pre-reserve refusal makes zero reservation attempts, including the running cap
+        // (1,153 mono frames under 4,608 B passes the upfront packet guard before refusing).
+        let clip_1153 = make_wav((1, 1, 16_000, 16), &[], &[], &[0; 1_153 * 2], &[]);
+        DIRECT_WAV_RESERVATIONS.with(|c| c.set(0));
+        let running = try_decode_wav_pcm_mono_f32(&clip_1153, 4_608, Instant::now(), to)
             .unwrap()
             .unwrap_err();
-        #[cfg(target_os = "linux")]
-        assert!(
-            vm_peak().saturating_sub(before_kb) < 64 * 1024,
-            "allocated before cap check"
-        );
+        assert_eq!(DIRECT_WAV_RESERVATIONS.with(std::cell::Cell::get), 0);
         assert!(matches!(
-            ce,
-            TransformError::DecodedTooLarge { limit: 64, .. }
+            running,
+            TransformError::DecodedTooLarge {
+                bytes: 4_612,
+                limit: 4_608,
+                ..
+            }
+        ));
+
+        let upfront = try_decode_wav_pcm_mono_f32(&clip_1153, 64, Instant::now(), to)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(DIRECT_WAV_RESERVATIONS.with(std::cell::Cell::get), 0);
+        assert!(matches!(
+            upfront,
+            TransformError::DecodedTooLarge {
+                bytes: 4_608,
+                limit: 64,
+                ..
+            }
         ));
 
         let ok = make_wav((1, 1, 16_000, 16), &[], &[], &[0; 16], &[]);
         let de = try_decode_wav_pcm_mono_f32(&ok, cap, Instant::now(), Duration::ZERO)
             .unwrap()
             .unwrap_err();
+        assert_eq!(DIRECT_WAV_RESERVATIONS.with(std::cell::Cell::get), 0);
         assert!(de.to_string().contains("timed out"), "{de}");
+
+        // Direct-road twin: reserves exact capacity once for a 3,000-frame clip.
+        let clip_3000 = make_wav((1, 1, 16_000, 16), &[], &[], &[0; 3_000 * 2], &[]);
+        DIRECT_WAV_RESERVATIONS.with(|c| c.set(0));
+        let decoded = try_decode_wav_pcm_mono_f32(&clip_3000, cap, Instant::now(), to)
+            .unwrap()
+            .unwrap();
+        assert_eq!(DIRECT_WAV_RESERVATIONS.with(std::cell::Cell::get), 1);
+        assert_eq!(decoded.samples.len(), 3_000);
+        assert_eq!(decoded.samples.capacity(), 3_000);
 
         // Mid-decode deadline: pre-loop check passes, in-loop re-check fires before completion.
         let mid_data = vec![0_u8; 8_000_000 * 2];
