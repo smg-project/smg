@@ -48,6 +48,10 @@ pub struct EngineLoad {
     pub num_resident_tokens: Option<u64>,
     /// Prompt tokens still to compute, excluding cached prefixes, when reported.
     pub num_waiting_uncached_tokens: Option<u64>,
+    /// Estimated running prefill token-work at the report's sample time.
+    pub estimated_running_prefill_tokens: Option<f64>,
+    /// Tokens per second for aging the running-work estimate.
+    pub estimated_prefill_token_rate: Option<f64>,
 }
 
 /// A *wave* is vLLM's term (not ours) for one round of work by a data-parallel

@@ -1,0 +1,33 @@
+shows: Under a manual profile a key whose pinned worker turns overloaded is placed on the other worker, and goes back once the load clears.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # `b` states it is overloaded, so the key is pinned to `a`.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 8 }
+  - send: { as: pinned, count: 4, headers: { x-session-id: talk-1 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 8 }
+  - send: { as: pin-over, count: 4, headers: { x-session-id: talk-1 } }
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - send: { as: cleared, count: 4, headers: { x-session-id: talk-1 } }
+
+expect:
+  - answers: { of: pinned, status: 200, worker: { a: 4 } }
+  - answers: { of: pin-over, status: 200, worker: { b: 4 } }
+  - answers: { of: cleared, status: 200, worker: { a: 4 } }
+  - received: { a: 8, b: 4 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: by-rule }
+      is: 12

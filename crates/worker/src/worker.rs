@@ -1859,6 +1859,12 @@ pub struct SchedulerLoadSnapshot {
     /// Actual non-cached input tokens per active prefill second; unknown/stale is None.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefill_throughput: Option<f64>,
+    /// Estimated running prefill work; absent on older engines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_running_prefill_tokens: Option<f64>,
+    /// Token-work decay rate, sampled with the running estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_prefill_token_rate: Option<f64>,
     pub cache_hit_rate: f64,
     pub utilization: f64,
     pub max_running_requests: i32,
@@ -1935,24 +1941,34 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub kept_total_tokens_age_ms: Option<u32>,
-    /// When this rank's state was sampled, on this process's clock, where
-    /// the entry's writer knows it apart from its report's
-    /// ([`WorkerLoadResponse::sampled_at`]). The load monitor states it
-    /// for each row of a worker that pushes its load: a record's receipt
-    /// less its age and the one-way margin, or the instant the poll that
-    /// laid the row is dated at. A report of several ranks is dated by its
-    /// last record of any rank, so a reader that dates one rank's values
-    /// takes this instant. `None`: the entry is as old as its report, as
-    /// the entries of a polled answer are, unless the poll carries a push's
-    /// instant: then each entry the poll laid states the poll's read. Not
-    /// serialized: it is meaningful
-    /// only in the process that set it.
+    /// This rank's sample time on the gateway clock. A push or a cached
+    /// ZMQ observation can predate the other rows in its report. An unstamped
+    /// row uses the report's sample time.
     #[serde(skip)]
     #[schemars(skip)]
     pub sampled_at: Option<std::time::Instant>,
 }
 
 impl SchedulerLoadSnapshot {
+    /// Express the running-work projection at another local sample instant.
+    /// Rebasing rank samples keeps aggregate reports on their shared clock.
+    pub fn rebase_prefill_work(&mut self, from: std::time::Instant, to: std::time::Instant) {
+        if let (Some(work), Some(rate)) = (
+            self.estimated_running_prefill_tokens,
+            self.estimated_prefill_token_rate,
+        ) {
+            if work.is_finite() && work >= 0. && rate.is_finite() && rate >= 0. {
+                let rebased = work + rate * from.saturating_duration_since(to).as_secs_f64()
+                    - rate * to.saturating_duration_since(from).as_secs_f64();
+                self.estimated_running_prefill_tokens = Some(if rebased.is_nan() {
+                    rebased
+                } else {
+                    rebased.max(0.)
+                });
+            }
+        }
+    }
+
     /// Puts [`Self::values`] under the bounds a report holds named values
     /// to, in place, and answers how many entries left the list. A report
     /// considers a list's first 64 entries. Of those it drops each one
@@ -2197,9 +2213,9 @@ pub struct WorkerLoadResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregate: Option<EngineAggregateMetricsSnapshot>,
     /// When the engine's state behind this report was sampled, on the
-    /// gateway's clock: the poll's receipt, or a pushed record's receipt
-    /// less its age and the one-way latency. A policy that books in-flight
-    /// work locally releases only what it dispatched before this instant.
+    /// gateway's clock: the poll's sample time, or a pushed record's receipt
+    /// less its age and any servicer margin. A policy releases only the
+    /// dispatches it made before this instant.
     /// Not serialized: it is meaningful only in the process that set it.
     #[serde(skip)]
     #[schemars(skip)]
@@ -2226,6 +2242,7 @@ impl WorkerLoadResponse {
         if let Some(rank) = rank {
             let rank = i32::try_from(rank).ok()?;
             self.loads.retain(|load| load.dp_rank == rank);
+            self.sampled_at = self.loads.first()?.sampled_at.or(self.sampled_at);
             self.aggregate = None;
             self.dp_rank_count = 1;
             self.dp_rank_count_unverified |= self.loads.len() != 1;
@@ -2900,7 +2917,7 @@ mod load_snapshot_tests {
     #[test]
     fn a_load_entry_takes_the_pinned_bytes() {
         assert_eq!(size_of::<Option<std::time::Instant>>(), 16);
-        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 352);
+        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 384);
     }
 
     /// A count the entry keeps from an older record is offered where the
@@ -3492,5 +3509,26 @@ mod active_kv_and_rank_coverage_tests {
                 .verified_dp_rank_count(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod prefill_work_tests {
+    use super::*;
+    #[test]
+    fn rank_estimates_share_an_aggregate_clock_without_double_aging() {
+        let base = std::time::Instant::now();
+        let newer = base + Duration::from_secs(1);
+        let mut rank = SchedulerLoadSnapshot {
+            estimated_running_prefill_tokens: Some(24000.),
+            estimated_prefill_token_rate: Some(8000.),
+            ..Default::default()
+        };
+        rank.rebase_prefill_work(newer, base);
+        assert_eq!(rank.estimated_running_prefill_tokens, Some(32000.));
+        rank.rebase_prefill_work(base, base + Duration::from_secs(2));
+        assert_eq!(rank.estimated_running_prefill_tokens, Some(16000.));
+        rank.rebase_prefill_work(base + Duration::from_secs(2), base + Duration::from_secs(8));
+        assert_eq!(rank.estimated_running_prefill_tokens, Some(0.));
     }
 }
