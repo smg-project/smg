@@ -4598,77 +4598,97 @@ mod tests {
         }
     }
 
-    /// Pins `StepsWriter::f32_patch_writer` across whole, partial, empty, and
-    /// tail layouts into dirty `0xA5` buffers against `Bf16Steps::table_f32`.
+    /// Pins `StepsWriter::f32_patch_writer` and `write_f32_steps_patches_scalar`
+    /// across equal and distinct channels, sizes, and padding into `0xA5` buffers.
     #[test]
     fn f32_steps_patches_matches_table_across_sizes_and_padding() {
-        let steps = Bf16Steps {
+        let distinct_channels = Bf16Steps {
             factor: 1.0 / 255.0,
-            mean: [0.5, 0.5, 0.5],
-            std: [0.5, 0.5, 0.5],
+            mean: [0.5, 0.25, 0.75],
+            std: [0.5, 0.25, 1.0],
         };
-        let table = steps.table_f32();
-        let bf16_writer = StepsWriter::new(&steps, EncoderDtype::BFloat16).unwrap();
-        let f16_writer = StepsWriter::new(&steps, EncoderDtype::Float16).unwrap();
-        let f32_writer = StepsWriter::new(&steps, EncoderDtype::Float32).unwrap();
-        assert!(bf16_writer.f32_patch_writer().is_none());
-        assert!(f16_writer.f32_patch_writer().is_none());
-        assert!(f32_writer.patch_writer().is_none());
+        for (name, steps) in [
+            ("half_steps", half_steps()),
+            ("distinct_channels", distinct_channels),
+        ] {
+            let table = steps.table_f32();
+            let bf16_writer = StepsWriter::new(&steps, EncoderDtype::BFloat16).unwrap();
+            let f16_writer = StepsWriter::new(&steps, EncoderDtype::Float16).unwrap();
+            let f32_writer = StepsWriter::new(&steps, EncoderDtype::Float32).unwrap();
+            assert!(bf16_writer.f32_patch_writer().is_none(), "{name}");
+            assert!(f16_writer.f32_patch_writer().is_none(), "{name}");
+            assert!(f32_writer.patch_writer().is_none(), "{name}");
 
-        #[cfg(target_arch = "x86_64")]
-        let has_avx2 = avx2::detected();
-        #[cfg(not(target_arch = "x86_64"))]
-        let has_avx2 = false;
-        assert_eq!(f32_writer.f32_patch_writer().is_some(), has_avx2);
+            #[cfg(target_arch = "x86_64")]
+            let has_avx2 = avx2::detected();
+            #[cfg(not(target_arch = "x86_64"))]
+            let has_avx2 = false;
+            assert_eq!(f32_writer.f32_patch_writer().is_some(), has_avx2, "{name}");
 
-        if let Some(patch_writer) = f32_writer.f32_patch_writer() {
-            for (image, grid, patch) in [
-                ((0usize, 0usize), (1usize, 1usize), 16usize),
-                ((1, 1), (1, 1), 16),
-                ((15, 1), (1, 1), 16),
-                ((16, 16), (1, 1), 16),
-                ((17, 15), (2, 1), 16),
-                ((31, 17), (2, 2), 16),
-                ((32, 32), (2, 2), 16),
-                ((33, 33), (3, 3), 16),
-                ((1, 1), (2, 2), 17),
-                ((335, 335), (1, 1), 336),
-                ((336, 336), (1, 1), 336),
-                ((500, 335), (2, 2), 336),
-            ] {
-                let layout = PatchGrid { image, grid, patch };
-                let rgb: Vec<u8> = (0..image.0 * image.1 * 3)
-                    .map(|i| ((i * 53 + 7) % 256) as u8)
-                    .collect();
-                let cells = layout.cells().unwrap();
-                let mut got = vec![0xA5u8; cells * 4];
-                patch_writer.write_patches(&mut got, &rgb, &layout);
+            if let Some(patch_writer) = f32_writer.f32_patch_writer() {
+                for (image, grid, patch) in [
+                    ((0usize, 0usize), (1usize, 1usize), 16usize),
+                    ((1, 1), (1, 1), 16),
+                    ((15, 1), (1, 1), 16),
+                    ((16, 16), (1, 1), 16),
+                    ((17, 15), (2, 1), 16),
+                    ((31, 17), (2, 2), 16),
+                    ((32, 32), (2, 2), 16),
+                    ((33, 33), (3, 3), 16),
+                    ((1, 1), (2, 2), 17),
+                    ((335, 335), (1, 1), 336),
+                    ((336, 336), (1, 1), 336),
+                    ((500, 335), (2, 2), 336),
+                ] {
+                    let layout = PatchGrid { image, grid, patch };
+                    let rgb: Vec<u8> = (0..image.0 * image.1 * 3)
+                        .map(|i| ((i * 53 + 7) % 256) as u8)
+                        .collect();
+                    let cells = layout.cells().unwrap();
+                    let mut got = vec![0xA5u8; cells * 4];
+                    patch_writer.write_patches(&mut got, &rgb, &layout);
 
-                // Reference: build the exact padded canvas and map via table_f32().
-                let block = patch * patch;
-                let mut want = Vec::with_capacity(cells * 4);
-                for ty in 0..grid.1 {
-                    for tx in 0..grid.0 {
-                        for ch in 0..3 {
-                            for y in 0..patch {
-                                let py = ty * patch + y;
-                                for x in 0..patch {
-                                    let px = tx * patch + x;
-                                    let byte = if px < image.0 && py < image.1 {
-                                        rgb[(py * image.0 + px) * 3 + ch]
-                                    } else {
-                                        0
-                                    };
-                                    want.extend_from_slice(
-                                        &table[ch][usize::from(byte)].to_le_bytes(),
-                                    );
+                    let mut want = Vec::with_capacity(cells * 4);
+                    for ty in 0..grid.1 {
+                        for tx in 0..grid.0 {
+                            for ch in 0..3 {
+                                for y in 0..patch {
+                                    let py = ty * patch + y;
+                                    for x in 0..patch {
+                                        let px = tx * patch + x;
+                                        let byte = if px < image.0 && py < image.1 {
+                                            rgb[(py * image.0 + px) * 3 + ch]
+                                        } else {
+                                            0
+                                        };
+                                        want.extend_from_slice(
+                                            &table[ch][usize::from(byte)].to_le_bytes(),
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
+                    assert_eq!(got, want, "{name}: {image:?} {grid:?} patch={patch}");
+
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let formula = patch_writer.formula;
+                        let mut scalar_got = vec![0xA5u8; cells * 4];
+                        avx2::write_f32_steps_patches_scalar(
+                            &mut scalar_got,
+                            &rgb,
+                            &layout,
+                            formula.pad,
+                            formula.factor,
+                            formula.mean,
+                        );
+                        assert_eq!(
+                            scalar_got, want,
+                            "{name}: scalar {image:?} {grid:?} patch={patch}"
+                        );
+                    }
                 }
-                assert_eq!(got.len(), grid.0 * grid.1 * 3 * block * 4);
-                assert_eq!(got, want, "f32 steps patches {image:?} {grid:?} p={patch}");
             }
         }
     }
