@@ -318,6 +318,32 @@ impl WorkerMetadata {
         self.bootstrap_port
     }
 
+    /// Bootstrap port owned by the operator rather than discovered from the
+    /// engine: an explicit `spec.bootstrap_port`, else a `Prefill` / `Encode`
+    /// `disaggregation_bootstrap_port` label that differs from the value
+    /// discovery reported (so manifest export preserves operator overrides
+    /// without pinning engine-discovered ports).
+    pub fn operator_bootstrap_port(&self) -> Option<u16> {
+        if let Some(port) = self.spec.bootstrap_port {
+            return Some(port);
+        }
+        if !matches!(
+            self.spec.worker_type,
+            WorkerType::Prefill | WorkerType::Encode
+        ) {
+            return None;
+        }
+        let raw = self.spec.labels.get(DISAGGREGATION_BOOTSTRAP_PORT_LABEL)?;
+        if self
+            .discovered_labels
+            .get(DISAGGREGATION_BOOTSTRAP_PORT_LABEL)
+            == Some(raw)
+        {
+            return None;
+        }
+        parse_bootstrap_port_label(raw)
+    }
+
     /// The rank-free base used for requests. The worker's `url()` keeps the registry key.
     pub fn base_url(&self) -> &str {
         join_base(

@@ -41,7 +41,7 @@ use smg_worker::{
             WorkerRoutingKeyLoad, WorkerType,
         },
         error::WorkerResult,
-        metadata::DecodingLabels,
+        metadata::{resolved_bootstrap_port, DecodingLabels},
     },
     pd::pairing::PdPairing,
 };
@@ -81,6 +81,7 @@ impl GrpcWorker {
         let metadata = WorkerMetadata {
             pd_pairing: PdPairing::derive(&spec),
             running_window: running_window(&spec.labels, &redacted_url),
+            bootstrap_port: resolved_bootstrap_port(&spec, &redacted_url),
             redacted_url,
             decoding: DecodingLabels::of(&spec),
             spec: Arc::new(spec),
