@@ -48,12 +48,22 @@ fn pixtral_one_pass_batch_under_eight_thread_pool_stays_within_two_pass_peak() {
     // lazy 8-thread pool before any measured window begins.
     let warm = DynamicImage::ImageRgb8(RgbImage::new(2048, 1536));
     drop(processor.preprocess(&[&warm]).expect("warm pool"));
+    // The pool does not wait for its workers to start, and each worker names
+    // itself as it starts: give late starters a bounded moment, then require
+    // exactly eight.
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        pool_threads().expect("read Linux pool threads"),
-        8,
-        "resizing warm-up must build the 8-thread pool before measuring"
-    );
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut workers = pool_threads().expect("read Linux pool threads");
+        while workers != 8 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            workers = pool_threads().expect("read Linux pool threads");
+        }
+        assert_eq!(
+            workers, 8,
+            "resizing warm-up must build the 8-thread pool before measuring"
+        );
+    }
 
     // Confirm the default processor's target shape for 3840x2160 so the
     // trailing RGB8 image matches it exactly and passes through.
