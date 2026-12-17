@@ -1,22 +1,18 @@
-//! Transcription family contract, consumed by the gateway's transcription
-//! endpoint pipeline.
+//! Transcription family contract, consumed by the gateway's transcription endpoint pipeline.
 //!
-//! Protocol-free on purpose: a family module (e.g. [`super::qwen3_asr`]) owns
-//! what is true of its model — identifiers, the language set, prompt
-//! sanitation, prefill convention, output framing, capability limits — while
-//! how that surfaces on an HTTP endpoint (request shapes, error codes, the
-//! chat pipeline) stays the gateway's business. Errors here are plain data
-//! for the caller to render.
+//! Protocol-free on purpose: a family module (e.g. [`super::qwen3_asr`]) owns what is true of
+//! its model (identifiers, language set, prompt sanitation, prefill convention, output
+//! framing, capability limits). How that surfaces on an HTTP endpoint (request shapes, error
+//! codes, the chat pipeline) is the gateway's business. Errors here are plain data for the
+//! caller to render.
 //!
-//! A family is resolved via [`FAMILIES`]; the gateway's generic transcription
-//! preparation stage reads a family's data to shape the request and its
-//! output parser, so no per-model code lives in the router.
+//! A family is resolved via [`FAMILIES`]; the gateway's generic preparation stage reads its
+//! data to shape the request and the output parser, so no per-model code lives in the router.
 
 use super::{nemotron_transcribe, qwen3_asr};
 
-/// One transcription-capable model family. Everything a family knows,
-/// expressed protocol-free so the gateway's generic pipeline stage can
-/// consume it without a per-model branch.
+/// One transcription-capable model family, expressed protocol-free so the gateway's generic
+/// pipeline stage consumes it without a per-model branch.
 pub trait TranscriptionFamily: Send + Sync {
     /// Family name, as rendered in user-facing errors.
     fn name(&self) -> &'static str;
@@ -27,9 +23,8 @@ pub trait TranscriptionFamily: Send + Sync {
     /// Sanitize a caller-supplied prompt (size cap + control-token strip).
     fn sanitize_prompt(&self, text: String) -> Result<String, PromptTooLong>;
 
-    /// The assistant continuation string that forces the transcript for a
-    /// requested language, or `None` when no language was given. `Err` for
-    /// an unsupported language.
+    /// The assistant continuation string that forces the transcript for a requested language,
+    /// or `None` when no language was given. `Err` for an unsupported language.
     fn assistant_prefill(
         &self,
         language: Option<&str>,
@@ -38,9 +33,8 @@ pub trait TranscriptionFamily: Send + Sync {
     /// Post-process raw model output into the transcript text.
     fn parse_transcript(&self, raw: &str) -> String;
 
-    /// The text that goes with the audio in the user turn (the audio part
-    /// first; the family's template places the text ahead of the audio
-    /// anchor), or `None` when the turn holds the audio alone.
+    /// The text that goes with the audio in the user turn (the audio part first; the family's
+    /// template places the text ahead of the audio anchor), or `None` for the audio alone.
     fn instruction(&self) -> Option<&'static str> {
         None
     }
@@ -61,8 +55,7 @@ pub trait TranscriptionFamily: Send + Sync {
     }
 }
 
-/// Every supported transcription family; first match wins. New families
-/// append here.
+/// Every supported transcription family; first match wins.
 pub static FAMILIES: &[&dyn TranscriptionFamily] = &[
     &qwen3_asr::transcription::Qwen3Asr,
     &nemotron_transcribe::transcription::NemotronTranscribe,

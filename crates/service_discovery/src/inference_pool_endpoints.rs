@@ -1,31 +1,26 @@
 //! `EndpointSlice`-backed worker projection for Gateway API `InferencePool`s.
 //!
-//! Some deployments run inference engines behind addresses outside
-//! `Pod.status.podIP` (`hostNetwork`, virtual nodes, remote accelerators, or
-//! controller-managed selector-less `EndpointSlice`s carrying IPv4, IPv6, or
-//! DNS FQDNs). This module projects ready [`ResolvedEndpoint`]s from watched
-//! `EndpointSlice`s or an [`EndpointSnapshot`] into pool-scoped endpoints and
-//! reconciler workers:
+//! For engines at addresses outside `Pod.status.podIP` (`hostNetwork`, virtual nodes, remote
+//! accelerators, or selector-less `EndpointSlice`s carrying IPv4, IPv6 or DNS FQDNs), this module
+//! projects ready [`ResolvedEndpoint`]s from watched `EndpointSlice`s or an [`EndpointSnapshot`]
+//! into pool-scoped endpoints and reconciler workers:
 //!
-//! - enforces strict same-namespace matching (the pool key's namespace) by
-//!   Service name ([`EndpointSliceSource::Service`]) or label selector
-//!   ([`EndpointSliceSource::Selector`]);
-//! - selects ports by the pool's target port numbers and, optionally, a port
-//!   name; with neither, only the Service's unnamed port is selected, the same
-//!   reading [`EndpointSliceStore::endpoints_for_port`] gives `None`, so a
-//!   metrics or sidecar port never becomes a worker;
-//! - skips slices being deleted and unready/terminating endpoints (the store
-//!   behind an [`EndpointSnapshot`] applies the same rule);
-//! - preserves IPv4, bracketed IPv6, and DNS FQDN authorities verbatim (needed
-//!   for RDMA `bootstrap_host` compatibility) under `http://` or `grpc://`
-//!   (`kubernetes.io/h2c`), failing closed on unknown `app_protocol`;
-//! - optionally maps slice role labels (`encode` > `prefill` > `decode`) to
-//!   [`WorkerType`], defaulting to [`WorkerType::Regular`];
-//! - keys a worker's identity on its pool, the backing Pod's UID when the
-//!   slice names one, the address and the port, so a Pod recreated at the
-//!   same address is a new instance;
-//! - orders pools deterministically by [`InferencePoolKey`] and endpoints by
-//!   `(address, port)`, stamping `smg.ai/inference-pool` on every worker.
+//! - matches only in the pool key's namespace, by Service name ([`EndpointSliceSource::Service`])
+//!   or label selector ([`EndpointSliceSource::Selector`]);
+//! - selects ports by the pool's target port numbers and, optionally, a port name; with neither,
+//!   only the Service's unnamed port, as [`EndpointSliceStore::endpoints_for_port`] reads `None`,
+//!   so a metrics or sidecar port never becomes a worker;
+//! - skips slices being deleted and unready/terminating endpoints (the store behind an
+//!   [`EndpointSnapshot`] applies the same rule);
+//! - keeps IPv4, bracketed IPv6 and DNS FQDN authorities verbatim (needed for RDMA
+//!   `bootstrap_host` compatibility) under `http://` or `grpc://` (`kubernetes.io/h2c`), failing
+//!   closed on an unknown `app_protocol`;
+//! - optionally maps slice role labels (`encode` > `prefill` > `decode`) to [`WorkerType`],
+//!   defaulting to [`WorkerType::Regular`];
+//! - keys a worker's identity on its pool, the backing Pod's UID when the slice names one, the
+//!   address and the port, so a Pod recreated at the same address is a new instance;
+//! - orders pools by [`InferencePoolKey`] and endpoints by `(address, port)`, stamping
+//!   `smg.ai/inference-pool` on every worker.
 //!
 //! [`EndpointSliceStore::endpoints_for_port`]: super::endpoint_slice::EndpointSliceStore::endpoints_for_port
 
@@ -191,9 +186,9 @@ impl InferencePoolSliceTarget {
         Ok(self)
     }
 
-    /// Attach disaggregated role selectors (`encode` / `prefill` / `decode`).
-    /// Only [`project_endpoints_from_slices`] can apply them; see
-    /// [`project_endpoints_from_snapshot`].
+    /// Attach disaggregated role selectors (`encode` / `prefill` / `decode`). Only
+    /// [`project_endpoints_from_slices`] applies them; [`project_endpoints_from_snapshot`] skips
+    /// a target that has a non-empty one.
     pub fn with_role_selectors(mut self, role_selectors: RoleSelectors) -> Self {
         self.role_selectors = role_selectors;
         self
@@ -298,11 +293,10 @@ impl InferencePoolSliceEndpoint {
         format!("{scheme}://{}:{}", self.address, self.port)
     }
 
-    /// The worker instance's identity: the pool, the backing Pod's UID when
-    /// the slice names one, the address and the port. The UID makes a Pod
-    /// recreated at the same address a new instance; the address keeps the
-    /// identity unique when one Pod is published at several addresses (a
-    /// dual-stack Service's IPv4 and IPv6 slices).
+    /// The worker instance's identity: the pool, the backing Pod's UID when the slice names
+    /// one, the address and the port. The UID makes a Pod recreated at the same address a new
+    /// instance; the address keeps it unique when one Pod is published at several addresses
+    /// (a dual-stack Service's IPv4 and IPv6 slices).
     pub fn discovery_id(&self) -> String {
         match &self.target_pod_uid {
             Some(uid) => format!("{}:{uid}:{}:{}", self.pool, self.address, self.port),
@@ -311,16 +305,13 @@ impl InferencePoolSliceEndpoint {
     }
 }
 
-/// Project [`EndpointSliceSource::Service`] targets from a lock-free
-/// [`EndpointSnapshot`], ordered deterministically by pool key then
-/// `(address, port)`.
+/// Project [`EndpointSliceSource::Service`] targets from a lock-free [`EndpointSnapshot`],
+/// ordered by pool key then `(address, port)`.
 ///
-/// The snapshot keeps endpoints, not slice labels, so it cannot apply
-/// [`RoleSelectors`]: a target with role selectors is skipped (with a
-/// warning) rather than projected with every endpoint as
-/// [`WorkerType::Regular`]. Use [`project_endpoints_from_slices`] for those
-/// and for [`EndpointSliceSource::Selector`] targets, which are skipped here
-/// too.
+/// The snapshot keeps endpoints, not slice labels, so it cannot apply [`RoleSelectors`]: a
+/// target with role selectors is skipped with a warning, not projected as
+/// [`WorkerType::Regular`]. [`EndpointSliceSource::Selector`] targets are skipped too. Use
+/// [`project_endpoints_from_slices`] for both.
 pub fn project_endpoints_from_snapshot(
     targets: &[InferencePoolSliceTarget],
     snapshot: &EndpointSnapshot,
@@ -363,13 +354,12 @@ pub fn project_endpoints_from_snapshot(
     out
 }
 
-/// Project both [`EndpointSliceSource::Service`] and
-/// [`EndpointSliceSource::Selector`] targets from watched `EndpointSlice`s,
-/// applying role selectors per slice and skipping slices being deleted.
+/// Project [`EndpointSliceSource::Service`] and [`EndpointSliceSource::Selector`] targets from
+/// watched `EndpointSlice`s, applying role selectors per slice and skipping slices being deleted.
 ///
-/// Ordered by pool key, then `(address, port)`. When several slices of one
-/// pool publish the same address and port, the slice whose name sorts first
-/// wins, and with it the endpoint's role and backing Pod.
+/// Ordered by pool key, then `(address, port)`. When several slices of one pool publish the
+/// same address and port, the slice whose name sorts first wins, and with it the endpoint's
+/// role and backing Pod.
 pub fn project_endpoints_from_slices(
     targets: &[InferencePoolSliceTarget],
     slices: &[Arc<EndpointSlice>],
@@ -452,12 +442,10 @@ pub fn shadowed_inference_pool_slice_endpoints(
     shadowed
 }
 
-/// Turn projected `EndpointSlice` endpoints into reconciler [`DiscoveredWorker`] records.
+/// Projected `EndpointSlice` endpoints as reconciler [`DiscoveredWorker`] records.
 ///
-/// Callers that also want [`shadowed_inference_pool_slice_endpoints`] project
-/// once with [`project_endpoints_from_slices`] or
-/// [`project_endpoints_from_snapshot`], pass `&endpoints` to the shadow check,
-/// and move `endpoints` here so both read the same projection.
+/// A caller that also wants [`shadowed_inference_pool_slice_endpoints`] projects once, passes
+/// `&endpoints` to it, then moves `endpoints` here, so both read the same projection.
 #[cfg_attr(
     not(test),
     expect(

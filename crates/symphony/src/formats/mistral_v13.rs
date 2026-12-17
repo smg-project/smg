@@ -3,17 +3,16 @@
 //! the tool's name, `[ARGS]` and the arguments object alone, one call after another with nothing
 //! between or after them: `[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}`. Content comes before
 //! the calls. The templates of Devstral 2, Ministral 3, Mistral Medium 3.5 and Mistral Small 4
-//! write this (the v13 tokenizer's spelling; the older `[TOOL_CALLS][{…}]` list of Mistral 7B
-//! v0.3 is another syntax, the gateway's older `mistral` parser's). Recorded as
+//! write this (the v13 tokenizer's spelling). Recorded as
 //! `ministral-3-14b-reasoning-2512`, `mistral-medium-3.5-128b`, `mistral-small-4-119b-2603` and
 //! the instruct groups `devstral-2-123b-instruct-2512`, `ministral-3-3b-instruct-2512`,
 //! `ministral-3-3b-instruct-2512-bf16`, `ministral-3-8b-instruct-2512-bf16` and
 //! `ministral-3-14b-instruct-2512-bf16`, whose templates have no thought.
 //!
 //! The table is named after the tokenizer version that brought `[ARGS]`, and apart from the
-//! [`mistral`](super::mistral()) table, which reads 7B v0.3's list, the gateway's older `mistral`
-//! parser's format: an operator naming `mistral` selects that table,
-//! and the registry picks this one for the groups above.
+//! [`mistral`](super::mistral()) table, which reads the older `[TOOL_CALLS][{…}]` list of Mistral
+//! 7B v0.3, the gateway's older `mistral` parser's format: an operator naming `mistral` selects
+//! that table, and the registry picks this one for the groups above.
 //!
 //! Notes on this table, and on what it leaves open: `docs/tables.md`.
 
@@ -26,7 +25,6 @@ pub const ARGS: &str = "[ARGS]";
 /// several calls reads the layout's, so the two read this one text.
 const BETWEEN_CALLS: &str = "";
 
-/// The Mistral v13 table.
 pub fn mistral_v13() -> Format {
     Format::new("mistral_v13")
         .terminal("think_open", "[THINK]")
@@ -68,8 +66,8 @@ mod tests {
         )
     }
 
-    /// A call whose arguments are not JSON carries them as the model wrote them and says once,
-    /// with no bytes, that they are no JSON; nothing leaks into content, whole and in pieces.
+    /// Arguments that are not JSON stay the call's own, as written, with one empty malformed event;
+    /// nothing leaks into content, whole or in pieces.
     #[test]
     fn arguments_that_are_not_json_stay_the_calls_own_and_are_said_to_be_no_json() {
         let output = "[TOOL_CALLS]plot_sine_wave[ARGS]{\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}";
@@ -226,7 +224,7 @@ mod tests {
     fn the_prompt_after_a_tool_result_leaves_the_output_in_content() {
         // After a tool result the prompt ends in `[/TOOL_RESULTS]`, and its last `[/INST]` stands
         // before the previous turn's calls: the replay walks into the call state, which the prompt
-        // never enters, so the output starts in content, where the template puts it.
+        // never enters, so the output starts in content.
         let prompt = "[INST]Weather in Paris?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \
                       \"Paris\"}</s>[TOOL_RESULTS]{\"temperature\": 18}[/TOOL_RESULTS]";
         assert_eq!(
@@ -246,9 +244,8 @@ mod tests {
         assert_eq!(format.turn_opener(), Some("[/INST]"));
     }
 
-    /// An argument string may spell the calls marker: inside one of the object's strings it is
-    /// that string's text, whole and with the marker cut across two pieces, and the next call
-    /// starts at the marker behind the object's close.
+    /// The calls marker inside an argument string is that string's text, whole or cut across two
+    /// pieces; the next call starts at the marker behind the object's close.
     #[test]
     fn the_calls_marker_inside_an_argument_string_is_that_strings_text() {
         let first = "{\"note\": \"write [TOOL_CALLS] here\"}";

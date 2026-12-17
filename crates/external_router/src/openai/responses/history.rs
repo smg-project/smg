@@ -1,8 +1,3 @@
-//! Input history loading for the Responses API.
-//!
-//! Loads conversation history and/or previous response chains into the request
-//! input before forwarding to the upstream provider.
-
 use std::{collections::HashSet, fmt::Display, sync::Arc};
 
 use axum::response::Response;
@@ -24,11 +19,8 @@ use tracing::warn;
 use super::super::context::ResponsesComponents;
 use crate::{error, metrics::metrics_labels, persistence_utils::split_stored_message_content};
 
-/// How many of a conversation's stored items a request replays: its newest
-/// ones, oldest first; what is older is not sent. A window this limit cuts
-/// can begin inside a turn, so it begins at its first turn boundary (a
-/// message the client sent, or a call with its output) and the outputs of
-/// the calls before the window are left out of it.
+/// A request replays a conversation's newest items, oldest first; older ones are not sent.
+/// A cut window begins at its first turn boundary (see `conversation_window_items`).
 const MAX_CONVERSATION_HISTORY_ITEMS: usize = 100;
 
 pub(crate) struct LoadedInputHistory {
@@ -36,12 +28,10 @@ pub(crate) struct LoadedInputHistory {
     pub existing_mcp_list_tools_labels: Vec<String>,
 }
 
-/// Load conversation history and/or previous response chain into request input.
-///
-/// Mutates `request_body.input` with the loaded items. `tenant` is the
-/// caller's tenant: a previous response or a conversation of another tenant
-/// answers as a missing one does.
-/// Returns `Ok(LoadedInputHistory)` on success, or `Err(response)` on validation failure.
+/// Prepend history to `request_body.input` before forwarding. The caller must pass its
+/// tenant and enforce that `conversation` and `previous_response_id` are mutually
+/// exclusive. A requested conversation or previous response belonging to another
+/// tenant appears missing.
 pub(crate) async fn load_input_history(
     components: &ResponsesComponents,
     conversation: Option<&str>,
@@ -55,7 +45,6 @@ pub(crate) async fn load_input_history(
         .filter(|id| !id.is_empty());
     let mut existing_mcp_list_tools_labels = HashSet::new();
 
-    // Load items from previous response chain if specified
     let mut chain_items: Option<Vec<ResponseInputOutputItem>> = None;
     if let Some(prev_id_str) = &previous_response_id {
         let responses = visible_previous_chain(components, prev_id_str, tenant, model).await?;
@@ -65,7 +54,6 @@ pub(crate) async fn load_input_history(
         chain_items = Some(chain_input_items(&responses));
     }
 
-    // Load conversation history if specified
     if let Some(conv_id_str) = conversation {
         let conv_id = ConversationId::from(conv_id_str);
         check_conversation_visible(components, &conv_id, tenant, model).await?;
@@ -76,10 +64,6 @@ pub(crate) async fn load_input_history(
         request_body.input = ResponseInput::Items(items);
     }
 
-    // Apply previous response chain items if loaded.
-    // Note: conversation and previous_response_id are mutually exclusive
-    // (enforced by the caller in route_responses), so this branch and the
-    // conversation branch above never both modify request_body.input.
     if let Some(mut items) = chain_items {
         let id_suffix = previous_response_id.as_deref().unwrap_or("new");
         let own_input =
@@ -94,9 +78,6 @@ pub(crate) async fn load_input_history(
     })
 }
 
-/// A storage failure while the history is loaded: logged in the context's
-/// words, recorded as an internal error on `model`, answered as a storage
-/// failure under `code`.
 fn storage_failed(
     model: &str,
     code: &str,
@@ -112,12 +93,10 @@ fn storage_failed(
     error::storage_failure(code, context, err)
 }
 
-/// The previous-response chain as the caller may see it: the records up to the
-/// first of another tenant (the chain ends there, as it would at a missing
-/// one); a chain ending in a record its client asked not to store (a
-/// background run's record on the shared store, kept for its polling window
-/// only) would break when it goes: no previous response, as for an unstored
-/// id.
+/// The previous-response chain up to the first record of another tenant, which ends it as a
+/// missing record would. A chain ending in a record its client asked not to store (a background
+/// run's, kept for its polling window only) breaks when that record goes: no previous response,
+/// as for an unstored id.
 async fn visible_previous_chain(
     components: &ResponsesComponents,
     prev_id_str: &str,
@@ -168,7 +147,6 @@ fn chain_input_items(responses: &[Arc<StoredResponse>]) -> Vec<ResponseInputOutp
         .collect()
 }
 
-/// A conversation of another tenant answers as a missing one.
 async fn check_conversation_visible(
     components: &ResponsesComponents,
     conv_id: &ConversationId,
@@ -201,13 +179,10 @@ async fn check_conversation_visible(
     }
 }
 
-/// The conversation's newest items as request input: listed newest first so
-/// that the limit cuts the oldest off, then put back in the order they were
-/// stored. One more than the limit is asked for: a conversation of exactly
-/// the limit replays whole, and only one with an item past the window is cut.
-/// A window cut at the limit begins at its first turn boundary (the tail of
-/// the turn the cut split is not sent), and an output whose call is before it
-/// is not either.
+/// Fetch one extra item to avoid cutting a conversation exactly at the limit.
+/// Replay the newest window oldest first. A cut can split a turn, so use
+/// [`from_turn_boundary`] to find a client message or, failing that, an answered call.
+/// After a cut or with hidden rows, omit outputs whose calls are missing.
 async fn conversation_window_items(
     components: &ResponsesComponents,
     conv_id: &ConversationId,
@@ -240,8 +215,7 @@ async fn conversation_window_items(
         stored_items.drain(..stored_items.len() - MAX_CONVERSATION_HISTORY_ITEMS);
     }
     let mut hidden = false;
-    // The rows the rule hid, converted: the call of an output among them is
-    // not replayed either.
+    // `without_calls_answered_by` drops calls answered only by hidden outputs.
     let mut skipped = Vec::new();
     let items: Vec<ResponseInputOutputItem> = stored_items
         .into_iter()
@@ -260,21 +234,17 @@ async fn conversation_window_items(
     if cut {
         items = without_outputs_of_missing_calls(from_turn_boundary(items));
     } else if hidden {
-        // The output of a call the rule hid is no history, as after a cut.
         items = without_outputs_of_missing_calls(items);
     }
     Ok(items)
 }
 
-/// A stored conversation item as the request input item it was; nothing for
-/// one that is not replayed (a reasoning item, an unknown type, a record that
-/// does not deserialize: the last two are logged).
+/// `None` for a reasoning item (silently) and for an unknown type or a record that does not
+/// deserialize (logged). A message with no stored role is `user`.
 fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputItem> {
     match item.item_type.as_str() {
         "message" => {
-            // Stored content may be either the raw content array
-            // (legacy shape) or an object `{content: [...], phase: ...}`
-            // when the message carried a phase label (P3).
+            // Stored content may be a bare array or an object wrapping the array and phase.
             let (content_value, stored_phase) = split_stored_message_content(item.content);
             match serde_json::from_value::<Vec<ResponseContentPart>>(content_value) {
                 Ok(content_parts) => Some(ResponseInputOutputItem::Message {
@@ -333,7 +303,6 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
     }
 }
 
-/// Deserialize ResponseInputOutputItems from a JSON array value
 fn deserialize_items_from_array(array: &Value) -> Vec<ResponseInputOutputItem> {
     array
         .as_array()
@@ -365,8 +334,6 @@ fn extract_mcp_list_tools_labels(array: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Append current request input to items list, creating a user message if needed.
-/// The input is taken by value: its text or its items move into the list.
 fn append_current_input(
     items: &mut Vec<ResponseInputOutputItem>,
     input: ResponseInput,

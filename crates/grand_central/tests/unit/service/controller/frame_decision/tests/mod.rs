@@ -100,6 +100,7 @@ mod labelled;
 mod leaving;
 mod limits;
 mod named;
+mod named_canary;
 mod pair;
 mod profiles;
 mod ring;

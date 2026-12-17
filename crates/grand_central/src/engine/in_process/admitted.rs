@@ -174,8 +174,11 @@ impl PoolMembers {
         let mut find = || {
             let (found, woke) = self.load_limits_found(own, (model, phase), pool, loads, now);
             reopened = woke;
-            // What an encode request reads off its prefills' list.
-            self.keep_encoders_load_limit(&found);
+            // What an encode request reads off its prefills' list. An empty list may return before
+            // the lookup, so its answer is not kept.
+            if !self.workers.is_empty() {
+                self.keep_encoders_load_limit(&found);
+            }
             found
         };
         let (named, word) = self
@@ -211,6 +214,10 @@ impl PoolMembers {
         let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
             return (None, false);
         };
+        // An empty pool has no verdicts. Only a scheduler needs its membership.
+        if self.workers.is_empty() && !admitted.schedules(admission) {
+            return (None, false);
+        }
         let Some(load_limits) = admitted.load_limits(admission, model) else {
             return (None, false);
         };

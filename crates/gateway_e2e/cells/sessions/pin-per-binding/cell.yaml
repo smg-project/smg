@@ -22,7 +22,7 @@ script:
       as: first-b
       headers: { x-thread-id: talk-1 }
       body: { model: other-model, messages: [{ role: user, content: hello }] }
-  # Every worker under the thresholds: each model's pin holds, turn by turn.
+  # Every worker under the load limit: each model's pin holds, turn by turn.
   # Under the first model's rule, `other-model` would read no key, and
   # round-robin would split `again-b` between `b1` and `b2`.
   - state_load: { worker: a2, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }

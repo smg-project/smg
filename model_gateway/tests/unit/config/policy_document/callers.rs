@@ -590,3 +590,48 @@ fn a_spec_rebuilt_for_a_workers_label_keeps_the_schedulers_caps() {
     said.generation = 7;
     assert_eq!(document, said);
 }
+
+#[test]
+#[tracing_test::traced_test]
+fn local_flags_and_preset_keep_no_priority_table_while_controller_load_limits_do() {
+    use smg_grand_central::engine::InProcess;
+
+    let mut local = RouterConfig::default();
+    local.tenant_resolution.tenant_header_name = "x-smg-priority".to_owned();
+    let local_stages = local.stage_table(None);
+
+    let flags = local.policy_document().expect("flags document");
+    let preset = PolicySpec::preset("round_robin").expect("preset");
+    for spec in [&flags, &preset] {
+        let taken = local
+            .hosted_policy(spec, &local_stages)
+            .expect("no priority table, so x-smg-priority stays free for tenants");
+        InProcess::warn_of_start(&taken);
+    }
+    assert!(
+        !logs_contain("view.priority"),
+        "neither the flags document nor round_robin warns of unclaimed priorities"
+    );
+    let taken = local
+        .hosted_policy(&preset, &local_stages)
+        .expect("preset validates");
+    assert_eq!(taken.engine().asks_of_callers(), (false, false));
+
+    let mut remote = RouterConfig {
+        grand_central_address: Some("127.0.0.1:9".to_owned()),
+        ..RouterConfig::default()
+    };
+    remote.tenant_resolution.tenant_header_name = "x-smg-priority".to_owned();
+    let remote_stages = remote.stage_table(None);
+    remote
+        .hosted_policy(&preset, &remote_stages)
+        .expect("plain preset builds no table even under a controller");
+    assert_eq!(
+        remote.hosted_policy(&flags, &remote_stages).err(),
+        Some(SpecError::DeniedHeader {
+            path: "view.priority.header".to_owned(),
+            name: "x-smg-priority".to_owned(),
+        }),
+        "controller-backed load-limited spec builds the priority table"
+    );
+}

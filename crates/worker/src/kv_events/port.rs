@@ -5,20 +5,14 @@
 //! admits. Neither names the other's types: the batch and the id are the
 //! sink's own.
 
-/// The header facts of one batch, read by the cursor; the batch itself (the
-/// servicer's message, with the blocks the index applies) rides beside them
-/// as the host's own type.
+/// The header facts of one batch, read by the cursor. The batch itself (the
+/// servicer's message) rides beside them as the sink's own `Batch` type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BatchFacts {
-    /// The publisher's sequence number: monotonic per rank, each rank its
-    /// own counter.
+    /// The publisher's sequence number: monotonic per rank, each rank its own counter.
     pub sequence: u64,
-    /// The batch carries the engine's own cache clear, wherever it stands
-    /// among the events: the cursor's fact (a batch below the cursor that
-    /// clears is a restarted publisher, since what such a batch leaves
-    /// owes nothing to what came before it). The clear itself is the
-    /// batch's: a collector sets this when a clear stands among what it
-    /// decoded, and a sink empties the rank there.
+    /// The batch carries the engine's own cache clear, wherever among the events. A collector
+    /// sets it when a clear is among what it decoded; a sink empties the rank there.
     pub clears: bool,
     /// The batch is one chunk of a relay's state snapshot, not a batch the
     /// publisher sent.
@@ -26,11 +20,9 @@ pub struct BatchFacts {
 }
 
 /// One chunk of a relay's in-band snapshot, stamped with a sequence the
-/// relay chose so live batches continue after the last one. Where a chunk
-/// stands in the relay's count is no fact of the port: the collector counts
-/// the chunks of a stream and says a snapshot's start
-/// ([`ResyncReason::Snapshot`]) before the first chunk and a snapshot the
-/// stream did not finish ([`ResyncReason::SnapshotAbandoned`]).
+/// relay chose so live batches continue after the last one. The collector
+/// counts a stream's chunks, so a chunk's place in the count is no fact of
+/// the port: see [`ResyncReason::Snapshot`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotChunk {
     /// The snapshot could not cover the engine's whole life: the rank's
@@ -41,26 +33,24 @@ pub struct SnapshotChunk {
 /// What the sink did with a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchOutcome {
-    /// The cursor advanced to it: the sink took the batch, and applied it to
-    /// the index where its rank is one the sink indexes for the id.
+    /// The cursor advanced; the batch was applied to the index where its rank is one
+    /// the sink indexes for the id.
     Applied,
-    /// A duplicate below the cursor, or a batch for an id the sink holds
-    /// nothing for: not taken, and the cursor stays where it was.
+    /// A duplicate below the cursor, or a batch for an id the sink holds nothing for:
+    /// not taken, and the cursor stays.
     Skipped,
-    /// A gap with no replay asked yet: `expected` is the first sequence the
-    /// batch's own rank is missing. The collector subscribes again from rank
-    /// 0's cursor (the servicers replay rank 0's publisher), and the batch
-    /// is not applied (the replay resends it). A second gap on the same rank
-    /// is applied as lost history (see [`KvCursor::degraded`]).
+    /// A gap with no replay asked yet; `expected` is the first sequence the batch's own
+    /// rank is missing. Not applied: the collector subscribes again from rank 0's cursor
+    /// (servicers replay rank 0's publisher), which resends it. A second gap on the rank
+    /// is applied as lost history ([`KvCursor::degraded`]).
     Gap { expected: u64, received: u64 },
 }
 
 /// Why a rank's cursor was reset or its blocks replaced, and the label the
 /// resync is counted under. This crate's collector says four: `OutOfRange`
-/// and `DataLoss`, the server's own status codes, and a snapshot's two ends,
-/// `Snapshot` and `SnapshotAbandoned`. A host's sink may find two with its
-/// cursor, `PublisherRestart` and `GapCleared`, and count a `Snapshot`
-/// where it clears for one.
+/// and `DataLoss` (the server's status codes), `Snapshot` and
+/// `SnapshotAbandoned`. A host's sink may find `PublisherRestart` and
+/// `GapCleared` with its cursor, and count a `Snapshot` where it clears for one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResyncReason {
     /// The server's history no longer reaches the cursor.
@@ -74,10 +64,9 @@ pub enum ResyncReason {
     PublisherRestart,
     /// A gap the server could not replay, too large to keep the state.
     GapCleared,
-    /// A relay served a state snapshot in place of history: the live set it
-    /// carries replaces the blocks of every rank of the engine. The
-    /// collector says it once, before the admit of the snapshot's first
-    /// chunk.
+    /// A relay served a state snapshot in place of history: its live set replaces the
+    /// blocks of every rank of the engine. The collector says it once, before the
+    /// admit of the first chunk.
     Snapshot,
 }
 
@@ -112,22 +101,20 @@ pub struct KvCursor {
 ///
 /// The cursor rules, per `(worker, rank)`: the first batch sets the cursor
 /// wherever it is; a contiguous batch applies; a batch at or below the cursor
-/// is a duplicate and is skipped, unless it carries a clear, sits a restart
-/// window (1,024) or more below, is a counter at its start, or is the first
-/// batch of a fresh connection below the cursor, which read as a restarted
-/// publisher: the rank's blocks are cleared and the batch applied; a batch
-/// past the cursor is a gap answered once by a replay request from the
-/// expected sequence; a second gap is lost history, applied with the rank
-/// marked degraded (its state kept under 1,024 missed batches, cleared
-/// past). A snapshot chunk is applied outside these rules and moves the
-/// cursor to its stamp.
+/// is a duplicate and is skipped, unless it carries a clear (what it leaves
+/// owes nothing to earlier batches), sits a restart window (1,024) or more
+/// below, is a counter at its start, or is the first batch of a fresh
+/// connection below the cursor, which read as a restarted publisher: the
+/// rank's blocks are cleared and the batch applied; a batch past the cursor is
+/// a gap answered once by a replay request from the expected sequence; a
+/// second gap is lost history, applied with the rank marked degraded (its
+/// state kept under 1,024 missed batches, cleared past). A snapshot chunk is
+/// applied outside these rules and moves the cursor to its stamp.
 ///
-/// The sink's unit is what `id` names: the host hands the collector the id
-/// with the worker at its subscription, and the collector gives it back on
-/// every call. `rank` is the rank a batch names. What is a stream's the
-/// collector says to the id: a new connection, a snapshot's start (a resync
-/// for `Snapshot`, before the admit of its first chunk) and a snapshot the
-/// stream did not finish.
+/// `id` names the sink's unit: the host hands the collector the id with the
+/// worker at its subscription, and the collector gives it back on every call.
+/// The collector reports to the id what is a stream's: a new connection, a
+/// snapshot's start and a snapshot the stream did not finish.
 pub trait KvEventSink: Send + Sync {
     /// The batch as the collector's wire crate defines it; a sink reads of
     /// it what its own index needs.
@@ -137,9 +124,8 @@ pub trait KvEventSink: Send + Sync {
     type Id: Copy + Send + Sync + 'static;
 
     /// Run one batch of `rank` through its cursor and, when admitted, apply
-    /// it to the worker's blocks. `facts` are the batch's header as the
-    /// cursor reads it. A load-only batch carries no events and is not
-    /// admitted: its record goes to the load sink.
+    /// it to the worker's blocks. A load-only batch carries no events and is
+    /// not admitted: its record goes to the load sink.
     fn admit(
         &self,
         id: Self::Id,
@@ -154,10 +140,10 @@ pub trait KvEventSink: Send + Sync {
 
     /// Reset the id's cursors for `reason`: its blocks go with them, and the
     /// next stream is taken from wherever it starts. A `rank` the id does
-    /// not stand for resets nothing; `None` asks no check. A snapshot's two
-    /// ends are a sink's to time: its start may clear in the first chunk's
-    /// own batch, and an abandoned one may keep its blocks for the next
-    /// snapshot to replace.
+    /// not stand for resets nothing; `None` asks no check. A sink times a
+    /// snapshot's two ends: its start may clear in the first chunk's own
+    /// batch, and an abandoned one may keep its blocks for the next snapshot
+    /// to replace.
     fn resync(&self, id: Self::Id, rank: Option<u16>, reason: ResyncReason);
 
     /// The cursor of one rank, when the rank has been heard from.

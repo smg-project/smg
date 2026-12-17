@@ -44,11 +44,17 @@ struct Cli {
 enum Cmd {
     /// Run cells, each on a gateway and mock workers of its own
     Run(RunCmd),
-    /// Check policy documents and routing flags without starting workers
+    /// Check policy documents, controller refusals, and routing flags
     Documents {
         /// Gateway binary (defaults to `smg` beside this program)
         #[arg(long)]
         gateway_bin: Option<PathBuf>,
+        /// Controller binary (defaults to `smg-grand-central` beside this program)
+        #[arg(long)]
+        controller_bin: Option<PathBuf>,
+        /// Mock worker binary (defaults to `mock-worker` beside this program)
+        #[arg(long)]
+        mock_worker_bin: Option<PathBuf>,
         /// Run folder, new or empty, kept after the run (defaults to a private
         /// temporary folder, removed when every case passed)
         #[arg(long)]
@@ -136,14 +142,25 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Coverage(args) => coverage(args),
         Cmd::Documents {
             gateway_bin,
+            controller_bin,
+            mock_worker_bin,
             out,
             jobs,
             names,
         } => {
-            let gateway = program(gateway_bin.as_deref(), "smg")?;
+            let exe = env::current_exe().context("finding this program's own folder")?;
+            let programs = documents::Programs {
+                gateway: program(gateway_bin.as_deref(), "smg")?,
+                controller: Some(
+                    controller_bin.unwrap_or_else(|| exe.with_file_name("smg-grand-central")),
+                ),
+                mock_worker: Some(
+                    mock_worker_bin.unwrap_or_else(|| exe.with_file_name("mock-worker")),
+                ),
+            };
             let runtime = Builder::new_current_thread().enable_all().build()?;
             let (out, made, outcomes) =
-                runtime.block_on(documents::run(&gateway, &names, out.as_deref(), jobs))?;
+                runtime.block_on(documents::run_with(&programs, &names, out.as_deref(), jobs))?;
             let code = report(&outcomes);
             match suite::close_run_folder(&out, made, &outcomes) {
                 Ok(Some(line)) => println!("{line}"),

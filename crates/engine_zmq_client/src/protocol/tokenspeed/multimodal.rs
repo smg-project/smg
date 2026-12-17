@@ -1,16 +1,16 @@
-//! TokenSpeed multimodal wire structs — the native `MultimodalInputs` /
-//! `MultimodalDataItem` from `runtime/multimodal/inputs.py`. Unlike the
-//! request/output messages these are UNtagged `msgspec.Struct(array_like=True)`
-//! positional arrays. **Field order is the wire contract** — append only,
-//! never reorder.
+//! TokenSpeed multimodal wire structs: the native `MultimodalInputs` / `MultimodalDataItem` from
+//! `runtime/multimodal/inputs.py`. Unlike the request and output messages these are untagged
+//! `msgspec.Struct(array_like=True)` positional arrays. **Field order is the wire contract**:
+//! append only, never reorder.
 //!
-//! The msgpack transport bypasses the engine's `InputProcessor`, so everything
-//! it would derive must arrive precomputed: `pad_value` (via [`mm_pad_value`]),
-//! pad-substituted `input_ids` (the placeholder ranges overwritten with the pad
-//! value), the original ids in `input_ids_unpadded`, and the MRoPE position
-//! table of the families whose rule the translate computes (slots 3-5 of
-//! [`TokenSpeedWireMmInputs`]); an item of an MRoPE family the translate has no
-//! rule for is refused rather than let it silently degrade to 1-D positions.
+//! The msgpack transport bypasses the engine's `InputProcessor`, so everything it would derive
+//! must arrive precomputed:
+//! - `pad_value` (via [`mm_pad_value`]);
+//! - pad-substituted `input_ids` (the placeholder ranges overwritten with the pad value) and
+//!   the original ids in `input_ids_unpadded`;
+//! - the MRoPE position table of the families whose rule the translate computes (slots 3-5 of
+//!   [`TokenSpeedWireMmInputs`]). An item of an MRoPE family the translate has no rule for is
+//!   refused rather than let it silently degrade to 1-D positions.
 
 use std::collections::BTreeMap;
 
@@ -18,10 +18,9 @@ use serde::{ser::SerializeTuple, Deserialize, Serialize, Serializer};
 
 use crate::codec::tensor::{TensorFields, WireArrayData, WireTensor};
 
-/// Engine-side modality discriminants (`inputs.py::Modality`).
-///
-/// NOTE: these differ from `smg.grpc.common.Modality`, which has AUDIO=2 and
-/// VIDEO=3 — translate explicitly, never pass the proto int through.
+/// Engine-side modality discriminants (`inputs.py::Modality`). They differ from
+/// `smg.grpc.common.Modality` (AUDIO=2, VIDEO=3): translate explicitly, never pass the proto int
+/// through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TokenSpeedWireModality {
@@ -57,10 +56,9 @@ const MM_PAD_HASH_SLOTS: u64 = 715_494_549;
 
 /// The engine's `MultimodalDataItem.set_pad_value()` formula.
 ///
-/// Prefix-cache content identity and speculative-decode pad substitution both
-/// key off this exact value, and nothing computes it on the msgpack path, so
-/// senders must reproduce it bit-for-bit. The result is always within
-/// `[1_000_000, 2^31)`.
+/// Prefix-cache content identity and speculative-decode pad substitution key off this exact
+/// value and nothing computes it on the msgpack path, so senders must reproduce it bit for bit.
+/// The result is always within `[1_000_000, 2^31)`.
 pub fn mm_pad_value(modality: TokenSpeedWireModality, hash: u64) -> u32 {
     let value = MM_PAD_BASE + modality.pad_tag() * MM_PAD_HASH_SLOTS + hash % MM_PAD_HASH_SLOTS;
     // Bounded by 1_000_000 + 2*715_494_549 + 715_494_548 = 2^31 - 3, so the
@@ -68,11 +66,10 @@ pub fn mm_pad_value(modality: TokenSpeedWireModality, hash: u64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-/// An item's encode-to-prefill rendezvous under EPD disaggregation: the
-/// encode worker that ships this item's embedding hosts the bootstrap server
-/// at `bootstrap_host:bootstrap_port`, and the prefill receives the embedding
-/// on `bootstrap_room`. Rides as the engine's `encode_handshake` dict (a
-/// msgpack map under these three keys), one per item.
+/// An item's encode-to-prefill rendezvous under EPD disaggregation: the encode worker that ships
+/// this item's embedding hosts the bootstrap server at `bootstrap_host:bootstrap_port`, and the
+/// prefill receives the embedding on `bootstrap_room`. Rides as the engine's `encode_handshake`
+/// dict (a msgpack map under these three keys), one per item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncodeHandshake {
     pub bootstrap_host: String,
@@ -80,18 +77,14 @@ pub struct EncodeHandshake {
     pub bootstrap_room: i64,
 }
 
-/// One multimodal item — `MultimodalDataItem`, a 10-slot positional array:
-/// `[modality, hash, pad_value, offsets, feature, feature_shm,
-/// model_specific_data, encoded, encoded_deepstack, encode_handshake]`.
-///
-/// `encoded`/`encoded_deepstack` are scheduler-local ("always None on the
-/// wire") and `feature_shm` is a same-host optimization — this sender emits
-/// inline `feature` tensors and nil for those three. `feature` itself is nil
-/// for an item whose embedding does not come from this worker's tower: an
-/// EPD prefill's item, which receives it from the encode worker named by
-/// `encode_handshake`, or a prefill/decode side's item, whose KV arrives from
-/// the prefill (the item keeps its metadata so the prompt pads and positions
-/// come out the same on both sides).
+/// One multimodal item (`MultimodalDataItem`), a 10-slot positional array: `[modality, hash,
+/// pad_value, offsets, feature, feature_shm, model_specific_data, encoded, encoded_deepstack,
+/// encode_handshake]`. `encoded` and `encoded_deepstack` are scheduler-local ("always None on the
+/// wire") and `feature_shm` is a same-host optimization: this sender emits nil for those three.
+/// `feature` is an inline tensor, nil when the embedding does not come from this worker's tower:
+/// an EPD prefill's item (the encode worker named by `encode_handshake` sends it) or a
+/// prefill/decode side's item (its KV arrives from the prefill; the item keeps its metadata so
+/// the prompt pads and positions come out the same on both sides).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenSpeedWireMmItem {
     pub modality: TokenSpeedWireModality,
@@ -103,9 +96,8 @@ pub struct TokenSpeedWireMmItem {
     /// Inclusive `[start, end]` token ranges in the pad-substituted
     /// `input_ids`, one per placeholder span.
     pub offsets: Vec<(u64, u64)>,
-    /// Primary encoder tensor. Kwarg naming (`pixel_values` vs `patches`) is
-    /// the engine model integration's concern; the slot is anonymous. `None`
-    /// when the embedding arrives out of band (see the struct doc).
+    /// Primary encoder tensor; its kwarg name (`pixel_values` vs `patches`) is the engine model
+    /// integration's concern. `None` when the embedding arrives out of band (see the struct doc).
     pub feature: Option<WireTensor>,
     /// Side tensors (grids, types, per-item sizes) with wire dtype preserved.
     pub model_specific_data: BTreeMap<String, WireTensor>,
@@ -144,16 +136,13 @@ impl TensorFields for TokenSpeedWireMmItem {
     }
 }
 
-/// Request-level multimodal payload — `MultimodalInputs`, a 7-slot positional
-/// array: `[mm_items, im_token_id, video_token_id, mrope_positions,
-/// mrope_position_delta, mrope_position_delta_scalar, <reserved>]`.
-///
-/// The three MRoPE slots are what the engine's own input processor writes on
-/// the path this wire bypasses: the position table `(3, L)` int64 over the
-/// whole prompt (the executor slices it per prefill chunk), the position
-/// delta `(1, 1)` int64 the decode steps continue from, and that delta as a
-/// plain integer. All nil for a model whose positions are one-dimensional:
-/// the executor then keeps its linear positions.
+/// Request-level multimodal payload (`MultimodalInputs`), a 7-slot positional array:
+/// `[mm_items, im_token_id, video_token_id, mrope_positions, mrope_position_delta,
+/// mrope_position_delta_scalar, <reserved>]`. The three MRoPE slots are what the engine's own
+/// input processor writes on the path this wire bypasses: the position table `(3, L)` int64 over
+/// the whole prompt (the executor slices it per prefill chunk), the position delta `(1, 1)`
+/// int64 the decode steps continue from, and that delta as a plain integer. All nil for a model
+/// whose positions are one-dimensional: the executor then keeps its linear positions.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TokenSpeedWireMmInputs {
     pub mm_items: Vec<TokenSpeedWireMmItem>,
@@ -278,9 +267,8 @@ mod tests {
         assert_eq!(slots[9], Value::Nil);
     }
 
-    /// An EPD prefill's item carries no feature (the embedding comes from the
-    /// encode worker) and its rendezvous in slot 9 as the engine's dict: a
-    /// map under the three keys, the metadata slots as on any item.
+    /// An EPD prefill's item has no feature (the encode worker supplies the embedding) and its
+    /// rendezvous in slot 9 as a map under the three keys; the metadata slots are as usual.
     #[test]
     fn an_epd_item_rides_its_handshake_map_and_no_feature() {
         let mut item = image_item();
@@ -320,9 +308,8 @@ mod tests {
         assert_eq!(visited, 1, "the one side tensor");
     }
 
-    /// The request-level payload is an untagged 7-slot array; without a
-    /// position table the three MRoPE slots and the reserved trailing slot
-    /// are nil.
+    /// The request-level payload is an untagged 7-slot array; without a position table the three
+    /// MRoPE slots and the reserved trailing slot are nil.
     #[test]
     fn inputs_encode_as_untagged_seven_slot_array() {
         let inputs = TokenSpeedWireMmInputs {
@@ -342,10 +329,8 @@ mod tests {
         }
     }
 
-    /// The position table rides in slot 3 as a `(3, L)` int64 tensor tuple,
-    /// the delta in slot 4 as `(1, 1)` int64, the scalar in slot 5; the
-    /// table and the delta are visited after the items' tensors, so a table
-    /// past the auxiliary-frame bar is lifted into a frame.
+    /// Table `(3, L)` int64 in slot 3, delta `(1, 1)` int64 in slot 4, scalar in slot 5; table and
+    /// delta come after the items' tensors, so a table past the auxiliary-frame bar is a frame.
     #[test]
     fn the_position_table_rides_in_slots_three_to_five() {
         let inputs = TokenSpeedWireMmInputs {

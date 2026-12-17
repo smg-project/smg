@@ -254,11 +254,11 @@ fn spec_saying(pick: &str, pairing: &str, enabled: bool) -> String {
     )
 }
 
-/// Two words of a spec are read by a gateway at its start alone: the pair
-/// plan's `pairing`, and the switch of the `overload` blocks. An edit that
-/// turns either is refused and counted, the spec in force stays, and the
-/// routes read the start's words on. An edit of the same shape that turns
-/// neither takes force.
+/// One word of a spec is read by a gateway at its start alone: the pair
+/// plan's `pairing`. An edit that turns it is refused and counted, the
+/// spec in force stays, and the routes read the start's word on. The
+/// switch of the `overload` blocks is read by no gateway, so an edit that
+/// turns it takes force, as does one that turns the pick.
 #[tokio::test]
 async fn an_edit_that_turns_a_word_read_at_the_start_is_refused() {
     let file = spec_file("routing.yaml", &spec_saying("random", "strict", true));
@@ -273,12 +273,11 @@ async fn an_edit_that_turns_a_word_read_at_the_start_is_refused() {
     assert_eq!(pairing(), PdPairingMode::Strict);
 
     file.replace(&spec_saying("random", "strict", false));
-    until("the edit of the switch", || spec_counted(&app).2 == 2).await;
-    assert_eq!(in_force(&app), standing);
+    until_applied(&app, "the edit of the switch", 2).await;
 
-    file.replace(&spec_saying("round-robin", "strict", true));
-    until_applied(&app, "the edit that turns neither", 2).await;
-    assert_eq!(spec_counted(&app), (2, 2, 2));
+    file.replace(&spec_saying("round-robin", "strict", false));
+    until_applied(&app, "the edit that turns the pick", 3).await;
+    assert_eq!(spec_counted(&app), (3, 3, 1));
 }
 
 /// A gateway alone states a request's own id by a layer it lays at its

@@ -1,41 +1,32 @@
-//! The engines' own KV block hashes, reproduced for verification.
-//!
-//! The gateway indexes SMG content hashes, never these; but recomputing what
-//! an engine published tells whether a worker hashes the way its peers do
-//! (same algorithm, seed, page size, token layout). The relay's opt-in check
-//! ([`crate::kv_wire::Normalizer::with_hash_check`]) counts mismatches and
-//! never drops an event, so a worker with a different hash setup shows up as
-//! a counter long before it shows up as a routing miss.
+//! The engines' own KV block hashes, reproduced for verification only: the gateway indexes
+//! SMG content hashes, never these. The relay's opt-in check
+//! ([`crate::kv_wire::Normalizer::with_hash_check`]) counts mismatches and never drops an
+//! event, so a worker whose hash setup differs (algorithm, seed, page size, token layout)
+//! shows up as a counter.
 //!
 //! SGLang (`python/sglang/srt/mem_cache/cpp_utils/hash_binding.cpp` and
-//! `mem_cache/utils.py` at b1bbd74f28): per page, `SHA256(prior digest ||
-//! page tokens as u32 little-endian)`; the first page of an unseeded chain
-//! hashes the page bytes alone; a request's `cache_salt` seeds the chain with
-//! `SHA256(b"sglang-cache-salt-v1\0" || salt)`; the prior of a child node is
-//! the last page digest of its parent; the published integer is the first
-//! eight digest bytes big-endian as a signed i64. Under Eagle-family bigram
-//! hashing a page's words are `t, t+1` per position.
+//! `mem_cache/utils.py` at b1bbd74f28):
+//! - per page, `SHA256(prior digest || page tokens as u32 little-endian)`;
+//! - the first page of an unseeded chain hashes the page bytes alone; a request's
+//!   `cache_salt` seeds it ([`sglang_salt_seed`]); a child's prior is its parent's last page
+//!   digest;
+//! - the published integer is the first eight digest bytes big-endian as a signed i64;
+//! - under Eagle-family bigram hashing a page's words are `t, t+1` per position.
 //!
-//! vLLM (`vllm/v1/core/kv_cache_utils.py` and `vllm/utils/hashing.py` at
-//! 0c16eee3f1) with `--prefix-caching-hash-algo sha256_cbor` and
-//! `PYTHONHASHSEED` unset: `NONE = sha256(cbor("vllm-none-hash"))`, and
-//! `H_i = sha256(cbor([bstr(H_{i-1} or NONE), [uint tokens...], null | extra
-//! keys]))` where the extra keys are arrays in the order LoRA
-//! `["lora", name, path]`, multimodal `["mm", identifier, offset]`,
-//! `["cache_salt", salt]` (block 0 only) and `["prompt_embeds", bstr]`;
-//! the published integer is the last eight digest bytes big-endian, unsigned
-//! (carried here as the same 64 bits in an i64). The other algorithms
-//! (`sha256` over pickle, `xxhash*`) are not reproducible outside the
-//! engine's process and are not attempted. The LoRA adapter path is inside
-//! the hash but not in the events, so a LoRA block cannot be verified from
-//! its event alone.
+//! vLLM (`vllm/v1/core/kv_cache_utils.py` and `vllm/utils/hashing.py` at 0c16eee3f1) with
+//! `--prefix-caching-hash-algo sha256_cbor` and `PYTHONHASHSEED` unset:
+//! - `NONE = sha256(cbor("vllm-none-hash"))`, and `H_i = sha256(cbor([bstr(H_{i-1} or NONE),
+//!   [uint tokens...], null | extra keys]))`;
+//! - the published integer is the last eight digest bytes big-endian, unsigned (carried as the
+//!   same 64 bits in an i64);
+//! - `sha256` over pickle and `xxhash*` are not reproducible outside the engine's process and
+//!   are not attempted.
 
 use sha2::{Digest, Sha256};
 
 /// A full SHA-256 digest, what the engines chain on.
 pub type Digest32 = [u8; 32];
 
-/// Which engine hash a worker publishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineHash {
     /// SGLang's per-page SHA-256 chain.
@@ -63,11 +54,8 @@ impl EngineHash {
     }
 }
 
-// ---------------------------------------------------------------------------
 // SGLang
-// ---------------------------------------------------------------------------
 
-/// The chain seed of a salted request.
 pub fn sglang_salt_seed(cache_salt: &str) -> Digest32 {
     let mut hasher = Sha256::new();
     hasher.update(b"sglang-cache-salt-v1\0");
@@ -95,8 +83,7 @@ pub fn sglang_event_int(digest: &Digest32) -> i64 {
     i64::from_be_bytes(top)
 }
 
-/// Every full page of `tokens` chained from `prior`: `(digest, published
-/// integer)` per page, as a request starting at `prior` would be stored.
+/// Returns `(digest, published integer)` for each full page starting at `prior`.
 pub fn sglang_chain(
     tokens: &[u32],
     page_size: usize,
@@ -116,11 +103,12 @@ pub fn sglang_chain(
         .collect()
 }
 
-// ---------------------------------------------------------------------------
 // vLLM sha256_cbor
-// ---------------------------------------------------------------------------
 
-/// One of the keys vLLM folds into a block hash, as the hash sees it.
+/// A key vLLM folds into a block hash; pass them in the order LoRA `["lora", name, path]`,
+/// multimodal `["mm", identifier, offset]`, `["cache_salt", salt]` (block 0 only),
+/// `["prompt_embeds", bstr]`. The LoRA path is hashed but not in events, so a LoRA block
+/// cannot be verified from its event alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VllmExtraKey {
     Lora { name: String, path: String },
@@ -138,9 +126,9 @@ pub fn vllm_none_hash() -> Digest32 {
     hasher.finalize().into()
 }
 
-/// One block: `sha256(cbor([parent, tokens, extra_keys]))`. The encoding is
-/// fed to the hasher as it is produced, so a block costs the SHA-256 and no
-/// buffer; the parent of a chain's first block is derived only for it.
+/// One block: `sha256(cbor([parent, tokens, extra_keys]))`. A missing `parent` selects
+/// [`vllm_none_hash`]; missing `extra_keys` encode as null. The encoding streams into the
+/// hasher, so a block costs the SHA-256 and no buffer.
 pub fn vllm_block(
     parent: Option<&Digest32>,
     tokens: &[u32],
@@ -219,15 +207,11 @@ pub fn vllm_chain(
         .collect()
 }
 
-/// The subset of canonical CBOR (RFC 8949 §4.2) that vLLM's hash input uses:
-/// definite-length arrays, byte and text strings, integers and null. `cbor2`
-/// with `canonical=True` produces exactly these bytes for those values. The
-/// encoder writes into a `Sink`: a byte buffer, or a hasher that takes the
-/// bytes as they come and never holds the whole encoding.
+/// Match `cbor2` with `canonical=True` (RFC 8949) for definite-length arrays, byte and text
+/// strings, integers and null. A hash sink avoids buffering the complete encoding.
 pub(crate) mod cbor {
     use sha2::{Digest, Sha256};
 
-    /// Where the encoded bytes go.
     pub(crate) trait Sink {
         fn put(&mut self, bytes: &[u8]);
     }
@@ -244,8 +228,7 @@ pub(crate) mod cbor {
         }
     }
 
-    /// An item's head: the major type with its argument, one to nine bytes,
-    /// handed to the sink in one piece.
+    /// Send the major type and argument as one header of 1–9 bytes.
     fn head(out: &mut impl Sink, major: u8, value: u64) {
         let major = major << 5;
         let mut bytes = [0u8; 9];

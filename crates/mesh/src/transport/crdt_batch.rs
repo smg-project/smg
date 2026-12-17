@@ -1,19 +1,5 @@
-//! CRDT batch wire-message helpers for the `Gossip::sync_stream` RPC.
-//!
-//! Mirrors [`sync_stream`](crate::transport::sync_stream) for the CRDT data
-//! path:
-//! - Outbound: [`build_crdt_batches`] converts an [`Operation`] slice (the
-//!   local op-log snapshot carried in [`RoundBatch`](crate::kv::RoundBatch))
-//!   into one or more wire [`CrdtBatch`]es, each bounded below the gRPC
-//!   message cap; [`wrap_crdt_batch`] builds the `StreamMessage` envelope.
-//! - Inbound: [`dispatch_crdt_batch`] decodes a received `CrdtBatch` back into
-//!   `Operation`s and merges them into the local CRDT store via `MeshKV`.
-//! - Ack: [`dispatch_crdt_batch`] returns a [`CrdtWatermark`] of the per-key
-//!   versions it merged; [`wrap_crdt_ack`] / [`watermark_to_crdt_ack`] /
-//!   [`crdt_ack_to_watermark`] carry it back over the wire so a sender can skip
-//!   keys the peer already holds.
-//!
-//! Merge is idempotent by op-id, so re-sending already-seen ops is a no-op.
+//! CRDT batches and acknowledgments for `Gossip::sync_stream`. Per-key acknowledgments let
+//! senders skip operations the peer already holds.
 
 use crate::{
     crdt_kv::{CrdtWatermark, Operation, ReplicaId},
@@ -24,9 +10,7 @@ use crate::{
     },
 };
 
-/// Convert an in-crate [`Operation`] into its wire form. A `Remove` carries an
-/// empty `value` and `tombstone = true`; an `Insert` carries the value bytes
-/// and `tombstone = false`. The `replica_id` UUID is rendered to text.
+/// The wire uses UUID text and distinguishes a removal from an empty insert by `tombstone`.
 fn op_to_proto(op: &Operation) -> CrdtOp {
     match op {
         Operation::Insert {
@@ -55,9 +39,6 @@ fn op_to_proto(op: &Operation) -> CrdtOp {
     }
 }
 
-/// Convert a wire [`CrdtOp`] back into an [`Operation`]. Returns `None` if the
-/// `replica_id` field is not a valid UUID — a malformed/hostile peer's op is
-/// dropped rather than poisoning the merge.
 fn proto_to_op(op: CrdtOp) -> Option<Operation> {
     let replica_id = ReplicaId::from_string(&op.replica_id).ok()?;
     Some(if op.tombstone {
@@ -67,22 +48,14 @@ fn proto_to_op(op: CrdtOp) -> Option<Operation> {
     })
 }
 
-/// Conservative estimate of a `CrdtOp`'s encoded size: the variable-length
-/// fields plus a constant covering proto field tags, length varints, the
-/// timestamp/tombstone fields, and the repeated-field wrapper in `CrdtBatch`.
+/// Allow 24 bytes for protobuf tags, length varints, timestamp, tombstone and batch framing.
 fn estimated_op_size(op: &CrdtOp) -> usize {
     op.key.len() + op.value.len() + op.replica_id.len() + 24
 }
 
-/// Split an op-log snapshot into one or more [`CrdtBatch`]es, each estimated to
-/// stay under `max_bytes` so the wrapped `StreamMessage` does not exceed the
-/// gRPC message cap. Returns an empty `Vec` for an empty snapshot. Without this
-/// bound, a large op-log (broadcast in full each round until per-peer watermark
-/// filtering lands) could produce a single frame above `MAX_MESSAGE_SIZE`,
-/// which tonic rejects on encode/decode and which would tear down the
-/// sync_stream. A single op larger than `max_bytes` is emitted alone (best
-/// effort); `worker:`/`rl:`/`config:` values are far below the cap, so in
-/// practice this only bounds the op count per frame.
+/// Budget `max_bytes` per batch by estimated encoded size. Reserve space for the envelope
+/// because tonic can reject frames above `MAX_MESSAGE_SIZE` and tear down the stream.
+/// An op estimated over budget goes alone as a best effort. An empty log yields no batches.
 pub fn build_crdt_batches(ops: &[Operation], max_bytes: usize) -> Vec<CrdtBatch> {
     let mut out = Vec::new();
     let mut current: Vec<CrdtOp> = Vec::new();
@@ -105,7 +78,6 @@ pub fn build_crdt_batches(ops: &[Operation], max_bytes: usize) -> Vec<CrdtBatch>
     out
 }
 
-/// Wrap a [`CrdtBatch`] in a `StreamMessage` envelope.
 pub fn wrap_crdt_batch(batch: CrdtBatch, sequence: u64, self_name: &str) -> StreamMessage {
     StreamMessage {
         message_type: StreamMessageType::CrdtBatch as i32,
@@ -115,9 +87,7 @@ pub fn wrap_crdt_batch(batch: CrdtBatch, sequence: u64, self_name: &str) -> Stre
     }
 }
 
-/// Encode a [`CrdtWatermark`] as a wire [`CrdtAck`] — one entry per known key,
-/// carrying the op-id `(version, replica_id)` so the peer can apply the same
-/// `(timestamp, replica_id)` ordering the merge uses.
+/// Each key's `(version, replica_id)` must preserve the merge order `(timestamp, replica_id)`.
 pub fn watermark_to_crdt_ack(watermark: &CrdtWatermark) -> CrdtAck {
     CrdtAck {
         entries: watermark
@@ -131,17 +101,10 @@ pub fn watermark_to_crdt_ack(watermark: &CrdtWatermark) -> CrdtAck {
     }
 }
 
-/// Decode a received [`CrdtAck`] into a [`CrdtWatermark`] for merging into the
-/// sender's per-peer send watermark. Entries with an unparsable `replica_id`
-/// are dropped (mirrors `proto_to_op`).
-///
-/// A legacy peer acks without `replica_id` (proto3 decodes the missing field as
-/// `""`); that entry maps to `(version, ReplicaId::MAX)`, which suppresses
-/// every op at or below the acked timestamp — the timestamp-only semantics the
-/// old peer speaks. Dropping it instead would leave the watermark stuck and
-/// re-send the full set every round for the whole rolling-upgrade window. (A
-/// nil sentinel would not help: the acked winner `(v, R)` compares above
-/// `(v, nil)` and would still re-send every round.)
+/// Drop entries with malformed nonempty replica IDs. A legacy ack omits the ID, which
+/// decodes as `""`. Use `ReplicaId::MAX` to suppress every op for that key at or below the
+/// acked timestamp. Dropping the entry would stall that key's watermark during upgrades.
+/// A nil ID would still allow resends of winners with higher replica IDs at that timestamp.
 pub fn crdt_ack_to_watermark(ack: CrdtAck) -> CrdtWatermark {
     ack.entries
         .into_iter()
@@ -156,7 +119,6 @@ pub fn crdt_ack_to_watermark(ack: CrdtAck) -> CrdtWatermark {
         .collect()
 }
 
-/// Wrap a [`CrdtWatermark`] in a `CrdtAck` `StreamMessage` envelope.
 pub fn wrap_crdt_ack(watermark: &CrdtWatermark, sequence: u64, self_name: &str) -> StreamMessage {
     StreamMessage {
         message_type: StreamMessageType::CrdtAck as i32,
@@ -166,16 +128,9 @@ pub fn wrap_crdt_ack(watermark: &CrdtWatermark, sequence: u64, self_name: &str) 
     }
 }
 
-/// Receiver-side dispatch for a `CrdtBatch`: decode each op and merge the batch
-/// into the local CRDT store, firing subscribers for keys whose value changed
-/// (via `MeshKV::merge_crdt_ops`). Ops with an unparsable `replica_id` are
-/// skipped. Merge is idempotent by op-id, so a batch the node has already
-/// absorbed is a no-op and fires no subscriber event.
-///
-/// Returns the per-key versions of the ops just received as a [`CrdtWatermark`],
-/// which the caller sends back as a [`CrdtAck`] so the peer can advance its
-/// send watermark for those keys. An empty/all-invalid batch returns an empty
-/// watermark (nothing to ack).
+/// Skip ops with invalid replica UUIDs. `MeshKV::merge_crdt_ops` handles change notifications.
+/// Return the highest valid version received per key, including replays. Empty or all-invalid
+/// batches yield an empty watermark. The caller should try to ack only nonempty watermarks.
 pub fn dispatch_crdt_batch(mesh_kv: &MeshKV, batch: CrdtBatch) -> CrdtWatermark {
     let ops: Vec<Operation> = batch.ops.into_iter().filter_map(proto_to_op).collect();
     if ops.is_empty() {

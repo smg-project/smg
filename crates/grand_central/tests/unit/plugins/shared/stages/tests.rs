@@ -742,6 +742,31 @@ fn a_catalog_shows_a_plugin_of_no_kind_it_reads_by_its_name_alone() {
     assert_eq!(shown, [("told", None)]);
 }
 
+/// A plugin reads the band of an admission with a load limit, and of no other document.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_plugin_reads_the_band_of_an_admission_with_a_load_limit() {
+    let mut catalog = StageRegistry::builtin();
+    let loaded = Arc::new(Loads(Told::listing(EventSet::NONE)));
+    catalog.plugin(&loaded).expect("a free name");
+    let limited = r#","admissions":{"load":{
+        "load_limits":{"single":[{"limit":8,"metrics":[{"name":"load.queued"}]}]}}}"#;
+    for (more, admission, cuts) in [("", "", false), (limited, r#","admission":"load""#, true)] {
+        let written = format!(
+            r#"{{"apiVersion":"smg.policy/v1","plugins":{{"told":{{}}}},
+                "profiles":{{"p":{{"score":["told"],"pick":"best"}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p"{admission}}}]{more}}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&written).expect("a well-formed document");
+        let engine = document.validate_in(&catalog, &[]);
+        assert_eq!(
+            engine.expect("the document validates").cuts_bands(),
+            cuts,
+            "{written}"
+        );
+    }
+}
+
 /// A shadow can name a plugin in a single-profile binding or on one side of a pair.
 #[test]
 fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {

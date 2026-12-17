@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::{
     super::tests::{refs_plan, windowed_worker_on},
     *,
@@ -19,6 +21,9 @@ fn refusals(page: &str, name: &str) -> u64 {
     )
 }
 
+/// Repeats `ask` until the controller refuses with `expected` under `name` and
+/// no local decision runs. Each `ask` must count its placement's send
+/// ([`count_sent`]) so a late local placement moves the local counter.
 pub(super) async fn refused_once<
     T,
     E: std::fmt::Debug + PartialEq,
@@ -317,6 +322,10 @@ async fn the_controller_refuses_each_route_rule_once_with_the_same_code_as_the_g
                 lora_path: None,
             });
             let answer = stage.reselect(&mut ctx, &plan).await;
+            if answer.is_ok() {
+                let workers = ctx.workers.as_ref().expect("the stage placed it");
+                count_sent(workers, ctx.pd_prefill_guard.take());
+            }
             answer.map_err(|refusal| {
                 let code = error::extract_error_code_from_response(&refusal);
                 (refusal.status(), code.to_owned())
@@ -543,6 +552,8 @@ async fn a_pair_window_only_the_controller_holds_is_refused_as_too_long() {
 }
 
 /// The workers' cards state no window; the controller's rows state 3 tokens.
+/// Holds the controller on the first ask so a late local placement runs and
+/// counts under `late` before the controller's refusal lands.
 async fn window_refused_only_by_the_controller(
     served: Served,
     app: &AppContext,
@@ -562,8 +573,25 @@ async fn window_refused_only_by_the_controller(
         StatusCode::BAD_REQUEST,
         "context_length_exceeded".to_owned(),
     );
-    let ask = || turned(stage, request(4));
+    let late_before = placed_without_controller(app, &["reason=\"late\""]);
+    let delayed = AtomicBool::new(true);
+    let ask = || async {
+        let held = if delayed.swap(false, Ordering::Relaxed) {
+            Some(hold_controller(&served.its_thread).await)
+        } else {
+            None
+        };
+        let answer = turned(stage, request(4)).await;
+        if let Some(let_go) = held {
+            let_go.send(()).expect("the controller's thread waits");
+        }
+        answer
+    };
     refused_once(&served, app, "context-window", &expected, ask).await;
+    assert!(
+        placed_without_controller(app, &["reason=\"late\""]) > late_before,
+        "counted the late local placement before the controller refused"
+    );
     served.stopped().await;
 }
 

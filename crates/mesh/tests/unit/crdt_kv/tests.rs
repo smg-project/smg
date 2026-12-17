@@ -22,7 +22,6 @@ use super::{
 };
 static INIT: Once = Once::new();
 
-/// Initialize test logging infrastructure
 fn init_test_logging() {
     INIT.call_once(|| {
         let _ = tracing_subscriber::registry()
@@ -36,20 +35,14 @@ fn init_test_logging() {
     });
 }
 
-// ============================================================================
-// Basic Functionality Tests
-// ============================================================================
-
 #[test]
 fn test_basic_insert_and_get() {
     init_test_logging();
     let map = CrdtOrMap::new();
 
-    // Insert data
     map.insert("key1".to_string(), b"value1".to_vec());
     map.insert("key2".to_string(), b"value2".to_vec());
 
-    // Verify retrieval
     assert_eq!(map.get("key1"), Some(b"value1".to_vec()));
     assert_eq!(map.get("key2"), Some(b"value2".to_vec()));
     assert_eq!(map.get("key3"), None);
@@ -80,17 +73,12 @@ fn test_update_value() {
     assert_eq!(map.get("key1"), Some(b"value2".to_vec()));
 }
 
-// ============================================================================
-// Concurrency Tests
-// ============================================================================
-
 #[test]
 fn test_concurrent_inserts() {
     init_test_logging();
     let map = CrdtOrMap::new();
     let mut handles = vec![];
 
-    // 10 threads inserting concurrently
     for i in 0..10 {
         let map_clone = map.clone();
         let handle = thread::spawn(move || {
@@ -103,12 +91,10 @@ fn test_concurrent_inserts() {
         handles.push(handle);
     }
 
-    // Wait for all threads to complete
     for handle in handles {
         handle.join().unwrap();
     }
 
-    // Verify all data was inserted successfully
     for i in 0..10 {
         for j in 0..100 {
             let key = format!("key_{i}_{j}");
@@ -117,26 +103,19 @@ fn test_concurrent_inserts() {
     }
 }
 
-// ============================================================================
-// CRDT Merge Tests
-// ============================================================================
-
 #[test]
 fn test_merge_two_replicas() {
     init_test_logging();
     let replica1 = CrdtOrMap::new();
     let replica2 = CrdtOrMap::new();
 
-    // Replica 1 inserts data
     replica1.insert("key1".to_string(), b"value1_from_r1".to_vec());
     replica1.insert("key2".to_string(), b"value2_from_r1".to_vec());
 
-    // Replica 2 inserts data
     replica2.insert("key3".to_string(), b"value3_from_r2".to_vec());
     replica2.insert("key4".to_string(), b"value4_from_r2".to_vec());
     replica2.remove("key3");
 
-    // Get replica 2's operation log and merge into replica 1
     let log2 = replica2.get_operation_log();
 
     info!(
@@ -145,7 +124,6 @@ fn test_merge_two_replicas() {
     );
     replica1.merge(&log2);
 
-    // Verify merged data
     assert_eq!(replica1.get("key1"), Some(b"value1_from_r1".to_vec()));
     assert_eq!(replica1.get("key2"), Some(b"value2_from_r1".to_vec()));
     assert_eq!(replica1.get("key3"), None);
@@ -172,9 +150,8 @@ fn test_merge_emits_change_for_new_value() {
 
 #[test]
 fn test_merge_no_change_on_byte_identical_newer_insert() {
-    // A newer-version insert that rewrites byte-identical bytes is accepted by
-    // LWW (advances the winner's version) but does not change the observable
-    // `get` value, so `merge` must report no CrdtChange.
+    // LWW accepts it (the winner's version advances), but `get` is unchanged, so `merge`
+    // must report no CrdtChange.
     init_test_logging();
     let map = CrdtOrMap::new();
 
@@ -202,8 +179,8 @@ fn test_merge_no_change_on_byte_identical_newer_insert() {
 
 #[test]
 fn test_merge_no_change_on_tombstone_for_never_seen_key() {
-    // A remove for a key that was never live leaves `get` at None before and
-    // after, so it must fire no CrdtChange (both LWW and EpochMaxWins).
+    // A remove for a never-live key leaves `get` at None, so it fires no CrdtChange (LWW and
+    // EpochMaxWins).
     init_test_logging();
     let map = CrdtOrMap::new();
     map.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
@@ -267,11 +244,9 @@ fn test_concurrent_insert_same_key() {
     let replica1 = CrdtOrMap::new();
     let replica2 = CrdtOrMap::new();
 
-    // Two replicas insert the same key concurrently
     replica1.insert("key1".to_string(), b"value_from_r1".to_vec());
     replica2.insert("key1".to_string(), b"value_from_r2".to_vec());
 
-    // Get replica 2's log and merge
     let log2 = replica2.get_operation_log();
     info!(
         "Replica 1 merging Replica 2's log with \n====\n{:?}\n====",
@@ -279,8 +254,7 @@ fn test_concurrent_insert_same_key() {
     );
     replica1.merge(&log2);
 
-    // LWW semantic: conflicts resolve by (timestamp, replica_id), so one value wins.
-    // The winner displayed here is deterministic under that ordering.
+    // LWW resolves conflicts by (timestamp, replica_id), so the winner is deterministic.
     info!("{:?}", String::from_utf8(replica1.get("key1").unwrap()));
     assert!(replica1.contains_key("key1"));
 }
@@ -291,20 +265,16 @@ fn test_remove_after_insert() {
     let replica1 = CrdtOrMap::new();
     let replica2 = CrdtOrMap::new();
 
-    // Replica 1 inserts
     replica1.insert("key1".to_string(), b"value1".to_vec());
 
-    // Replica 2 also inserts the same key
     replica2.insert("key1".to_string(), b"value1".to_vec());
 
-    // Replica 1 removes
     replica1.remove("key1");
 
-    // Get replica 2's log and merge into replica 1
     let log2 = replica2.get_operation_log();
     replica1.merge(&log2);
 
-    // Remove operation should win (because remove has newer timestamp)
+    // The remove has the newer timestamp, so it wins.
     assert!(!replica1.contains_key("key1"));
 }
 
@@ -401,10 +371,9 @@ fn test_epoch_max_wins_local_write_cannot_rewind_epoch() {
 
 #[test]
 fn test_epoch_max_wins_tombstone_filters_pre_tombstone_inserts_per_point() {
-    // Spec §2.5: a tombstone partitions history by (timestamp, replica_id).
-    // Inserts before the newest tombstone are stale and dropped; inserts
-    // after it survive. Verified per-point so the live store matches what
-    // `compact_operations` would produce.
+    // A tombstone partitions history by (timestamp, replica_id): inserts before the newest
+    // tombstone are dropped, later ones survive. Checked per point, so the live store matches
+    // `compact_operations`.
     init_test_logging();
     let replica = CrdtOrMap::new();
     replica.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
@@ -453,9 +422,8 @@ fn test_epoch_max_wins_tombstone_filters_pre_tombstone_inserts_per_point() {
 
 #[test]
 fn test_epoch_max_wins_live_store_matches_compacted_log_after_tombstone() {
-    // After sequential merges, the live store and the canonical compacted
-    // operation log must decode to the same EpochCount. Without per-point
-    // tombstone filtering in the live path, they diverge.
+    // The live store and the compacted operation log must decode to the same EpochCount; without
+    // per-point tombstone filtering in the live path they diverge.
     init_test_logging();
     let replica = CrdtOrMap::new();
     replica.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
@@ -491,9 +459,8 @@ fn test_epoch_max_wins_live_store_matches_compacted_log_after_tombstone() {
 
 #[test]
 fn test_epoch_max_wins_tombstone_kills_all_points_removes_key() {
-    // When the tombstone is newer than every live point, the key is removed
-    // from the store but the tombstone metadata persists so a delayed
-    // pre-tombstone insert cannot resurrect it.
+    // A tombstone newer than every live point removes the key from the store; its metadata
+    // persists so a delayed pre-tombstone insert cannot resurrect it.
     init_test_logging();
     let replica = CrdtOrMap::new();
     replica.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
@@ -527,21 +494,16 @@ fn test_epoch_max_wins_tombstone_kills_all_points_removes_key() {
 
 #[test]
 fn test_epoch_max_wins_snapshot_only_propagation_preserves_tombstone_boundary() {
-    // Snapshot-only path: the source replica compacts its log so a
-    // peer receives just one Insert per key (with the shard's
-    // `tombstone_version` embedded), never the original Remove op.
-    // A late peer that still holds the pre-tombstone high-epoch
-    // insert must not be able to resurrect it.
+    // Snapshot-only path: the source compacts its log, so a peer receives one Insert per key (with
+    // `tombstone_version` embedded) and never the Remove. A late peer's pre-tombstone high-epoch
+    // insert must not resurrect it.
     init_test_logging();
     let key = "rl:global:node-a";
 
-    // Source: pre-tombstone high-epoch insert, then tombstone, then
-    // post-tombstone lower-epoch insert. After merge+compact, the
-    // log holds a single shard insert with tombstone_version=65.
+    // The source's history merges and compacts into one shard insert with tombstone_version=65.
     let (snapshot_log, _) = compacted_post_tombstone_snapshot(key);
 
-    // Receiver applies the snapshot — gets the shard with
-    // tombstone_version embedded but no Remove op in its log.
+    // No Remove op reaches the receiver, only the embedded tombstone_version.
     let receiver = CrdtOrMap::new();
     receiver.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
     receiver.merge(&snapshot_log);
@@ -550,10 +512,8 @@ fn test_epoch_max_wins_snapshot_only_propagation_preserves_tombstone_boundary() 
         Some(EpochCount { epoch: 6, count: 1 }),
     );
 
-    // Late peer that never saw the Remove gossips the original
-    // pre-tombstone high-epoch insert. The receiver must reject it
-    // — the shard's embedded tombstone_version (65) > the late
-    // insert's version (60), so it gets filtered.
+    // A late peer that never saw the Remove sends the pre-tombstone insert (version 60); the
+    // embedded tombstone_version (65) must filter it.
     let mut late_log = OperationLog::new();
     late_log.append(Operation::insert(
         key.to_string(),
@@ -612,20 +572,16 @@ fn compacted_post_tombstone_snapshot(key: &str) -> (OperationLog, ReplicaId) {
 
 #[test]
 fn test_epoch_max_wins_compacted_snapshot_applies_when_op_id_already_seen() {
-    // Receiver sees the post-tombstone raw insert first (op-id (70, c)),
-    // then the source's compacted snapshot that reuses that same op-id but
-    // carries the embedded tombstone_version. Without strategy-aware merge
-    // the op-id collision drops the richer payload, and a delayed
-    // pre-tombstone insert can resurrect the deleted shard.
+    // The receiver sees the raw post-tombstone insert (op-id (70, c)) first, then the compacted
+    // snapshot reusing that op-id with tombstone_version embedded. Without strategy-aware merge
+    // the collision drops the richer payload, and a delayed pre-tombstone insert can resurrect
+    // the deleted shard.
     init_test_logging();
     let key = "rl:global:node-a";
 
-    // Source applies the full history and compacts into one Insert that
-    // embeds tombstone_version=65 and reuses the post-tombstone op-id.
     let (compacted_log, post_tombstone_replica) = compacted_post_tombstone_snapshot(key);
 
-    // Receiver already has the raw post-tombstone insert (same op-id as the
-    // compacted snapshot will use), but no tombstone information yet.
+    // The receiver already has the raw post-tombstone insert but no tombstone information.
     let receiver = CrdtOrMap::new();
     receiver.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
     let mut raw_log = OperationLog::new();
@@ -637,17 +593,15 @@ fn test_epoch_max_wins_compacted_snapshot_applies_when_op_id_already_seen() {
     ));
     receiver.merge(&raw_log);
 
-    // Compacted snapshot arrives. Op-id collides with the raw insert, but
-    // the payload now embeds tombstone_version=65 - it must be applied.
+    // The snapshot's op-id collides with the raw insert, but its tombstone_version must apply.
     receiver.merge(&compacted_log);
     assert_eq!(
         decode(&receiver.get(key).expect("post-tombstone shard remains")),
         Some(EpochCount { epoch: 6, count: 1 }),
     );
 
-    // Delayed pre-tombstone insert from yet another replica. Without the
-    // embedded tombstone_version reaching the receiver, this would
-    // resurrect epoch=7 (the high-epoch deleted value).
+    // Without the embedded tombstone_version reaching the receiver, this would resurrect epoch=7
+    // (the deleted value).
     let mut delayed = OperationLog::new();
     delayed.append(Operation::insert(
         key.to_string(),
@@ -671,22 +625,16 @@ fn test_epoch_max_wins_compacted_snapshot_applies_when_op_id_already_seen() {
 
 #[test]
 fn test_epoch_max_wins_same_op_id_folds_within_single_batch() {
-    // The raw post-tombstone insert and the compacted snapshot that reuses its
-    // op-id (and embeds tombstone_version=65) arrive in the SAME batch.
-    // apply_remote_ops appends both and lets per-key compaction fold them, so
-    // the snapshot's tombstone_version must survive without a separate op-id
-    // index - otherwise a later delayed pre-tombstone insert resurrects the
-    // deleted high-epoch shard.
+    // The raw post-tombstone insert and the compacted snapshot reusing its op-id (embedding
+    // tombstone_version=65) arrive in the same batch. apply_remote_ops appends both and per-key
+    // compaction folds them, so the tombstone_version must survive without a separate op-id index;
+    // otherwise a later delayed pre-tombstone insert resurrects the deleted shard.
     init_test_logging();
     let key = "rl:global:node-a";
 
-    // Produce the compacted snapshot op: a single Insert at op-id
-    // (70, post_tombstone_replica) embedding tombstone_version=65.
     let (compacted, post_tombstone_replica) = compacted_post_tombstone_snapshot(key);
     let snapshot_op = compacted.operations()[0].clone();
 
-    // Receiver gets BOTH the raw post-tombstone insert and the compacted
-    // snapshot (same op-id) in one batch.
     let receiver = CrdtOrMap::new();
     receiver.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
     let mut batch = OperationLog::new();
@@ -698,8 +646,8 @@ fn test_epoch_max_wins_same_op_id_folds_within_single_batch() {
     ));
     batch.append(snapshot_op);
     receiver.merge(&batch);
-    // The two same-op-id ops must append-then-compact to a single exported op,
-    // not survive as two entries masked by the state merge.
+    // Both same-op-id ops must append-then-compact to one exported op, not two entries masked by
+    // the state merge.
     assert_eq!(
         receiver.get_operation_log().operations().len(),
         1,
@@ -710,7 +658,7 @@ fn test_epoch_max_wins_same_op_id_folds_within_single_batch() {
         Some(EpochCount { epoch: 6, count: 1 }),
     );
 
-    // Delayed pre-tombstone insert must be suppressed by the folded-in tombstone.
+    // The folded-in tombstone must suppress a delayed pre-tombstone insert.
     let mut delayed = OperationLog::new();
     delayed.append(Operation::insert(
         key.to_string(),
@@ -732,11 +680,9 @@ fn test_epoch_max_wins_same_op_id_folds_within_single_batch() {
 
 #[test]
 fn test_epoch_max_wins_remove_for_never_seen_key_blocks_delayed_pre_tombstone_insert() {
-    // Replica receives a tombstone for a key it has never seen, then later
-    // receives a delayed pre-tombstone insert for the same key. The tombstone
-    // must record ordering metadata so the delayed insert is suppressed -
-    // otherwise the live store resurrects state the compacted operation log
-    // says is dead (spec §2.5 / §5.8).
+    // A tombstone for a never-seen key, then a delayed pre-tombstone insert: the tombstone must
+    // record ordering metadata, or the live store resurrects state the compacted operation log
+    // says is dead.
     init_test_logging();
     let replica = CrdtOrMap::new();
     replica.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
@@ -768,19 +714,16 @@ fn test_epoch_max_wins_remove_for_never_seen_key_blocks_delayed_pre_tombstone_in
 
 #[test]
 fn test_epoch_max_wins_older_delayed_remove_preserves_tombstone_age() {
-    // After the dominant tombstone is recorded, an older delayed Remove
-    // from a lagging peer must not refresh the existing tombstone's
-    // `created_at`. Otherwise stale gossip from a slow node pins the GC
-    // clock and the tombstone never gets collected, leaking metadata and
-    // key-lock entries indefinitely.
+    // An older delayed Remove from a lagging peer must not refresh the existing tombstone's
+    // `created_at`; otherwise stale gossip pins the GC clock, and the tombstone, its metadata and
+    // its key-lock entry are never collected.
     init_test_logging();
     let replica = CrdtOrMap::new();
     replica.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
 
     let key = "rl:global:node-a";
 
-    // Live insert at ts=50, then dominant Remove at ts=100. After merge, the
-    // key is tombstoned and metadata holds the (100, _) tombstone.
+    // Insert at ts=50, then a dominant Remove at ts=100: the tombstone is (100, _).
     let mut initial = OperationLog::new();
     initial.append(Operation::insert(
         key.to_string(),
@@ -792,20 +735,17 @@ fn test_epoch_max_wins_older_delayed_remove_preserves_tombstone_age() {
     replica.merge(&initial);
     assert!(replica.get(key).is_none(), "key fully tombstoned");
 
-    // Let the tombstone age past the GC grace window we will use below.
     thread::sleep(Duration::from_millis(60));
 
-    // Older Remove from a different replica arrives (stale gossip from a
-    // lagging peer). It is dominated by the existing (100, _) tombstone, so
-    // the on-disk shape doesn't change - but if the metadata entry is
-    // re-created with `Instant::now()`, the GC clock resets.
+    // An older Remove from another replica is dominated by the (100, _) tombstone, so the on-disk
+    // shape is unchanged; but re-creating the metadata entry with `Instant::now()` would reset the
+    // GC clock.
     let mut delayed = OperationLog::new();
     delayed.append(Operation::remove(key.to_string(), 50, ReplicaId::new()));
     replica.merge(&delayed);
 
-    // Grace is shorter than the time since the original tombstone but longer
-    // than the time since the delayed Remove. With the fix, GC sees the
-    // tombstone as old enough and collects it.
+    // Grace is shorter than the age of the original tombstone but longer than the age of the
+    // delayed Remove, so with the fix GC collects the tombstone.
     let removed = replica.gc_tombstones_with_grace(Duration::from_millis(50));
     assert_eq!(
         removed, 1,
@@ -815,20 +755,16 @@ fn test_epoch_max_wins_older_delayed_remove_preserves_tombstone_age() {
 
 #[test]
 fn test_epoch_max_wins_newer_tombstone_refreshes_tombstone_age() {
-    // Symmetric to the older-delayed-remove case: when a *newer* winning
-    // tombstone supersedes the existing one, the GC clock must reset. If the
-    // clock kept the original tombstone's `created_at`, GC could collect the
-    // entry immediately after the newer tombstone arrived, deleting state
-    // that a later delayed insert (older than the winning tombstone but
-    // newer than any remaining local frontier) would then resurrect.
+    // Symmetric: when a newer winning tombstone supersedes the existing one, the GC clock must
+    // reset. Otherwise GC could collect the entry right after, and a later delayed insert (older
+    // than the winning tombstone but newer than any remaining local frontier) would resurrect it.
     init_test_logging();
     let replica = CrdtOrMap::new();
     replica.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
 
     let key = "rl:global:node-a";
 
-    // Live insert at ts=10, then Remove at ts=50. The key is tombstoned with
-    // the (50, _) tombstone as the winning version.
+    // Insert at ts=10, then Remove at ts=50: the winning tombstone is (50, _).
     let mut initial = OperationLog::new();
     initial.append(Operation::insert(
         key.to_string(),
@@ -840,25 +776,20 @@ fn test_epoch_max_wins_newer_tombstone_refreshes_tombstone_age() {
     replica.merge(&initial);
     assert!(replica.get(key).is_none(), "key fully tombstoned");
 
-    // Let the first tombstone age past the grace window we will use below.
-    // The grace value below also bounds how much wall-clock can elapse
-    // between the merge of `newer` and the GC check before the assertion
-    // becomes flaky, so keep this sleep / grace gap wide.
+    // Let the first tombstone age past the grace below. That grace also bounds the wall-clock that
+    // may pass between merging `newer` and the GC check before the assertion turns flaky, so keep
+    // the sleep / grace gap wide.
     thread::sleep(Duration::from_millis(250));
 
-    // Newer winning Remove arrives at ts=200. The merged tombstone version
-    // advances; the GC clock must restart so the new winning tombstone gets
-    // its full grace period.
+    // A newer winning Remove at ts=200 advances the merged tombstone version; the GC clock must
+    // restart so it gets its full grace period.
     let mut newer = OperationLog::new();
     newer.append(Operation::remove(key.to_string(), 200, ReplicaId::new()));
     replica.merge(&newer);
 
-    // Grace is longer than the time since the newer tombstone but shorter
-    // than the time since the original tombstone. Without the refresh, GC
-    // would collect immediately; with it, GC must keep the entry. 150ms
-    // gives ample headroom against CI scheduler stalls between the merge
-    // and the GC call (which has to land inside grace for the assertion
-    // to be meaningful).
+    // Grace is longer than the age of the newer tombstone but shorter than the original's. Without
+    // the refresh GC would collect at once; with it GC must keep the entry. 150ms leaves headroom
+    // for CI stalls between the merge and the GC call, which must land inside the grace.
     let removed = replica.gc_tombstones_with_grace(Duration::from_millis(150));
     assert_eq!(
         removed, 0,
@@ -868,9 +799,8 @@ fn test_epoch_max_wins_newer_tombstone_refreshes_tombstone_age() {
 
 #[test]
 fn test_epoch_max_wins_put_returns_none_for_per_point_update() {
-    // A second insert on the same `rl:` key merges into the existing shard's
-    // live-points frontier; there is no clean "previously displaced" value.
-    // The trait contract for that case is `None`.
+    // A second insert on the same `rl:` key merges into the shard's live-points frontier, so
+    // there is no single displaced value: the trait contract is `None`.
     init_test_logging();
     let replica = CrdtOrMap::new();
     replica.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
@@ -890,8 +820,8 @@ fn test_epoch_max_wins_put_returns_none_for_per_point_update() {
 
 #[test]
 fn test_epoch_max_wins_put_malformed_returns_current_live_bytes() {
-    // Malformed payload is rejected; the trait says return current live bytes
-    // so the caller can see what is actually live without a second `get`.
+    // A malformed payload is rejected; the trait returns the current live bytes, so the caller
+    // sees what is live without a second `get`.
     init_test_logging();
     let replica = CrdtOrMap::new();
     replica.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
@@ -910,9 +840,8 @@ fn test_epoch_max_wins_put_malformed_returns_current_live_bytes() {
 
 #[test]
 fn test_epoch_max_wins_delete_returns_prior_live_when_killing_key() {
-    // When a delete kills the last live points, the trait says return the
-    // prior live bytes. EpochMaxWins kills the live frontier when the
-    // tombstone version dominates every live point's version.
+    // When a delete kills the last live points the trait returns the prior live bytes; EpochMaxWins
+    // kills the live frontier when the tombstone version dominates every live point.
     init_test_logging();
     let replica = CrdtOrMap::new();
     replica.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
@@ -921,9 +850,8 @@ fn test_epoch_max_wins_delete_returns_prior_live_when_killing_key() {
     replica.insert(key.clone(), encode(1, 5).to_vec());
     let live = replica.get(&key).expect("key is live after insert");
 
-    // Local `remove` ticks the local clock past the insert's version, so the
-    // tombstone dominates the live frontier and the entry transitions Live
-    // -> Tombstone.
+    // Local `remove` ticks the clock past the insert's version, so the tombstone dominates the
+    // frontier and the entry goes Live -> Tombstone.
     let removed = replica.remove(&key);
     assert_eq!(
         removed,
@@ -935,8 +863,7 @@ fn test_epoch_max_wins_delete_returns_prior_live_when_killing_key() {
 
 #[test]
 fn test_epoch_max_wins_delete_returns_none_for_never_seen_key() {
-    // A delete that arrives at a vacant key did not "remove an existing
-    // value"; the trait returns `None`.
+    // A delete at a vacant key removed no existing value; the trait returns `None`.
     init_test_logging();
     let replica = CrdtOrMap::new();
     replica.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
@@ -946,8 +873,8 @@ fn test_epoch_max_wins_delete_returns_none_for_never_seen_key() {
 
 #[test]
 fn test_lww_remove_for_never_seen_key_blocks_delayed_insert() {
-    // Same gap exists for LWW: a tombstone for a never-seen key must record
-    // metadata so a delayed older insert cannot win by LWW comparison.
+    // Same for LWW: a tombstone for a never-seen key must record metadata so a delayed older insert
+    // cannot win the LWW comparison.
     init_test_logging();
     let replica = CrdtOrMap::new();
 
@@ -973,10 +900,6 @@ fn test_lww_remove_for_never_seen_key_blocks_delayed_insert() {
     );
 }
 
-// ============================================================================
-// Serialization Tests
-// ============================================================================
-
 #[test]
 fn test_operation_log_json_serialization() {
     init_test_logging();
@@ -988,10 +911,8 @@ fn test_operation_log_json_serialization() {
 
     let log = map.get_operation_log();
 
-    // Serialize to bytes
     let bytes = log.to_bytes().unwrap();
 
-    // Deserialize
     let deserialized_log = OperationLog::from_bytes(&bytes).unwrap();
     assert_eq!(log.len(), deserialized_log.len());
 }
@@ -1007,21 +928,17 @@ fn test_operation_log_binary_serialization() {
 
     let log = map.get_operation_log();
 
-    // Serialize to binary
     let bytes = log.to_bytes().unwrap();
     assert!(!bytes.is_empty());
 
-    // Deserialize
     let deserialized_log = OperationLog::from_bytes(&bytes).unwrap();
     assert_eq!(log.len(), deserialized_log.len());
 }
 
 #[test]
 fn test_lww_apply_remote_ops_is_idempotent() {
-    // LWW dedups by op-id on remote apply: a log already absorbed once must
-    // not grow the local log when re-applied. Previously tested via
-    // `OperationLog::merge_with_strategy`; now that merge policy lives in
-    // `LwwEngine::apply_remote_ops`, exercise it through `CrdtOrMap`.
+    // LWW dedups by op-id on remote apply: a log already absorbed once must not grow the local log
+    // when re-applied (`LwwEngine::apply_remote_ops`, exercised through `CrdtOrMap`).
     init_test_logging();
     let source = CrdtOrMap::new();
     source.insert("key1".to_string(), b"value1".to_vec());
@@ -1045,12 +962,10 @@ fn test_lww_apply_remote_ops_is_idempotent() {
 
 #[test]
 fn test_lww_apply_remote_ops_keeps_within_batch_duplicate_op_ids() {
-    // A single batch may carry duplicate op-ids (e.g. a concatenated gossip
-    // log). The batch-sized dedup filters only against the local log (via
-    // `contains`), so it keeps every batch op - duplicates included - exactly
-    // as the prior log-sized-set filter did. Compaction folds the duplicates
-    // to one winner, and the clock advances once per applied op (matching the
-    // non-idempotent `LamportClock::update`).
+    // A batch may carry duplicate op-ids (e.g. a concatenated gossip log). The batch-sized dedup
+    // filters only against the local log (via `contains`), so every batch op is kept, duplicates
+    // included. Compaction folds duplicates to one winner, and the clock advances once per applied
+    // op (the non-idempotent `LamportClock::update`).
     init_test_logging();
     let receiver = CrdtOrMap::new();
     let replica = ReplicaId::new();
@@ -1077,13 +992,11 @@ fn test_lww_apply_remote_ops_keeps_within_batch_duplicate_op_ids() {
         "duplicate op-ids fold to a single log entry",
     );
 
-    // The store value and the folded log are identical whether the duplicate
-    // is kept or dropped, so they cannot distinguish `contains` from `remove`.
-    // The observable effect of keeping the duplicate is that the apply loop
-    // calls the non-idempotent `LamportClock::update` once per copy. Compare a
-    // two-copy merge against a one-copy merge: the extra `update` must make the
-    // next local write land at a strictly higher timestamp. A regression back
-    // to within-batch dedup collapses both paths and fails this assertion.
+    // The store value and the folded log are identical whether the duplicate is kept or dropped, so
+    // they cannot distinguish `contains` from `remove`. What differs: the apply loop calls the
+    // non-idempotent `LamportClock::update` once per copy, so after a two-copy merge the next local
+    // write must land at a strictly higher timestamp than after a one-copy merge. Within-batch
+    // dedup would collapse both paths and fail this.
     let single = CrdtOrMap::new();
     let mut single_batch = OperationLog::new();
     single_batch.append(Operation::insert(
@@ -1306,59 +1219,46 @@ fn test_apply_operation_log() {
     let replica1 = CrdtOrMap::new();
     let replica2 = CrdtOrMap::new();
 
-    // Replica 1 executes operations
     replica1.insert("key1".to_string(), b"value1".to_vec());
     replica1.insert("key2".to_string(), b"value2".to_vec());
     replica1.remove("key1");
 
-    // Get operation log
     let log = replica1.get_operation_log();
 
-    // Replica 2 merges operation log
     replica2.merge(&log);
 
-    // Verify replica 2's state matches replica 1
     assert!(!replica2.contains_key("key1"));
     assert_eq!(replica2.get("key2"), Some(b"value2".to_vec()));
 }
 
-// ============================================================================
-// Complex Scenario Tests
-// ============================================================================
-
 #[test]
 fn test_distributed_scenario() {
     init_test_logging();
-    // Simulate distributed scenario: 3 replicas operate independently then merge
+    // Three replicas operate independently, then merge.
     let replica1 = CrdtOrMap::new();
     let replica2 = CrdtOrMap::new();
     let replica3 = CrdtOrMap::new();
 
-    // Replica 1 operations
     replica1.insert("user:1".to_string(), b"Alice".to_vec());
     replica1.insert("user:2".to_string(), b"Bob".to_vec());
 
-    // Replica 2 operations
     replica2.insert("user:3".to_string(), b"Charlie".to_vec());
     replica2.insert("user:1".to_string(), b"Alice_Updated".to_vec());
 
-    // Replica 3 operations
     replica3.insert("user:4".to_string(), b"David".to_vec());
     // OR-Map remove only applies to observed keys, so replica3 first observes replica1 state.
     let log1 = replica1.get_operation_log();
     replica3.merge(&log1);
     replica3.remove("user:2");
 
-    // Merge all replicas into replica 1
     let log2 = replica2.get_operation_log();
     let log3 = replica3.get_operation_log();
 
-    // Idempotent + unordered merge
+    // Merged repeatedly and out of order.
     replica1.merge(&log3);
     replica1.merge(&log2);
     replica1.merge(&log3);
 
-    // Verify final state
     assert!(replica1.contains_key("user:1")); // Exists (updated)
     assert!(!replica1.contains_key("user:2")); // Removed
     assert!(replica1.contains_key("user:3")); // Exists
@@ -1369,10 +1269,6 @@ fn test_distributed_scenario() {
     assert_eq!(replica1.get("user:4"), Some(b"David".to_vec()));
 }
 
-// ============================================================================
-// Tombstone GC Grace Period Tests
-// ============================================================================
-
 #[test]
 fn test_gc_tombstones_respects_grace_period() {
     init_test_logging();
@@ -1381,11 +1277,11 @@ fn test_gc_tombstones_respects_grace_period() {
     map.insert("key1".to_string(), b"value1".to_vec());
     map.remove("key1");
 
-    // GC with a long grace period — tombstone is too young, should NOT be collected.
+    // A long grace period: the tombstone is too young to collect.
     let removed = map.gc_tombstones_with_grace(Duration::from_secs(3600));
     assert_eq!(removed, 0, "Young tombstone should not be GC'd");
 
-    // GC with zero grace period — tombstone should be collected immediately.
+    // Zero grace: collected at once.
     let removed = map.gc_tombstones_with_grace(Duration::ZERO);
     assert_eq!(removed, 1, "Expired tombstone should be GC'd");
 }
@@ -1398,7 +1294,6 @@ fn test_gc_tombstones_does_not_remove_live_keys() {
     map.insert("key1".to_string(), b"value1".to_vec());
     map.insert("key2".to_string(), b"value2".to_vec());
 
-    // GC should not remove live (non-tombstoned) keys.
     let removed = map.gc_tombstones_with_grace(Duration::ZERO);
     assert_eq!(removed, 0);
     assert_eq!(map.get("key1"), Some(b"value1".to_vec()));
@@ -1407,9 +1302,8 @@ fn test_gc_tombstones_does_not_remove_live_keys() {
 
 #[test]
 fn test_gc_purges_collected_keys_ops_from_log() {
-    // GC must reclaim the log too: leaving the collected keys' Remove ops
-    // behind would let dead tombstones gossip forever and let the compacted
-    // log sit permanently above the size-tracking compaction trigger.
+    // GC must reclaim the log too: leftover Remove ops of collected keys would gossip forever and
+    // keep the compacted log above the size-tracking compaction trigger.
     init_test_logging();
     let map = CrdtOrMap::new();
 
@@ -1468,16 +1362,11 @@ fn test_gc_tombstones_multiple_keys() {
 
     map.remove("key1");
     map.remove("key3");
-    // key2 stays alive.
 
     let removed = map.gc_tombstones_with_grace(Duration::ZERO);
     assert_eq!(removed, 2, "Two tombstoned keys should be GC'd");
     assert_eq!(map.get("key2"), Some(b"v2".to_vec()));
 }
-
-// ============================================================================
-// The op-log keeper both engines share
-// ============================================================================
 
 /// Counts the WARN events whose message carries `needle` and collects the
 /// `engine` field they name; a scoped subscriber for one test.
@@ -1524,10 +1413,8 @@ impl<S: tracing::Subscriber> Layer<S> for WarnCounter {
     }
 }
 
-/// Both engines keep their log through the one keeper: the compaction
-/// trigger (more than twice the live keys, min 64) and the memory backstop
-/// over 10,000 retained ops are the same for the LWW and the EpochMaxWins
-/// namespace, and the backstop warns once per overflow.
+/// Both engines compact at one trigger (over twice the tracked keys, tombstones included, min 64)
+/// and warn once per overflow past the 10,000-op backstop.
 #[test]
 fn both_engines_compact_at_one_trigger_and_warn_once_past_the_backstop() {
     let warnings = Arc::new(AtomicUsize::new(0));
@@ -1548,9 +1435,8 @@ fn both_engines_compact_at_one_trigger_and_warn_once_past_the_backstop() {
                 .count()
         };
 
-        // 40 keys per namespace: the trigger is 80 ops. Two versions per key
-        // fill each log to the trigger exactly; the 81st op compacts it to
-        // one op per key.
+        // 40 keys per namespace: the trigger is 80 ops. Two versions per key fill each log to it;
+        // the 81st op compacts it to one op per key.
         for round in 0..2u64 {
             for k in 0..40 {
                 map.insert(format!("cfg:key{k}"), vec![round as u8]);

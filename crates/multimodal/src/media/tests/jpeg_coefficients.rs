@@ -9,9 +9,8 @@ use super::super::*;
 /// The pixels of a 64 by 64 frame, three bytes each.
 const PIXELS: usize = 64 * 64 * 3;
 
-/// A 64 by 64 frame of three components, the first sampled twice across and
-/// down, behind the frame marker `sof`, and a first scan header that names the
-/// first `parts` of them.
+/// A 64 by 64 frame of three components, the first sampled twice across and down, behind the
+/// frame marker `sof`, and a first scan header that names the first `parts` of them.
 fn header(sof: u8, parts: u8) -> Vec<u8> {
     let mut bytes = vec![
         0xFF, 0xD8, 0xFF, sof, 0x00, 0x11, 0x08, 0x00, 0x40, 0x00, 0x40, 0x03,
@@ -56,8 +55,8 @@ fn a_jpeg_whose_first_scan_leaves_out_a_component_charges_its_coefficients() {
     assert_eq!(charged(&header(0xC0, 1)), PIXELS + (64 + 16 + 16) * 128);
 }
 
-/// An `APP0` segment of length 6 leaves the header to the decoder, whose parse
-/// takes the comment segment behind it as part of it; the walk reads no frame.
+/// An `APP0` segment of length 6 leaves the header to the decoder, whose parse takes the
+/// comment segment behind it as part of it; the walk reads no frame.
 #[test]
 fn a_jpeg_the_walk_reads_no_frame_of_charges_the_most_a_frame_of_its_size_holds() {
     let mut bytes = header(0xC0, 3);
@@ -73,11 +72,10 @@ fn a_jpeg_the_walk_reads_no_frame_of_charges_the_most_a_frame_of_its_size_holds(
     assert_eq!(charged(&bytes), PIXELS + 4 * 8 * 9 * 128);
 }
 
-/// Where the walk reads no frame, the decoder can report a frame other than
-/// the one libjpeg-turbo decodes by the segment lengths: here an 8 by 8 frame
-/// inside a comment behind an `APP0` of length 6, before the 64 by 64 frame of
-/// [`header`]. The charge reads the frame the decode reads; the planned size
-/// stays the decoder's.
+/// Where the walk reads no frame, the decoder can report a frame other than the one
+/// libjpeg-turbo decodes: here an 8 by 8 frame inside a comment behind an `APP0` of length 6,
+/// before the 64 by 64 frame of [`header`]. The charge reads the decoded frame; the planned
+/// size stays the decoder's.
 #[test]
 fn a_jpeg_charges_the_frame_its_decode_reads_where_the_decoder_reports_another() {
     let mut inner = header(0xC0, 3);
@@ -93,9 +91,8 @@ fn a_jpeg_charges_the_frame_its_decode_reads_where_the_decoder_reports_another()
     assert_eq!(charged(&bytes), PIXELS + 4 * 8 * 9 * 128);
 }
 
-/// Under a cap on the long side the charge reads the same frame: here the
-/// decoder reports an 8 by 8 frame of one component and the decode reads the
-/// 64 by 64 frame of [`header`].
+/// Under a cap on the long side the charge reads the same frame: the decoder reports an 8 by 8
+/// frame of one component, the decode reads the 64 by 64 frame of [`header`].
 #[test]
 fn a_capped_jpeg_charges_the_frame_its_decode_reads() {
     let inner = [
@@ -116,10 +113,9 @@ fn a_capped_jpeg_charges_the_frame_its_decode_reads() {
     );
 }
 
-/// Where the frame the decoder reports and the frame the decode reads differ
-/// in shape, each term of the charge reads the larger of the two: the blocks a
-/// frame is padded to follow its sides, not its pixel count. Here a 64 by 64
-/// frame and one 1 pixel wide and 4000 high, each in turn inside the comment.
+/// Where the reported frame and the decoded frame differ in shape, each term of the charge
+/// reads the larger of the two: padded blocks follow the sides, not the pixel count. Here a
+/// 64 by 64 frame and one 1 pixel wide and 4000 high, each in turn inside the comment.
 #[test]
 fn a_jpeg_charges_each_term_the_larger_of_its_two_frames() {
     let square = header(0xC0, 3);
@@ -139,11 +135,10 @@ fn a_jpeg_charges_each_term_the_larger_of_its_two_frames() {
     }
 }
 
-/// The walk reads a length behind a restart marker, where libjpeg-turbo takes
-/// the marker alone and decodes the frame inside that length: here the
-/// progressive frame of [`header`], then an 8 by 8 frame the walk reads. The
-/// charge holds the pixels of the frame the decode reads and the most a frame
-/// of its size holds.
+/// The walk reads a length behind a restart marker, where libjpeg-turbo takes the marker alone
+/// and decodes the frame inside that length: here the progressive frame of [`header`], then an
+/// 8 by 8 frame the walk reads. The charge holds the pixels of the decoded frame and the most
+/// a frame of its size holds.
 #[test]
 fn a_jpeg_charges_the_frame_its_decode_reads_where_the_walk_reads_another() {
     let mut walked = header(0xC0, 3);
@@ -163,10 +158,9 @@ fn a_jpeg_charges_the_frame_its_decode_reads_where_the_walk_reads_another() {
     assert_eq!(charged(&bytes), PIXELS + 4 * 8 * 9 * 128);
 }
 
-/// The two frames of the case above can have the same sides: here the frame
-/// the walk reads behind the restart marker is a baseline frame of 64 by 64
-/// too. The walk's count is of that frame, so the charge holds the most a
-/// frame of those sides holds.
+/// As above with equal sides: the frame the walk reads behind the restart marker is a 64 by 64
+/// baseline frame too. The walk's count is of that frame, so the charge holds the most a frame
+/// of those sides holds.
 #[test]
 fn a_jpeg_charges_the_coefficients_its_decode_reads_where_the_walk_reads_a_frame_of_its_sides() {
     let mut inner = header(0xC2, 3);
@@ -181,9 +175,8 @@ fn a_jpeg_charges_the_coefficients_its_decode_reads_where_the_walk_reads_a_frame
     assert_eq!(charged(&bytes), PIXELS + 4 * 8 * 9 * 128);
 }
 
-/// libjpeg-turbo writes a frame of four components four bytes a pixel before
-/// it narrows them, so its pixels are charged four bytes each, whether the walk
-/// reads the frame or leaves the header to the decoder.
+/// libjpeg-turbo writes a four-component frame at four bytes a pixel before it narrows it, so
+/// its pixels are charged four bytes each, whether or not the walk reads the frame.
 #[test]
 fn a_jpeg_of_four_components_charges_four_bytes_a_pixel() {
     let mut bytes = vec![
@@ -215,9 +208,8 @@ fn a_jpeg_of_four_components_charges_four_bytes_a_pixel() {
     assert_eq!(charged(&bytes), 64 * 64 * 4 + 4 * 8 * 9 * 128);
 }
 
-/// Where the walk reads no frame of a narrow image, the charge still covers
-/// every block a frame of that size is padded to: here the progressive frame
-/// of [`header`] one pixel wide and 32768 high.
+/// Where the walk reads no frame of a narrow image, the charge still covers every padded block:
+/// here the progressive frame of [`header`] one pixel wide and 32768 high.
 #[test]
 fn a_narrow_jpeg_the_walk_reads_no_frame_of_charges_its_padded_blocks() {
     let mut read = header(0xC2, 3);
@@ -237,10 +229,9 @@ fn a_narrow_jpeg_the_walk_reads_no_frame_of_charges_its_padded_blocks() {
     assert_eq!(charged(&unread), pixels + 4 * 4 * 4098 * 128);
 }
 
-/// Where the walk reads no frame of a JPEG its orientation tag turns, the
-/// charge covers the blocks of the frame as stored, which the decoder fills
-/// before the turn: here the progressive frame of [`header`] one pixel wide
-/// and 64 high, read as 64 by 1.
+/// Where the walk reads no frame of a JPEG its orientation tag turns, the charge covers the
+/// blocks of the frame as stored, which the decoder fills before the turn: here a progressive
+/// frame of [`header`] one pixel wide and 64 high, read as 64 by 1.
 #[test]
 fn a_jpeg_stored_sideways_charges_the_blocks_of_the_frame_it_stores() {
     let mut bytes = header(0xC2, 3);
@@ -270,10 +261,9 @@ fn a_jpeg_stored_sideways_charges_the_blocks_of_the_frame_it_stores() {
     assert_eq!(charged(&bytes), pixels + 4 * 4 * 9 * 128);
 }
 
-/// A segment the walk leaves to the decoder (an `APP14` body shorter than
-/// the Adobe tag, which the decoder steps over) takes the size from the walk
-/// but not the frame read behind it: its own count stands, none for a
-/// baseline frame whose first scan names every component.
+/// A segment the walk leaves to the decoder (an `APP14` body shorter than the Adobe tag, which
+/// the decoder steps over) takes the size from the walk but not the frame read behind it: its
+/// own count stands, none for a baseline frame whose first scan names every component.
 #[test]
 fn a_segment_left_to_the_decoder_keeps_the_count_of_the_frame_behind_it() {
     for (sof, coefficients) in [(0xC0, 0), (0xC2, (64 + 16 + 16) * 128)] {
@@ -299,9 +289,8 @@ fn a_decode_holds_to_its_limit_the_coefficients_the_header_read_charges() {
     assert_eq!(decode_coefficients(b"\x89PNG\r\n\x1a\n"), 0);
 }
 
-/// A progressive frame whose pixels fit the decode's allocation limit, and
-/// whose pixels and coefficients together do not, is refused at the
-/// reservation, before the frame is decoded.
+/// A progressive frame whose pixels fit the decode's allocation limit, but whose pixels and
+/// coefficients together do not, is refused at the reservation, before the frame is decoded.
 #[test]
 fn a_decode_refuses_a_frame_whose_coefficients_pass_the_limit_beside_its_pixels() {
     // 10240 by 10240: 300 MiB of pixels and as much again of coefficients

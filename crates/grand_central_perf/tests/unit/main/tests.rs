@@ -32,7 +32,7 @@ fn a_run_takes_its_lists_by_commas() {
         "2-5",
     ]);
     assert_eq!(cmd.cells, ["plain", "turn-fifo"]);
-    assert_eq!(cmd.sizes, [8, 512]);
+    assert_eq!(expand_sizes(&cmd.sizes), [8, 512]);
     assert_eq!(cmd.counts, [2000, 6000]);
     assert_eq!(cmd.counters, Counters::Off);
     assert_eq!(cmd.cores.as_deref(), Some("2-5"));
@@ -46,10 +46,12 @@ fn a_run_takes_its_lists_by_commas() {
         "2000,6000",
         "--counted-repeats",
         "1",
+        "--confirm-counted",
     ]);
     assert_eq!(counted.counters, Counters::Valgrind);
     assert_eq!(counted.counted_counts, [2000, 6000]);
     assert_eq!(counted.counted_repeats, Some(1));
+    assert!(counted.confirm_counted);
     let failing = run_of(&[
         "--fail-on",
         "allocation_calls_per_decision,valgrind_instructions_per_decision",
@@ -80,6 +82,7 @@ fn a_report_gives_a_finished_runs_code_again() {
             out: dir.path().to_path_buf(),
             gates: None,
             bars: None,
+            growth: None,
             fail_on: Vec::new(),
         };
         run_report(&cmd).unwrap()
@@ -181,4 +184,27 @@ fn a_folder_is_the_one_given_or_the_harness_own_under_the_checkout() {
         folder(Some(&PathBuf::from("/given")), repo, "head"),
         Path::new("/given")
     );
+}
+
+#[test]
+fn a_run_takes_the_full_five_size_preset() {
+    let preset = run_of(&["--sizes", "full", "--growth", "/g"]);
+    assert_eq!(expand_sizes(&preset.sizes), [8, 16, 64, 256, 512]);
+    assert_eq!(preset.growth, Some(PathBuf::from("/g")));
+    let explicit = run_of(&["--sizes", "8,16,64,256,512"]);
+    assert_eq!(expand_sizes(&explicit.sizes), [8, 16, 64, 256, 512]);
+    let line = ["grand-central-perf", "run", "--sizes", "nope"];
+    assert!(Cli::try_parse_from(line).is_err());
+    let report = [
+        "grand-central-perf",
+        "report",
+        "--out",
+        "/o",
+        "--growth",
+        "/g",
+    ];
+    let Cmd::Report(cmd) = Cli::try_parse_from(report).unwrap().command else {
+        panic!("not a report");
+    };
+    assert_eq!(cmd.growth, Some(PathBuf::from("/g")));
 }

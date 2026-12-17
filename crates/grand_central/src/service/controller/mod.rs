@@ -293,6 +293,7 @@ impl Controller {
             .lending_no_rings()
             .answering_no_refusal_blocks()
             .counting_no_worker_load()
+            .asking_no_controller()
             .stating_places_by_frames()
     }
 
@@ -867,6 +868,7 @@ impl Controller {
             Arc::clone(workers.holder().registry()),
             shared.loads.clone(),
         );
+        metrics.worker_kv(workers.holder());
         if let Some((port, tls)) = dial {
             info!(
                 controller_id = %config.controller_id,

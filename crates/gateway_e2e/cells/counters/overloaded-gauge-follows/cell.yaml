@@ -1,4 +1,4 @@
-shows: The overloaded-workers gauge follows the stated loads up and down across the threshold, and each step's requests go where it says.
+shows: The veto follows the stated loads up and down across the spec's load limit, and each step's requests go where it says.
 
 workers:
   - name: a
@@ -6,23 +6,23 @@ workers:
 
 script:
   - send: { as: none-over, count: 2 }
-  # Eight waiting requests reach the gateway's default threshold.
+  # Eight waiting requests reach the spec's load limit.
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, waiting: 8 }
   - send: { as: a-over, count: 3 }
   - state_load: { worker: b, load: { num_waiting_reqs: 9 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
+      report_read: { worker: b, waiting: 9 }
   - send: { as: both-over, count: 2 }
-  # Seven is one under the threshold: `a` leaves the overloaded set.
+  # Seven is one under the threshold: `a` leaves the set the veto skips.
   - state_load: { worker: a, load: { num_waiting_reqs: 7 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, waiting: 7 }
   - send: { as: b-over, count: 3 }
   - state_load: { worker: b, load: { num_waiting_reqs: 0 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+      report_read: { worker: b, waiting: 0 }
   - send: { as: none-again, count: 2 }
 
 expect:
@@ -32,10 +32,6 @@ expect:
   - answers: { of: b-over, status: 200, worker: { a: 3 } }
   - answers: { of: none-again, status: 200, worker: { a: 1, b: 1 } }
   - received: { a: 6, b: 6 }
-  - metric:
-      name: smg_workers_overloaded
-      labels: { model: mock-model }
-      is: 0
   # The two both-over requests alone fell back.
   - metric:
       name: smg_worker_overload_fallback_total

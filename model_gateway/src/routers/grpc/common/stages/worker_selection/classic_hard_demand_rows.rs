@@ -512,11 +512,12 @@ impl Bed {
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
         if placer == Placer::Engine {
             // The document the row's settings mean, validated by the
-            // function the gateway's start validates its own with.
+            // function the gateway's start validates its own with. A row
+            // states overload by each worker's flag, under no load limit.
             let settings = RouterConfig {
                 policy: PolicyConfig::RoundRobin,
                 worker_overload_shed: row.shed,
-                ..RouterConfig::default()
+                ..RouterConfig::default().unreported()
             };
             let document = settings
                 .policy_document()

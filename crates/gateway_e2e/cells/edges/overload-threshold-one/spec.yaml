@@ -1,6 +1,12 @@
 # Requests go to two workers in turn, among the workers the filter
-# `not-overloaded` keeps: those under the gateway's overload thresholds.
+# `not-overloaded` keeps: those under the least load limit, one waiting
+# request. A worker at the limit is overloaded.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 1, reopen_at_percent: 100, metrics: [{ name: load.queued }] }
 profiles:
   default:
     filter: [healthy, not-overloaded]
@@ -8,3 +14,4 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: default
+    admission: worker_load

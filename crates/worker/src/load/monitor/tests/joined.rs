@@ -215,6 +215,7 @@ async fn tick(monitor: &Arc<WorkerMonitor>, group: &WorkerGroupKey, open: &mut O
 
 fn assert_pushed(report: &WorkerLoadResponse) {
     assert_eq!(report.version, "pushed");
+    assert_eq!(report.source, LoadReportSource::Events);
     assert!(chrono::DateTime::parse_from_rfc3339(&report.timestamp).is_ok());
 }
 
@@ -298,7 +299,9 @@ async fn a_short_poll_keeps_newer_pushes_even_when_no_polled_rank_fits() {
             assert_eq!(rows(sample.load), expected);
             assert_eq!(sample.load.dp_rank_count, if listed { 65 } else { 64 });
             assert_eq!(sample.sampled_at, now - PUSHED_ONE_WAY_MARGIN);
-            if !listed {
+            if listed {
+                assert_eq!(sample.load.source, LoadReportSource::Poll);
+            } else {
                 assert_pushed(sample.load);
             }
             assert!(worker.is_overloaded());
@@ -374,7 +377,7 @@ async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() 
         (true, &partial, now, polled.clone()),
         (true, &short, before, answered.clone()),
         (true, &short, now, answered.clone()),
-        (true, &empty, before, rank_one.clone()),
+        (true, &empty, before, None),
         (true, &empty, now, rank_one.clone()),
         (true, &full, before, Some(vec![(1, 0)])),
         (true, &full, now, Some(vec![(1, 0)])),
@@ -520,9 +523,50 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
                 assert_eq!(polled, u64::from(*reading), "{case}");
             } else {
                 assert_eq!(worker.is_overloaded(), *vetoed, "{case}");
+                let snapshot = monitor.load_snapshot();
+                let report = snapshot.get(worker.url());
+                let listed = !answer.loads.is_empty();
+                assert_eq!(
+                    report.is_some(),
+                    listed,
+                    "{case}: a poll of no rank withdraws"
+                );
+                let queued: i32 = report.map_or(0, |report| {
+                    report
+                        .current_ranks()
+                        .map(|rank| rank.num_waiting_reqs)
+                        .sum()
+                });
+                assert!(*vetoed || queued < 8, "{case}: the omitted push counts");
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unflushed_push_omitted_by_a_partial_poll_carries_its_exclusion() {
+    let now = time::Instant::now().into_std();
+    let before = now - Duration::from_millis(1);
+    let (registry, monitor) = build_monitor();
+    let worker = overload_worker("http://w:1");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    for idle in 0..2 {
+        monitor.apply_pushed_load(&worker, idle, &pushed(0), before - Duration::from_millis(1));
+    }
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&worker, 1, &PushedRecord::requests(0, 8), before);
+    let mut partial = answer_of(0, 0);
+    partial.dp_rank_count = 2;
+    let members = std::slice::from_ref(&worker);
+    finish_poll(&monitor, open_poll(&monitor, members, now, Some(partial))).await;
+    let snapshot = monitor.load_snapshot();
+    let report = snapshot.get(worker.url()).expect("published");
+    let marks: Vec<_> = report
+        .loads
+        .iter()
+        .map(|row| (row.dp_rank, row.num_waiting_reqs, row.verdict_excluded))
+        .collect();
+    assert_eq!(marks, [(0, 0, false), (1, 8, true)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1078,5 +1122,44 @@ async fn a_poll_from_a_stopped_run_cannot_publish_before_or_after_restart() {
             }
             monitor.stop().await;
         }
+    }
+}
+
+/// Whether `worker` comes to hold no record (`None`) or a sample that is a
+/// starting record or not (`Some`), within a minute.
+async fn comes_to(loads: &mut LoadReceiver, worker: &Arc<dyn Worker>, held: Option<bool>) -> bool {
+    let holds = |loads: &Arc<LoadSnapshot>| loads.sample_for(worker).map(|s| s.starting) == held;
+    let changed = loads.wait_for(holds);
+    matches!(
+        time::timeout(Duration::from_secs(60), changed).await,
+        Ok(Ok(_))
+    )
+}
+
+/// A worker that turns `Ready` holding no record, after failed first
+/// probes or a leave that evicted its record, starts idle.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_turns_ready_holding_no_record_starts_idle() {
+    for left in [WorkerStatus::Failed, WorkerStatus::NotReady] {
+        let (registry, monitor) = build_monitor();
+        let address = RefusedAddress::reserve();
+        let worker = ready_worker(&address.http_url(), "m");
+        if left == WorkerStatus::Failed {
+            worker.set_status(WorkerStatus::Pending);
+        }
+        let id = registry.register(Arc::clone(&worker)).expect("registered");
+        monitor.start_event_loop();
+        let mut loads = monitor.subscribe();
+        registry.transition_status(&id, left);
+        assert!(
+            comes_to(&mut loads, &worker, None).await,
+            "{left:?}: a record kept"
+        );
+        registry.transition_status(&id, WorkerStatus::Ready);
+        assert!(
+            comes_to(&mut loads, &worker, Some(true)).await,
+            "{left:?}: no starting record"
+        );
+        monitor.stop().await;
     }
 }
