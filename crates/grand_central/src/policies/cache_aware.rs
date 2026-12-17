@@ -784,11 +784,17 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let mut ceilings = 0u32;
         // Without a queue veto, prefix price or proportional scores, the
         // same local count limit applies to holders and non-holders.
-        if best > 0 && queue.balanced() && held == 0.0 && !self.proportional {
-            let spill = self.gates.spill(avg, 0.0);
-            let limit = spill.rel.max(spill.abs);
-            for (o, &i) in out.iter_mut().zip(kept) {
-                let local = facts.in_flight(&candidates[i as usize]) as f32;
+        let common_limit = (best > 0 && queue.balanced() && held == 0.0 && !self.proportional)
+            .then(|| {
+                let spill = self.gates.spill(avg, 0.0);
+                spill.rel.max(spill.abs)
+            });
+        let priced = self.priced(facts);
+        for (o, &i) in out.iter_mut().zip(kept) {
+            let c = &candidates[i as usize];
+            let in_flight = facts.in_flight(c);
+            let local = in_flight as f32;
+            if let Some(limit) = common_limit {
                 *o = if local > limit {
                     0.0
                 } else if o.to_bits() == best {
@@ -797,14 +803,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 } else {
                     0.5
                 };
+                continue;
             }
-            return (TieBand(0.0), ceilings);
-        }
-        let priced = self.priced(facts);
-        for (o, &i) in out.iter_mut().zip(kept) {
-            let c = &candidates[i as usize];
-            let in_flight = facts.in_flight(c);
-            let local = in_flight as f32;
             // Where the deepest match is above zero, the pass above wrote
             // this row's match into its slot.
             let matched = if best > 0 { o.to_bits() } else { 0 };

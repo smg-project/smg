@@ -88,6 +88,26 @@ fn a_holder_over_the_spill_gate_yields_to_the_rows_under_it() {
 }
 
 #[test]
+fn a_local_spill_does_not_mask_a_holders_backend_queue() {
+    let stage = affinity(None).with_backend_queue(true);
+    // The third row exceeds the local limit, so the scoring pass runs in both cases.
+    let mut pool = [candidate(0, 0, 8), candidate(1, 0, 0), candidate(2, 40, 0)];
+    pool[0].0.load = Some(LoadRow {
+        queue_complete: true,
+        queued: 1,
+        waiting_uncached_tokens: DEFAULT_MEAN_PREFILL_TOKENS + 1,
+        ..LoadRow::default()
+    });
+    assert_eq!(scores(&stage, &facts(16), &pool), vec![1.0, 0.5, 0.0]);
+
+    pool[1].0.load = Some(LoadRow {
+        queue_complete: true,
+        ..LoadRow::default()
+    });
+    assert_eq!(scores(&stage, &facts(16), &pool), vec![0.0, 0.5, 0.0]);
+}
+
+#[test]
 fn a_priced_prefix_keeps_its_holder_through_a_skew_the_swing_would_spill() {
     // Mean 10: the swing margin is 7 and the holder at 20 is over it. A
     // prefix of 8 blocks of 16 tokens priced at 8 tokens a request is
