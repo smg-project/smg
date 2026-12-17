@@ -57,8 +57,8 @@ use crate::{
     },
     load::signals::SignalCells,
     policies::{
-        consistent_hashing::LentRing, prefix_hash::HeadRule, random::Random,
-        round_robin::RoundRobin,
+        cache_aware::DEFAULT_THRESHOLD, consistent_hashing::LentRing, prefix_hash::HeadRule,
+        random::Random, round_robin::RoundRobin,
     },
     stages::{
         filters::RowTests,
@@ -747,6 +747,10 @@ pub trait Scorer: Lifecycle + Debug {
     /// host that names a pool's warming rows enters
     /// ([`WarmUpRule::list_warming_rows`]). No other stage holds one.
     fn warm_up_rule(&self) -> Option<WarmUpRule> {
+        None
+    }
+
+    fn match_threshold(&self) -> Option<f32> {
         None
     }
 }
@@ -1463,6 +1467,11 @@ impl Profile {
             None => Held::Called,
         };
         let needs = self.needs();
+        let threshold = self
+            .scorers
+            .iter()
+            .find_map(|stage| stage.scorer.match_threshold())
+            .unwrap_or(DEFAULT_THRESHOLD);
         NamedBy {
             cap,
             rule,
@@ -1472,6 +1481,7 @@ impl Profile {
             // The validator says a profile's accounting time behind the
             // build ([`Engine::accounts_within`]): no stage is asked it.
             accounting: 0,
+            threshold,
             held,
         }
     }
@@ -7360,6 +7370,7 @@ pub(crate) struct NamedBy {
     /// index holds a block, while a placement is inside the time
     /// (`Engine::accounting_for`).
     pub(crate) accounting: u32,
+    pub(crate) threshold: f32,
     /// The test a naming that fills its cap is held to: the profile's
     /// filters, asked of a row ahead of its naming.
     held: Held,
@@ -12877,6 +12888,26 @@ impl Engine {
     pub(crate) fn profile_reads_affinity(&self, model: &str, phase: Phase) -> bool {
         self.holders(model, phase)
             .is_some_and(|(_, index, _)| self.profile_needs[usize::from(index)].affinity)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn profile_affinity_mask(&self) -> u64 {
+        if self.profile_needs.iter().all(|n| n.affinity) {
+            return u64::MAX;
+        }
+        self.profile_needs
+            .iter()
+            .enumerate()
+            .take(64)
+            .fold(0u64, |m, (i, n)| m | (u64::from(n.affinity) << i))
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn profile_threshold_for(&self, model: &str, phase: Phase) -> f32 {
+        self.holders(model, phase)
+            .map_or(DEFAULT_THRESHOLD, |(_, i, _)| {
+                self.named_by[usize::from(i)].threshold
+            })
     }
 
     /// Whether `facts`' prefill side looks up holders, by the profile that decides it.

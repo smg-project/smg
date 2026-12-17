@@ -30,6 +30,7 @@ pub(crate) mod prefix_pass;
 pub(crate) mod prompt_hashes;
 #[cfg(feature = "in-process")]
 pub(crate) mod records;
+pub(crate) mod selection;
 pub(crate) mod sticky_sessions;
 pub(crate) mod view;
 pub(crate) mod warm_up;
@@ -108,6 +109,9 @@ pub use in_process::{
 pub use prompt_hashes::{HashSeeds, PromptHashes};
 #[cfg(feature = "in-process")]
 pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords};
+#[cfg(feature = "in-process")]
+pub use selection::take_selection;
+pub use selection::{CacheAwareBranch, SelectionClass, SelectionOutcome};
 pub use sticky_sessions::{
     DecodeVerdict, SessionExpiry, SessionPins, SessionRule, SessionSides, SessionTable,
     SessionVerdict,

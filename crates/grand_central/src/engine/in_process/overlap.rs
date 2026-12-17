@@ -67,6 +67,7 @@ use crate::{
         framework::{undecided, NamedBy},
         lease_events,
         prompt_hashes::PromptHashes,
+        selection::{state_miss_inline, state_named_slow, TableMeta},
         view::{
             blocks_within, units_within, AffinityFacts, AffinityHolder, AffinityRows, Cap,
             HashKind, Phase, RequestFacts, Session, TreeMatch, WorkerId,
@@ -1088,6 +1089,7 @@ struct Table {
     /// The spec's block size, in tokens: what a tree's match is counted by
     /// for a request its host counted with none ([`Self::blocks_of`]).
     block: u32,
+    selection: TableMeta,
     /// Rows by address, for a worker a tree or a placement map names;
     /// empty where the host lends neither.
     by_address: RowsByAddress,
@@ -1252,6 +1254,7 @@ impl Table {
             sent_text: None,
             placed: None,
             block: spec.block_size(),
+            selection: TableMeta::EMPTY,
             by_address: RowsByAddress::default(),
             by_id: RowsById::default(),
             warming: Box::default(),
@@ -1460,6 +1463,15 @@ impl Table {
         table.hashes = table.names_by_hashes();
         // Left to the draw only where a second read has an index to ask.
         table.draw_asks_looked = table.draw_asks && table.lookup && table.index.is_some();
+        table.selection = TableMeta::new(
+            by.map_or_else(
+                || engine.profile_threshold_for(model, phase),
+                |b| b.threshold,
+            ),
+            engine.profile_affinity_mask(),
+            table.record.is_none(),
+            table.holds && !table.tree_alone,
+        );
         table
     }
 
@@ -4187,7 +4199,7 @@ impl Table {
                 let test = kept.test();
                 decision = self.asked_again(tested, facts, places, buffers, test, &mut capped);
             } else {
-                self.state_named(&mut decision, named, facts);
+                self.state_named(&mut decision, named, facts, false);
             }
         } else {
             // A naming under its cap says nothing of it (`false`): its caller
@@ -4203,7 +4215,7 @@ impl Table {
                 },
                 false,
             );
-            self.state_named(&mut decision, named, facts);
+            self.state_named(&mut decision, named, facts, !full && read.is_none());
         }
         let (Some(read), Some(record)) = (read, self.record.as_ref()) else {
             return decision;
@@ -4262,7 +4274,7 @@ impl Table {
             decision.asks_again().is_none(),
             "a decision that is asked again is made"
         );
-        self.state_named(&mut decision, named, facts);
+        self.state_named(&mut decision, named, facts, false);
         decision
     }
 
@@ -4337,15 +4349,36 @@ impl Table {
     /// ([`Self::name_sent`]).
     // Each path decides and states in its own place: returned from a function
     // that also decided, a decision over the table's own rows cost a copy.
+    #[inline(never)]
     fn state_named(
         &self,
         decision: &mut Decision,
         named: AffinityRows<'_>,
         facts: &RequestFacts<'_>,
+        every_holder: bool,
     ) {
-        if self.states {
-            state(decision, Feed::Named(named), facts, self.block);
+        if !self.states {
+            return;
         }
+        if named.holders.is_empty() && named.tree.is_none() {
+            state_miss_inline(decision, facts, self.block, self.selection);
+            return;
+        }
+        self.state_named_cold(decision, named, facts, every_holder);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn state_named_cold(
+        &self,
+        decision: &mut Decision,
+        named: AffinityRows<'_>,
+        facts: &RequestFacts<'_>,
+        every_holder: bool,
+    ) {
+        let index_only = self.holds && !self.tree_alone && (self.decides || self.reader.timed());
+        let flags = u8::from(every_holder && self.index_alone()) | (u8::from(index_only) << 1);
+        state_named_slow(decision, named, facts, self.block, self.selection, flags);
     }
 
     /// How many of the request's blocks a token tree's match of `tokens`
@@ -4420,7 +4453,7 @@ impl Table {
             let tree = Some(tree);
             // Kept in the keeper's room where one is lent, else in `decided`.
             let decision = hand.keep(&mut decided, || decide_over(buffers, holders, tree, blocks));
-            self.state_named(decision, self.named_with(buffers, tree), facts);
+            self.state_named(decision, self.named_with(buffers, tree), facts, false);
             sent_address(workers, decision, &sends_to)
         });
         if hand.took() {
@@ -4431,7 +4464,7 @@ impl Table {
         // named and nothing written: the pick states a miss.
         decided.unwrap_or_else(|| {
             let mut decision = decide_over(buffers, &[], None, 0);
-            self.state_named(&mut decision, self.named_with(buffers, None), facts);
+            self.state_named(&mut decision, self.named_with(buffers, None), facts, false);
             decision
         })
     }
