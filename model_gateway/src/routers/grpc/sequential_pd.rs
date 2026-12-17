@@ -176,8 +176,9 @@ impl DecodeBound {
 /// The worker whose prefill of the prompt precedes a sequential decode side's first token; it sizes
 /// the bound. The prefill worker when decode pulls its prompt KV from it (`handed_off` and
 /// `relay_kv_params`; `handed_off` alone is not enough: legacy Mooncake hands off a fan-out in name
-/// only), else the decode worker, which recomputes the prompt. Its prefill rate is never measured
-/// under PD (decode sides book no prefill): the bound follows the cold rate, empty backlog.
+/// only), else the decode worker, which recomputes the prompt. The decode worker's prefill rate is
+/// never measured under PD (decode sides book no prefill), so that bound follows the cold rate
+/// with an empty backlog, the conservative side.
 fn worker_prefilling_before_decode(
     workers: &WorkerSelection,
     handed_off: bool,
@@ -192,10 +193,11 @@ fn worker_prefilling_before_decode(
 
 /// The verdict on a decode side that produced nothing within its first-token bound, in `phase`
 /// (`dispatch`: no stream returned; `first_response`: the stream yielded nothing): one WARN, a
-/// worker-error count of class timeout, and the failure's status. The prefill's silence bound no
-/// longer covers the request, and nothing else bounds the wait below the request's timeout (health
-/// probes keep passing while the handoff waits on a stalled prefill engine); the retry layer may
-/// take it to another decode worker.
+/// worker-error count of class timeout, and the failure's status. The prefill side has answered,
+/// so its silence bound no longer covers the request, and nothing else bounds the wait below the
+/// request's timeout: health probes keep passing while the handoff waits on a prefill engine that
+/// stalled right after answering, and the admission gate only gated the dispatch. The retry layer
+/// may take the request to another decode worker.
 fn decode_side_silent(
     worker: &Arc<dyn Worker>,
     connection: &'static str,
@@ -354,8 +356,9 @@ fn sequential_decode_answer(
     )
 }
 
-/// Like [`sequential_decode_failure`], for a prefill side: the breaker sample, the worker-error
-/// counter (the silence verdict counted itself) and the client response.
+/// The attempt's answer for a prefill side that failed to start or fell silent on the sequential
+/// path: the breaker sample, the worker-error counter (the silence verdict counted itself) and the
+/// client response.
 fn sequential_prefill_failure(
     e: &tonic::Status,
     workers: &WorkerSelection,
@@ -393,9 +396,9 @@ enum SequentialPdDecodeForm {
     /// cache_salt servicer-side), so the engine sees pure text and never uses its zero-budget
     /// encoder cache.
     TextPlusHashes,
-    /// Language-model-only decode worker: references ride the side until prefill answers; its
-    /// identity then replaces them and the side is stripped to text and hashes. No usable identity
-    /// fails.
+    /// Language-model-only decode worker, media references forwarded: the references go to the
+    /// prefill side alone; once it answers, its identity fills the decode side, stripped to text
+    /// and hashes. No usable identity fails the request.
     RefsThenIdentity,
 }
 
@@ -403,8 +406,9 @@ enum SequentialPdDecodeForm {
 /// (selection keeps such requests off such workers while the model pairs a vision-capable decode
 /// worker (`decode_needs_vision`), so a refusal means none is paired). Grid tensors the model's
 /// language model does not read (`language_model_reads_grids` false) feed only the vision tower, on
-/// the side that encodes the media, so the stripped side serves them. Media references also need
-/// `identity_solicited` (asked only of such a request): the identity is what the side is made of.
+/// the side that encodes the media, so the stripped side serves the request. Media references also
+/// need `identity_solicited` (asked only of such a request): the identity is what the side is made
+/// of.
 // Always inlined: it is on every sequential request's path, and out of line a request read 32 more
 // instructions.
 #[inline(always)]
@@ -526,7 +530,7 @@ pub(crate) struct SequentialPlan {
     mooncake_transfer_id: Option<String>,
     decode_form: SequentialPdDecodeForm,
     /// A stripped multimodal side has no local-recompute fallback: its image KV exists only on the
-    /// prefill worker. Text requests strip to a no-op and keep it, so only mm ones are checked.
+    /// prefill worker. Text requests strip to a no-op and keep it: only mm requests check handoff.
     stripped_mm_decode: bool,
     /// The request streams: its decode side owes a first token within a bound.
     streaming: bool,
