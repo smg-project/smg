@@ -66,8 +66,9 @@ impl RuntimeType {
     /// output ([`EncodeHandoff::Push`]) is held; a decode of any other runtime takes such a
     /// request, whatever its label says.
     ///
-    /// Read from [`encode_handoff`], so this rule follows that row. A decode that states no
-    /// runtime is held to no label by this rule; what a host says of it is the host's own word.
+    /// Read from this runtime's row of [`encode_handoff`], so this rule follows that row. A
+    /// decode that states no runtime is held to no label by this rule; what a host says of it is
+    /// the host's own word.
     pub const fn decode_held_to_vision(self) -> bool {
         matches!(encode_handoff(self), Some(EncodeHandoff::Push))
     }
@@ -151,7 +152,7 @@ mod tests {
     }
 
     /// Only the runtime whose encoders push is held to its vision label. Each answer is pinned
-    /// by name, so a changed row of `encode_handoff` fails here.
+    /// by name, so a row of `encode_handoff` that moves into or out of `Push` fails here.
     #[test]
     fn one_runtimes_decode_is_held_to_its_vision_label() {
         use RuntimeType::{External, Generic, Mlx, Sglang, TokenSpeed, Trtllm, Unspecified, Vllm};
@@ -171,7 +172,7 @@ mod tests {
     }
 
     /// The transfer label is read as written, a role label names its role or both, and an empty
-    /// connector names none. Rows spell labels and roles as words, which holds the constants.
+    /// connector names none. Rows spell labels and roles as words, which pins the constants.
     #[test]
     fn a_worker_states_a_role_by_its_three_labels() {
         let rows = [

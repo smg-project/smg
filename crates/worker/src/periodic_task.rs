@@ -193,7 +193,7 @@ mod tests {
         thread::sleep(Duration::from_millis(2500));
         let wake_ups = switches() - before;
 
-        // Two or three interval wake-ups in 2.5 s.
+        // Two or three interval wake-ups in 2.5 s; a 100 ms poll would make about 25.
         assert!(
             wake_ups <= 6,
             "the task thread woke {wake_ups} times in 2.5 s"
