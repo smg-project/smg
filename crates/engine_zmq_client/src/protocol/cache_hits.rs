@@ -58,27 +58,31 @@ impl CacheHitSource {
     }
 
     /// The source an engine's name stands for. A name this client does not
-    /// know counts as [`Self::ExternalUnspecified`], logged once per process,
-    /// naming it: a tier a newer engine adds is seen, not just folded.
+    /// know counts as [`Self::ExternalUnspecified`], logged ([`unplaced`]).
     fn from_label(label: &str) -> Self {
-        static UNKNOWN_LOGGED: AtomicBool = AtomicBool::new(false);
-        match label {
-            "device" => Self::Device,
-            "host" => Self::Host,
-            "p2p" => Self::P2p,
-            "disk" => Self::Disk,
-            "external_unspecified" => Self::ExternalUnspecified,
-            unknown => {
-                if !UNKNOWN_LOGGED.swap(true, Ordering::Relaxed) {
-                    warn!(
-                        tier = unknown,
-                        "the engine named a cache tier this servicer does not know: \
-                         its cached prompt tokens count as external_unspecified"
-                    );
-                }
+        Self::ALL
+            .into_iter()
+            .find(|source| source.label() == label)
+            .unwrap_or_else(|| {
+                unplaced(format_args!("the tier {label:?}"));
                 Self::ExternalUnspecified
-            }
-        }
+            })
+    }
+}
+
+/// Logs cached prompt tokens an engine reported in a form this client cannot
+/// place, which count as `external_unspecified`: a tier name it does not
+/// know, a split key that is no name, or a split that is neither a map nor
+/// nil. (The local record's split is not counted at all; vLLM sends it
+/// empty.) Only the first such report is logged, once per process, so a
+/// newer engine's change is seen, not just folded, without a line per step.
+fn unplaced(what: std::fmt::Arguments<'_>) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        warn!(
+            "the engine reported cached prompt tokens under {what}, which this client \
+             does not know: they count as external_unspecified"
+        );
     }
 }
 
@@ -231,12 +235,14 @@ impl Serialize for CacheHits {
 /// A cache record or one of its values, whatever its shape, read for its
 /// place ([`Place`]): the record (a map), a count, a tier's name (a key of the
 /// split), the split (`hits_by_source`, a map from tier names to counts, read
-/// straight into the counts: no key is kept), or anything else, skipped whole.
+/// straight into the counts: no key is kept), nil, or anything else, skipped
+/// whole.
 enum Field {
     Record(WireCacheStats),
     Count(u64),
     Tier(CacheHitSource),
     Split(CacheHits),
+    Nil,
     Other,
 }
 
@@ -260,11 +266,17 @@ impl Field {
     }
 
     /// `hits_by_source`: the split, or none, so the record's hits count as
-    /// `external_unspecified`, as an engine's before the split do.
+    /// `external_unspecified`, as an engine's before the split do. A split
+    /// that is neither a map nor nil is logged ([`unplaced`]): an engine from
+    /// 0.32 on always sends a map, and one before leaves the key out.
     fn split<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<CacheHits>, D::Error> {
         Ok(match Place::Split.deserialize(deserializer)? {
             Self::Split(hits) => Some(hits),
-            _ => None,
+            Self::Nil => None,
+            _ => {
+                unplaced(format_args!("a hits_by_source that is no map"));
+                None
+            }
         })
     }
 }
@@ -332,7 +344,10 @@ impl<'de> Visitor<'de> for Place {
             if let Field::Count(tokens) = tokens {
                 let tier = match tier {
                     Field::Tier(tier) => tier,
-                    _ => CacheHitSource::ExternalUnspecified,
+                    _ => {
+                        unplaced(format_args!("a split key that is no tier name"));
+                        CacheHitSource::ExternalUnspecified
+                    }
                 };
                 hits.add(tier, tokens);
             }
@@ -361,7 +376,7 @@ impl<'de> Visitor<'de> for Place {
     }
 
     fn visit_unit<E: Error>(self) -> Result<Field, E> {
-        Ok(Field::Other)
+        Ok(Field::Nil)
     }
 }
 

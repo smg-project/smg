@@ -491,12 +491,13 @@ async fn scheduler_stats_surface_as_load_signal() {
     assert_eq!(load.num_waiting, 5);
 }
 
-/// A load report and a transfer sample are kept under the index of an
-/// engine the client holds, never under an index no engine holds.
+/// A load report, a transfer sample and cache hits are kept under the index
+/// of an engine the client holds, never under an index no engine holds.
 #[tokio::test]
 async fn a_report_under_an_index_no_engine_holds_is_not_kept() {
     let (client, mut engine, _ns) = connect().await;
     client.keep_kv_transfer();
+    client.keep_cache_hits();
     let mut stream = client
         .submit(EngineCoreRequest {
             request_id: "r".into(),
@@ -514,6 +515,9 @@ async fn a_report_under_an_index_no_engine_holds_is_not_kept() {
         }),
         kv_transfer: Some(Box::new(
             KvTransferStats::default().with_samples("transfer_duration", vec![0.1]),
+        )),
+        cache_hits: Some(Box::new(
+            CacheHits::default().with(CacheHitSource::Device, running),
         )),
         ..Default::default()
     };
@@ -549,6 +553,10 @@ async fn a_report_under_an_index_no_engine_holds_is_not_kept() {
         .map(|(engine_index, _)| engine_index)
         .collect();
     assert_eq!(taken, [0]);
+    assert_eq!(
+        client.take_cache_hits(),
+        [(0, CacheHits::default().with(CacheHitSource::Device, 3))]
+    );
 }
 
 /// A load reader that handed the client a signal is told of every write it
