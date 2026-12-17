@@ -1586,17 +1586,18 @@ mod tests {
         }
     }
 
-    /// How [`render_messages`] says it ended the prompt for `messages`,
-    /// checked against the marked render it comes with: the assistant header
+    /// [`render_messages`]'s marked render of `messages` and how it says it
+    /// ended the prompt, checked against each other: the assistant header
     /// ends the render where the ending says so (the action task's token
     /// after it for an action task), the final message's text where it says
-    /// the message is left open, that message's task token where it says a
-    /// task's token, and no header where it says nothing.
+    /// the message is left open (which an empty message's text cannot show:
+    /// the test pins those endings exactly), that message's task token where
+    /// it says a task's token, and no header where it says nothing.
     fn rendered_ending(
         messages: &[Value],
         thinking_mode: ThinkingMode,
         add_generation_prompt: bool,
-    ) -> Ending {
+    ) -> (String, Ending) {
         let (marked, ending) = render_messages(
             messages.to_vec(),
             None,
@@ -1619,7 +1620,7 @@ mod tests {
             Ending::Nothing => !ends_with_generation_header(&marked),
         };
         assert!(agrees, "{ending:?} for {marked:?}");
-        ending
+        (marked, ending)
     }
 
     /// [`render_messages`] reports the ending it wrote: the assistant header
@@ -1629,11 +1630,11 @@ mod tests {
     /// assistant message left open under `wo_eos`, as the wrapper sets it for
     /// `continue_final_message` and as a message carries it itself (here
     /// under a key spelled with marks, read as the encoder reads it), an
-    /// empty one included, whose render ends on its own header; a task's
-    /// token after a message that names a task, the action task's behind the
-    /// header, whatever `wo_eos` says; a task output left open under
-    /// `wo_eos`, else closed with nothing after it; and nothing after a
-    /// latest reminder.
+    /// empty one included, whose render ends exactly where the message
+    /// opens; a task's token after a message that names a task, the action
+    /// task's behind the header, whatever `wo_eos` says; a task output left
+    /// open under `wo_eos`, else closed with nothing after it; and nothing
+    /// after a latest reminder.
     #[test]
     fn render_messages_reports_the_ending_it_wrote() {
         use Ending::{AssistantHeader, LeftOpen, Nothing, TaskToken};
@@ -1661,8 +1662,6 @@ mod tests {
             (vec![user("q"), continued("Sure,")], true, LeftOpen),
             (vec![user("q"), continued("Sure,")], false, LeftOpen),
             (vec![user("q"), open_under_marks], true, LeftOpen),
-            (vec![user("q"), continued("")], true, LeftOpen),
-            (vec![system("S"), continued("")], true, LeftOpen),
             (vec![task("q", "query")], true, TaskToken),
             (vec![task("q", "query")], false, TaskToken),
             (vec![user("q"), open_naming("query")], true, TaskToken),
@@ -1673,17 +1672,49 @@ mod tests {
                 AssistantHeader,
             ),
             (vec![task("q", "action"), continued("out")], true, LeftOpen),
-            (vec![task("q", "query"), continued("")], true, LeftOpen),
             (vec![task("q", "query"), assistant("out")], true, Nothing),
             (vec![user("q"), reminder], true, Nothing),
         ] {
             for thinking_mode in [ThinkingMode::Thinking, ThinkingMode::Chat] {
+                let (_, ending) = rendered_ending(&messages, thinking_mode, add_generation_prompt);
                 assert_eq!(
-                    rendered_ending(&messages, thinking_mode, add_generation_prompt),
-                    expected,
+                    ending, expected,
                     "{messages:?}, {thinking_mode:?}, add_generation_prompt \
                      {add_generation_prompt}"
                 );
+            }
+        }
+        // An empty continuation leaves no text of its own at the end of the
+        // render, so the render's exact ending is pinned, marks included: the
+        // assistant header that opens the message (the user turn's transition
+        // writes it, or the message itself after a system message that opens
+        // the conversation) with the think token of the mode, which the empty
+        // reasoning's think-end token follows in thinking mode; or the query
+        // task's token that opens a task output.
+        let thinking_header = format!("{ASSISTANT}{THINKING_START}{THINKING_END}");
+        let chat_header = format!("{ASSISTANT}{THINKING_END}");
+        let query = task_sp_token("query").unwrap();
+        for (messages, thinking, chat) in [
+            (
+                vec![user("q"), continued("")],
+                thinking_header.as_str(),
+                chat_header.as_str(),
+            ),
+            (
+                vec![system("S"), continued("")],
+                thinking_header.as_str(),
+                chat_header.as_str(),
+            ),
+            (vec![task("q", "query"), continued("")], query, query),
+        ] {
+            for (thinking_mode, suffix) in [
+                (ThinkingMode::Thinking, thinking),
+                (ThinkingMode::Chat, chat),
+            ] {
+                let (marked, ending) = rendered_ending(&messages, thinking_mode, true);
+                let case = format!("{messages:?}, {thinking_mode:?}: {marked:?}");
+                assert_eq!(ending, LeftOpen, "{case}");
+                assert!(marked.ends_with(suffix), "{case}");
             }
         }
     }
