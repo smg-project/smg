@@ -80,6 +80,26 @@ fn a_gateway_that_is_let_go_ends_the_sends_of_its_dispatched_leases() {
     assert_eq!(swept(store), (vec![0.0], 0), "and both sends the line");
 }
 
+/// A load limit books the request until its dispatch, so the counts take no single at its issue.
+#[test]
+fn a_single_under_a_load_limit_is_counted_at_its_dispatch_and_not_at_its_issue() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let filed = filed(&bed, 1, 1).expect("the store files the lease");
+    let lease = filed.expect("a pick");
+    let record = store.get(GATEWAY, lease.id).expect("the lease is on file");
+    assert!(
+        !record.picked.issue_counted(),
+        "the record says no issue was counted"
+    );
+    assert_eq!(booked_on(store), (vec![1.0], 1), "booked, and not sent");
+
+    let frame = a_dispatched(lease.id.0);
+    lifecycle::dispatched(store, &hand, &frame, Instant::now()).expect("the frame reads");
+    assert_eq!(swept(store), (vec![1.0], 0), "sent at its dispatch");
+}
+
 #[test]
 fn a_release_ends_a_send_only_behind_its_dispatch() {
     let bed = two_sends_per_worker();

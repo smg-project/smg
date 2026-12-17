@@ -77,8 +77,11 @@ pub(crate) struct SentSettings {
 /// # Invariants
 /// - A send enters at its dispatch, but a pair's decode where its side's issue is told (with its
 ///   prefill at the pair's first decision, or at its decode call): pairs decided meanwhile read it.
+/// - A controller's single enters where its issue is told too, under a document whose admission
+///   states no load limit: requests decided ahead of its dispatch's word read it.
 /// - A decode that stood chosen, or was sent to another target than its pick's first, enters at its
-///   dispatch; one issued and never sent counts until its row's next report or the time limit.
+///   dispatch; one issued and never sent counts until its row's next report or the time limit. So
+///   does such a single.
 /// - A report sampled at least the report delay after a send ends it, as do the time limit and the
 ///   row's removal; a report or the time limit ends a send only at a read.
 /// - Past 8,192 entries a row keeps its newest sends an entry each and folds the older into one or

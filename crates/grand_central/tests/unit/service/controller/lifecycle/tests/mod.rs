@@ -1505,6 +1505,43 @@ fn a_pair_filed_again_counts_its_decode_at_the_issue_told_again() {
     );
 }
 
+/// A single whose record says its issue was counted is counted at the dispatch that files it again
+/// behind its deadline: the count of that first issue may have ended by then.
+#[test]
+fn a_single_filed_again_is_counted_at_the_dispatch_that_filed_it_whatever_its_issue_counted() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    tells(&store, &objects);
+    let t0 = Instant::now();
+    let served = ready(
+        &store,
+        &objects,
+        "a",
+        COUNTED,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let count = counting(&store, 1);
+    let mut record = lease(A, 1, t0);
+    record.lease.generation = 1;
+    record.target = served;
+    record.picked = PickRecord::default().counting_issue(true);
+    store.issue(record).expect("a lease");
+    let end = t0 + Duration::from_secs(6);
+    MemoryStore::expire(&store, end);
+    let late = end + Duration::from_secs(30);
+    dispatched(&store, &Hand::new(A), &a_dispatched(1), late).expect("the frame reads");
+    assert!(matches!(
+        state(&store, A, 1),
+        Some(LeaseState::Dispatched { .. })
+    ));
+    assert_eq!(
+        sends(&count, served),
+        1,
+        "counted at the dispatch that filed it"
+    );
+}
+
 /// Transfer counts by profile name only after the store accepts the generation.
 #[test]
 fn an_apply_hands_the_standing_sends_to_the_generation_it_takes() {

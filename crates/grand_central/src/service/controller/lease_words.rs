@@ -118,6 +118,9 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
             };
             !untaken && found.side(side).is_none_or(|(_, state)| !state.is_issued())
         },
+        // A single's record says whether the counts took its send at its issue: its dispatch
+        // to the pick's first target then counts nothing. A pair's record never says so.
+        single_issued: found.decode.is_none() && found.record.picked.issue_counted(),
     };
     // A request that booked its part on an admission's load limits: its booking
     // ends behind the word, at the drop of the value made below.
@@ -522,6 +525,9 @@ fn tell_again(
 ///   ahead of every stage, so a stage that unwinds leaves it counted; its dispatch enters none.
 /// - A count that still holds the side's first issue holds the decode twice, until its worker's
 ///   next report or the count's time limit.
+/// - A single is counted at the dispatch that filed it again, not here: the lease this returns
+///   says no issue of its was counted ([`Sides::issued_again`]). A count that still holds its
+///   first issue holds it twice, as it holds such a decode.
 /// - A stage's call that unwinds here comes ahead of the dispatch's telling: no count takes that
 ///   dispatch and the table hears none; the lease stands on file as dispatched, fault counted.
 fn issued_again(

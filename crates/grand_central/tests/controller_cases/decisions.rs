@@ -439,8 +439,10 @@ async fn named(
     }
 }
 
+/// A registered scorer reads the count of sends with no hook of its own. The first request is
+/// dispatched and the second only decided: the third reads both, the second from its issue alone.
 #[tokio::test]
-async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
+async fn a_served_dispatch_and_an_issue_feed_a_registered_scorer_without_lifecycle_hooks() {
     use std::sync::{Arc, Mutex};
 
     use smg_grand_central::{
@@ -524,7 +526,11 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
         .expect("the document validates");
 
     let (store, holder) = (controller.store(), controller.workers());
-    for key in ["http://first:8000", "http://second:8000"] {
+    for key in [
+        "http://first:8000",
+        "http://second:8000",
+        "http://third:8000",
+    ] {
         let stated = WorkerFacts {
             key: key.to_owned(),
             engine: key.to_owned(),
@@ -588,8 +594,8 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
                     .await
                     .expect("a decide stream")
                     .into_inner();
-                let mut first = None;
-                for id in [b"a", b"b"] {
+                let mut decided = Vec::new();
+                for id in [b"a", b"b", b"c"] {
                     // A request's budget counts on the controller's clock
                     // from the frame's receipt. A runner that holds the
                     // request past it has it answered `Busy`, the budget gone
@@ -649,17 +655,25 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
                         panic!("the decision picks a worker: {answer:?}");
                     };
                     let target = WorkerId(pick.targets[0].id);
-                    if let Some(dispatched) = first {
-                        assert_ne!(target, dispatched);
+                    {
                         let seen = seen.lock().expect("the scores");
-                        assert!(seen.iter().any(|&(id, sent)| {
-                            id == dispatched
-                                && (sent.requests, sent.tokens, sent.unsized_requests)
-                                    == (1, u64::from(TOKENS), 0)
-                        }));
-                        assert!(seen.contains(&(target, CreditedDispatches::default())));
-                    } else {
-                        first = Some(target);
+                        for &counted in &decided {
+                            assert!(
+                                seen.iter().any(|&(id, sent)| {
+                                    id == counted
+                                        && (sent.requests, sent.tokens, sent.unsized_requests)
+                                            == (1, u64::from(TOKENS), 0)
+                                }),
+                                "each request decided before reads in the count: {seen:?}"
+                            );
+                        }
+                        assert!(
+                            seen.contains(&(target, CreditedDispatches::default())),
+                            "the pick is a worker sent nothing: {seen:?}"
+                        );
+                    }
+                    decided.push(target);
+                    if decided.len() == 1 {
                         let lease_id = answer.leases[0].id;
                         frames
                             .send({

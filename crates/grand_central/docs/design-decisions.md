@@ -573,6 +573,26 @@ The median first token read 648 ms, 570 ms and 575 ms in the same order.
 Every other request stays under (a).
 A single request, a pair's prefill and an encode side enter the counts at their dispatch, and one that is never sent is not counted.
 
+**Turned for a controller's single request too: (b).**
+A gateway that asks a controller for each placement tells that controller the dispatch a round trip behind its answer, about 0.5 ms.
+Under (a) the single stood in no count for that round trip, and every request decided meanwhile read its worker without it.
+Behind a worker's report that still reads the requests that just ended, nothing else stated it.
+
+That cost was measured with four engines behind a controller and closed-loop clients of one output length.
+Their requests end on the same decode step, so two or more new requests reach the controller 0.0 to 0.2 ms apart, and each went to the same least-loaded engine.
+The first token's 99th percentile read 20 to 35 percent above llm-d's at 4 to 16 open requests an engine, though its median read below.
+
+| A controller's single request | Before the turn | After it |
+|---|---|---|
+| Enters the counts of sends | at its dispatch, one round trip behind its pick | where it is issued, on the pick's first target, at the share of its prompt that target holds |
+| Is sent to another target than its pick's first | is counted there | is counted there too, and its issue counts on until the first target's next report |
+| Is issued and never sent | is not counted | counts until its worker's next report or the count's time limit, as a pair's decode does |
+
+The turn holds under a document whose admission states no load limit.
+Such a limit books the request until its dispatch and ends at the request's end what its dispatch counted, so under one a single stays under (a).
+A request placed in the gateway's own process stays under (a) as well: its guard tells the dispatch where the guard is made, with no round trip.
+A pair's prefill and an encode side stay under (a).
+
 ### Decision 17: the pick among workers that tie at the fewest requests
 
 *Needed for:* rule 6 (section 1), for `prefix_hash` where it places a request by load.

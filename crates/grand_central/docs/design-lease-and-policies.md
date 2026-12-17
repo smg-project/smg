@@ -89,6 +89,7 @@ It remembers one for 120 seconds from the release, and the last 4,096 such lease
 A dispatch said in that time files the lease again (`store/memory/remembered.rs`).
 Each side that waited is issued again and books its worker, and the stages hear that issue first, dated at the read of the dispatch's frame.
 A pair is filed again by its prefill's dispatch, and the counts of sends take its decode at that issue (Decision 16).
+A single filed again is counted at that dispatch, whatever its first issue counted.
 A pair whose prefill had ended is filed again by its decode's dispatch: a decode sent later than its own deadline behind that prefill's end.
 From there the lease lives and ends as any lease on file.
 Past either bound the dispatch names no lease, and the request runs uncounted.
@@ -160,8 +161,11 @@ What an event does:
 A count of sends takes a send at its dispatch.
 A pair's decode it takes earlier, where the side's issue is told: with its prefill at the pair's first decision, or at its decode call (Decision 16).
 A host can pick a pair's decode and send it one prefill later, and the pairs decided meanwhile read that decode in the count.
-A decode that stood chosen is counted at its dispatch, and so is one sent to another target than its pick's first.
-A decode that is issued and never sent stays in the count until one of the ends below.
+A controller's single it takes where the single is issued too, under a document whose admission states no load limit (Decision 16).
+The gateway tells that dispatch a round trip behind the answer, and the requests decided meanwhile read the single in the count.
+The single's dispatch to its pick's first target then counts nothing: the lease's record says its issue was counted.
+A decode that stood chosen is counted at its dispatch, and so is one sent to another target than its pick's first; so is a single sent to another target.
+A decode or a single that is issued and never sent stays in the count until one of the ends below.
 
 A count of sends holds a send until one of four ends: a load report of the worker sampled at or after the send (later by `sent_report_delay_ms`, where the profile sets it), the age `sent_ttl_ms` where the profile sets it, a membership change the count is told, or the rank's far bound.
 The changes that end a worker's sends are its removal, its replacement under another id and, where a controller's store tells it, a change of its data-parallel width.

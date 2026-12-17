@@ -226,6 +226,39 @@ impl Engine {
         self.dispatched_held(decode, target, Side::Decode, 0, present, || 0);
     }
 
+    /// Whether a controller's counts of sends take a single's send where its issue is told
+    /// ([`Self::single_issued`]): under a document that counts sends and whose admission states no
+    /// load limit. Such a limit books the request until its dispatch and ends the send its
+    /// dispatch counted at the request's end, so under one a single is counted at its dispatch.
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn counts_issued_singles(&self) -> bool {
+        !self.sent_credits.is_empty() && !self.tells_load_limits()
+    }
+
+    /// The counts' part of a single's send on a controller's file, taken where its issue is told,
+    /// under a document that counts it there ([`Self::counts_issued_singles`]). Each count of sends
+    /// takes the send on `first`, the pick's first target, dated at the issue, by what `stated`
+    /// says that target holds of the prompt ([`Self::dispatched_held`]). A gateway's dispatch comes
+    /// back a round trip behind its answer, so the requests decided in between read the send in
+    /// the count, as they read a pair's decode ([`Self::decode_issued`]).
+    ///
+    /// The send's dispatch to that target then tells the counts nothing
+    /// ([`lease_events::single`](crate::engine::lease_events::single)); one to another target is
+    /// counted there. A single issued and never sent counts until its worker's next report or the
+    /// count's time limit, as a pair's decode does.
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn single_issued(
+        &self,
+        lease: &Lease,
+        first: &Target,
+        present: impl Fn() -> bool,
+        stated: impl Stated,
+    ) {
+        self.dispatched_held(lease, first, Side::Single, 0, present, stated);
+    }
+
     /// Out of line: a document of several counts, or whose count credits a send's remainder, is
     /// rare; one count that counts every send whole is told in line ([`Self::dispatched_held`]).
     /// One byte of the engine names the road ([`Tells`]); under a document that turns an admission

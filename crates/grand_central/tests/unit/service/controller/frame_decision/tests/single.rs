@@ -9,9 +9,13 @@ use crate::{
     engine::{
         decision::{Overlap, OverlapSource},
         in_process::LendsLists,
+        LoadRow,
     },
-    service::controller::{workers::worker_objects::WorkerObjects, Controller},
+    service::controller::{
+        lifecycle::tests::a_released, workers::worker_objects::WorkerObjects, Controller,
+    },
     store::Signals,
+    tracking::CreditedDispatches,
     worker_host::tests::stored_chain,
 };
 
@@ -638,8 +642,8 @@ fn sent_tokens(store: &MemoryStore, worker: WorkerId) -> u64 {
     count.read(&RequestFacts::default(), &row).tokens
 }
 
-/// With uncached credit, the lease carries indexed overlap to dispatch. Without credit,
-/// the pick still reports overlap but the record omits it.
+/// With uncached credit, the issue counts what is left to prefill and the dispatch adds nothing.
+/// Without credit, the pick still reports overlap but the count takes the prompt whole.
 #[test]
 fn a_served_send_to_a_holder_counts_the_prompt_left_to_prefill_under_the_credit() {
     for credit in [true, false] {
@@ -695,9 +699,14 @@ fn a_served_send_to_a_holder_counts_the_prompt_left_to_prefill_under_the_credit(
         let held = (stated.blocks, stated.of, stated.source);
         let half = (256, 512, OverlapSource::Index);
         assert_eq!(held, half, "the index names the head's holder");
+        let left = if credit { 4_096 } else { 8_192 };
+        assert_eq!(
+            sent_tokens(&store, worker),
+            left,
+            "at the issue, the word {credit}"
+        );
         let word = sent(&lease, proto::Side::Single, 0);
         lifecycle::dispatched(&store, &hand, &word, now).expect("the frame reads");
-        let left = if credit { 4_096 } else { 8_192 };
         assert_eq!(sent_tokens(&store, worker), left, "the word {credit}");
     }
 }
@@ -760,6 +769,161 @@ fn a_served_dispatch_behind_its_picks_first_target_counts_whole_under_the_credit
     sent_at(3, PickRecord::of(&targets), 0);
     let whole = sent_tokens(&store, first);
     assert_eq!(whole, 1_024 + 4_096, "a record that keeps no statement");
+}
+
+/// A frame of `id` decided and filed at `now` as a deciding thread files it: its lease.
+fn filed_at(store: &MemoryStore, objects: &Objects<Members>, id: u8, now: Instant) -> Lease {
+    let frame = frame_for(BOOKED, id, u64::from(id));
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    store.deciding(|world| {
+        let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        let filed = issue(store, world, &taken, 1, &decision, booked);
+        filed.expect("the store files it").expect("a pick's lease")
+    })
+}
+
+/// What the document's first count of sends reads of `row` at `now_micros`, on the engine's clock.
+fn read_at(store: &MemoryStore, row: &Candidate, now_micros: u64) -> CreditedDispatches {
+    let count = store.deciding(|world| Arc::clone(&world.spec().engine().sent_credits[0]));
+    let facts = RequestFacts {
+        now_micros,
+        ..RequestFacts::default()
+    };
+    count.read(&facts, row)
+}
+
+/// The requests the document's first count of sends reads on `worker`, as [`sent_tokens`] reads.
+fn sent_requests(store: &MemoryStore, worker: WorkerId) -> u32 {
+    let row = Candidate {
+        id: worker,
+        ..Candidate::default()
+    };
+    read_at(store, &row, 0).requests
+}
+
+/// A gateway tells the dispatch a round trip behind its answer: the request decided in between
+/// reads the single in the count from its issue on.
+#[test]
+fn a_served_single_is_counted_at_its_issue_and_its_dispatch_to_its_first_target_counts_none() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(crediting(false))
+        .expect("above the unbound start");
+    member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let lease = filed_at(&store, &objects, 1, now);
+    let record = store.get(GATEWAY, lease.id).expect("the lease is on file");
+    assert!(
+        record.picked.issue_counted(),
+        "the record says the issue was counted"
+    );
+    assert_eq!(
+        sent_requests(&store, lease.booked),
+        1,
+        "counted with no dispatch"
+    );
+
+    let hand = open(&store, GATEWAY);
+    let word = sent(&lease, proto::Side::Single, 0);
+    lifecycle::dispatched(&store, &hand, &word, now).expect("the frame reads");
+    assert_eq!(
+        sent_requests(&store, lease.booked),
+        1,
+        "the dispatch counts it no more"
+    );
+}
+
+/// A record that says its issue was counted: the dispatch to the pick's first target counts
+/// nothing, and one to another target counts there.
+#[test]
+fn a_single_counted_at_its_issue_is_counted_at_its_dispatch_behind_its_picks_first_target() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(crediting(false))
+        .expect("above the unbound start");
+    let (first, second) = (member(&store, &objects, 0), member(&store, &objects, 1));
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let hand = open(&store, GATEWAY);
+    let mut targets = Targets::new();
+    for id in [first, second] {
+        targets.push(Target {
+            id,
+            ..Target::default()
+        });
+    }
+    let sent_at = |id: u64, index: u32| {
+        let filed = store.issue(LeaseRecord {
+            lease: Lease {
+                id: LeaseId(id),
+                ..Lease::default()
+            },
+            gateway: GATEWAY,
+            request: id,
+            target: first,
+            picked: PickRecord::of(&targets).counting_issue(true),
+            decode: None,
+            untold: false,
+            term: 1,
+            issued_at: now,
+            dispatch_deadline: now + DISPATCH_TTL,
+            state: LeaseState::ISSUED,
+        });
+        assert_eq!(filed, Ok(()));
+        let word = proto::Dispatched {
+            target_index: index,
+            ..a_dispatched(id)
+        };
+        lifecycle::dispatched(&store, &hand, &word, now).expect("the frame reads");
+    };
+    sent_at(1, 0);
+    assert_eq!(sent_requests(&store, first), 0, "its issue took it");
+    sent_at(2, 1);
+    assert_eq!(sent_requests(&store, second), 1, "counted where it went");
+    assert_eq!(sent_requests(&store, first), 0, "and nothing on the first");
+}
+
+/// No end is told without a load limit: a report of the worker sampled at the issue or later ends
+/// the send, as it ends a pair's decode issued and never sent.
+#[test]
+fn a_served_single_that_is_never_sent_counts_until_its_workers_next_report() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(crediting(false))
+        .expect("above the unbound start");
+    member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let lease = filed_at(&store, &objects, 1, now);
+    let hand = open(&store, GATEWAY);
+    lifecycle::released(&store, &hand, &a_released(lease.id.0)).expect("the frame reads");
+    assert_eq!(store.live(GATEWAY), 0, "the lease left the file");
+    assert_eq!(
+        sent_requests(&store, lease.booked),
+        1,
+        "its issue counts on"
+    );
+
+    let reported = Candidate {
+        id: lease.booked,
+        load: Some(LoadRow::default()),
+        load_sampled_at_micros: lease.issued_micros,
+        ..Candidate::default()
+    };
+    let later = lease.issued_micros + 1_000;
+    assert_eq!(
+        read_at(&store, &reported, later),
+        CreditedDispatches::default(),
+        "a report sampled at the issue ends it"
+    );
 }
 
 /// The controller disables per-profile holder rows even if the supplied catalog allows them.

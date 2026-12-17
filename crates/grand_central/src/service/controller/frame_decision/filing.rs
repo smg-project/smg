@@ -94,6 +94,9 @@ fn record_of(
 ///   store refuses counts none.
 /// - A pick the sessions rule keeps from the profile is filed under that word
 ///   ([`LeaseRecord::untold`]): no stage hears its issue, and the store reads it at the dispatch.
+/// - Under a document whose admission states no load limit, the counts of sends take a pick their
+///   stages hear in the hold that files it, ahead of every stage ([`Engine::single_issued`]), and
+///   the record says so ([`PickRecord::issue_counted`]): its dispatch to that target counts nothing.
 /// - An admission's booking, and under a limit of tokens the word of the charge (every pick asks
 ///   for one), stand under the lease's number from the filing on ([`refiled`]).
 /// - A pick the decision's world lists is filed with no further test, whatever a leave wrote since;
@@ -127,9 +130,14 @@ pub(crate) fn issue(
     let stages = world.spec().engine();
     let sized = (session, tokens);
     let hears = lease_events::stages_hear(decision, Side::Single);
+    // The counts of sends take the single at its issue where the document lets them
+    // ([`Engine::counts_issued_singles`]), and the record keeps that word for the dispatch.
+    let counted = hears && stages.counts_issued_singles();
+    let filed = record_of(front, taken, term, (pick, first), Side::Single, sized);
     let record = LeaseRecord {
         untold: !hears,
-        ..record_of(front, taken, term, (pick, first), Side::Single, sized)
+        picked: filed.picked.counting_issue(counted),
+        ..filed
     };
     // No word of a pick says that a limit charged its request, so under a document that states one
     // every pick asks ([`refiled`]), read where the store tells the lease and at a refusal. A pick
@@ -143,6 +151,19 @@ pub(crate) fn issue(
             refiled(stages, booked, pick.trace.seed, Some(lease));
         }
         if hears {
+            if counted {
+                // The counts first, ahead of every stage, as for a pair's decode: a stage that
+                // unwinds below leaves the send counted. A rank they do not know is entered only
+                // where the standing world lists the worker: not behind a removal.
+                let target = Target {
+                    id: first.id,
+                    dp_rank: first.dp_rank,
+                    ..Target::default()
+                };
+                let listed = || store.lists(first.id);
+                let held = || lease_events::holding(decision, lease);
+                stages.single_issued(lease, &target, listed, held);
+            }
             stages.on_decision_issued(lease, decision);
         }
     };
