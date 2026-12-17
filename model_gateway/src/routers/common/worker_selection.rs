@@ -61,27 +61,6 @@ struct InventoryRead {
     read: OnceCell<ModelsRead>,
 }
 
-impl InventoryRead {
-    /// Whether any worker in `self.workers` that listed `model_id` in `read` is still present in
-    /// `current` (sorted by handle) and still holds no cards. Carded workers are checked through
-    /// `has_model` so per-card provider filters apply.
-    fn confirms(&self, model_id: &str, read: &ModelsRead, current: &[Arc<dyn Worker>]) -> bool {
-        read.reporters.get(model_id).is_some_and(|positions| {
-            positions
-                .iter()
-                .filter_map(|&at| self.workers.get(at))
-                .any(|reporter| {
-                    current
-                        .binary_search_by_key(&worker_key(reporter), worker_key)
-                        .is_ok_and(|idx| {
-                            Arc::ptr_eq(&current[idx], reporter)
-                                && !current[idx].any_model(&mut |_| true)
-                        })
-                })
-        })
-    }
-}
-
 /// What a read of one worker's model list found.
 struct WorkerModelsRead {
     /// The ids read, also those of a worker that keeps no card, as it serves any model.
@@ -148,6 +127,45 @@ impl<'a> WorkerSelector<'a> {
         Self { registry }
     }
 
+    /// Whether `select.model_id` is confirmed in `fleet` by a healthy worker: indexed in the
+    /// registry, served by an explicit card passing `select`'s router/filters, or a wildcard in
+    /// `fleet` that reported `select.model_id` in `confirmed`.
+    fn confirms_in_fleet(
+        &self,
+        fleet: &RoutingSnapshot,
+        select: &SelectWorkerRequest<'_>,
+        confirmed: Option<(&InventoryRead, &ModelsRead)>,
+    ) -> bool {
+        if self.registry.contains_model(select.model_id) {
+            return true;
+        }
+        let reporters: FxHashMap<*const (), usize> = confirmed
+            .and_then(|(refresh, read)| {
+                read.reporters.get(select.model_id).map(|positions| {
+                    positions
+                        .iter()
+                        .filter_map(|&at| {
+                            refresh
+                                .workers
+                                .get(at)
+                                .map(|reporter| (worker_key(reporter), at))
+                        })
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        Self::model_workers_as(fleet, select).any(|(worker, served_as)| {
+            worker.is_healthy()
+                && (served_as.is_carded()
+                    || confirmed.is_some_and(|(refresh, _)| {
+                        reporters
+                            .get(&worker_key(worker))
+                            .and_then(|&at| refresh.workers.get(at))
+                            .is_some_and(|reporter| Arc::ptr_eq(reporter, worker))
+                    }))
+        })
+    }
+
     /// Check the inventory before prewarm. An OpenAI-compatible worker can
     /// route requests before its model cards are known to the gateway.
     pub(crate) async fn discover_openai_model(
@@ -156,27 +174,17 @@ impl<'a> WorkerSelector<'a> {
         inventory: &OpenAiInventoryRefresh,
     ) -> Result<(), Response> {
         let router = smg_external_router::known::OPENAI;
-        let workers_now = || {
-            let mut workers = self.external_model_workers(Some(&router));
-            workers.sort_unstable_by_key(worker_key);
-            workers
+        let select = SelectWorkerRequest {
+            model_id,
+            router: Some(router),
+            ..Default::default()
         };
-        // A lazy refresh publishes cards into the fleet snapshot without changing the model index,
-        // so check carded eligibility against one atomic fleet snapshot rather than live cards.
-        let has_model = || {
-            let select = SelectWorkerRequest {
-                model_id,
-                router: Some(router),
-                ..Default::default()
-            };
-            self.registry.contains_model(model_id)
-                || Self::model_workers_as(self.registry.global_generation().routing(), &select)
-                    .any(|(worker, served_as)| served_as.is_carded() && worker.is_healthy())
-        };
-        if has_model() {
+        let fleet = self.registry.global_generation();
+        if self.confirms_in_fleet(fleet.routing(), &select, None) {
             return Ok(());
         }
-        let mut workers = workers_now();
+        let mut workers = Self::external_model_workers_of(fleet.routing(), Some(&router));
+        workers.sort_unstable_by_key(worker_key);
 
         let unavailable = || {
             error::service_unavailable(
@@ -199,11 +207,14 @@ impl<'a> WorkerSelector<'a> {
                         )
                     })
                     .await;
-                workers = workers_now();
-                // Check wildcard-only confirmations before `has_model` so a concurrent
-                // wildcard-to-carded refresh cannot slip between them while carded workers still
-                // undergo per-card provider filtering in `has_model`.
-                if refresh.confirms(model_id, read, &workers) || has_model() {
+                let fleet = self.registry.global_generation();
+                let routing = fleet.routing();
+                workers = Self::external_model_workers_of(routing, Some(&router));
+                workers.sort_unstable_by_key(worker_key);
+                // Evaluate both wildcard confirmation and carded provider eligibility against
+                // this same fleet snapshot so a concurrent refresh writing live cards before
+                // publishing the new fleet cannot slip between the two checks.
+                if self.confirms_in_fleet(routing, &select, Some((&refresh, read))) {
                     return Ok(());
                 }
                 if same_workers(&refresh.workers, &workers) {
@@ -221,7 +232,15 @@ impl<'a> WorkerSelector<'a> {
         match result {
             Ok(result) => result,
             // Workers can publish their cards before all reads finish.
-            Err(_) if has_model() => Ok(()),
+            Err(_)
+                if self.confirms_in_fleet(
+                    self.registry.global_generation().routing(),
+                    &select,
+                    None,
+                ) =>
+            {
+                Ok(())
+            }
             Err(_) => Err(unavailable()),
         }
     }
@@ -359,16 +378,21 @@ impl<'a> WorkerSelector<'a> {
             .any(|worker| worker.is_healthy())
     }
 
-    /// Only include workers whose reached provider the router takes, as the
-    /// models listing does, so a caller's key stays within its provider.
-    fn external_model_workers(&self, router: Option<&ExternalRouterSpec>) -> Vec<Arc<dyn Worker>> {
-        self.registry
-            .global_generation()
-            .routing()
+    fn external_model_workers_of(
+        fleet: &RoutingSnapshot,
+        router: Option<&ExternalRouterSpec>,
+    ) -> Vec<Arc<dyn Worker>> {
+        fleet
             .external_reaching(|provider| router.is_none_or(|router| router.takes(provider)))
             .filter(|worker| worker.is_healthy())
             .cloned()
             .collect()
+    }
+
+    /// Only include workers whose reached provider the router takes, as the
+    /// models listing does, so a caller's key stays within its provider.
+    fn external_model_workers(&self, router: Option<&ExternalRouterSpec>) -> Vec<Arc<dyn Worker>> {
+        Self::external_model_workers_of(self.registry.global_generation().routing(), router)
     }
 
     /// Each worker uses its own configured key when the caller sends none.
@@ -1044,6 +1068,38 @@ mod tests {
         );
     }
 
+    /// Prewarm must still confirm a model reported by a healthy wildcard when a concurrent
+    /// refresh has written live cards onto that handle before publishing the new fleet snapshot.
+    #[tokio::test]
+    async fn prewarm_accepts_a_wildcard_model_when_live_cards_arrive_before_fleet_publish() {
+        let (url, _, second_asked) = two_page_provider(SecondPage::FailsWhenReleased).await;
+        let registry = WorkerRegistry::new();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .runtime_type(RuntimeType::External)
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry.register_or_replace(Arc::clone(&worker));
+
+        let selector = WorkerSelector::new(&registry);
+        let inventory = OpenAiInventoryRefresh::default();
+        let (found, ()) = tokio::join!(
+            selector.discover_openai_model("claude-a", &inventory),
+            async {
+                second_asked.wait().await;
+                // Simulate the window between `worker.set_models` and `publish_global`.
+                worker.set_models(vec![ModelCard::new("claude-a")]);
+                second_asked.wait().await;
+            }
+        );
+        assert!(
+            found.is_ok(),
+            "wildcard confirmation and carded eligibility must use one fleet snapshot: {:?}",
+            found.err().map(|r| r.status())
+        );
+    }
+
     /// Unrelated OpenAI workers joining during a partial wildcard read must not turn a confirmed
     /// model into a 503 while the reporting wildcard stays healthy and registered.
     #[tokio::test]
@@ -1217,8 +1273,9 @@ mod tests {
         server.abort();
     }
 
-    /// A listing confirms a model directly only for a reporter at its read position that remains
-    /// in the current worker set and still holds no cards; carded workers go through `has_model`.
+    /// Confirmation evaluates both wildcard reporters and carded provider eligibility against the
+    /// same fleet snapshot: a healthy wildcard reporter counts even if live cards were written
+    /// before fleet publication, while carded workers must match the model and router provider.
     #[test]
     fn a_listing_counts_only_for_a_current_wildcard_reporter() {
         let other: Arc<dyn Worker> = Arc::new(
@@ -1228,21 +1285,84 @@ mod tests {
                 .health_config(no_health_check())
                 .build(),
         );
-        for (holds, present, counts) in [
-            (vec![], true, true),
-            (vec![ModelCard::new("a")], true, false),
-            (vec![ModelCard::new("b")], true, false),
-            (vec![], false, false),
+        for (case, spec_cards, refreshed_cards, live_after_publish, present, healthy, counts) in [
+            ("healthy wildcard", vec![], None, None, true, true, true),
+            (
+                "wildcard with unpublished live cards",
+                vec![],
+                None,
+                Some(vec![ModelCard::new("a")]),
+                true,
+                true,
+                true,
+            ),
+            (
+                "carded matching openai",
+                vec![ModelCard::new("init")],
+                Some(vec![ModelCard::new("a")]),
+                None,
+                true,
+                true,
+                true,
+            ),
+            (
+                "carded different model",
+                vec![ModelCard::new("b")],
+                None,
+                None,
+                true,
+                true,
+                false,
+            ),
+            (
+                "carded other provider",
+                vec![ModelCard::new("claude-a")
+                    .with_alias("a")
+                    .with_provider(ProviderType::Anthropic)],
+                None,
+                None,
+                true,
+                true,
+                false,
+            ),
+            ("removed wildcard", vec![], None, None, false, true, false),
+            ("unhealthy wildcard", vec![], None, None, true, false, false),
         ] {
+            let registry = WorkerRegistry::new();
+            registry.register_or_replace(Arc::clone(&other));
+            // Second provider enables per-router filtering for the carded other-provider row.
+            registry.register_or_replace(provider_worker(
+                "https://anthropic-peer.invalid",
+                "anthropic",
+                "claude-peer",
+            ));
             let reporter: Arc<dyn Worker> = Arc::new(
                 BasicWorkerBuilder::new("https://reporter.invalid")
                     .runtime_type(RuntimeType::External)
-                    .models(holds.clone())
+                    .models(spec_cards)
                     .health_config(no_health_check())
                     .build(),
             );
+            if present {
+                registry.register_or_replace(Arc::clone(&reporter));
+                if let Some(cards) = refreshed_cards {
+                    assert!(registry.refresh_models(&reporter, cards));
+                }
+            }
+            // Drop any alias index entry for `a` so every row exercises the fleet snapshot check
+            // rather than `registry.contains_model("a")`.
+            registry.register_or_replace(provider_worker("https://shadow.invalid", "openai", "a"));
+            assert!(registry.remove_by_url("https://shadow.invalid").is_some());
+            assert!(!registry.contains_model("a"), "{case}");
+            if !healthy {
+                reporter.set_status(WorkerStatus::NotReady);
+            }
+            let fleet = registry.global_generation();
+            if let Some(live_cards) = live_after_publish {
+                reporter.set_models(live_cards);
+            }
             // Put the reporter at position 1 (after an unrelated carded worker) so position
-            // mapping and `InventoryRead::workers` vs `current` are both exercised.
+            // mapping and `InventoryRead::workers` vs `fleet` are both exercised.
             let refresh = InventoryRead {
                 workers: vec![Arc::clone(&other), Arc::clone(&reporter)],
                 read: OnceCell::new(),
@@ -1257,11 +1377,19 @@ mod tests {
                     complete: false,
                 },
             ]);
-            let current = if present { vec![reporter] } else { vec![] };
+            let select = SelectWorkerRequest {
+                model_id: "a",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            };
             assert_eq!(
-                refresh.confirms("a", &read, &current),
+                WorkerSelector::new(&registry).confirms_in_fleet(
+                    fleet.routing(),
+                    &select,
+                    Some((&refresh, &read))
+                ),
                 counts,
-                "holds {holds:?}, present: {present}"
+                "{case}"
             );
         }
     }

@@ -7,7 +7,7 @@ use axum::http::{Request, StatusCode, Uri};
 use futures::FutureExt;
 use openai_protocol::worker::WorkerSpec;
 use smg_worker::{
-    identity::basic::{RuntimeType, Worker, WorkerType},
+    identity::basic::{BasicWorker, RuntimeType, Worker, WorkerType},
     test_support::no_health_check,
 };
 
@@ -1254,13 +1254,37 @@ fn an_alias_card_is_read_again_once_its_models_workers_change() {
 #[tokio::test]
 async fn an_alias_retrieves_the_card_its_model_retrieves() {
     let registry = WorkerRegistry::new();
-    for at in 1..=16u32 {
-        register_worker(
-            &registry,
-            &format!("http://local-{at}.invalid:8000"),
-            vec![ModelCard::new("m").with_context_length(1_024 * at)],
-        );
+    registry.register(external_worker(serde_json::json!({
+        "url": "https://api.openai.com",
+        "runtime_type": "external",
+        "models": [{"id": "m", "aliases": ["x"]}],
+    })));
+    for url in ["http://local-1.invalid:8000", "http://local-2.invalid:8000"] {
+        register_worker(&registry, url, vec![ModelCard::new("q")]);
     }
+    let local_order: Vec<String> = registry
+        .global_generation()
+        .routing()
+        .members()
+        .iter()
+        .filter(|w| w.metadata().spec.runtime_type != RuntimeType::External)
+        .map(|w| w.url().to_owned())
+        .collect();
+    assert_eq!(local_order.len(), 2);
+
+    // Replace in place (preserving DashMap fleet order) while entering `m`'s model index in the
+    // opposite order so fleet-first (8,192) and index-first (4,096) are deterministically distinct.
+    let replace = |url: &str, limit: u32| {
+        registry.register_or_replace(Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new("m").with_context_length(limit)])
+                .health_config(no_health_check())
+                .build(),
+        ));
+    };
+    replace(&local_order[1], 4_096);
+    replace(&local_order[0], 8_192);
     let first_indexed = registry
         .model_generation("m")
         .expect("model")
@@ -1268,37 +1292,14 @@ async fn an_alias_retrieves_the_card_its_model_retrieves() {
         .self_hosted_card("m")
         .expect("card")
         .context_length;
-    let mut next = 17u32;
-    while registry
-        .global_generation()
-        .routing()
-        .served_cards()
-        .card("m")
-        .and_then(|card| card.context_length)
-        == first_indexed
-    {
-        register_worker(
-            &registry,
-            &format!("http://local-{next}.invalid:8000"),
-            vec![ModelCard::new("m").with_context_length(1_024 * next)],
-        );
-        next += 1;
-    }
-    registry.register(external_worker(serde_json::json!({
-        "url": "https://api.openai.com",
-        "runtime_type": "external",
-        "models": [{"id": "m", "aliases": ["x"]}],
-    })));
+    assert_eq!(first_indexed, Some(4_096));
 
     // The Messages shape shows each card's context length, which the replicas' cards differ by.
     let mut headers = HeaderMap::new();
     headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
     let model = json_of(retrieve_model_with(&registry, &headers, "m", rid()).await).await;
     let alias = json_of(retrieve_model_with(&registry, &headers, "x", rid()).await).await;
-    let limit = model["max_input_tokens"]
-        .as_u64()
-        .expect("non-null max_input_tokens");
-    assert_ne!(Some(limit), first_indexed.map(u64::from));
+    assert_eq!(model["max_input_tokens"], 8_192);
     assert_eq!(alias, model);
 }
 
@@ -2013,4 +2014,309 @@ async fn the_external_inventory_reads_the_published_cards_not_the_fleet() {
         reads_of_one_listing(512).await,
         reads_of_one_listing(8).await
     );
+}
+
+type GenHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+struct HookedWorker {
+    inner: BasicWorker,
+    on_generation: GenHook,
+}
+
+impl std::fmt::Debug for HookedWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookedWorker")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+mod hooked_worker_impl {
+    use std::any::Any;
+
+    use async_trait::async_trait;
+    use openai_protocol::worker::WorkerStatus;
+    use smg_worker::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{
+            basic::{ConnectionMode, Worker, WorkerMetadata, WorkerType},
+            error::WorkerResult,
+        },
+    };
+
+    use super::{Arc, HookedWorker};
+
+    #[async_trait]
+    impl Worker for HookedWorker {
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        fn models_generation(&self) -> u64 {
+            if let Some(hook) = self.on_generation.lock().expect("hook lock").take() {
+                hook();
+            }
+            self.inner.models_generation()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+}
+
+/// Fast-path `holds_self_hosted` hits and retries both revalidate the alias binding after
+/// selecting the card so a concurrent promotion cannot expose the former target's context limit.
+#[tokio::test]
+async fn an_alias_fast_path_and_retry_revalidate_after_card_selection() {
+    let hooked = |url: &str, cards: Vec<ModelCard>, on_generation: GenHook| -> Arc<dyn Worker> {
+        Arc::new(HookedWorker {
+            inner: BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(cards)
+                .health_config(no_health_check())
+                .build(),
+            on_generation,
+        })
+    };
+
+    let mut messages = HeaderMap::new();
+    messages.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+
+    // Fast path via retrieve_model_with: promotion during holds_self_hosted must revalidate.
+    let registry = Arc::new(WorkerRegistry::new());
+    let hook: GenHook = Arc::new(Mutex::new(None));
+    registry.register_or_replace(hooked(
+        "http://fast.invalid:8000",
+        vec![ModelCard::new("m")
+            .with_alias("y")
+            .with_context_length(32_768)],
+        Arc::clone(&hook),
+    ));
+    *hook.lock().expect("lock") = Some(Box::new({
+        let registry = Arc::clone(&registry);
+        move || {
+            registry.register_or_replace(Arc::new(
+                BasicWorkerBuilder::new("http://fast.invalid:8000")
+                    .worker_type(WorkerType::Regular)
+                    .models(vec![
+                        ModelCard::new("y").with_context_length(4_096),
+                        ModelCard::new("m").with_context_length(32_768),
+                    ])
+                    .health_config(no_health_check())
+                    .build(),
+            ));
+        }
+    }));
+    let found = json_of(retrieve_model_with(&registry, &messages, "y", rid()).await).await;
+    assert_eq!(found["id"], "y", "fast path must revalidate promoted alias");
+    assert_eq!(found["max_input_tokens"], 4_096);
+
+    // Fast path via listed_cards: promotion during alias lookup lists canonical y@4096.
+    let listed_registry = Arc::new(WorkerRegistry::new());
+    let listed_hook: GenHook = Arc::new(Mutex::new(None));
+    listed_registry.register_or_replace(hooked(
+        "http://list.invalid:8000",
+        vec![ModelCard::new("m")
+            .with_alias("y")
+            .with_context_length(32_768)],
+        Arc::clone(&listed_hook),
+    ));
+    *listed_hook.lock().expect("lock") = Some(Box::new({
+        let listed_registry = Arc::clone(&listed_registry);
+        move || {
+            listed_registry.register_or_replace(Arc::new(
+                BasicWorkerBuilder::new("http://list.invalid:8000")
+                    .worker_type(WorkerType::Regular)
+                    .models(vec![
+                        ModelCard::new("y").with_context_length(4_096),
+                        ModelCard::new("m").with_context_length(32_768),
+                    ])
+                    .health_config(no_health_check())
+                    .build(),
+            ));
+        }
+    }));
+    let listed = json_of(
+        registry_models_response(
+            &listed_registry,
+            ModelShape::Anthropic,
+            &Default::default(),
+            rid(),
+        )
+        .await,
+    )
+    .await;
+    let listed_y = listed["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .find(|entry| entry["id"] == "y")
+        .expect("y listed");
+    assert_eq!(listed_y["max_input_tokens"], 4_096);
+
+    // Retry path: a second rebinding/promotion during the retry must also revalidate.
+    let retry_registry = Arc::new(WorkerRegistry::new());
+    let hook1: GenHook = Arc::new(Mutex::new(None));
+    retry_registry.register_or_replace(hooked(
+        "http://retry.invalid:8000",
+        vec![ModelCard::new("m")
+            .with_alias("y")
+            .with_context_length(16_384)],
+        Arc::clone(&hook1),
+    ));
+    *hook1.lock().expect("lock") = Some(Box::new({
+        let retry_registry = Arc::clone(&retry_registry);
+        move || {
+            let hook2: GenHook = Arc::new(Mutex::new(None));
+            retry_registry.register_or_replace(hooked(
+                "http://retry.invalid:8000",
+                vec![ModelCard::new("n")
+                    .with_alias("y")
+                    .with_context_length(32_768)],
+                Arc::clone(&hook2),
+            ));
+            *hook2.lock().expect("lock") = Some(Box::new({
+                let retry_registry = Arc::clone(&retry_registry);
+                move || {
+                    retry_registry.register_or_replace(Arc::new(
+                        BasicWorkerBuilder::new("http://retry.invalid:8000")
+                            .worker_type(WorkerType::Regular)
+                            .models(vec![
+                                ModelCard::new("y").with_context_length(4_096),
+                                ModelCard::new("n").with_context_length(32_768),
+                            ])
+                            .health_config(no_health_check())
+                            .build(),
+                    ));
+                }
+            }));
+        }
+    }));
+    let retried = json_of(retrieve_model_with(&retry_registry, &messages, "y", rid()).await).await;
+    assert_eq!(retried["id"], "y", "retry path must also revalidate");
+    assert_eq!(retried["max_input_tokens"], 4_096);
+}
+
+/// When a fleet-first worker refreshed from another model publishes the same card as an indexed
+/// replica B, aliases of that model still validate against B and match the canonical lookup.
+#[tokio::test]
+async fn an_alias_matches_its_model_when_a_refreshed_worker_shares_a_replicas_card() {
+    for refreshed_card in [
+        ModelCard::new("m")
+            .with_alias("x")
+            .with_context_length(4_096),
+        ModelCard::new("m").with_context_length(4_096),
+    ] {
+        let registry = WorkerRegistry::new();
+        for url in [
+            "http://w-1.invalid:8000",
+            "http://w-2.invalid:8000",
+            "http://w-3.invalid:8000",
+        ] {
+            register_worker(&registry, url, vec![ModelCard::new("q")]);
+        }
+        let fleet_urls: Vec<String> = registry
+            .global_generation()
+            .routing()
+            .members()
+            .iter()
+            .map(|w| w.url().to_owned())
+            .collect();
+        let (url_c, url_a, url_b) = (&fleet_urls[0], &fleet_urls[1], &fleet_urls[2]);
+
+        let replace = |url: &str, card: ModelCard| {
+            registry.register_or_replace(Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .models(vec![card])
+                    .health_config(no_health_check())
+                    .build(),
+            ));
+        };
+        replace(url_a, ModelCard::new("m").with_context_length(32_768));
+        replace(
+            url_b,
+            ModelCard::new("m")
+                .with_alias("x")
+                .with_context_length(4_096),
+        );
+        let worker_c = registry.get_by_url(url_c).expect("worker c");
+        assert!(registry.refresh_models(&worker_c, vec![refreshed_card.clone()]));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        let model = json_of(retrieve_model_with(&registry, &headers, "m", rid()).await).await;
+        let alias = json_of(retrieve_model_with(&registry, &headers, "x", rid()).await).await;
+        assert_eq!(model["max_input_tokens"], 4_096);
+        assert_eq!(alias, model, "{refreshed_card:?}");
+    }
 }

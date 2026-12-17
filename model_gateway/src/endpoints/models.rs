@@ -30,7 +30,10 @@ use crate::{
     app_context::AppContext,
     middleware::{into_messages_envelope, AuthConfig},
     routers::{
-        common::{header_utils::apply_provider_headers, snapshot::WorkerRegistry},
+        common::{
+            header_utils::apply_provider_headers,
+            snapshot::{ModelWorkerSnapshot, WorkerRegistry},
+        },
         error,
     },
 };
@@ -316,64 +319,119 @@ enum Answer<'a> {
     Model(Option<Cow<'a, ModelCard>>),
 }
 
+/// Clone `card` for alias listing under `alias` without copying its `aliases` list.
+fn relabel_alias(card: Cow<'_, ModelCard>, alias: String) -> ModelCard {
+    match card {
+        Cow::Owned(mut card) => {
+            card.id = alias;
+            card.aliases.clear();
+            card
+        }
+        Cow::Borrowed(card) => {
+            let ModelCard {
+                id: _,
+                display_name,
+                aliases: _,
+                model_type,
+                hf_model_type,
+                architectures,
+                provider,
+                context_length,
+                tokenizer_path,
+                chat_template,
+                reasoning_parser,
+                tool_parser,
+                metadata,
+                id2label,
+                num_labels,
+            } = card;
+            ModelCard {
+                id: alias,
+                display_name: display_name.clone(),
+                aliases: Vec::new(),
+                model_type: *model_type,
+                hf_model_type: hf_model_type.clone(),
+                architectures: architectures.clone(),
+                provider: provider.clone(),
+                context_length: *context_length,
+                tokenizer_path: tokenizer_path.clone(),
+                chat_template: chat_template.clone(),
+                reasoning_parser: reasoning_parser.clone(),
+                tool_parser: tool_parser.clone(),
+                metadata: metadata.clone(),
+                id2label: id2label.clone(),
+                num_labels: *num_labels,
+            }
+        }
+    }
+}
+
 /// A batch writes the alias table and the model index before it publishes the fleet, so the
 /// published cards and the live tables can disagree. Both endpoints resolve a name here only, so
 /// the list shows a name as it retrieves.
 fn answer<'a>(registry: &WorkerRegistry, served: &'a ServedCards, name: &str) -> Answer<'a> {
-    answer_resolved(registry, served, name, true)
-}
-
-fn answer_resolved<'a>(
-    registry: &WorkerRegistry,
-    served: &'a ServedCards,
-    name: &str,
-    revalidate: bool,
-) -> Answer<'a> {
-    match registry.resolve_model_alias(name) {
-        Some(model) => {
-            let generation = registry.model_generation(&model);
-            let live = generation.as_ref().map(|generation| generation.routing());
-            // The model's published card while the self-hosted worker it came from still stands
-            // in the live index at the same card generation; else the live index's.
-            if let (Some(live), Some((published, holder))) = (live, served.card_with_holder(&model))
-            {
-                if live.holds_self_hosted(holder) {
-                    return Answer::Alias {
-                        model,
-                        card: Some(Cow::Borrowed(published)),
-                    };
-                }
-            }
-            if revalidate {
-                // Revalidate once when the live generation moved past the published holder so a
-                // concurrent replacement that promoted or rebound `name` cannot inherit the new
-                // generation of its former target (`add_model_alias` allocates a fresh binding).
+    let mut current = registry.resolve_model_alias(name);
+    let mut reloaded: Option<Arc<ModelWorkerSnapshot>> = None;
+    loop {
+        match current {
+            Some(model) => {
+                let generation = registry.model_generation(&model);
+                let live = generation.as_ref().map(|generation| generation.routing());
+                // The model's published card while an equivalent self-hosted holder still stands
+                // in the live index at the same card generation; else the live index's.
+                let card = match (live, &reloaded) {
+                    (Some(live), None) => served
+                        .card_with_holder(&model)
+                        .filter(|&(_, holder)| live.holds_self_hosted(holder))
+                        .map(|(published, _)| Cow::Borrowed(published))
+                        .or_else(|| live.self_hosted_card(&model).map(Cow::Owned)),
+                    (Some(live), Some(fleet)) => fleet
+                        .routing()
+                        .served_cards()
+                        .card_with_holder(&model)
+                        .filter(|&(_, holder)| live.holds_self_hosted(holder))
+                        .map(|(published, _)| {
+                            Cow::Owned(relabel_alias(
+                                Cow::Borrowed(published),
+                                published.id.clone(),
+                            ))
+                        })
+                        .or_else(|| live.self_hosted_card(&model).map(Cow::Owned)),
+                    (None, _) => None,
+                };
+                // Revalidate the alias binding by identity after selecting the card on every path
+                // (fast path, live fallback, and retries) so a concurrent replacement that
+                // promoted or rebound `name` cannot inherit the new generation of its former
+                // target (`add_model_alias` allocates a fresh binding).
                 match registry.resolve_model_alias(name) {
-                    Some(current) if Arc::ptr_eq(&current, &model) => {}
-                    _ => return answer_resolved(registry, served, name, false),
+                    Some(same) if Arc::ptr_eq(&same, &model) => {
+                        return Answer::Alias { model, card };
+                    }
+                    other => {
+                        current = other;
+                        reloaded = Some(registry.global_generation());
+                    }
                 }
             }
-            let card = live
-                .and_then(|live| live.self_hosted_card(&model))
-                .map(Cow::Owned);
-            Answer::Alias { model, card }
-        }
-        None => Answer::Model(served.card(name).map(Cow::Borrowed).or_else(|| {
-            registry
-                .model_generation(name)
-                .and_then(|live| live.routing().self_hosted_card(name))
+            None => {
+                let card = match &reloaded {
+                    None => served.card(name).map(Cow::Borrowed),
+                    Some(fleet) => fleet.routing().served_cards().card(name).map(|published| {
+                        Cow::Owned(relabel_alias(
+                            Cow::Borrowed(published),
+                            published.id.clone(),
+                        ))
+                    }),
+                }
                 .or_else(|| {
-                    (!revalidate).then(|| {
-                        registry
-                            .global_generation()
-                            .routing()
-                            .served_cards()
-                            .card(name)
-                            .cloned()
-                    })?
-                })
-                .map(Cow::Owned)
-        })),
+                    registry
+                        .model_generation(name)
+                        .and_then(|live| live.routing().self_hosted_card(name))
+                        .map(Cow::Owned)
+                });
+                return Answer::Model(card);
+            }
+        }
     }
 }
 
@@ -393,11 +451,7 @@ fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<Model
             Answer::Model(card) => cards.extend(card.map(Cow::into_owned)),
             Answer::Alias {
                 card: Some(card), ..
-            } => aliases.push(ModelCard {
-                id: published.id.clone(),
-                aliases: Vec::new(),
-                ..card.into_owned()
-            }),
+            } => aliases.push(relabel_alias(card, published.id.clone())),
             Answer::Alias { card: None, .. } => {}
         }
     }
@@ -423,11 +477,7 @@ fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<Model
             } if matched.is_some() => aliases.extend(matched.cloned()),
             Answer::Alias {
                 card: Some(card), ..
-            } => aliases.push(ModelCard {
-                id: name.clone(),
-                aliases: Vec::new(),
-                ..card.into_owned()
-            }),
+            } => aliases.push(relabel_alias(card, name.clone())),
             Answer::Model(card) => cards.extend(card.map(Cow::into_owned)),
             Answer::Alias { card: None, .. } => {}
         }
