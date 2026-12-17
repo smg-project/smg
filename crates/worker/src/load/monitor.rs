@@ -1120,7 +1120,10 @@ impl PushedFile {
             .zip(&self.samples)
             .fold(0, |mask, (row, s)| {
                 let bit = rank_bit(row.dp_rank);
-                if s.rejected
+                // A rejection leaves an independently polled limit intact.
+                if (s.rejected
+                    && (s.pushed_sample_at.is_some()
+                        || !matches!(s.width, RowWidth::Verified { count, .. } if count == rows)))
                     || s.explicit_width.is_some_and(|(n, sampled)| {
                         n < rows && s.pushed_sample_at.is_none_or(|at| sampled == at)
                     })
@@ -1522,7 +1525,9 @@ impl RankSample {
         width: RowWidth,
         clear_floor: bool,
     ) -> Self {
-        let measured = (row.max_total_num_tokens > 0 && !row.is_placeholder)
+        // The servicer can report handshake capacity before the first
+        // scheduler snapshot. Only usage needs a non-placeholder row.
+        let measured = (row.max_total_num_tokens > 0)
             .then_some(CountTime::polled(at, row.sampled_at.unwrap_or(at)));
         Self {
             version,
@@ -1540,7 +1545,7 @@ impl RankSample {
             explicit_width: None,
             advertised: if clear_floor { None } else { self.advertised },
             unpublished: false,
-            used: measured,
+            used: measured.filter(|_| !row.is_placeholder),
             total: measured,
             count_floor: self.count_floor,
             verdict_excluded: false,
@@ -2082,18 +2087,31 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
         }
+        let s = &mut file.samples[at];
         if keep_live {
-            // The stream is alive, but this receipt cannot replace a
-            // current row, redate it, or clear its overload veto.
-            let sample = &mut file.samples[at];
-            sample.rejected = true;
-            let floor = sample.width.pushed_floor();
-            sample.width = RowWidth::Unverified(if retired {
-                floor
-            } else {
-                floor.max(stated.unwrap_or(0))
-            });
-        } else if let Some(s) = file.samples.get_mut(at) {
+            // Ordering pressure against a poll must not discard the
+            // first usable width advertisement after a cold start.
+            if !retired
+                && s.pushed_sample_at.is_none()
+                && s.last_pushed_at.is_none_or(|last| sampled_at > last)
+                && s.explicit_width.is_some_and(|(_, at)| at == sampled_at)
+            {
+                s.advertised = s.explicit_width;
+            }
+            s.rejected = true;
+            let corroborated = !retired
+                && s.pushed_sample_at.is_none()
+                && matches!(s.width, RowWidth::Verified { count, .. }
+                    if stated.is_none_or(|n| n == count));
+            if !corroborated {
+                let floor = s.width.pushed_floor();
+                s.width = RowWidth::Unverified(if retired {
+                    floor
+                } else {
+                    floor.max(stated.unwrap_or(0))
+                });
+            }
+        } else {
             let stale = retired
                 || file.width.barrier.is_some_and(|b| sampled_at < b)
                 || s.last_pushed_at.is_some_and(|p| sampled_at < p);
@@ -2868,9 +2886,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(received);
             }
         }
-        // A rejected receipt can flush the file again. Preserve the
-        // poll time when it replaced every push on the file.
-        if !stale && refreshed && file.samples.iter().all(|s| s.pushed_sample_at.is_none()) {
+        // A rejected receipt can flush the file again. An omitted,
+        // already published push does not date the new poll.
+        if !stale && refreshed && pushed == 0 {
             // Only the rows this reply refreshed date its publication.
             // Omitted ranks keep their own per-row sample times.
             file.report.sampled_at = Some(oldest_copied);
