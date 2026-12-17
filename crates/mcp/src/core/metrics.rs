@@ -117,8 +117,8 @@ impl McpMetrics {
 
     /// Drop `tool`'s latency stats unless `held` returns true. `held` runs under the latency
     /// shard's write lock so a new sample cannot arrive between the check and removal if the
-    /// tool is held again. Keep `held` short. It must neither
-    /// read nor record these stats because the lock is not reentrant.
+    /// tool is held again. Keep `held` short. It must neither read nor record these stats
+    /// because the lock is not reentrant.
     pub(crate) fn forget_tool_latency_unless(
         &self,
         tool: &QualifiedToolName,

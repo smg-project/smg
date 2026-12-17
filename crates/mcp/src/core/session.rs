@@ -103,7 +103,7 @@ impl<'a> McpToolSession<'a> {
         let (mut mcp_tools, listed_by) =
             Self::collect_visible_mcp_tools(orchestrator, &mcp_servers, &server_keys);
         // Check after reading tools to catch keys lost during setup. If listing succeeded,
-        // report a missing key as a missing server, as a call would, even for an empty list.
+        // report a missing key as a missing server, as a call would, instead of an empty list.
         for binding in &mut mcp_servers {
             if binding.list_error.is_none()
                 && binding

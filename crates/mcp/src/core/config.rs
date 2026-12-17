@@ -31,8 +31,8 @@ pub struct McpConfig {
     pub policy: PolicyConfig,
 }
 
-/// Check explicit `server:tool` decisions before server trust settings.
-/// The global default applies when neither policies nor annotations decide.
+/// Explicit `server:tool` decisions come first. A server-step `deny` is final, as is `allow`
+/// from a `Trusted` server. Annotations, then the global default, decide everything else.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PolicyConfig {
     /// Defaults to `allow`.
