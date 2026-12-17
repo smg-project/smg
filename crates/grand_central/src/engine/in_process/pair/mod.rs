@@ -56,8 +56,8 @@ use crate::{
         demands::{Demands, UnmetDemand},
         framework::{
             admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, written, Apart,
-            Engine, FollowsBy, Issuing, PairPools, PrefillHolders, Scratch, ShedOver,
-            UNWRITTEN_ROOM,
+            Engine, FollowsBy, Issuing, PairPools, PrefillHolders, Scratch, SessionHitCanary,
+            ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -1328,11 +1328,25 @@ pub(super) fn stamp_pair_hits(
 ) -> [Option<NonZeroU32>; 2] {
     let prefill_hit = prefill_side
         .and_then(|(pool, cx)| {
-            pool.stamp_session_hit_fresh(engine, facts, Phase::Prefill, cx, prefills)
+            pool.stamp_session_hit_fresh(
+                engine,
+                facts,
+                Phase::Prefill,
+                SessionHitCanary::Asked,
+                cx,
+                prefills,
+            )
         })
         .and_then(|place| NonZeroU32::new(place.saturating_add(1)));
     let decode_hit = decode_records
-        .stamp_session_hit_fresh(engine, facts, Phase::Decode, decode_cx, decodes)
+        .stamp_session_hit_fresh(
+            engine,
+            facts,
+            Phase::Decode,
+            SessionHitCanary::Asked,
+            decode_cx,
+            decodes,
+        )
         .and_then(|place| NonZeroU32::new(place.saturating_add(1)));
     [prefill_hit, decode_hit]
 }

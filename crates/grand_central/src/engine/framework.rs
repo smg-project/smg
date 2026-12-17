@@ -36,8 +36,6 @@ use super::{
     records::{PoolRecords, RowWords},
     RefusedPlaces,
 };
-#[cfg(feature = "in-process")]
-use crate::stages::scorers::SessionAffinity;
 // `Membership` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::tracking::lease::Membership;
@@ -63,10 +61,10 @@ use crate::{
         round_robin::RoundRobin,
     },
     stages::{
-        filters::RowTests,
+        filters::{RowTests, SessionHitFilters},
         lifecycle::Lifecycle,
         pickers::{push_turn, target_of, Best},
-        scorers::{FewestSessions, LeastRequests},
+        scorers::{FewestSessions, LeastRequests, SessionAffinity},
     },
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
@@ -1483,7 +1481,7 @@ impl Profile {
         self.scopes().next().is_some()
     }
 
-    #[cfg(feature = "in-process")]
+    /// Whether this profile's own stages may read `Candidate::session_hit`.
     fn reads_session_hit(&self) -> bool {
         self.scoped()
             || self
@@ -8088,21 +8086,24 @@ pub struct Engine {
     /// (`StageRegistry::own`): none for an engine made in code.
     #[cfg(feature = "in-process")]
     stage_table: Option<u64>,
-    /// The two words a front's own decision keeps of a row, made ready
+    /// The three words a front's own decision keeps of a row, made ready
     /// (`RowWords`): whether a stage reads a worker's count of session
-    /// keys, as the needs say, and whether a row is stamped the age of its
-    /// report (`LoadRow::report_age_ms`).
+    /// keys, as the needs say, whether a row is stamped the age of its
+    /// report (`LoadRow::report_age_ms`), and whether any stage may read
+    /// `Candidate::session_hit`.
     ///
-    /// No row is stamped where nothing a decision of the document runs
-    /// can read that age: the stage table that made the stages is the
-    /// stock one, whose number is zero (`StageRegistry::own`). A table
-    /// takes another number with each stage a host adds and with each
-    /// plugin it is handed: a plugin's view shows the age, and a stage of
-    /// a host's own reads its row whole. The stock stages read the
-    /// sample's instant. Said where a document's build makes the engine
-    /// ([`Engine::built`]): one made in code says nothing, and its rows
-    /// are stamped the age as ever ([`Self::reads_report_age`]). Said
-    /// again behind each write of the needs ([`Self::rows_said`]).
+    /// No row is stamped the age where nothing a decision of the document runs
+    /// can read it: the stage table that made the stages is the stock one,
+    /// whose number is zero (`StageRegistry::own`). A table takes another
+    /// number with each stage a host adds and with each plugin it is handed:
+    /// a plugin's view shows both the age and `session_hit`, and a stage of
+    /// a host's own reads its row whole. Under the stock table, `session_hit`
+    /// is read only where a profile holds `session-affinity` or a scoped
+    /// stage (`Profile::reads_session_hit`). Said where a document's build
+    /// makes the engine ([`Engine::built`]): a hand-built engine
+    /// (`stage_table == None`, [`Engine::new`]) stamps both the age
+    /// ([`Self::reads_report_age`]) and `session_hit` (`with_session_hit(true)`).
+    /// Said again behind each write of the needs ([`Self::rows_said`]).
     #[cfg(feature = "in-process")]
     front_rows: RowWords,
     /// The kinds of event the document takes, but for its counts of sends
@@ -8114,6 +8115,18 @@ pub struct Engine {
     /// The stages' answers alone, as [`Self::hears`] folds them, without
     /// the engine's own ([`Self::hears_beside_table`]).
     stages_hear: EventSet,
+}
+
+/// Which canary profile a single decision runs when resolving active filters for `session_hit`.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SessionHitCanary {
+    /// Binding's own profile (`Engine::decide`, `Engine::decide_keeping`).
+    Own,
+    /// Check `canary.takes(facts)` (`Engine::decide_by_request`, `Engine::decide_keeping_by_request`).
+    Asked,
+    /// Binding's canary profile (`Engine::decide_by_canary`).
+    Taken,
 }
 
 /// A stage by its place in the engine. The engine lists by it the stages
@@ -11104,6 +11117,75 @@ impl Engine {
     #[inline(always)]
     pub(crate) const fn reads_session_hit(&self) -> bool {
         self.front_rows.session_hit()
+    }
+
+    /// Whether the profile at `index` (or a non-stock stage table) may read
+    /// `Candidate::session_hit`.
+    pub(crate) fn profile_may_read_session_hit(&self, index: u16) -> bool {
+        #[cfg(feature = "in-process")]
+        if self.stage_table != Some(0) {
+            return true;
+        }
+        self.profiles
+            .get(usize::from(index))
+            .is_some_and(|profile| profile.reads_session_hit())
+    }
+
+    /// Stock filter description for `index` used when predicting which session pin survives.
+    pub(crate) fn session_hit_filters_for_profile(&self, index: u16) -> SessionHitFilters {
+        let at = usize::from(index);
+        let Some(profile) = self.profiles.get(at) else {
+            return SessionHitFilters::healthy_only();
+        };
+        SessionHitFilters::of_profile(&profile.filters, self.row_tests[at])
+    }
+
+    /// Stock filter description for the profile chosen by `drawn`.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn session_hit_filters_for_drawn(&self, drawn: Drawn) -> SessionHitFilters {
+        self.session_hit_filters_for_profile(drawn.index)
+    }
+
+    /// Stock filter description of the active profile that will run for `(facts, phase)`,
+    /// matching how `decide_as`, `decide_pair_into`, and `decode_again` resolve bindings and
+    /// canaries.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn session_hit_filters(
+        &self,
+        facts: &RequestFacts<'_>,
+        phase: Phase,
+        canary: SessionHitCanary,
+    ) -> SessionHitFilters {
+        let index = match phase {
+            Phase::Prefill | Phase::Decode => {
+                let entry = self.pair_entry_of(facts).or_else(|| {
+                    (phase == Phase::Decode)
+                        .then(|| self.pair_first_taker(facts.model))
+                        .flatten()
+                });
+                let Some(entry) = entry else {
+                    return SessionHitFilters::healthy_only();
+                };
+                let taken = entry.canary.as_ref().filter(|c| c.takes(facts));
+                let sides = taken.map_or_else(|| live_sides(&entry.binding), |c| c.sides());
+                sides[usize::from(phase == Phase::Decode)]
+            }
+            Phase::Single | Phase::Encode => {
+                let Some((entry, index, _)) = self.resolve_of(facts, phase) else {
+                    return SessionHitFilters::healthy_only();
+                };
+                match canary {
+                    SessionHitCanary::Own => index,
+                    SessionHitCanary::Taken => entry.canary.as_ref().map_or(index, |c| c.profile),
+                    SessionHitCanary::Asked => entry
+                        .canary
+                        .as_ref()
+                        .filter(|c| c.takes(facts))
+                        .map_or(index, |c| c.profile),
+                }
+            }
+        };
+        self.session_hit_filters_for_profile(index)
     }
 
     /// The three words a front's own decision keeps of a row, as the engine

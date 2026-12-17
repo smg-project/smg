@@ -366,6 +366,7 @@ fn write_kept_marks_and_clears_session_hit_per_phase() {
             spec.engine(),
             &prefill_facts,
             Phase::Prefill,
+            SessionHitCanary::Own,
             &Constraints::default(),
             rows,
         );
@@ -390,6 +391,7 @@ fn write_kept_marks_and_clears_session_hit_per_phase() {
             spec.engine(),
             &prefill_facts,
             Phase::Decode,
+            SessionHitCanary::Own,
             &Constraints::default(),
             rows,
         );
@@ -701,5 +703,563 @@ fn drawn_session_hit_fails_over_when_preferred_pin_is_unhealthy_or_stalled() {
     assert!(
         saw_hit.load(Ordering::Relaxed),
         "held() failover pin 1 must see session_hit when preferred pin 0 is outside places"
+    );
+}
+
+#[test]
+fn session_hit_keeps_preferred_pin_when_tried_without_not_tried_filter() {
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let workers = fleet(2);
+    // `affinity_spec` uses `filter: ["healthy"]` (no `not-tried` filter).
+    let spec = affinity_spec(3.0);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+
+    pin_worker(spec.engine(), &pool, &workers, &clock, now, "talk-1", 0);
+    workers[0].set_status(WorkerStatus::NotReady);
+    pin_worker(spec.engine(), &pool, &workers, &clock, now, "talk-1", 1);
+    workers[0].set_status(WorkerStatus::Ready);
+    workers[0].increment_load();
+
+    let live = Live::at(spec.engine(), &clock, now, None, None);
+    let tried = [worker_id(workers[0].as_ref())];
+    let mut facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        tried: &tried,
+        ..single()
+    };
+    assert_eq!(
+        picked(&decide(
+            spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut facts,
+            &Constraints::default()
+        ))
+        .0,
+        0,
+        "without not-tried, both pins survive and preferred pin 0 keeps session_hit"
+    );
+}
+
+#[test]
+fn session_hit_keeps_preferred_pin_under_not_tried_soft_fallback() {
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "headers": ["x-pin"],
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "pin": { "filter": ["healthy"], "pick": "passthrough" },
+            "weighted": {
+                "filter": ["healthy", "has-room", "not-tried"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "sessions": {
+            "sticky": { "ttl_s": 10, "sweep_s": 10 }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*", "header": { "name": "x-pin", "values": ["1"] } },
+                "profile": "pin",
+                "sessions": "sticky"
+            },
+            {
+                "match": { "model": "*" },
+                "profile": "weighted"
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("spec parses");
+    let spec = AppliedSpec::validate(&doc).expect("spec validates");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let workers = fleet(3);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+
+    pin_worker(spec.engine(), &pool, &workers, &clock, now, "talk-1", 0);
+    workers[0].set_status(WorkerStatus::NotReady);
+    pin_worker(spec.engine(), &pool, &workers, &clock, now, "talk-1", 1);
+    workers[0].set_status(WorkerStatus::Ready);
+
+    // When has-room keeps [0, 2] (dropping 1) and both 0 and 2 are tried, not-tried falls
+    // back softly and keeps [0, 2], so preferred pin 0 must receive session_hit, not dropped 1.
+    let live = Live::at(spec.engine(), &clock, now, None, None);
+    let mut rows = Vec::new();
+    let (written, _) = pool.write(&workers, &live, &mut rows);
+    written[1].has_room = false;
+    let tried = [
+        worker_id(workers[0].as_ref()),
+        worker_id(workers[2].as_ref()),
+    ];
+    let facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        tried: &tried,
+        ..single()
+    };
+    let mut guard = SessionHitGuard::stamp(
+        &pool,
+        spec.engine(),
+        &facts,
+        Phase::Single,
+        SessionHitCanary::Own,
+        &Constraints::default(),
+        written,
+    );
+    assert_eq!(
+        guard
+            .rows_mut()
+            .iter()
+            .map(|r| r.session_hit)
+            .collect::<Vec<_>>(),
+        [true, false, false],
+        "has-room drops untried pin 1 before not-tried runs, so soft-fallback keeps pin 0"
+    );
+}
+
+#[test]
+fn session_hit_fails_over_when_preferred_pin_is_overloaded_under_has_capacity() {
+    #[derive(Debug)]
+    struct Overloaded(WorkerId);
+
+    impl WorkerVerdict for Overloaded {
+        fn overloaded(&self, _role: Role, key: (WorkerId, u16)) -> Option<bool> {
+            Some(key.0 == self.0)
+        }
+    }
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "headers": ["x-pin"],
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "pin": { "filter": ["healthy"], "pick": "passthrough" },
+            "with_cap": {
+                "filter": ["healthy", "has-capacity"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "sessions": {
+            "sticky": { "ttl_s": 10, "sweep_s": 10 }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*", "header": { "name": "x-pin", "values": ["1"] } },
+                "profile": "pin",
+                "sessions": "sticky"
+            },
+            {
+                "match": { "model": "*" },
+                "profile": "with_cap"
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("spec parses");
+    let spec = AppliedSpec::validate(&doc).expect("spec validates");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let workers = fleet(3);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+
+    pin_worker(spec.engine(), &pool, &workers, &clock, now, "talk-1", 0);
+    workers[0].set_status(WorkerStatus::NotReady);
+    pin_worker(spec.engine(), &pool, &workers, &clock, now, "talk-1", 1);
+    workers[0].set_status(WorkerStatus::Ready);
+    workers[1].increment_load();
+
+    let verdict = Overloaded(worker_id(workers[0].as_ref()));
+    let live =
+        Live::at(spec.engine(), &clock, now, None, None).judged_by(Role::Single, Some(&verdict));
+    let mut facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..single()
+    };
+    assert_eq!(
+        picked(&decide(
+            spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut facts,
+            &Constraints::default()
+        ))
+        .0,
+        1,
+        "has-capacity drops overloaded pin 0, so failover pin 1 must get session_hit and beat idle 2"
+    );
+
+    // Without an overload filter (`filter: ["healthy"]`), overloaded pin 0 survives and keeps hit.
+    let no_cap = affinity_spec(3.0);
+    let pool_no_cap = PoolRecords::new(&workers, &no_cap, &clock);
+    pin_worker(
+        no_cap.engine(),
+        &pool_no_cap,
+        &workers,
+        &clock,
+        now,
+        "talk-1",
+        0,
+    );
+    workers[0].set_status(WorkerStatus::NotReady);
+    pin_worker(
+        no_cap.engine(),
+        &pool_no_cap,
+        &workers,
+        &clock,
+        now,
+        "talk-1",
+        1,
+    );
+    workers[0].set_status(WorkerStatus::Ready);
+    workers[0].increment_load();
+    workers[0].increment_load();
+    let live_no_cap =
+        Live::at(no_cap.engine(), &clock, now, None, None).judged_by(Role::Single, Some(&verdict));
+    let mut facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..single()
+    };
+    assert_eq!(
+        picked(&decide(
+            no_cap.engine(),
+            &pool_no_cap,
+            &workers,
+            &live_no_cap,
+            &mut facts,
+            &Constraints::default()
+        ))
+        .0,
+        0,
+        "without has-capacity/not-overloaded, overloaded preferred pin 0 survives and keeps hit"
+    );
+}
+
+#[test]
+fn session_hit_resolves_eligible_duplicate_id_occurrence_in_draw_and_whole_pass() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::{
+        engine::framework::{Scorer, TieBand},
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct RowHitAt {
+        place: u32,
+        saw_hit: Arc<AtomicBool>,
+    }
+
+    impl Lifecycle for RowHitAt {}
+
+    impl Scorer for RowHitAt {
+        fn name(&self) -> &'static str {
+            "row-hit-place"
+        }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
+
+        fn score(
+            &self,
+            _facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            for (&i, slot) in kept.iter().zip(out.iter_mut()) {
+                let c = &candidates[i as usize];
+                if c.position == self.place && c.session_hit {
+                    self.saw_hit.store(true, Ordering::Relaxed);
+                }
+                *slot = if c.session_hit { 1.0 } else { 0.0 };
+            }
+            TieBand(0.0)
+        }
+    }
+
+    // 16 workers with duplicate worker ID at places 0 and 1.
+    let mut workers = fleet(16);
+    workers[1] = ready_worker(&url(0), MODEL);
+    assert_eq!(
+        worker_id(workers[0].as_ref()),
+        worker_id(workers[1].as_ref())
+    );
+
+    let saw_hit = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&saw_hit);
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer("row-hit-place", move || {
+            Box::new(RowHitAt {
+                place: 1,
+                saw_hit: Arc::clone(&seen),
+            })
+        })
+        .expect("free scorer name");
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "headers": ["x-pin"],
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "pin": { "filter": ["healthy"], "pick": "passthrough" },
+            "drawn": {
+                "filter": ["healthy"],
+                "score": ["row-hit-place"],
+                "pick": "power-of-two-count-first"
+            }
+        },
+        "sessions": {
+            "sticky": { "ttl_s": 10, "sweep_s": 10 }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*", "header": { "name": "x-pin", "values": ["1"] } },
+                "profile": "pin",
+                "sessions": "sticky"
+            },
+            {
+                "match": { "model": "*" },
+                "profile": "drawn"
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("spec parses");
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+
+    pin_worker(spec.engine(), &pool, &workers, &clock, now, "talk-1", 0);
+
+    // Stall place 0: place 1 carries the same pinned worker ID and is eligible.
+    let stalled = [0];
+    let cx = Constraints {
+        stalled: &stalled,
+        ..Constraints::default()
+    };
+    let live = Live::at(spec.engine(), &clock, now, None, None);
+
+    // Lazy draw road (seed 1 draws places 1 and 5 under power-of-two-count-first).
+    let mut facts = RequestFacts {
+        seed: 1,
+        session_key: Identity::plain("talk-1"),
+        ..single()
+    };
+    let unsaid = pool.facts(&live, false);
+    assert!(
+        spec.engine()
+            .drawn_or_again(&facts, &unsaid, pool.len())
+            .is_some(),
+        "must exercise lazy draw road"
+    );
+    let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+    assert!(
+        saw_hit.swap(false, Ordering::Relaxed),
+        "lazy draw must mark eligible duplicate-ID occurrence at place 1"
+    );
+    assert_eq!(picked(&decision).0, 1);
+
+    // Whole pass road (using cx.places to force whole pass over [0, 1, 2]).
+    let places = [0, 1, 2];
+    let whole_cx = Constraints {
+        places: Some(&places),
+        stalled: &stalled,
+        ..Constraints::default()
+    };
+    let mut facts = RequestFacts {
+        seed: 1,
+        session_key: Identity::plain("talk-1"),
+        ..single()
+    };
+    let _ = decide(spec.engine(), &pool, &workers, &live, &mut facts, &whole_cx);
+    assert!(
+        saw_hit.load(Ordering::Relaxed),
+        "whole pass must also mark eligible duplicate-ID occurrence at place 1"
+    );
+}
+
+#[test]
+fn drawn_session_hit_reuses_sampled_pin_state_without_rereading() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::{
+        engine::framework::{Scorer, TieBand},
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct FlipPinAfterOther {
+        pin_id: WorkerId,
+        pin_worker: Arc<dyn Worker>,
+        pin_reads: Arc<AtomicUsize>,
+    }
+
+    impl WorkerVerdict for FlipPinAfterOther {
+        fn overloaded(&self, _role: Role, key: (WorkerId, u16)) -> Option<bool> {
+            if key.0 == self.pin_id {
+                self.pin_reads.fetch_add(1, Ordering::Relaxed);
+            } else {
+                // Flip pinned worker to NotReady after selection, before draw writes its row.
+                self.pin_worker.set_status(WorkerStatus::NotReady);
+            }
+            Some(false)
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordPinHit {
+        pin_id: WorkerId,
+        saw_hit: Arc<AtomicBool>,
+    }
+
+    impl Lifecycle for RecordPinHit {}
+
+    impl Scorer for RecordPinHit {
+        fn name(&self) -> &'static str {
+            "record-pin-hit"
+        }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
+
+        fn score(
+            &self,
+            _facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            for (&i, slot) in kept.iter().zip(out.iter_mut()) {
+                let c = &candidates[i as usize];
+                if c.id == self.pin_id && c.session_hit {
+                    self.saw_hit.store(true, Ordering::Relaxed);
+                }
+                *slot = if c.session_hit { 1.0 } else { 0.0 };
+            }
+            TieBand(0.0)
+        }
+    }
+
+    // Include one unpublished worker so pool.states is empty and Singly reads worker objects.
+    let mut workers = fleet(16);
+    let unpublished = <BasicWorkerBuilder>::new(url(15))
+        .health_config(no_health_check())
+        .build();
+    workers[15] = Arc::new(unpublished);
+    let pin_id = worker_id(workers[0].as_ref());
+
+    let saw_hit = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&saw_hit);
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer("record-pin-hit", move || {
+            Box::new(RecordPinHit {
+                pin_id,
+                saw_hit: Arc::clone(&seen),
+            })
+        })
+        .expect("free scorer name");
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "headers": ["x-pin"],
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "pin": { "filter": ["healthy"], "pick": "passthrough" },
+            "drawn": {
+                "filter": ["healthy"],
+                "score": ["record-pin-hit"],
+                "pick": "power-of-two"
+            }
+        },
+        "sessions": {
+            "sticky": { "ttl_s": 10, "sweep_s": 10 }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*", "header": { "name": "x-pin", "values": ["1"] } },
+                "profile": "pin",
+                "sessions": "sticky"
+            },
+            {
+                "match": { "model": "*" },
+                "profile": "drawn"
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("spec parses");
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+
+    pin_worker(spec.engine(), &pool, &workers, &clock, now, "talk-1", 0);
+
+    // Run across seeds until a draw visits another worker first and pin 0 second.
+    let mut saw_consistent = false;
+    for seed in 1..=256u64 {
+        workers[0].set_status(WorkerStatus::Ready);
+        let pin_reads = Arc::new(AtomicUsize::new(0));
+        let verdict = FlipPinAfterOther {
+            pin_id,
+            pin_worker: Arc::clone(&workers[0]),
+            pin_reads: Arc::clone(&pin_reads),
+        };
+        let live = Live::at(spec.engine(), &clock, now, None, None)
+            .judged_by(Role::Single, Some(&verdict));
+        let mut facts = RequestFacts {
+            seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            session_key: Identity::plain("talk-1"),
+            ..single()
+        };
+        let _ = decide(
+            spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut facts,
+            &Constraints::default(),
+        );
+        // Pin 0 was flipped by another worker during the draw, so if the draw reused its sampled
+        // row it stayed healthy with session_hit=true and was read only once.
+        if workers[0].status() == WorkerStatus::NotReady {
+            assert_eq!(
+                pin_reads.load(Ordering::Relaxed),
+                1,
+                "pinned worker must be sampled once per drawn decision"
+            );
+            if saw_hit.swap(false, Ordering::Relaxed) {
+                saw_consistent = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_consistent,
+        "drawn pin 0 must reuse its sampled ready state instead of rereading NotReady"
     );
 }

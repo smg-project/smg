@@ -1835,15 +1835,15 @@ fn encode_session_hit_stamps_all_three_sides_and_clears_kept_rows() {
     };
     let own = host.engine.loaded();
     let table = own.document.spec.engine().sessions();
-    for (phase, list, place) in [
-        (Phase::Prefill, 0, 0),
-        (Phase::Decode, 1, 1),
-        (Phase::Encode, 2, 0),
+    for (phase, list, place, key) in [
+        (Phase::Prefill, 0, 0, "talk-1"),
+        (Phase::Decode, 1, 1, "talk-1"),
+        (Phase::Encode, 2, 0, "item-a"),
     ] {
         let f = RequestFacts {
             model: "model-a",
             phase,
-            session_key: Identity::plain("talk-1"),
+            session_key: Identity::plain(key),
             ..RequestFacts::default()
         };
         let _ = table.claim(
@@ -1857,15 +1857,15 @@ fn encode_session_hit_stamps_all_three_sides_and_clears_kept_rows() {
     }
 
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
-    let keys = [Identity::plain("item-a")];
-    let items = EncodeItems {
-        keys: &keys,
-        ..EncodeItems::default()
-    };
     let now = Instant::now();
     let mut placed = EncodePlaced::new();
-    let mut decide = |key: Option<&str>| {
+    let mut decide = |key: Option<&str>, item_key: &str| {
         placed.clear();
+        let keys = [Identity::plain(item_key)];
+        let items = EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        };
         let lists = host.lists(said);
         let mut request = Request {
             id: b"",
@@ -1889,11 +1889,12 @@ fn encode_session_hit_stamps_all_three_sides_and_clears_kept_rows() {
         (prefill, decode, encoder)
     };
 
-    // Keyed request favors loaded pinned workers: prefill 0, decode 1, encode 0.
-    assert_eq!(decide(Some("talk-1")), (0, 1, 0));
-    // Unkeyed request on the same thread picks idle workers: prefill 1, decode 0, encode 1.
-    assert_eq!(decide(None), (1, 0, 1));
-    // Repeat keyed then another key on the same thread.
-    assert_eq!(decide(Some("talk-1")), (0, 1, 0));
-    assert_eq!(decide(Some("talk-2")), (1, 0, 1));
+    // Request key pins prefill 0 and decode 1; item key "item-a" pins encode 0.
+    assert_eq!(decide(Some("talk-1"), "item-a"), (0, 1, 0));
+    // Removing request key clears prefill/decode kept rows; unchanged item keeps encoder 0.
+    assert_eq!(decide(None, "item-a"), (1, 0, 0));
+    // Changing request key moves only the pair; unchanged item keeps encoder 0.
+    assert_eq!(decide(Some("talk-2"), "item-a"), (1, 0, 0));
+    // Changing item key moves encoder to idle 1 while request key keeps prefill 0 and decode 1.
+    assert_eq!(decide(Some("talk-1"), "item-b"), (0, 1, 1));
 }

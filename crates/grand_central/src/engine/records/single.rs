@@ -17,7 +17,7 @@ use smg_worker::{identity::basic::Worker, runtime::published_word};
 use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, SessionHitGuard, Singly};
 use crate::engine::{
     decision::{Decision, Target},
-    framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch},
+    framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch, SessionHitCanary},
     view::{Candidate, Constraints, PoolFacts, RequestFacts},
 };
 
@@ -178,11 +178,12 @@ impl PoolRecords {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        let hit = self.drawn_session_hit(engine, facts, singly, cx);
+        let hit = self.drawn_session_hit(engine, drawn, facts, singly, cx);
         let mut write = |fixed: &Candidate, row: &mut Candidate| {
-            singly.write(fixed, row);
-            if hit == Some(fixed.position) {
-                row.session_hit = true;
+            if let Some(cached) = hit.find(fixed.position) {
+                *row = *cached;
+            } else {
+                singly.write(fixed, row);
             }
         };
         engine.decide_drawn::<AGAIN>(
@@ -267,7 +268,13 @@ impl PoolRecords {
             None => self.write_over::<true, false>(workers, live, whole, stands),
         };
         if HIT {
-            let mut stamped = SessionHitGuard::stamp(self, engine, facts, facts.phase, cx, rows);
+            let canary = if ASKED {
+                SessionHitCanary::Asked
+            } else {
+                SessionHitCanary::Own
+            };
+            let mut stamped =
+                SessionHitGuard::stamp(self, engine, facts, facts.phase, canary, cx, rows);
             return self.pass::<ASKED>(engine, facts, &pool_facts, stamped.rows_mut(), cx, scratch);
         }
         self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
@@ -606,7 +613,13 @@ fn decide_body<const ASKED: bool, const RETRY: bool, const AGAIN: bool, const HI
         }
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
         if HIT {
-            let mut stamped = SessionHitGuard::stamp(pool, engine, facts, facts.phase, cx, rows);
+            let canary = if ASKED {
+                SessionHitCanary::Asked
+            } else {
+                SessionHitCanary::Own
+            };
+            let mut stamped =
+                SessionHitGuard::stamp(pool, engine, facts, facts.phase, canary, cx, rows);
             return pool.pass::<ASKED>(engine, facts, &pool_facts, stamped.rows_mut(), cx, scratch);
         }
         pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
@@ -714,6 +727,7 @@ fn by_canary_body<const VETOED: bool, const HIT: bool>(
                     engine,
                     facts,
                     facts.phase,
+                    SessionHitCanary::Taken,
                     cx,
                     rows,
                 ))

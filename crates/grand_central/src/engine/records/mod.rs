@@ -68,7 +68,7 @@ use self::{kinds::Kinds, places::Places};
 use super::decision::PairSide;
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
-    framework::{Engine, Scratch},
+    framework::{Drawn, Engine, Scratch, SessionHitCanary},
     sticky_sessions::SessionPins,
     view::{
         Candidate, Constraints, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
@@ -80,6 +80,7 @@ use crate::{
     document::spec::AppliedSpec,
     load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
     policies::round_robin::RoundRobin,
+    stages::filters::SessionHitFilters,
 };
 
 /// A worker's id in the engine's own state (a load stage's credit of
@@ -200,7 +201,7 @@ pub struct Live<'a> {
     /// The name the request's session key is counted under on a worker
     /// object, where a stage of the spec reads the key's in-flight count.
     counted_key: Option<&'a str>,
-    /// The engine's two words on a row ([`RowWords`]); which rows are
+    /// The engine's three words on a row ([`RowWords`]); which rows are
     /// stamped their report's age is [`Self::of_front`]'s.
     row: RowWords,
     /// Whether nobody reads the best rows of the decision's trace
@@ -313,7 +314,7 @@ impl<'a> Live<'a> {
         Self::made(engine, clock, now, loads, session_key, row)
     }
 
-    /// [`Self::at`] with `row`, the engine's two words on a row: the one
+    /// [`Self::at`] with `row`, the engine's three words on a row: the one
     /// body of [`Self::at`] and of [`Self::of_front`].
     #[inline(always)]
     fn made(
@@ -1770,6 +1771,7 @@ impl PoolRecords {
         engine: &Engine,
         facts: &RequestFacts<'_>,
         phase: Phase,
+        canary: SessionHitCanary,
         cx: &Constraints<'_>,
         rows: &mut [Candidate],
     ) -> Option<u32> {
@@ -1782,67 +1784,110 @@ impl PoolRecords {
         if pins == [WorkerId(0); 2] {
             return None;
         }
-        let place = self.select_session_hit(facts, cx, pins, |at| {
-            rows.get(at as usize).map(|row| row.health)
-        })?;
+        let filters = engine.session_hit_filters(facts, phase, canary);
+        let place = self.select_session_hit(facts, cx, pins, filters, rows)?;
         let row = rows.get_mut(place as usize)?;
         row.session_hit = true;
         Some(place)
     }
 
+    /// Selects the first pin occurrence expected to survive `cx.places` and the active profile's
+    /// stock filters (`healthy`, `not-overloaded`, `has-capacity`, `has-room`, `not-tried`,
+    /// including soft-filter order and overload/soft fallback). Custom and plugin filters run
+    /// inside the pass after stamping.
     fn select_session_hit(
         &self,
         facts: &RequestFacts<'_>,
         cx: &Constraints<'_>,
         pins: SessionPins,
-        health_at: impl Fn(u32) -> Option<Health>,
+        filters: SessionHitFilters,
+        rows: &[Candidate],
     ) -> Option<u32> {
-        let mut routable_fallback = None;
-        let mut fallback = None;
+        let mut best: Option<(u32, u8)> = None;
         for pin in pins {
             if pin == WorkerId(0) {
                 continue;
             }
-            let Some(place) = self.places.first_of_id(pin) else {
-                continue;
-            };
-            if let Some(places) = cx.places {
-                if places.binary_search(&place).is_err() {
-                    continue;
+            for &place in self.places.places_of_id(pin) {
+                if let Some(places) = cx.places {
+                    if places.binary_search(&place).is_err() {
+                        continue;
+                    }
                 }
-            }
-            let routable = health_at(place)
-                .is_some_and(|health| health.routable_ignoring_overload())
-                && (cx.stalled.is_empty() || cx.stalled.binary_search(&place).is_err());
-            if routable {
-                if !facts.tried.contains(&pin) && !cx.excluded.contains(&pin) {
+                let Some(row) = rows.get(place as usize) else {
+                    continue;
+                };
+                let rank = filters.rank(facts, row, place, cx);
+                if rank == SessionHitFilters::BEST_RANK {
                     return Some(place);
                 }
-                routable_fallback = routable_fallback.or(Some(place));
-            } else {
-                fallback = fallback.or(Some(place));
+                if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+                    best = Some((place, rank));
+                }
             }
         }
-        routable_fallback.or(fallback)
+        best.map(|(place, _)| place)
     }
 
+    /// Samples pinned workers once through `singly` for a lazy draw, stamping `session_hit` on
+    /// the best surviving pin occurrence and returning the sampled rows so the draw reuses them
+    /// without re-reading worker objects.
     #[inline(never)]
     fn drawn_session_hit(
         &self,
         engine: &Engine,
+        drawn: Drawn,
         facts: &RequestFacts<'_>,
         singly: &Singly<'_>,
         cx: &Constraints<'_>,
-    ) -> Option<u32> {
+    ) -> DrawnSessionHit {
         let table = engine.sessions();
         if table.is_empty() {
-            return None;
+            return DrawnSessionHit::NONE;
         }
         let pins = table.pins_at(facts.session(), facts.now_micros);
         if pins == [WorkerId(0); 2] {
-            return None;
+            return DrawnSessionHit::NONE;
         }
-        self.select_session_hit(facts, cx, pins, |at| singly.health_at(at))
+        let filters = engine.session_hit_filters_for_drawn(drawn);
+        let mut sampled: [Option<(u32, Candidate)>; 2] = [None, None];
+        let mut sampled_len = 0usize;
+        let mut best: Option<(u32, Candidate, u8)> = None;
+        for pin in pins {
+            if pin == WorkerId(0) {
+                continue;
+            }
+            for &place in self.places.places_of_id(pin) {
+                if let Some(places) = cx.places {
+                    if places.binary_search(&place).is_err() {
+                        continue;
+                    }
+                }
+                let Some(fixed) = self.fixed.get(place as usize) else {
+                    continue;
+                };
+                let mut row = Candidate::default();
+                singly.write(fixed, &mut row);
+                let rank = filters.rank(facts, &row, place, cx);
+                if sampled_len < sampled.len() {
+                    sampled[sampled_len] = Some((place, row));
+                    sampled_len += 1;
+                }
+                if rank == SessionHitFilters::BEST_RANK {
+                    row.session_hit = true;
+                    DrawnSessionHit::store_winner(&mut sampled, place, row);
+                    return DrawnSessionHit { sampled };
+                }
+                if best.is_none_or(|(_, _, best_rank)| rank > best_rank) {
+                    best = Some((place, row, rank));
+                }
+            }
+        }
+        if let Some((place, mut row, _)) = best {
+            row.session_hit = true;
+            DrawnSessionHit::store_winner(&mut sampled, place, row);
+        }
+        DrawnSessionHit { sampled }
     }
 
     /// [`Self::write`] into `rows`, where `stands` says which rows they
@@ -2619,18 +2664,38 @@ impl<'a> Singly<'a> {
         let states = self.states?;
         states.get(at).map(|state| state.as_ref())
     }
+}
 
-    /// Reads the live health of the worker at `place` without touching report caches.
-    fn health_at(&self, place: u32) -> Option<Health> {
-        let at = place as usize;
-        let worker = self.workers.get(at)?;
-        if self.live.rest || self.state_at(at).is_some() {
-            return Some(Health {
-                healthy: true,
-                ..Health::default()
-            });
+/// Sampled pin rows reused by `draw_with_session_hit` so a lazy draw reads each pinned worker
+/// once and sees the same health snapshot that pin selection evaluated.
+struct DrawnSessionHit {
+    sampled: [Option<(u32, Candidate)>; 2],
+}
+
+impl DrawnSessionHit {
+    const NONE: Self = Self {
+        sampled: [None, None],
+    };
+
+    fn store_winner(sampled: &mut [Option<(u32, Candidate)>; 2], place: u32, row: Candidate) {
+        if let Some(slot) = sampled
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|(p, _)| p == place))
+        {
+            *slot = Some((place, row));
+        } else {
+            sampled[sampled.len() - 1] = Some((place, row));
         }
-        Some(object_stated(worker.as_ref()).0)
+    }
+
+    #[inline(always)]
+    fn find(&self, place: u32) -> Option<&Candidate> {
+        for (at, row) in self.sampled.iter().flatten() {
+            if *at == place {
+                return Some(row);
+            }
+        }
+        None
     }
 }
 
@@ -2700,11 +2765,12 @@ impl<'a> SessionHitGuard<'a> {
         engine: &Engine,
         facts: &RequestFacts<'_>,
         phase: Phase,
+        canary: SessionHitCanary,
         cx: &Constraints<'_>,
         rows: &'a mut [Candidate],
     ) -> Self {
         let hit = pool
-            .stamp_session_hit_fresh(engine, facts, phase, cx, rows)
+            .stamp_session_hit_fresh(engine, facts, phase, canary, cx, rows)
             .and_then(|place| NonZeroU32::new(place.saturating_add(1)));
         Self { rows, hit }
     }

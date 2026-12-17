@@ -40,7 +40,7 @@ use crate::{
             ENCODE_VISION, PLACES, TARGET_WORKER,
         },
         demands::{DemandFacts, Demands, References, UnmetDemand},
-        sticky_sessions::SessionVerdict,
+        sticky_sessions::{SessionTable, SessionVerdict},
         view::{
             AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts,
             WireModes, WorkerId,
@@ -48,7 +48,7 @@ use crate::{
     },
     load::signals::{SignalCell, SignalCells},
     policies::consistent_hashing::{Head, LentRing},
-    stages::filters::{HasCapacity, NotOverloaded},
+    stages::filters::{HasCapacity, NotOverloaded, SessionHitFilters},
     store::EncodeHandoff,
     Draw,
 };
@@ -267,7 +267,7 @@ struct Handed<'a> {
 /// for as long as anything of them is read, so no later admission
 /// overwrites what a reader still holds.
 struct Lent<'a> {
-    admitted: &'a Admitted,
+    admitted: &'a mut Admitted,
     /// The constraints of the run the rows are lent to, as the admission
     /// was handed them.
     cx: &'a Constraints<'a>,
@@ -278,37 +278,34 @@ struct Lent<'a> {
 }
 
 impl<'a> Lent<'a> {
-    /// What stands in the pool's stead, together: the rows admitted, each
-    /// at its index here, their entries of the pool's affinity column, and
-    /// their signal cells where this admission copied any. One call hands
-    /// all three, so no reader pairs one list's rows with another's column.
+    /// Splits the admitted buffer into its mutable rows, read-only affinity/cells/origin slices,
+    /// and renumbered constraints so each encode item can stamp and clear its own `session_hit`.
     #[inline(always)]
-    fn stand_in(
-        &self,
+    #[expect(
+        clippy::type_complexity,
+        reason = "disjoint field borrows of Admitted for the encode item loop"
+    )]
+    fn parts(
+        self,
     ) -> (
-        &'a [Candidate],
+        &'a mut [Candidate],
         &'a [AffinityFacts],
         Option<&'a SignalCells>,
+        &'a [u32],
+        Option<Constraints<'a>>,
     ) {
+        let numbered = self.numbered.then(|| Constraints {
+            stalled: &self.admitted.masked,
+            held: &self.admitted.held,
+            ..*self.cx
+        });
         (
-            &self.admitted.rows,
+            &mut self.admitted.rows,
             &self.admitted.affinity,
             self.copied.then_some(&self.admitted.cells),
+            &self.admitted.from,
+            numbered,
         )
-    }
-
-    /// The run's constraints over the mask and the mask's held rows as the
-    /// rows admitted number them: `None` where the admission numbered
-    /// nothing, and the constraints it was handed stand.
-    #[inline(always)]
-    fn numbered(&self) -> Option<Constraints<'a>> {
-        self.numbered.then(|| self.admitted.numbered(self.cx))
-    }
-
-    /// The pool's index of the row at `position` here.
-    #[inline(always)]
-    fn origin(&self, position: u32) -> u32 {
-        self.admitted.origin(position)
     }
 }
 
@@ -342,24 +339,10 @@ impl Admitted {
         }
     }
 
-    /// `cx` over the mask as the rows here number it
-    /// ([`Self::renumber`]).
-    #[inline(always)]
-    fn numbered<'a>(&'a self, cx: &Constraints<'a>) -> Constraints<'a> {
-        Constraints {
-            stalled: &self.masked,
-            held: &self.held,
-            ..*cx
-        }
-    }
-
     /// The pool's index of the row at `position` here.
     #[inline(always)]
-    fn origin(&self, position: u32) -> u32 {
-        self.from
-            .get(position as usize)
-            .copied()
-            .unwrap_or(position)
+    fn origin_of(from: &[u32], position: u32) -> u32 {
+        from.get(position as usize).copied().unwrap_or(position)
     }
 
     fn clear(&mut self) {
@@ -1299,15 +1282,15 @@ impl Engine {
             cells: encode.signal_cells,
             rows: encode.encoders.len(),
         };
-        let offered = side.offered.admit(kept, handed, key_cx);
+        let (offered_rows, offered_affinity, offered_cells, offered_from, offered_numbered) =
+            side.offered.admit(kept, handed, key_cx).parts();
         debug_assert!(
             key_cx.places.is_none(),
             "a key's constraints state no place"
         );
-        let (offered_rows, offered_affinity, offered_cells) = offered.stand_in();
         let offered_lists;
         let mut encode_cx = key_cx;
-        if let Some(numbered) = offered.numbered() {
+        if let Some(numbered) = offered_numbered {
             offered_lists = numbered;
             encode_cx = &offered_lists;
         }
@@ -1332,7 +1315,14 @@ impl Engine {
         let bounded = prepared && self.key_place_of((Some(usize::from(index)), None));
         let limit = |at: usize| {
             let stated = encode.limit?;
-            Some(stated(offered.origin(at as u32) as usize))
+            Some(stated(Admitted::origin_of(offered_from, at as u32) as usize))
+        };
+        let reads_encode_hit =
+            self.profile_may_read_session_hit(index) && !self.sessions.is_empty();
+        let encode_filters = if reads_encode_hit {
+            self.session_hit_filters_for_profile(index)
+        } else {
+            SessionHitFilters::healthy_only()
         };
         // Each key draws its own sequence, derived from the request's seed.
         let mut seeds = Draw::new(Draw::new(facts.seed).next_u64());
@@ -1400,7 +1390,7 @@ impl Engine {
                     let room = &mut side.bounded;
                     match among {
                         None => {
-                            let every = (0..offered_rows.len() as u32).zip(offered_rows);
+                            let every = (0..offered_rows.len() as u32).zip(&*offered_rows);
                             under_the_bound(every, cap, at, room);
                         }
                         Some(among) => {
@@ -1436,6 +1426,17 @@ impl Engine {
                         &*every_key
                     }
                 };
+                let stamped = if reads_encode_hit && !key.is_none() {
+                    stamp_encode_hit(
+                        &self.sessions,
+                        key_facts,
+                        encode_cx,
+                        encode_filters,
+                        offered_rows,
+                    )
+                } else {
+                    None
+                };
                 run_profile(
                     profile,
                     index,
@@ -1446,6 +1447,9 @@ impl Engine {
                     &mut side.run,
                     &mut of_key,
                 );
+                if let Some(at) = stamped {
+                    offered_rows[at].session_hit = false;
+                }
                 // A key's pick is read where its decision stands: its run
                 // wrote it there.
                 let target = match &of_key {
@@ -1473,7 +1477,7 @@ impl Engine {
                     return;
                 };
                 placed.encoders.push(Target {
-                    position: offered.origin(target.position),
+                    position: Admitted::origin_of(offered_from, target.position),
                     pair: None,
                     ..*target
                 });
@@ -1484,7 +1488,8 @@ impl Engine {
             }
             // The encoder a chunk took takes no later chunk.
             let taken = placed.encoders.last().map(|encoder| encoder.position);
-            side.among.retain(|&at| Some(offered.origin(at)) != taken);
+            side.among
+                .retain(|&at| Some(Admitted::origin_of(offered_from, at)) != taken);
         }
     }
 
@@ -1509,4 +1514,49 @@ impl Engine {
                 .move_claim(session(Phase::Decode), claimed, WorkerId(0), at);
         }
     }
+}
+
+/// Stamps `session_hit = true` on the first surviving pinned encoder in `rows` for `facts`'s
+/// per-item key, returning its index so the caller clears it after the item's run.
+#[cold]
+#[inline(never)]
+fn stamp_encode_hit(
+    table: &SessionTable,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    filters: SessionHitFilters,
+    rows: &mut [Candidate],
+) -> Option<usize> {
+    let pins = table.pins_at(facts.session(), facts.now_micros);
+    if pins == [WorkerId(0); 2] {
+        return None;
+    }
+    let mut best: Option<(usize, u8)> = None;
+    for pin in pins {
+        if pin == WorkerId(0) {
+            continue;
+        }
+        for (at, row) in rows.iter().enumerate() {
+            if row.id != pin {
+                continue;
+            }
+            let place = at as u32;
+            if let Some(places) = cx.places {
+                if places.binary_search(&place).is_err() {
+                    continue;
+                }
+            }
+            let rank = filters.rank(facts, row, place, cx);
+            if rank == SessionHitFilters::BEST_RANK {
+                rows[at].session_hit = true;
+                return Some(at);
+            }
+            if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+                best = Some((at, rank));
+            }
+        }
+    }
+    let (at, _) = best?;
+    rows[at].session_hit = true;
+    Some(at)
 }

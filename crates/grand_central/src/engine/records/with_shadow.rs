@@ -24,7 +24,7 @@ use crate::{
     engine::{
         decision::{Decision, ShadowKind},
         explain::shadow::{budget_left, Shadow, Shadowed, SHADOW_FLOOR},
-        framework::{release, Engine, ShadowRows},
+        framework::{release, Engine, SessionHitCanary, ShadowRows},
         view::{Constraints, RequestFacts},
     },
     policies::consistent_hashing::LentRing,
@@ -172,12 +172,18 @@ fn decide_body<const APART: bool, const FOUND: bool, const HIT: bool>(
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
         let mut hit_guard = None;
         let rows = if HIT {
+            let canary = if FOUND {
+                SessionHitCanary::Asked
+            } else {
+                SessionHitCanary::Own
+            };
             hit_guard
                 .insert(SessionHitGuard::stamp(
                     pool,
                     engine,
                     facts,
                     facts.phase,
+                    canary,
                     cx,
                     rows,
                 ))
