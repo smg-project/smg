@@ -85,8 +85,16 @@ pub(crate) async fn prepare_chat_like(
     request: &Arc<ChatCompletionRequest>,
     wire_pools: &'static [RoutingPool],
 ) -> Result<(Vec<u32>, ProcessedMessages, symphony::PreparedConstraint), Response> {
-    // Validate against the rendered tool set, which allowed_tools may narrow.
-    let mut body_ref = utils::request_as_rendered(request);
+    // The model's provider profile, derived once for the request, before the
+    // tools the prompt lists and the render that read it (the thinking the
+    // prompt is rendered with); the stages after this one read it from the
+    // state (the output budget, the constraint's tool-call reading, the
+    // response spec).
+    let provider = ProviderProfile::for_model(&request.model);
+    ctx.state.provider = Some(provider);
+    // Validate against the rendered tool set, which allowed_tools (or the
+    // profile, `ProviderProfile::prompt_tools`) may narrow.
+    let mut body_ref = utils::request_as_rendered_for(request, provider);
     // How this request's road lists its media. The prepared-input road built
     // its list ahead of this stage, in request order, and binds the prompt's
     // placeholders in that order: until that list follows the rendered
@@ -164,13 +172,6 @@ pub(crate) async fn prepare_chat_like(
         )
         .await?;
         let media_order = media.media_order;
-
-        // The model's provider profile, derived once for the request, before
-        // the render that reads it (the thinking the prompt is rendered with);
-        // the stages after this one read it from the state (the output
-        // budget, the constraint's tool-call reading, the response spec).
-        let provider = ProviderProfile::for_model(&request.model);
-        ctx.state.provider = Some(provider);
 
         // Step 1: Process messages and apply chat template (a render long
         // enough to hold this thread for milliseconds runs on the blocking

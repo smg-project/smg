@@ -70,7 +70,8 @@ use crate::{
     settings::UnhealthyRemovalScope,
     worker::{
         EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, HealthCheckConfig,
-        ProfileOptions, ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
+        LoadReportSource, ProfileOptions, ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse,
+        WorkerStatus,
     },
 };
 
@@ -2204,6 +2205,7 @@ impl WorkerManager {
             loads,
             sampled_at: None,
             dp_rank_count_unverified: false,
+            source: LoadReportSource::Poll,
         }
     }
 
