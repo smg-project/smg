@@ -2240,4 +2240,56 @@ fn release_of_8192_descending_prompts_runs_linearly_and_preserves_frontier() {
         scores[1] > scores[0],
         "surviving frontier must keep worker 0 penalized after report release: {scores:?}"
     );
+    // Ordinary send credit was fully released by the +820 ms report.
+    let credited = src.read(
+        &RequestFacts {
+            now_micros: 1_825_000,
+            ..RequestFacts::default()
+        },
+        &pool[0],
+    );
+    assert_eq!(
+        credited.requests, 0,
+        "ordinary send credit must be released through +820 ms: {credited:?}"
+    );
+    assert_eq!(
+        credited.tokens, 0,
+        "ordinary token credit must be released through +820 ms: {credited:?}"
+    );
+
+    // Reloading into a 900 ms TTL tally must recompute the deadline from the
+    // retained frontier alone: send index 4,096 (start 1,409,600 µs, 163,840
+    // tokens, raw_dur 900,000 µs) sets the exact unique maximum at 2,309,600 µs.
+    let dst = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: Some(900),
+        ..SentSettings::default()
+    }));
+    let dst_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&dst));
+    dst.copy_fullest(&[src]);
+    dst_ll.score(
+        &RequestFacts {
+            now_micros: 2_309_599,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        scores[1] > scores[0],
+        "reloaded 900 ms TTL frontier must still penalize worker 0 at 2,309,599 µs: {scores:?}"
+    );
+    dst_ll.score(
+        &RequestFacts {
+            now_micros: 2_309_600,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        (scores[0] - scores[1]).abs() < 1e-6,
+        "reloaded 900 ms TTL frontier must clear worker 0 exactly at 2,309,600 µs: {scores:?}"
+    );
 }

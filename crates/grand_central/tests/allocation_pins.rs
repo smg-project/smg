@@ -508,6 +508,88 @@ fn a_decision_over_credited_rows_allocates_nothing() {
 }
 
 #[test]
+fn a_second_report_release_after_8192_surviving_windows_allocates_nothing() {
+    let engine = engine_of("least_load");
+    let mut view = fleet(2);
+    for row in &mut view {
+        row.health.healthy = true;
+        row.role = smg_grand_central::engine::Role::Single;
+        row.in_flight = 0;
+        row.load = Some({
+            let mut load = LoadRow::default();
+            load.running = 3;
+            load.queued = 0;
+            load.kv_usage_permille = 100;
+            load.live_rate = 2_000;
+            load.report_age_ms = 5;
+            load.source = SignalSource::Events;
+            load
+        });
+        row.load_sampled_at_micros = 990_000;
+    }
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let pool = pool(2);
+    assert!(engine
+        .decide(&facts(1), &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+
+    let mut target = Target::default();
+    target.position = view[0].position;
+    target.id = view[0].id;
+    target.dp_rank = view[0].dp_rank;
+
+    // 8,192 descending-prompt sends surviving the +820 ms report spill the
+    // retained frontier into `RetainedPrefills::Many(Box<Vec>)`.
+    for i in 0..8_192u64 {
+        let mut lease = Lease::default();
+        lease.issued_micros = 1_000_000 + i * 100;
+        lease.tokens = (262_144 - i * 24) as u32;
+        engine.on_dispatched(&lease, &target, Side::Single, 0);
+    }
+    for row in &mut view {
+        row.load_sampled_at_micros = 1_820_000;
+    }
+    let mut first_release = facts(2);
+    first_release.now_micros = 1_825_000;
+    assert!(engine
+        .decide(&first_release, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+
+    // Two later chronological sends (262,144 tokens at +830 ms and 1,024 tokens
+    // at +840 ms) released by a +850 ms report must update the retained `Vec`
+    // in place without allocating or freeing a temporary frontier.
+    for (issued_micros, tokens) in [(1_830_000u64, 262_144u32), (1_840_000, 1_024)] {
+        let mut lease = Lease::default();
+        lease.issued_micros = issued_micros;
+        lease.tokens = tokens;
+        engine.on_dispatched(&lease, &target, Side::Single, 0);
+    }
+    for row in &mut view {
+        row.load_sampled_at_micros = 1_850_000;
+    }
+    let mut second_release = facts(3);
+    second_release.now_micros = 1_855_000;
+    let frees_before = frees();
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&second_release, &pool, &view, &cx, &mut scratch));
+    let freed = frees() - frees_before;
+    let pick = decision.pick().expect("the second release routes");
+    assert_eq!(
+        pick.targets.first().map(|t| t.position),
+        Some(1),
+        "worker 0 must remain penalized by its surviving prefill window"
+    );
+    assert_eq!(
+        (allocations, freed),
+        (0, 0),
+        "second report release after 8,192 surviving windows must neither allocate nor free"
+    );
+}
+
+#[test]
 fn a_pair_decision_under_a_table_allocates_nothing_after_the_first() {
     let engine = PolicySpec::pair_presets("least_load", "least_load")
         .expect("the pair spec")

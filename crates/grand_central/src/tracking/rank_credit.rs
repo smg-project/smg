@@ -381,6 +381,9 @@ fn prefill_end(entry: (u64, u32)) -> u64 {
 /// entry's start: amortized O(1).
 #[inline(always)]
 fn push_monotonic_vec(entries: &mut Vec<(u64, u32)>, start: u64, raw_dur: u32) {
+    if start == 0 || raw_dur == 0 {
+        return;
+    }
     let end = prefill_end((start, raw_dur));
     while entries.last().is_some_and(|&e| prefill_end(e) <= end) {
         entries.pop();
@@ -410,9 +413,16 @@ fn record_sorted_vec(entries: &mut Vec<(u64, u32)>, start: u64, raw_dur: u32) {
     while lo > 0 && prefill_end(entries[lo - 1]) <= end {
         lo -= 1;
     }
-    if lo < pos {
+    let hi = if pos < entries.len() && entries[pos].0 == start {
+        pos + 1
+    } else {
+        pos
+    };
+    if lo < hi {
         entries[lo] = (start, raw_dur);
-        entries.drain(lo + 1..pos);
+        if lo + 1 < hi {
+            entries.drain(lo + 1..hi);
+        }
     } else {
         entries.insert(pos, (start, raw_dur));
     }
@@ -552,16 +562,23 @@ impl PrefillFrontier {
         while lo > 0 && prefill_end(self.inline[lo - 1]) <= end {
             lo -= 1;
         }
-        let new_len = len - (pos - lo) + 1;
+        let hi = if pos < len && self.inline[pos].0 == start {
+            pos + 1
+        } else {
+            pos
+        };
+        let new_len = len - (hi - lo) + 1;
         if new_len <= INLINE_FRONTIER_CAP {
-            self.inline.copy_within(pos..len, lo + 1);
+            if hi != lo + 1 {
+                self.inline.copy_within(hi..len, lo + 1);
+            }
             self.inline[lo] = (start, raw_dur);
             self.len = new_len as u8;
         } else {
             let mut vec = Vec::with_capacity(new_len.max(INLINE_FRONTIER_CAP * 2));
             vec.extend_from_slice(&self.inline[..lo]);
             vec.push((start, raw_dur));
-            vec.extend_from_slice(&self.inline[pos..len]);
+            vec.extend_from_slice(&self.inline[hi..len]);
             self.len = 0;
             self.spill = Some(vec);
         }
@@ -575,7 +592,24 @@ impl PrefillFrontier {
             *self = Self::from_slice(other);
             return;
         }
+        if self.slice().last().is_some_and(|&(s, _)| other[0].0 >= s) {
+            for &(s, d) in other {
+                self.push_monotonic(s, d);
+            }
+            return;
+        }
         *self = merge_sorted_frontiers(self.slice(), other);
+    }
+
+    fn merge_frontier(&mut self, other: Self) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = other;
+            return;
+        }
+        self.merge_sorted(other.slice());
     }
 }
 
@@ -672,6 +706,20 @@ impl RetainedPrefills {
             Self::Many(vec) => {
                 if vec.is_empty() {
                     vec.extend_from_slice(extra);
+                    return;
+                }
+                if extra[0].0 >= vec[vec.len() - 1].0 {
+                    for &(s, d) in extra {
+                        push_monotonic_vec(vec, s, d);
+                    }
+                    return;
+                }
+                if extra.len() <= INLINE_FRONTIER_CAP
+                    && vec.len().saturating_add(extra.len()) <= vec.capacity()
+                {
+                    for &(s, d) in extra {
+                        record_sorted_vec(vec, s, d);
+                    }
                     return;
                 }
                 let merged = merge_sorted_frontiers(vec, extra);
@@ -1410,8 +1458,7 @@ impl RankCredit {
         }
     }
 
-    /// Record a single cold retained `(start, raw_dur)` pair.
-    #[cold]
+    /// Record a single retained `(start, raw_dur)` pair.
     #[inline(never)]
     fn retain_prefill(&self, start: u64, raw_dur: u32) {
         let mut guard = self.last_lane.retained_prefills.lock();
@@ -1458,7 +1505,7 @@ impl RankCredit {
                 }
             }
             if merge_retained && !lane_extra.is_empty() {
-                extra.merge_sorted(lane_extra.slice());
+                extra.merge_frontier(lane_extra);
             }
         }
         if merge_retained && !extra.is_empty() {
@@ -1919,7 +1966,7 @@ impl RankCredit {
                     self.take_out(Self::unpriced_stated(entry.size));
                 }
                 if !lane_retained.is_empty() {
-                    retained.merge_sorted(lane_retained.slice());
+                    retained.merge_frontier(lane_retained);
                 }
             }
         }
@@ -2006,7 +2053,7 @@ impl RankCredit {
                 self.take_out(gone);
             }
             if !lane_retained.is_empty() {
-                retained.merge_sorted(lane_retained.slice());
+                retained.merge_frontier(lane_retained);
             }
         }
     }

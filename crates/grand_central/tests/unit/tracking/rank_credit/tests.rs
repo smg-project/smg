@@ -1762,3 +1762,164 @@ fn forget_reaps_provisional_buckets_after_final_retirement() {
         "membership removal must reap cached provisional buffers even when active == 0"
     );
 }
+
+/// Brute-force Pareto oracle for `(start, raw_dur)` prefill windows: keeps
+/// `(s, d)` iff it is nonzero and no distinct entry `(s', d')` satisfies both
+/// `s' >= s` and `s' + d' >= s + d` (deduplicating identical pairs).
+fn pareto_oracle(inputs: &[(u64, u32)]) -> Vec<(u64, u32)> {
+    let mut uniq: Vec<(u64, u32)> = inputs
+        .iter()
+        .copied()
+        .filter(|&(s, d)| s != 0 && d != 0)
+        .collect();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut out = Vec::new();
+    for (i, &(s, d)) in uniq.iter().enumerate() {
+        let end = prefill_end((s, d));
+        let dominated = uniq
+            .iter()
+            .enumerate()
+            .any(|(j, &(s2, d2))| j != i && s2 >= s && prefill_end((s2, d2)) >= end);
+        if !dominated {
+            out.push((s, d));
+        }
+    }
+    out
+}
+
+/// Out-of-order inserts (including equal-start replacements across inline and
+/// spilled representations), sorted merges, and expiry pruning must match the
+/// brute-force Pareto oracle exactly.
+#[test]
+fn prefill_frontier_and_retained_match_pareto_oracle_under_arbitrary_orders_and_merges() {
+    // Explicit regression for equal-start replacement at a non-tail index.
+    let equal_start_case = [
+        (1_000_000, 120_000),
+        (1_001_000, 105_000),
+        (1_000_000, 140_000),
+    ];
+    let expected = pareto_oracle(&equal_start_case);
+    assert_eq!(expected, vec![(1_000_000, 140_000), (1_001_000, 105_000)]);
+
+    let mut pf = PrefillFrontier::default();
+    let mut rp = RetainedPrefills::default();
+    let mut vec = Vec::new();
+    for &(s, d) in &equal_start_case {
+        pf.record(s, d);
+        rp.record_one(s, d);
+        record_sorted_vec(&mut vec, s, d);
+    }
+    assert_eq!(pf.slice(), expected.as_slice());
+    assert_eq!(rp.to_frontier().slice(), expected.as_slice());
+    assert_eq!(vec, expected);
+
+    // Deterministic PRNG driving out-of-order inserts across the inline->spill
+    // boundary (INLINE_FRONTIER_CAP = 4), merges, and expiry pruning.
+    let mut state = 0x5EED_CAFE_1234_5678u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    for trial in 0..128 {
+        let count = 1 + (next_u64() as usize % 24);
+        let mut batch_a = Vec::with_capacity(count);
+        let mut batch_b = Vec::with_capacity(count);
+        let mut pf_a = PrefillFrontier::default();
+        let mut pf_b = PrefillFrontier::default();
+        let mut rp_a = RetainedPrefills::default();
+        let mut vec_a = Vec::new();
+
+        for _ in 0..count {
+            // Cluster starts so equal-start overwrites and out-of-order inserts
+            // happen frequently alongside inline->spill transitions.
+            let s = 1_000_000 + (next_u64() % 12) * 10_000;
+            let d = 50_000 + (next_u64() % 200_000) as u32;
+            batch_a.push((s, d));
+            pf_a.record(s, d);
+            rp_a.record_one(s, d);
+            record_sorted_vec(&mut vec_a, s, d);
+
+            let sb = 1_000_000 + (next_u64() % 16) * 10_000;
+            let db = 50_000 + (next_u64() % 200_000) as u32;
+            batch_b.push((sb, db));
+            pf_b.record(sb, db);
+        }
+
+        let oracle_a = pareto_oracle(&batch_a);
+        assert_eq!(pf_a.slice(), oracle_a.as_slice(), "trial {trial} pf_a");
+        assert_eq!(
+            rp_a.to_frontier().slice(),
+            oracle_a.as_slice(),
+            "trial {trial} rp_a"
+        );
+        assert_eq!(vec_a, oracle_a, "trial {trial} vec_a");
+
+        let oracle_b = pareto_oracle(&batch_b);
+        assert_eq!(pf_b.slice(), oracle_b.as_slice(), "trial {trial} pf_b");
+
+        let mut combined = batch_a.clone();
+        combined.extend_from_slice(&batch_b);
+        let oracle_ab = pareto_oracle(&combined);
+
+        let merged_direct = merge_sorted_frontiers(pf_a.slice(), pf_b.slice());
+        assert_eq!(
+            merged_direct.slice(),
+            oracle_ab.as_slice(),
+            "trial {trial} merge_sorted_frontiers"
+        );
+
+        let mut pf_merged = pf_a.clone();
+        pf_merged.merge_sorted(pf_b.slice());
+        assert_eq!(
+            pf_merged.slice(),
+            oracle_ab.as_slice(),
+            "trial {trial} PrefillFrontier::merge_sorted"
+        );
+
+        rp_a.merge_sorted(pf_b.slice());
+        assert_eq!(
+            rp_a.to_frontier().slice(),
+            oracle_ab.as_slice(),
+            "trial {trial} RetainedPrefills::merge_sorted"
+        );
+
+        // Chronological append onto an already-spilled RetainedPrefills.
+        let base_s = combined.iter().map(|&(s, _)| s).max().unwrap_or(1_000_000) + 10_000;
+        let mut chrono = PrefillFrontier::default();
+        let chrono_pairs = [(base_s, 180_000u32), (base_s + 5_000, 120_000)];
+        for &(s, d) in &chrono_pairs {
+            chrono.record(s, d);
+            combined.push((s, d));
+        }
+        let oracle_chrono = pareto_oracle(&combined);
+        pf_merged.merge_sorted(chrono.slice());
+        rp_a.merge_sorted(chrono.slice());
+        assert_eq!(
+            pf_merged.slice(),
+            oracle_chrono.as_slice(),
+            "trial {trial} chrono PrefillFrontier"
+        );
+        assert_eq!(
+            rp_a.to_frontier().slice(),
+            oracle_chrono.as_slice(),
+            "trial {trial} chrono RetainedPrefills"
+        );
+
+        // Expiry pruning must keep exactly entries with `start + raw_dur > through`.
+        let cutoff = 1_100_000 + (next_u64() % 200_000);
+        rp_a.prune_expired(cutoff);
+        let expected_pruned: Vec<(u64, u32)> = oracle_chrono
+            .into_iter()
+            .filter(|&e| prefill_end(e) > cutoff)
+            .collect();
+        assert_eq!(
+            rp_a.to_frontier().slice(),
+            expected_pruned.as_slice(),
+            "trial {trial} prune_expired({cutoff})"
+        );
+    }
+}
