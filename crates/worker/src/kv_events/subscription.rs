@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwap;
 use futures::FutureExt as _;
 use tokio::{
     sync::{oneshot, Semaphore},
@@ -16,6 +17,7 @@ use tracing::{error, info, warn};
 
 use super::{
     port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk},
+    roster::EngineRoster,
     stats::{kv_stream_error_slot, KvBatchDisposition, KvGapOutcome, KV_STREAM_ERRORS},
 };
 use crate::{
@@ -231,7 +233,7 @@ impl Backoff {
 /// for the worker, with the load records that ride them), or the worker
 /// monitor alone (its load records, asked for with `loads_only`; a servicer
 /// that predates the field streams its events too, which are dropped).
-enum Role<'a, S: KvEventSink> {
+pub(super) enum Role<'a, S: KvEventSink> {
     Index { sink: &'a S, id: S::Id },
     Loads,
 }
@@ -264,15 +266,17 @@ impl<S: KvEventSink> Role<'_, S> {
     }
 }
 
-/// What one worker's subscription task holds for its whole life, borrowed by
-/// every round: the worker, what its stream feeds and its contact source.
-struct WorkerSubscription<'a, S: KvEventSink> {
-    worker: &'a Arc<dyn Worker>,
-    worker_url: &'a str,
-    role: Role<'a, S>,
-    model_id: &'a str,
-    load_sink: Option<&'a Weak<dyn PushedLoadSink>>,
-    wake: Option<&'a Arc<tokio::sync::Notify>>,
+/// What one engine's subscription task holds for its whole life, borrowed by
+/// every round: the carrier worker, its member roster, what its stream feeds
+/// and its contact source.
+pub(super) struct WorkerSubscription<'a, S: KvEventSink> {
+    pub(super) worker: &'a Arc<dyn Worker>,
+    pub(super) worker_url: &'a str,
+    pub(super) roster: Arc<ArcSwap<EngineRoster>>,
+    pub(super) role: Role<'a, S>,
+    pub(super) model_id: &'a str,
+    pub(super) load_sink: Option<&'a Weak<dyn PushedLoadSink>>,
+    pub(super) wake: Option<&'a Arc<tokio::sync::Notify>>,
 }
 
 /// Sleep `delay`, unless the worker leaves first: `true` when it did. A
@@ -385,11 +389,13 @@ impl Rounds {
     pub(super) async fn subscription_loop<S>(
         worker: Arc<dyn Worker>,
         worker_url: String,
+        roster: Arc<ArcSwap<EngineRoster>>,
         feed: Option<KvEventFeed<S>>,
         model_id: String,
         mut shutdown_rx: oneshot::Receiver<()>,
         load_sink: Option<Weak<dyn PushedLoadSink>>,
-    ) where
+    ) -> bool
+    where
         S: KvEventSink<Batch = KvEventBatch> + 'static,
     {
         let role = match &feed {
@@ -406,6 +412,7 @@ impl Rounds {
         let subscription = WorkerSubscription {
             worker: &worker,
             worker_url: &worker_url,
+            roster,
             role,
             model_id: &model_id,
             load_sink: load_sink.as_ref(),
@@ -437,6 +444,7 @@ impl Rounds {
                 state.set_kv_events_unavailable(true);
             }
         }
+        unsupported
     }
 
     /// Round after round until the task is to end: `true` when the backend
@@ -506,20 +514,23 @@ impl Rounds {
         };
 
         let start_seq = sub.role.resume_sequence();
-        // Enable the load transition timeline before opening a load-carrying
-        // stream so even the first pushed record (backdated by the one-way
-        // latency margin) reconciles against retained history.
+        // Enable the load transition timeline on every member before opening a
+        // load-carrying stream so even the first pushed record reconciles
+        // against retained history.
         if sub.load_sink.and_then(Weak::upgrade).is_some() {
-            sub.worker.enable_load_timeline();
+            for member in sub.roster.load().all() {
+                member.enable_load_timeline();
+            }
         }
         // The streams are the connection's own calls: one whose wire carries
         // none refuses them as unimplemented, and is read as an engine that
         // serves none.
+        let dp_rank = sub.roster.load().single_dp_rank();
         let subscribed = subscribe_with_deadline(
             backend_client.as_ref(),
             start_seq,
             sub.role.kind(),
-            sub.worker.dp_rank(),
+            dp_rank,
             sub.wake,
             shutdown_rx,
             SUBSCRIBE_DEADLINE,
@@ -593,7 +604,9 @@ impl Rounds {
                     return Round::Again;
                 }
                 if liveness::is_connection_code(e.code()) {
-                    liveness::on_contact_failed(sub.worker, "kv subscribe");
+                    for member in sub.roster.load().all() {
+                        liveness::on_contact_failed(member, "kv subscribe");
+                    }
                 }
                 warn!(
                     worker_url = %Endpoint::redacted_str(worker_url),
@@ -663,7 +676,9 @@ impl Rounds {
                     return Round::Again;
                 }
                 if liveness::is_connection_code(e.code()) {
-                    liveness::on_contact_failed(sub.worker, "kv stream");
+                    for member in sub.roster.load().all() {
+                        liveness::on_contact_failed(member, "kv stream");
+                    }
                 }
                 warn!(
                     worker_url = %Endpoint::redacted_str(worker_url),
@@ -710,26 +725,23 @@ impl Rounds {
         }
     }
 
-    /// The load record on a batch is a poll of this worker, received now:
-    /// forwarded to the monitor only if its rank belongs to this worker.
-    fn forward_record<S: KvEventSink>(
+    /// Route a pushed load record to the engine's subscribed worker(s) matching
+    /// `batch.dp_rank` in O(1).
+    pub(super) fn forward_record<S: KvEventSink>(
         sub: &WorkerSubscription<'_, S>,
         batch: &KvEventBatch,
         load: &EngineLoad,
     ) {
         let dp_rank = batch.dp_rank.unwrap_or(0);
-        if dp_rank < 0
-            || sub
-                .worker
-                .dp_rank()
-                .is_some_and(|rank| usize::try_from(dp_rank) != Ok(rank))
-        {
-            return;
-        }
-        liveness::on_contact(sub.worker);
-        if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
-            sink.push_load(sub.worker, dp_rank, load, Instant::now());
-        }
+        let roster = sub.roster.load();
+        let sink = sub.load_sink.and_then(Weak::upgrade);
+        let received_at = sink.as_ref().map(|_| Instant::now());
+        roster.for_rank(dp_rank, |worker| {
+            liveness::on_contact(worker);
+            if let (Some(sink), Some(at)) = (&sink, received_at) {
+                Arc::clone(sink).push_load(worker, dp_rank, load, at);
+            }
+        });
     }
 
     /// Drain `stream` to its end: on an events subscription each batch goes
@@ -751,9 +763,12 @@ impl Rounds {
             |batch: &KvEventBatch, load: &EngineLoad| Self::forward_record(sub, batch, load);
         let result = match sub.role {
             Role::Index { sink, id } => {
-                let on_batch = || {
+                let on_batch = |rank: u16| {
                     applied = true;
-                    liveness::on_contact(sub.worker);
+                    let roster = sub.roster.load();
+                    if !roster.for_rank(i32::from(rank), liveness::on_contact) {
+                        liveness::on_contact(sub.worker);
+                    }
                 };
                 tokio::select! {
                     result = Self::process_stream(
@@ -831,7 +846,7 @@ impl Rounds {
         sink: &S,
         id: S::Id,
         snapshot: &mut Option<SnapshotProgress>,
-        mut on_batch: impl FnMut(),
+        mut on_batch: impl FnMut(u16),
         mut on_load: impl FnMut(&KvEventBatch, &EngineLoad),
     ) -> StreamResult {
         use futures::StreamExt;
@@ -894,7 +909,7 @@ impl Rounds {
             }
             match admit_batch(sink, id, rank, &batch) {
                 BatchOutcome::Applied => {
-                    on_batch();
+                    on_batch(rank);
                     if let Some(state) = runtime {
                         let disposition = if batch.snapshot.is_some() {
                             KvBatchDisposition::Snapshot
@@ -1073,18 +1088,24 @@ mod tests {
         worker: &Arc<dyn Worker>,
     ) -> (tokio::task::JoinHandle<()>, oneshot::Sender<()>) {
         let (leave, leaving) = oneshot::channel();
+        let worker = Arc::clone(worker);
         #[expect(
             clippy::disallowed_methods,
             reason = "the case ends the loop and awaits its task"
         )]
-        let task = tokio::spawn(Rounds::subscription_loop(
-            Arc::clone(worker),
-            worker.url().to_string(),
-            Some((Arc::new(Said::default()), 7)),
-            "m".to_string(),
-            leaving,
-            None,
-        ));
+        let task = tokio::spawn(async move {
+            let roster = EngineRoster::single_cell(&worker);
+            let _ = Rounds::subscription_loop(
+                Arc::clone(&worker),
+                worker.url().to_string(),
+                roster,
+                Some((Arc::new(Said::default()), 7)),
+                "m".to_string(),
+                leaving,
+                None,
+            )
+            .await;
+        });
         (task, leave)
     }
 
@@ -1325,6 +1346,7 @@ mod tests {
             let sub = WorkerSubscription {
                 worker: &worker,
                 worker_url: worker.url(),
+                roster: EngineRoster::single_cell(&worker),
                 role: Role::Index { sink: &sink, id: 7 },
                 model_id: "m",
                 load_sink: None,
@@ -1442,6 +1464,7 @@ mod tests {
         let sub = WorkerSubscription {
             worker: &worker,
             worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
             role: Role::<Said>::Loads,
             model_id: "m",
             load_sink: Some(&sink),
@@ -1535,6 +1558,7 @@ mod tests {
             let sub = WorkerSubscription {
                 worker: &worker,
                 worker_url: worker.url(),
+                roster: EngineRoster::single_cell(&worker),
                 role: Role::Index { sink: &sink, id: 7 },
                 model_id: "m",
                 load_sink: None,
@@ -1718,6 +1742,7 @@ mod tests {
         WorkerSubscription {
             worker,
             worker_url: worker.url(),
+            roster: EngineRoster::single_cell(worker),
             role: Role::Index { sink, id: 7 },
             model_id: "m",
             load_sink: None,
@@ -1775,6 +1800,7 @@ mod tests {
             ..Said::default()
         });
         let (_leave, leaving) = oneshot::channel();
+        let roster = EngineRoster::single_cell(&worker);
         #[expect(
             clippy::disallowed_methods,
             reason = "the case awaits the task to its end"
@@ -1782,6 +1808,7 @@ mod tests {
         let task = tokio::spawn(Rounds::subscription_loop(
             Arc::clone(&worker),
             worker.url().to_string(),
+            roster,
             Some((Arc::clone(&sink), 7)),
             "m".to_string(),
             leaving,
@@ -2274,7 +2301,7 @@ mod tests {
                 reason = "the case awaits the task to its end"
             )]
             let drain = tokio::spawn(async move {
-                Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, || {}, |_, _| {})
+                Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {})
                     .await
             });
             assert!(
@@ -2298,7 +2325,7 @@ mod tests {
         let stream = event_stream(&client).await;
         let sink = Said::default();
         let ended =
-            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, || {}, |_, _| {}).await;
+            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {}).await;
         assert!(matches!(ended, StreamResult::Ended), "the stream ends");
         assert_eq!(sink.calls(), ["admit 7 rank 0 seq 1"]);
     }
@@ -2475,7 +2502,7 @@ mod tests {
                             &sink,
                             7,
                             &mut snapshot,
-                            || taken.set(taken.get() + 1),
+                            |_| taken.set(taken.get() + 1),
                             |_, _| {},
                         );
                         most_in_a_poll(drain, &taken).await

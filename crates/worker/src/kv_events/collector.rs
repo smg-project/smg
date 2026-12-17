@@ -19,6 +19,7 @@ use tracing::{debug, error, info};
 
 use super::{
     port::KvEventSink,
+    roster::EngineRoster,
     subscription::{KvEventFeed, PushedLoadSink, Rounds, SubscriptionKind},
 };
 use crate::{
@@ -411,9 +412,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     }
                     None => None,
                 };
-                Rounds::subscription_loop(
+                let roster = EngineRoster::single_cell(&worker);
+                let _ = Rounds::subscription_loop(
                     worker,
                     worker_url,
+                    roster,
                     feed,
                     loop_model_id,
                     shutdown_rx,
