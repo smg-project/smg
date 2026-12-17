@@ -26,17 +26,11 @@ use super::{
 
 /// The selected worker-discovery provider, resolved for the running host.
 ///
-/// `Option<RuntimeDiscoveryConfig>` is on versus off; a variant carries no
-/// `enabled` flag of its own. A provider is a variant only in a build that
-/// holds it: each provider is a feature of the crate, and a build with none
-/// has no variant.
-///
-/// The Kubernetes and the Consul settings are boxed. Each is several times
-/// the size of the file or Slurm settings, and unboxed the enum would carry
-/// that size wherever a build holds one of them.
-///
-/// The enum is open to more variants. A build holds the providers of every
-/// host in it, so a host matches the enum with an arm for the rest.
+/// `Option<RuntimeDiscoveryConfig>` is on versus off; a variant has no `enabled` flag.
+/// A provider is a variant only in a build that holds its feature. The Kubernetes and
+/// Consul settings are boxed: each is several times the size of the file or Slurm settings.
+/// The enum is `non_exhaustive` (a build holds the providers of every host in it), so a
+/// host matches it with an arm for the rest.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum RuntimeDiscoveryConfig {
@@ -53,16 +47,15 @@ pub enum RuntimeDiscoveryConfig {
 impl RuntimeDiscoveryConfig {
     /// Resolve configuration into its runtime form.
     ///
-    /// Every input surface of a host (a command line, a language binding)
-    /// converts through here, so a setting cannot reach the runtime through one
-    /// surface and be dropped by another. Values arrive as the surface built
-    /// them, defaults included: a command line's port 80 and
-    /// `KubernetesDiscoveryConfig`'s port 8000 are each kept, not reconciled.
+    /// Every input surface of a host (a command line, a language binding) converts through
+    /// here, so a setting cannot reach the runtime through one surface and be dropped by
+    /// another. Values arrive as the surface built them, defaults included: a command
+    /// line's port 80 and `KubernetesDiscoveryConfig`'s port 8000 are each kept.
     ///
-    /// Settings for a provider this build does not hold are refused, in words
-    /// that name the provider and the feature that builds it. For a built
-    /// provider, settings are checked before resolving runtime inputs. When
-    /// roles are absent, settings that apply to any roles are still checked.
+    /// Settings for a provider this build does not hold are refused, naming the provider
+    /// and the feature that builds it. For a built provider, settings are checked before
+    /// runtime inputs are resolved; with roles absent, settings that apply to any roles
+    /// are still checked.
     pub fn from_config(
         discovery: &DiscoveryConfig,
         roles: Option<Roles>,
