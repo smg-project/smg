@@ -2,12 +2,17 @@
 //! built of one credit a rank and the table that finds a rank's.
 
 #[cfg(feature = "in-process")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 use std::{collections::VecDeque, sync::Arc};
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
+#[cfg(feature = "in-process")]
+use super::MAX_PREFILL_WINDOW_MICROS;
 use super::{table::RankTable, HeldSends, RankCredit, RankKey, SendSize};
 #[cfg(feature = "in-process")]
 use crate::engine::decision::Share;
@@ -83,6 +88,117 @@ impl RankSend {
     }
 }
 
+#[cfg(feature = "in-process")]
+type ProvisionalShard = Mutex<HashMap<RankKey, Vec<(u64, u64)>>>;
+
+/// Sharded provisional prefill reservations for controller-issued leases that
+/// have not yet reported dispatch or release. Shared across [`Credits::succeed`]
+/// so a lease issued before a same-settings reload retires cleanly under the
+/// succeeding engine. Zero heap allocation and zero lock traffic for in-process
+/// hosts (where `active` stays 0).
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default)]
+struct ProvisionalPrefills {
+    active: AtomicUsize,
+    shards: [ProvisionalShard; 8],
+}
+
+#[cfg(feature = "in-process")]
+impl ProvisionalPrefills {
+    #[inline(always)]
+    fn shard(rank: RankKey) -> usize {
+        ((rank.0 .0 as usize) ^ usize::from(rank.1)) & 7
+    }
+
+    fn reserve(&self, rank: RankKey, lease_id: u64, at_micros: u64, until: u64) -> u64 {
+        let mut map = self.shards[Self::shard(rank)].lock();
+        let entries = map.entry(rank).or_default();
+        let before = entries.len();
+        entries.retain(|&(id, deadline)| id != lease_id && deadline > at_micros);
+        entries.push((lease_id, until));
+        let after = entries.len();
+        if after > before {
+            self.active.fetch_add(after - before, Ordering::Relaxed);
+        } else if before > after {
+            self.active.fetch_sub(before - after, Ordering::Relaxed);
+        }
+        entries.iter().map(|&(_, d)| d).max().unwrap_or(0)
+    }
+
+    fn retire(&self, rank: RankKey, lease_id: u64) -> Option<u64> {
+        if self.active.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut map = self.shards[Self::shard(rank)].lock();
+        let entries = map.get_mut(&rank)?;
+        let before = entries.len();
+        entries.retain(|&(id, _)| id != lease_id);
+        let removed = before - entries.len();
+        if removed == 0 {
+            return None;
+        }
+        self.active.fetch_sub(removed, Ordering::Relaxed);
+        let max_until = entries.iter().map(|&(_, d)| d).max().unwrap_or(0);
+        if entries.is_empty() {
+            map.remove(&rank);
+        }
+        Some(max_until)
+    }
+
+    fn forget(&self, gone: &impl Fn(&RankKey) -> bool) {
+        if self.active.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut removed = 0usize;
+        for shard in &self.shards {
+            let mut map = shard.lock();
+            map.retain(|rank, entries| {
+                if gone(rank) {
+                    removed += entries.len();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if removed > 0 {
+            self.active.fetch_sub(removed, Ordering::Relaxed);
+        }
+    }
+
+    fn copy_into(&self, dst: &Self, tally: &RankTable) {
+        if self.active.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        for (idx, shard) in self.shards.iter().enumerate() {
+            let src_map = shard.lock();
+            if src_map.is_empty() {
+                continue;
+            }
+            let mut dst_map = dst.shards[idx].lock();
+            let mut added = 0usize;
+            for (&rank, entries) in src_map.iter() {
+                if let Some(row) = tally.get(&rank) {
+                    let dst_entries = dst_map.entry(rank).or_default();
+                    for &(id, deadline) in entries {
+                        if let Some(existing) = dst_entries.iter_mut().find(|(eid, _)| *eid == id) {
+                            existing.1 = existing.1.max(deadline);
+                        } else {
+                            dst_entries.push((id, deadline));
+                            added += 1;
+                        }
+                    }
+                    let max_until = dst_entries.iter().map(|&(_, d)| d).max().unwrap_or(0);
+                    row.set_provisional_prefill(max_until);
+                }
+            }
+            if added > 0 {
+                dst.active.fetch_add(added, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// The since-report dispatch credit of a load scorer: per rank row, the
 /// dispatches no report reflects yet. A decision and a dispatch to a rank the
 /// tally knows load the table without a shared write (a read-write lock's
@@ -100,6 +216,9 @@ pub(crate) struct Credits {
     /// gets this tally's later words ([`Self::copy_told`]), or zero if none.
     #[cfg(feature = "in-process")]
     pub(super) copied: AtomicU64,
+    /// Provisional prefill deadlines for controller-issued leases not yet dispatched.
+    #[cfg(feature = "in-process")]
+    provisional: ArcSwap<ProvisionalPrefills>,
 }
 
 impl Default for Credits {
@@ -109,6 +228,8 @@ impl Default for Credits {
             dropped: Mutex::default(),
             #[cfg(feature = "in-process")]
             copied: AtomicU64::new(0),
+            #[cfg(feature = "in-process")]
+            provisional: ArcSwap::from_pointee(ProvisionalPrefills::default()),
         }
     }
 }
@@ -132,9 +253,9 @@ impl Credits {
             .map_or(0, |since| since.sends())
     }
 
-    /// Extend `rank`'s active prefill window by `duration_micros` from `at_micros`.
+    /// Extend `rank`'s committed active prefill window by `duration_micros` from `at_micros`.
     /// Creates the rank's entry only if `present` returns true.
-    #[cfg(any(feature = "in-process", test))]
+    #[cfg(test)]
     #[inline]
     pub(crate) fn book_prefill(
         &self,
@@ -155,6 +276,53 @@ impl Credits {
         }
         if let Some(since) = self.entry(rank) {
             since.book_prefill(at_micros, duration_micros);
+        }
+    }
+
+    /// Record a provisional prefill window for controller lease `lease_id` on `rank`.
+    /// Retired without disturbing other sends when the lease dispatches, redirects, or is
+    /// abandoned ([`Self::retire_prefill`]).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn reserve_prefill(
+        &self,
+        rank: RankKey,
+        lease_id: u64,
+        at_micros: u64,
+        duration_micros: u64,
+        present: impl FnOnce() -> bool,
+    ) {
+        if at_micros == 0 || duration_micros == 0 {
+            return;
+        }
+        let row = if let Some(since) = self.tally.load().get(&rank) {
+            Arc::clone(since)
+        } else if present() {
+            let Some(since) = self.entry(rank) else {
+                return;
+            };
+            since
+        } else {
+            return;
+        };
+        let until = at_micros.saturating_add(duration_micros.min(MAX_PREFILL_WINDOW_MICROS));
+        let max_until = self
+            .provisional
+            .load()
+            .reserve(rank, lease_id, at_micros, until);
+        row.set_provisional_prefill(max_until);
+    }
+
+    /// Retire the provisional prefill reservation for controller lease `lease_id` on `rank`.
+    /// Zero lock traffic when no provisional reservations are active.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn retire_prefill(&self, rank: RankKey, lease_id: u64) {
+        let Some(max_until) = self.provisional.load().retire(rank, lease_id) else {
+            return;
+        };
+        if let Some(row) = self.tally.load().get(&rank) {
+            row.set_provisional_prefill(max_until);
         }
     }
 
@@ -222,6 +390,8 @@ impl Credits {
             }
             Arc::new(tally.retained(|rank, _| !gone(rank)))
         });
+        #[cfg(feature = "in-process")]
+        self.provisional.load().forget(&gone);
         let at_micros = now();
         for (rank, row) in stood.iter().filter(|(rank, _)| gone(rank)) {
             Self::note(&mut dropped, rank.0, row.dropped_at().max(at_micros));
@@ -276,6 +446,8 @@ impl Credits {
     /// ([`DispatchCredit::succeed`](crate::tracking::dispatch_credit::DispatchCredit::succeed)).
     pub(in crate::tracking) fn succeed(&self, standing: &Self) {
         self.take_notes(std::iter::once(standing));
+        #[cfg(feature = "in-process")]
+        self.provisional.store(standing.provisional.load_full());
         self.tally.store(standing.tally.load_full());
     }
 
@@ -321,14 +493,33 @@ impl Credits {
                     continue;
                 }
                 let later = tallies[at + 1..].iter();
-                let rows = std::iter::once(since).chain(later.filter_map(|tally| tally.get(rank)));
+                let rows: Vec<&RankCredit> = std::iter::once(since)
+                    .chain(later.filter_map(|tally| tally.get(rank)))
+                    .map(Arc::as_ref)
+                    .collect();
+                let prefill_done = rows
+                    .iter()
+                    .map(|row| row.committed_prefill_done_micros())
+                    .max()
+                    .unwrap_or(0);
                 let copy = RankCredit::default();
                 // The ended sends of the row read go with its sends.
-                copy.hold(&Self::longest_read(rows.map(|row| row.held_sends())));
+                copy.hold(&Self::longest_read(
+                    rows.into_iter().map(|row| row.held_sends()),
+                ));
+                copy.restore_prefill_done(prefill_done);
                 next.insert(*rank, Arc::new(copy));
             }
         }
-        self.tally.store(Arc::new(next));
+        let next = Arc::new(next);
+        #[cfg(feature = "in-process")]
+        {
+            let dst = self.provisional.load();
+            for credits in &standing {
+                credits.provisional.load().copy_into(&dst, &next);
+            }
+        }
+        self.tally.store(next);
     }
 
     /// Holds on `copy` a copy of what this tally holds, and marks each
@@ -363,6 +554,9 @@ impl Credits {
                 row.copy_marked(generation, copy);
             }
         }
+        self.provisional
+            .load()
+            .copy_into(&copy.provisional.load(), &laid);
     }
 
     /// The row a word handed on lands on ([`Self::copy_told`]): the

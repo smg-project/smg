@@ -296,14 +296,16 @@ fn a_pinned_request_is_none_of_the_requests_its_policy_sent() {
             "{policy}: the pinned request is no send of the policy's"
         );
         host.loads = Host::reports(host.start, &[0, 1_500]);
-        let (_, place, _) = host.decide(&engine, members, ("", 1_000, 3));
+        // Advance past the initial request's active prefill window so only its
+        // dispatch credit and the pinned in-flight request remain against worker 1.
+        let (_, place, _) = host.decide(&engine, members, ("", 1_000, 200));
         assert_eq!(
             place, 1,
             "{policy}: the pinned request weighs as one in flight"
         );
         let pinned = host.held.pop_back().expect("the pinned request");
-        host.ended(pinned, 4);
-        let (_, place, _) = host.decide(&engine, members, ("", 1_000, 4));
+        host.ended(pinned, 201);
+        let (_, place, _) = host.decide(&engine, members, ("", 1_000, 201));
         assert_eq!(place, 0, "{policy}: an ended pinned request weighs nothing");
     }
 }

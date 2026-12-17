@@ -143,9 +143,10 @@ pub(crate) fn issue(
             refiled(stages, booked, pick.trace.seed, Some(lease));
         }
         if hears {
-            let cached = pick.overlap().held_of(tokens);
-            stages.prefill_issued(
+            let cached = pick.share_at(0).held_of(tokens);
+            stages.prefill_reserved(
                 (first.id, first.dp_rank),
+                lease.id.0,
                 lease.issued_micros,
                 tokens.saturating_sub(cached),
                 || store.lists(first.id),
@@ -389,9 +390,10 @@ pub(crate) fn issue_pair(
             return;
         }
         if lease.side == Side::Prefill {
-            let cached = pick.overlap().held_of(tokens);
-            stages.prefill_issued(
+            let cached = pick.share_at(0).held_of(tokens);
+            stages.prefill_reserved(
                 (first.id, first.dp_rank),
+                lease.id.0,
                 lease.issued_micros,
                 tokens.saturating_sub(cached),
                 || store.lists(first.id),

@@ -164,13 +164,15 @@ impl Engine {
         self.dispatched_held(lease, target, side, since_decision_micros, present, || 0);
     }
 
-    /// Book estimated active prefill window onto `rank` across every send tally held by this
-    /// engine (zero-cost no-op when no profile uses a send tally).
+    /// Record a provisional active prefill window for controller lease `lease_id` onto `rank`
+    /// across every send tally held by this engine. Retired on dispatch, redirection, or release
+    /// ([`Self::prefill_retired`]).
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn prefill_issued(
+    pub(crate) fn prefill_reserved(
         &self,
         rank: (WorkerId, u16),
+        lease_id: u64,
         at_micros: u64,
         uncached_tokens: u32,
         present: impl Fn() -> bool,
@@ -179,7 +181,20 @@ impl Engine {
             return;
         }
         for credit in &self.sent_credits {
-            credit.book_prefill(rank, at_micros, uncached_tokens, &present);
+            credit.reserve_prefill(rank, lease_id, at_micros, uncached_tokens, &present);
+        }
+    }
+
+    /// Retire the provisional prefill reservation for controller lease `lease_id` on `rank`.
+    /// Zero lock traffic when no provisional reservations exist (always true for in-process hosts).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn prefill_retired(&self, rank: (WorkerId, u16), lease_id: u64) {
+        if self.sent_credits.is_empty() {
+            return;
+        }
+        for credit in &self.sent_credits {
+            credit.retire_prefill(rank, lease_id);
         }
     }
 
@@ -216,7 +231,19 @@ impl Engine {
                 self.sent_credits.len() == 1 && !first.credits_remainder(),
                 "one count, and it counts every send whole"
             );
-            first.dispatched(lease, target, side, since_decision_micros, present);
+            let prefill_held = if side != Side::Decode && lease.issued_micros != 0 {
+                stated.holding()
+            } else {
+                0
+            };
+            first.dispatched_whole(
+                lease,
+                target,
+                side,
+                since_decision_micros,
+                present,
+                prefill_held,
+            );
         } else {
             self.credit_dispatch(lease, target, side, since_decision_micros, present, stated);
         }
@@ -268,8 +295,20 @@ impl Engine {
                 credit.dispatched_holding(lease, target, side, since, &present, held);
             }
         } else if tells == Tells::Whole {
+            let prefill_held = if side != Side::Decode && lease.issued_micros != 0 {
+                stated.holding()
+            } else {
+                0
+            };
             for credit in &self.sent_credits {
-                credit.dispatched(lease, target, side, since_decision_micros, &present);
+                credit.dispatched_whole(
+                    lease,
+                    target,
+                    side,
+                    since_decision_micros,
+                    &present,
+                    prefill_held,
+                );
             }
         } else {
             #[cfg(feature = "in-process")]

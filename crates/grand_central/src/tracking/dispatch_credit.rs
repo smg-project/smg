@@ -21,11 +21,18 @@ use crate::tracking::rank_credit::{RankCredit, RankSend};
 use crate::{
     engine::{Candidate, RequestFacts, Target},
     tracking::{
-        rank_credit::{Credits, DispatchCounts, RankRows, RankTable, SendSize, SentCredit},
+        rank_credit::{
+            Credits, DispatchCounts, RankRows, RankTable, SendSize, SentCredit,
+            MAX_PREFILL_WINDOW_MICROS,
+        },
         Lease, Membership, Side,
     },
 };
 
+/// Minimum prompt size (tokens) that opens an active prefill window. Tiny
+/// prompts below this threshold fold into a single chunked-prefill / decode
+/// step without creating head-of-line TTFT stacking.
+const MIN_PREFILL_WINDOW_TOKENS: u32 = 256;
 /// Fixed per-prefill window base (100 ms): covers launch, KV allocation, and first forward-pass
 /// latency on large models while remaining bounded under non-accumulating `fetch_max`.
 const BASE_PREFILL_US: u64 = 100_000;
@@ -33,16 +40,35 @@ const BASE_PREFILL_US: u64 = 100_000;
 const US_PER_KTOK: u64 = 5_000;
 /// Default prompt tokens assumed when a request states no prompt size.
 const FALLBACK_PREFILL_TOKENS: u32 = 1_024;
+/// Upper bound on wire `since_decision_micros` accepted when anchoring a prefill window,
+/// comfortably above `DISPATCH_TTL` (5 s) and encoder delays while blocking malformed `u32`
+/// frames from pinning a worker's deadline far into the future.
+const MAX_PREFILL_DISPATCH_DELAY_MICROS: u64 = 30_000_000;
 
 /// Estimated active prefill window (microseconds) for a dispatch with `uncached_tokens`.
+/// Returns `0` for explicitly stated small prompts below [`MIN_PREFILL_WINDOW_TOKENS`].
 #[inline]
 pub(crate) const fn prefill_duration_micros(uncached_tokens: u32) -> u64 {
     let tokens = if uncached_tokens == 0 {
         FALLBACK_PREFILL_TOKENS
+    } else if uncached_tokens < MIN_PREFILL_WINDOW_TOKENS {
+        return 0;
     } else {
         uncached_tokens
     };
     BASE_PREFILL_US.saturating_add((tokens as u64).saturating_mul(US_PER_KTOK) >> 10)
+}
+
+/// Anchor instant for a dispatch's prefill window: `lease.issued_micros` plus the bounded
+/// decision-to-dispatch elapsed time (`0` when the lease carries no clock).
+#[inline(always)]
+fn prefill_dispatch_at(lease: &Lease, since_decision_micros: u32) -> u64 {
+    if lease.issued_micros == 0 {
+        return 0;
+    }
+    lease
+        .issued_micros
+        .saturating_add(u64::from(since_decision_micros).min(MAX_PREFILL_DISPATCH_DELAY_MICROS))
 }
 
 /// What the deciding host sent a row that no report of the row reflects.
@@ -258,8 +284,23 @@ impl DispatchCredit {
         self.credits.copy_fullest(rows);
     }
 
-    /// Book estimated active prefill window onto `rank` starting from `at_micros`.
-    #[cfg(any(feature = "in-process", test))]
+    /// The profile's configured send TTL in microseconds (`u64::MAX` when unset).
+    #[inline(always)]
+    pub(crate) fn ttl_micros(&self) -> u64 {
+        self.ttl_micros
+    }
+
+    /// Prefill window duration bounded by both [`MAX_PREFILL_WINDOW_MICROS`] and this profile's
+    /// configured `sent_ttl_ms` so the penalty never outlives the send TTL.
+    #[inline(always)]
+    pub(crate) fn prefill_duration_for(&self, uncached_tokens: u32) -> u64 {
+        prefill_duration_micros(uncached_tokens)
+            .min(MAX_PREFILL_WINDOW_MICROS)
+            .min(self.ttl_micros)
+    }
+
+    /// Book committed active prefill window onto `rank` starting from `at_micros`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn book_prefill(
         &self,
@@ -268,25 +309,56 @@ impl DispatchCredit {
         uncached_tokens: u32,
         present: impl FnOnce() -> bool,
     ) {
-        if at_micros == 0 {
+        let dur = self.prefill_duration_for(uncached_tokens);
+        if at_micros == 0 || dur == 0 {
             return;
         }
-        let dur = prefill_duration_micros(uncached_tokens);
         self.credits().book_prefill(rank, at_micros, dur, present);
     }
 
-    /// Counts one send and books its estimated active prefill window onto the rank (for standalone
-    /// stages that feed their own credit on dispatch without an issue hook).
+    /// Record a provisional prefill window for controller lease `lease_id` on `rank`.
+    #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn dispatched_with_prefill(
+    pub(crate) fn reserve_prefill(
+        &self,
+        rank: (WorkerId, u16),
+        lease_id: u64,
+        at_micros: u64,
+        uncached_tokens: u32,
+        present: impl FnOnce() -> bool,
+    ) {
+        let dur = self.prefill_duration_for(uncached_tokens);
+        if at_micros == 0 || dur == 0 {
+            return;
+        }
+        self.credits()
+            .reserve_prefill(rank, lease_id, at_micros, dur, present);
+    }
+
+    /// Retire the provisional prefill reservation for controller lease `lease_id` on `rank`.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn retire_prefill(&self, rank: (WorkerId, u16), lease_id: u64) {
+        self.credits().retire_prefill(rank, lease_id);
+    }
+
+    /// Counts one send whole and books its active prefill window onto non-decode ranks using
+    /// `prefill_held` cached tokens to size the uncached portion.
+    #[inline(always)]
+    pub(crate) fn dispatched_whole(
         &self,
         lease: &Lease,
         target: &Target,
         side: Side,
         since_decision_micros: u32,
         present: impl FnOnce() -> bool,
+        prefill_held: u32,
     ) {
-        let book = side != Side::Decode;
+        let prefill_at = if side == Side::Decode {
+            0
+        } else {
+            prefill_dispatch_at(lease, since_decision_micros)
+        };
         self.credits().dispatched(
             lease,
             target,
@@ -295,8 +367,9 @@ impl DispatchCredit {
             present,
             |since, at_micros, size| {
                 since.record(at_micros, size);
-                if book && at_micros != 0 {
-                    since.book_prefill(at_micros, prefill_duration_micros(size.read()));
+                if prefill_at != 0 {
+                    let uncached = size.read().saturating_sub(prefill_held);
+                    since.book_prefill(prefill_at, self.prefill_duration_for(uncached));
                 }
             },
         );
@@ -314,14 +387,7 @@ impl DispatchCredit {
         since_decision_micros: u32,
         present: impl FnOnce() -> bool,
     ) {
-        self.credits().dispatched(
-            lease,
-            target,
-            side,
-            since_decision_micros,
-            present,
-            |since, at_micros, size| since.record(at_micros, size),
-        );
+        self.dispatched_whole(lease, target, side, since_decision_micros, present, 0);
     }
 
     /// Counts one send that no lease states: the send of a placement that
@@ -337,7 +403,7 @@ impl DispatchCredit {
                 since.record(at_micros, size);
                 if at_micros != 0 {
                     let uncached = size.read().saturating_sub(held);
-                    since.book_prefill(at_micros, prefill_duration_micros(uncached));
+                    since.book_prefill(at_micros, self.prefill_duration_for(uncached));
                 }
             });
     }
@@ -357,7 +423,7 @@ impl DispatchCredit {
                 since.record(at_micros, self.remainder(Side::Single, size, held));
                 if at_micros != 0 {
                     let uncached = size.read().saturating_sub(held);
-                    since.book_prefill(at_micros, prefill_duration_micros(uncached));
+                    since.book_prefill(at_micros, self.prefill_duration_for(uncached));
                 }
             });
     }
@@ -377,13 +443,24 @@ impl DispatchCredit {
         present: impl FnOnce() -> bool,
         held: u32,
     ) {
+        let prefill_at = if side == Side::Decode {
+            0
+        } else {
+            prefill_dispatch_at(lease, since_decision_micros)
+        };
         self.credits().dispatched(
             lease,
             target,
             side,
             since_decision_micros,
             present,
-            |since, at_micros, size| since.record(at_micros, self.remainder(side, size, held)),
+            |since, at_micros, size| {
+                since.record(at_micros, self.remainder(side, size, held));
+                if prefill_at != 0 {
+                    let uncached = size.read().saturating_sub(held);
+                    since.book_prefill(prefill_at, self.prefill_duration_for(uncached));
+                }
+            },
         );
     }
 
@@ -528,22 +605,36 @@ impl DispatchCredit {
     ) {
         let (teller, held) = told;
         let credits = self.credits();
+        let prefill_at = if side == Side::Decode {
+            0
+        } else {
+            prefill_dispatch_at(lease, since_decision_micros)
+        };
         let mut laid = None;
         let credit = |row: &RankCredit, at_micros: u64, size: SendSize| {
+            let uncached = size.read().saturating_sub(held);
             let size = self.remainder(side, size, held);
             let copied = if ENDED {
                 credits.record_told(row, at_micros, size, || true)
             } else {
                 credits.record_marked(row, at_micros, size)
             };
-            laid = Some((copied, at_micros, size));
+            if prefill_at != 0 {
+                row.book_prefill(prefill_at, self.prefill_duration_for(uncached));
+            }
+            laid = Some((copied, at_micros, size, uncached));
         };
         let since = since_decision_micros;
         let rank = credits.dispatched(lease, target, side, since, present, credit);
-        if let Some((copied, at_micros, size)) = laid.filter(|laid| laid.0 > teller) {
+        if let Some((copied, at_micros, size, uncached)) = laid.filter(|laid| laid.0 > teller) {
             let word = move |heir: &Self, row: &RankCredit| {
-                heir.credits
-                    .record_told(row, at_micros, size, || heir.ahead(lease))
+                let next = heir
+                    .credits
+                    .record_told(row, at_micros, size, || heir.ahead(lease));
+                if prefill_at != 0 {
+                    row.book_prefill(prefill_at, heir.prefill_duration_for(uncached));
+                }
+                next
             };
             self.forward((teller, copied), rank, present(), &word);
         }
@@ -563,8 +654,13 @@ impl DispatchCredit {
     ) {
         let held = if holding { sent.held() } else { 0 };
         let size = self.remainder(Side::Single, sent.size, held);
+        let uncached = sent.size.read().saturating_sub(sent.held());
         let word = |count: &Self, row: &RankCredit| {
-            count.credits().record_marked(row, sent.at_micros, size)
+            let copied = count.credits().record_marked(row, sent.at_micros, size);
+            if sent.at_micros != 0 {
+                row.book_prefill(sent.at_micros, count.prefill_duration_for(uncached));
+            }
+            copied
         };
         let mut copied = 0;
         self.credits()
@@ -905,6 +1001,11 @@ pub(crate) struct UnlimitedPass<'a> {
 /// between the reads.
 pub(crate) trait ReportedSends {
     fn reported(&self, row: &Candidate) -> SentCredit;
+
+    /// [`Self::reported`] together with the rank's active prefill completion
+    /// instant (`0` when none) from the same row lookup, so non-decode rows
+    /// read it without a second lookup and decode rows never load it.
+    fn reported_with_prefill(&self, row: &Candidate) -> (SentCredit, u64);
 }
 
 impl DispatchCreditPass<'_> {
@@ -949,6 +1050,20 @@ impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
             .map_or_else(SentCredit::default, |since| {
                 since.sent_through((self.through)(row.load_sampled_at_micros))
             })
+    }
+
+    #[inline(always)]
+    fn reported_with_prefill(&self, row: &Candidate) -> (SentCredit, u64) {
+        debug_assert!(row.load.is_some(), "the row holds a report");
+        self.ranks.get(&(row.id, row.dp_rank)).map_or_else(
+            || (SentCredit::default(), 0),
+            |since| {
+                (
+                    since.sent_through((self.through)(row.load_sampled_at_micros)),
+                    since.prefill_done_micros(),
+                )
+            },
+        )
     }
 }
 

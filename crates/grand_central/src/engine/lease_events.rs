@@ -162,9 +162,6 @@ pub(crate) struct Hearers<'a, I, L, D> {
     /// Whether the host heard the dispatch of a side ahead of the event. Asked only of
     /// a completion's side, under a load limit ([`ends_a_send`]).
     pub dispatched: D,
-    /// Whether the host already booked virtual prefill time for `target_index == 0` at decision
-    /// issue (true for the standalone controller, avoiding double booking on dispatch).
-    pub prefill_at_issue: bool,
 }
 
 /// The hearers of a host that holds its decisions. `issuing` is what stood
@@ -186,7 +183,6 @@ pub(crate) fn of_host<I: Issuing>(
         sends,
         listed: |_, _| true,
         dispatched: |_| true,
-        prefill_at_issue: false,
     }
 }
 
@@ -269,16 +265,10 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                         .sends
                         .dispatched_held(&lease, &target, counted, since, listed, stated);
                 }
-                if !hearers.prefill_at_issue || dispatch.target_index != 0 {
-                    let at_micros = lease.issued_micros.saturating_add(u64::from(since));
-                    let prompt = lease.prompt_size();
-                    let cached = holding(held.decision, &lease).min(prompt);
-                    hearers.sends.prefill_issued(
-                        (target.id, target.dp_rank),
-                        at_micros,
-                        prompt.saturating_sub(cached),
-                        listed,
-                    );
+                if let Some(first) = held.decision.pick().and_then(|pick| pick.targets.first()) {
+                    hearers
+                        .sends
+                        .prefill_retired((first.id, first.dp_rank), held.lease.id.0);
                 }
             } else {
                 // A kept pick: no count of sends takes its send. The part
@@ -310,6 +300,11 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
             }
         }
         Said::Completed(outcome) => {
+            if let Some(first) = held.decision.pick().and_then(|pick| pick.targets.first()) {
+                hearers
+                    .sends
+                    .prefill_retired((first.id, first.dp_rank), held.lease.id.0);
+            }
             // The request's one send ended: the counts of the engine in
             // force take it, ahead of what the issuing engine hears. A
             // request that no count took ends none (`ends_a_send`).
@@ -340,6 +335,11 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
         // send, so none ends here. A file that releases behind a dispatch
         // ends that send ahead of this event (`released_send_ended`).
         Said::Released(_, reason) => {
+            if let Some(first) = held.decision.pick().and_then(|pick| pick.targets.first()) {
+                hearers
+                    .sends
+                    .prefill_retired((first.id, first.dp_rank), held.lease.id.0);
+            }
             if let Some(engine) = hearers.issuing {
                 if I::BOOKS {
                     // A request given up ahead of its send books no part
@@ -530,18 +530,13 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                         stated,
                     );
                 }
-                if dispatch.side != Side::Decode
-                    && (!hearers.prefill_at_issue || dispatch.target_index != 0)
-                {
-                    let at_micros = told.issued_micros.saturating_add(u64::from(since));
-                    let prompt = told.prompt_size();
-                    let cached = holding(decision, told).min(prompt);
-                    hearers.sends.prefill_issued(
-                        (target.id, target.dp_rank),
-                        at_micros,
-                        prompt.saturating_sub(cached),
-                        listed,
-                    );
+                if dispatch.side != Side::Decode {
+                    if let Some(first) = held.decision.pick().and_then(|pick| pick.targets.first())
+                    {
+                        hearers
+                            .sends
+                            .prefill_retired((first.id, first.dp_rank), held.lease.id.0);
+                    }
                 }
             }
             let Some(engine) = hearers.issuing else {
@@ -566,6 +561,13 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             }
         }
         Said::Completed(outcome) => {
+            if outcome.side != Side::Decode {
+                if let Some(first) = held.decision.pick().and_then(|pick| pick.targets.first()) {
+                    hearers
+                        .sends
+                        .prefill_retired((first.id, first.dp_rank), held.lease.id.0);
+                }
+            }
             // The side's send ended: the engine in force's counts are told
             // first, behind one test of its byte. A side that no count took
             // ends none (`ends_a_send`).
@@ -636,6 +638,14 @@ fn pair_released<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) ->
     reason: ReleaseReason,
 ) {
     let prefill = held.lease;
+    let ends_prefill = matches!(side, None | Some(Side::Prefill));
+    if ends_prefill {
+        if let Some(first) = held.decision.pick().and_then(|pick| pick.targets.first()) {
+            hearers
+                .sends
+                .prefill_retired((first.id, first.dp_rank), held.lease.id.0);
+        }
+    }
     let chosen = held.decode.chosen;
     let decode = decode_lent(held);
     // A release can end a decode's send: the counts are told
@@ -646,7 +656,6 @@ fn pair_released<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) ->
     let Some(engine) = hearers.issuing else {
         return;
     };
-    let ends_prefill = matches!(side, None | Some(Side::Prefill));
     // A decode that stood chosen leaves with its prefill too, or
     // with a release that names it alone.
     let ends_decode = matches!(side, None | Some(Side::Decode)) || (chosen && ends_prefill);

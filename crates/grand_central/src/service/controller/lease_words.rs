@@ -118,7 +118,6 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
             };
             !untaken && found.side(side).is_none_or(|(_, state)| !state.is_issued())
         },
-        prefill_at_issue: true,
     };
     // A request that booked its part on an admission's load limits: its booking
     // ends behind the word, at the drop of the value made below.

@@ -1608,15 +1608,17 @@ fn a_release_of_a_row_at_its_bound_leaves_the_folds_lock_alone() {
 fn a_row_is_ten_lines_of_64_bytes() {
     assert_eq!(size_of::<Folds>(), 72);
     assert_eq!(size_of::<RankCredit>(), 640);
-    // The four words a read loads stand on one line.
+    // The six words a read loads stand on one line.
     let line = [
         std::mem::offset_of!(RankCredit, oldest_micros),
         std::mem::offset_of!(RankCredit, held),
         std::mem::offset_of!(RankCredit, estimated_held),
         std::mem::offset_of!(RankCredit, unsized_held),
+        std::mem::offset_of!(RankCredit, prefill_done),
+        std::mem::offset_of!(RankCredit, provisional_prefill),
     ]
     .map(|at| at / 64);
-    assert_eq!(line, [line[0]; 4]);
+    assert_eq!(line, [line[0]; 6]);
 }
 
 /// Dispatches past the bound from 8 threads and from 16, which share

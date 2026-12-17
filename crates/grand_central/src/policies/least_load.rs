@@ -25,6 +25,7 @@ use crate::{
     tracking::{
         dispatch_credit::{DispatchCredit, ReportedSends, SentSettings},
         lease::{EventKind, EventSet, Lease, Membership, Side},
+        rank_credit::MAX_PREFILL_WINDOW_MICROS,
     },
 };
 
@@ -329,20 +330,25 @@ impl LeastLoad {
     ) {
         let mean = u64::from(self.mean_prefill_tokens);
         let now_micros = facts.now_micros;
+        let max_prefill_us = MAX_PREFILL_WINDOW_MICROS.min(self.sent.ttl_micros());
         let prefill_work_per_us =
             (PREFILL_WAIT_REQS_PER_SEC * 1e-6) * self.mean_prefill_tokens as f32;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match load(c) {
                 Some(report) => {
-                    let sent = sends.reported(c);
-                    let tokens = sent.tokens + u64::from(sent.unsized_requests) * mean;
-                    let prefill_work = if now_micros > 0 && !matches!(c.role, Role::Decode) {
-                        let remaining_us = sent.prefill_done_micros.saturating_sub(now_micros);
-                        remaining_us as f32 * prefill_work_per_us
+                    let (sent, prefill_work) = if now_micros > 0
+                        && max_prefill_us > 0
+                        && !matches!(c.role, Role::Decode)
+                    {
+                        let (sent, prefill_done) = sends.reported_with_prefill(c);
+                        let remaining_us =
+                            prefill_done.saturating_sub(now_micros).min(max_prefill_us);
+                        (sent, remaining_us as f32 * prefill_work_per_us)
                     } else {
-                        0.0
+                        (sends.reported(c), 0.0)
                     };
+                    let tokens = sent.tokens + u64::from(sent.unsized_requests) * mean;
                     let work = self.credit_work(
                         report,
                         facts.in_flight(c),
@@ -473,7 +479,7 @@ impl LeastLoad {
     #[inline(never)]
     fn feed(&self, lease: &Lease, target: &Target, side: Side, since_decision_micros: u32) {
         self.sent
-            .dispatched_with_prefill(lease, target, side, since_decision_micros, || true);
+            .dispatched(lease, target, side, since_decision_micros, || true);
     }
 }
 
@@ -563,6 +569,7 @@ impl Scorer for LeastLoad {
     fn needs(&self) -> Needs {
         Needs {
             loads: true,
+            prompt_size: true,
             ..Needs::default()
         }
     }

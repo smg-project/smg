@@ -916,13 +916,8 @@ struct Apart {
     rule: &'static str,
 }
 
-/// With uncached credit the engine charges only what the decision says remains to
-/// prefill, even after a spill to a shallower match.
-const APART: &[Apart] = &[Apart {
-    row: "events-under-the-uncached-credit-a-spill-is-booked-the-whole-prompt",
-    here: &[1, 1],
-    rule: "a send counts the prompt its worker has left to prefill, after a spill too",
-}];
+/// Currently no recorded cache-aware row diverges from the classic sheet.
+const APART: &[Apart] = &[];
 
 fn held(row: &Row, here: Replayed) -> Replayed {
     let Some(apart) = APART.iter().find(|apart| apart.row == row.name) else {

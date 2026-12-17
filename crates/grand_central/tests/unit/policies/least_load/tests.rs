@@ -1541,3 +1541,228 @@ fn prefill_wait_stays_bounded_under_high_rate_and_breaks_burst_ties() {
         "non-accumulating prefill window must stay bounded at ~105 ms, got {remaining} us"
     );
 }
+
+#[test]
+fn engine_on_dispatched_and_small_prompt_threshold_and_wire_delay_clamp() {
+    use crate::{
+        document::PolicySpec,
+        engine::{Constraints, PoolFacts, Scratch},
+    };
+
+    let engine = PolicySpec::preset("least_load")
+        .expect("preset")
+        .validate()
+        .expect("valid");
+    let mut pool = [candidate(0, 3), candidate(1, 4)];
+    for row in &mut pool {
+        row.role = Role::Single;
+        row.load_sampled_at_micros = 1_010_000;
+    }
+    pool[0].load = Some(report(3, 0));
+    pool[1].load = Some(report(4, 0));
+    let pool_facts = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+
+    // 1. Sub-threshold prompt (< 256 tokens) does not open an active prefill window.
+    let small_lease = Lease {
+        issued_micros: 1_000_000,
+        tokens: 64,
+        ..Lease::default()
+    };
+    engine.on_dispatched(&small_lease, &target_of(&pool[0]), Side::Single, 0);
+    let facts = RequestFacts {
+        model: "m",
+        prompt_tokens: 1_024,
+        now_micros: 1_015_000,
+        ..RequestFacts::default()
+    };
+    let chosen = engine
+        .decide(
+            &facts,
+            &pool_facts,
+            &pool,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("picked")
+        .targets
+        .first()
+        .expect("target")
+        .id;
+    assert_eq!(
+        chosen, pool[0].id,
+        "64-token prompt must not push lighter worker 0 behind worker 1"
+    );
+
+    // 2. Real prompt (>= 256 tokens) through Engine::on_dispatched activates prefill wait.
+    let real_lease = Lease {
+        issued_micros: 1_000_000,
+        tokens: 1_024,
+        ..Lease::default()
+    };
+    engine.on_dispatched(&real_lease, &target_of(&pool[0]), Side::Single, 0);
+    let chosen = engine
+        .decide(
+            &facts,
+            &pool_facts,
+            &pool,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("picked")
+        .targets
+        .first()
+        .expect("target")
+        .id;
+    assert_eq!(
+        chosen, pool[1].id,
+        "1k-token dispatch through Engine::on_dispatched must steer next arrival away from actively prefilling worker 0"
+    );
+
+    // 3. Malformed wire since_decision_micros = u32::MAX is clamped (cannot pin far in future).
+    let wild_lease = Lease {
+        issued_micros: 2_000_000,
+        tokens: 1_024,
+        ..Lease::default()
+    };
+    engine.on_dispatched(&wild_lease, &target_of(&pool[0]), Side::Single, u32::MAX);
+    // Past 30 s clamp + 2 s max prefill window -> worker 0 must win again.
+    let after_clamp = RequestFacts {
+        model: "m",
+        prompt_tokens: 1_024,
+        now_micros: 2_000_000 + 35_000_000,
+        ..RequestFacts::default()
+    };
+    pool[0].load_sampled_at_micros = after_clamp.now_micros;
+    pool[1].load_sampled_at_micros = after_clamp.now_micros;
+    let chosen = engine
+        .decide(
+            &after_clamp,
+            &pool_facts,
+            &pool,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("picked")
+        .targets
+        .first()
+        .expect("target")
+        .id;
+    assert_eq!(
+        chosen, pool[0].id,
+        "clamped since_decision_micros must expire well before 35 s"
+    );
+}
+
+#[test]
+fn sent_ttl_ms_caps_prefill_window_and_copy_fullest_preserves_committed_prefill() {
+    let settings = SentSettings {
+        ttl_ms: Some(30),
+        ..SentSettings::default()
+    };
+    let sent = Arc::new(DispatchCredit::new(settings));
+    let ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&sent));
+    let mut pool = [candidate(0, 3), candidate(1, 4)];
+    for row in &mut pool {
+        row.role = Role::Single;
+        row.load_sampled_at_micros = 1_010_000;
+    }
+    pool[0].load = Some(report(3, 0));
+    pool[1].load = Some(report(4, 0));
+
+    let lease = Lease {
+        issued_micros: 1_000_000,
+        tokens: 8_192,
+        ..Lease::default()
+    };
+    sent.dispatched(&lease, &target_of(&pool[0]), Side::Single, 0, || true);
+
+    // At +40 ms (past sent_ttl_ms = 30 ms, well inside un-capped ~140 ms window),
+    // the prefill window must have expired.
+    let mut scores = [0.0f32; 2];
+    ll.score(
+        &RequestFacts {
+            now_micros: 1_040_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        scores[0] > scores[1],
+        "sent_ttl_ms=30 must cap active prefill window at 30 ms: {scores:?}"
+    );
+
+    // copy_fullest across spec reload must preserve committed prefill_done.
+    let src = Arc::new(DispatchCredit::new(SentSettings::default()));
+    src.dispatched(&lease, &target_of(&pool[0]), Side::Single, 0, || true);
+    let dst = Arc::new(DispatchCredit::new(SentSettings::default()));
+    dst.copy_fullest(&[src]);
+    let reloaded = LeastLoad::of_profile(0.0, 1024, 2000.0, dst);
+    reloaded.score(
+        &RequestFacts {
+            now_micros: 1_015_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        scores[1] > scores[0],
+        "reloaded tally via copy_fullest must preserve active prefill window: {scores:?}"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn provisional_prefill_steers_before_dispatch_and_retires_per_lease() {
+    let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&sent));
+    let mut pool = [candidate(0, 3), candidate(1, 4)];
+    for row in &mut pool {
+        row.role = Role::Single;
+        row.load_sampled_at_micros = 1_010_000;
+    }
+    pool[0].load = Some(report(3, 0));
+    pool[1].load = Some(report(4, 0));
+
+    let rank = (pool[0].id, 0);
+    // Two concurrent issued leases reserve provisional prefill on rank 0.
+    sent.reserve_prefill(rank, 101, 1_000_000, 1_024, || true);
+    sent.reserve_prefill(rank, 102, 1_005_000, 1_024, || true);
+    let mut scores = [0.0f32; 2];
+    let now = RequestFacts {
+        now_micros: 1_015_000,
+        ..RequestFacts::default()
+    };
+    ll.score(&now, &pool, &kept(2), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "provisional reservation must steer away before dispatch arrives: {scores:?}"
+    );
+
+    // Retiring lease 101 (e.g., abandoned or redirected) leaves lease 102 active.
+    sent.retire_prefill(rank, 101);
+    ll.score(&now, &pool, &kept(2), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "retiring lease 101 must keep concurrent lease 102's provisional prefill active: {scores:?}"
+    );
+
+    // Retiring lease 102 drops provisional prefill back to zero, restoring lighter worker 0.
+    sent.retire_prefill(rank, 102);
+    ll.score(&now, &pool, &kept(2), &mut scores);
+    assert!(
+        scores[0] > scores[1],
+        "retiring final provisional lease must clear phantom prefill penalty: {scores:?}"
+    );
+}
