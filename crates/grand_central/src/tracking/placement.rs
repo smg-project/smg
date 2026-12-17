@@ -240,7 +240,7 @@ enum Owes {
 /// worker holds. It rides the pointer of the placement's encoders
 /// ([`Encoders`]): a placement that owes no send keeps none of it and
 /// tests that pointer alone.
-struct SendOwed {
+pub(super) struct SendOwed {
     door: &'static InProcess,
     /// The worker of the target taken, by the id its decision knew it by,
     /// and the rank taken of it.
@@ -284,6 +284,37 @@ impl fmt::Debug for SendOwed {
 }
 
 impl SendOwed {
+    #[inline]
+    pub(super) fn door(&self) -> &'static InProcess {
+        self.door
+    }
+
+    #[inline]
+    pub(super) fn target(&self) -> (WorkerId, u16) {
+        (self.worker, self.dp_rank)
+    }
+
+    #[inline]
+    fn rank_send(&self, at_micros: u64) -> RankSend {
+        RankSend {
+            rank: (self.worker, self.dp_rank),
+            at_micros,
+            size: self.size,
+            share: self.share,
+        }
+    }
+
+    #[inline]
+    pub(super) fn sent_at(&self, now: Instant) -> RankSend {
+        let since = micros(now.saturating_duration_since(self.decided));
+        self.rank_send(self.issued_micros + u64::from(since))
+    }
+
+    #[inline]
+    pub(super) fn end_record(&self) -> RankSend {
+        self.rank_send(self.issued_micros)
+    }
+
     /// The request went out at `now`: every count of sends in force takes
     /// the send ([`InProcess::sent`]), once. A second word says nothing, as
     /// a lease's second dispatch says nothing. The door hands the send
@@ -295,16 +326,11 @@ impl SendOwed {
             return;
         }
         self.owes = Owes::End;
-        let since = micros(now.saturating_duration_since(self.decided));
+        let sent = self.sent_at(now);
         let door = self.door;
-        door.sent(|ends| {
+        let _ = door.sent(|ends| {
             self.ends = ends;
-            RankSend {
-                rank: (self.worker, self.dp_rank),
-                at_micros: self.issued_micros + u64::from(since),
-                size: self.size,
-                share: self.share,
-            }
+            sent
         });
     }
 
@@ -343,15 +369,7 @@ impl SendOwed {
     #[inline(never)]
     fn end_said(&mut self) {
         let ends = std::mem::take(&mut self.ends);
-        self.door.sent_ended(
-            RankSend {
-                rank: (self.worker, self.dp_rank),
-                at_micros: self.issued_micros,
-                size: self.size,
-                share: self.share,
-            },
-            ends,
-        );
+        self.door.sent_ended(self.end_record(), ends);
     }
 }
 
@@ -504,6 +522,39 @@ impl Encoders {
             send.share = share;
         }
         self
+    }
+
+    #[inline]
+    pub(super) fn from_send(send: SendOwed) -> Self {
+        Self(Some(Self::room(
+            Box::default(),
+            false,
+            Some(Owed::Counts(send)),
+        )))
+    }
+
+    #[inline]
+    pub(super) fn take_unsent_send(&mut self) -> Option<SendOwed> {
+        let named = self.0.as_deref()?;
+        #[cfg(feature = "follower")]
+        if named.host_placed.is_some() {
+            return None;
+        }
+        if !named.workers.is_empty()
+            || !matches!(
+                named.send,
+                Some(Owed::Counts(ref s)) if s.owes == Owes::Send && !s.door.reads_in_flight()
+            )
+        {
+            return None;
+        }
+        let mut named = self.0.take()?;
+        let send = match named.send.take() {
+            Some(Owed::Counts(send)) => send,
+            _ => return None,
+        };
+        release(named);
+        Some(send)
     }
 
     /// No encoder, and one send owed to the session table under no lease,
