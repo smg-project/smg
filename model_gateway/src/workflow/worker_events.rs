@@ -128,16 +128,21 @@ fn sync_decode_window(
         announced.remove(worker_id);
         return false;
     };
-    if !registered_by_no_workflow(context, worker_id)
-        || !matches!(worker.worker_type(), WorkerType::Decode)
-    {
-        announced.remove(worker_id);
+    let is_decode = matches!(worker.worker_type(), WorkerType::Decode);
+    if !registered_by_no_workflow(context, worker_id) || !is_decode {
+        if announced.remove(worker_id).is_some() && !is_decode {
+            pd_admission::clear_decode_window(worker.as_ref());
+        }
         return false;
     }
     match announced.entry(worker_id.clone()) {
         Entry::Vacant(slot) => {
             slot.insert(Arc::downgrade(&worker));
-            pd_admission::announce_decode_window(worker.as_ref());
+            if context.follows_controller() {
+                pd_admission::announce_followed_decode_window(worker.as_ref());
+            } else {
+                pd_admission::announce_decode_window(worker.as_ref());
+            }
         }
         Entry::Occupied(mut slot) => {
             let same = slot

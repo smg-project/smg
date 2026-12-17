@@ -37,8 +37,10 @@ pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<
     Some(saturated(window))
 }
 
-/// The running window a worker's newest complete load record states. Each
-/// worker holds its own: a replacement at the same URL starts with none.
+/// The running window a worker's newest complete load record states, seeded
+/// with any builder fallback (`WorkerMetadata::running_window_fallback`). Each
+/// worker holds its own: a replacement at the same URL starts from its own
+/// fallback (or none).
 ///
 /// A record moves the window with no registry event, so each move is also
 /// sent on a watch for whoever derived a value from the window before it.
@@ -50,7 +52,7 @@ pub(crate) struct ReportedWindow {
 }
 
 impl ReportedWindow {
-    fn new(window: u16) -> Self {
+    pub(crate) fn new(window: u16) -> Self {
         Self {
             window: AtomicU16::new(window),
             moves: watch::Sender::new(window),
@@ -62,13 +64,14 @@ impl ReportedWindow {
     }
 
     /// Keep the window `load` states; a record that states none leaves the
-    /// window kept before.
-    pub(crate) fn record(&self, load: &WorkerLoadResponse) {
-        if let Some(window) = stated_window(load) {
-            if self.window.swap(window, Ordering::Relaxed) != window {
-                self.moves.send_replace(window);
-            }
+    /// window kept before. Returns the new window when the stored value moved.
+    pub(crate) fn record(&self, load: &WorkerLoadResponse) -> Option<u16> {
+        let window = stated_window(load)?;
+        if self.window.swap(window, Ordering::Relaxed) != window {
+            self.moves.send_replace(window);
+            return Some(window);
         }
+        None
     }
 
     /// A receiver told of each later move, with the window it moved to.

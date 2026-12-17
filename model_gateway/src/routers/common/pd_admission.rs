@@ -49,15 +49,19 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
     time::Duration,
 };
 
 use axum::response::Response;
-use smg_worker::identity::basic::{Worker, WorkerType};
+use smg_worker::{
+    identity::basic::{Worker, WorkerType},
+    runtime::WorkerRuntime,
+};
 use tokio::{
     sync::{watch, Notify},
+    task::AbortHandle,
     time::Instant,
 };
 use tracing::{debug, warn};
@@ -97,10 +101,12 @@ pub(crate) fn configure(wait_secs: u64, disabled: bool) {
 }
 
 pub(crate) fn admission_window(worker: &dyn Worker) -> Option<u16> {
-    if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) {
+    if PD_ADMISSION_DISABLED.load(Ordering::Relaxed)
+        || !worker.connection_mode().uses_grpc_pipeline()
+    {
         None
     } else {
-        worker.max_running_requests()
+        worker.pd_admission_window()
     }
 }
 
@@ -407,6 +413,12 @@ pub(crate) fn has_free_room(decode: &dyn Worker) -> bool {
         .is_none_or(|window| decode.pd_admitted() + decode.pd_waiting_rooms() < usize::from(window))
 }
 
+enum PublishedWindow {
+    Active(u16),
+    Off,
+    Superseded,
+}
+
 /// Announce a decode worker's admission bound as it registers.
 ///
 /// `admit_decode` abstains for a worker that reports no window, which used to
@@ -417,16 +429,38 @@ pub(crate) fn has_free_room(decode: &dyn Worker) -> bool {
 /// and publish the window (`smg_pd_admission_window`, 0 for none) so "off" is
 /// a number on the scrape. Workers of any other type are not the gate's.
 pub(crate) fn announce_decode_window(worker: &dyn Worker) {
+    announce_decode_window_with(worker, false);
+}
+
+/// Announce a controller-followed decode worker's admission bound. Remote
+/// gateways poll no engine loads, so a windowless decode worker warns with
+/// controller-row remediation instead of standalone load-monitoring advice.
+pub(crate) fn announce_followed_decode_window(worker: &dyn Worker) {
+    announce_decode_window_with(worker, true);
+}
+
+fn announce_decode_window_with(worker: &dyn Worker, follows_controller: bool) {
     if !matches!(worker.worker_type(), WorkerType::Decode) {
         return;
     }
     match publish_decode_window(worker) {
-        Some(window) => debug!(
+        PublishedWindow::Active(window) => debug!(
             worker = worker.redacted_url(),
             window, "PD admission bounds dispatch to this decode worker by its running window"
         ),
-        None if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) => {}
-        None => warn!(
+        PublishedWindow::Superseded => {}
+        PublishedWindow::Off
+            if PD_ADMISSION_DISABLED.load(Ordering::Relaxed)
+                || !worker.connection_mode().uses_grpc_pipeline() => {}
+        PublishedWindow::Off if follows_controller => warn!(
+            worker = worker.redacted_url(),
+            "PD admission is off for this decode worker (it has no `max_running` or \
+             `max_num_seqs`/`max_running_requests` label on its controller row, and a gateway \
+             following a controller polls no engine loads): until the controller row carries a \
+             running window, a burst wider than its scheduler runs at once queues at the engine, \
+             not at the gateway"
+        ),
+        PublishedWindow::Off => warn!(
             worker = worker.redacted_url(),
             "PD admission is off for this decode worker until a load record states its running \
              window (it has no `max_num_seqs` or `max_running_requests` label; under \
@@ -439,40 +473,88 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
 
 /// Publish the window of a decode worker that an update rebuilt, as
 /// `announce_decode_window` did for the object it replaced, which the gate
-/// no longer reads; the announcement is not made again.
+/// no longer reads; the announcement is not made again. When a same-URL
+/// rebuild changes the worker away from a decode role, remove the stale gauge.
 pub(crate) fn follow_rebuilt_decode_window(worker: &dyn Worker) {
     if matches!(worker.worker_type(), WorkerType::Decode) {
-        publish_decode_window(worker);
+        let _ = publish_decode_window(worker);
+    } else {
+        clear_decode_window(worker);
+    }
+}
+
+/// Drop `smg_pd_admission_window` for a worker whose URL remains registered in
+/// a non-decode role, fenced by its runtime ownership generation.
+pub(crate) fn clear_decode_window(worker: &dyn Worker) {
+    match worker.pd_window_fence() {
+        Some((runtime, generation)) => {
+            let _ = runtime.publish_pd_window(generation, || {
+                Metrics::remove_pd_admission_window(worker.url());
+                ((), None)
+            });
+        }
+        None => Metrics::remove_pd_admission_window(worker.url()),
     }
 }
 
 /// Publish the window the gate reads for `worker`, and each move a load
-/// record makes to it while `worker` lives.
-fn publish_decode_window(worker: &dyn Worker) -> Option<u16> {
-    // Subscribed before the read, so a move made after it is still published.
-    let moves = worker.running_window_moves();
-    let window = admission_window(worker);
-    Metrics::set_pd_admission_window(worker.url(), window);
-    if let Some(moves) = moves.filter(|_| !PD_ADMISSION_DISABLED.load(Ordering::Relaxed)) {
-        publish_window_moves(worker.url(), moves);
+/// record makes to it while `worker` lives and remains the incumbent at its URL.
+fn publish_decode_window(worker: &dyn Worker) -> PublishedWindow {
+    let active = !PD_ADMISSION_DISABLED.load(Ordering::Relaxed)
+        && worker.connection_mode().uses_grpc_pipeline();
+    let write = |fence: Option<(Weak<WorkerRuntime>, u64)>| {
+        // Subscribed before the read, so a move made after it is still published.
+        let moves = active.then(|| worker.running_window_moves()).flatten();
+        let window = active.then(|| worker.pd_admission_window()).flatten();
+        Metrics::set_pd_admission_window(worker.url(), window);
+        let task = moves.map(|moves| publish_window_moves(worker.url(), moves, fence));
+        let outcome = match window {
+            Some(window) => PublishedWindow::Active(window),
+            None => PublishedWindow::Off,
+        };
+        (outcome, task)
+    };
+    match worker.pd_window_fence() {
+        Some((runtime, generation)) => runtime
+            .publish_pd_window(generation, || {
+                write(Some((Arc::downgrade(&runtime), generation)))
+            })
+            .unwrap_or(PublishedWindow::Superseded),
+        None => write(None).0,
     }
-    window
 }
 
 /// Publish each window a load record moves the worker at `url` to, as the
-/// gate reads it, until the worker is gone.
-fn publish_window_moves(url: &str, mut moves: watch::Receiver<u16>) {
+/// gate reads it, until the worker is replaced, removed, or dropped.
+fn publish_window_moves(
+    url: &str,
+    mut moves: watch::Receiver<u16>,
+    fence: Option<(Weak<WorkerRuntime>, u64)>,
+) -> AbortHandle {
     let url = url.to_owned();
     #[expect(
         clippy::disallowed_methods,
-        reason = "ends when the worker, which holds the sender, is dropped"
+        reason = "aborted on replacement or removal, and ends when the worker drops"
     )]
     tokio::spawn(async move {
         while moves.changed().await.is_ok() {
             let window = *moves.borrow_and_update();
-            Metrics::set_pd_admission_window(&url, Some(window));
+            match &fence {
+                Some((runtime, generation)) => {
+                    let Some(runtime) = runtime.upgrade() else {
+                        break;
+                    };
+                    if !runtime.publish_pd_window_move(*generation, || {
+                        Metrics::set_pd_admission_window(&url, Some(window));
+                    }) {
+                        break;
+                    }
+                }
+                None => Metrics::set_pd_admission_window(&url, Some(window)),
+            }
         }
-    });
+    })
+    .abort_handle()
 }
 
 #[cfg(test)]

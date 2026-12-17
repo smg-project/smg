@@ -87,10 +87,14 @@ pub struct WorkerMetadata {
     /// label up.
     pub decoding: DecodingLabels,
     /// The running window the labels name (`running_window::running_window`),
-    /// or an explicit fallback set on the builder, resolved once at construction:
-    /// a pair placement asks the decode workers of the model for it on every
-    /// request, so nothing on a request path looks a label up.
+    /// parsed once at construction: a pair placement asks the decode workers
+    /// of the model for it on every request, so nothing on a request path
+    /// looks a label up.
     pub running_window: Option<u16>,
+    /// Fallback running window supplied on the builder (for example a
+    /// controller row's `max_running`), used when neither a window label nor a
+    /// load record states one.
+    pub running_window_fallback: Option<u16>,
     /// Effective bootstrap port for PD/EPD mode: the explicitly configured
     /// `spec.bootstrap_port`, else a non-zero `disaggregation_bootstrap_port`
     /// label on `Prefill` / `Encode` workers. Resolved once at construction so

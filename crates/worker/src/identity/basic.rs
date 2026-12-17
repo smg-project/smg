@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        atomic::{fence, AtomicBool, Ordering},
+        atomic::{fence, AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -437,14 +437,30 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// Worker-reported in-flight capacity: the window the labels name
     /// ([`WorkerMetadata::running_window`]), which a hand-set label makes the
     /// operator's, else the window the newest complete load record states
-    /// (see [`Self::record_running_window`]). `None` when neither states one.
+    /// (see [`Self::record_running_window`]), else any explicit builder
+    /// fallback ([`WorkerMetadata::running_window_fallback`], such as a
+    /// controller row's `max_running`). `None` when none of them states one.
     ///
     /// `WorkerCapacity` uses this to derive total fleet capacity when
     /// every worker reports; falls back to a configured per-worker
-    /// estimate otherwise. The PD admission gate uses it as the decode
-    /// side's admission bound.
+    /// estimate otherwise. The PD admission gate reads the shared runtime's
+    /// bound through [`Self::pd_admission_window`].
     fn max_running_requests(&self) -> Option<u16> {
-        self.metadata().running_window
+        let metadata = self.metadata();
+        metadata.running_window.or(metadata.running_window_fallback)
+    }
+
+    /// Running window the PD admission runtime currently enforces for this
+    /// worker's URL. Shared across same-URL replacements so queued waiters
+    /// holding a predecessor handle obey a narrowed window.
+    fn pd_admission_window(&self) -> Option<u16> {
+        self.max_running_requests()
+    }
+
+    /// Shared runtime and ownership generation fencing `smg_pd_admission_window`
+    /// gauge updates for this worker instance, if backed by a [`WorkerRuntime`].
+    fn pd_window_fence(&self) -> Option<(Arc<WorkerRuntime>, u64)> {
+        None
     }
 
     /// Keep the running window `load` states, for
@@ -1205,6 +1221,9 @@ pub struct BasicWorker {
     /// (a trip of a shared breaker behind a request in flight, a stall) marks
     /// the code stale, and the replacement's next read publishes it again.
     pub superseded: AtomicBool,
+    /// Ownership generation for `runtime`'s shared PD admission window and
+    /// gauge publisher; updated when this worker adopts a predecessor's runtime.
+    pub(crate) pd_window_gen: AtomicU64,
     /// The running window this worker's newest complete load record states.
     pub(crate) reported_window: ReportedWindow,
     /// The registry's signal sender ([`WorkerSignal`]). It wakes the
@@ -1270,6 +1289,7 @@ impl Clone for BasicWorker {
                 self.kv_engine_id_unconfirmed.load(Ordering::Relaxed),
             )),
             superseded: AtomicBool::new(self.superseded.load(Ordering::Relaxed)),
+            pd_window_gen: AtomicU64::new(self.pd_window_gen.load(Ordering::Acquire)),
             reported_window: self.reported_window.clone(),
             http_client: Arc::clone(&self.http_client),
             http_request_base_url: self.http_request_base_url.clone(),
@@ -1494,6 +1514,8 @@ impl BasicWorker {
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
         let shared_runtime = other.shared_runtime();
         shared_runtime.bump_revision();
+        let pd_window_gen = shared_runtime.adopt_pd_window(self.max_running_requests());
+        self.pd_window_gen.store(pd_window_gen, Ordering::Release);
         self.runtime.store(shared_runtime);
 
         let existing_cb = self.circuit_breaker.load();
@@ -1910,8 +1932,25 @@ impl Worker for BasicWorker {
             .or_else(|| self.reported_window.get())
     }
 
+    fn pd_admission_window(&self) -> Option<u16> {
+        self.runtime.load().pd_window()
+    }
+
+    fn pd_window_fence(&self) -> Option<(Arc<WorkerRuntime>, u64)> {
+        Some((
+            self.runtime.load_full(),
+            self.pd_window_gen.load(Ordering::Acquire),
+        ))
+    }
+
     fn record_running_window(&self, load: &WorkerLoadResponse) {
-        self.reported_window.record(load);
+        if let Some(window) = self.reported_window.record(load) {
+            if self.metadata.running_window.is_none() {
+                self.runtime
+                    .load()
+                    .update_pd_window(self.pd_window_gen.load(Ordering::Acquire), window);
+            }
+        }
     }
 
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
@@ -2412,6 +2451,9 @@ impl Worker for BasicWorker {
 
     fn abort_background_tasks(&self) {
         self.superseded.store(true, Ordering::Release);
+        self.runtime
+            .load()
+            .stop_pd_window_publisher(self.pd_window_gen.load(Ordering::Acquire));
         if let Some(handle) = self.zmq_connect_abort.swap(None) {
             handle.abort();
             // The bound sockets are released with the cancelled future; reset
