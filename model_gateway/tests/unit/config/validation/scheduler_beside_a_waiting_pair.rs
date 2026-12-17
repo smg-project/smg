@@ -119,7 +119,7 @@ fn the_decode_admission_of_a_pair_beside_both_switches_is_refused() {
 }
 
 /// A pair with an encode side waits on the same decode admission, so beside both switches it is
-/// refused the same way, by the cap's flag with a prefill cap.
+/// refused the same way; with a prefill cap it is refused by the cap's flag.
 #[test]
 fn a_pair_with_encoders_beside_both_switches_is_refused() {
     let config = both_switches(pair_with_encoders(), ConnectionMode::Grpc);

@@ -44,7 +44,7 @@ fn refusal(config: &RouterConfig) -> String {
 }
 
 /// A configuration with no address and no root of the dial meets none of their refusals: the switch
-/// off, a worker URL and a discovery provider all stand, with the switch off or on.
+/// off, a worker URL (with the switch off or on) and a discovery provider all stand.
 #[test]
 fn a_configuration_with_no_address_meets_none_of_its_refusals() {
     for config in [

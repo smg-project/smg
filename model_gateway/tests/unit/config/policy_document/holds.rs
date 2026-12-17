@@ -94,6 +94,7 @@ fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
     written.scheduler.as_mut().expect("a scheduler").size = Some(16);
     let refusal = refused("a", "scheduler.size", "16", HOLDS_REACH_IN_FLIGHT);
     assert_eq!(RouterConfig::holds_fit(&alone, None, Some(16)), refusal);
+    // An admission of rate limits alone has no scheduler and adds nothing to the sum.
     let mut limited = alone;
     let limits = r#"{"rate_limits":
         [{"by":"admission","requests_per_minute":100000,"mode":"count-only"}]}"#;
@@ -107,6 +108,7 @@ fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
         ("c", "enforce", 7),
     ]);
     assert_eq!(RouterConfig::holds_fit(&logged, None, Some(16)), Ok(()));
+    // With no bound no cap is refused.
     let wide = holding(&[("a", "enforce", u16::MAX), ("b", "enforce", u16::MAX)]);
     assert_eq!(RouterConfig::holds_fit(&wide, None, None), Ok(()));
 }
