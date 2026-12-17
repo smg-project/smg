@@ -413,15 +413,14 @@ pub const DEFAULT_THROUGHPUT: f32 = 2000.0;
 /// after the reporting peers' baseline is known. Costs are never negative.
 pub(crate) const PENDING: f32 = f32::NEG_INFINITY;
 
-/// The resident work, in context tokens, lower better: what a worker's report says its
-/// running requests hold, the prompts dispatched to it since that report (the credit the
-/// least-load scorer books too), and `request_tokens` for every request it holds: the reported
-/// ones, the credited ones, and the ones the host holds beyond both, those priced at the
-/// worker's mean context as well. A worker whose report does not count resident tokens (the
-/// row's `resident_counted`), or that has no report, scores as the best reporting peer among
-/// the rows handed (every survivor of a whole pass, or the rows a picker drew) plus its
-/// in-flight requests, each at the mean prefill and `request_tokens`; with no row handed
-/// counting them, the in-flight count decides.
+/// The resident work, in context tokens, lower better: what a worker's report says its running
+/// requests hold, the prompts dispatched to it since that report (the credit the least-load scorer
+/// books too), and `request_tokens` for every request it holds: the reported ones, the credited
+/// ones, and the ones the host holds beyond both, those priced at the worker's mean context as
+/// well. A worker whose report does not count resident tokens (the row's `resident_counted`), or
+/// that has no report, scores as the best reporting peer among the rows handed (every survivor of a
+/// whole pass, or the rows a picker drew) plus its in-flight requests, each at the mean prefill and
+/// `request_tokens`; with no row handed counting them, the in-flight count decides.
 #[derive(Debug)]
 pub struct ResidentWork {
     pub request_tokens: u32,
