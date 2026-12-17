@@ -55,12 +55,16 @@ pub fn is_constraint_failure(status: &Status) -> bool {
 /// The gRPC trailer on a worker's refusal of a constraint its engine cannot
 /// enforce, before the engine sees the request (an xgrammar backend that
 /// would drop a schema keyword, a backend that does not compile the kind, a
-/// disabled backend). The status is `INVALID_ARGUMENT`, which a router that
-/// predates the trailer answers as a 400 under the code of whatever failed
-/// (on a disaggregated pair, `prefill_worker_failed_to_start`). A router that
-/// reads the trailer answers the client for the constraint instead: a 400
-/// under the code `unsupported_constraint`, with the worker's words, which
-/// name the constraint and why the engine cannot enforce it.
+/// disabled backend) or once the engine has failed to compile its grammar,
+/// after the call returned (a vLLM `validation_error` whose words start
+/// `Invalid structured outputs:`; any other `validation_error` is a plain
+/// `INVALID_ARGUMENT` with no trailer). The status is `INVALID_ARGUMENT`,
+/// which a router that predates the trailer answers as a 400 under the code
+/// of whatever failed (on a disaggregated pair,
+/// `prefill_worker_failed_to_start`). A router that reads the trailer answers
+/// the client for the constraint instead: a 400 under the code
+/// `unsupported_constraint`, with the worker's words, which name the
+/// constraint and why the engine cannot enforce it.
 pub const CONSTRAINT_REFUSED_METADATA_KEY: &str = "smg-constraint-refused";
 
 /// The trailer's value: the worker refused the constraint itself.
