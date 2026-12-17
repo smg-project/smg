@@ -1205,10 +1205,10 @@ fn a_cached_lane_refuses_admission_as_soon_as_forget_retires_it() {
     // Hold the lane lock while real `forget` runs on another thread, and
     // verify `forget` retires the slot as soon as it unlinks the row from
     // `table` — before `forget` can acquire the lane lock.
-    let entry = cached.as_ref().expect("cached lane").clone();
+    let lane = Arc::clone(&cached.as_ref().expect("cached lane").lane);
     let kv = store.kv();
     let retired_while_locked = std::thread::scope(|scope| {
-        let guard = entry.lane.lock();
+        let guard = lane.lock();
         let forgetting = scope.spawn(|| kv.forget(row));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -1225,7 +1225,7 @@ fn a_cached_lane_refuses_admission_as_soon_as_forget_retires_it() {
             );
             std::thread::yield_now();
         }
-        let retired = entry.lane.is_retired();
+        let retired = lane.is_retired();
         drop(guard);
         forgetting.join().expect("forget completed");
         retired
@@ -1243,6 +1243,38 @@ fn a_cached_lane_refuses_admission_as_soon_as_forget_retires_it() {
         BatchOutcome::Skipped
     );
     assert!(!called_after_retire);
+    assert!(cached.is_none());
+}
+
+#[test]
+fn a_retired_cached_lane_refuses_admission_even_while_held_is_still_populated() {
+    let store = Kept::new();
+    let row = publishing(&store, "w1", 0);
+    let mut cached = None;
+    assert_eq!(
+        store
+            .kv()
+            .admit_through_cached(row, 0, &mut cached, batch(1), &mut one_block(1)),
+        BatchOutcome::Applied
+    );
+    let entry = cached.as_ref().expect("cached lane");
+    // Retire the lane without draining `held`, modeling the window between
+    // `forget` unlinking the row and acquiring the lane lock to clear it.
+    entry.lane.retire();
+    assert!(
+        entry.lane.lock().held.is_some(),
+        "held state is still present"
+    );
+    let mut called = false;
+    assert_eq!(
+        store
+            .kv()
+            .admit_through_cached(row, 0, &mut cached, batch(2), &mut |_| {
+                called = true;
+            }),
+        BatchOutcome::Skipped
+    );
+    assert!(!called);
     assert!(cached.is_none());
 }
 

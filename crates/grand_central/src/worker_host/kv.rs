@@ -507,14 +507,16 @@ impl KvAdapter {
         }
         // The stream that writes the row keeps it while it could still
         // write it, asked in the same hold.
-        if before.is_some_and(|before| self.writes(&rows, before.stream, (row, rank))) {
+        if before
+            .is_some_and(|before| before.leaving || self.writes(&rows, before.stream, (row, rank)))
+        {
             return None;
         }
-        let applied = rows.claim(stream, row)?;
-        // Hide `row` from the fast path while its lane is clearing so neither
-        // the displaced owner (whose state was just released) nor the new
-        // owner can take the fast path until the clear completes.
+        // Hide `row` from the fast path before `claim` releases the displaced
+        // owner's state, so neither the old owner nor a re-routed arrival can
+        // read a released entry while the clear runs.
         self.unpublish_row(row);
+        let applied = rows.claim(stream, row)?;
         if row != stream {
             if let Some(feed) = self.feeds.lock().get(&stream) {
                 feed.has_other_ranks.store(true, Ordering::Release);
@@ -669,13 +671,18 @@ impl KvAdapter {
                 // claims ahead of what it lists, since a take asks whether a row's writer holds its
                 // own row; the second claims anew where a removal or a take took the entry.
                 let mut claimed = false;
-                if !own && rows.claim(row, row).is_some() {
-                    claimed = true;
+                if !own && !rows.written.get(&row).is_some_and(|before| before.leaving) {
+                    // Hide `row` from the fast path before `claim` releases the
+                    // previous owner's state so no arrival sees a released entry
+                    // while the lane clears.
                     self.unpublish_row(row);
-                    // In the hold that wrote the entry, as a take's clear
-                    // is, and on the caller's task: it ends before the feed
-                    // is handed back.
-                    self.tables.removed(row);
+                    if rows.claim(row, row).is_some() {
+                        claimed = true;
+                        // In the hold that wrote the entry, as a take's clear
+                        // is, and on the caller's task: it ends before the feed
+                        // is handed back.
+                        self.tables.removed(row);
+                    }
                 }
                 // The rows the stream reaches no longer leave first, in a call that counts
                 // nothing, by this one read of the holder's answer. When rows are leaving,
@@ -976,7 +983,7 @@ impl KvEventSink for KvAdapter {
         let written = self.written_view.load();
         if let Some(entry) = written.get(&row) {
             if entry.stream == id
-                && (row == id || written.get(&id).is_none_or(|own| own.stream == id))
+                && (row == id || written.get(&id).is_some_and(|own| own.stream == id))
             {
                 return self.admit_under_ref(
                     id,
