@@ -545,7 +545,7 @@ pub(crate) fn connector_mode_for_worker(worker: &dyn Worker) -> KvConnectorMode 
     kv_connector_mode(
         meta.spec.kv_connector.as_deref(),
         &meta.spec.bootstrap_host,
-        meta.spec.bootstrap_port,
+        meta.bootstrap_port(),
         engine_id.as_deref(),
     )
 }

@@ -1184,6 +1184,100 @@ fn a_forgotten_block_size_is_gone_and_a_new_one_stands() {
     assert_eq!(tables.block_size(model), Some(16));
 }
 
+#[test]
+fn a_cached_lane_refuses_admission_as_soon_as_forget_retires_it() {
+    let store = Kept::new();
+    let row = publishing(&store, "w", 0);
+    let mut cached = None;
+    let mut called = false;
+    assert_eq!(
+        store
+            .kv()
+            .admit_through_cached(row, 0, &mut cached, batch(1), &mut |lane| {
+                called = true;
+                one_block(1)(lane);
+            }),
+        BatchOutcome::Applied
+    );
+    assert!(called);
+    assert!(cached.is_some());
+
+    // Hold the lane lock while real `forget` runs on another thread, and
+    // verify `forget` retires the slot as soon as it unlinks the row from
+    // `table` — before `forget` can acquire the lane lock.
+    let lane = Arc::clone(&cached.as_ref().expect("cached lane").lane);
+    let kv = store.kv();
+    let retired_while_locked = std::thread::scope(|scope| {
+        let guard = lane.lock();
+        let forgetting = scope.spawn(|| kv.forget(row));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let unlinked = kv
+                .table
+                .try_lock()
+                .is_some_and(|table| !table.lanes.contains_key(&row));
+            if unlinked {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "forget never unlinked the row while lane lock was held"
+            );
+            std::thread::yield_now();
+        }
+        let retired = lane.is_retired();
+        drop(guard);
+        forgetting.join().expect("forget completed");
+        retired
+    });
+    assert!(
+        retired_while_locked,
+        "forget must retire the slot under the table lock before waiting on the lane lock"
+    );
+
+    let mut called_after_retire = false;
+    assert_eq!(
+        kv.admit_through_cached(row, 0, &mut cached, batch(2), &mut |_| {
+            called_after_retire = true;
+        }),
+        BatchOutcome::Skipped
+    );
+    assert!(!called_after_retire);
+    assert!(cached.is_none());
+}
+
+#[test]
+fn a_retired_cached_lane_refuses_admission_even_while_held_is_still_populated() {
+    let store = Kept::new();
+    let row = publishing(&store, "w1", 0);
+    let mut cached = None;
+    assert_eq!(
+        store
+            .kv()
+            .admit_through_cached(row, 0, &mut cached, batch(1), &mut one_block(1)),
+        BatchOutcome::Applied
+    );
+    let entry = cached.as_ref().expect("cached lane");
+    // Retire the lane without draining `held`, modeling the window between
+    // `forget` unlinking the row and acquiring the lane lock to clear it.
+    entry.lane.retire();
+    assert!(
+        entry.lane.lock().held.is_some(),
+        "held state is still present"
+    );
+    let mut called = false;
+    assert_eq!(
+        store
+            .kv()
+            .admit_through_cached(row, 0, &mut cached, batch(2), &mut |_| {
+                called = true;
+            }),
+        BatchOutcome::Skipped
+    );
+    assert!(!called);
+    assert!(cached.is_none());
+}
+
 fn publishing(store: &Kept, key: &str, rank: u16) -> WorkerId {
     let facts = WorkerFacts {
         dp_rank: rank,

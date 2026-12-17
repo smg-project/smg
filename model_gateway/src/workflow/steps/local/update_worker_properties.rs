@@ -10,7 +10,7 @@ use smg_worker::{
     identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
     workflow::{
         kv_transfer_value, model_card_for_labels, report_for_rank, unnamed_grammar_start_warning,
-        validate_constrained_decoding_label, DP_WIDTH_LABELS,
+        validate_bootstrap_port_label, validate_constrained_decoding_label, DP_WIDTH_LABELS,
     },
 };
 use tracing::{debug, info, warn};
@@ -126,6 +126,11 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                                     ),
                                 });
                             }
+                            validate_bootstrap_port_label(
+                                new_labels,
+                                worker.url(),
+                                "update_worker_properties",
+                            )?;
                             merge_labels(existing, new_labels)
                         }
                         None => existing.clone(),
