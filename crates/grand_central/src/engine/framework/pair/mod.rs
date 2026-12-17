@@ -484,7 +484,7 @@ impl Engine {
                 (prefill_index, prefill_profile),
                 &prefill_facts,
                 pool,
-                prefills,
+                (prefills, pools.prefill_places),
                 run_cx,
                 scratch,
             )
@@ -555,7 +555,7 @@ impl Engine {
                         (prefill_index, prefill_profile),
                         &prefill_facts,
                         pool,
-                        prefills,
+                        (prefills, pools.prefill_places),
                         run_cx,
                         scratch,
                     );
@@ -815,6 +815,7 @@ impl Engine {
                     &decode_facts,
                     pool,
                     partners,
+                    pools.decode_places,
                     decode_cx,
                     binding.decode_shadow.is_some(),
                     scratch,
@@ -1515,6 +1516,7 @@ impl Engine {
                 &decode_facts,
                 pool,
                 partners,
+                pools.decode_places,
                 decode_cx,
                 binding.decode_shadow.is_some(),
                 scratch,

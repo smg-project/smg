@@ -208,6 +208,12 @@ args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions 
 counts = [20000, 60000]
 
 [[cell]]
+name = "sessions-held"
+part = "A returning session on a labelled binding: places defer the keyed path, so the full path finds the pin among the matching half of the pool."
+program = "in_process"
+args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0 --labels 2"
+
+[[cell]]
 name = "consistent-hashing"
 part = "A keyed decision under the `consistent_hashing` preset at the engine's own entry, placed on the host's lent ring."
 program = "in_process"

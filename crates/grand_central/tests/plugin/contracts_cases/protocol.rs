@@ -195,7 +195,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "PoolFacts",
             record: pool_record(),
-            host_only: &["reach", "reported", "engines", "word"],
+            host_only: &["reach", "reported", "engines", "word", "places"],
             wire_only: &[],
             wire: &[
                 ("pool_size", Type::Uint32),

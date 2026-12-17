@@ -48,6 +48,10 @@ impl Places {
     pub(super) fn ascending(&self) -> &[(WorkerId, u32)] {
         &self.ascending
     }
+
+    pub(super) fn by_id(&self) -> &FxHashMap<WorkerId, u32> {
+        &self.by_id
+    }
 }
 
 #[cfg(test)]

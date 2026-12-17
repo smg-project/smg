@@ -25,10 +25,10 @@
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
 use super::{
-    classed, engines::run_owned, filter, leads, places, reason_of, run_single, score_and_pick,
-    score_survivors, shed, single_emptied, trace_of, Assignment, Binding, Buffers, ClassBits,
-    Engine, Filter, PairSide, PairTable, Picker, Plan, Profile, Scratch, SessionRule, Set,
-    PARTNERED,
+    classed, engines::run_owned, filter, filter_marking, leads, places, reason_of, run_single,
+    score_and_pick, score_survivors, shed, single_emptied, trace_of, Assignment, Binding, Buffers,
+    ClassBits, Engine, Filter, KeptBits, PairSide, PairTable, Picker, Plan, Profile, RowTests,
+    Scratch, SessionRule, Set, PARTNERED,
 };
 use crate::{
     engine::{
@@ -155,6 +155,7 @@ impl Engine {
                 facts,
                 pool,
                 set,
+                pool.places,
                 cx,
                 scratch,
             );
@@ -232,20 +233,26 @@ pub(super) fn regular(candidates: &[Candidate], cx: &Constraints<'_>) -> bool {
 /// Answers for a pool the lifted pass leaves nobody, with the liveness
 /// tier's pick or the shed; `buf` holds the lifted pass's survivors
 /// otherwise, and the placement runs over them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the lifted filter pass inputs plus the profile's folded row tests and kept bitset"
+)]
 pub(super) fn lifted(
     profile: &Profile,
+    fold: Option<RowTests>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
     set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
+    kept_bits: &mut KeptBits,
 ) -> Option<Decision> {
     let lifted = Constraints {
         overload_lifted: true,
         ..*cx
     };
-    let emptied_by = filter(profile, facts, &lifted, buf, set)?;
+    let emptied_by = filter_marking(profile, fold, facts, &lifted, buf, kept_bits, set)?;
     if !buf.is_empty() {
         return Some(steered(None, index, facts, pool, set.candidates, buf, None));
     }

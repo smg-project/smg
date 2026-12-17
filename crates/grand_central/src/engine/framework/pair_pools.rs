@@ -1,13 +1,15 @@
 //! Inputs to [`Engine::decide_pair`]. This child module shares the framework's private
 //! [`ClassBits`] and pool checks.
 
+use rustc_hash::FxHashMap;
+
 #[cfg(doc)]
 use super::Engine;
 use super::{column_fits, debug_assert_cells, debug_assert_indexed, ClassBits};
 use crate::{
     engine::{
         decision::PairSide,
-        view::{AffinityFacts, Candidate, Phase, RequestFacts},
+        view::{AffinityFacts, Candidate, Phase, RequestFacts, WorkerId},
     },
     load::signals::SignalCells,
     Draw,
@@ -35,6 +37,8 @@ pub struct PairPools<'a> {
     /// Only the encode path marks pools as partial when applying a request's hard demand.
     /// [`Engine::decide_pair`] then skips the whole-list saturation check on a shed.
     pub(crate) part: bool,
+    pub(crate) prefill_places: Option<&'a FxHashMap<WorkerId, u32>>,
+    pub(crate) decode_places: Option<&'a FxHashMap<WorkerId, u32>>,
 }
 
 /// Maps each prefill class to its partner decode classes. Each worker appears once

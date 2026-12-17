@@ -11,6 +11,7 @@ per_candidate_under = 1.02
 
 full_pass = [
   "all-overloaded",
+  "sessions-held",
   "pick-best",
   "pick-best-sample",
   "pick-best-with-temperature",

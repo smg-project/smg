@@ -1318,6 +1318,10 @@ impl PoolRecords {
         self.places.of_id(id)
     }
 
+    pub(crate) fn places_by_id(&self) -> &FxHashMap<WorkerId, u32> {
+        self.places.by_id()
+    }
+
     /// The list's ids in rising order, each with the place
     /// [`Self::place_of`] answers. A reader that holds ids in rising
     /// order joins the two in one pass. Empty where two rows of the list
@@ -1638,6 +1642,7 @@ impl PoolRecords {
             reported,
             engines: Engines::new(self.number, &self.engine_rows, &self.engine_ends),
             word: live.word,
+            places: Some(self.places.by_id()),
         }
     }
 

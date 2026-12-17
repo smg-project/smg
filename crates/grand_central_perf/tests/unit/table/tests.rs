@@ -61,6 +61,7 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("sessions", None),
             ("sessions-no-key", None),
             ("sessions-first", None),
+            ("sessions-held", None),
             ("consistent-hashing", None),
             ("consistent-hashing-no-key", None),
             ("pick-random", None),

@@ -1031,6 +1031,8 @@ impl<'a> PairLists<'a> {
                 decodes,
                 prefill_signal_cells,
                 decode_signal_cells,
+                prefill_places: held.is_none().then_some(prefill_records.places_by_id()),
+                decode_places: Some(decode_records.places_by_id()),
                 ..PairPools::default()
             };
             let over_columns = |scratch: &mut Scratch,
