@@ -323,11 +323,12 @@ fn decode_audio_mono_f32_symphonia_only(
 const SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET: usize = 1_152;
 
 #[cfg(test)]
-static DIRECT_WAV_WATCH_RATE: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 #[cfg(test)]
-static DIRECT_WAV_WATCH_HITS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static DIRECT_WAV_WATCH_RATE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static DIRECT_WAV_WATCH_HITS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
 thread_local! {
@@ -468,8 +469,8 @@ fn try_decode_wav_pcm_mono_f32(
         return Some(Err(err));
     }
     #[cfg(test)]
-    if DIRECT_WAV_WATCH_RATE.load(std::sync::atomic::Ordering::Relaxed) == sample_rate {
-        DIRECT_WAV_WATCH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if DIRECT_WAV_WATCH_RATE.load(Ordering::Relaxed) == sample_rate {
+        DIRECT_WAV_WATCH_HITS.fetch_add(1, Ordering::Relaxed);
     }
     // Match Symphonia's refusal order before reserving `mono`: rate bound,
     // upfront packet buffer cap, pre-loop deadline, then running byte cap.
@@ -2379,8 +2380,6 @@ mod tests {
     /// `SMG_AUDIO_DECODE_BACKEND` values follow their documented routing.
     #[tokio::test]
     async fn direct_wav_runs_only_in_auto_backend() {
-        use std::sync::atomic::Ordering;
-
         assert_eq!(parse_audio_decode_backend(""), None);
         assert_eq!(parse_audio_decode_backend("   "), None);
         assert_eq!(parse_audio_decode_backend("auto"), None);
