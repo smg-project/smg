@@ -369,6 +369,7 @@ expect:
         )
         .unwrap(),
         spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
     };
     let g1_page = metrics::parse("smg_policy_placed_without_controller_total{reason=\"late\"} 1\n");
     let g2_page = metrics::parse("smg_policy_placed_without_controller_total{reason=\"late\"} 1\n");
@@ -507,6 +508,7 @@ expect:
         )
         .unwrap(),
         spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+        specs: BTreeMap::new(),
     };
     let mut receipts = Receipts::default();
     let id1 = receipts.issue("one", 0, None, false, None, Some("shared-rid"));
@@ -570,6 +572,7 @@ expect:
         )
         .unwrap(),
         spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+        specs: BTreeMap::new(),
     };
     let mut receipts = Receipts::default();
     receipts.issue("one", 0, None, false, None, None);
@@ -674,6 +677,7 @@ expect:
         )
         .unwrap(),
         spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+        specs: BTreeMap::new(),
     };
     let mut receipts = Receipts::default();
     receipts.issue("one", 0, None, false, Some("dup"), None);

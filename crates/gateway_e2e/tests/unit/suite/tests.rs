@@ -730,6 +730,7 @@ expect:
         )
         .unwrap(),
         spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
     };
 
     let client = http::client().unwrap();
@@ -811,6 +812,7 @@ expect:
         )
         .unwrap(),
         spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
     };
 
     let client = http::client().unwrap();
@@ -894,6 +896,7 @@ expect: [{ answers: { of: burst, status: 200 } }]
         )
         .unwrap(),
         spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
     };
 
     use tokio::sync::oneshot;
@@ -951,6 +954,7 @@ expect:
         )
         .unwrap(),
         spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
     };
 
     let client = http::client().unwrap();
@@ -960,4 +964,39 @@ expect:
     let text = format!("{err:#}");
     assert!(text.contains("step 1"), "{text}");
     assert!(text.contains(SEEN_FILE), "missing write_seen error: {text}");
+}
+
+#[tokio::test]
+async fn a_spec_step_file_linking_into_the_run_folder_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let dir = cells.join("spec/linked");
+    fs::create_dir_all(&dir).unwrap();
+    let out = root.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(
+        out.join("target.yaml"),
+        b"apiVersion: smg.policy/v1\nprofiles: {}\n",
+    )
+    .unwrap();
+    let cell_yaml = "
+shows: A linked spec.
+workers: [{ name: only }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"apiVersion: smg.policy/v1\n").unwrap();
+    symlink(out.join("target.yaml"), dir.join("spec-2.yaml")).unwrap();
+    let loaded = cell::load(&cells, &dir).unwrap();
+    let refused = run(vec![loaded], &[], stand_ins(out)).await.unwrap_err();
+    let text = format!("{refused:#}");
+    assert!(
+        text.contains("spec-2.yaml") && text.contains("leads into the run folder"),
+        "{text}"
+    );
 }

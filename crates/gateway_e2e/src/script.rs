@@ -21,6 +21,7 @@ use crate::{
 
 mod open;
 mod send;
+mod spec_change;
 mod state_load;
 mod until;
 
@@ -232,6 +233,9 @@ async fn run_steps<'a>(
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
+            Step::Spec(spec) => spec_change::run(spec, bed, client, open)
+                .await
+                .with_context(at)?,
             Step::Until(until) => {
                 until::run(until, &mut held, bed, client, open)
                     .await

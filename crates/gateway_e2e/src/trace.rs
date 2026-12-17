@@ -285,7 +285,7 @@ pub async fn check(
     at_rest: &[(&str, &[Sample])],
 ) -> (Option<Trace>, Vec<String>) {
     let under_controller = cell.cell.states_controller();
-    let sample = spec_explain_sample(&cell.spec_text);
+    let sample = cell.final_spec().and_then(spec_explain_sample);
     if !under_controller && sample.is_none() {
         return (None, Vec::new());
     }

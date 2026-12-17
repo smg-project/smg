@@ -58,7 +58,16 @@ pub(crate) async fn check_with_page(
     bed: &Bed,
     client: &Client,
 ) -> (Vec<String>, Option<Vec<(String, Vec<Sample>)>>) {
-    let spec = match serde_yaml::from_slice::<Value>(&cell.spec_text) {
+    let Some(spec_bytes) = cell.final_spec() else {
+        return (
+            vec![
+                "the rules could not read the cell's spec: its final spec file was not loaded"
+                    .to_string(),
+            ],
+            None,
+        );
+    };
+    let spec = match serde_yaml::from_slice::<Value>(spec_bytes) {
         Ok(spec) => spec,
         Err(error) => {
             return (
