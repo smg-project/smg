@@ -446,3 +446,51 @@ fn exact_two_percent_growth_is_within_and_one_instruction_over_fails() {
     assert_eq!(verdict("plugins-1"), GrowthVerdict::Within);
     assert_eq!(verdict("plugins-4"), GrowthVerdict::Over);
 }
+
+#[test]
+fn exact_two_percent_growth_through_per_decision_at_custom_counted_lengths() {
+    use crate::{
+        cells::{per_decision, Counted, Executed},
+        run::Counter,
+    };
+
+    let rate = |delta: f64| {
+        let counted = Counted {
+            instructions: Some(Executed {
+                counter: Counter::Valgrind,
+                counts: [4_096, 8_192],
+                instructions: [0.0, delta],
+            }),
+            ..Counted::default()
+        };
+        per_decision(&counted)["valgrind_instructions_per_decision"]
+    };
+    let growth = Growth::builtin().unwrap();
+    // 122,880,350 -> 125,337,957 over 4,096 extra decisions is exact flat ratio 1.02;
+    // one instruction more (125,337,958) exceeds 1.02.
+    let small = rate(122_880_350.0);
+    let exact = rate(125_337_957.0);
+    let over = rate(125_337_958.0);
+    let head: &[(&str, &[f64])] = &[
+        (
+            "plain/64/valgrind_instructions_per_decision",
+            &[small, small],
+        ),
+        (
+            "plain/512/valgrind_instructions_per_decision",
+            &[exact, exact],
+        ),
+        (
+            "admitted/64/valgrind_instructions_per_decision",
+            &[small, small],
+        ),
+        (
+            "admitted/512/valgrind_instructions_per_decision",
+            &[over, over],
+        ),
+    ];
+    let rows = Scaling::of(&results(&[], head)).judge(&growth);
+    let verdict = |cell: &str| rows.iter().find(|row| row.cell == cell).unwrap().verdict;
+    assert_eq!(verdict("plain"), GrowthVerdict::Within);
+    assert_eq!(verdict("admitted"), GrowthVerdict::Over);
+}

@@ -137,9 +137,6 @@ fn kept(value: f64) -> f64 {
 /// run of its pair is longer. Time and absolute memory come from the long plain run.
 pub fn per_decision(counted: &Counted) -> BTreeMap<String, f64> {
     let mut values = BTreeMap::new();
-    let mut put = |metric: &str, value: f64| {
-        values.insert(metric.to_string(), kept(value));
-    };
     let [short, long] = counted.counts;
     let more = long.checked_sub(short).filter(|more| *more > 0);
     let more = more.map(|more| more as f64);
@@ -147,12 +144,14 @@ pub fn per_decision(counted: &Counted) -> BTreeMap<String, f64> {
         let [short, long] = executed.counts;
         let [first, second] = executed.instructions;
         if long > short {
-            put(
-                executed.counter.metric(),
-                (second - first) / (long - short) as f64,
-            );
+            // Keep full f64 precision so growth ratios across custom run lengths do not drift past ULP bounds.
+            let rate = (second - first) / (long - short) as f64 + 0.0;
+            values.insert(executed.counter.metric().to_string(), rate);
         }
     }
+    let mut put = |metric: &str, value: f64| {
+        values.insert(metric.to_string(), kept(value));
+    };
     if let (Some(more), Some([first, second])) = (more, counted.allocations) {
         // Four decimal places leave reconstructed totals uncertain by a few calls.
         // Keep only thousandths of a call per decision.
@@ -774,15 +773,24 @@ fn pending_confirms(
 
 const CONFIRM_PENDING: &str = "confirmation count did not finish";
 
+fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)? + "\n";
+    let tmp = path.with_extension("json.tmp");
+    if let Err(err) = fs::write(&tmp, text) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing {}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replacing {}", path.display()));
+    }
+    Ok(())
+}
+
 fn write_raw(out: &Path, records: &[CellRecord], results: &Results) -> Result<()> {
-    fs::write(
-        out.join(CELLS_FILE),
-        serde_json::to_string_pretty(records)? + "\n",
-    )?;
-    fs::write(
-        out.join(RESULTS_FILE),
-        serde_json::to_string_pretty(results)? + "\n",
-    )?;
+    // Publish results before cells so a failed write never clears pending warnings over stale results.
+    write_json_atomic(&out.join(RESULTS_FILE), results)?;
+    write_json_atomic(&out.join(CELLS_FILE), records)?;
     Ok(())
 }
 
@@ -948,11 +956,11 @@ fn run_cells_with(
             let targets = confirm_targets(&results, gates, growth, &settings.failing, &plan)?;
             let pending = pending_confirms(settings, &records, &targets, counter, first + 1);
             if !pending.is_empty() {
-                // Mark pending records on disk before confirming so `report` exits 2 if confirmation fails.
+                // Mark pending records atomically before confirming without rewriting results.json.
                 for &(index, _) in &pending {
                     records[index].warnings.push(CONFIRM_PENDING.to_string());
                 }
-                write_raw(out, &records, &results)?;
+                write_json_atomic(&out.join(CELLS_FILE), &records)?;
                 println!(
                     "confirming {} counted runs at repeat {}",
                     pending.len(),

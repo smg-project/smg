@@ -1477,3 +1477,79 @@ fn head_only_growth_confirm_keeps_relative_instruction_gate_paired() {
     let (reprinted, warned) = finished(&out, None, Some(&no_bars), None, &failing).unwrap();
     assert_eq!((reprinted.code, warned), (0, 0));
 }
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn confirmation_checkpoint_replaces_cells_atomically_and_publishes_results_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let growth = Growth::builtin().unwrap();
+    let failing = FailingMetrics::new(vec!["valgrind_instructions_per_decision".to_string()]);
+    let out = dir.path().join("out");
+    let asked = Settings {
+        sizes: vec![64, 512],
+        repeats: 2,
+        counters: Some(Counter::Valgrind),
+        counted_repeats: Some(1),
+        confirm_counted: true,
+        counted_jobs: Some(1),
+        failing: failing.clone(),
+        ..settings(&out, base, head)
+    };
+    let counting = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
+        if count.name == "pr/plain/64/r2" {
+            let checkpoint: Vec<CellRecord> =
+                serde_json::from_str(&fs::read_to_string(out.join(CELLS_FILE))?)?;
+            assert_eq!(warnings(&checkpoint), 2);
+            // Mark both files read-only after the checkpoint: in-place truncation fails
+            // with PermissionDenied, while atomic rename into `out` succeeds.
+            fs::set_permissions(out.join(CELLS_FILE), Permissions::from_mode(0o444))?;
+            fs::set_permissions(out.join(RESULTS_FILE), Permissions::from_mode(0o444))?;
+        }
+        let rate = match count.name.as_str() {
+            "base/plain/64/r1" | "pr/plain/64/r1" | "pr/plain/64/r2" => 3_000.0,
+            "base/plain/512/r1" | "pr/plain/512/r1" => 3_150.0,
+            "pr/plain/512/r2" => 3_030.0,
+            other => bail!("unexpected count {other}"),
+        };
+        Ok((executed_per_decision(count, rate), 0.01))
+    };
+    let code = run_cells_with(&asked, &gates, &bars, &growth, &counting).unwrap();
+    assert_eq!(code, 0);
+    assert!(!out.join("cells.json.tmp").exists());
+    assert!(!out.join("results.json.tmp").exists());
+
+    // If publishing results.json fails after confirmation, cells.json must still hold
+    // CONFIRM_PENDING so `finished()` exits with warnings rather than stale pass-1 data.
+    let out_fail = dir.path().join("out-publish-fail");
+    let asked_fail = Settings {
+        out: out_fail.clone(),
+        ..asked
+    };
+    let counting_fail = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
+        if count.name == "pr/plain/64/r2" {
+            // Block publishing results.json (both in-place write and atomic rename).
+            fs::remove_file(out_fail.join(RESULTS_FILE))?;
+            fs::create_dir_all(out_fail.join(RESULTS_FILE).join("keep"))?;
+        }
+        let rate = match count.name.as_str() {
+            "base/plain/64/r1" | "pr/plain/64/r1" | "pr/plain/64/r2" => 3_000.0,
+            "base/plain/512/r1" | "pr/plain/512/r1" => 3_150.0,
+            "pr/plain/512/r2" => 3_030.0,
+            other => bail!("unexpected count {other}"),
+        };
+        Ok((executed_per_decision(count, rate), 0.01))
+    };
+    assert!(run_cells_with(&asked_fail, &gates, &bars, &growth, &counting_fail).is_err());
+    let records: Vec<CellRecord> =
+        serde_json::from_str(&fs::read_to_string(out_fail.join(CELLS_FILE)).unwrap()).unwrap();
+    assert_eq!(warnings(&records), 2);
+}

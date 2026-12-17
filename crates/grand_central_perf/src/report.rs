@@ -292,14 +292,19 @@ pub fn gates_of(path: Option<&Path>) -> Result<Gates> {
     Ok(gates)
 }
 
-/// Keep only repeats present on both sides for each id measured in at least one shared
-/// repeat, so head-only growth confirmation repeats cannot bias base-vs-head comparisons.
+fn is_instruction_id(id: &str) -> bool {
+    parts(id).is_some_and(|(_, _, metric)| metric.contains("_instructions_"))
+}
+
+/// Keep only repeats present on both sides for each instruction-derived id measured in at
+/// least one shared repeat, so head-only growth confirmation repeats cannot bias
+/// base-vs-head comparisons while sparse non-instruction metrics stay intact.
 fn paired_for_gate(results: &Results) -> Results {
     let shared = results.base.runs.len().min(results.pr.runs.len());
     let mut paired_ids: BTreeSet<&str> = BTreeSet::new();
     for i in 0..shared {
         for id in results.base.runs[i].keys() {
-            if results.pr.runs[i].contains_key(id) {
+            if is_instruction_id(id) && results.pr.runs[i].contains_key(id) {
                 paired_ids.insert(id.as_str());
             }
         }

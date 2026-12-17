@@ -963,3 +963,63 @@ fn fewer_runs_reports_each_side_separately_when_counts_are_asymmetric() {
         "{mixed_sym:?}"
     );
 }
+
+#[test]
+fn sparse_non_instruction_metrics_stay_unpaired_while_instructions_stay_paired() {
+    let mut run = results(
+        &[
+            ("plain/64/rss_anon_kb_per_10k_decisions", &[100.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[1_000.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[1_040.0]),
+        ],
+        &[
+            ("plain/64/rss_anon_kb_per_10k_decisions", &[120.0, 100.0]),
+            (
+                "plain/64/valgrind_instructions_per_decision",
+                &[1_005.0, 1_020.0],
+            ),
+            (
+                "plain/512/valgrind_instructions_per_decision",
+                &[1_040.0, 1_040.0],
+            ),
+        ],
+    );
+    run.repeats = 2;
+    let gates = gate::parse_gates(
+        "[[gate]]\npattern = \"/rss_anon_kb_per_10k_decisions$\"\nthreshold = 0.01\n\
+         [[gate]]\npattern = \"/valgrind_instructions_per_decision$\"\nthreshold = 0.01\n",
+    )
+    .unwrap();
+    let growth = Growth::builtin().unwrap();
+    let out = pages_with(
+        &run,
+        &["plain"],
+        &[],
+        &gates,
+        &Bars::default(),
+        &growth,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        out.code, 0,
+        "failures:\n{}\ngate:\n{}",
+        out.failures, out.gate
+    );
+    assert!(
+        out.gate.contains("plain/64/rss_anon_kb_per_10k_decisions") && out.gate.contains("suspect"),
+        "{}",
+        out.gate
+    );
+    assert!(
+        out.gate
+            .contains("rss_anon_kb_per_10k_decisions (base 1, head 2)"),
+        "{}",
+        out.gate
+    );
+    assert!(
+        out.gate.contains("valgrind_instructions_per_decision 1"),
+        "{}",
+        out.gate
+    );
+}
