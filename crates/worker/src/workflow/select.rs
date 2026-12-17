@@ -27,9 +27,9 @@ use crate::{
 /// selects workers registered at that path and ranks whose stored base is that path. An exact
 /// logical rank URL selects that rank alone.
 ///
-/// The group is read from what is registered, never from the host's global DP setting, so a
-/// removal must find the same set either way. An address neither side can parse selects nothing
-/// rather than falling back to a string comparison that could match the wrong backend.
+/// The group is read from what is registered, never from the host's global DP setting: a removal
+/// must find the same set whatever that setting is. An address neither side can parse selects
+/// nothing rather than falling back to a string comparison that could match the wrong backend.
 pub fn find_workers_by_url<G: Generation>(
     registry: &WorkerRegistry<G>,
     url: &str,
@@ -131,7 +131,7 @@ mod tests {
         assert_eq!(urls(&registry, "http://[0:0:0:0:0:0:0:1]:8080"), both);
     }
 
-    /// Workers are registered behind a path prefix (`validate_worker_url` accepts one and
+    /// Workers can be registered behind a path prefix (`validate_worker_url` accepts one and
     /// `endpoint_url` appends the route), so `DELETE`/`PATCH` and health-check removal must
     /// find them.
     #[test]

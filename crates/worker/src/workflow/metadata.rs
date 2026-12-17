@@ -181,11 +181,11 @@ async fn http_get_json_classified<T: serde::de::DeserializeOwned>(
 /// or finishes loading. Returns the labels and, for a gRPC engine, the runtime the probe
 /// confirmed.
 ///
-/// Registration reads tolerantly (`strict == false`: a failed endpoint leaves a gap). A
-/// refresh reads strictly, because a gap would read as labels the engine dropped: a failed
-/// read (transport, timeout, non-2xx other than 404, unparsable body, unknown gRPC error)
-/// is an error. An endpoint the engine does not offer (404 on every spelling, gRPC
-/// `Unimplemented`) is tolerated in both modes.
+/// Registration reads tolerantly (`strict == false`: a failed endpoint leaves a gap), except a
+/// gRPC engine's model info, which both modes require. A refresh reads strictly, because a gap
+/// would read as labels the engine dropped: a failed read (transport, timeout, non-2xx other
+/// than 404, unparsable body, unknown gRPC error) is an error. An endpoint the engine does not
+/// offer (404 on every spelling, gRPC `Unimplemented` on server info) is tolerated in both modes.
 pub async fn discover_engine_labels(
     client: &Client,
     connector: &dyn EngineConnector,
