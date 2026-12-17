@@ -849,54 +849,106 @@ impl Withheld {
     /// `&str` so the caller skips `from_utf8_lossy`.
     #[inline(always)]
     fn settled_str(&mut self, had_pending: impl FnOnce() -> bool) -> Settled<'_> {
-        let mut rest = &self.bytes[self.checked..];
+        let rest = &self.bytes[self.checked..];
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                #[cfg(test)]
+                count_validated(rest.len());
+                let whole = rest.len() == self.bytes.len();
+                self.checked = self.bytes.len();
+                if !text.is_empty() {
+                    self.ends_replaced = text.ends_with(char::REPLACEMENT_CHARACTER);
+                }
+                if self.checked == 0 || self.ends_replaced {
+                    return Settled::Pending;
+                }
+                if whole {
+                    Settled::Valid(text)
+                } else {
+                    Settled::Lossy
+                }
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                let Some(invalid) = error.error_len() else {
+                    // The start of a character whose other bytes have not come:
+                    // it renders as U+FFFD until they do. On the first withheld
+                    // token keep `checked` at 0 for valid prefixes shorter than
+                    // `REREAD_PREFIX` so the completing token validates the
+                    // whole slice once and takes `Settled::Valid`; any later
+                    // withheld token advances `checked` so chained splits do
+                    // not re-validate completed characters.
+                    #[cfg(test)]
+                    count_validated(rest.len());
+                    if valid != 0 && (valid >= REREAD_PREFIX || had_pending()) {
+                        self.checked += valid;
+                        self.ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
+                    }
+                    return Settled::Pending;
+                };
+                #[cfg(test)]
+                count_validated(valid + invalid);
+                self.checked += valid + invalid;
+                self.ends_replaced = true;
+                let tail = &rest[valid + invalid..];
+                if tail.is_empty() {
+                    return Settled::Pending;
+                }
+                if Self::settle_after_invalid(
+                    tail,
+                    self.bytes.len(),
+                    &mut self.checked,
+                    &mut self.ends_replaced,
+                ) {
+                    Settled::Lossy
+                } else {
+                    Settled::Pending
+                }
+            }
+        }
+    }
+
+    /// Scans the tail behind `checked` after an invalid sequence already made
+    /// [`Settled::Valid`] unreachable, advancing `checked` past any valid
+    /// prefix ahead of an incomplete trailing character. Returns `true` when
+    /// the buffered bytes settle (`Settled::Lossy`), `false` when still pending.
+    #[cold]
+    #[inline(always)]
+    fn settle_after_invalid(
+        mut rest: &[u8],
+        total_len: usize,
+        checked: &mut usize,
+        ends_replaced: &mut bool,
+    ) -> bool {
         loop {
             match std::str::from_utf8(rest) {
                 Ok(text) => {
                     #[cfg(test)]
                     count_validated(rest.len());
-                    let whole = rest.len() == self.bytes.len();
-                    self.checked = self.bytes.len();
+                    *checked = total_len;
                     if !text.is_empty() {
-                        self.ends_replaced = text.ends_with(char::REPLACEMENT_CHARACTER);
+                        *ends_replaced = text.ends_with(char::REPLACEMENT_CHARACTER);
                     }
-                    if self.checked == 0 || self.ends_replaced {
-                        return Settled::Pending;
-                    }
-                    return if whole {
-                        Settled::Valid(text)
-                    } else {
-                        Settled::Lossy
-                    };
+                    return !*ends_replaced;
                 }
                 Err(error) => {
                     let valid = error.valid_up_to();
                     let Some(invalid) = error.error_len() else {
-                        // The start of a character whose other bytes have not
-                        // come: it renders as U+FFFD until they do. On the
-                        // first withheld token keep `checked` at 0 for valid
-                        // prefixes shorter than `REREAD_PREFIX` so the
-                        // completing token validates the whole slice once and
-                        // takes `Settled::Valid`; any later withheld token
-                        // advances `checked` so chained splits do not
-                        // re-validate completed characters.
                         #[cfg(test)]
                         count_validated(rest.len());
-                        if valid != 0
-                            && (self.checked != 0 || valid >= REREAD_PREFIX || had_pending())
-                        {
-                            self.checked += valid;
-                            self.ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
+                        *checked += valid;
+                        if valid != 0 {
+                            *ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
                         }
-                        return Settled::Pending;
+                        return false;
                     };
                     #[cfg(test)]
                     count_validated(valid + invalid);
-                    self.checked += valid + invalid;
-                    self.ends_replaced = true;
+                    *checked += valid + invalid;
+                    *ends_replaced = true;
                     rest = &rest[valid + invalid..];
                     if rest.is_empty() {
-                        return Settled::Pending;
+                        return false;
                     }
                 }
             }
