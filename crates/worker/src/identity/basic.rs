@@ -374,10 +374,13 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         0
     }
 
-    /// Claim `rooms` without queueing when no older waiter needs as few rooms.
+    /// Try to claim `rooms` immediately when no older waiter needs as few rooms.
     ///
-    /// The default runs through the queue hooks, so an implementation that
-    /// orders its queue keeps that order without overriding this.
+    /// The default runs through the queue hooks, preserving queue order, but
+    /// joins and leaves the queue around the check with no shared lock; an
+    /// implementation with a real queue should override this and
+    /// [`Worker::pd_try_admit_or_enqueue`] to check under one lock, as
+    /// `BasicWorker` does.
     #[must_use]
     fn pd_try_claim_immediate(&self, rooms: usize, window: usize) -> bool {
         let place = self.pd_enqueue(rooms);
@@ -386,10 +389,15 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         claimed
     }
 
-    /// Claim `rooms` immediately if unblocked, or enqueue under the same lock.
+    /// Claim `rooms` immediately if unblocked, or else join the queue.
     ///
     /// A returned [`PdTry::Queued`] place must go back through [`Worker::pd_dequeue`].
-    /// The default runs through the queue hooks, preserving queue order.
+    /// The default runs through the queue hooks, preserving queue order. It joins
+    /// the queue before it checks, with no lock held across the steps, so an arrival
+    /// of the same size at the same moment can see that place and queue while a
+    /// room is free. An implementation with a real queue should override this and
+    /// [`Worker::pd_try_claim_immediate`] to check and join under one lock, as
+    /// `BasicWorker` does.
     fn pd_try_admit_or_enqueue(&self, rooms: usize, window: usize) -> PdTry {
         let place = self.pd_enqueue(rooms);
         if self.pd_may_claim(place) && self.try_admit_pd(rooms, window) {
