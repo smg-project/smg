@@ -1,11 +1,10 @@
 //! TensorRT-LLM dialect: proto request → shim request translation and slim
 //! output → TensorRT-LLM-proto response mapping.
 //!
-//! The engine side is the shim beside TensorRT-LLM's LLM API (it performs the
-//! handshake, builds the engine's own `SamplingParams` from the request's
-//! named fields, and answers with the slim records this crate's SGLang
-//! mapping already decodes). What the wire carries is mapped here; what the
-//! engine's Python servicer dropped silently is refused with a message.
+//! The engine side is the shim beside TensorRT-LLM's LLM API: it does the handshake, builds
+//! `SamplingParams` from the request's named fields, and answers with the slim records the
+//! SGLang mapping decodes. A field the engine's Python servicer dropped silently is refused
+//! with a message.
 
 use engine_zmq_client::{
     connector::TrtllmStream,
@@ -29,20 +28,17 @@ use crate::{
     structured_outputs::{ConstraintRef, StructuredOutputsSupport},
 };
 
-/// Streaming generate output for one TensorRT-LLM sub-request, mapping each
-/// slim record to a vLLM-proto `GenerateResponse` tagged with this sub's
-/// choice `index`.
+/// Streaming generate output for one TensorRT-LLM sub-request: each slim record becomes a
+/// vLLM-proto `GenerateResponse` tagged with this sub's choice `index`.
 pub struct TrtllmGenerateStream {
     inner: TrtllmStream,
     state: StreamState,
-    /// Choice index stamped on every chunk/complete (0 for n=1; the fan-out
-    /// position for n>1): the proto's `sequence_index`.
+    /// Choice index on every chunk and complete (0 for n=1, the fan-out position for n>1).
     index: u32,
-    /// Terminal `Complete` held back when the finish tick also carried new
-    /// tokens: the tick's delta goes out as a `Chunk` first.
+    /// Terminal `Complete` held back when the finish tick also carries new tokens, which go
+    /// out as a `Chunk` first.
     pending: Option<vllm::GenerateResponse>,
-    /// Whether the prompt logprobs went out on a chunk already (the proto
-    /// carries them in the first token-bearing chunk only).
+    /// Whether the prompt logprobs already went out (first token-bearing chunk only).
     input_logprobs_emitted: bool,
 }
 
@@ -57,12 +53,10 @@ impl TrtllmGenerateStream {
         }
     }
 
-    /// The choice index this stream stamps on its responses.
     pub fn index(&self) -> u32 {
         self.index
     }
 
-    /// The engine-side id of this choice's request.
     pub fn request_id(&self) -> &str {
         self.inner.request_id()
     }
@@ -105,12 +99,9 @@ impl MappedGenerateStream for TrtllmGenerateStream {
         &mut self,
         output: SglangOutput,
     ) -> Result<vllm::GenerateResponse, tonic::Status> {
-        // The shim has no separate error finish: a request the engine could
-        // not serve (refused while its parameters were built, failed inside
-        // the engine, timed out there) ends as `abort` with the reason and an
-        // HTTP-style status, mapped by the table every slim wire shares. The
-        // frontend never asked for it (its own aborts drop the stream first),
-        // so it is an error to the caller, not an empty success.
+        // The shim has no error finish: a request the engine refused, failed or timed out
+        // ends as `abort` with a reason and an HTTP-style status. The frontend's own aborts
+        // drop the stream first, so an `abort` here is an error, not an empty success.
         if output.finish_reason.as_deref() == Some("abort") {
             let message = format!(
                 "the engine aborted the request: {}",
@@ -149,13 +140,10 @@ impl Stream for TrtllmGenerateStream {
     }
 }
 
-/// A vLLM-proto response of a TensorRT-LLM stream as the proto the
-/// `TrtllmService` answers with, under `request_id` (the vLLM proto carries
-/// none). The choice index is the proto's `sequence_index`; the logprob
-/// columns become one `TokenLogprob` per token with its ranked candidates;
-/// the prompt logprobs ride the `Complete`, as the engine's Python servicer
-/// reports them. What neither path fills (perf metrics, logits, speculative
-/// counters) stays at the proto defaults.
+/// A vLLM-proto response as the proto the `TrtllmService` answers with, under `request_id`
+/// (the vLLM proto carries none). The choice index becomes `sequence_index`; logprob columns
+/// become one `TokenLogprob` per token; prompt logprobs ride the `Complete`. Perf metrics,
+/// logits and speculative counters stay at the proto defaults.
 pub fn to_trtllm_response(
     request_id: &str,
     response: vllm::GenerateResponse,
@@ -206,8 +194,7 @@ pub fn to_trtllm_response(
     }
 }
 
-/// The sampled-token columns as the proto's per-token records: the token,
-/// its logprob, and the ranked candidates of its position when the request
+/// Per-token records of the sampled-token columns; ranked candidates only when the request
 /// asked for them.
 fn output_token_logprobs(logprobs: vllm::OutputLogProbs) -> Vec<trtllm::TokenLogprob> {
     let mut top = logprobs.top_logprobs.into_iter();
@@ -223,9 +210,8 @@ fn output_token_logprobs(logprobs: vllm::OutputLogProbs) -> Vec<trtllm::TokenLog
         .collect()
 }
 
-/// The prompt columns as the proto's per-token records: a position the
-/// engine scored (the first prompt token has no logprob) carries its value,
-/// the others `0.0`, as the engine's Python servicer reports a missing one.
+/// Per-token records of the prompt columns; a position the engine did not score (such as
+/// the first prompt token) gets `0.0`, as the engine's Python servicer reports it.
 fn prompt_token_logprobs(logprobs: vllm::InputLogProbs) -> Vec<trtllm::TokenLogprob> {
     let mut top = logprobs.top_logprobs.into_iter();
     logprobs
@@ -248,11 +234,9 @@ fn top_logprobs(top: vllm::TopLogProbs) -> Vec<trtllm::TopLogprob> {
         .collect()
 }
 
-/// Split an `n > 1` (`num_return_sequences`) proto request into `n`
-/// single-sample sub-requests: the wire carries one sequence per request id.
-/// The `{rid}-{i}` suffix is the shared fan-out convention; a seeded request
-/// gives each sub its own seed (`seed + i`), so the samples differ as the
-/// engine's own `n` makes them differ.
+/// Split an `n > 1` (`num_return_sequences`) request into `n` single-sample sub-requests,
+/// since the wire carries one sequence per request id. Ids get the shared `{rid}-{i}` suffix;
+/// a seeded request gives each sub `seed + i` so the samples differ.
 pub(crate) fn fan_out_trtllm_requests(
     req: trtllm::GenerateRequest,
 ) -> impl ExactSizeIterator<Item = trtllm::GenerateRequest> {
@@ -271,8 +255,8 @@ pub(crate) fn fan_out_trtllm_requests(
     })
 }
 
-/// The guide kinds of the proto, by the LLM API's own `GuidedDecodingParams`
-/// field names (what the shim builds from them).
+/// The proto's guide kind by the LLM API's `GuidedDecodingParams` field name; `None` if
+/// unspecified or unknown.
 fn guide_kind(guide_type: i32) -> Option<&'static str> {
     use trtllm::guided_decoding_params::GuideType;
     Some(match GuideType::try_from(guide_type).ok()? {
@@ -285,9 +269,8 @@ fn guide_kind(guide_type: i32) -> Option<&'static str> {
     })
 }
 
-/// The request's constraint as the shared refusal reads it
-/// ([`crate::structured_outputs::refuse_unenforceable_constraint`]): the
-/// proto's guide by kind, with its text.
+/// The request's constraint as
+/// [`crate::structured_outputs::refuse_unenforceable_constraint`] reads it.
 pub(crate) fn constraint_ref(req: &trtllm::GenerateRequest) -> Option<ConstraintRef<'_>> {
     let guided = req.guided_decoding.as_ref()?;
     Some(match guide_kind(guided.guide_type)? {
@@ -299,10 +282,9 @@ pub(crate) fn constraint_ref(req: &trtllm::GenerateRequest) -> Option<Constraint
     })
 }
 
-/// A structural tag that is a JSON answer's schema alone, swapped for that
-/// schema where the engine's backend is not the one the tag is spelled for
-/// ([`crate::structured_outputs::answer_schema_in_place_of_tag`]); every
-/// other guide stays as it came.
+/// Swaps a structural tag that is a JSON answer's schema alone for that schema, where the
+/// engine's backend is not the one the tag is spelled for
+/// ([`crate::structured_outputs::answer_schema_in_place_of_tag`]). Every other guide is kept.
 pub(crate) fn send_answer_tag_as_schema(
     req: &mut trtllm::GenerateRequest,
     support: StructuredOutputsSupport,
@@ -315,22 +297,19 @@ pub(crate) fn send_answer_tag_as_schema(
     }
 }
 
-/// A field the wire does not carry, refused with the way out rather than
-/// dropped (the engine's Python servicer dropped these silently).
+/// Refusal message for a field the wire does not carry, with the way out; the engine's
+/// Python servicer dropped such fields silently.
 fn refuse(field: &str, why: &str) -> String {
     format!("{field} is not supported by the Rust servicer: {why}")
 }
 
-/// Translate a `TrtllmService` `GenerateRequest` into the shim's request.
-/// ZMQ mode requires pre-tokenized input (SMG tokenizes upstream). The
-/// sampling block carries the LLM API's own keywords; the engine's Python
-/// servicer's safety defaults (temperature, top-p and repetition penalty at
-/// 1.0 when unset, so the engine samples rather than decodes greedily) are
-/// kept. `max_model_len` is the context window the engine reported at the
-/// handshake: an empty prompt, or one that fills the window, is refused
-/// before it reaches the engine ([`admit_prompt`]). Beam search and the
-/// tensor-returning flags are refused: the slim record is one sequence per
-/// request id and carries no logits.
+/// Translate a `TrtllmService` `GenerateRequest` into the shim's request. ZMQ mode requires
+/// pre-tokenized input. Unset temperature, top-p and repetition penalty become 1.0, the
+/// engine's Python servicer's safety defaults, so the engine samples rather than decodes
+/// greedily. `max_model_len` is the context window from the handshake: an empty prompt, or
+/// one that fills the window, is refused ([`admit_prompt`]). Beam search and the
+/// tensor-returning flags are refused: the slim record is one sequence per request id and
+/// carries no logits.
 pub(crate) fn translate_request_trtllm(
     req: trtllm::GenerateRequest,
     max_model_len: u64,
@@ -419,8 +398,7 @@ pub(crate) fn translate_request_trtllm(
             Some((kind.to_string(), guided.guide))
         }
     };
-    // The request's raw image files are `Bytes` already: they ride behind
-    // the request as they are.
+    // Raw image files are `Bytes` already: they ride behind the request as they are.
     let images: Vec<bytes::Bytes> = req
         .multimodal_input
         .map(|input| input.image_data)
@@ -430,8 +408,7 @@ pub(crate) fn translate_request_trtllm(
         input_ids,
         sampling: TrtllmSamplingParams {
             max_tokens: req.max_tokens,
-            // The engine's Python servicer's safety defaults: unset, these
-            // would leave the engine's own (greedy) decoding.
+            // Safety defaults of the engine's Python servicer; unset, the engine decodes greedily.
             temperature: Some(sampling.temperature.unwrap_or(1.0)),
             top_p: Some(sampling.top_p.unwrap_or(1.0)),
             top_k: sampling.top_k,
@@ -451,9 +428,8 @@ pub(crate) fn translate_request_trtllm(
             prompt_ignore_length: sampling.prompt_ignore_length,
             stop: req.stop,
             stop_token_ids: req.stop_token_ids,
-            // The proto's token flag feeds the LLM API's string flag, as the
-            // engine's own servicer maps it (its request manager sets
-            // `include_stop_str_in_output` from this field).
+            // The proto's token flag feeds the LLM API's string flag, as the engine's servicer
+            // does.
             include_stop_str_in_output: req.include_stop_token_in_output,
             bad: req.bad,
             bad_token_ids: req.bad_token_ids,
@@ -462,24 +438,18 @@ pub(crate) fn translate_request_trtllm(
             embedding_bias: (!req.embedding_bias.is_empty()).then_some(req.embedding_bias),
             logprobs: output.logprobs,
             prompt_logprobs: output.prompt_logprobs,
-            // Always true on this wire: the slim output record carries the
-            // generated ids only, so the prompt never rides back (a caller
-            // has its prompt). The proto's flag is a plain bool whose
-            // default, `false`, is also "unset" (the engine's own default is
-            // true), so a `false` cannot be told from an absent flag and is
-            // not refused; the engine's own servicer forwards a `true` only
-            // and lets a `false` fall to the engine's default, true, as well.
+            // Always true: the slim record carries generated ids only. The proto's plain bool
+            // cannot tell `false` from unset (the engine's default is true), so a `false` is
+            // not refused; the engine's servicer too forwards only a `true`.
             exclude_input_from_output: true,
-            // Not forwarded on either path: the proto's `perf_metrics` is
-            // not filled by the engine's Python servicer either.
+            // The engine's Python servicer does not fill the proto's `perf_metrics` either.
             return_perf_metrics: false,
             guided_decoding,
         },
-        // One engine path for both kinds of client: the shim streams every
-        // step, and a non-streaming client gets the terminal response alone.
+        // The shim always streams; a non-streaming client gets the terminal response alone.
         streaming: true,
-        // `weights` and `config_json` are not forwarded on either path: the
-        // adapter is resolved by its task id on the engine.
+        // `weights` and `config_json` are not forwarded: the engine resolves the adapter by
+        // task id.
         lora_task_id: req
             .lora_config
             .filter(|config| config.task_id != 0)
@@ -495,8 +465,7 @@ pub(crate) fn translate_request_trtllm(
                 request_type: request_type.to_string(),
                 ctx_request_id: (!params.ctx_request_id.is_empty())
                     .then_some(params.ctx_request_id),
-                // The first token crosses as sent: the message's presence
-                // says whether there is one (id 0 is a token like any other).
+                // The message's presence says whether there is a first token (id 0 is a token).
                 first_gen_token_id: params
                     .context_phase_params
                     .as_ref()
@@ -555,14 +524,12 @@ mod tests {
         }
     }
 
-    /// The translation under the mock engine's context window.
     fn translate(req: trtllm::GenerateRequest) -> Result<TrtllmGenerateReqInput, String> {
         translate_request_trtllm(req, default_ready_response().max_model_len)
     }
 
-    /// Every proto field with a slot on the wire lands in the LLM API's own
-    /// keyword; the safety defaults fill what the proto left unset; images
-    /// become auxiliary frames; the engine is always asked to stream.
+    /// Each proto field with a wire slot lands in its LLM API keyword; safety defaults fill
+    /// unset ones; the engine is always asked to stream.
     #[test]
     fn the_request_maps_onto_the_llm_apis_keywords() {
         let mut req = request("r1");
@@ -621,9 +588,8 @@ mod tests {
         );
     }
 
-    /// A chat request's `min_tokens` survives the whole path to the engine:
-    /// the gateway's chat builder writes it to the proto, the translation
-    /// copies it, and the request decoded from the wire's bytes carries it.
+    /// A chat request's `min_tokens` survives the chat builder, the translation and the
+    /// wire's encode and decode.
     #[test]
     fn a_chat_requests_min_tokens_survive_the_wire() {
         use openai_protocol::chat::ChatCompletionRequest;
@@ -648,10 +614,8 @@ mod tests {
         assert_eq!(back.sampling.min_tokens, Some(30));
     }
 
-    /// A generation phase's first token crosses as sent, id 0 included (the
-    /// message's presence decides, not the id's value); the context phase's
-    /// opaque state has no slot on this wire and is refused by name, never
-    /// dropped.
+    /// A generation phase's first token crosses as sent, id 0 included; the context phase's
+    /// opaque state has no wire slot and is refused by name.
     #[test]
     fn a_first_token_of_id_zero_crosses_and_an_opaque_state_is_refused() {
         let generation_only = |phase: Option<trtllm::ContextPhaseParams>| {
@@ -686,9 +650,8 @@ mod tests {
         assert!(refused.contains("kv_cache_blocks"), "{refused}");
     }
 
-    /// What the wire does not carry is refused with the field named, where
-    /// the engine's Python servicer dropped it silently; a missing prompt and
-    /// a zero budget are refused too.
+    /// A field the wire does not carry is refused with its name; so are a missing prompt and
+    /// a zero budget.
     #[test]
     fn the_unsupported_fields_are_refused_by_name() {
         let refused = |edit: fn(&mut trtllm::GenerateRequest)| {
@@ -743,9 +706,8 @@ mod tests {
         .contains("empty"));
     }
 
-    /// A chat request's `seed` survives the whole path to the engine: the
-    /// gateway's chat builder writes it to the proto, the translation copies
-    /// it, and the request decoded from the wire's bytes carries it.
+    /// A chat request's `seed` survives the chat builder, the translation and the wire's
+    /// encode and decode.
     #[test]
     fn a_chat_requests_seed_survives_the_wire() {
         use openai_protocol::chat::ChatCompletionRequest;
@@ -769,8 +731,8 @@ mod tests {
         assert_eq!(back.sampling.seed, Some(7));
     }
 
-    /// `n > 1` fans out to one sub per sample under the parent's id with
-    /// derived seeds; the constraint reads by kind.
+    /// `n > 1` fans out to one sub per sample with derived ids and seeds; the constraint
+    /// reads by kind.
     #[test]
     fn fan_out_derives_seeds_and_the_constraint_reads_by_kind() {
         let mut req = request("p");
@@ -803,9 +765,8 @@ mod tests {
         ));
     }
 
-    /// The proto response: the choice index as `sequence_index`, one
-    /// `TokenLogprob` per token with its candidates, the matched stop, the
-    /// prompt logprobs on the `Complete`.
+    /// Index becomes `sequence_index`; logprobs, the matched stop and the prompt logprobs
+    /// (on the `Complete`) map to the proto's records.
     #[test]
     fn responses_carry_the_protos_logprob_records_and_the_matched_stop() {
         let chunk = vllm::GenerateResponse {
@@ -885,11 +846,8 @@ mod tests {
         assert_eq!(complete.prompt_logprobs[1].logprob, -2.0);
     }
 
-    /// A structural tag that is a JSON answer's schema alone reaches an engine
-    /// whose backend is pinned to another name than the tags are spelled for
-    /// as that schema, its keys in the order written; a call's tag by its
-    /// `structures` and `triggers`, the spelling that backend reads, reaches
-    /// it as it came.
+    /// On an engine pinned to another backend, an answer-schema tag arrives as its schema,
+    /// keys in written order; a call tag (`structures`, `triggers`) arrives as it came.
     #[tokio::test]
     async fn an_answer_tag_reaches_a_pinned_other_backend_as_its_schema() {
         use trtllm::guided_decoding_params::GuideType;
@@ -922,10 +880,8 @@ mod tests {
         }
     }
 
-    /// End-to-end over ipc:// for a TensorRT-LLM backend: the adapter frames a
-    /// tagged `TrtllmGenerateReqInput` with the image behind it, and maps the
-    /// slim batches back to vLLM-proto responses. The mock engine speaks the
-    /// shared transport with raw frames, as the shim does.
+    /// End-to-end over ipc://: a tagged request frames with its image behind it, and slim
+    /// batches map back to vLLM-proto responses.
     #[tokio::test]
     async fn generate_e2e_translates_and_streams_trtllm() {
         let (client, engine, _dir) = connected_pair(RuntimeType::Trtllm).await;
@@ -1009,8 +965,7 @@ mod tests {
         engine_task.await.unwrap();
     }
 
-    /// An `abort` from the engine side is the caller's error with the status
-    /// its HTTP code means, not an empty success.
+    /// An engine `abort` is an error to the caller with the status its HTTP code means.
     #[tokio::test]
     async fn an_engine_abort_is_an_error_to_the_caller() {
         let (client, engine, _dir) = connected_pair(RuntimeType::Trtllm).await;
