@@ -4373,7 +4373,9 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             }
             Renderer::Jinja => return self.chat_template.rendered_message_order(roles, has_tools),
             Renderer::Glm53(_) => glm53::SYSTEM_REWRITES,
-            // These renderers run no such rewrite: they merge nothing.
+            // These renderers run no such rewrite. V4's encoder moves its
+            // system messages to the start, which is no rewrite's merge: the
+            // answer leaves it out, as it leaves out every other move.
             Renderer::DeepseekV32
             | Renderer::DeepseekV4
             | Renderer::DeepseekV41(_)
@@ -4704,13 +4706,17 @@ fn explicit_thinking_kwarg(params: &ChatTemplateParams) -> Option<bool> {
 }
 
 /// DeepSeek V4 chat-template shim, rendering the prompt of the engine's own
-/// server (its `tokenizers/deepseek_v4.py`) with three of DeepSeek's API's
+/// server (its `tokenizers/deepseek_v4.py`) with four of DeepSeek's API's
 /// rules over it. The effort is read as the API reads it: thinking is on
 /// unless the request says otherwise, and a thinking prompt carries the
 /// `high` effort unless `reasoning_effort` names another level. A request's
 /// JSON schema (`response_format`) is written after the tools, as the API
-/// writes it. The assistant headers stand where the API writes them
-/// (`deepseek_v4`'s module header).
+/// writes it. The assistant headers stand where the API writes them. The
+/// render moves the system messages first and joins adjacent user messages,
+/// a blank line between their non-empty texts, as the API does
+/// (deepseek-recipe's `normalize_messages`); the engine's copy of the encoder
+/// keeps each system message where it stands and sets a blank line beside an
+/// empty user text too (`deepseek_v4`'s module header).
 ///
 /// `add_generation_prompt: false` keeps the engine's ending: no header after a
 /// final assistant message, and none alone with no message; the headers inside
@@ -4719,8 +4725,11 @@ fn explicit_thinking_kwarg(params: &ChatTemplateParams) -> Option<bool> {
 /// after this render). The header there would open the thought and put the
 /// text inside it, where DeepSeek's API writes an empty thought before a
 /// prefix (`<think></think>`) and the text after it; rendering that prefix is
-/// a change of its own. With thinking off the header and the text are the
-/// API's prefix render.
+/// a change of its own. Such a continuation keeps the conversation in its
+/// order where moving its system messages first would leave an assistant
+/// message last: the text would follow that message's end token with no
+/// header. With thinking off the header and the text are the API's prefix
+/// render.
 ///
 /// The thinking mode mirrors the gateway's parser-arming precedence
 /// (`resolve_thinking_pref` in `model_gateway/src/routers/grpc/utils/parsers.rs`),
@@ -4818,8 +4827,14 @@ fn apply_deepseek_v4(
     let add_generation_prompt = params.add_generation_prompt
         && !(appends_prefix && thinking_mode == deepseek_v32::ThinkingMode::Thinking);
     let msgs = owned.map_or(Cow::Borrowed(messages), Cow::Owned);
-    deepseek_v4::render_messages(msgs, thinking_mode, &encode_params, add_generation_prompt)
-        .map_err(|e| Error::msg(format!("DeepSeek V4 encode failed: {e}")))
+    deepseek_v4::render_messages(
+        msgs,
+        thinking_mode,
+        &encode_params,
+        add_generation_prompt,
+        appends_prefix,
+    )
+    .map_err(|e| Error::msg(format!("DeepSeek V4 encode failed: {e}")))
 }
 
 // ---------------------------------------------------------------------------

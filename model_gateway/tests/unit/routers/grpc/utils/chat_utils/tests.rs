@@ -5973,18 +5973,18 @@ fn a_v4_continuation_ends_as_the_engine_in_thinking_mode_and_as_the_api_with_thi
     }
 }
 
-/// The profile moves a DeepSeek V4 request's system message first, and the
-/// V4 encoder then opens each assistant message with its own header, the
-/// second right after the first's end token, where the system message stood
-/// between them: the prompt DeepSeek's API renders for the request
-/// (deepseek-recipe's V4 render, thinking on). A developer message before
-/// the system message drops with the thinking when the prompt lists no tool
-/// (a declared tool under `tool_choice: none`, or none declared), as the
-/// engine's encoder drops it, and that request renders the same prompt: the
-/// second assistant message keeps its header, where the encoder once wrote
-/// its text right after the first's end token. DeepSeek's API reads the
-/// developer message as a system message and writes its text first, a
-/// difference of its own.
+/// The V4 encoder moves a DeepSeek V4 request's system message first and
+/// opens each assistant message with its own header, the second right after
+/// the first's end token, where the system message stood between them: the
+/// prompt DeepSeek's API renders for the request (deepseek-recipe's V4
+/// render, thinking on). The request itself keeps the client's order. A
+/// developer message before the system message drops with the thinking when
+/// the prompt lists no tool (a declared tool under `tool_choice: none`, or
+/// none declared), as the engine's encoder drops it, and that request renders
+/// the same prompt: the second assistant message keeps its header, where the
+/// encoder once wrote its text right after the first's end token. DeepSeek's
+/// API reads the developer message as a system message and writes its text
+/// first, a difference of its own.
 #[test]
 fn a_v4_system_message_between_two_assistant_messages_goes_first_and_each_keeps_its_header() {
     use openai_protocol::validated::Normalizable as _;
@@ -6056,5 +6056,125 @@ fn a_v4_system_message_between_two_assistant_messages_goes_first_and_each_keeps_
         json!({}),
     ] {
         assert_eq!(render(&with_developer, &fields), api, "{fields}");
+    }
+}
+
+/// The tokenizer a DeepSeek V4 checkpoint loads: its architecture picks the
+/// V4 encoder, and a vocabulary of one word serves a test that reads the
+/// prompt's text alone.
+fn deepseek_v4_tokenizer(dir: &tempfile::TempDir) -> Arc<dyn Tokenizer> {
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap()
+}
+
+/// A V4 request that asks to continue its final message but ends with a
+/// system message continues nothing: the gateway reads the request as the
+/// client sent it. The encoder then moves the system message first, which
+/// leaves the assistant message last, and the prompt keeps it a finished
+/// turn (its text, its end token, then the generation header), as DeepSeek's
+/// API renders it. Had the profile moved the system message, the request
+/// would have ended with the assistant message and had its text continued.
+#[test]
+fn a_v4_request_that_ends_with_a_system_message_continues_no_message() {
+    use openai_protocol::validated::Normalizable as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tok = deepseek_v4_tokenizer(&dir);
+    // The `low` effort writes no effort text.
+    for (fields, last) in [
+        (
+            json!({"thinking": {"type": "enabled"}, "reasoning_effort": "low"}),
+            "<｜Assistant｜><think></think>A<｜end▁of▁sentence｜><｜Assistant｜><think>",
+        ),
+        (
+            json!({"thinking": {"type": "disabled"}}),
+            "<｜Assistant｜></think>A<｜end▁of▁sentence｜><｜Assistant｜></think>",
+        ),
+    ] {
+        let mut body = json!({
+            "model": "deepseek-v4-pro",
+            "messages": [
+                {"role": "user", "content": "Q"},
+                {"role": "assistant", "content": "A"},
+                {"role": "system", "content": "S"},
+            ],
+            "continue_final_message": true,
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let mut request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        request.normalize();
+        assert!(!request.continues_final_assistant(), "{fields}");
+        let processed =
+            process_chat_messages(&request_as_rendered(&request), tok.as_ref(), None).unwrap();
+        assert_eq!(
+            processed.text,
+            format!("<｜begin▁of▁sentence｜>S<｜User｜>Q{last}"),
+            "{fields}"
+        );
+        assert!(!processed.continued_final_message, "{fields}");
+        assert!(processed.generation_prompt, "{fields}");
+    }
+}
+
+/// A V4 request that continues its final assistant message in thinking mode
+/// keeps its order where moving its system message first would leave
+/// another assistant message right before the continued text: the gateway
+/// writes the text after the render, which in thinking mode ends with no
+/// header after a final assistant message, so the text would follow that
+/// message's end token. In place, the system message ends the render with
+/// the header. With thinking off the render ends with the header after a
+/// final assistant message too, and the system message moves first: the
+/// prompt DeepSeek's API renders for the request (its prefix render).
+#[test]
+fn a_v4_continuation_in_thinking_mode_keeps_its_order_after_a_system_message() {
+    use openai_protocol::validated::Normalizable as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tok = deepseek_v4_tokenizer(&dir);
+    for (fields, prompt) in [
+        (
+            json!({"thinking": {"type": "enabled"}, "reasoning_effort": "low"}),
+            "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜><think></think>Hello<｜end▁of▁sentence｜>\
+             Answer in French.<｜Assistant｜><think>Bon",
+        ),
+        (
+            json!({"thinking": {"type": "disabled"}}),
+            "<｜begin▁of▁sentence｜>Answer in French.<｜User｜>Hi<｜Assistant｜></think>Hello\
+             <｜end▁of▁sentence｜><｜Assistant｜></think>Bon",
+        ),
+    ] {
+        let mut body = json!({
+            "model": "deepseek-v4-pro",
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+                {"role": "system", "content": "Answer in French."},
+                {"role": "assistant", "content": "Bon"},
+            ],
+            "continue_final_message": true,
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let mut request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        request.normalize();
+        assert!(request.continues_final_assistant(), "{fields}");
+        let processed =
+            process_chat_messages(&request_as_rendered(&request), tok.as_ref(), None).unwrap();
+        assert_eq!(processed.text, prompt, "{fields}");
     }
 }
