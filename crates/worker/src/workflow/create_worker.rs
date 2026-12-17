@@ -208,6 +208,14 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             }
             _ => None,
         };
+        if spec.bootstrap_port.is_none()
+            && matches!(config.worker_type, WorkerType::Prefill | WorkerType::Encode)
+        {
+            spec.bootstrap_port = labels
+                .get("disaggregation_bootstrap_port")
+                .and_then(|raw| raw.trim().parse::<u16>().ok())
+                .filter(|&port| port != 0);
+        }
         spec.kv_connector = None;
         spec.kv_role = None;
         spec.kv_engine_id = None;
