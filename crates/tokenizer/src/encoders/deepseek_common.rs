@@ -19,7 +19,10 @@
 //! `encoding.py`: each tool is written as the API writes it
 //! (`push_tool_line`), where the script writes the function object whole.
 //! V3.2, which the API does not serve, keeps the script's line
-//! (`tool_schemas`).
+//! (`tool_schemas`). Only the line follows the API: the tools a V4.1 system
+//! message carries itself (from a direct caller; the gateway's DeepSeek
+//! profile clears them) still sit in the script's full tools template, where
+//! the API writes them after the message under `### Updated Tool Schemas`.
 
 use std::{borrow::Cow, fmt::Write as _, sync::OnceLock};
 
@@ -696,6 +699,14 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 ///
 /// Asked to copy back a tool declared without parameters, both models write
 /// `"parameters": {}` (2026-12-15); `{}` and `null` count the same.
+///
+/// A strict tool's `parameters` are written as declared, not as
+/// deepseek-recipe's conversion stores them (its `normalize_strict_schema`
+/// fills `required` with every property, adds `"additionalProperties": false`
+/// and drops the keywords it does not model): a strict tool whose `required`
+/// lists one of its two properties counts 266 on V4.1 and 275 on V4, and one
+/// whose schema carries `minLength` and `title` 282 and 291, the counts of
+/// the schemas as declared (2026-12-15).
 fn push_tool_line(out: &mut String, function: &Value) {
     /// The line's fields in the API's order, borrowed from the function:
     /// serialized in one pass, as the whole object was.
