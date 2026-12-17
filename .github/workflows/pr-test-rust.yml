@@ -1113,8 +1113,9 @@ jobs:
         id: change-base
         env:
           BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          echo "base=$(scripts/ci_change_base.sh "$GITHUB_EVENT_NAME" "$BEFORE")" >> "$GITHUB_OUTPUT"
+          echo "base=$(scripts/ci_change_base.sh "$GITHUB_EVENT_NAME" "$BEFORE" "$HEAD_SHA")" >> "$GITHUB_OUTPUT"
 
       # The comment-only shortcut: a change that edits nothing but comments in Rust
       # sources (scripts/ci_comments_only.py; a doc comment counts only in a file where

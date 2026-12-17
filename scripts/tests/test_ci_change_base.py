@@ -76,11 +76,20 @@ def pull_request(tmp_path: Path) -> PullRequest:
     return PullRequest(checkout, event_base, merged_base, head)
 
 
-def change_base(root: Path, event: str, before: str = "") -> subprocess.CompletedProcess[str]:
+def change_base(
+    root: Path, event: str, before: str = "", head: str = ""
+) -> subprocess.CompletedProcess[str]:
     script = ROOT / "scripts" / "ci_change_base.sh"
     return subprocess.run(
-        [str(script), event, before], cwd=root, env=ENV, capture_output=True, text=True
+        [str(script), event, before, head], cwd=root, env=ENV, capture_output=True, text=True
     )
+
+
+def check_out_branch(pull_request: PullRequest) -> str:
+    """The runner's clone moved to the pull request's own head."""
+    git(pull_request.checkout, "fetch", "--quiet", "--depth=1", "origin", "pr")
+    git(pull_request.checkout, "checkout", "--quiet", "FETCH_HEAD")
+    return git(pull_request.checkout, "rev-parse", "HEAD")
 
 
 def test_a_pull_request_is_compared_with_the_base_it_was_merged_into(
@@ -89,7 +98,9 @@ def test_a_pull_request_is_compared_with_the_base_it_was_merged_into(
     """The runner's clone holds neither parent, and a synchronize event carries a `before` of its
     own, the branch's last head, which is no base."""
     assert git(pull_request.checkout, "rev-list", "--count", "HEAD") == "1"
-    done = change_base(pull_request.checkout, "pull_request", before=pull_request.head)
+    done = change_base(
+        pull_request.checkout, "pull_request", before=pull_request.head, head=pull_request.head
+    )
     assert done.returncode == 0, done.stderr
     assert done.stdout == f"{pull_request.merged_base}\n"
 
@@ -98,11 +109,22 @@ def test_a_pull_request_checkout_that_is_no_merge_commit_has_no_base(
     pull_request: PullRequest,
 ) -> None:
     """The first parent of a branch's own commit would hide the commits before it."""
-    git(pull_request.checkout, "fetch", "--quiet", "--depth=1", "origin", "pr")
-    git(pull_request.checkout, "checkout", "--quiet", "FETCH_HEAD")
-    done = change_base(pull_request.checkout, "pull_request", before=pull_request.event_base)
+    head = check_out_branch(pull_request)
+    done = change_base(pull_request.checkout, "pull_request", pull_request.event_base, head)
     assert (done.returncode, done.stdout) == (0, "")
     assert "not a merge commit" in done.stderr
+
+
+def test_a_branchs_own_merge_of_the_base_branch_has_no_base(pull_request: PullRequest) -> None:
+    """It has two parents as GitHub's merge commit has, but the first is the branch's last commit:
+    the diff from it holds what the base branch brought in, not the pull request's change."""
+    origin = pull_request.checkout.parent / "origin"
+    git(origin, "switch", "--quiet", "pr")
+    git(origin, "merge", "--quiet", "-m", "merge the base branch into the branch", "main")
+    head = check_out_branch(pull_request)
+    done = change_base(pull_request.checkout, "pull_request", pull_request.head, head)
+    assert (done.returncode, done.stdout) == (0, "")
+    assert f"merges {pull_request.merged_base}, not the pull request's head {head}" in done.stderr
 
 
 def test_another_event_is_compared_with_the_tip_it_replaced(pull_request: PullRequest) -> None:
@@ -144,7 +166,9 @@ def run_step(step: dict, cwd: Path, **env: str) -> tuple[str, str]:
 def test_a_comment_only_pull_request_stays_one_when_the_base_branch_moves(
     steps: dict[str, dict], pull_request: PullRequest
 ) -> None:
-    _, found = run_step(steps["change-base"], pull_request.checkout, BEFORE="")
+    _, found = run_step(
+        steps["change-base"], pull_request.checkout, BEFORE="", HEAD_SHA=pull_request.head
+    )
     assert found == f"base={pull_request.merged_base}\n"
     verdicts = {}
     for base in (pull_request.event_base, pull_request.merged_base):
@@ -166,7 +190,11 @@ def test_a_checkout_that_cannot_be_read_gives_an_empty_base(
     (bare / "scripts").mkdir(parents=True)
     shutil.copy(ROOT / "scripts" / "ci_change_base.sh", bare / "scripts")
     _, found = run_step(
-        steps["change-base"], bare, BEFORE="", GIT_CEILING_DIRECTORIES=str(tmp_path)
+        steps["change-base"],
+        bare,
+        BEFORE="",
+        HEAD_SHA="a" * 40,
+        GIT_CEILING_DIRECTORIES=str(tmp_path),
     )
     assert found == "base=\n"
 
@@ -174,6 +202,9 @@ def test_a_checkout_that_cannot_be_read_gives_an_empty_base(
 def test_both_classify_steps_read_the_base_found_once(steps: dict[str, dict]) -> None:
     order = list(steps)
     assert order.index("change-base") < order.index("comment-only")
-    assert steps["change-base"]["env"] == {"BEFORE": "${{ github.event.before }}"}
+    assert steps["change-base"]["env"] == {
+        "BEFORE": "${{ github.event.before }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+    }
     for step in ("comment-only", "version-only"):
         assert steps[step]["env"]["BASE"] == "${{ steps.change-base.outputs.base }}", step
