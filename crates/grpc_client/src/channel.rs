@@ -244,10 +244,10 @@ pub fn is_transport_failure(status: &tonic::Status) -> bool {
 }
 
 /// gRPC trailer metadata key stamped by `engine_servicer` on `UNAVAILABLE`
-/// errors returned while its engine link is connecting or failed to connect, so
-/// isolated-KV primary confirmation can distinguish an unavailable engine from
-/// load-only application `UNAVAILABLE` statuses (such as missing load-page
-/// geometry).
+/// errors returned while its engine link is connecting, failed to connect, or
+/// has closed since it connected (`ZmqEngineClient::is_alive`), so isolated-KV
+/// primary confirmation can distinguish an unavailable engine from load-only
+/// application `UNAVAILABLE` statuses (such as missing load-page geometry).
 pub const ENGINE_UNAVAILABLE_METADATA_KEY: &str = "smg-engine-unavailable";
 
 /// Whether `status` is this client's own for a call whose connection it
