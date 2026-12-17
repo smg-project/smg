@@ -2182,13 +2182,11 @@ mod tests {
         let this_file = package.join("src/routers/grpc/backend_client.rs");
         let mut sources = Vec::new();
         sources_under(package, &mut sources);
-        for binding in ["golang", "python"] {
-            for folder in ["src", "tests"] {
-                sources_under(
-                    &package.join("../bindings").join(binding).join(folder),
-                    &mut sources,
-                );
-            }
+        for folder in ["src", "tests"] {
+            sources_under(
+                &package.join("../bindings/python").join(folder),
+                &mut sources,
+            );
         }
         assert!(
             sources.contains(&this_file),
@@ -2199,8 +2197,6 @@ mod tests {
             "integration/tests/api_tests.rs",
             "benches/access_log.rs",
             "test_harness/src/lib.rs",
-            "../bindings/golang/src/lib.rs",
-            "../bindings/golang/tests/unit/tests.rs",
             "../bindings/python/src/lib.rs",
         ] {
             assert!(
