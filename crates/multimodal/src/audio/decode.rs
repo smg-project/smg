@@ -91,17 +91,20 @@ async fn decode_audio_mono_f32_for_backend(
                         error = %symphonia_error,
                         "smg_mm_timing audio_decode_auto_symphonia_fallback"
                     );
-                    decode_audio_with_ffmpeg(bytes).await.map_err(|ffmpeg_error| {
-                    let message = format!(
-                        "Symphonia audio decode failed: {symphonia_error}; ffmpeg fallback failed: {ffmpeg_error}"
-                    );
-                    MediaConnectorError::fallback_failed(
-                        symphonia_error,
-                        ffmpeg_error,
-                        message,
-                        MediaConnectorError::AudioDecode,
-                    )
-                })
+                    decode_audio_with_ffmpeg(bytes)
+                        .await
+                        .map_err(|ffmpeg_error| {
+                            let message = format!(
+                                "Symphonia audio decode failed: {symphonia_error}; \
+                                 ffmpeg fallback failed: {ffmpeg_error}"
+                            );
+                            MediaConnectorError::fallback_failed(
+                                symphonia_error,
+                                ffmpeg_error,
+                                message,
+                                MediaConnectorError::AudioDecode,
+                            )
+                        })
                 }
             }
         }
@@ -2371,10 +2374,11 @@ mod tests {
                 let err = try_decode_wav_pcm_mono_f32(&wav, cap, Instant::now(), to)
                     .unwrap()
                     .unwrap_err();
-                assert!(
-                    matches!(err, TransformError::ShapeError(ref m) if m.contains("Symphonia timed out")),
-                    "frames={frames} expire_at={expire_at}: {err:?}"
+                let is_timeout = matches!(
+                    err,
+                    TransformError::ShapeError(ref m) if m.contains("Symphonia timed out")
                 );
+                assert!(is_timeout, "frames={frames} expire_at={expire_at}: {err:?}");
                 assert_eq!(
                     DIRECT_WAV_DEADLINE_CHECKS.with(std::cell::Cell::get),
                     expire_at,
