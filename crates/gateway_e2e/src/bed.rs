@@ -41,6 +41,7 @@ pub(crate) use self::run_folder::RUN_MARKER;
 use self::{
     controller::Controller,
     gateway::Gateway,
+    ports::Source,
     topology::{Topology, WorkerPlace},
 };
 pub use self::{gateway::Load, worker::Worker};
@@ -160,6 +161,18 @@ impl Bed {
         dir: &Path,
         client: &Client,
     ) -> Result<Self> {
+        Self::start_from(cell, programs, dir, client, &Source::Handed(&HANDED)).await
+    }
+
+    /// As `start`, with the bed's ports drawn from `source`: unit tests hand
+    /// it ports they have already bound.
+    async fn start_from(
+        cell: &Loaded,
+        programs: &Programs,
+        dir: &Path,
+        client: &Client,
+        source: &Source,
+    ) -> Result<Self> {
         ensure!(
             !suite::same(dir, &cell.dir)?,
             "the run folder {} is the folder of the cell {} itself",
@@ -167,16 +180,29 @@ impl Bed {
             cell.name
         );
         cell.check()?;
-        Self::start_checked(cell, programs, dir, client).await
+        Self::start_checked_from(cell, programs, dir, client, source).await
     }
 
-    /// What `start` does once the cell has passed its check; unit tests call
-    /// it directly to exercise shapes `check` refuses.
+    /// As `start_checked_from`, on ports from `HANDED`; unit tests call it
+    /// directly to exercise shapes `check` refuses.
+    #[cfg(test)]
     async fn start_checked(
         cell: &Loaded,
         programs: &Programs,
         dir: &Path,
         client: &Client,
+    ) -> Result<Self> {
+        Self::start_checked_from(cell, programs, dir, client, &Source::Handed(&HANDED)).await
+    }
+
+    /// What `start_from` does once the cell has passed its check, drawing ports
+    /// from `source`.
+    async fn start_checked_from(
+        cell: &Loaded,
+        programs: &Programs,
+        dir: &Path,
+        client: &Client,
+        source: &Source,
     ) -> Result<Self> {
         // The cell's files were read at load (see `Loaded`). A start that
         // fails early shows no log of an earlier run as its own.
@@ -188,7 +214,7 @@ impl Bed {
         let deadline = Instant::now() + START_TIMEOUT;
         let mut tries = 1;
         loop {
-            match Self::start_once(&cell.cell, programs, dir, client, deadline).await {
+            match Self::start_once(&cell.cell, programs, dir, client, deadline, source).await {
                 Ok(mut bed) => {
                     bed.specs = cell.specs.clone();
                     return Ok(bed);
@@ -207,8 +233,9 @@ impl Bed {
         dir: &Path,
         client: &Client,
         deadline: Instant,
+        source: &Source,
     ) -> Result<Self> {
-        let ports = HANDED.pick(Topology::ports(cell))?;
+        let ports = source.pick(Topology::ports(cell))?;
         let topology = Topology::of(cell, ports.numbers())?;
         let mut bed = Self::empty(programs, dir, client, ports);
         bed.start_topology(topology, cell, deadline).await?;
