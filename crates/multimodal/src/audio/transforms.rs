@@ -473,8 +473,9 @@ const _: () = assert!(
         && RESAMPLE_ROW_BLOCKS.is_multiple_of(RESAMPLE_TILE_BLOCKS)
 );
 
-/// `orig_freq` threshold at or below which [`convolve_rows`] gathers
-/// [`RESAMPLE_ROW_BLOCKS`] blocks per row instead of [`RESAMPLE_TILE_BLOCKS`].
+/// `orig_freq` threshold for 128- vs 64-block rows: ratios `<= 16` (48/8 kHz)
+/// keep strands within ~8 KiB (L1d), while `> 16` (44.1/22.05 kHz) halve them
+/// from 222.2 KiB to 112.0 KiB so the table stays L2-resident.
 #[cfg(target_arch = "x86_64")]
 const RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ: usize = 16;
 
@@ -685,9 +686,11 @@ fn emit_row_tiles(
     }
 }
 
-/// [`bandlimited_resample`]'s convolution on a processor with AVX2 and FMA:
-/// fills `output` and returns `true`, or returns `false` so [`convolve_blocks`]
-/// runs. Keeps the exact per-lane `mul_add` tap chain in 64-lane register tiles.
+/// [`bandlimited_resample`]'s AVX2+FMA convolution: fills `output` and returns
+/// `true`, or `false` so [`convolve_blocks`] runs. `strands[strand * strand_len + pos]`
+/// holds input sample `(first_block + pos) * orig_freq + strand` with `width` leading
+/// and trailing zeros; the `(kernel_len - 1) / orig_freq` slack keeps every tap
+/// window inside its own strand across 64-lane register tiles.
 #[cfg(target_arch = "x86_64")]
 #[multiversion::multiversion(targets("x86_64+avx2+fma"))]
 fn convolve_rows(
