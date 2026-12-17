@@ -5972,3 +5972,89 @@ fn a_v4_continuation_ends_as_the_engine_in_thinking_mode_and_as_the_api_with_thi
         );
     }
 }
+
+/// The profile moves a DeepSeek V4 request's system message first, and the
+/// V4 encoder then opens each assistant message with its own header, the
+/// second right after the first's end token, where the system message stood
+/// between them: the prompt DeepSeek's API renders for the request
+/// (deepseek-recipe's V4 render, thinking on). A developer message before
+/// the system message drops with the thinking when the prompt lists no tool
+/// (a declared tool under `tool_choice: none`, or none declared), as the
+/// engine's encoder drops it, and that request renders the same prompt: the
+/// second assistant message keeps its header, where the encoder once wrote
+/// its text right after the first's end token. DeepSeek's API reads the
+/// developer message as a system message and writes its text first, a
+/// difference of its own.
+#[test]
+fn a_v4_system_message_between_two_assistant_messages_goes_first_and_each_keeps_its_header() {
+    use openai_protocol::validated::Normalizable as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
+    // The request as the gateway renders it: the profile's normalization,
+    // then the tools the choice lists. The `low` effort writes no effort
+    // text, and thinking stays on.
+    let render = |messages: &Value, fields: &Value| -> String {
+        let mut body = json!({
+            "model": "deepseek-v4-pro",
+            "messages": messages,
+            "thinking": {"type": "enabled"},
+            "reasoning_effort": "low",
+        });
+        for (key, value) in fields.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let mut request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        request.normalize();
+        process_chat_messages(&request_as_rendered(&request), tok.as_ref(), None)
+            .unwrap()
+            .text
+    };
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let assistant = |text: &str| json!({"role": "assistant", "content": text});
+    let french = json!({"role": "system", "content": "Answer in French."});
+    let formal = json!({"role": "developer", "content": "Be formal."});
+    // deepseek-recipe's V4 prompt for the request without the developer
+    // message.
+    let api = "<｜begin▁of▁sentence｜>Answer in French.<｜User｜>Hi<｜Assistant｜></think>Hello\
+               <｜end▁of▁sentence｜><｜Assistant｜></think>Bonjour<｜end▁of▁sentence｜>\
+               <｜User｜>Weather?<｜Assistant｜><think>";
+    let sent = json!([
+        user("Hi"),
+        assistant("Hello"),
+        french,
+        assistant("Bonjour"),
+        user("Weather?")
+    ]);
+    assert_eq!(render(&sent, &json!({})), api);
+
+    let with_developer = json!([
+        user("Hi"),
+        assistant("Hello"),
+        formal,
+        french,
+        assistant("Bonjour"),
+        user("Weather?")
+    ]);
+    let weather = json!({"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}});
+    for fields in [
+        json!({"tools": [weather], "tool_choice": "none"}),
+        json!({}),
+    ] {
+        assert_eq!(render(&with_developer, &fields), api, "{fields}");
+    }
+}

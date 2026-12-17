@@ -704,44 +704,64 @@ fn a_v4_request_with_a_system_message_of_parts_keeps_its_order() {
     );
 }
 
-/// A V4 request keeps its order where the move would leave an assistant
-/// message last or right before another assistant message: the V4 encoder
-/// writes no assistant header after an assistant message (the system
-/// message between them opens the turn), where the API writes one. A user
-/// turn after the assistant's, or an empty system message that stays
-/// between them or at the end, leaves the system message free to move.
+/// A V4 request has its system messages first wherever they stand among
+/// assistant messages, in either thinking mode: the V4 encoder writes the
+/// assistant header before every assistant message, right after another
+/// one too, and after a final one, as the API does, so the move takes no
+/// header from the prompt where it sets two assistant messages side by side
+/// or leaves one last. Before, such a request kept its order, while the
+/// encoder wrote no header after an assistant message. An empty system
+/// message stays where it stands, between them or at the end.
 #[test]
-fn a_v4_request_keeps_its_order_where_the_move_would_leave_an_assistant_turn_without_its_header() {
-    for sent in [
-        json!([
-            {"role": "user", "content": "Hi"},
-            {"role": "assistant", "content": "Hello"},
-            {"role": "system", "content": "Answer in French."},
-        ]),
-        json!([
-            {"role": "user", "content": "Hi"},
-            {"role": "assistant", "content": "Hello"},
-            {"role": "system", "content": "Answer in French."},
-            {"role": "assistant", "content": "Bonjour"},
-            {"role": "user", "content": "Weather?"},
-        ]),
-        json!([
-            {"role": "system", "content": "Be brief."},
-            {"role": "user", "content": "Hi"},
-            {"role": "assistant", "content": "Hello"},
-            {"role": "system", "content": "Answer in French."},
-            {"role": "system", "content": "Use Celsius."},
-        ]),
-    ] {
-        let req = request(json!({"model": "deepseek-v4-pro", "messages": sent}));
-        assert_eq!(messages(&req), sent, "kept as sent");
-    }
+fn a_v4_request_has_its_system_messages_first_wherever_they_stand_among_assistant_messages() {
     for (sent, moved) in [
         (
             json!([
                 {"role": "user", "content": "Hi"},
                 {"role": "assistant", "content": "Hello"},
                 {"role": "system", "content": "Answer in French."},
+            ]),
+            json!([
+                {"role": "system", "content": "Answer in French."},
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+            ]),
+        ),
+        (
+            json!([
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+                {"role": "system", "content": "Answer in French."},
+                {"role": "assistant", "content": "Bonjour"},
+                {"role": "user", "content": "Weather?"},
+            ]),
+            json!([
+                {"role": "system", "content": "Answer in French."},
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+                {"role": "assistant", "content": "Bonjour"},
+                {"role": "user", "content": "Weather?"},
+            ]),
+        ),
+        (
+            json!([
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+                {"role": "system", "content": "Answer in French."},
+                {"role": "system", "content": "Use Celsius."},
+            ]),
+            json!([
+                {"role": "system", "content": "Be brief.\n\nAnswer in French.\n\nUse Celsius."},
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+            ]),
+        ),
+        (
+            json!([
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+                {"role": "system", "content": "Answer in French."},
                 {"role": "user", "content": "Weather?"},
             ]),
             json!([
@@ -784,26 +804,79 @@ fn a_v4_request_keeps_its_order_where_the_move_would_leave_an_assistant_turn_wit
             ]),
         ),
     ] {
-        let req = request(json!({"model": "deepseek-v4-pro", "messages": sent}));
-        assert_eq!(messages(&req), moved, "{sent}");
+        for thinking in ["enabled", "disabled"] {
+            let req = request(json!({
+                "model": "deepseek-v4-pro",
+                "messages": sent,
+                "thinking": {"type": thinking},
+            }));
+            assert_eq!(messages(&req), moved, "thinking {thinking}: {sent}");
+        }
     }
 }
 
-/// A request that continues its final assistant message keeps its order
-/// where the move would put that message right after another assistant
-/// message: the gateway writes the continued text after the header the
-/// conversation ends with, and the V4 encoder writes none after an
-/// assistant message, so the text would follow the end token. Before the
-/// move, the system message opens that header. With a user turn before the
-/// continued message, the system message moves.
+/// A system message goes first where a developer message stands between it
+/// and the assistant message before it, and another assistant message
+/// follows it. With thinking on and no tool in the prompt (a declared tool
+/// under `tool_choice: none`, or none declared), the V4 encoder drops the
+/// developer message with the thinking, which sets the two assistant
+/// messages side by side, and opens the second with its own header right
+/// after the first's end token (the gateway's chat tests render the
+/// prompt). The rest keeps its order.
 #[test]
-fn a_v4_request_continuing_an_assistant_message_after_a_system_message_keeps_its_order() {
-    let continued = |messages: Value| {
-        request(json!({
+fn a_v4_system_message_after_a_developer_message_between_two_assistant_messages_goes_first() {
+    let tool = json!({"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}});
+    for tools in [json!({"tools": [tool], "tool_choice": "none"}), json!({})] {
+        let mut body = json!({
             "model": "deepseek-v4-pro",
-            "continue_final_message": true,
-            "messages": messages,
-        }))
+            "thinking": {"type": "enabled"},
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+                {"role": "developer", "content": "Be formal."},
+                {"role": "system", "content": "Answer in French."},
+                {"role": "assistant", "content": "Bonjour"},
+                {"role": "user", "content": "Weather?"},
+            ],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(tools.as_object().unwrap().clone());
+        let req = request(body);
+        assert_eq!(
+            messages(&req),
+            json!([
+                {"role": "system", "content": "Answer in French."},
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+                {"role": "developer", "content": "Be formal."},
+                {"role": "assistant", "content": "Bonjour"},
+                {"role": "user", "content": "Weather?"},
+            ]),
+            "{tools}"
+        );
+        assert!(req.validate().is_ok(), "{tools}");
+    }
+}
+
+/// A request that continues its final assistant message in thinking mode
+/// keeps its order where the move would put that message right after
+/// another assistant message: the gateway writes the continued text after
+/// the render, which in thinking mode ends with no header after a final
+/// assistant message, so the text would follow the end token. Before the
+/// move, the system message takes that header. The system message moves
+/// with thinking off, where the render ends with the header as after any
+/// final assistant message; when the request does not continue the
+/// message; and with a user turn before the continued message.
+#[test]
+fn a_v4_message_continued_in_thinking_mode_keeps_its_order_after_a_system_message() {
+    let normalized = |messages: &Value, fields: Value| {
+        let mut body = json!({"model": "deepseek-v4-pro", "messages": messages});
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        request(body)
     };
     let sent = json!([
         {"role": "user", "content": "Hi"},
@@ -811,17 +884,42 @@ fn a_v4_request_continuing_an_assistant_message_after_a_system_message_keeps_its
         {"role": "system", "content": "Answer in French."},
         {"role": "assistant", "content": "Bon"},
     ]);
-    let req = continued(sent.clone());
-    assert_eq!(messages(&req), sent);
-    assert!(req.continues_final_assistant());
+    // Thinking is on by default, and by its toggle.
+    for fields in [
+        json!({"continue_final_message": true}),
+        json!({"continue_final_message": true, "thinking": {"type": "enabled"}}),
+    ] {
+        let req = normalized(&sent, fields.clone());
+        assert_eq!(messages(&req), sent, "{fields}");
+        assert!(req.continues_final_assistant(), "{fields}");
+    }
+    for fields in [
+        json!({"continue_final_message": true, "thinking": {"type": "disabled"}}),
+        json!({}),
+    ] {
+        let req = normalized(&sent, fields.clone());
+        assert_eq!(
+            messages(&req),
+            json!([
+                {"role": "system", "content": "Answer in French."},
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+                {"role": "assistant", "content": "Bon"},
+            ]),
+            "{fields}"
+        );
+    }
 
-    let req = continued(json!([
-        {"role": "user", "content": "Hi"},
-        {"role": "assistant", "content": "Hello"},
-        {"role": "system", "content": "Answer in French."},
-        {"role": "user", "content": "Weather?"},
-        {"role": "assistant", "content": "Il"},
-    ]));
+    let req = normalized(
+        &json!([
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "system", "content": "Answer in French."},
+            {"role": "user", "content": "Weather?"},
+            {"role": "assistant", "content": "Il"},
+        ]),
+        json!({"continue_final_message": true}),
+    );
     assert_eq!(
         messages(&req),
         json!([

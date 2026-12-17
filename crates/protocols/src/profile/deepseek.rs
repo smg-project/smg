@@ -120,7 +120,7 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     if kwargs.get("thinking").is_none_or(Value::is_null) {
         kwargs.insert("thinking".into(), Value::Bool(enabled));
     }
-    hoist_v4_system_messages(req);
+    hoist_v4_system_messages(req, enabled);
 }
 
 /// The vendor's reading of the effort for a request the gateway forwards to
@@ -258,6 +258,13 @@ fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
 /// one's text, where the API writes all the system text and then the tool
 /// list. V4.1's API keeps each system message where it stands.
 ///
+/// The V4 encoder writes the assistant header before every assistant
+/// message, right after another one too, and after a final one, as the API
+/// does, so the move takes no header from the prompt: not where it sets two
+/// assistant messages side by side, whatever stood between them (a
+/// developer message the encoder drops with the thinking included), nor
+/// where it leaves one last.
+///
 /// A merged message keeps a name only when every message merged into it
 /// carries that name, or none does. The vendor's API and the V4 encoder
 /// read no name, but an upstream the request is forwarded to may: under one
@@ -269,16 +276,18 @@ fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
 /// - when a tool message follows a system message: the system message
 ///   stands among the results of a call, which the vendor's API refuses, as
 ///   validation does here, and moving it would let the request through;
-/// - when moving its system messages would leave an assistant message last
-///   or right before another assistant message. The vendor's API writes the
-///   assistant header before every assistant message and at the end of the
-///   prompt. The V4 encoder writes none right after an assistant message,
-///   where a system message opens the turn instead. Moved, the prompt would
-///   lose the header that the next assistant message, a continued final
-///   message or the answer follows. This holds until the encoder writes
-///   those headers.
-fn hoist_v4_system_messages(req: &mut ChatCompletionRequest) {
-    if reorders(&req.messages) && is_v4(&req.model) {
+/// - when it continues its final assistant message in thinking mode
+///   (`thinking`) and moving its system messages would set that message
+///   right after another assistant message. The gateway writes the
+///   continued text after the render, which in thinking mode ends with no
+///   header after a final assistant message (the header would open the
+///   thought and put the text inside it), while a final system message
+///   takes one. Moved, the text would follow the other message's end token
+///   with no header. The API writes the header and an empty thought before
+///   a continued text, which the V4 encoder does not render yet.
+fn hoist_v4_system_messages(req: &mut ChatCompletionRequest, thinking: bool) {
+    let continued_thinking = thinking && req.continues_final_assistant();
+    if reorders(&req.messages, continued_thinking) && is_v4(&req.model) {
         req.messages = hoist(std::mem::take(&mut req.messages));
     }
 }
@@ -345,7 +354,9 @@ fn hoist(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
 /// message, or two user messages of text are adjacent once the system
 /// messages have moved. False for a request it keeps in its order; for any
 /// other, true exactly when `hoist` changes the messages.
-fn reorders(messages: &[ChatMessage]) -> bool {
+/// `continued_thinking` says the request continues its final assistant
+/// message in thinking mode.
+fn reorders(messages: &[ChatMessage], continued_thinking: bool) -> bool {
     let mut changes = false;
     // The last message that stays, and whether a system message that moves
     // has come since it.
@@ -366,7 +377,12 @@ fn reorders(messages: &[ChatMessage]) -> bool {
                 ..
             } => return false,
             ChatMessage::Tool { .. } if after_moved => return false,
-            ChatMessage::Assistant { .. } if after_moved && previous.is_some_and(is_assistant) => {
+            ChatMessage::Assistant { .. }
+                if continued_thinking
+                    && after_moved
+                    && index + 1 == messages.len()
+                    && previous.is_some_and(is_assistant) =>
+            {
                 return false;
             }
             _ => changes |= is_text_user(message) && previous.is_some_and(is_text_user),
@@ -374,7 +390,7 @@ fn reorders(messages: &[ChatMessage]) -> bool {
         previous = Some(message);
         after_moved = false;
     }
-    changes && !(after_moved && previous.is_some_and(is_assistant))
+    changes
 }
 
 fn is_assistant(message: &ChatMessage) -> bool {
