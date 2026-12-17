@@ -486,6 +486,8 @@ impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::Schedule
             token_usage: load.token_usage,
             active_token_usage: load.active_token_usage,
             num_resident_tokens: load.num_resident_tokens,
+            estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+            estimated_prefill_token_rate: load.estimated_prefill_token_rate,
             gen_throughput: load.gen_throughput,
             prefill_throughput: load.prefill_throughput,
             cache_hit_rate: load.cache_hit_rate,
@@ -721,6 +723,8 @@ mod load_conversion_tests {
                     retracted: 0,
                 }),
                 num_resident_tokens: None,
+                estimated_running_prefill_tokens: Some(3_000_000_000.),
+                estimated_prefill_token_rate: Some(8000.),
                 values: Vec::new(),
             }],
             aggregate: Some(tokenspeed_proto::AggregateMetrics {
@@ -739,6 +743,8 @@ mod load_conversion_tests {
         assert_eq!(converted.timestamp, "2026-08-09T12:34:56Z");
         assert_eq!(converted.version, "dsv4-engine/0.1.0");
         let load = &converted.loads[0];
+        assert_eq!(load.estimated_running_prefill_tokens, Some(3_000_000_000.));
+        assert_eq!(load.estimated_prefill_token_rate, Some(8000.));
         assert_eq!(load.active_token_usage, Some(0.25));
         assert_eq!(converted.effective_kv_pressure(), 0.25);
         assert_eq!(converted.effective_token_usage(), 0.5);
