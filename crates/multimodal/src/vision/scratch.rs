@@ -330,6 +330,18 @@ fn try_take_f32_from(shelf: &Shelf<f32>, cap: usize) -> Result<Vec<f32>, TryRese
     Ok(v)
 }
 
+/// Fallible [`take_f32_for_whole_write`]: reports a refused allocation instead of aborting.
+pub(crate) fn try_take_f32_for_whole_write(len: usize) -> Result<Vec<f32>, TryReserveError> {
+    let mut v = take_as_given_f32(len);
+    if v.len() >= len {
+        v.truncate(len);
+    } else {
+        v.try_reserve_exact(len - v.len())?;
+        v.resize(len, 0.0);
+    }
+    Ok(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +455,23 @@ mod tests {
             let small = try_take_f32_cap(500).unwrap();
             assert!(small.capacity() < 2_000, "the smallest that holds it");
             assert_eq!(held_f32(), 1, "and leaves the large one");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Reused storage keeps prior elements without zero-filling; overflow returns an error.
+    #[test]
+    fn try_take_f32_for_whole_write_reuses_without_clearing_and_refuses_overflow() {
+        std::thread::spawn(|| {
+            let mut buf = try_take_f32_for_whole_write(16).unwrap();
+            buf.fill(7.5);
+            give_f32(buf);
+            assert!(try_take_f32_for_whole_write(usize::MAX).is_err());
+            assert_eq!(held_f32(), 1, "refusal leaves the kept buffer");
+            let reused = try_take_f32_for_whole_write(8).unwrap();
+            assert_eq!(reused.len(), 8);
+            assert!(reused.iter().all(|&v| v == 7.5));
         })
         .join()
         .unwrap();
