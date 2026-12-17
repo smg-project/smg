@@ -31,7 +31,7 @@ use smg::{
 };
 use smg_grpc_client::{constraint_failed_status, tokenspeed_scheduler::tokenspeed_proto as ts};
 use smg_worker::{
-    health::circuit_breaker::CircuitState,
+    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
 };
 use tokio::{net::TcpListener, time::timeout};
@@ -123,9 +123,10 @@ impl Answer {
 }
 
 /// A router with one gRPC worker reporting the constraint failure at
-/// `report_at` and a retry budget of five; `requests` chat requests through
-/// it (streamed or not), in order; the calls the worker saw; the worker as
-/// the router sees it.
+/// `report_at`, a breaker that opens on the worker's first failure (so one
+/// wrong charge shows) and a retry budget of five; `requests` chat requests
+/// through it (streamed or not), in order; the calls the worker saw; the
+/// worker as the router sees it.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -157,6 +158,10 @@ async fn answers_of(
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(RuntimeType::TokenSpeed)
             .model(ModelCard::new(MODEL))
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
             .health_config(HealthCheckConfig {
                 disable_health_check: true,
                 ..Default::default()

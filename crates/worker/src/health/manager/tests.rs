@@ -246,7 +246,10 @@ use crate::{
         engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
         http_client::LazyHttpClient,
     },
-    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    health::{
+        circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        resilience::ResolvedResilience,
+    },
     identity::{
         basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerMetadata, WorkerType},
         builder,
@@ -329,7 +332,7 @@ async fn a_passing_probe_run_readmits_a_demoted_worker_with_its_breaker_on_trial
 
     // The engine died: its requests failed until the breaker opened, and
     // the probes demoted it.
-    for _ in 0..8 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         worker.record_circuit_breaker_outcome(false);
     }
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
@@ -4336,6 +4339,7 @@ fn load_report(ranks: &[(i32, i32, i32, f64)]) -> WorkerLoadResponse {
         loads,
         sampled_at: None,
         dp_rank_count_unverified: false,
+        source: LoadReportSource::Poll,
     }
 }
 
