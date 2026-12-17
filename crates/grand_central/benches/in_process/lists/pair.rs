@@ -248,27 +248,36 @@ impl PairAdmission for Full {
     }
 }
 
-/// `--no-room N` closes the last N decodes, leaving at least one open. With this gate,
-/// a full pass checks each decode and skips prefills.
+/// `--no-capacity` and `--no-room` close the last N places on their respective sides.
+/// Open sides are skipped in a full pass.
 #[derive(Debug)]
-struct Rooms(usize);
+struct Rooms {
+    capacities: usize,
+    rooms: usize,
+    open_prefills: bool,
+    open_decodes: bool,
+}
 
 impl PairAdmission for Rooms {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
+    fn has_capacity(&self, prefill: usize) -> bool {
+        prefill < self.capacities
     }
 
     fn has_room(&self, decode: usize) -> bool {
-        decode < self.0
+        decode < self.rooms
     }
 
     fn open_sides(&self) -> (bool, bool) {
-        (true, false)
+        (self.open_prefills, self.open_decodes)
     }
 }
 
+/// In-flight limit for `--live-gates` prefills. Refused prefills start at this load.
+const CAPACITY_LIMIT: usize = 1;
+
 /// With `--live-gates`, check prefill load and decode room on the workers as the gateway
-/// does. Skip the worker read for decodes already closed by `--no-room`. Draws query only
+/// does. Prefills closed by `--no-capacity` start at `CAPACITY_LIMIT` in flight; decodes
+/// closed by `--no-room` fail the room check before reading the worker. Draws query only
 /// the places drawn. A full pass queries each place on both sides once.
 #[derive(Debug)]
 struct Gates {
@@ -281,7 +290,7 @@ impl PairAdmission for Gates {
     fn has_capacity(&self, prefill: usize) -> bool {
         self.prefills
             .get(prefill)
-            .is_some_and(|worker| worker.load() < usize::MAX)
+            .is_some_and(|worker| worker.load() < CAPACITY_LIMIT)
     }
 
     fn has_room(&self, decode: usize) -> bool {
@@ -306,13 +315,19 @@ struct KeptGates {
 }
 
 impl KeptGates {
-    fn new(gates: Gates) -> Self {
-        let full = RefusedSet::new(gates.decodes.len());
-        for place in gates.rooms..gates.decodes.len() {
-            full.refuse(place);
+    fn new(gates: Gates, capacities: usize) -> Self {
+        let prefills = RefusedSet::new(gates.prefills.len());
+        for place in capacities..gates.prefills.len() {
+            prefills.refuse(place);
         }
-        let refused = [RefusedSet::new(gates.prefills.len()), full];
-        Self { gates, refused }
+        let decodes = RefusedSet::new(gates.decodes.len());
+        for place in gates.rooms..gates.decodes.len() {
+            decodes.refuse(place);
+        }
+        Self {
+            gates,
+            refused: [prefills, decodes],
+        }
     }
 }
 
@@ -332,26 +347,37 @@ impl PairAdmission for KeptGates {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NoRoom {
+pub(super) enum Share {
     Last(usize),
+    OneInEight,
     Half,
     AllButOne,
+    All,
 }
 
-impl NoRoom {
+impl Share {
     pub(super) fn named(name: &str) -> Self {
         match name {
+            "none" => Self::Last(0),
+            "one-in-eight" => Self::OneInEight,
             "half" => Self::Half,
             "all-but-one" => Self::AllButOne,
-            count => Self::Last(count.parse().expect("a number, half or all-but-one")),
+            "all" => Self::All,
+            count => Self::Last(
+                count
+                    .parse()
+                    .expect("a number, none, one-in-eight, half, all-but-one or all"),
+            ),
         }
     }
 
-    fn of(self, decodes: usize) -> usize {
+    fn of(self, places: usize) -> usize {
         match self {
             Self::Last(count) => count,
-            Self::Half => decodes / 2,
-            Self::AllButOne => decodes - 1,
+            Self::OneInEight => places.div_ceil(8),
+            Self::Half => places / 2,
+            Self::AllButOne => places.saturating_sub(1),
+            Self::All => places,
         }
     }
 }
@@ -755,12 +781,13 @@ pub(super) fn runs(run: &Run) -> bool {
     if !name.starts_with("pair_") {
         assert!(
             run.refused == Refused::No
-                && run.no_room == NoRoom::Last(0)
+                && run.no_capacity == Share::Last(0)
+                && run.no_room == Share::Last(0)
                 && run.classes == 1
                 && !run.live_gates
                 && !run.refused_set
                 && !run.flips,
-            "refusals, admission gates, --refused-set, --flips and partner classes need a pair"
+            "refusals, --no-capacity, --no-room, --live-gates, --refused-set, --flips and partner classes need a pair"
         );
         return false;
     }
@@ -869,34 +896,68 @@ pub(super) fn runs(run: &Run) -> bool {
         !run.refused_set || (run.live_gates && run.refused != Refused::Limit),
         "--refused-set needs --live-gates 1 and cannot run with --refused limit"
     );
+    let no_capacity = run.no_capacity.of(prefills.len());
+    assert!(
+        no_capacity <= prefills.len(),
+        "--no-capacity exceeds the prefill count"
+    );
+    assert!(
+        no_capacity == 0 || (run.refused != Refused::Limit && name != DEFAULT && !alone),
+        "--no-capacity cannot run with --refused limit, pair_default or place_alone"
+    );
+    let capacities = prefills.len() - no_capacity;
+    assert!(
+        capacities > 0 || (run.refused == Refused::No && !run.flips && run.cell.caller.is_none()),
+        "--no-capacity closing every prefill measures its own refusal and cannot combine with --refused, --flips or conversations"
+    );
+    for worker in &prefills[capacities..] {
+        worker.increment_load();
+    }
+    let no_room = run.no_room.of(decodes.len());
+    assert!(
+        no_room <= decodes.len(),
+        "--no-room exceeds the decode count"
+    );
+    let rooms = decodes.len() - no_room;
+    assert!(
+        name != DEFAULT || !run.live_gates,
+        "pair_default sets its own prefill loads and cannot run with --live-gates"
+    );
     let mut flip = None;
     let decode_side = Decodes {
         classes: PartnerClasses::number(decodes.len(), every),
         list: published(&decodes),
         admission: if run.refused == Refused::Limit {
             &Full
-        } else if run.live_gates || run.no_room != NoRoom::Last(0) {
-            let no_room = run.no_room.of(decodes.len());
-            assert!(no_room < decodes.len(), "a pair needs a decode with a room");
-            let rooms = decodes.len() - no_room;
+        } else if run.live_gates || no_capacity > 0 || no_room > 0 {
             let gates = Gates {
                 prefills: Arc::clone(&prefills),
                 decodes: Arc::clone(&decodes),
                 rooms,
             };
             if run.refused_set {
-                let kept: &'static KeptGates = Box::leak(Box::new(KeptGates::new(gates)));
+                let kept: &'static KeptGates =
+                    Box::leak(Box::new(KeptGates::new(gates, capacities)));
                 flip = run.flips.then_some(&kept.refused[0]);
                 kept
             } else if run.live_gates {
                 Box::leak(Box::new(gates))
             } else {
-                Box::leak(Box::new(Rooms(rooms)))
+                Box::leak(Box::new(Rooms {
+                    capacities,
+                    rooms,
+                    open_prefills: no_capacity == 0,
+                    open_decodes: no_room == 0,
+                }))
             }
         } else {
             &Open
         },
-        refused: run.refused,
+        refused: if capacities == 0 {
+            Refused::Limit
+        } else {
+            run.refused
+        },
         demands: request(0).constraints.demands,
         idle_out: rule.map(|rule| {
             let ends = u64::from(rule.ttl_s) + u64::from(rule.sweep_s);

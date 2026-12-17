@@ -10,6 +10,7 @@ flat_under = 1.02
 per_candidate_under = 1.02
 
 full_pass = [
+  "all-full",
   "all-overloaded",
   "pick-best",
   "pick-best-sample",
@@ -59,6 +60,26 @@ note = "round-robin pair scans both worker lists"
 
 [[allow]]
 cell = "has-capacity"
+issue = "#11302"
+note = "round-robin pair scans every worker under live gates"
+
+[[allow]]
+cell = "has-capacity-one-in-eight"
+issue = "#11302"
+note = "round-robin pair scans every worker under live gates"
+
+[[allow]]
+cell = "has-capacity-half"
+issue = "#11302"
+note = "round-robin pair scans every worker under live gates"
+
+[[allow]]
+cell = "has-capacity-all-but-one"
+issue = "#11302"
+note = "round-robin pair scans every worker under live gates"
+
+[[allow]]
+cell = "has-capacity-all"
 issue = "#11302"
 note = "round-robin pair scans every worker under live gates"
 

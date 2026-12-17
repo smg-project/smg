@@ -146,7 +146,7 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
     let (growth, table) = (Growth::builtin().unwrap(), Table::current().unwrap());
     assert_eq!(growth.flat_under, Some(1.02));
     assert_eq!(growth.per_candidate_under, Some(1.02));
-    assert_eq!(growth.allow.len(), 11);
+    assert_eq!(growth.allow.len(), 15);
     for cell in &growth.full_pass {
         assert!(
             table.cell(cell).is_some(),

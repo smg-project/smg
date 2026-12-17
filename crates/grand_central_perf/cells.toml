@@ -81,6 +81,34 @@ args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {cou
 control = "pair"
 
 [[cell]]
+name = "has-capacity-one-in-eight"
+part = "That pair with one prefill in eight at its limit."
+program = "in_process"
+args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --no-capacity one-in-eight"
+control = "has-capacity"
+
+[[cell]]
+name = "has-capacity-half"
+part = "That pair with half the prefills at their limit."
+program = "in_process"
+args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --no-capacity half"
+control = "has-capacity"
+
+[[cell]]
+name = "has-capacity-all-but-one"
+part = "That pair with every prefill at its limit but the first."
+program = "in_process"
+args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --no-capacity all-but-one"
+control = "has-capacity"
+
+[[cell]]
+name = "has-capacity-all"
+part = "That pair with every prefill at its limit: each decision sheds `PrefillsFull`."
+program = "in_process"
+args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --no-capacity all"
+control = "has-capacity"
+
+[[cell]]
 name = "has-capacity-set"
 part = "The same whole pass with a host that supplies refusal hints to draws."
 program = "in_process"
@@ -105,6 +133,13 @@ name = "all-but-one-full"
 part = "That pair with every decode full but the first: the decode side hands out that one."
 program = "in_process"
 args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1 --no-room all-but-one"
+control = "pair-two"
+
+[[cell]]
+name = "all-full"
+part = "That pair with every decode full: the decode draw falls back to the whole pass, where `has-room` lifts."
+program = "in_process"
+args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1 --no-room all"
 control = "pair-two"
 
 [[cell]]

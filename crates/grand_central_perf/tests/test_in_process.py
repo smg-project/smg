@@ -383,6 +383,37 @@ class InProcess(unittest.TestCase):
                     "--tenants", "1", "--entry", "place", "--limit", "tenant", "--cell", name
                 )
 
+    def test_pair_capacity_and_room_shares_run_and_reject_out_of_range_or_conflicting_flags(self):
+        for share in ("none", "one-in-eight", "half", "all-but-one", "all"):
+            for line in [
+                f"--cell pair_round_robin --entry place --live-gates 1 --no-capacity {share}",
+                f"--cell pair_power_of_two --entry place --live-gates 1 --refused-set 1 --no-capacity {share}",
+                f"--cell pair_power_of_two --entry place --live-gates 1 --refused-set 1 --no-room {share}",
+                f"--cell pair_round_robin --entry decide_at --live-gates 1 --no-capacity {share}",
+                f"--cell pair_power_of_two --entry decide_at --no-room {share}",
+            ]:
+                with self.subTest(share=share, line=line):
+                    run = self.bench(*line.split())
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn("decisions=2", run.stdout.split())
+        for switch, value, line in [
+            ("--no-capacity", "9", "--cell pair_round_robin --entry place --live-gates 1"),
+            ("--no-room", "9", "--cell pair_power_of_two --entry place --live-gates 1"),
+            ("--no-capacity", "half", "--cell power_of_two --entry place"),
+            (
+                "--no-capacity",
+                "half",
+                "--cell pair_round_robin --entry place --refused limit",
+            ),
+            (
+                "--no-capacity",
+                "all",
+                "--cell pair_power_of_two --entry place --live-gates 1 --refused-set 1 --flips 1",
+            ),
+        ]:
+            with self.subTest(switch=switch, value=value, line=line):
+                self.refuses(switch, value, *line.split())
+
 
 if __name__ == "__main__":
     unittest.main()
