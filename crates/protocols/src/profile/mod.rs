@@ -199,37 +199,15 @@ impl ProviderProfile {
     /// Provider profile for a request whose client model name resolved to
     /// `canonical_model_id` in the worker registry. Checks the canonical id
     /// first without following shadowed `--model-alias` entries; when the
-    /// canonical id carries no vendor profile, trusts a registered
-    /// `--model-alias` only if its `served` target equals `canonical_model_id`,
-    /// otherwise falls back to segment-based detection on `client_model_id`
-    /// (for example, a vendor-named worker-card alias over a generic id).
+    /// canonical id carries no profile, inherits a vendor contract from
+    /// `client_model_id` (for example, a vendor-named worker-card alias over a
+    /// generic id), while leaving OpenAI-style compatibility names `Generic`.
     pub fn for_resolved_model(canonical_model_id: &str, client_model_id: &str) -> Self {
         match Self::for_canonical_model(canonical_model_id) {
-            Self::Generic => {
-                let registered = registry()
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(client_model_id)
-                    .and_then(|registered| match registered {
-                        Registered::Alias {
-                            served, profile, ..
-                        } if served.as_ref() == canonical_model_id => Some(*profile),
-                        Registered::Contract { profile, .. }
-                            if client_model_id == canonical_model_id =>
-                        {
-                            Some(*profile)
-                        }
-                        _ => None,
-                    });
-                registered.unwrap_or_else(|| {
-                    let inferred = Self::from_model_segments(client_model_id);
-                    if inferred.is_vendor_contract() {
-                        inferred
-                    } else {
-                        Self::Generic
-                    }
-                })
-            }
+            Self::Generic => match Self::from_model_segments(client_model_id) {
+                profile if profile.is_vendor_contract() => profile,
+                _ => Self::Generic,
+            },
             profile => profile,
         }
     }
@@ -1538,13 +1516,18 @@ mod tests {
             "alias handed off to a generic worker must not inherit the stale configured alias profile"
         );
 
-        // An OpenAI-style compatibility alias handed off between generic workers
-        // must stay Generic rather than inferring OpenAi (which rejects `ultra`).
-        ProviderProfile::register_model_aliases([("gpt-4o", "resolved-model-test/old-generic")]);
-        assert_eq!(
-            ProviderProfile::for_resolved_model("local", "gpt-4o"),
-            ProviderProfile::Generic,
-            "compatibility alias handed off to a generic worker must stay Generic"
-        );
+        // An OpenAI-style compatibility alias (live or handed off between
+        // generic workers) must stay Generic rather than inferring OpenAi
+        // (which rejects `ultra`). Use a namespaced alias because the alias
+        // registry is process-wide.
+        let compat = "resolved-model-test/gpt-4o";
+        ProviderProfile::register_model_aliases([(compat, "resolved-model-test/old-generic")]);
+        for canonical in ["resolved-model-test/old-generic", "local"] {
+            assert_eq!(
+                ProviderProfile::for_resolved_model(canonical, compat),
+                ProviderProfile::Generic,
+                "compatibility alias over {canonical} must stay Generic"
+            );
+        }
     }
 }
