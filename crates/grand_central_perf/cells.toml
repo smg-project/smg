@@ -110,7 +110,7 @@ control = "has-capacity"
 
 [[cell]]
 name = "has-capacity-set"
-part = "The same whole pass with a host that supplies refusal hints to draws."
+part = "`has-capacity`'s whole pass with a host that supplies refusal hints to draws."
 program = "in_process"
 args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1"
 control = "pair"
@@ -137,7 +137,7 @@ control = "pair-two"
 
 [[cell]]
 name = "all-full"
-part = "That pair with every decode full: the decode draw falls back to the whole pass, where `has-room` lifts."
+part = "That pair with every decode full: steady-state turns take the whole pass where `has-room` lifts, with periodic draw retries after the 100 ms refusal pause."
 program = "in_process"
 args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1 --no-room all"
 control = "pair-two"

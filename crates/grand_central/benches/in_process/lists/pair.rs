@@ -910,6 +910,16 @@ pub(super) fn runs(run: &Run) -> bool {
         capacities > 0 || (run.refused == Refused::No && !run.flips && run.cell.caller.is_none()),
         "--no-capacity closing every prefill measures its own refusal and cannot combine with --refused, --flips or conversations"
     );
+    let admits_open_prefill = match run.entry.as_str() {
+        ruled::HELD => false,
+        ruled::BUT_FIRST | ruled::BUT_FIRST_KEPT => capacities > 1,
+        _ => true,
+    };
+    assert!(
+        no_capacity == 0 || capacities == 0 || admits_open_prefill,
+        "--no-capacity leaves no prefill admitted by {}",
+        run.entry
+    );
     for worker in &prefills[capacities..] {
         worker.increment_load();
     }
@@ -917,6 +927,10 @@ pub(super) fn runs(run: &Run) -> bool {
     assert!(
         no_room <= decodes.len(),
         "--no-room exceeds the decode count"
+    );
+    assert!(
+        run.refused != Refused::Limit || (no_room == 0 && !run.live_gates),
+        "--no-room and --live-gates cannot run with --refused limit"
     );
     let rooms = decodes.len() - no_room;
     assert!(

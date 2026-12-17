@@ -391,6 +391,7 @@ class InProcess(unittest.TestCase):
                 f"--cell pair_power_of_two --entry place --live-gates 1 --refused-set 1 --no-room {share}",
                 f"--cell pair_round_robin --entry decide_at --live-gates 1 --no-capacity {share}",
                 f"--cell pair_power_of_two --entry decide_at --no-room {share}",
+                f"--cell pair_power_of_two --entry decide_at --no-capacity {share}",
             ]:
                 with self.subTest(share=share, line=line):
                     run = self.bench(*line.split())
@@ -404,6 +405,36 @@ class InProcess(unittest.TestCase):
                 "--no-capacity",
                 "half",
                 "--cell pair_round_robin --entry place --refused limit",
+            ),
+            (
+                "--no-room",
+                "all",
+                "--cell pair_power_of_two --entry place --refused limit",
+            ),
+            (
+                "--no-room",
+                "1",
+                "--cell pair_power_of_two --entry place --refused limit",
+            ),
+            (
+                "--live-gates",
+                "1",
+                "--cell pair_round_robin --entry place --refused limit",
+            ),
+            (
+                "--no-capacity",
+                "1",
+                "--cell pair_round_robin --entry place_held",
+            ),
+            (
+                "--no-capacity",
+                "all-but-one",
+                "--cell pair_round_robin --entry place_but_first",
+            ),
+            (
+                "--no-capacity",
+                "all-but-one",
+                "--cell pair_round_robin --entry place_but_first_kept",
             ),
             (
                 "--no-capacity",

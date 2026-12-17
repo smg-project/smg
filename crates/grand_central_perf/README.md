@@ -94,7 +94,7 @@ A cell is one line of one of Grand Central's own bench programs.
 | `pair` | A prefill and a decode, under a host that keeps no gate. |
 | `has-capacity` | That pair under a host that answers `has-capacity` and `has-room` by a read of each worker. |
 | `has-capacity-one-in-eight`, `has-capacity-half`, `has-capacity-all-but-one`, `has-capacity-all` | That pair with that share of prefills at their limit, ending in `PrefillsFull` at `all`. |
-| `has-capacity-set` | The same whole pass with a host that supplies refusal hints to draws. |
+| `has-capacity-set` | `has-capacity`'s whole pass with a host that supplies refusal hints to draws. |
 | `pair-two` | A pair whose sides pick of two, under that host, with every place open. |
 | `half-full`, `all-but-one-full`, `all-full` | That pair with half, all but the first, or every decode full. |
 | `gate-flip` | That pair, whose host refuses one place and opens it again at each decision. |
