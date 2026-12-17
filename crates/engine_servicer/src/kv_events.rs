@@ -1159,10 +1159,12 @@ impl RankRecord {
         startup_clear: bool,
         payload: &[u8],
         now: Instant,
+        replay_timeout: Duration,
     ) -> Admission {
         if self.replayed_until.is_some_and(|until| now >= until) {
             self.replayed.clear();
             self.replayed_until = None;
+            self.last_live = None;
         }
         if let Some(last) = self.cursor {
             if seq <= last {
@@ -1182,9 +1184,8 @@ impl RankRecord {
                             {
                                 self.replayed.pop_front();
                             }
-                            if self.replayed.is_empty() {
-                                self.replayed_until = None;
-                            }
+                            self.replayed_until =
+                                (!self.replayed.is_empty()).then(|| now + replay_timeout);
                             self.last_live = Some(ReplayedEntry {
                                 sequence: seq,
                                 digest: d,
@@ -1192,13 +1193,14 @@ impl RankRecord {
                             return Admission::Duplicate;
                         }
                     }
-                }
-                if !startup_clear
-                    && self
-                        .last_live
-                        .is_some_and(|prev| prev.sequence == seq && prev.digest == digest())
-                {
-                    return Admission::Duplicate;
+                    if !startup_clear
+                        && self
+                            .last_live
+                            .is_some_and(|prev| prev.sequence == seq && prev.digest == digest())
+                    {
+                        self.replayed_until = Some(now + replay_timeout);
+                        return Admission::Duplicate;
+                    }
                 }
             }
         }
@@ -2175,6 +2177,8 @@ async fn run(
         live: &live,
         normalizer: Normalizer::from_env(),
         progress: &load_source,
+        deferred_prime: VecDeque::new(),
+        deferred_prime_deadline: None,
     };
     if index == 0 {
         if let Some(check) = relay.normalizer.hash_check() {
@@ -2192,11 +2196,20 @@ async fn run(
     let mut primed = source.replay_endpoint.is_none();
     let mut next_prime = tokio::time::Instant::now();
     loop {
+        let deferred_deadline = relay.deferred_prime_deadline;
         let received = tokio::select! {
             received = socket.recv() => received,
             () = tokio::time::sleep_until(next_prime), if !primed => {
                 primed = relay.prime_from_replay().await;
                 next_prime = tokio::time::Instant::now() + PRIME_RETRY;
+                continue;
+            }
+            () = async {
+                if let Some(deadline) = deferred_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if deferred_deadline.is_some() => {
+                relay.flush_deferred_prime();
                 continue;
             }
             () = prime_request.notified(), if source.replay_endpoint.is_some() => {
@@ -2230,38 +2243,99 @@ async fn run(
             Decoded::Batch(batch)
                 if matches!(batch.events.first(), Some(WireEvent::AllBlocksCleared { .. }))
         );
+        let replay_timeout = config.replay_timeout;
         let (first, mut admission) = {
             let mut shared = lock(&shared);
             let record = &mut shared.ranks[index];
             (
                 record.cursor.is_none(),
-                record.admit_live(sequence, startup_clear, payload, Instant::now()),
+                record.admit_live(
+                    sequence,
+                    startup_clear,
+                    payload,
+                    Instant::now(),
+                    replay_timeout,
+                ),
             )
         };
+        let mut replay_conflict = false;
         if first && admission == Admission::Accept && joined_late(sequence, startup_clear) {
-            relay.recover_start(sequence).await;
-            // The replay may have given this sequence too.
-            admission = lock(&shared).ranks[index].admit_live(
-                sequence,
-                startup_clear,
-                payload,
-                Instant::now(),
-            );
+            replay_conflict = relay.recover_start(sequence, payload_digest(payload)).await;
+            if !replay_conflict {
+                // The replay may have given this sequence too.
+                admission = lock(&shared).ranks[index].admit_live(
+                    sequence,
+                    startup_clear,
+                    payload,
+                    Instant::now(),
+                    replay_timeout,
+                );
+            }
         }
-        if let Admission::Gap { from, to } = admission {
-            relay.recover_gap(from..=to).await;
-            // The replay may have run past the live sequence.
-            admission = lock(&shared).ranks[index].admit_live(
+        if !replay_conflict
+            && matches!(admission, Admission::Gap { .. })
+            && !relay.deferred_prime.is_empty()
+        {
+            replay_conflict = relay.reconcile_deferred_prime(sequence, payload_digest(payload));
+            if !replay_conflict {
+                admission = lock(&shared).ranks[index].admit_live(
+                    sequence,
+                    startup_clear,
+                    payload,
+                    Instant::now(),
+                    replay_timeout,
+                );
+            }
+        }
+        if !replay_conflict {
+            if let Admission::Gap { from, to } = admission {
+                replay_conflict = relay.recover_gap(from..=to, payload_digest(payload)).await;
+                if !replay_conflict {
+                    // The replay may have run past the live sequence.
+                    admission = lock(&shared).ranks[index].admit_live(
+                        sequence,
+                        startup_clear,
+                        payload,
+                        Instant::now(),
+                        replay_timeout,
+                    );
+                }
+            }
+        }
+        if replay_conflict {
+            relay.clear_deferred_prime();
+            let (generation, counts, last) = {
+                let mut shared = lock(&shared);
+                let last = shared.ranks[index].cursor.unwrap_or(0);
+                let generation = shared.restart_rank(index, Some(source.rank));
+                (generation, shared.counts.clone(), last)
+            };
+            warn!(
+                endpoint = %source.endpoint,
+                rank = source.rank,
                 sequence,
-                startup_clear,
-                payload,
-                Instant::now(),
+                last,
+                generation,
+                reason = "replay_payload_conflict",
+                ?counts,
+                "KV event replay conflicted with held live batch; resynchronizing rank"
             );
+            let _ = live.send(Live::Restart { generation });
+            relay.normalizer = Normalizer::from_env();
+            if source.replay_endpoint.is_some() {
+                primed = false;
+                next_prime = tokio::time::Instant::now();
+            }
+            continue;
         }
         match admission {
-            Admission::Accept => relay.relay_live(sequence, decoded, payload_digest(payload)),
+            Admission::Accept => {
+                relay.relay_live(sequence, decoded, payload_digest(payload));
+                relay.drain_contiguous_deferred_prime();
+            }
             Admission::Gap { .. } | Admission::Duplicate => {}
             Admission::Restart { reason, last } => {
+                relay.clear_deferred_prime();
                 let (generation, counts) = {
                     let mut shared = lock(&shared);
                     let generation = shared.restart_rank(index, Some(source.rank));
@@ -2281,12 +2355,19 @@ async fn run(
                 relay.normalizer = Normalizer::from_env();
                 // The SUB re-joins a restarted publisher a moment late too.
                 if joined_late(sequence, startup_clear) {
-                    relay.recover_start(sequence).await;
+                    if relay.recover_start(sequence, payload_digest(payload)).await {
+                        if source.replay_endpoint.is_some() {
+                            primed = false;
+                            next_prime = tokio::time::Instant::now();
+                        }
+                        continue;
+                    }
                     if lock(&shared).ranks[index].admit_live(
                         sequence,
                         startup_clear,
                         payload,
                         Instant::now(),
+                        replay_timeout,
                     ) != Admission::Accept
                     {
                         continue;
@@ -2322,6 +2403,10 @@ struct Filled {
     /// Holes before the first recovered batch (the whole range when nothing
     /// came back).
     unknown_before: u64,
+    /// True when the replay returned a payload at `to + 1` whose bytes
+    /// disagreed with the held live batch (indicating a publisher restart
+    /// across the gap).
+    conflict: bool,
 }
 
 /// A publisher task's per-batch work, for the source at `index`.
@@ -2336,6 +2421,13 @@ struct Relaying<'a> {
     /// Where a batch read live off the socket is reported as the engine's
     /// progress (the servicer's load source), once installed.
     progress: &'a OnceLock<Arc<dyn LoadSource>>,
+    /// Priming replay batches past an interior hole, held briefly so an
+    /// in-flight live batch at the hole can arrive in order before the suffix
+    /// is applied with explicit holes.
+    deferred_prime: VecDeque<(u64, Vec<u8>)>,
+    /// Bounded wait deadline after which [`Self::deferred_prime`] is flushed
+    /// even if the publisher went quiet.
+    deferred_prime_deadline: Option<tokio::time::Instant>,
 }
 
 impl Relaying<'_> {
@@ -2446,11 +2538,12 @@ impl Relaying<'_> {
     }
 
     /// The publisher skipped `gap` on the socket: fill it from the engine's
-    /// replay; what it does not give becomes holes.
-    async fn recover_gap(&mut self, gap: RangeInclusive<u64>) {
+    /// replay; what it does not give becomes holes. Returns `true` when the
+    /// replay conflicted with the held live batch at `to + 1`.
+    async fn recover_gap(&mut self, gap: RangeInclusive<u64>, held_live_digest: [u8; 32]) -> bool {
         let (from, to) = (*gap.start(), *gap.end());
         lock(self.shared).counts.publisher_gaps += 1;
-        let filled = self.fill(gap).await;
+        let filled = self.fill(gap, held_live_digest).await;
         let counts = lock(self.shared).counts.clone();
         warn!(
             endpoint = %self.source.endpoint,
@@ -2459,17 +2552,20 @@ impl Relaying<'_> {
             to,
             recovered = filled.recovered,
             lost = filled.lost,
+            conflict = filled.conflict,
             ?counts,
             "KV event publisher skipped sequences"
         );
+        filled.conflict
     }
 
     /// The publisher was already past `first_seen` when the relay's
     /// subscription reached it (ZMQ delivers nothing from before a join):
     /// ask its replay for everything before, and record what even the replay
-    /// no longer had as unknown before the record's start.
-    async fn recover_start(&mut self, first_seen: u64) {
-        let filled = self.fill(0..=first_seen - 1).await;
+    /// no longer had as unknown before the record's start. Returns `true` when
+    /// the replay conflicted with the held live batch at `first_seen`.
+    async fn recover_start(&mut self, first_seen: u64, held_live_digest: [u8; 32]) -> bool {
+        let filled = self.fill(0..=first_seen - 1, held_live_digest).await;
         let counts = {
             let mut shared = lock(self.shared);
             shared.ranks[self.index].unknown_before = filled.unknown_before;
@@ -2498,6 +2594,127 @@ impl Relaying<'_> {
                  reach back to the start; the history and the snapshots start late"
             );
         }
+        filled.conflict
+    }
+
+    fn clear_deferred_prime(&mut self) {
+        self.deferred_prime.clear();
+        self.deferred_prime_deadline = None;
+    }
+
+    /// Relay any contiguous head of [`Self::deferred_prime`] immediately after
+    /// live traffic fills the hole ahead of it.
+    fn drain_contiguous_deferred_prime(&mut self) {
+        let mut applied = Vec::new();
+        while let Some(&(seq, _)) = self.deferred_prime.front() {
+            let Some(cursor) = lock(self.shared).ranks[self.index].cursor else {
+                break;
+            };
+            if seq != cursor + 1 {
+                break;
+            }
+            let Some((seq, payload)) = self.deferred_prime.pop_front() else {
+                break;
+            };
+            let digest = payload_digest(&payload);
+            self.relay(seq, decode(&payload, seq));
+            applied.push(ReplayedEntry {
+                sequence: seq,
+                digest,
+            });
+        }
+        if !applied.is_empty() {
+            let mut shared = lock(self.shared);
+            let record = &mut shared.ranks[self.index];
+            record.replayed.extend(applied.iter().copied());
+            record.replayed_until = Some(Instant::now() + self.config.replay_timeout);
+            shared.counts.primed_batches += applied.len() as u64;
+        }
+        if self.deferred_prime.is_empty() {
+            self.deferred_prime_deadline = None;
+        }
+    }
+
+    /// Flush all deferred priming batches after the bounded wait expires
+    /// (e.g. a quiet publisher whose interior hole will not arrive live).
+    fn flush_deferred_prime(&mut self) {
+        self.deferred_prime_deadline = None;
+        let mut applied = Vec::new();
+        while let Some((seq, payload)) = self.deferred_prime.pop_front() {
+            let Some(cursor) = lock(self.shared).ranks[self.index].cursor else {
+                break;
+            };
+            if seq <= cursor {
+                continue;
+            }
+            if seq > cursor + 1 {
+                self.lose(cursor + 1, seq - 1);
+            }
+            let digest = payload_digest(&payload);
+            self.relay(seq, decode(&payload, seq));
+            applied.push(ReplayedEntry {
+                sequence: seq,
+                digest,
+            });
+        }
+        if !applied.is_empty() {
+            let mut shared = lock(self.shared);
+            let record = &mut shared.ranks[self.index];
+            record.replayed.extend(applied.iter().copied());
+            record.replayed_until = Some(Instant::now() + self.config.replay_timeout);
+            shared.counts.primed_batches += applied.len() as u64;
+        }
+    }
+
+    /// Reconcile deferred priming batches against a live `Gap` batch at
+    /// `live_seq`. Applies deferred batches before `live_seq` (and `live_seq`
+    /// itself if its digest matches, plus any contiguous suffix); returns
+    /// `true` on a payload conflict at `live_seq`.
+    fn reconcile_deferred_prime(&mut self, live_seq: u64, held_live_digest: [u8; 32]) -> bool {
+        let mut applied = Vec::new();
+        while let Some(&(seq, _)) = self.deferred_prime.front() {
+            let Some(cursor) = lock(self.shared).ranks[self.index].cursor else {
+                break;
+            };
+            if seq <= cursor {
+                self.deferred_prime.pop_front();
+                continue;
+            }
+            if seq > live_seq {
+                break;
+            }
+            if seq == live_seq {
+                let front_digest = payload_digest(&self.deferred_prime[0].1);
+                if front_digest != held_live_digest {
+                    self.clear_deferred_prime();
+                    return true;
+                }
+            }
+            let Some((seq, payload)) = self.deferred_prime.pop_front() else {
+                break;
+            };
+            if seq > cursor + 1 {
+                self.lose(cursor + 1, seq - 1);
+            }
+            let digest = payload_digest(&payload);
+            self.relay(seq, decode(&payload, seq));
+            applied.push(ReplayedEntry {
+                sequence: seq,
+                digest,
+            });
+            if seq == live_seq {
+                break;
+            }
+        }
+        if !applied.is_empty() {
+            let mut shared = lock(self.shared);
+            let record = &mut shared.ranks[self.index];
+            record.replayed.extend(applied.iter().copied());
+            record.replayed_until = Some(Instant::now() + self.config.replay_timeout);
+            shared.counts.primed_batches += applied.len() as u64;
+        }
+        self.drain_contiguous_deferred_prime();
+        false
     }
 
     /// Before any live batch of an incarnation: everything the engine's
@@ -2548,15 +2765,27 @@ impl Relaying<'_> {
         let mut taken = 0u64;
         let mut last = first;
         let mut replayed_seqs = VecDeque::new();
+        let mut deferred = VecDeque::new();
+        let mut deferred_last = None;
         for (sequence, payload) in replies {
+            if !deferred.is_empty() {
+                if deferred_last.is_none_or(|prev| sequence > prev) {
+                    deferred_last = Some(sequence);
+                    deferred.push_back((sequence, payload));
+                }
+                continue;
+            }
             if sequence < expected {
                 continue;
             }
             if expected < sequence {
-                // Stop before an interior hole instead of advancing the cursor
-                // past a batch that may still arrive live on SUB; subsequent
-                // live delivery or gap recovery will reconcile it.
-                break;
+                // Hold the suffix past an interior hole so a live batch at the
+                // hole can land in order; if the publisher goes quiet, the
+                // bounded wait flushes the suffix with explicit holes so
+                // trailing updates (such as AllBlocksCleared) are never lost.
+                deferred_last = Some(sequence);
+                deferred.push_back((sequence, payload));
+                continue;
             }
             let digest = payload_digest(&payload);
             self.relay(sequence, decode(&payload, sequence));
@@ -2565,6 +2794,9 @@ impl Relaying<'_> {
             last = sequence;
             expected = sequence + 1;
         }
+        self.deferred_prime = deferred;
+        self.deferred_prime_deadline =
+            (!self.deferred_prime.is_empty()).then(|| tokio::time::Instant::now() + timeout);
         let replayed_until = (!replayed_seqs.is_empty()).then(|| Instant::now() + timeout);
         let counts = {
             let mut shared = lock(self.shared);
@@ -2605,7 +2837,7 @@ impl Relaying<'_> {
     /// Fill `gap` from the engine's replay socket: what it gives back is
     /// relayed under its sequence (past the gap's end too, when the replay
     /// ran ahead of the live socket), what it does not becomes holes.
-    async fn fill(&mut self, gap: RangeInclusive<u64>) -> Filled {
+    async fn fill(&mut self, gap: RangeInclusive<u64>, held_live_digest: [u8; 32]) -> Filled {
         let (from, to) = (*gap.start(), *gap.end());
         let replies = match &self.source.replay_endpoint {
             Some(endpoint) => match replay(endpoint, from, self.config.replay_timeout).await {
@@ -2627,6 +2859,7 @@ impl Relaying<'_> {
             recovered: 0,
             lost: 0,
             unknown_before: 0,
+            conflict: false,
         };
         let mut first_known = None;
         let mut replayed_seqs = VecDeque::new();
@@ -2640,6 +2873,14 @@ impl Relaying<'_> {
                 // over `to + 1` or across an interior hole past `to`.
                 break;
             }
+            let digest = (sequence > to).then(|| payload_digest(&payload));
+            if sequence == to.saturating_add(1) && digest != Some(held_live_digest) {
+                // Replay returned a different payload for the held live
+                // sequence: the publisher restarted across the gap, so abort
+                // recovery and let the caller resynchronize the rank.
+                filled.conflict = true;
+                break;
+            }
             if expected < sequence {
                 filled.lost += sequence - expected;
                 self.lose(expected, sequence - 1);
@@ -2647,7 +2888,6 @@ impl Relaying<'_> {
             if first_known.is_none() {
                 first_known = Some(sequence);
             }
-            let digest = (sequence > to).then(|| payload_digest(&payload));
             self.relay(sequence, decode(&payload, sequence));
             if let Some(digest) = digest {
                 replayed_seqs.push_back(ReplayedEntry { sequence, digest });
@@ -2655,7 +2895,7 @@ impl Relaying<'_> {
             filled.recovered += 1;
             expected = sequence + 1;
         }
-        if expected <= to {
+        if !filled.conflict && expected <= to {
             filled.lost += to + 1 - expected;
             self.lose(expected, to);
         }

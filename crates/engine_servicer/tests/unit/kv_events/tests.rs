@@ -1410,22 +1410,138 @@ async fn a_publisher_restart_after_priming_is_detected() {
     assert_eq!(lab.relay.counts().publisher_restarts, 1);
 
     // Even a byte-identical restart payload is caught once the overlap deadline
-    // expires.
+    // expires, including after a partial drain that cached `last_live`.
     let mut record = RankRecord::new(10, usize::MAX);
     record.cursor = Some(3);
     let now = Instant::now();
-    record.replayed.push_back(ReplayedEntry {
-        sequence: 1,
-        digest: payload_digest(&batch2),
-    });
-    record.replayed_until = Some(now + Duration::from_secs(2));
+    let timeout = Duration::from_secs(2);
+    for seq in 1..=3 {
+        record.replayed.push_back(ReplayedEntry {
+            sequence: seq,
+            digest: payload_digest(&batch2),
+        });
+    }
+    record.replayed_until = Some(now + timeout);
+    // Partial drain at seq 1 succeeds and refreshes the inactivity deadline.
     assert_eq!(
-        record.admit_live(1, false, &batch2, now + Duration::from_secs(3)),
+        record.admit_live(
+            1,
+            false,
+            &batch2,
+            now + Duration::from_millis(1500),
+            timeout
+        ),
+        Admission::Duplicate
+    );
+    // Active draining past the original 2s mark (at 2.5s, inside the refreshed
+    // 3.5s window) still admits seq 2 as a duplicate.
+    assert_eq!(
+        record.admit_live(
+            2,
+            false,
+            &batch2,
+            now + Duration::from_millis(2500),
+            timeout
+        ),
+        Admission::Duplicate
+    );
+    // Once the refreshed inactivity deadline expires, a byte-identical restart
+    // at 1 (even matching the previously cached `last_live`) is a restart.
+    let mut expired = RankRecord::new(10, usize::MAX);
+    expired.cursor = Some(3);
+    for seq in 1..=3 {
+        expired.replayed.push_back(ReplayedEntry {
+            sequence: seq,
+            digest: payload_digest(&batch2),
+        });
+    }
+    expired.replayed_until = Some(now + timeout);
+    assert_eq!(
+        expired.admit_live(1, false, &batch2, now + Duration::from_millis(500), timeout),
+        Admission::Duplicate
+    );
+    assert_eq!(
+        expired.admit_live(1, false, &batch2, now + Duration::from_secs(3), timeout),
         Admission::Restart {
             reason: RestartReason::CounterRestarted,
             last: 3,
         }
     );
+}
+
+#[tokio::test]
+async fn a_priming_hole_flushes_its_trailing_clear_when_the_publisher_goes_quiet() {
+    let mut publisher = PubSocket::new();
+    let endpoint = publisher
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("publisher binds")
+        .to_string();
+    let mut router = RouterSocket::new();
+    let replay_endpoint = router
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("router binds")
+        .to_string();
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![RankSource {
+            rank: 0,
+            endpoint,
+            replay_endpoint: Some(replay_endpoint),
+            topic: None,
+        }],
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_millis(150),
+        load_tick: DEFAULT_LOAD_TICK,
+        heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+    });
+    relay.start();
+    let mut lab = Lab {
+        publisher,
+        router: Some(router),
+        relay,
+    };
+    let batch1 = golden::bytes(golden::BATCH1);
+    // Prime with [0: store, 2: AllBlocksCleared] and then go quiet.
+    lab.answer_replay(0, &[(0, batch1), (2, cleared_payload())])
+        .await;
+    // After the bounded wait (150 ms), sequence 1 is recorded lost and sequence 2
+    // (AllBlocksCleared) is applied so subscribers never see the stale store.
+    wait_relayed(&lab.relay, 2).await;
+    let counts = lab.relay.counts();
+    assert_eq!(counts.gap_batches_lost, 1);
+    assert_eq!(counts.primed_batches, 2);
+    let mut fresh = lab.subscribe(0).expect("snapshot after hole");
+    let chunk = read(&mut fresh).await;
+    assert_eq!(chunk.sequence_number, 2);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|s| s.blocks),
+        Some(0),
+        "trailing AllBlocksCleared must clear blocks stored at sequence 0"
+    );
+}
+
+#[tokio::test]
+async fn a_conflicting_rolled_forward_replay_at_held_live_sequence_restarts_the_rank() {
+    let mut lab = start_lab(100, true).await;
+    lab.prime().await;
+    let batch1 = golden::bytes(golden::BATCH1);
+    let batch2 = golden::bytes(golden::BATCH2);
+    lab.publish(1, &batch2).await;
+    wait_relayed(&lab.relay, 2).await;
+    let mut stream = lab.subscribe(1).expect("caught up");
+
+    // Live 4 carries batch2 (gap 2..=3), but replay returns sequence 4 with a
+    // different payload (batch1): must resynchronize the rank with DATA_LOSS
+    // rather than silently replacing live 4.
+    lab.publish(4, &batch2).await;
+    lab.answer_replay(2, &[(4, batch1)]).await;
+    let err = read_error(&mut stream).await;
+    assert_eq!(err.code(), tonic::Code::DataLoss);
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
 }
 
 #[tokio::test]
