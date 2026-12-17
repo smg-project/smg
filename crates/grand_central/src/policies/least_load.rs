@@ -91,6 +91,11 @@ impl Walked {
             fallback
         }
     }
+
+    #[cold]
+    fn note_pending(&mut self) {
+        self.pending += 1;
+    }
 }
 
 impl LeastLoad {
@@ -320,7 +325,9 @@ impl LeastLoad {
     /// mean rate, its slot holding its owed work ([`Self::owed_work`]) and its
     /// place listed. Marks each row without a report; writes what it met into
     /// `walked`. `SUMS`: the rows are the kept rows; the walk sums their rates.
-    #[inline(always)]
+    /// Out of line so each pass's loop keeps its own register allocation away
+    /// from the two-row shortcut and the `ArcSwap` guard's drop glue.
+    #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
         reason = "the walk writes what it met in place, and its answer is the one word more"
@@ -364,7 +371,7 @@ impl LeastLoad {
                     }
                 }
                 None => {
-                    walked.pending += 1;
+                    walked.note_pending();
                     PENDING
                 }
             };
@@ -430,10 +437,7 @@ impl LeastLoad {
     /// behind the stage's two entries. A row that needs a fallback drains at
     /// the mean of the kept rows' rates. `WHOLE` means `rows` are the kept
     /// rows and the walk sums that mean ([`Self::walk`]); else it is folded
-    /// over the kept rows ([`Self::mean_rate`]). For a whole two-row set where
-    /// both rows hold or both lack a report, shortcuts directly to the same
-    /// normalized scores and band without allocating [`Walked`] or running the
-    /// general loop.
+    /// over the kept rows ([`Self::mean_rate`]).
     #[inline(always)]
     fn costs<const WHOLE: bool>(
         &self,
@@ -444,33 +448,6 @@ impl LeastLoad {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
-        if WHOLE {
-            if let (&[i0, i1], [o0, o1]) = (rows, &mut *out) {
-                let pair = (&candidates[i0 as usize], &candidates[i1 as usize]);
-                match (load(pair.0), load(pair.1)) {
-                    (None, None) => {
-                        return Self::normalize_pair(
-                            facts.in_flight(pair.0) as f32,
-                            facts.in_flight(pair.1) as f32,
-                            o0,
-                            o1,
-                        );
-                    }
-                    (Some(r0), Some(r1)) => {
-                        return if self.sent.limited() {
-                            let pass = self.sent.pass(facts);
-                            let sends = pass.rows();
-                            self.reported_pair(facts, pair, (r0, r1), &sends, (o0, o1))
-                        } else {
-                            let pass = self.sent.reads_unlimited();
-                            let sends = pass.rows();
-                            self.reported_pair(facts, pair, (r0, r1), &sends, (o0, o1))
-                        };
-                    }
-                    _ => {}
-                }
-            }
-        }
         // One load of the tally, read once ahead of the walk; no writer
         // waits on it. No allocation. Rows that wait for the mean rate or the
         // peer baseline are costed after the walk, once that is known.
@@ -638,6 +615,9 @@ impl Scorer for LeastLoad {
 }
 
 impl ReadsLoad for LeastLoad {
+    /// Scores `kept` via [`Self::costs`]. For a two-row set where both rows
+    /// hold or both lack a report, shortcuts directly to the same normalized
+    /// scores and band without zeroing [`Walked`] or running the general loop.
     fn score_with(
         &self,
         facts: &RequestFacts<'_>,
@@ -646,6 +626,31 @@ impl ReadsLoad for LeastLoad {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
+        if let (&[i0, i1], [o0, o1]) = (kept, &mut *out) {
+            let pair = (&candidates[i0 as usize], &candidates[i1 as usize]);
+            match (load(pair.0), load(pair.1)) {
+                (None, None) => {
+                    return Self::normalize_pair(
+                        facts.in_flight(pair.0) as f32,
+                        facts.in_flight(pair.1) as f32,
+                        o0,
+                        o1,
+                    );
+                }
+                (Some(r0), Some(r1)) => {
+                    return if self.sent.limited() {
+                        let pass = self.sent.pass(facts);
+                        let sends = pass.rows();
+                        self.reported_pair(facts, pair, (r0, r1), &sends, (o0, o1))
+                    } else {
+                        let pass = self.sent.reads_unlimited();
+                        let sends = pass.rows();
+                        self.reported_pair(facts, pair, (r0, r1), &sends, (o0, o1))
+                    };
+                }
+                _ => {}
+            }
+        }
         self.costs::<true>(facts, candidates, kept, kept, out, load)
     }
 
