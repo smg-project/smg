@@ -771,10 +771,13 @@ trait RunWriter: Sync {
     const TWIN_BF16: bool = false;
     fn element_size(&self) -> usize;
     fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize);
+    /// Reached only when `Self::TWIN_BF16` is true (`write_wire_blocks`); `TwinBf16`, the sole such writer, overrides it.
     #[inline(always)]
-    fn write_run_twin(&self, first: &mut [u8], second: &mut [u8], src: &[u8], channel: usize) {
+    fn write_run_twin(&self, first: &mut [u8], copies: &mut [u8], src: &[u8], channel: usize) {
         self.write_run(first, src, channel);
-        second.copy_from_slice(first);
+        for copy in copies.chunks_exact_mut(first.len()) {
+            copy.copy_from_slice(first);
+        }
     }
 }
 
