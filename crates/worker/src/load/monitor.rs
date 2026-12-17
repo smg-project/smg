@@ -513,6 +513,8 @@ impl NativeLoadsFile {
 }
 
 /// Publishes readings under the term and policy generation at poll start or push receipt.
+/// Poll-only workers can supply consecutive idle votes. With a native stream,
+/// a poll of the same cached observation does not cast a second vote.
 pub trait OverloadWriter: Send + Sync {
     /// Terms increase on takeover. Within a term each new policy advances the generation.
     fn version(&self) -> Option<(u64, u64)>;
@@ -531,7 +533,7 @@ pub trait LoadConsumer: Send + Sync {
     /// still holds there.
     fn reconcile_in_flight(&self, worker: &dyn Worker);
 
-    /// A host that owns its verdicts takes each reading, including repeats.
+    /// A host that owns its verdicts takes each reading (see [`OverloadWriter`]).
     /// Missing reports, evictions and resets leave those verdicts alone.
     fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
         None
@@ -584,6 +586,9 @@ fn declared_dp_ranks(worker: &Arc<dyn Worker>) -> Option<usize> {
 /// Polled-width and monotonic invalidation state shared by pre-push tracking and `PushedFile`.
 #[derive(Clone, Default)]
 struct WidthAnchor {
+    /// Vote on the live native snapshot before the first stream record.
+    /// Keep poll-only workers out of the stream's replay suppression.
+    native_vote: Option<((u64, u64), bool)>,
     coverage: RankCoverage,
     /// Accepted width, poll start, and receipt of that response.
     polled: Option<(usize, Instant, Instant)>,
@@ -1343,6 +1348,14 @@ impl PushedFile {
         }
         let mut load = self.report.clone();
         self.stamp(&mut load, timestamp);
+        if *self.pusher.connection_mode() == ConnectionMode::Zmq {
+            // Retain the width floor but keep omitted queues and their
+            // dispatch clocks out of routing after a reconnect.
+            let mut samples = self.samples.iter();
+            load.loads
+                .retain(|_| samples.next().is_some_and(|s| !s.verdict_excluded));
+            load.sampled_at = load.loads.iter().filter_map(|r| r.sampled_at).min();
+        }
         Some(LoadOutcome::report(Arc::new(load)))
     }
 
@@ -2130,10 +2143,16 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             let anchor = WidthAnchor::take(&mut self.polled_dp_ranks.lock(), worker);
             let mut started = PushedFile::started_by(worker, anchor);
-            if observed_at.is_some() && *worker.connection_mode() == ConnectionMode::Zmq {
-                if let Some((load, ..)) = self.load_snapshot().report_for_worker(worker) {
-                    started.seed_native_rows(load, version);
-                    started.report.sampled_at = load.sampled_at;
+            if *worker.connection_mode() == ConnectionMode::Zmq {
+                // Only a live snapshot for this registration can seed voters.
+                if let Some((load, sampled_at, _)) = self.load_snapshot().report_for_worker(worker)
+                {
+                    let vote = started.width.native_vote.take();
+                    started.seed_native_rows(load, vote.map(|(v, _)| v));
+                    for sample in &mut started.samples {
+                        sample.push_clear_counted = vote.map(|(_, veto)| !veto);
+                    }
+                    started.report.sampled_at = Some(sampled_at);
                     started.report.dp_rank_count = load.dp_rank_count;
                     started.report.dp_rank_count_unverified = load.dp_rank_count_unverified;
                 }
@@ -2176,9 +2195,12 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut retired = file.width.retired(dp_rank, sampled_at);
         let mut native_width = None;
         if observed_at.is_some() && *worker.connection_mode() == ConnectionMode::Zmq {
-            if let Some(i) = slot.ok().filter(|&i| file.samples[i].belongs_to(version)) {
+            if let Ok(i) = slot {
                 let current = &report.loads[i];
-                if native_order(&fresh) <= native_order(current) {
+                // A new policy can judge the same reading again. It cannot
+                // make an older observation newer than a cache correction.
+                let order = native_order(&fresh).cmp(&native_order(current));
+                if order.is_lt() || (order.is_eq() && file.samples[i].belongs_to(version)) {
                     if receipt.is_none() {
                         return;
                     }
@@ -2278,7 +2300,9 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         let s = &mut file.samples[at];
-        if keep_live {
+        let count_only =
+            corrected && stated.is_none_or(|n| n > 0 && n == report.dp_rank_count as usize);
+        if keep_live && !count_only {
             // Ordering pressure against a poll must not discard the
             // first usable width advertisement after a cold start.
             if !retired
@@ -2312,7 +2336,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     floor.max(stated.unwrap_or(0))
                 });
             }
-        } else {
+        } else if !keep_live {
             let stale = retired
                 || file.width.barrier.is_some_and(|b| sampled_at < b)
                 || s.last_pushed_at.is_some_and(|p| sampled_at < p);
@@ -2804,6 +2828,10 @@ impl<G: Generation> WorkerMonitor<G> {
         } else if dropped_floors != 0
             || replaces_member
             || anchor.dates_departure(&width, omitted != 0)
+            || (omitted != 0
+                && file.report.loads.iter().zip(&file.samples).any(|(row, s)| {
+                    omitted & rank_bit(row.dp_rank) != 0 && s.advertised_width() > 0
+                }))
         {
             width.mask
         } else {
@@ -2839,6 +2867,17 @@ impl<G: Generation> WorkerMonitor<G> {
             let cache =
                 slot.filter(|&i| native && host.is_none() && load.loads[i].sampled_at.is_some());
             let newer = cache.map_or(newer, |i| native_order(row) > native_order(&load.loads[i]));
+            if width.pinned
+                && newer
+                && cache.is_some_and(|i| {
+                    row.sampled_at == load.loads[i].sampled_at
+                        && row.native_revision > load.loads[i].native_revision
+                })
+                && sample.belongs_to(version)
+            {
+                sample.verdict_excluded = false;
+                sample.width = row_width(sample.width);
+            }
             let current_native = cache.is_some()
                 && newer
                 && !row.is_placeholder
@@ -2915,6 +2954,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     // A cache read can repeat the stream's exact verdict.
                     // Keep the poll's membership evidence but do not count
                     // the observation twice toward consecutive clears.
+                    // A poll-only worker needs consecutive votes even when
+                    // an idle engine stops publishing new observations.
                     let repeated = cache.is_some()
                         && version.is_some()
                         && sample.counts_for_verdict(version)
@@ -3213,14 +3254,13 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(received);
             }
         }
-        // The cache minimum can belong to a row that the merge
-        // replaced. Date native reports from the surviving rows only.
-        if native && (pushed > 0 || copied_pressure > 0) {
+        // A discarded push cannot date the surviving pressure rows.
+        if pushed > 0 || copied_pressure > 0 {
             load.sampled_at = load.loads.iter().filter_map(|row| row.sampled_at).min();
         }
         // A rejected receipt can flush the file again. An omitted,
         // already published push does not date the new poll.
-        if !stale && (refreshed || (native && pushed > 0)) {
+        if !stale && (refreshed || pushed > 0) {
             // A replay of a mixed file must retain the oldest part of
             // the publication, even when a push arrived during the RPC.
             file.report.sampled_at = if pushed == 0 && !native {
@@ -3485,23 +3525,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut timestamp = None;
         let mut capacity = Vec::with_capacity(engine.len());
         for (worker, response) in engine {
-            // A native poll and the stream read the same cache. Retain the
-            // first reading under the version that actually cast its vote,
-            // even when the stream arrives after a policy change.
-            if version.is_some()
-                && *worker.connection_mode() == ConnectionMode::Zmq
-                && !reports.contains_key(worker.url())
-                && response.as_ref().is_some_and(|r| {
-                    r.ranks_are_dp_ranks() && r.loads.iter().any(|row| row.sampled_at.is_some())
-                })
-                && self.worker_registry.is_current_handle(worker)
-            {
-                let anchor = WidthAnchor::take(&mut self.polled_dp_ranks.lock(), worker);
-                reports.insert(
-                    worker.url().to_owned(),
-                    PushedFile::started_by(worker, anchor),
-                );
-            }
             let mut file = reports
                 .get_mut(worker.url())
                 .filter(|file| file.pushed_by(worker));
@@ -3564,6 +3587,15 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(classic) = &self.classic {
                 if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {
                     let vote = classic.judge_poll(worker, load, file.as_deref(), &merged, version);
+                    if file.is_none() && *worker.connection_mode() == ConnectionMode::Zmq {
+                        if let Some((owner, anchor)) =
+                            self.polled_dp_ranks.lock().get_mut(worker.url())
+                        {
+                            if same_worker_weak(owner, worker) {
+                                anchor.native_vote = version.zip(vote);
+                            }
+                        }
+                    }
                     if let Some(file) = file.filter(|_| {
                         vote == Some(true)
                             || merged.pushed > 0

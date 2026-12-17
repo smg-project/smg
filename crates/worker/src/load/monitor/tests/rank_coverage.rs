@@ -1632,6 +1632,7 @@ async fn rank_width_late_token_counts_have_independent_clocks() {
         assert_eq!(row.kept_used_tokens_age_ms, Some(age));
     };
     check(40);
+    assert!(published_report(&monitor, w.url()).lists_every_rank());
     let mut cold = pushed(0).dp_rank_count(0).used_tokens(0).total_tokens(4000);
     cold.age = Duration::from_millis(50);
     monitor.apply_pushed_load(&w, 0, &cold, at(130));
@@ -2592,25 +2593,35 @@ async fn rank_width_a_pinned_reconnect_restores_the_native_cache_row() {
     assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 0);
 
     // A replacement cache may have been sampled just before the empty poll.
-    polled_at(&monitor, &w, at(200), WorkerLoadResponse::default());
-    let mut poll = poll_response(&[(1, 0)], 1, false);
-    poll.loads[0].num_waiting_reqs = 8;
-    poll.loads[0].sampled_at = Some(at(199));
-    polled_at(&monitor, &w, at(250), poll);
-    assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 8);
-    monitor.apply_load_observation(
-        &w,
-        1,
-        &rank_push(2, 4).with_requests(0, 0),
-        at(260),
-        Some(LoadObservation {
-            sampled_at: at(199),
-            revision: 1,
-        }),
-    );
-    monitor.flush_pushed();
-    assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 0);
-    assert!(!w.is_overloaded());
+    for (empty, early) in [(200, false), (400, true)] {
+        polled_at(&monitor, &w, at(empty), WorkerLoadResponse::default());
+        let mut poll = poll_response(&[(1, 0)], 1, false);
+        poll.loads[0].num_waiting_reqs = 8;
+        poll.loads[0].sampled_at = Some(at(empty - 1));
+        let clear = || {
+            monitor.apply_load_observation(
+                &w,
+                1,
+                &rank_push(2, 4).with_requests(0, 0),
+                at(empty + if early { 40 } else { 60 }),
+                Some(LoadObservation {
+                    sampled_at: at(empty - 1),
+                    revision: 1,
+                }),
+            );
+        };
+        if early {
+            clear();
+        }
+        polled_at(&monitor, &w, at(empty + 50), poll);
+        if !early {
+            assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 8);
+            clear();
+        }
+        monitor.flush_pushed();
+        assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 0);
+        assert!(!w.is_overloaded());
+    }
 }
 
 #[tokio::test]
@@ -2686,6 +2697,7 @@ async fn rank_width_excluded_native_peers_do_not_verify_a_reconnected_rank() {
     for row in &mut full.loads {
         row.sampled_at = Some(at(50));
     }
+    full.loads[1].num_waiting_reqs = 8;
     polled_at(&monitor, &w, at(60), full);
     let mut partial = poll_response(&[(0, 0)], 2, true);
     partial.loads[0].sampled_at = Some(at(100));
@@ -2693,6 +2705,9 @@ async fn rank_width_excluded_native_peers_do_not_verify_a_reconnected_rank() {
     monitor.apply_load_observation(&w, 0, &idle, at(160), Some(observed(at(150))));
     monitor.flush_pushed();
     let report = published_report(&monitor, w.url());
+    assert_eq!(report.total_waiting_reqs(), 0);
+    assert_eq!(report.sampled_at, Some(at(150)));
+    assert_eq!(report.loads.len(), 1);
     assert_eq!(report.dp_rank_count, 2);
     assert_eq!(report.verified_dp_rank_count(), None);
 }
@@ -2731,4 +2746,70 @@ async fn rank_width_local_corrections_do_not_renew_the_load_stream() {
             PollMode::Fallback,
         );
     }
+}
+
+#[tokio::test]
+async fn rank_width_first_poll_dates_a_push_only_departure() {
+    let (monitor, w) = rank_monitor("grpc://first-departure:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), t);
+    monitor.flush_pushed();
+    let mut old = pushed(1);
+    old.snapshot.max_running_requests = 16;
+    old.age = Duration::from_millis(200);
+    monitor.apply_pushed_load(&w, 0, &old, at(1030));
+    monitor.apply_pushed_load(&w, 2, &rank_push(2, 0), at(1060));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1080)),
+        poll_with_slots(&[(0, 1000), (2, 1000)], 2, 4),
+    );
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_discarded_grpc_push_cannot_date_a_mixed_poll() {
+    let (monitor, w) = rank_monitor("grpc://surviving-time:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_response(&[(0, 1000)], 1, false));
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1060));
+    let mut old = pushed(1);
+    old.age = Duration::from_millis(200);
+    monitor.apply_pushed_load(&w, 1, &old, at(1070));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1080)),
+        poll_response(&[(0, 1000), (1, 1000)], 2, false),
+    );
+    let report = published_report(&monitor, w.url());
+    assert_eq!(report.sampled_at, Some(at(1040)));
+}
+
+#[tokio::test]
+async fn rank_width_a_token_correction_keeps_the_polled_peer() {
+    let (monitor, w) = rank_monitor("grpc://correct-peer:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 0, &pushed(1).used_tokens(100), at(100));
+    monitor.apply_pushed_load(&w, 0, &pushed(2), at(1060));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1080)),
+        poll_response(&[(0, 0), (1, 0)], 2, false),
+    );
+    let before = published_report(&monitor, w.url());
+    let mut late = pushed(7).used_tokens(900);
+    late.age = Duration::from_millis(100);
+    monitor.apply_pushed_load(&w, 0, &late, at(1100));
+    monitor.flush_pushed();
+    let after = published_report(&monitor, w.url());
+    assert_eq!(after.loads[0].num_used_tokens, 900);
+    assert_eq!(after.loads[0].num_running_reqs, 2);
+    assert_eq!(after.loads.len(), 2);
+    assert_eq!(after.sampled_at, before.sampled_at);
 }
