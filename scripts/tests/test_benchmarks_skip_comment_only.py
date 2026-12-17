@@ -84,3 +84,10 @@ def test_the_verdicts_steps_are_the_ones_pr_test_runs() -> None:
     pr_test = jobs_of(WORKFLOWS / "pr-test-rust.yml")["detect-changes"]["steps"]
     assert steps == [step for step in pr_test if step.get("id") in shared]
     assert [step["id"] for step in steps] == list(shared)
+
+
+def test_the_verdicts_fetch_carries_the_jobs_token() -> None:
+    """An anonymous fetch is refused on the cluster pool, and then a benchmark runs."""
+    checkout = jobs_of(WORKFLOWS / "_comment-only.yml")["classify"]["steps"][0]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout.get("with", {}).get("persist-credentials", True) is not False

@@ -34,8 +34,6 @@ jobs:
       comment-only: ${{ steps.comment-only.outputs.comment-only }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
 
       # These two steps are PR Test's (pr-test-rust.yml, detect-changes), word for word:
       # scripts/tests/test_benchmarks_skip_comment_only.py holds them equal.
