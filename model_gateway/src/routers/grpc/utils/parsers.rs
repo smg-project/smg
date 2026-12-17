@@ -521,36 +521,9 @@ pub fn reasoning_starts_in_prefill(
     )
 }
 
-/// `reasoning_starts_in_prefill` for a chat request, without its rendered
-/// prompt (the Go binding): a trailing assistant message is taken to be
-/// continued whenever the request asks for it, and the generation header to
-/// be rendered unless the request asks for none. The gateway decides from the
-/// rendered prompt with `chat_reasoning_starts_in_rendered_prefill`.
-pub fn chat_reasoning_starts_in_prefill(
-    request: &ChatCompletionRequest,
-    tokenizer: &dyn Tokenizer,
-) -> bool {
-    let continues_final_assistant = request.continues_final_assistant();
-    chat_reasoning_starts_in_rendered_prefill(
-        request,
-        request.adds_generation_prompt() || continues_final_assistant,
-        continues_final_assistant,
-        tokenizer,
-    )
-}
-
-/// `reasoning_starts_in_prefill` for a chat request whose prompt is
-/// rendered: `generation_prompt` and `continued_final_message` are the
-/// rendered prompt's (`ProcessedMessages`), not the request's. A renderer
-/// with an encoder of its own writes the generation header whatever the
-/// request asked, as the engines' own encoders do (DeepSeek V4's writes it
-/// after a final assistant message only when the request asks for it, as
-/// DeepSeek's API does, and in thinking mode none before a continued
-/// message's text when an assistant message, or no message, comes before
-/// it), and its prompt arms as before; a prompt rendered
-/// without the header (`add_generation_prompt: false`, honoured by the
-/// renderer, and no continued message) opens no `<think>`: the completion
-/// starts in content mode after the closed last message.
+/// [`chat_reasoning_starts_in_rendered_prefill_for`] with the model's provider
+/// profile derived here, as the tests ask it.
+#[cfg(test)]
 pub fn chat_reasoning_starts_in_rendered_prefill(
     request: &ChatCompletionRequest,
     generation_prompt: bool,
@@ -566,9 +539,20 @@ pub fn chat_reasoning_starts_in_rendered_prefill(
     )
 }
 
-/// [`chat_reasoning_starts_in_rendered_prefill`] with the model's provider
-/// profile already derived: the preparation stage derives it once per request
-/// and the later reads take that copy.
+/// `reasoning_starts_in_prefill` for a chat request whose prompt is
+/// rendered, with the model's provider profile already derived (the
+/// preparation stage derives it once per request and the later reads take
+/// that copy): `generation_prompt` and `continued_final_message` are the
+/// rendered prompt's (`ProcessedMessages`), not the request's. A renderer
+/// with an encoder of its own writes the generation header whatever the
+/// request asked, as the engines' own encoders do (DeepSeek V4's writes it
+/// after a final assistant message only when the request asks for it, as
+/// DeepSeek's API does, and in thinking mode none before a continued
+/// message's text when an assistant message, or no message, comes before
+/// it), and its prompt arms as before; a prompt rendered
+/// without the header (`add_generation_prompt: false`, honoured by the
+/// renderer, and no continued message) opens no `<think>`: the completion
+/// starts in content mode after the closed last message.
 pub fn chat_reasoning_starts_in_rendered_prefill_for(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
