@@ -1352,7 +1352,7 @@ mod tests {
     }
 
     /// Pins NaN magnitude clamping in `mag_and_dmel_chunk` (`NaN.max(1e-10)`)
-    /// and public-entry NaN handling against the scalar frame-by-frame path.
+    /// and public batch `preprocess_decoded_clips` NaN handling with a finite successor.
     #[test]
     fn nan_magnitude_clamps_to_floor_and_matches_scalar_bits() {
         let processor = InklingAudioProcessor::new();
@@ -1360,9 +1360,30 @@ mod tests {
             samples: vec![f32::NAN, 0.25, -0.5, 0.125],
             sample_rate: 16_000,
         };
-        let got_pub = processor.preprocess_decoded(&nan_clip).unwrap();
-        let want_pub = frame_by_frame_reference(&processor, &nan_clip).unwrap();
-        assert_same_bits("public_nan_clip", &got_pub, &want_pub);
+        let finite_clip = DecodedAudio {
+            samples: seeded_signal(0.4),
+            sample_rate: 16_000,
+        };
+        let want_nan = frame_by_frame_reference(&processor, &nan_clip).unwrap();
+        let want_finite = frame_by_frame_reference(&processor, &finite_clip).unwrap();
+        let batch_out = processor
+            .preprocess_decoded_clips(&[&nan_clip, &finite_clip])
+            .unwrap();
+        let (nan_rows, finite_rows) = (want_nan.nrows(), want_finite.nrows());
+        assert_eq!(batch_out.feature_token_counts, vec![nan_rows, finite_rows]);
+        let all = batch_out.encoder_input.as_f32();
+        let got_nan = all
+            .slice(ndarray::s![..nan_rows, ..])
+            .into_dimensionality::<ndarray::Ix2>()
+            .unwrap()
+            .to_owned();
+        let got_finite = all
+            .slice(ndarray::s![nan_rows.., ..])
+            .into_dimensionality::<ndarray::Ix2>()
+            .unwrap()
+            .to_owned();
+        assert_same_bits("public_batch_nan_clip", &got_nan, &want_nan);
+        assert_same_bits("public_batch_finite_successor", &got_finite, &want_finite);
 
         let n_fft = 16usize;
         let fft_bins = n_fft / 2 + 1;
