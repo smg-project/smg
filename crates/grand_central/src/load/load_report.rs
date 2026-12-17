@@ -128,6 +128,7 @@ pub(crate) enum ReportSample {
     Rank {
         id: i32,
         at: Option<Instant>,
+        native_revision: u16,
         used: (i32, Option<u32>),
         total: (i32, Option<u32>),
         kept: u8,
@@ -152,6 +153,7 @@ pub(crate) fn report_samples(
         report.loads.iter().map(|rank| ReportSample::Rank {
             id: rank.dp_rank,
             at: rank.sampled_at,
+            native_revision: rank.native_revision,
             // A late heartbeat can correct a held count without
             // advancing the request sample or refreshing dispatch credit.
             max_running: rank.max_running_requests,

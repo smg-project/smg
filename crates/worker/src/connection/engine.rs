@@ -50,6 +50,7 @@ pub type LoadRecordStream =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadObservation {
     pub sampled_at: Instant,
+    /// Nonzero revisions are local corrections, not new engine contact.
     pub revision: u16,
 }
 

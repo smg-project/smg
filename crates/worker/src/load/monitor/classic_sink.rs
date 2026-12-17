@@ -58,10 +58,12 @@ impl<G: Generation> ClassicLoadSink<G> {
         worker: &Arc<dyn Worker>,
         rank: i32,
         report: &WorkerLoadResponse,
-        received_at: Instant,
+        received_at: Option<Instant>,
         version: Option<(u64, u64)>,
     ) {
-        self.record_receipt(worker.url(), rank, received_at);
+        if let Some(at) = received_at {
+            self.record_receipt(worker.url(), rank, at);
+        }
         self.apply_overload_verdict(worker, Some(report), "pushed record", version);
     }
 
@@ -254,7 +256,7 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
         received_at: Instant,
         _sampled_at: Instant,
     ) {
-        self.record_at(worker, rank, report, received_at, self.version());
+        self.record_at(worker, rank, report, Some(received_at), self.version());
     }
 
     fn poll_mode(&self, worker: &Arc<dyn Worker>, now: Instant, interval: Duration) -> PollMode {

@@ -1029,6 +1029,13 @@ impl RankAccounting {
     }
 }
 
+fn queue_drained(load: &EngineLoad) -> bool {
+    load.num_running == 0
+        && load.num_waiting == 0
+        && load.num_resident_tokens.unwrap_or(0) == 0
+        && load.num_waiting_uncached_tokens.unwrap_or(0) == 0
+}
+
 /// Zero queue and resident-token counters on a rank whose in-flight set just
 /// emptied; `kv_cache_usage` stays as reported (prefix pages outlive requests).
 fn zero_queue_counts(load: &mut EngineLoad) {
@@ -1601,11 +1608,17 @@ impl<P: EngineProtocol> ClientInner<P> {
             }
         }
         if rank.inflight.is_empty() {
-            if progress.is_none() && rank.idle == Idle::AwaitingReservation {
+            let restoring_idle = progress.is_none() && rank.idle == Idle::AwaitingReservation;
+            if restoring_idle {
                 rank.confirm_idle();
             }
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&index) {
+                let changed = restoring_idle || !queue_drained(load);
                 zero_queue_counts(load);
+                drop(routing);
+                if changed {
+                    self.load_changed.send_replace(());
+                }
             }
         }
         recorded
@@ -1656,6 +1669,7 @@ impl<P: EngineProtocol> ClientInner<P> {
                 rank.reconcile_cached_idle(P::load_stats_cache_window())
             });
         if moved {
+            self.load_changed.send_replace(());
             self.loads_moved();
         }
     }
@@ -1685,6 +1699,7 @@ impl<P: EngineProtocol> ClientInner<P> {
             }
         }
         if cleared_idle {
+            self.load_changed.send_replace(());
             self.loads_moved();
         }
     }
@@ -2622,10 +2637,7 @@ impl<P: EngineProtocol> Client<P> {
             .is_some_and(|rank| rank.idle == Idle::Confirmed);
         let cached = routing.load.get_mut(&engine_index)?;
         let mut load = cached.load;
-        let drained = load.num_running == 0
-            && load.num_waiting == 0
-            && load.num_resident_tokens.unwrap_or(0) == 0
-            && load.num_waiting_uncached_tokens.unwrap_or(0) == 0;
+        let drained = queue_drained(&load);
         let override_kv = idle && load.active_kv_usage != Some(0.0);
         let state = (drained, override_kv);
         if cached
@@ -3502,7 +3514,8 @@ impl<P: EngineProtocol> Dispatcher<P> {
         registry.work_resumes(now);
         let next = registry.next_tick(now);
         drop(registry);
-        if held && raw_counts.is_some() {
+        // A finish without a load tail can still clear a cached queue.
+        if held && (raw_counts.is_some() || !finished.is_empty()) {
             inner.load_changed.send_replace(());
         }
         inner.loads_moved();

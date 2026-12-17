@@ -104,6 +104,7 @@ fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
         let expected = order.map(|id| ReportSample::Rank {
             id,
             at: None,
+            native_revision: 0,
             used: (0, None),
             total: (0, None),
             kept: 0,
@@ -586,4 +587,18 @@ fn corrected_token_counts_change_the_signal_without_redating_pressure() {
     assert!(report_samples(&report, at, &mut samples));
     assert!(!report_samples(&report, at, &mut samples));
     assert_eq!(report.loads[0].sampled_at, Some(at));
+}
+
+#[test]
+fn same_time_native_kv_correction_changes_the_sample_once() {
+    let at = Instant::now();
+    let mut report = report(vec![rank(0, 0, 0.9, 0.0, None)]);
+    report.loads[0].sampled_at = Some(at);
+    report.loads[0].active_token_usage = Some(0.0);
+    let mut previous = Vec::new();
+    assert!(report_samples(&report, at, &mut previous));
+    report.loads[0].native_revision = 1;
+    report.loads[0].active_token_usage = None;
+    assert!(report_samples(&report, at, &mut previous));
+    assert!(!report_samples(&report, at, &mut previous));
 }
