@@ -507,7 +507,9 @@ fn render_message<'m>(
     )
 }
 
-/// Writes the system token and reasoning-effort header for turn 0 when needed.
+/// Writes the system token when the conversation opens with a
+/// reasoning-effort prompt or a system message, then the reasoning-effort
+/// prompt (index 0, thinking mode only).
 fn push_prefix(
     prompt: &mut String,
     turn: &Turn<'_>,

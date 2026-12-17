@@ -1284,8 +1284,8 @@ fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
     }
 }
 
-/// On a warm thread, DeepSeek V3.2 allocates one prompt string (plus one for `marks::strip`),
-/// and DeepSeek V4.1 allocates no prompt-buffer growths across a 20-turn chat.
+/// Warm 20-turn DeepSeek V3.2 makes 11 allocs (all in `marks::strip`'s unhinted `collect()`),
+/// 0 per turn; warm V4.1 pins 223 allocs and skips all 7 fresh prompt-buffer growths.
 #[test]
 fn deepseek_prompt_render_reuses_per_thread_scratch() {
     use llm_tokenizer::encoders::{deepseek_v32, deepseek_v41};
@@ -1309,7 +1309,7 @@ fn deepseek_prompt_render_reuses_per_thread_scratch() {
                 .expect("v32 warm render")
         });
         assert_eq!(first, second);
-        // Warm V3.2 render: 1 allocation for the exact prompt + 11 inside `marks::strip` (6.6 KB).
+        // Warm V3.2 render: 0 prompt allocs + 11 inside `marks::strip` (unhinted `collect()`).
         // A 1-turn prompt of the same byte length makes the exact same call count (0 per-turn).
         let same_len_one_turn = vec![json!({ "role": "user", "content": "m".repeat(6000) })];
         let (_, one_turn_warm) = allocations_during(|| {
