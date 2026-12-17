@@ -7,8 +7,8 @@ use super::{
 };
 use crate::native::merge::MergeTable;
 
-/// What `whole_char` answers, read through `str::from_utf8`: the character
-/// its lead byte names, where those bytes are valid UTF-8.
+/// What `whole_char` answers, read through `str::from_utf8`: the character its lead byte
+/// names, where those bytes are valid UTF-8.
 fn whole_char_by_from_utf8(bytes: &[u8]) -> Option<(u32, usize)> {
     let lead = *bytes.first()?;
     let len = char_len(lead);
@@ -19,16 +19,13 @@ fn whole_char_by_from_utf8(bytes: &[u8]) -> Option<(u32, usize)> {
     Some((u32::from(c), len))
 }
 
-/// Every sequence of one and two bytes and every three-byte sequence after
-/// a lead of three; after each byte from F0 to FF (the leads of four and
-/// the bytes past them), every three continuation bytes, and every second
-/// byte with the last two at ten edge values in and around the
-/// continuation range. Each decodes as `str::from_utf8` reads it, so an
-/// overlong form, a surrogate, a code point past U+10FFFF, a lead the bytes
-/// after it do not continue and a cut character are refused, and every
-/// character is taken with its length.
+/// Each tested sequence decodes as `str::from_utf8` reads it: invalid forms (overlong, surrogate,
+/// past U+10FFFF, a lead not continued, a cut character) are refused; others give their length.
 #[test]
 fn a_whole_character_is_what_from_utf8_reads() {
+    // Tested: every one- and two-byte sequence, every three-byte sequence after a three-byte
+    // lead; after each of F0 to FF, every three continuation bytes and every second byte with
+    // the last two at ten edge values in and around the continuation range.
     let edges = [0x00u8, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xFF];
     let mut checked = 0;
     let mut check = |bytes: &[u8]| {
@@ -94,8 +91,7 @@ fn a_whole_character_is_what_from_utf8_reads() {
     }
 }
 
-/// `one_char` takes exactly one character: not two, not a cut one, not one
-/// with a byte after it.
+/// `one_char` takes exactly one character: not two, not a cut one, not one with a byte after.
 #[test]
 fn one_character_is_the_whole_of_the_bytes() {
     for (bytes, expected) in [
@@ -113,8 +109,7 @@ fn one_character_is_the_whole_of_the_bytes() {
     }
 }
 
-/// A table where `中` pre-forms (its bytes merge to its token), so that the
-/// analysis builds its tables; `中`'s id is 257.
+/// A table where `中` pre-forms (its bytes merge to its token, id 257), so the analysis builds.
 fn table_with_a_preformed_character() -> MergeTable {
     let mut ranks: FxHashMap<Vec<u8>, u32> = (0..=255u8).map(|b| (vec![b], u32::from(b))).collect();
     ranks.insert(vec![0xE4, 0xB8], 256);
@@ -134,9 +129,8 @@ fn analysed(table: &MergeTable, tokens: &[Vec<u8>]) -> Preformed {
     analysis
 }
 
-/// The bigram filter of `tokens` as `str::from_utf8` reads their characters:
-/// each distinct pair of adjacent whole characters inside one token, the
-/// filter sized by how many there are.
+/// The bigram filter of `tokens` as `str::from_utf8` reads their characters: each distinct
+/// pair of adjacent whole characters inside one token, sized by how many there are.
 fn expected_bigrams(tokens: &[Vec<u8>]) -> (usize, Vec<u64>) {
     let mut pairs = BTreeSet::new();
     for raw in std::iter::once(&"中".as_bytes().to_vec()).chain(tokens) {
@@ -176,14 +170,12 @@ fn pseudo_random(state: &mut u64) -> u64 {
     *state
 }
 
-/// Exactly `n` distinct pairs: two-character tokens over a set of ASCII
-/// and CJK characters, each pair in three tokens (alone, twice around a
-/// byte that is no character, after a cut character, where it ends the
-/// token), and every token a second time after all of them. Around a power
-/// of two the count decides the filter's size, so one pair more or fewer
-/// shows.
+/// Exactly `n` distinct pairs: near a power of two the count decides the filter's size, so
+/// one pair more or fewer shows.
 #[test]
 fn the_filter_is_sized_by_the_exact_count_of_distinct_pairs() {
+    // Two-character tokens over ASCII and CJK characters, each pair in three tokens (alone,
+    // twice around a non-character byte, after a cut character), every token repeated at the end.
     let table = table_with_a_preformed_character();
     let chars: Vec<char> = ('a'..='z')
         .chain((0x4E00u32..0x4E00 + 100).filter_map(char::from_u32))
@@ -200,17 +192,15 @@ fn the_filter_is_sized_by_the_exact_count_of_distinct_pairs() {
                     break 'all;
                 }
                 let pair: String = [a, b].iter().collect();
-                // Again after a byte that is no character, and after a cut
-                // one: no pair crosses either.
+                // Again after a byte that is no character, and after a cut one: no pair crosses.
                 tokens.push(pair.clone().into_bytes());
                 tokens.push([pair.as_bytes(), b"\xff", pair.as_bytes()].concat());
                 tokens.push([&"中".as_bytes()[..2], pair.as_bytes()].concat());
                 made += 1;
             }
         }
-        // Every pair again after all of them: by then a pair whose
-        // repeat-table slot a later pair took is no longer there, and only
-        // the set keeps it from being counted twice.
+        // Every pair again after all of them: a pair whose repeat-table slot a later pair took
+        // is gone from the table, and only the set keeps it from being counted twice.
         tokens.extend_from_within(..);
         let analysis = analysed(&table, &tokens);
         let (count, filter) = expected_bigrams(&tokens);
@@ -224,15 +214,14 @@ fn the_filter_is_sized_by_the_exact_count_of_distinct_pairs() {
     }
 }
 
-/// Random tokens of characters of every UTF-8 length, of planes 1 to 16,
-/// the highest code point and the replacement character, beside sequences
-/// that are no character (overlong, surrogate, past U+10FFFF, a stray
-/// continuation, a lead that names more bytes than follow, a cut character
-/// at a token's end): the filter is the one `str::from_utf8`'s reading
-/// gives, bit for bit, at sizes past the repeat table's 4,096 slots, so
-/// pairs that share a slot and pairs found again are both on the way.
+/// The filter equals `str::from_utf8`'s reading bit for bit, at sizes past the repeat table's
+/// 4,096 slots, so pairs sharing a slot and pairs found again both occur.
 #[test]
 fn the_filter_holds_each_pair_of_whole_characters_inside_a_token() {
+    // Random tokens of characters of every UTF-8 length (planes 1 to 16, the highest code point,
+    // the replacement character) beside non-character sequences (overlong, surrogate, past
+    // U+10FFFF, stray continuation, a lead naming more bytes than follow, a cut character at a
+    // token's end).
     let units: Vec<Vec<u8>> = [
         "a",
         "b",
@@ -313,8 +302,8 @@ fn the_filter_holds_each_pair_of_whole_characters_inside_a_token() {
     }
 }
 
-/// A pair of characters that stand in two tokens only across the border
-/// between them is no pair; one at a token's end and at its start is.
+/// A pair of characters standing in two tokens only across their border is no pair; one at
+/// a token's end and at its start is.
 #[test]
 fn a_pair_is_inside_one_token() {
     let table = table_with_a_preformed_character();
