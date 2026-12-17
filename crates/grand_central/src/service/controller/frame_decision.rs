@@ -1050,6 +1050,7 @@ fn decide_sides(
                                 encoders_held: encoders.held,
                                 facts: columns.facts(),
                                 prefill_classes: columns.prefill_classes(),
+                                prepared_input: columns.prepared_input(),
                             };
                             Three {
                                 lists,
