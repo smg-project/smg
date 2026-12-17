@@ -38,12 +38,17 @@ pub(crate) use control;
 const LEAD: u8 = 0xEF;
 /// Middle byte shared by both marks (`EF B7 90` and `EF B7 91`).
 const MIDDLE: u8 = 0xB7;
+// Tunable thresholds selected by an instruction-count sweep across string lengths and densities.
 /// Minimum byte length before `has_marks` dispatches to rotating SIMD.
 const HAS_MARKS_THRESHOLD: usize = 64;
 /// Minimum byte length before `middle` uses `memchr` instead of 8-byte SWAR.
 const MIDDLE_THRESHOLD: usize = 32;
 /// Minimum prompt length before `pieces` enters the SIMD-backed loop.
 const PIECES_THRESHOLD: usize = 80;
+/// Consecutive close false middle hits before `pieces_long` hands off.
+const PIECES_HANDOFF_STREAK: u8 = 4;
+/// Minimum remaining bytes before `pieces_long` hands off to `next_mark_long`.
+const PIECES_HANDOFF_MIN_TAIL: usize = 64;
 /// False-hit distance below which `next_mark_long` rotates search bytes.
 const DENSE_GAP: usize = 32;
 /// Consecutive close false hits across rotated bytes before backing off scalar.
@@ -219,7 +224,9 @@ fn stripped(value: &Value) -> Value {
     }
 }
 
-/// 8-byte SWAR scan for [`MIDDLE`] matching `main` on short byte slices.
+/// The first place of [`MIDDLE`] in `bytes`, read eight bytes a step: with
+/// every [`MIDDLE`] of a step turned to zero, the step holds a zero byte
+/// exactly when taking one from each byte sets a high bit that was clear.
 #[inline]
 fn middle_swar(bytes: &[u8]) -> Option<usize> {
     const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
@@ -249,13 +256,73 @@ fn middle(bytes: &[u8]) -> Option<usize> {
     middle_swar(bytes)
 }
 
+/// Where the stretch being read begins; whether a mark stands open, and
+/// whether another opened behind it.
+struct PieceState {
+    cursor: usize,
+    open: bool,
+    nested: bool,
+}
+
+impl PieceState {
+    const fn new() -> Self {
+        Self {
+            cursor: 0,
+            open: false,
+            nested: false,
+        }
+    }
+
+    /// Emits the stretch before the mark at `begin..end` and advances state.
+    #[inline(always)]
+    fn push<'a>(
+        &mut self,
+        marked: &'a str,
+        begin: usize,
+        end: usize,
+        opens: bool,
+        piece: &mut impl FnMut(bool, &'a str),
+    ) -> Result<()> {
+        if self.open && opens {
+            self.nested = true;
+            return Ok(());
+        }
+        let stretch = &marked[self.cursor..begin];
+        if self.open {
+            if self.nested || stretch.is_empty() {
+                bail!("a control-token mark holds no single spelling");
+            }
+            piece(true, stretch);
+        } else if !opens {
+            bail!("a control-token mark closes before one opens");
+        } else if !stretch.is_empty() {
+            piece(false, stretch);
+        }
+        self.open = opens;
+        self.cursor = end;
+        Ok(())
+    }
+
+    /// Checks that no mark remains open and emits any trailing plain stretch.
+    #[inline(always)]
+    fn finish<'a>(self, marked: &'a str, piece: &mut impl FnMut(bool, &'a str)) -> Result<()> {
+        if self.open {
+            bail!("a control-token mark opens and never closes");
+        }
+        if self.cursor < marked.len() {
+            piece(false, &marked[self.cursor..]);
+        }
+        Ok(())
+    }
+}
+
 /// Emits stretches for prompts >= [`PIECES_THRESHOLD`], switching to [`next_mark_long`]
 /// on dense false `0xB7` runs while keeping real-mark fast paths minimal.
 #[inline(never)]
 fn pieces_long<'a>(marked: &'a str, piece: &mut impl FnMut(bool, &'a str)) -> Result<()> {
     let bytes = marked.as_bytes();
-    let (mut cursor, mut from) = (0, 0);
-    let (mut open, mut nested) = (false, false);
+    let mut from = 0;
+    let mut state = PieceState::new();
     let mut false_streak = 0u8;
     while let Some(rel) = middle(&bytes[from..]) {
         let at = from + rel;
@@ -266,25 +333,16 @@ fn pieces_long<'a>(marked: &'a str, piece: &mut impl FnMut(bool, &'a str)) -> Re
                 from = at + 1;
                 if rel < DENSE_GAP {
                     false_streak += 1;
-                    if false_streak >= 4 && bytes.len() - from >= HAS_MARKS_THRESHOLD {
+                    if false_streak >= PIECES_HANDOFF_STREAK
+                        && bytes.len() - from >= PIECES_HANDOFF_MIN_TAIL
+                    {
                         let Some((lead, op)) = next_mark_long(bytes, from) else {
                             break;
                         };
                         false_streak = 0;
                         let end = lead + 3;
                         from = end;
-                        if !push_piece(
-                            marked,
-                            &mut cursor,
-                            lead,
-                            end,
-                            &mut open,
-                            &mut nested,
-                            op,
-                            piece,
-                        )? {
-                            continue;
-                        }
+                        state.push(marked, lead, end, op, piece)?;
                     }
                 } else {
                     false_streak = 0;
@@ -295,69 +353,9 @@ fn pieces_long<'a>(marked: &'a str, piece: &mut impl FnMut(bool, &'a str)) -> Re
         false_streak = 0;
         let end = begin + 3;
         from = end;
-        push_piece(
-            marked,
-            &mut cursor,
-            begin,
-            end,
-            &mut open,
-            &mut nested,
-            opens,
-            piece,
-        )?;
+        state.push(marked, begin, end, opens, piece)?;
     }
-    finish_pieces(marked, cursor, open, piece)
-}
-
-#[inline(always)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal piece-state transition helper"
-)]
-fn push_piece<'a>(
-    marked: &'a str,
-    cursor: &mut usize,
-    begin: usize,
-    end: usize,
-    open: &mut bool,
-    nested: &mut bool,
-    opens: bool,
-    piece: &mut impl FnMut(bool, &'a str),
-) -> Result<bool> {
-    if *open && opens {
-        *nested = true;
-        return Ok(false);
-    }
-    let stretch = &marked[*cursor..begin];
-    if *open {
-        if *nested || stretch.is_empty() {
-            bail!("a control-token mark holds no single spelling");
-        }
-        piece(true, stretch);
-    } else if !opens {
-        bail!("a control-token mark closes before one opens");
-    } else if !stretch.is_empty() {
-        piece(false, stretch);
-    }
-    *open = opens;
-    *cursor = end;
-    Ok(true)
-}
-
-#[inline(always)]
-fn finish_pieces<'a>(
-    marked: &'a str,
-    cursor: usize,
-    open: bool,
-    piece: &mut impl FnMut(bool, &'a str),
-) -> Result<()> {
-    if open {
-        bail!("a control-token mark opens and never closes");
-    }
-    if cursor < marked.len() {
-        piece(false, &marked[cursor..]);
-    }
-    Ok(())
+    state.finish(marked, piece)
 }
 
 /// Calls `piece` with each stretch of a marked prompt, in order: the
@@ -369,8 +367,8 @@ fn pieces<'a>(marked: &'a str, mut piece: impl FnMut(bool, &'a str)) -> Result<(
     if bytes.len() >= PIECES_THRESHOLD {
         return pieces_long(marked, &mut piece);
     }
-    let (mut cursor, mut from) = (0, 0);
-    let (mut open, mut nested) = (false, false);
+    let mut from = 0;
+    let mut state = PieceState::new();
     while let Some(at) = middle_swar(&bytes[from..]).map(|at| from + at) {
         let opens = match at.checked_sub(1).and_then(|lead| bytes.get(lead..at + 2)) {
             Some([LEAD, MIDDLE, 0x90]) => true,
@@ -382,18 +380,9 @@ fn pieces<'a>(marked: &'a str, mut piece: impl FnMut(bool, &'a str)) -> Result<(
         };
         let (begin, end) = (at - 1, at + 2);
         from = end;
-        push_piece(
-            marked,
-            &mut cursor,
-            begin,
-            end,
-            &mut open,
-            &mut nested,
-            opens,
-            &mut piece,
-        )?;
+        state.push(marked, begin, end, opens, &mut piece)?;
     }
-    finish_pieces(marked, cursor, open, &mut piece)
+    state.finish(marked, &mut piece)
 }
 
 /// The segments of a marked prompt, in order: each marked control token as a
