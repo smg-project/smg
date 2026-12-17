@@ -2,8 +2,8 @@
 //!
 //! `KvEventMonitor` runs one background tokio task per gRPC worker. The task subscribes to
 //! the worker's KV cache events and feeds a [`KvIndex`] (the chain index) shared by the
-//! workers of a model, for event-driven cache-aware routing instead of the approximate
-//! radix tree.
+//! workers of a model, for event-driven cache-aware routing as an alternative to the
+//! approximate radix tree.
 //!
 //! Lifecycle, kept by the worker crate's KV event collector (the monitor's index side is
 //! its host):
@@ -47,7 +47,7 @@ mod index_sink;
 mod recovery;
 
 use index_sink::{IndexSink, OpenRow};
-// The worker crate's KV event port.
+// Kept at this path for the submodules' `event_monitor::port` imports.
 use smg_worker::kv_events::port;
 pub use smg_worker::kv_events::SubscriptionKind;
 use smg_worker::kv_events::{port::KvEventSink, KvEventCollector, KvEventFeed, KvEventHost};
