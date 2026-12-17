@@ -464,6 +464,15 @@ const RESAMPLE_TILE_BLOCKS: usize = 64;
 #[cfg(target_arch = "x86_64")]
 const RESAMPLE_ROW_BLOCKS: usize = 128;
 
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(
+    RESAMPLE_TILE_BLOCKS >= 8
+        && RESAMPLE_TILE_BLOCKS <= 64
+        && RESAMPLE_TILE_BLOCKS.is_multiple_of(8)
+        && RESAMPLE_ROW_BLOCKS >= RESAMPLE_TILE_BLOCKS
+        && RESAMPLE_ROW_BLOCKS.is_multiple_of(RESAMPLE_TILE_BLOCKS)
+);
+
 /// `orig_freq` threshold at or below which [`convolve_rows`] gathers
 /// [`RESAMPLE_ROW_BLOCKS`] blocks per row instead of [`RESAMPLE_TILE_BLOCKS`].
 #[cfg(target_arch = "x86_64")]
@@ -533,60 +542,11 @@ fn convolve_tail_8(
     acc
 }
 
-/// Populates `strands` on row 0 without a prior full-buffer zero fill, writing
-/// zeros only in uncovered leading (`< width`) and trailing slots.
+/// Fills `strands` in place for the row starting at `first_block`, zeroing only
+/// uncovered leading (`..lead`) and trailing (`lead + copied..`) slots.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn fill_strands_initial(
-    strands: &mut Vec<f32>,
-    samples: &[f32],
-    orig_freq: usize,
-    width: usize,
-    strand_len: usize,
-) {
-    for strand in 0..orig_freq {
-        let lead = width
-            .saturating_sub(strand)
-            .div_ceil(orig_freq)
-            .min(strand_len);
-        if lead > 0 {
-            strands.resize(strands.len() + lead, 0.0);
-        }
-        let rem = strand_len - lead;
-        let copied = if rem > 0 {
-            let src_start = strand + lead * orig_freq - width;
-            if src_start < samples.len() {
-                let count = (samples.len() - src_start).div_ceil(orig_freq).min(rem);
-                if orig_freq == 1 {
-                    strands.extend_from_slice(&samples[src_start..src_start + count]);
-                } else {
-                    strands.extend(
-                        samples[src_start..]
-                            .iter()
-                            .step_by(orig_freq)
-                            .take(count)
-                            .copied(),
-                    );
-                }
-                count
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        let trail = rem - copied;
-        if trail > 0 {
-            strands.resize(strands.len() + trail, 0.0);
-        }
-    }
-}
-
-/// Overwrites `strands` in place for `first_block > 0`, zeroing only uncovered
-/// boundary slots (`..lead` and `lead + copied..`) so interior rows skip fills.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn fill_strands_reuse(
+fn fill_strands(
     strands: &mut [f32],
     samples: &[f32],
     orig_freq: usize,
@@ -673,7 +633,7 @@ fn emit_row_tiles(
 ) {
     let mut tile_start = 0_usize;
     while row_blocks - tile_start >= RESAMPLE_TILE_BLOCKS {
-        emit_fixed_tile::<8>(
+        emit_fixed_tile::<{ RESAMPLE_TILE_BLOCKS / 8 }>(
             strands,
             strand_len,
             kernel,
@@ -758,29 +718,21 @@ fn convolve_rows(
     strands
         .try_reserve_exact(total_strands)
         .map_err(|error| reserve_refused("failed to allocate resample input rows", error))?;
+    strands.resize(total_strands, 0.0);
     if new_freq > 1 {
         output.resize(target_len, 0.0);
     }
 
     for first_block in (0..blocks).step_by(row_limit) {
         let row_blocks = (blocks - first_block).min(row_limit);
-        if first_block == 0 {
-            fill_strands_initial(&mut strands, samples, orig_freq, width, strand_len);
-            debug_assert_eq!(
-                strands.len(),
-                total_strands,
-                "initial strand fill must cover every strand position"
-            );
-        } else {
-            fill_strands_reuse(
-                &mut strands,
-                samples,
-                orig_freq,
-                width,
-                strand_len,
-                first_block,
-            );
-        }
+        fill_strands(
+            &mut strands,
+            samples,
+            orig_freq,
+            width,
+            strand_len,
+            first_block,
+        );
         if new_freq == 1 {
             emit_row_tiles(
                 &strands,
