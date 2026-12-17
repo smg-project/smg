@@ -82,9 +82,8 @@ pub struct LateInteractionParams {
 /// included, and so does this struct; a shorter array still decodes.
 #[derive(Debug, Clone, PartialEq, Default, Serialize_tuple, Deserialize_tuple)]
 pub struct PoolingParams {
-    /// Apply the pooler's activation (L2 normalization for `embed`). The
-    /// engine's heads treat `None` as off; vLLM's frontend resolves it to the
-    /// pooler config's value, else `true`, before the engine sees it.
+    /// Apply the pooler's activation (L2 normalization for `embed`). The engine's heads treat
+    /// `None` as off; vLLM's frontend resolves it to the pooler config's value, else `true`.
     #[serde(default)]
     pub use_activation: Option<bool>,
     /// Matryoshka truncation of the embedding.
@@ -108,11 +107,10 @@ pub struct PoolingParams {
     pub output_kind: RequestOutputKind,
 }
 
-/// The model's pooler config fields vLLM's frontend merges into a pooling
-/// request's unset parameters (`PoolingParams._merge_default_parameters`):
-/// `use_activation` and the Matryoshka `dimensions`, from `--pooler-config`
-/// or the model's own pooling config (a sentence-transformers model without
-/// a `Normalize` module turns the activation off).
+/// The model's pooler config fields vLLM's frontend merges into a pooling request's unset
+/// parameters (`PoolingParams._merge_default_parameters`): `use_activation` and the Matryoshka
+/// `dimensions`, from `--pooler-config` or the model's own pooling config (a
+/// sentence-transformers model without a `Normalize` module turns the activation off).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PoolerDefaults {
     pub use_activation: Option<bool>,
@@ -120,11 +118,10 @@ pub struct PoolerDefaults {
 }
 
 impl PoolingParams {
-    /// What vLLM's frontend hands the engine for `PoolingParams(task="embed")`
-    /// on a model with these pooler defaults: they fill the unset
-    /// `use_activation` and `dimensions` (`_merge_default_parameters`), then
-    /// an activation still unset defaults to on (`_set_default_parameters`);
-    /// prefix-cache reads stay enabled for sequence pooling.
+    /// What vLLM's frontend hands the engine for `PoolingParams(task="embed")` on a model with
+    /// these pooler defaults: they fill the unset `use_activation` and `dimensions`
+    /// (`_merge_default_parameters`), then an activation still unset defaults to on
+    /// (`_set_default_parameters`); prefix-cache reads stay enabled for sequence pooling.
     pub fn embed_for(pooler: PoolerDefaults) -> Self {
         Self {
             use_activation: pooler.use_activation.or(Some(true)),
@@ -136,21 +133,19 @@ impl PoolingParams {
     }
 
     /// What vLLM's frontend hands the engine for an embedding request:
-    /// `PoolingParams(task="embed")` after `InputProcessor._validate_params`
-    /// ran `verify(model_config)` on it, which turns the activation on
-    /// (`_set_default_parameters`) and prefix-cache reads on
-    /// (`_merge_default_parameters`). A pooler config overriding
+    /// `PoolingParams(task="embed")` after `InputProcessor._validate_params` ran
+    /// `verify(model_config)`, which turns the activation (`_set_default_parameters`) and
+    /// prefix-cache reads (`_merge_default_parameters`) on. A pooler config overriding
     /// `use_activation` or `dimensions` is the caller's to apply on top.
     pub fn embed() -> Self {
         Self::embed_for(PoolerDefaults::default())
     }
 }
 
-/// The pooled tensor a finished pooling request carries in `pooling_output`,
-/// as it came off the wire: dtype and shape as the engine wrote them, with an
-/// aux-frame payload already resolved to its bytes (shared with that frame,
-/// not copied) and an inline payload in bytes of its own, so the tensor never
-/// pins the step's primary frame.
+/// The pooled tensor a finished pooling request carries in `pooling_output`, as it came off the
+/// wire: dtype and shape as the engine wrote them. An aux-frame payload is resolved to its
+/// bytes (shared with that frame, not copied); an inline payload is held in bytes of its own,
+/// so the tensor never pins the step's primary frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PoolingOutput {
     tensor: WireTensor,
@@ -162,10 +157,9 @@ impl PoolingOutput {
         Self { tensor }
     }
 
-    /// Resolve a wire tensor against the message's aux `frames`. An inline
-    /// payload decoded as a slice of the primary frame (`frames[0]`) is
-    /// copied out: the frame holds every output of the step, and a pooled
-    /// tensor outlives its decode.
+    /// Resolve a wire tensor against the message's aux `frames`. An inline payload decoded as a
+    /// slice of the primary frame (`frames[0]`) is copied out: that frame holds every output of
+    /// the step, and a pooled tensor outlives its decode.
     pub(crate) fn resolve(tensor: WireTensor, frames: &[Bytes]) -> Result<Self> {
         let WireTensor { dtype, shape, data } = tensor;
         let bytes = match data {
@@ -197,14 +191,14 @@ impl PoolingOutput {
         &self.tensor
     }
 
-    /// The values as `f32`, in row-major order with the shape. Any floating
-    /// dtype decodes; an integer dtype is an error.
+    /// The values as `f32`, in row-major order with the shape. Any floating dtype decodes; an
+    /// integer dtype is an error.
     pub fn decode_f32(&self) -> Result<DecodedFloatTensor> {
         decode_tensor_f32(self.tensor.clone(), "pooling_output", &[])
     }
 
-    /// The embedding vector of a rank-1 tensor, as `f32`. Any other rank is
-    /// an error: an `embed` pooler yields one vector per request.
+    /// The embedding vector of a rank-1 tensor, as `f32`. Any other rank is an error: an `embed`
+    /// pooler yields one vector per request.
     pub fn to_vector(&self) -> Result<Vec<f32>> {
         let decoded = self.decode_f32()?;
         if decoded.shape.len() != 1 {
@@ -224,9 +218,8 @@ mod tests {
     use super::*;
     use crate::codec::{decode_msgpack, decode_value, encode_msgpack, hex};
 
-    /// `msgspec.msgpack.encode(PoolingParams(task="embed", use_activation=True,
-    /// skip_reading_prefix_cache=False))` on vLLM 0.30.1rc1: the form the
-    /// frontend's `verify` leaves for an embedding request.
+    /// vLLM 0.30.1rc1 `msgspec.msgpack.encode(PoolingParams(task="embed", use_activation=True,
+    /// skip_reading_prefix_cache=False))`: the form the frontend's `verify` leaves.
     const VLLM_EMBED_PARAMS: &str = "9ac3c0c0c0a5656d626564c2c2c0c002";
     /// `msgspec.msgpack.encode(PoolingParams(task="embed"))`: the raw form,
     /// every default still encoded.

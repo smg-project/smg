@@ -586,10 +586,10 @@ async fn an_engine_with_no_load_route_registers_plain_and_is_held_back_at_the_th
     let gauges = axum::routing::get(|| async { GAUGES });
     let base = serve_router(axum::Router::new().route("/metrics", gauges)).await;
     let settings = RegistrationSettings {
-        overload_defaults: OverloadThresholds {
+        overload_defaults: Some(OverloadThresholds {
             waiting_requests: Some(9),
             token_usage: None,
-        },
+        }),
         ..registration_settings()
     };
     let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
@@ -716,7 +716,10 @@ async fn the_vllm_rank_check_stops_on_revocation_during_connect_or_get_loads() {
         common_proto::KvEventBatch,
         connection::{
             backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard},
-            engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+            engine::{
+                AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream,
+                ZmqLink,
+            },
             http_client::WorkerHttpClientCache,
         },
         inference_pool::{
@@ -781,9 +784,7 @@ async fn the_vllm_rank_check_stops_on_revocation_during_connect_or_get_loads() {
             Err(tonic::Status::unimplemented("unused"))
         }
 
-        async fn subscribe_load_records(
-            &self,
-        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
             Err(tonic::Status::unimplemented("unused"))
         }
     }

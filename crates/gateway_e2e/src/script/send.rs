@@ -20,9 +20,9 @@ use super::{
 use crate::{bed::Bed, cell::SendStep, http};
 
 /// The model every mock worker serves.
-const MODEL: &str = "mock-model";
+pub(crate) const MODEL: &str = "mock-model";
 /// The header in which the gateway names the worker it sent a request to.
-const ROUTED_WORKER: &str = "x-smg-routed-worker-id";
+pub(crate) const ROUTED_WORKER: &str = "x-smg-routed-worker-id";
 /// One token of a prompt the harness writes: a mock HTTP worker counts one
 /// token for each word, and the word with its space is four bytes.
 const PROMPT_TOKEN: &str = "tok ";
@@ -57,7 +57,8 @@ pub(super) async fn run<'a>(
     };
     let sent = u64::from(send.count);
     if send.held {
-        let page = page_beside(open, client, bed).await?;
+        let via = send.via.as_ref().and_then(Option::as_deref);
+        let page = page_beside(open, client, bed, via).await?;
         *held = Some((held_so_far(&page), sent));
     }
     if send.open {

@@ -1,4 +1,17 @@
 apiVersion: smg.policy/v1
+view: { max_report_age_ms: 30000 }
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+  batch:
+    share: 1.0
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+    rate_limits:
+      - { by: admission, requests_per_minute: 1, mode: enforce }
 profiles:
   default:
     filter: [healthy, { has-capacity: { refuse_when_all_overloaded: true } }]
@@ -6,11 +19,6 @@ profiles:
   bare:
     filter: [healthy, has-capacity]
     pick: round-robin
-admissions:
-  batch:
-    share: 1.0
-    rate_limits:
-      - { by: admission, requests_per_minute: 1, mode: enforce }
 bindings:
   - match: { model: mock-model }
     profile: default
@@ -19,3 +27,4 @@ bindings:
     override: allowed
   - match: { model: "*" }
     profile: default
+    admission: worker_load

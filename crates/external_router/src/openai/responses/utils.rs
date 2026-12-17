@@ -1,5 +1,3 @@
-//! Response patching and transformation utilities for OpenAI responses
-
 use std::collections::HashSet;
 
 use openai_protocol::{
@@ -16,7 +14,6 @@ use crate::{
     json_utils::is_missing_or_empty, mcp_utils::collect_user_function_names, openai_bridge,
 };
 
-/// Insert a string value into a JSON object if the condition is met
 fn insert_if<F>(obj: &mut Map<String, Value>, key: &str, value: &str, condition: F)
 where
     F: FnOnce(&Map<String, Value>) -> bool,
@@ -26,16 +23,12 @@ where
     }
 }
 
-/// Patch response JSON with metadata from original request
-///
-/// The upstream response may be missing fields that were in the original request.
-/// This function ensures these fields are preserved in the final response:
-/// - `previous_response_id` - conversation threading
-/// - `instructions` - system instructions
-/// - `metadata` - user-provided metadata
-/// - `store` - whether to persist the response
-/// - `model` - model identifier
-/// - `safety_identifier` - user identifier for safety
+/// Upstreams may omit request fields. Fill missing, null or empty-string values for
+/// `previous_response_id`, `instructions`, `metadata` and `model` when available.
+/// Use the request's `store` (default `true`) even if the upstream disagrees.
+/// Copy `user` to `safety_identifier` only if that key exists and is null.
+/// Use a flat `{"id": ...}` for both string and object conversation references.
+/// [`rewrite_streaming_block`] shares the `store`, `previous_response_id` and conversation rules.
 pub(super) fn patch_response_with_request_metadata(
     response_json: &mut Value,
     original_body: &ResponsesRequest,
@@ -45,21 +38,18 @@ pub(super) fn patch_response_with_request_metadata(
         return;
     };
 
-    // Set previous_response_id if missing/empty
     if let Some(prev_id) = original_previous_response_id {
         insert_if(obj, "previous_response_id", prev_id, |o| {
             is_missing_or_empty(o.get("previous_response_id"))
         });
     }
 
-    // Set instructions if missing/null
     if let Some(instructions) = &original_body.instructions {
         insert_if(obj, "instructions", instructions, |o| {
             is_missing_or_empty(o.get("instructions"))
         });
     }
 
-    // Set metadata if missing/null
     if is_missing_or_empty(obj.get("metadata")) {
         if let Some(metadata) = &original_body.metadata {
             let metadata_map: Map<String, Value> = metadata
@@ -70,18 +60,15 @@ pub(super) fn patch_response_with_request_metadata(
         }
     }
 
-    // Always set store
     obj.insert(
         "store".to_string(),
         Value::Bool(original_body.store.unwrap_or(true)),
     );
 
-    // Set model if missing/empty
     insert_if(obj, "model", &original_body.model, |o| {
         is_missing_or_empty(o.get("model"))
     });
 
-    // Set safety_identifier if null (but key exists)
     if let Some(user) = &original_body.user {
         if obj
             .get("safety_identifier")
@@ -91,9 +78,6 @@ pub(super) fn patch_response_with_request_metadata(
         }
     }
 
-    // Attach conversation id for client response. Unwrap via `as_id()` so we
-    // emit a flat `{ "id": "conv_..." }` object regardless of whether the
-    // original request used the string or object variant of `ConversationRef`.
     if let Some(conv_ref) = &original_body.conversation {
         obj.insert(
             "conversation".to_string(),
@@ -102,7 +86,6 @@ pub(super) fn patch_response_with_request_metadata(
     }
 }
 
-/// Rebuild SSE block with new data payload
 fn rebuild_sse_block(block: &str, new_payload: &str) -> String {
     let mut rebuilt_lines = Vec::new();
     let mut data_written = false;
@@ -125,7 +108,6 @@ fn rebuild_sse_block(block: &str, new_payload: &str) -> String {
     rebuilt_lines.join("\n")
 }
 
-/// Rewrite streaming SSE block to include metadata from original request
 pub(super) fn rewrite_streaming_block(
     block: &str,
     original_body: &ResponsesRequest,
@@ -156,14 +138,12 @@ pub(super) fn rewrite_streaming_block(
     let response_obj = parsed.get_mut("response").and_then(|v| v.as_object_mut())?;
     let mut changed = false;
 
-    // Update store value if different
     let desired_store = Value::Bool(original_body.store.unwrap_or(true));
     if response_obj.get("store") != Some(&desired_store) {
         response_obj.insert("store".to_string(), desired_store);
         changed = true;
     }
 
-    // Set previous_response_id if missing/empty
     if let Some(prev_id) = original_previous_response_id {
         if is_missing_or_empty(response_obj.get("previous_response_id")) {
             response_obj.insert("previous_response_id".to_string(), json!(prev_id));
@@ -171,9 +151,6 @@ pub(super) fn rewrite_streaming_block(
         }
     }
 
-    // Attach conversation id. Unwrap via `as_id()` so the SSE payload emits a
-    // flat `{ "id": "conv_..." }` even when the original request used the
-    // object form of `ConversationRef`.
     if let Some(conv_ref) = &original_body.conversation {
         response_obj.insert(
             "conversation".to_string(),
@@ -193,7 +170,6 @@ pub(super) fn rewrite_streaming_block(
     Some(rebuild_sse_block(trimmed, &new_payload))
 }
 
-/// Helper to insert an optional serializable field into a JSON map.
 pub(super) fn insert_optional_value<T: Serialize>(
     map: &mut Map<String, Value>,
     key: &str,
@@ -211,11 +187,7 @@ pub(super) fn insert_optional_value<T: Serialize>(
     }
 }
 
-/// Convert a single ResponseTool back to its original JSON representation.
-///
-/// Handles MCP tools (with server metadata), web_search, web_search_preview,
-/// file_search, and code_interpreter. Returns None for function tools and other
-/// types that don't need restoration.
+/// Try to restore the request's tool format. Top-level functions are handled separately.
 pub(super) fn response_tool_to_value(tool: &ResponseTool) -> Option<Value> {
     match tool {
         ResponseTool::Mcp(mcp) => {
@@ -229,14 +201,9 @@ pub(super) fn response_tool_to_value(tool: &ResponseTool) -> Option<Value> {
                 mcp.server_description.as_ref(),
             );
             insert_optional_value(&mut m, "require_approval", mcp.require_approval.as_ref());
-            // T11: `allowed_tools` is now an untagged union (`List(Vec<String>)`
-            // or `Filter { read_only?, tool_names? }`). Delegate to serde so both
-            // wire shapes serialize identically to the input payload.
+            // Preserve both list and filter forms of `allowed_tools` on the wire.
             insert_optional_value(&mut m, "allowed_tools", mcp.allowed_tools.as_ref());
-            // T11: surface the new `connector_id` and `defer_loading` fields so
-            // the echoed tools[] payload round-trips losslessly for clients that
-            // rely on connector-based MCP setups (server_url XOR connector_id)
-            // or the deferred-loading hint.
+            // Clients may use `connector_id` instead of `server_url` or rely on deferred loading.
             insert_optional_value(&mut m, "connector_id", mcp.connector_id.as_ref());
             insert_optional_value(&mut m, "defer_loading", mcp.defer_loading.as_ref());
             insert_optional_value(&mut m, "allowed_callers", mcp.allowed_callers.as_ref());
@@ -252,25 +219,21 @@ pub(super) fn response_tool_to_value(tool: &ResponseTool) -> Option<Value> {
             serde_json::to_value(tool).ok()
         }
         ResponseTool::Custom(_) => serde_json::to_value(tool).ok(),
-        // Namespace groups Function/Custom elements; serialize through serde so
-        // the full {type, name, description, tools} payload round-trips back
-        // to the client unchanged (T9).
+        // Echo the whole namespace, including its description and nested tools.
         ResponseTool::Namespace(_) => serde_json::to_value(tool).ok(),
         ResponseTool::Shell(_) => serde_json::to_value(tool).ok(),
         ResponseTool::ApplyPatch(_) => serde_json::to_value(tool).ok(),
         ResponseTool::Function(_) => None,
-        // T5 schema-only: forced-cascade arm, no behavior.
+        // Echo `LocalShell` for schema compatibility only.
         ResponseTool::LocalShell => serde_json::to_value(tool).ok(),
         ResponseTool::ToolSearch(_) => serde_json::to_value(tool).ok(),
         ResponseTool::ProgrammaticToolCalling => serde_json::to_value(tool).ok(),
     }
 }
 
-/// Restore original tools (MCP and builtin) in response for client.
-///
-/// The model receives function tools, but the response should mirror the original
-/// request's tool format (MCP tools with server_url, builtin tools like web_search_preview).
-/// Also scrubs any internal-MCP artifacts that leaked into the upstream payload.
+/// The model sees function tools. Restore the client's tool formats after filtering
+/// internal MCP tools and output items. For function-only requests, skip rebuilding
+/// `tools` and `tool_choice`.
 pub(super) fn restore_original_tools(
     resp: &mut Value,
     original_body: &ResponsesRequest,
@@ -292,7 +255,6 @@ fn restore_client_tool_view(
         return;
     };
 
-    // Pure function-tool requests: keep upstream tools/tool_choice payload as-is.
     if original_tools
         .iter()
         .all(|tool| matches!(tool, ResponseTool::Function(_)))
