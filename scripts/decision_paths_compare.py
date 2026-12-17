@@ -48,6 +48,8 @@ METRICS = {
     "alloc-bytes": "alloc_bytes_beside_classic",
 }
 JEMALLOC_ZERO_EPS, ALLOC_BYTES_ZERO_EPS = 0.005, 0.05
+ZERO_FLOORS = {"jemalloc": JEMALLOC_ZERO_EPS, "alloc-bytes": ALLOC_BYTES_ZERO_EPS}
+RATIO_EQ_REL_TOL = 1e-12
 
 
 @dataclass(frozen=True)
@@ -173,12 +175,21 @@ def per_decision(counter: str, short_n: int, long_n: int, short_v: float, long_v
             or delta <= -ALLOC_BYTES_ZERO_EPS
         ):
             raise RuntimeError(f"invalid alloc-bytes delta ({delta:.2f} B/decision)")
-        return 0.0 if delta < ALLOC_BYTES_ZERO_EPS else delta
+        return max(0.0, delta)
     if counter == "jemalloc":
         if short_v < 0.0 or long_v < 0.0 or not math.isfinite(delta) or delta <= -JEMALLOC_ZERO_EPS:
             raise RuntimeError(f"negative jemalloc delta ({delta:.4f} calls/decision)")
-        return 0.0 if delta < JEMALLOC_ZERO_EPS else delta
+        return max(0.0, delta)
     raise ValueError(f"unknown counter {counter!r}")
+
+
+def apply_noise_floor(
+    counter: str, side_a: list[float], side_b: list[float]
+) -> tuple[list[float], list[float]]:
+    floor = ZERO_FLOORS.get(counter, 0.0)
+    if floor > 0.0 and side_a and side_b and max(max(side_a), max(side_b)) < floor:
+        return [0.0] * len(side_a), [0.0] * len(side_b)
+    return list(side_a), list(side_b)
 
 
 def _counter_prefix(counter: str, count_file: Path | None) -> list[str]:
@@ -238,8 +249,16 @@ def build_decision_paths(repo: Path = REPO) -> Path:
         "cargo bench -p smg --features test-util,jemalloc-stats --bench decision_paths "
         "--no-run --message-format=json-render-diagnostics"
     ).split()
-    with contextlib.chdir(repo):
-        code, messages = bench_gate.run_cargo(list(cmd))
+    prev = os.environ.get("CARGO_INCREMENTAL")
+    os.environ["CARGO_INCREMENTAL"] = "0"
+    try:
+        with contextlib.chdir(repo):
+            code, messages = bench_gate.run_cargo(list(cmd))
+    finally:
+        if prev is None:
+            os.environ.pop("CARGO_INCREMENTAL", None)
+        else:
+            os.environ["CARGO_INCREMENTAL"] = prev
     if code != 0:
         raise RuntimeError(f"cargo bench build exited with {code}")
     return Path(bench_gate.select_bench_executable(messages, "decision_paths"))
@@ -268,13 +287,16 @@ def run_once(
     ) as proc:
         try:
             stdout, stderr = proc.communicate(timeout=cfg.timeout)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
+        except BaseException as err:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
-            raise RuntimeError(
-                f"{cell.cell_id} ({path}, n={decisions}) timed out ({cfg.timeout:g} s)"
-            ) from None
+            if isinstance(err, subprocess.TimeoutExpired):
+                raise RuntimeError(
+                    f"{cell.cell_id} ({path}, n={decisions}) timed out ({cfg.timeout:g} s)"
+                ) from None
+            raise
         returncode = proc.returncode
     out_p, err_p = log_stem.with_suffix(".stdout"), log_stem.with_suffix(".stderr")
     out_p.write_text(stdout)
@@ -347,10 +369,19 @@ def verdict_of(row: CellResult, max_ratio: float | None) -> str:
         raise ValueError(f"{row.cell_id}: non-finite reading")
     if math.isinf(row.ratio):
         return "fail"
-    if row.ratio <= max_ratio:
+    if row.ratio <= max_ratio or math.isclose(
+        row.ratio, max_ratio, rel_tol=RATIO_EQ_REL_TOL, abs_tol=0.0
+    ):
         return "pass"
-    separated = min(row.side_b) > max_ratio * max(row.side_a)
-    beyond = (row.ratio - max_ratio) / max_ratio > row.spread
+    bar_a = max_ratio * max(row.side_a)
+    min_b = min(row.side_b)
+    separated = min_b > bar_a and not math.isclose(
+        min_b, bar_a, rel_tol=RATIO_EQ_REL_TOL, abs_tol=0.0
+    )
+    excess = (row.ratio - max_ratio) / max_ratio
+    beyond = excess > row.spread and not math.isclose(
+        excess, row.spread, rel_tol=RATIO_EQ_REL_TOL, abs_tol=0.0
+    )
     return "fail" if (separated or beyond) else "suspect"
 
 
@@ -502,10 +533,11 @@ def main(argv: list[str]) -> int:
                 sides[idx].append(per_decision(counter, short_n, long_n, sv, lv))
                 if "ns_per_decision" in w:
                     ns_ctx[idx].append(float(w["ns_per_decision"]))
-            cm, em = statistics.median(sides[0]), statistics.median(sides[1])
+            side_a, side_b = apply_noise_floor(counter, sides[0], sides[1])
+            cm, em = statistics.median(side_a), statistics.median(side_b)
             ctx = {f"{left_label}_ns": ns_ctx[0], f"{right_label}_ns": ns_ctx[1]}
-            r, s = ratio_of(cm, em), spread_of(sides[0], sides[1])
-            row = CellResult(cell.cell_id, sides[0], sides[1], cm, em, r, s, ctx)
+            r, s = ratio_of(cm, em), spread_of(side_a, side_b)
+            row = CellResult(cell.cell_id, side_a, side_b, cm, em, r, s, ctx)
             rows.append(row)
             entry = {
                 "cell_id": row.cell_id,
@@ -533,5 +565,10 @@ def main(argv: list[str]) -> int:
         return 2
 
 
+def _handle_sigterm(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     sys.exit(main(sys.argv[1:]))
