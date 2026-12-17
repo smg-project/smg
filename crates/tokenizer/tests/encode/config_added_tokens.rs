@@ -307,9 +307,8 @@ fn an_entry_without_text_takes_no_id() {
 fn an_entry_that_does_not_read_is_left_out_and_the_rest_load() {
     let well_formed = || config(&[(2, "<|im_start|>"), (3, "<|audio_start|>")]);
 
-    // A key that is not an id: tokenizer.json holds the model's tokens, so the file loads as
-    // tokenizer.json alone reads it; the entry is left out and its well-placed neighbour loads
-    // on its id.
+    // A key that is not an id: tokenizer.json holds the model's tokens, so the load is not refused;
+    // the entry is left out and its well-placed neighbour loads on its id.
     let dir = TempDir::new().expect("a temp dir");
     let mut config = well_formed();
     config["added_tokens_decoder"]["notanumber"] = json!({"content": "<x>", "special": true});

@@ -53,7 +53,8 @@ async fn a_discovered_template_that_cannot_be_loaded_leaves_a_released_tiktoken_
 }
 
 /// A released load of a tiktoken checkpoint outside the Kimi K2 family splits by the cl100k
-/// pattern and reads no `pretokenize_regex` key, so a refused pattern fails no load.
+/// pattern and reads no `pretokenize_regex` key, so a refused pattern fails no load. Remote code
+/// reads it.
 #[tokio::test]
 async fn a_split_pattern_key_of_a_tiktoken_configuration_is_not_read_by_a_released_load() {
     let dir = tiktoken_dir(r#"{"pretokenize_regex": "("}"#);
@@ -148,7 +149,8 @@ fn a_tokenizer_json_loads_by_its_file_entries_beside_a_template_file_that_does_n
 }
 
 /// A tiktoken file named by its path loads as released by the file entry and by a gateway
-/// without remote code, despite a split pattern key or an unloadable template beside it.
+/// without remote code, despite a split pattern key or an unloadable template beside it. Remote
+/// code reads both.
 #[tokio::test]
 async fn a_tiktoken_file_named_by_its_path_loads_as_released_without_remote_code() {
     let dir = tiktoken_dir(r#"{"pretokenize_regex": "("}"#);

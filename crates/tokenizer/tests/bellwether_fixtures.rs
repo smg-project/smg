@@ -243,8 +243,11 @@ fn counting_entry<'a>(known: &BTreeMap<&'a str, &'a str>, id: &str, set: &str) -
     covering.next().is_none().then_some(first)
 }
 
-/// - a prefix, the part before its trailing `*` (`<slug>/render/*` for a model's whole render side,
-///   `<slug>/render/mgsm-th-*` for one set), for a cause covering a model or a family of sets;
+/// A [`KNOWN_DIFFERENCES`] entry: an id (`<slug>/<kind>/<name>`) for one case; a prefix ending in
+/// `*` (`<slug>/render/*`, `<slug>/render/mgsm-th-*`) for a cause covering a model or a family of
+/// sets; a set by its file (`<slug>/<kind>/<set>.jsonl`) for a benchmark set whole, whose case ids
+/// need not begin with its name; a suffix starting with `*` (`*/render/no-generation-prompt`) for
+/// one hand-written case on every model.
 #[derive(Clone, Copy)]
 enum Listed<'e> {
     Id(&'e str),
@@ -771,8 +774,8 @@ impl Report {
     /// a prefix of set names, and the hand-written set for an id of a hand-written case's shape. A
     /// benchmark case is `<set>-<n>`, a hand-written case a name, so an id no read set prefixes is
     /// hand-written unless it ends in `-<n>`: an id of a case of a benchmark set the tree omits
-    /// (the sample is one set in N, picked by id) is left alone, while an id of a hand-written
-    /// case the tree no longer has (renamed, dropped, a typo) is read as gone.
+    /// (`bellwether unpack --sample-sets` keeps one set in N, picked by id) is left alone, while an
+    /// id of a hand-written case the tree no longer has (renamed, dropped, a typo) is read as gone.
     fn holds(&self, listed: Listed<'_>) -> bool {
         let entry = match listed {
             Listed::Suffix(_) => return !self.loaded_dirs.is_empty(),
@@ -2788,8 +2791,8 @@ fn a_download_whose_body_breaks_four_times_running_lands_on_the_fifth_try() {
     println!("a body cut four times running: 5 requests, the file landed after {elapsed:?}");
 }
 
-/// `answered` decides fail or skip: a body the hub cut on every try is an answered error; a hub
-/// that never answers is not; a connect failing after answered tries keeps `fetch`'s first one.
+/// `answered` decides fail or skip: a body the hub cut on every try is answered, no answer is not,
+/// and a failed connect after an answered try is no skip: `fetch` keeps the first answered error.
 #[test]
 fn a_broken_body_reads_as_answered_and_no_answer_does_not() {
     const TRIES: usize = TRANSPORT_ERROR_RETRIES as usize + 1;
