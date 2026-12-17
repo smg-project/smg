@@ -1065,7 +1065,7 @@ where
     )]
     fn from_request(
         mut req: Request,
-        state: &S,
+        _state: &S,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
         async move {
             // A body under `gzip` alone is decoded as it is read below, see
@@ -1092,9 +1092,7 @@ where
             // as axum's extractor does, which decides what it accepts and how
             // it refuses.
             let data = if has_plain_json_content_type(&req) {
-                let bytes = Bytes::from_request(req, state)
-                    .await
-                    .map_err(|err| json_rejection(JsonRejection::from(err)))?;
+                let bytes = read_body_bytes(req).await.map_err(json_rejection)?;
                 // A body long enough to hold this thread for milliseconds is
                 // read on the blocking pool; every other one here, as before.
                 if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
@@ -1107,9 +1105,7 @@ where
                 Box::pin(json_type_taken(req.headers().get(CONTENT_TYPE).cloned()))
                     .await
                     .map_err(json_rejection)?;
-                let bytes = Bytes::from_request(req, state)
-                    .await
-                    .map_err(|err| json_rejection(JsonRejection::from(err)))?;
+                let bytes = read_body_bytes(req).await.map_err(json_rejection)?;
                 // From the same bound on the blocking pool, as above.
                 if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
                     return read_on_pool(bytes, stock::<T>).await;
@@ -1119,6 +1115,96 @@ where
             checked(data)
         }
     }
+}
+
+/// A one-shot body that immediately fails with its carried error, so the
+/// cold error path of [`read_body_bytes`] delegates rejection classification
+/// (`LengthLimitError`, `BrokenGzip`, `UnknownBodyError`) to axum's own
+/// `Bytes` extractor without duplicating `axum-core`'s private downcasting.
+#[cfg(feature = "axum")]
+struct FailedBody(Option<BoxError>);
+
+#[cfg(feature = "axum")]
+impl http_body::Body for FailedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(self.0.take().map(Err))
+    }
+}
+
+/// Turns a body polling error into the exact [`JsonRejection`] produced by
+/// `Bytes::from_request`, boxed out of the hot future at the call site.
+#[cfg(feature = "axum")]
+#[cold]
+async fn body_error_rejection(err: axum::Error) -> Result<Bytes, JsonRejection> {
+    let mut failed = Request::new(Body::new(FailedBody(Some(err.into_inner()))));
+    axum::extract::DefaultBodyLimit::disable().apply(&mut failed);
+    Bytes::from_request(failed, &())
+        .await
+        .map_err(JsonRejection::from)
+}
+
+/// Reads a request's limited body into one [`Bytes`] without allocating a
+/// frame queue on the common empty or single-frame body.
+///
+/// `Bytes::from_request` (`axum-core` 0.5.6) buffers through
+/// `http_body_util::BodyExt::collect`, whose `BufList` allocates a 128-byte
+/// `VecDeque<Bytes>` on the first data frame even when the body arrives in
+/// one frame and `.to_bytes()` immediately pops it. Polling frames directly
+/// returns 0- and 1-frame bodies with zero extra allocations and coalesces
+/// multi-frame bodies into one exact-sized [`bytes::BytesMut`].
+#[cfg(feature = "axum")]
+async fn read_body_bytes(req: Request) -> Result<Bytes, JsonRejection> {
+    let mut body = axum::RequestExt::into_limited_body(req);
+    let mut first: Option<Bytes> = None;
+    let mut rest: Vec<Bytes> = Vec::new();
+    let mut total: usize = 0;
+
+    let read = std::future::poll_fn(|cx| loop {
+        match std::task::ready!(http_body::Body::poll_frame(
+            std::pin::Pin::new(&mut body),
+            cx
+        )) {
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    total = total.saturating_add(data.len());
+                    if first.is_none() {
+                        first = Some(data);
+                    } else {
+                        rest.push(data);
+                    }
+                }
+            }
+            Some(Err(err)) => return std::task::Poll::Ready(Err(err)),
+            None => return std::task::Poll::Ready(Ok(())),
+        }
+    })
+    .await;
+
+    if let Err(err) = read {
+        return Box::pin(body_error_rejection(err)).await;
+    }
+
+    if rest.is_empty() {
+        return Ok(first.unwrap_or_default());
+    }
+
+    let mut buf = bytes::BytesMut::with_capacity(total);
+    if let Some(chunk) = first {
+        buf.extend_from_slice(&chunk);
+    }
+    for chunk in rest {
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.freeze())
 }
 
 /// The least body, in bytes, that is parsed on the blocking pool.
@@ -3606,6 +3692,264 @@ mod tests {
             assert_eq!(json["error"]["param"], param, "{body}: {json}");
             assert_eq!(json["error"]["message"], sentence, "{body}: {json}");
         }
+    }
+
+    /// A scripted frame body yielding data frames, trailer frames, pending
+    /// polls, or an error in exact order.
+    enum ScriptedStep {
+        Pending,
+        Data(Bytes),
+        Trailers(axum::http::HeaderMap),
+        Error(std::io::Error),
+    }
+
+    struct ScriptedBody(std::collections::VecDeque<ScriptedStep>);
+
+    impl http_body::Body for ScriptedBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            match self.0.pop_front() {
+                Some(ScriptedStep::Pending) => {
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+                Some(ScriptedStep::Data(data)) => {
+                    std::task::Poll::Ready(Some(Ok(http_body::Frame::data(data))))
+                }
+                Some(ScriptedStep::Trailers(headers)) => {
+                    std::task::Poll::Ready(Some(Ok(http_body::Frame::trailers(headers))))
+                }
+                Some(ScriptedStep::Error(err)) => std::task::Poll::Ready(Some(Err(err))),
+                None => std::task::Poll::Ready(None),
+            }
+        }
+    }
+
+    async fn rejection_status_and_body(response: Response) -> (StatusCode, Bytes) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    /// Empty bodies and bodies that emit only zero-length data frames read as
+    /// empty `Bytes` and refuse through `ValidatedJson` with the same 400.
+    #[tokio::test]
+    async fn read_body_bytes_reads_empty_and_zero_length_frame_bodies() {
+        let empty = read_body_bytes(Request::new(Body::empty())).await;
+        assert_eq!(empty.ok(), Some(Bytes::new()));
+
+        let zeros = ScriptedBody(
+            [
+                ScriptedStep::Data(Bytes::new()),
+                ScriptedStep::Pending,
+                ScriptedStep::Data(Bytes::new()),
+            ]
+            .into(),
+        );
+        let read = read_body_bytes(Request::new(Body::new(zeros))).await;
+        assert_eq!(read.ok(), Some(Bytes::new()));
+
+        let req = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .unwrap_or_default();
+        let Err(refused) = ValidatedJson::<TestRequest>::from_request(req, &()).await else {
+            panic!("an empty body is not valid JSON");
+        };
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A single non-empty frame (even surrounded by empty frames) is returned
+    /// without copying, and both content-type branches of `ValidatedJson` read it.
+    #[tokio::test]
+    async fn read_body_bytes_returns_single_frame_body_without_copying() {
+        let payload = Bytes::from_static(br#"{"value":0.5,"name":"single"}"#);
+        let expected_ptr = payload.as_ptr();
+        let body = ScriptedBody(
+            [
+                ScriptedStep::Data(Bytes::new()),
+                ScriptedStep::Data(payload.clone()),
+                ScriptedStep::Data(Bytes::new()),
+            ]
+            .into(),
+        );
+        let Ok(read) = read_body_bytes(Request::new(Body::new(body))).await else {
+            panic!("single-frame body reads");
+        };
+        assert_eq!(read, payload);
+        assert_eq!(
+            read.as_ptr(),
+            expected_ptr,
+            "single-frame body returns the original buffer without copying"
+        );
+
+        for content_type in ["application/json", "application/json; charset=utf-8"] {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, content_type)
+                .body(Body::from(payload.clone()))
+                .unwrap_or_default();
+            let Ok(ValidatedJson(parsed)) =
+                ValidatedJson::<TestRequest>::from_request(req, &()).await
+            else {
+                panic!("single-frame request parses under {content_type}");
+            };
+            assert_eq!(parsed.name, "single");
+        }
+    }
+
+    /// A body arriving across multiple frames and pending polls is coalesced in
+    /// order into one contiguous buffer and parsed by `ValidatedJson`.
+    #[tokio::test]
+    async fn read_body_bytes_coalesces_multi_frame_body_across_pending_polls() {
+        let make_body = || {
+            Body::new(ScriptedBody(
+                [
+                    ScriptedStep::Data(Bytes::from_static(br#"{"val"#)),
+                    ScriptedStep::Pending,
+                    ScriptedStep::Data(Bytes::new()),
+                    ScriptedStep::Data(Bytes::from_static(br#"ue":0.25,"#)),
+                    ScriptedStep::Pending,
+                    ScriptedStep::Data(Bytes::from_static(br#""name":"multi"}"#)),
+                ]
+                .into(),
+            ))
+        };
+
+        let Ok(read) = read_body_bytes(Request::new(make_body())).await else {
+            panic!("multi-frame body reads");
+        };
+        assert_eq!(read.as_ref(), br#"{"value":0.25,"name":"multi"}"#);
+
+        let req = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(make_body())
+            .unwrap_or_default();
+        let Ok(ValidatedJson(parsed)) = ValidatedJson::<TestRequest>::from_request(req, &()).await
+        else {
+            panic!("multi-frame request parses");
+        };
+        assert_eq!(parsed.name, "multi");
+    }
+
+    /// Interleaved and trailing trailer frames are skipped without dropping
+    /// subsequent data frames; a trailer-only body reads as empty.
+    #[tokio::test]
+    async fn read_body_bytes_ignores_interleaved_and_trailing_trailer_frames() {
+        let mut trailers = axum::http::HeaderMap::new();
+        trailers.insert("x-checksum", HeaderValue::from_static("ok"));
+
+        let body = ScriptedBody(
+            [
+                ScriptedStep::Data(Bytes::from_static(br#"{"value":0.5,"#)),
+                ScriptedStep::Trailers(trailers.clone()),
+                ScriptedStep::Data(Bytes::from_static(br#""name":"trailers"}"#)),
+                ScriptedStep::Trailers(trailers.clone()),
+            ]
+            .into(),
+        );
+        let req = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::new(body))
+            .unwrap_or_default();
+        let Ok(ValidatedJson(parsed)) = ValidatedJson::<TestRequest>::from_request(req, &()).await
+        else {
+            panic!("trailer-interleaved body parses");
+        };
+        assert_eq!(parsed.name, "trailers");
+
+        let trailer_only = ScriptedBody([ScriptedStep::Trailers(trailers)].into());
+        let read = read_body_bytes(Request::new(Body::new(trailer_only))).await;
+        assert_eq!(read.ok(), Some(Bytes::new()));
+    }
+
+    /// A body that crosses `DefaultBodyLimit` produces the exact 413 response
+    /// produced by axum's `Bytes::from_request` on both single- and multi-frame
+    /// inputs.
+    #[tokio::test]
+    async fn read_body_bytes_over_limit_matches_bytes_from_request_413() {
+        let make_over_limit = |multi: bool| {
+            let body = if multi {
+                Body::new(ScriptedBody(
+                    [
+                        ScriptedStep::Data(Bytes::from_static(b"123456")),
+                        ScriptedStep::Data(Bytes::from_static(b"789012")),
+                    ]
+                    .into(),
+                ))
+            } else {
+                Body::from("123456789012")
+            };
+            let mut req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap_or_default();
+            axum::extract::DefaultBodyLimit::max(8).apply(&mut req);
+            req
+        };
+
+        for multi in [false, true] {
+            let Err(stock_err) = Bytes::from_request(make_over_limit(multi), &()).await else {
+                panic!("axum Bytes rejects over-limit body");
+            };
+            let expected = rejection_status_and_body(json_rejection(stock_err.into())).await;
+
+            let Err(refused) =
+                ValidatedJson::<TestRequest>::from_request(make_over_limit(multi), &()).await
+            else {
+                panic!("ValidatedJson rejects over-limit body");
+            };
+            let actual = rejection_status_and_body(refused).await;
+            assert_eq!(actual.0, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    /// A mid-stream body error produces the exact 400 rejection response
+    /// produced by axum's `Bytes::from_request`.
+    #[tokio::test]
+    async fn read_body_bytes_stream_error_matches_bytes_from_request_rejection() {
+        let make_failing = || {
+            let body = ScriptedBody(
+                [
+                    ScriptedStep::Data(Bytes::from_static(br#"{"value":0.5,"#)),
+                    ScriptedStep::Error(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "connection reset",
+                    )),
+                ]
+                .into(),
+            );
+            Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::new(body))
+                .unwrap_or_default()
+        };
+
+        let Err(stock_err) = Bytes::from_request(make_failing(), &()).await else {
+            panic!("axum Bytes rejects failing stream");
+        };
+        let expected = rejection_status_and_body(json_rejection(stock_err.into())).await;
+
+        let Err(refused) = ValidatedJson::<TestRequest>::from_request(make_failing(), &()).await
+        else {
+            panic!("ValidatedJson rejects failing stream");
+        };
+        let actual = rejection_status_and_body(refused).await;
+        assert_eq!(actual.0, StatusCode::BAD_REQUEST);
+        assert_eq!(actual, expected);
     }
 }
 
