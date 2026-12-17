@@ -829,8 +829,9 @@ mod tests {
     #[test]
     fn past_the_node_cap_an_object_takes_any_pairs() {
         // Twenty-nine optional strings take 3,859 nodes once joined (each pair copied into the
-        // starts before it, with its separator and option), within the cap; thirty would take
-        // 4,127, past it, so the object writes any pairs instead.
+        // starts before it, with its separator and option), within the cap: the eighth pair
+        // stands in eight starts. Thirty would take 4,127, past it, so the object writes any pairs
+        // instead.
         let strings = |count: usize| {
             let mut properties = serde_json::Map::new();
             for i in 0..count {

@@ -22,6 +22,7 @@
 //! Where the tag's `string` attribute types the value (DSML, [`Typing::StringAttribute`]) the
 //! schema is not consulted: any number of parameters with any name. This is the shape the gateway
 //! hand-wrote for DeepSeek V4.1; a schema-driven spelling is a change of its own.
+//!
 //! [`shape`]: crate::shape
 
 use std::sync::Arc;

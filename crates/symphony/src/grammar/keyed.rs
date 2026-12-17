@@ -5,7 +5,7 @@
 //! - K2-Horizon: the same under `ifm|`-prefixed tags, with the block's newline before each call
 //!   and before its close;
 //! - LongCat: the same under `longcat_`-prefixed tags, with no block;
-//! - Hy4: every tag suffixed `:opensource`, the calls in a block;
+//! - Hy4: nowhere; every tag suffixed `:opensource`, the calls in a block;
 //! - Hy V3: K2-Horizon's newlines under the plain tags, with `<tool_sep>` after the name.
 //!
 //! GLM 4.7's and IQuest's compact spelling keeps the `glm_xml` style.

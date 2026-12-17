@@ -73,10 +73,10 @@ pub(super) fn calls(
 /// arguments the tool's schema accepts, `}` and the message's close (the terminal of the row from
 /// the turn's own state, where a message starts, to the wrapper state a closed message leaves the
 /// engine in).
-/// The tool's name before the marker and the messages before the call (a thought, the template's
-/// empty answer) are free text: the assembler takes the call's name from the object and drops the
-/// header as the template's framing. A thought is a message of its own, so the tag is the same
-/// whether or not the prompt left the model in one.
+/// The tool's name before the marker stays free text: the assembler takes the call's name from the
+/// object and drops the header as the template's framing. The messages before the call (a thought,
+/// the template's empty answer) are free text too, and a thought is a message of its own, so the
+/// tag is the same whether or not the prompt left the model in one.
 /// The tag is wider than the parser at one point, as the gateway's is: a marker outside a
 /// message's header (after an answer's text, or after a message's close with no opener between) is
 /// writable and reads as that message's text, so an output written there satisfies `at_least_one`
@@ -120,11 +120,12 @@ pub(super) struct NamedArguments<'a> {
 /// ends it. With a block (DeepSeek V3.1's `<｜tool▁call▁begin｜>NAME<｜tool▁sep｜>{…}<｜tool▁call▁end｜>`
 /// inside `<｜tool▁calls▁begin｜>` … `<｜tool▁calls▁end｜>`; V3's fenced call in the same block), the
 /// calls sit between the block's ways in and its close ([`calls::in_block`]), with what the
-/// template writes between two calls before every call after the first (V3's newline). Without one
-/// (Mistral's `[TOOL_CALLS]NAME[ARGS]{…}`), the opener triggers a tag per tool whose `end` is
-/// nothing, since the template writes no closing marker: the object the schema accepts ends the
-/// tag, and the next opener or the end of the turn follows. That opener is the terminal of the row
-/// from the turn's own state into the arguments state; `None` for a table without one.
+/// template writes between two calls before every call after the first (V3's newline). Without a
+/// close of its own (Mistral's `[TOOL_CALLS]NAME[ARGS]{…}`), the opener triggers a tag per tool
+/// whose `end` is nothing, since the template writes no closing marker: the object the schema
+/// accepts ends the tag, and the next opener or the end of the turn follows. That opener is the
+/// terminal of the row from the turn's own state into the arguments state; `None` for a table
+/// without one.
 pub(super) fn named_arguments_calls(
     format: &Format,
     syntax: NamedArguments<'_>,
