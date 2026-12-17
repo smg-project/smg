@@ -4136,23 +4136,48 @@ fn render_chat_template(
     }
 }
 
-fn estimate_json_text_bytes(value: &JsonValue) -> usize {
+#[cfg(test)]
+thread_local! {
+    static ESTIMATED_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn estimate_json_text_bytes(value: &JsonValue, remaining: &mut usize) {
+    if *remaining == 0 {
+        return;
+    }
+    #[cfg(test)]
+    ESTIMATED_NODES.with(|n| n.set(n.get() + 1));
     match value {
-        JsonValue::String(s) => s.len(),
-        JsonValue::Array(items) => items.iter().fold(0usize, |acc, v| {
-            acc.saturating_add(estimate_json_text_bytes(v))
-        }),
-        JsonValue::Object(map) => map.values().fold(0usize, |acc, v| {
-            acc.saturating_add(estimate_json_text_bytes(v))
-        }),
-        _ => 0,
+        JsonValue::String(s) => *remaining = remaining.saturating_sub(s.len()),
+        JsonValue::Array(items) => {
+            for v in items {
+                estimate_json_text_bytes(v, remaining);
+                if *remaining == 0 {
+                    return;
+                }
+            }
+        }
+        JsonValue::Object(map) => {
+            for v in map.values() {
+                estimate_json_text_bytes(v, remaining);
+                if *remaining == 0 {
+                    return;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
 fn estimate_messages_bytes(messages: &[JsonValue]) -> usize {
-    messages.iter().fold(0usize, |acc, m| {
-        acc.saturating_add(estimate_json_text_bytes(m))
-    })
+    let mut remaining = RENDERED_INPUT_CAP;
+    for m in messages {
+        estimate_json_text_bytes(m, &mut remaining);
+        if remaining == 0 {
+            break;
+        }
+    }
+    RENDERED_INPUT_CAP - remaining
 }
 
 /// Render `messages` through the template with the generation prompt the
@@ -4163,13 +4188,21 @@ fn render_messages<'a>(
     params: ChatTemplateParams,
     output_len: &RenderedLength,
 ) -> Result<(String, bool)> {
-    let mut input_bytes = 0usize;
+    let mut remaining = RENDERED_INPUT_CAP;
     let mut values = Vec::with_capacity(messages.size_hint().0);
     for m in messages {
-        input_bytes = input_bytes.saturating_add(estimate_json_text_bytes(m));
+        if remaining != 0 {
+            estimate_json_text_bytes(m, &mut remaining);
+        }
         values.push(json_to_value(m));
     }
-    render_values_sized(env, values, params, output_len, input_bytes)
+    render_values_sized(
+        env,
+        values,
+        params,
+        output_len,
+        RENDERED_INPUT_CAP - remaining,
+    )
 }
 
 /// Maximum key count stored inline in [`OwnedMap`] before falling back to a hashed map.

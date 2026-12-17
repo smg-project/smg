@@ -197,6 +197,42 @@ fn rendered_buffer_hint_bounds_tiny_large_and_overflow_inputs() {
     assert_eq!(state.output_len.hint(), RENDERED_LENGTH_CAP);
 }
 
+/// Input byte estimation caps at `RENDERED_INPUT_CAP` and stops nested and outer walks.
+#[test]
+fn estimate_messages_bytes_stops_walking_past_input_cap() {
+    let filler = "x".repeat(RENDERED_INPUT_CAP);
+    let mut tail_parts: Vec<JsonValue> = (0..128)
+        .map(|i| serde_json::json!({"type": "text", "text": format!("part-{i}")}))
+        .collect();
+    let mut parts = Vec::with_capacity(129);
+    parts.push(serde_json::json!({"type": "text", "text": filler}));
+    parts.append(&mut tail_parts);
+
+    // 1. Nested array/object walk stops as soon as the first part spends the budget.
+    ESTIMATED_NODES.with(|n| n.set(0));
+    let nested_msgs = [serde_json::json!({"role": "user", "content": parts})];
+    assert_eq!(estimate_messages_bytes(&nested_msgs), RENDERED_INPUT_CAP);
+    let nested_nodes = ESTIMATED_NODES.with(std::cell::Cell::get);
+    assert!(
+        nested_nodes <= 16,
+        "nested walk should stop at cap, visited {nested_nodes} nodes"
+    );
+
+    // 2. Outer message walk stops without visiting trailing messages.
+    let mut outer_msgs = Vec::with_capacity(101);
+    outer_msgs.push(serde_json::json!({"role": "user", "content": "y".repeat(RENDERED_INPUT_CAP)}));
+    for i in 0..100 {
+        outer_msgs.push(serde_json::json!({"role": "user", "content": format!("msg-{i}")}));
+    }
+    ESTIMATED_NODES.with(|n| n.set(0));
+    assert_eq!(estimate_messages_bytes(&outer_msgs), RENDERED_INPUT_CAP);
+    let outer_nodes = ESTIMATED_NODES.with(std::cell::Cell::get);
+    assert!(
+        outer_nodes <= 8,
+        "outer walk should stop at cap, visited {outer_nodes} nodes"
+    );
+}
+
 /// Nested content parts, tool calls, numbers, nulls, and >16-key maps match `from_serialize`.
 #[test]
 fn nested_owned_and_borrowed_values_match_from_serialize() {
