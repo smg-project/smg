@@ -1,10 +1,11 @@
-"""Every OpenAI ``reasoning.effort`` tier must be accepted on the Responses API.
+"""Every known ``reasoning.effort`` tier must be accepted on the Responses API.
 
 OpenAI defines seven tiers: ``none``, ``minimal``, ``low``, ``medium``,
 ``high``, ``xhigh`` and ``max``. The Responses request type used to know four
 of them, so ``none``, ``xhigh`` and ``max`` failed deserialization with a 422
 before any handler ran while the same values worked on Chat Completions
-(#2410). Harmony models clamp the outer tiers inward, so every tier must
+(#2410). DeepSeek's ``ultra``, its alias for ``max``, failed the same way
+(#12827). Harmony models clamp the outer tiers inward, so every tier must
 produce a normal response on gpt-oss.
 
 Usage:
@@ -20,8 +21,9 @@ import pytest
 
 logger = logging.getLogger(__name__)
 
-# OpenAI's tiers, lowest to highest. ``none`` is distinct from omitting the field.
-REASONING_EFFORT_TIERS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+# OpenAI's tiers, lowest to highest, then DeepSeek's ``ultra``. ``none`` is
+# distinct from omitting the field.
+REASONING_EFFORT_TIERS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 
 
 @pytest.mark.engine("sglang", "mock")

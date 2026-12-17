@@ -45,11 +45,15 @@ enum Registered {
     /// and whether the alias's own name names the vendor whose contract it
     /// resolves to (such an alias is read as its own name, the way a request
     /// naming it always was; an opaque alias, and one vendor's name for
-    /// another vendor's model, are read as the served model).
+    /// another vendor's model, are read as the served model). `contract` is
+    /// the profile the same name takes as a served model from its own
+    /// vendor-named aliases, kept for a worker that serves the name itself,
+    /// which the worker registry prefers to the alias.
     Alias {
         served: Arc<str>,
         profile: ProviderProfile,
         own_contract: bool,
+        contract: Option<ProviderProfile>,
     },
     /// A served model whose own name selects no vendor contract and which
     /// takes one from the vendor-named aliases it is served under: the
@@ -202,14 +206,14 @@ impl ProviderProfile {
     }
 
     /// Select the profile for a model under its own served name, as the
-    /// upstream that serves it reads it: the contract a served model takes
+    /// worker that serves it reads it: the contract a served model takes
     /// from its vendor-named aliases applies, a configured alias spelled the
     /// same does not. A request is forwarded under the served name once its
-    /// alias is resolved, and a name that a worker really serves, or that a
-    /// provider receives literally, is that model, not the configured alias
-    /// it shadows (`--model-alias gpt-5.4=deepseek-v4-pro` beside a worker
-    /// serving `gpt-5.4` leaves `gpt-5.4` OpenAI's). Otherwise the name
-    /// decides, as in [`Self::for_model`].
+    /// alias is resolved, and a name that a worker really serves is that
+    /// model, not the configured alias it shadows
+    /// (`--model-alias gpt-5.4=deepseek-v4-pro` beside a worker serving
+    /// `gpt-5.4` leaves `gpt-5.4` OpenAI's). Otherwise the name decides, as
+    /// in [`Self::for_model`].
     pub fn for_served_model(model: &str) -> Self {
         let registered = registry()
             .read()
@@ -217,9 +221,19 @@ impl ProviderProfile {
             .get(model)
             .and_then(|registered| match registered {
                 Registered::Contract { profile, .. } => Some(*profile),
-                Registered::Alias { .. } => None,
+                Registered::Alias { contract, .. } => *contract,
             });
         registered.unwrap_or_else(|| Self::from_model_segments(model))
+    }
+
+    /// Select the profile a model id's own name selects, consulting no
+    /// configured alias record: neither an alias spelled the same nor a
+    /// contract a served model takes from its aliases. For a provider that
+    /// receives the id literally, whose models the local aliases do not
+    /// describe (`--model-alias deepseek-v4-pro=gpt-5` names a local
+    /// deployment, not the provider's `gpt-5`).
+    pub fn for_model_name(model: &str) -> Self {
+        Self::from_model_segments(model)
     }
 
     /// Whether a model id selects the GLM-5.3-Flash Chat Completions
@@ -369,13 +383,27 @@ impl ProviderProfile {
                 }
             }
         }
-        // ... then every alias resolves to its served model's profile.
+        // ... then every alias resolves to its served model's profile,
+        // which is that model's contract where it has one, whatever order
+        // the aliases came in.
         for (alias, canonical) in &aliases {
             let profile = match map.get(*canonical) {
-                Some(Registered::Alias { profile, .. } | Registered::Contract { profile, .. }) => {
-                    *profile
-                }
+                Some(
+                    Registered::Contract { profile, .. }
+                    | Registered::Alias {
+                        contract: Some(profile),
+                        ..
+                    },
+                ) => *profile,
+                Some(Registered::Alias { profile, .. }) => *profile,
                 None => Self::from_model_segments(canonical),
+            };
+            // A name that is both a served model with a contract and an
+            // alias keeps the contract beside the alias.
+            let contract = match map.get(*alias) {
+                Some(Registered::Contract { profile, .. }) => Some(*profile),
+                Some(Registered::Alias { contract, .. }) => *contract,
+                None => None,
             };
             // The alias's own name carries the contract only when it names
             // the vendor the alias resolves to.
@@ -386,6 +414,7 @@ impl ProviderProfile {
                     served: Arc::from(*canonical),
                     profile,
                     own_contract: own.is_vendor_contract() && own == profile,
+                    contract,
                 },
             );
         }

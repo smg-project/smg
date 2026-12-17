@@ -13,6 +13,8 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   contract an opaque served model takes from its vendor-named aliases applies, a configured alias
   spelled the same does not. A router reads the upstream's profile by it once a request's alias is
   resolved, so a name a worker really serves is not read as the configured alias it shadows.
+- `ProviderProfile::for_model_name`, the profile a model id's own name selects, consulting no
+  configured alias record, for a provider that receives the id literally.
 
 ### Changed
 
@@ -228,6 +230,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Fixed
 
+- A served model whose name is also a configured alias keeps the contract its vendor-named aliases
+  give it, and an alias of it resolves to that contract whatever order the aliases are configured
+  in; the alias record had replaced the contract, and an alias read first took the other alias's
+  profile.
 - A function declared as a member of a Responses namespace is held to the two rules a top-level
   function is held to. `parameters` that are not a JSON object are refused (`400`, `error.code`
   `invalid_type`, `Invalid type for 'tools[0].tools[1].parameters': expected an object, but got a

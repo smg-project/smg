@@ -41,12 +41,13 @@ pub(in crate::openai) struct ResponsesRouterContext<'a> {
 
 /// Shape the outbound request for the provider that receives it: DeepSeek's
 /// effort aliases go out as the levels its server reads. The provider gets the
-/// model id literally (no provider router rewrites it), so the profile is that
-/// id's own ([`ProviderProfile::for_served_model`]): a configured local alias
-/// spelled the same is not followed, or `--model-alias gpt-5=deepseek-v4-pro`
-/// would send DeepSeek's levels to a provider serving `gpt-5`.
+/// model id literally (no provider router rewrites it), so the profile is the
+/// one that id's name selects ([`ProviderProfile::for_model_name`]): the local
+/// model aliases describe local deployments, not the provider's models, or
+/// `--model-alias gpt-5=deepseek-v4-pro` (or `deepseek-v4-pro=gpt-5`) would
+/// send DeepSeek's levels to a provider serving `gpt-5`.
 fn responses_for_upstream(request_body: &mut ResponsesRequest) {
-    ProviderProfile::for_served_model(&request_body.model)
+    ProviderProfile::for_model_name(&request_body.model)
         .normalize_responses_for_upstream(request_body);
 }
 

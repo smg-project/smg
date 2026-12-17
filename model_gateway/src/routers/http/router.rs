@@ -812,13 +812,8 @@ impl Router {
     /// dispatch paths converge on resolves the reservation once
     /// (`tenant_rate_limit::resolve`).
     ///
-    /// A plain fn around an async block, not an async fn: everything the
-    /// route reads from the request by reference (whether it streams, its
-    /// routing derivatives, the tenant's estimate) is read here, before the
-    /// request moves into the lease, and the block uses the lease in place.
-    /// An async fn re-binds its by-value argument and keeps that local once
-    /// it has been borrowed, two copies of the request in the task beside
-    /// the lease's; the block holds the lease alone.
+    /// A plain fn, as [`Self::route_resolved_typed_request`] is, for the
+    /// reason given there.
     ///
     /// `caller` is the request's caller, named apart from the tenant the
     /// route charges: a route that takes no reservation still holds one.
@@ -858,6 +853,14 @@ impl Router {
     /// by the model it reaches (`/v1/responses`) resolves first and hands the
     /// same answer to its shaping and its dispatch, so the two never read
     /// different models.
+    ///
+    /// A plain fn around an async block, not an async fn: everything the
+    /// route reads from the request by reference (whether it streams, its
+    /// routing derivatives, the tenant's estimate) is read here, before the
+    /// request moves into the lease, and the block uses the lease in place.
+    /// An async fn re-binds its by-value argument and keeps that local once
+    /// it has been borrowed, two copies of the request in the task beside
+    /// the lease's; the block holds the lease alone.
     #[expect(
         clippy::too_many_arguments,
         reason = "route_typed_request_of's arguments plus its one alias resolution"
@@ -11928,14 +11931,24 @@ mod tests {
     /// card declares, whatever vendor that alias suggests: the effort follows
     /// the model the request is forwarded to. A name a worker really serves
     /// keeps its own reading beside a configured alias that maps it to
-    /// DeepSeek, and another vendor's model keeps the effort as sent.
+    /// DeepSeek, and keeps the DeepSeek contract its vendor-named alias gives
+    /// it beside a configured alias that maps it elsewhere; another vendor's
+    /// model keeps the effort as sent.
     #[tokio::test]
     async fn route_responses_aliases_deepseek_effort_for_the_model_it_reaches() {
         const DEEPSEEK: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
         const OPAQUE: &str = "/models/effort-test/DeepSeek-V4-Pro-FP8";
         // Unique to this test: the profile alias table is process-wide.
         const SHADOWED: &str = "gpt-5.4-effort-test-shadowed";
-        ProviderProfile::register_model_aliases([(SHADOWED, DEEPSEEK)]);
+        // A served model that takes DeepSeek's contract from its vendor-named
+        // alias and is itself configured as an alias of another model.
+        const CHAINED: &str = "effort-test-prod";
+        const CHAINED_VENDOR_NAME: &str = "effort-test/deepseek-v4-pro";
+        ProviderProfile::register_model_aliases([
+            (SHADOWED, DEEPSEEK),
+            (CHAINED_VENDOR_NAME, CHAINED),
+            (CHAINED, "effort-test-backup"),
+        ]);
         let captured = Arc::new(parking_lot::Mutex::new(None::<Value>));
         let seen = Arc::clone(&captured);
         let app = axum::Router::new().route(
@@ -11980,6 +11993,7 @@ mod tests {
                     .with_alias(SHADOWED),
                 ModelCard::new(OPAQUE).with_alias("deepseek-v4-pro"),
                 ModelCard::new(SHADOWED),
+                ModelCard::new(CHAINED).with_alias(CHAINED_VENDOR_NAME),
                 ModelCard::new("gpt-5.4"),
             ])
             .build();
@@ -11991,6 +12005,8 @@ mod tests {
             ("gpt-4o", DEEPSEEK, "max"),
             ("deepseek-v4-pro", OPAQUE, "max"),
             (SHADOWED, SHADOWED, "ultra"),
+            (CHAINED, CHAINED, "max"),
+            (CHAINED_VENDOR_NAME, CHAINED, "max"),
             ("gpt-5.4", "gpt-5.4", "ultra"),
         ] {
             let req: ResponsesRequest = serde_json::from_value(serde_json::json!({

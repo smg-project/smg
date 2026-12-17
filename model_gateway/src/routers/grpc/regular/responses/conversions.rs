@@ -276,11 +276,18 @@ fn chat_request_over(
     // calls and drops a stored result whose call did not survive the reload
     // (`history::load_history`), so a result with no call before it here is
     // the client's.
-    if let Some(call_id) = ProviderProfile::for_model(&model).unanswerable_tool_result(&messages) {
+    let profile = ProviderProfile::for_model(&model);
+    if let Some(call_id) = profile.unanswerable_tool_result(&messages) {
         return Err(ConversionError::UnansweredToolResult(call_id.to_string()));
     }
 
-    Ok(chat_request(req, model, messages, tools, tool_choice))
+    let mut chat = chat_request(req, model, messages, tools, tool_choice);
+    // The converted request skips the chat route's normalization, so the
+    // vendor's effort aliases are read here as that normalization reads
+    // them: a DeepSeek checkpoint rendered by its chat template knows the
+    // levels alone (`ultra` reaches it as `max`, `medium` as `high`).
+    profile.normalize_chat_for_upstream(&mut chat);
+    Ok(chat)
 }
 
 /// Fold one Responses input item into the chat messages: a message for its

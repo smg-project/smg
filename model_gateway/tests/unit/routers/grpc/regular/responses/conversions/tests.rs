@@ -1803,6 +1803,43 @@ async fn a_gpt_oss_responses_request_hands_its_template_the_effort_in_three_tier
     }
 }
 
+/// A Responses request to a DeepSeek model hands a checkpoint rendered by its
+/// chat template the vendor's levels, as a Chat request's normalization does:
+/// `ultra` renders as `max` does, and `minimal`, `medium` and `xhigh` as the
+/// levels the vendor reads them as. Another model's effort reaches its
+/// template as sent.
+#[tokio::test]
+async fn a_deepseek_responses_request_hands_its_template_the_vendors_levels() {
+    use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
+
+    let request = |model: &str, effort: &str| -> ResponsesRequest {
+        serde_json::from_value(serde_json::json!({
+            "model": model, "input": "weather?", "reasoning": {"effort": effort}
+        }))
+        .expect("a responses request")
+    };
+    for (effort, level) in [
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "high"),
+        ("max", "max"),
+        ("ultra", "max"),
+    ] {
+        let chat = responses_to_chat(&request("deepseek-ai/DeepSeek-V4.1-Flash-1214", effort))
+            .expect("the request converts");
+        assert_eq!(chat.reasoning_effort.as_deref(), Some(level), "{effort}");
+        assert_eq!(
+            effort_prompt_of(chat, "deepseek_v41").await,
+            level,
+            "{effort}"
+        );
+    }
+    let chat = responses_to_chat(&request("m", "ultra")).expect("the request converts");
+    assert_eq!(effort_prompt_of(chat, "llama").await, "ultra");
+}
+
 /// A tool loop over a message with no image whose requests come back behind
 /// each turn folds the items the last turn appended alone: a turn behind the
 /// first copies none of the four texts again, by the allocator's own count of

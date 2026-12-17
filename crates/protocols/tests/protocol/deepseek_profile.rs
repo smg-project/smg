@@ -926,3 +926,50 @@ fn a_served_name_keeps_its_own_profile_beside_a_configured_alias_of_it() {
         ProviderProfile::Generic
     );
 }
+
+#[test]
+fn a_served_model_that_is_also_an_alias_keeps_its_contract() {
+    // Names unique to this test: the alias table is process-wide. `prod` is
+    // served and takes DeepSeek's contract from its vendor-named alias, and
+    // is also configured as an alias of `backup`: a worker serving `prod`
+    // reads it as the served model, and its vendor-named alias reaches it
+    // with the same contract, in either order of the aliases.
+    for (order, prod, backup, vendor_name) in [
+        (
+            "vendor alias first",
+            "chain-prod-one",
+            "chain-backup-one",
+            "chain-one/deepseek-v4-pro",
+        ),
+        (
+            "prod alias first",
+            "chain-prod-two",
+            "chain-backup-two",
+            "chain-two/deepseek-v4-pro",
+        ),
+    ] {
+        let vendor = (vendor_name, prod);
+        let chain = (prod, backup);
+        let aliases = if order == "vendor alias first" {
+            [vendor, chain]
+        } else {
+            [chain, vendor]
+        };
+        ProviderProfile::register_model_aliases(aliases);
+        assert_eq!(
+            ProviderProfile::for_served_model(prod),
+            ProviderProfile::DeepSeek,
+            "{order}"
+        );
+        assert_eq!(
+            ProviderProfile::for_model(vendor_name),
+            ProviderProfile::DeepSeek,
+            "{order}"
+        );
+        assert_eq!(
+            ProviderProfile::for_model_name(prod),
+            ProviderProfile::Generic,
+            "{order}"
+        );
+    }
+}

@@ -256,14 +256,19 @@ fn router_serialization_preserves_codex_additional_tools_and_agent_message() {
     assert_eq!(payload["input"], input);
 }
 
-/// A DeepSeek model gets the vendor's level for its effort alias; a name a
-/// configured local alias maps to DeepSeek goes to the provider literally, so
-/// its effort goes out as sent.
+/// A DeepSeek model gets the vendor's level for its effort alias; a name the
+/// configured local aliases tie to DeepSeek, as an alias of a DeepSeek model or
+/// as the served model of a DeepSeek-named alias, goes to the provider
+/// literally, so its effort goes out as sent.
 #[test]
 fn the_outbound_effort_follows_the_literal_model_not_a_local_alias() {
-    // A name unique to this test: the alias table is process-wide.
+    // Names unique to this test: the alias table is process-wide.
     const LOCAL_ALIAS: &str = "gpt-5-locally-aliased-to-deepseek";
-    ProviderProfile::register_model_aliases([(LOCAL_ALIAS, "deepseek-v4-pro")]);
+    const LOCAL_TARGET: &str = "gpt-5-served-under-a-deepseek-alias";
+    ProviderProfile::register_model_aliases([
+        (LOCAL_ALIAS, "deepseek-v4-pro"),
+        ("route-test/deepseek-v4-pro", LOCAL_TARGET),
+    ]);
     let effort_sent = |model: &str, effort: &str| {
         let mut req: ResponsesRequest = serde_json::from_value(json!({
             "model": model,
@@ -282,10 +287,13 @@ fn the_outbound_effort_follows_the_literal_model_not_a_local_alias() {
         effort_sent("deepseek-v4-pro", "medium"),
         Some(ReasoningEffort::High)
     );
-    assert_eq!(
-        effort_sent(LOCAL_ALIAS, "medium"),
-        Some(ReasoningEffort::Medium)
-    );
+    for model in [LOCAL_ALIAS, LOCAL_TARGET] {
+        assert_eq!(
+            effort_sent(model, "medium"),
+            Some(ReasoningEffort::Medium),
+            "{model}"
+        );
+    }
     assert_eq!(
         effort_sent("gpt-5.4", "ultra"),
         Some(ReasoningEffort::Ultra)
