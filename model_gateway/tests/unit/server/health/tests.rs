@@ -1197,7 +1197,7 @@ fn holds_a_pipeline(pairing: PdPairingMode, shed: bool) -> bool {
 /// A probe state that holds no policy registry answers the same entry: it
 /// reads the pairing mode the configuration puts in force at that start.
 fn entry_of_a_start(router_config: &RouterConfig, registry: &WorkerRegistry) -> ModelReadiness {
-    registry.set_overload_shed(router_config.overload_words_in_force().shed);
+    registry.set_overload_shed(router_config.shed_word_in_force());
     let policies = Arc::new(PolicyRegistry::of_config(router_config));
     let state = ProbeState::following(InFlightRequestTracker::new(), None, Some(&policies));
     recompute(&state, registry, router_config);
