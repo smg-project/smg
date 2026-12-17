@@ -2,11 +2,13 @@
 
 use std::{fmt, sync::Arc};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
+    model_card::ModelCard,
+    worker::{ProviderType, WorkerSpec},
     UNKNOWN_MODEL_ID,
 };
 
@@ -131,6 +133,120 @@ impl InferencePoolCounts {
     }
 }
 
+/// The provider an external worker reaches: its spec's explicit provider, else
+/// the one its URL identifies.
+fn reached_provider(spec: &WorkerSpec) -> Option<ProviderType> {
+    spec.provider
+        .clone()
+        .or_else(|| ProviderType::from_url(&spec.url))
+}
+
+/// Self-hosted cards and resolved aliases for `/v1/models` and `/v1/models/{id}`,
+/// plus external registration cards for `include_external=true`, published with
+/// one fleet generation.
+#[derive(Debug, Default)]
+pub struct ServedCards {
+    listed: Box<[ModelCard]>,
+    by_name: FxHashMap<String, usize>,
+    external: Box<[ModelCard]>,
+}
+
+impl ServedCards {
+    fn of(members: &Workers, aliases: &[(String, Arc<str>)]) -> Self {
+        let mut by_name = FxHashMap::<String, usize>::default();
+        let mut canonical = Vec::<ModelCard>::new();
+        let mut ext_seen = FxHashSet::<&str>::default();
+        let mut external = Vec::<ModelCard>::new();
+
+        for worker in members.iter() {
+            let spec = &worker.metadata().spec;
+            if spec.runtime_type == RuntimeType::External {
+                let provider = reached_provider(spec);
+                for card in spec.models.iter() {
+                    if ext_seen.insert(card.id.as_str()) {
+                        let mut copy = card.clone();
+                        if copy.provider.is_none() {
+                            copy.provider.clone_from(&provider);
+                        }
+                        external.push(copy);
+                    }
+                }
+            } else {
+                worker.any_model(&mut |card| {
+                    if !by_name.contains_key(card.id.as_str()) {
+                        by_name.insert(card.id.clone(), canonical.len());
+                        canonical.push(card.clone());
+                    }
+                    false
+                });
+            }
+        }
+
+        canonical.sort_by(|a, b| a.id.cmp(&b.id));
+        external.sort_by(|a, b| a.id.cmp(&b.id));
+        for (idx, card) in canonical.iter().enumerate() {
+            if let Some(slot) = by_name.get_mut(card.id.as_str()) {
+                *slot = idx;
+            }
+        }
+
+        if !aliases.is_empty() && !canonical.is_empty() {
+            let mut aliases_by_target: Vec<Vec<&str>> = vec![Vec::new(); canonical.len()];
+            for (alias, target) in aliases {
+                if alias == UNKNOWN_MODEL_ID || by_name.contains_key(alias.as_str()) {
+                    continue;
+                }
+                if let Some(&target_idx) = by_name.get(target.as_ref()) {
+                    aliases_by_target[target_idx].push(alias.as_str());
+                }
+            }
+
+            let mut alias_cards = Vec::new();
+            for (idx, card) in canonical.iter_mut().enumerate() {
+                let names = &aliases_by_target[idx];
+                if names.is_empty() {
+                    continue;
+                }
+                // Move `aliases` out while cloning so N aliases cost O(N), not O(N^2).
+                let own = std::mem::take(&mut card.aliases);
+                for &alias in names {
+                    if by_name.insert(alias.to_owned(), idx).is_none() {
+                        let mut entry = card.clone();
+                        alias.clone_into(&mut entry.id);
+                        alias_cards.push(entry);
+                    }
+                }
+                card.aliases = own;
+            }
+            alias_cards.sort_by(|a, b| a.id.cmp(&b.id));
+            canonical.extend(alias_cards);
+        }
+
+        Self {
+            listed: canonical.into_boxed_slice(),
+            by_name,
+            external: external.into_boxed_slice(),
+        }
+    }
+
+    /// Pre-sorted listing slice: canonical self-hosted cards by id, then
+    /// resolved self-hosted alias cards by id.
+    pub fn listed(&self) -> &[ModelCard] {
+        &self.listed
+    }
+
+    /// Canonical self-hosted card for `name` (canonical id or resolved alias).
+    pub fn card(&self, name: &str) -> Option<&ModelCard> {
+        let &at = self.by_name.get(name)?;
+        self.listed.get(at)
+    }
+
+    /// External workers' registration cards, one per id, sorted by id.
+    pub fn external(&self) -> &[ModelCard] {
+        &self.external
+    }
+}
+
 /// The registry builds the lists and their counts together, before any request can read them.
 pub struct RoutingSnapshot {
     members: Workers,
@@ -141,6 +257,7 @@ pub struct RoutingSnapshot {
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
     several_models: bool,
+    served_cards: ServedCards,
 }
 
 /// The indexes are left out: they repeat the members, and the base URLs keyed
@@ -159,6 +276,21 @@ impl fmt::Debug for RoutingSnapshot {
 
 impl Generation for RoutingSnapshot {
     fn of(members: Workers) -> Self {
+        Self::build(members, ServedCards::default())
+    }
+
+    fn of_fleet(members: Workers, aliases: &[(String, Arc<str>)]) -> Self {
+        let served_cards = ServedCards::of(&members, aliases);
+        Self::build(members, served_cards)
+    }
+
+    fn members(&self) -> &Workers {
+        &self.members
+    }
+}
+
+impl RoutingSnapshot {
+    fn build(members: Workers, served_cards: ServedCards) -> Self {
         let mut pools: [Vec<_>; RoutingPool::COUNT] = Default::default();
         let mut parts = FxHashMap::<(RoutingPool, Wire), Vec<_>>::default();
         let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
@@ -234,15 +366,10 @@ impl Generation for RoutingSnapshot {
             sglang_grpc,
             scoped,
             several_models,
+            served_cards,
         }
     }
 
-    fn members(&self) -> &Workers {
-        &self.members
-    }
-}
-
-impl RoutingSnapshot {
     pub fn pool(&self, pool: RoutingPool) -> &Workers {
         &self.pools[pool.index()]
     }
@@ -294,6 +421,11 @@ impl RoutingSnapshot {
     /// fleet it places over, not a count kept beside it.
     pub fn several_models(&self) -> bool {
         self.several_models
+    }
+
+    /// Served model cards and resolved aliases published with this fleet generation.
+    pub fn served_cards(&self) -> &ServedCards {
+        &self.served_cards
     }
 }
 
@@ -568,5 +700,62 @@ mod tests {
             .map(|(case, ..)| case)
             .collect();
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn served_cards_populate_only_on_fleet_generations_and_resolve_aliases() {
+        let local_b: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://b:8000")
+                .models(vec![ModelCard::new("m-b")
+                    .with_context_length(4_096)
+                    .with_alias("alias-z")
+                    .with_alias("alias-a")])
+                .build(),
+        );
+        let local_a: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://a:8000")
+                .models(vec![ModelCard::new("m-a").with_context_length(8_192)])
+                .build(),
+        );
+        let external: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://api.openai.com")
+                .runtime_type(RuntimeType::External)
+                .models(vec![ModelCard::new("ext-reg")])
+                .build(),
+        );
+        // Lazy discovery override must not leak into external registration cards.
+        external.set_models(vec![ModelCard::new("ext-lazy")]);
+        let members: Workers = Arc::from([local_b, local_a, external]);
+
+        let per_model = RoutingSnapshot::of(Arc::clone(&members));
+        assert!(per_model.served_cards().listed().is_empty());
+        assert!(per_model.served_cards().card("m-a").is_none());
+        assert!(per_model.served_cards().external().is_empty());
+
+        let aliases: Vec<(String, Arc<str>)> = vec![
+            ("alias-z".into(), Arc::from("m-b")),
+            ("alias-a".into(), Arc::from("m-b")),
+            ("m-a".into(), Arc::from("m-b")),
+            (UNKNOWN_MODEL_ID.into(), Arc::from("m-b")),
+            ("ext-alias".into(), Arc::from("ext-reg")),
+            ("dangling".into(), Arc::from("missing")),
+        ];
+        let fleet = RoutingSnapshot::of_fleet(members, &aliases);
+        let served = fleet.served_cards();
+        let listed_ids: Vec<&str> = served.listed().iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(listed_ids, ["m-a", "m-b", "alias-a", "alias-z"]);
+        assert!(served.listed()[2].aliases.is_empty());
+        assert_eq!(served.listed()[2].context_length, Some(4_096));
+        assert_eq!(served.card("alias-a").map(|c| c.id.as_str()), Some("m-b"));
+        assert_eq!(
+            served.card("m-a").and_then(|c| c.context_length),
+            Some(8_192)
+        );
+        assert!(served.card("ext-reg").is_none());
+        assert!(served.card("ext-alias").is_none());
+        assert!(served.card("dangling").is_none());
+        assert_eq!(served.external().len(), 1);
+        assert_eq!(served.external()[0].id, "ext-reg");
+        assert_eq!(served.external()[0].provider, Some(ProviderType::OpenAI));
     }
 }

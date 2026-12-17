@@ -802,3 +802,47 @@ fn a_superseded_model_less_value_falls_at_the_next_membership_change() {
         .expect("second");
     assert!(previous.upgrade().is_none());
 }
+
+#[test]
+fn a_batch_publishes_served_cards_and_evicts_shadowed_held_aliases() {
+    use crate::test_support::worker_with_model_aliases;
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let before = registry.fleet_builds();
+    registry.batch_membership(4, || {
+        registry
+            .register(worker_with_model_aliases(
+                "http://m:8000",
+                "m",
+                &["x"],
+                WorkerType::Regular,
+            ))
+            .expect("register m");
+        let canonical_x = registry
+            .register(ready_worker("http://x:8000", "x"))
+            .expect("register x");
+        registry.remove(&canonical_x).expect("remove x");
+        registry
+            .register(worker_with_model_aliases(
+                "http://n:8000",
+                "n",
+                &["n-alias"],
+                WorkerType::Regular,
+            ))
+            .expect("register n");
+    });
+    assert_eq!(registry.fleet_builds() - before, 1);
+    assert!(registry.resolve_model_alias("x").is_none());
+    let fleet = registry.global_generation();
+    let served = fleet.served_cards();
+    let ids: Vec<&str> = served.listed().iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["m", "n", "n-alias"]);
+    assert_eq!(served.card("n-alias").map(|c| c.id.as_str()), Some("n"));
+    assert!(served.card("x").is_none());
+    assert!(registry
+        .model_generation("n")
+        .expect("model generation")
+        .served_cards()
+        .listed()
+        .is_empty());
+}

@@ -155,9 +155,9 @@ pub struct ModelWorkerSnapshot {
 }
 
 impl ModelWorkerSnapshot {
-    fn new(all: WorkerSnapshot) -> Self {
+    fn new(routing: RoutingSnapshot) -> Self {
         Self {
-            routing: Arc::new(RoutingSnapshot::of(all)),
+            routing: Arc::new(routing),
             lent: std::array::from_fn(|_| OnceLock::new()),
             pd_pairs: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             window_floors: std::array::from_fn(|_| OnceLock::new()),
@@ -442,7 +442,11 @@ impl Deref for ModelWorkerSnapshot {
 
 impl Generation for ModelWorkerSnapshot {
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
-        Self::new(members)
+        Self::new(RoutingSnapshot::of(members))
+    }
+
+    fn of_fleet(members: Arc<[Arc<dyn Worker>]>, aliases: &[(String, Arc<str>)]) -> Self {
+        Self::new(RoutingSnapshot::of_fleet(members, aliases))
     }
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {

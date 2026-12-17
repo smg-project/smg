@@ -6,7 +6,7 @@ use std::sync::{
 use axum::http::{Request, StatusCode, Uri};
 use openai_protocol::worker::WorkerSpec;
 use smg_worker::{
-    identity::basic::{Worker, WorkerType},
+    identity::basic::{RuntimeType, Worker, WorkerType},
     test_support::no_health_check,
 };
 
@@ -1328,4 +1328,461 @@ async fn external_inventory_opt_in_keeps_empty_catalogue_and_empty_registry_dist
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
     }
+}
+
+/// Retrieving or listing served models reads the published fleet snapshot in O(1)
+/// without walking the workers, so metadata reads stay zero as the fleet grows.
+#[tokio::test]
+async fn model_endpoints_read_the_published_cards_without_walking_the_fleet() {
+    use crate::routers::common::snapshot::test_support::counted;
+
+    async fn measure(count: usize) -> usize {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let registry = WorkerRegistry::new();
+        registry.batch_membership(count + 1, || {
+            for index in 0..count {
+                let worker = BasicWorkerBuilder::new(format!("http://local-{index}.invalid:8000"))
+                    .worker_type(WorkerType::Regular)
+                    .models(vec![ModelCard::new("m").with_alias("m-alias")])
+                    .health_config(no_health_check())
+                    .build();
+                registry
+                    .register(counted(worker, Arc::clone(&reads)))
+                    .expect("register self-hosted worker");
+            }
+            let external = BasicWorkerBuilder::new("https://api.openai.com")
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(vec![ModelCard::new("ext")])
+                .health_config(no_health_check())
+                .build();
+            registry
+                .register(counted(external, Arc::clone(&reads)))
+                .expect("register external worker");
+        });
+
+        reads.store(0, Ordering::SeqCst);
+        let client = http_client();
+        let auth = AuthConfig::with_tenant_keys(Some("gateway".into()), &[]);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer gateway".parse().unwrap());
+
+        assert_eq!(
+            retrieve_model_with(&registry, &HeaderMap::new(), "m", rid())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            retrieve_model_with(&registry, &HeaderMap::new(), "m-alias", rid())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            list_models_with(&registry, &client, &auth, &headers, None, rid())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            list_models_with(
+                &registry,
+                &client,
+                &auth,
+                &headers,
+                Some("include_external=true"),
+                rid(),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        reads.load(Ordering::SeqCst)
+    }
+
+    let at_8 = measure(8).await;
+    let at_512 = measure(512).await;
+    assert_eq!(at_512, at_8, "reads must not grow with worker count");
+    assert_eq!(at_8, 0, "reads must touch no worker metadata");
+
+    // A BYOK token against a self-hosted-only fleet also touches zero workers.
+    let byok_reads = Arc::new(AtomicUsize::new(0));
+    let self_only = WorkerRegistry::new();
+    self_only.batch_membership(64, || {
+        for index in 0..64 {
+            let worker = BasicWorkerBuilder::new(format!("http://self-{index}.invalid:8000"))
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new("m")])
+                .health_config(no_health_check())
+                .build();
+            self_only
+                .register(counted(worker, Arc::clone(&byok_reads)))
+                .expect("register self-hosted worker");
+        }
+    });
+    byok_reads.store(0, Ordering::SeqCst);
+    let mut byok = HeaderMap::new();
+    byok.insert(header::AUTHORIZATION, "Bearer caller-key".parse().unwrap());
+    let response = list_models_with(
+        &self_only,
+        &http_client(),
+        &AuthConfig::with_tenant_keys(None, &[]),
+        &byok,
+        None,
+        rid(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(byok_reads.load(Ordering::SeqCst), 0);
+}
+
+/// Mid-batch promotion of an alias to a canonical id keeps both endpoints on the
+/// published snapshot, so the promoted name never vanishes or leaks ahead of publish.
+#[tokio::test]
+async fn a_batch_promoting_an_alias_keeps_endpoints_on_the_published_snapshot() {
+    let registry = WorkerRegistry::new();
+    register_worker(
+        &registry,
+        "http://a.invalid:8000",
+        vec![ModelCard::new("a")
+            .with_context_length(4_096)
+            .with_alias("m")],
+    );
+    let client = http_client();
+    let auth = AuthConfig::with_tenant_keys(None, &[]);
+    let mut anthropic = HeaderMap::new();
+    anthropic.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+
+    let (mid_list_status, mid_list, mid_after_status, mid_get) =
+        registry.batch_membership(2, || {
+            register_worker(
+                &registry,
+                "http://m.invalid:8000",
+                vec![ModelCard::new("m").with_context_length(8_192)],
+            );
+            assert_eq!(registry.global_generation().len(), 1);
+            futures::executor::block_on(async {
+                let list_resp =
+                    list_models_with(&registry, &client, &auth, &anthropic, None, rid()).await;
+                let list_status = list_resp.status();
+                let list_body = json_of(list_resp).await;
+                let after_resp = list_models_with(
+                    &registry,
+                    &client,
+                    &auth,
+                    &anthropic,
+                    Some("after_id=m"),
+                    rid(),
+                )
+                .await;
+                let after_status = after_resp.status();
+                let get_body =
+                    json_of(retrieve_model_with(&registry, &anthropic, "m", rid()).await).await;
+                (list_status, list_body, after_status, get_body)
+            })
+        });
+
+    assert_eq!(mid_list_status, StatusCode::OK, "{mid_list}");
+    assert_eq!(mid_after_status, StatusCode::OK, "cursor after_id=m");
+    assert_eq!(listed_ids(&mid_list), ["a", "m"], "{mid_list}");
+    assert_eq!(mid_list["data"][1]["max_tokens"], 4_096, "{mid_list}");
+    assert_eq!(mid_get["id"], "a", "{mid_get}");
+    assert_eq!(mid_get["max_tokens"], 4_096, "{mid_get}");
+
+    let post_list =
+        json_of(list_models_with(&registry, &client, &auth, &anthropic, None, rid()).await).await;
+    let post_get = json_of(retrieve_model_with(&registry, &anthropic, "m", rid()).await).await;
+    assert_eq!(listed_ids(&post_list), ["a", "m"], "{post_list}");
+    assert_eq!(post_list["data"][1]["max_tokens"], 8_192, "{post_list}");
+    assert_eq!(post_get["id"], "m", "{post_get}");
+    assert_eq!(post_get["max_tokens"], 8_192, "{post_get}");
+}
+
+/// An alias always reports the same card as its canonical model across divergent
+/// replicas and across self-hosted card refreshes that omit the alias list.
+#[tokio::test]
+async fn an_alias_matches_its_canonical_card_across_divergent_replicas_and_refreshes() {
+    let registry = WorkerRegistry::new();
+    let id_a = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://replica-a.invalid:8000")
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new("m")])
+                .health_config(no_health_check())
+                .build(),
+        ))
+        .expect("register replica a");
+    let id_b = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://replica-b.invalid:8000")
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new("m")])
+                .health_config(no_health_check())
+                .build(),
+        ))
+        .expect("register replica b");
+
+    // Assign the higher limit to whichever worker sits first in the fleet snapshot
+    // and place the alias on the second worker via in-place replacements.
+    let first_url = registry.global_generation()[0].url().to_owned();
+    let (first_id, second_id, second_url) = if first_url == "http://replica-a.invalid:8000" {
+        (id_a, id_b, "http://replica-b.invalid:8000")
+    } else {
+        (id_b, id_a, "http://replica-a.invalid:8000")
+    };
+    assert!(registry.replace(
+        &first_id,
+        Arc::new(
+            BasicWorkerBuilder::new(&first_url)
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new("m").with_context_length(8_192)])
+                .health_config(no_health_check())
+                .build(),
+        ),
+    ));
+    assert!(registry.replace(
+        &second_id,
+        Arc::new(
+            BasicWorkerBuilder::new(second_url)
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new("m")
+                    .with_context_length(4_096)
+                    .with_alias("x")])
+                .health_config(no_health_check())
+                .build(),
+        ),
+    ));
+
+    let mut anthropic = HeaderMap::new();
+    anthropic.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    let by_id = json_of(retrieve_model_with(&registry, &anthropic, "m", rid()).await).await;
+    let by_alias = json_of(retrieve_model_with(&registry, &anthropic, "x", rid()).await).await;
+    let list = json_of(
+        registry_models_response(&registry, ModelShape::Anthropic, &Default::default(), rid())
+            .await,
+    )
+    .await;
+    assert_eq!(by_id["max_tokens"], 8_192, "{by_id}");
+    assert_eq!(by_alias["id"], "m", "{by_alias}");
+    assert_eq!(by_alias["max_tokens"], 8_192, "{by_alias}");
+    assert_eq!(listed_ids(&list), ["m", "x"], "{list}");
+    assert_eq!(list["data"][0]["max_tokens"], 8_192, "{list}");
+    assert_eq!(list["data"][1]["max_tokens"], 8_192, "{list}");
+
+    // Refreshing a worker's cards without repeating aliases updates the card
+    // while keeping the routed alias listed and retrievable.
+    let solo = WorkerRegistry::new();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://solo.invalid:8000")
+            .worker_type(WorkerType::Regular)
+            .models(vec![ModelCard::new("qwen")
+                .with_context_length(4_096)
+                .with_alias("qwen-latest")])
+            .health_config(no_health_check())
+            .build(),
+    );
+    solo.register(Arc::clone(&worker)).expect("register solo");
+    assert!(solo.refresh_models(
+        &worker,
+        vec![ModelCard::new("qwen").with_context_length(16_384)],
+    ));
+    assert_eq!(
+        solo.resolve_model_alias("qwen-latest").as_deref(),
+        Some("qwen")
+    );
+    let refreshed_list = json_of(
+        registry_models_response(&solo, ModelShape::Anthropic, &Default::default(), rid()).await,
+    )
+    .await;
+    assert_eq!(
+        listed_ids(&refreshed_list),
+        ["qwen", "qwen-latest"],
+        "{refreshed_list}"
+    );
+    assert_eq!(
+        refreshed_list["data"][0]["max_tokens"], 16_384,
+        "{refreshed_list}"
+    );
+    assert_eq!(
+        refreshed_list["data"][1]["max_tokens"], 16_384,
+        "{refreshed_list}"
+    );
+    let refreshed_alias =
+        json_of(retrieve_model_with(&solo, &anthropic, "qwen-latest", rid()).await).await;
+    assert_eq!(refreshed_alias["id"], "qwen", "{refreshed_alias}");
+    assert_eq!(refreshed_alias["max_tokens"], 16_384, "{refreshed_alias}");
+
+    // Dropping the model on refresh removes both the canonical id and its alias from served cards.
+    assert!(solo.refresh_models(&worker, vec![ModelCard::new("llama")]));
+    assert_eq!(
+        retrieve_model_with(&solo, &anthropic, "qwen-latest", rid())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let dropped_list = json_of(
+        registry_models_response(&solo, ModelShape::Anthropic, &Default::default(), rid()).await,
+    )
+    .await;
+    assert_eq!(listed_ids(&dropped_list), ["llama"], "{dropped_list}");
+}
+
+/// Published served cards track contested alias handoff, shadowing without
+/// resurrection, replacement promotion/removal, and external canonical shadowing.
+#[tokio::test]
+async fn served_cards_follow_alias_handoff_shadowing_and_replacement() {
+    let mut anthropic = HeaderMap::new();
+    anthropic.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+
+    // 1. Contested alias hands off to the remaining declaring model when the winner leaves.
+    let registry = WorkerRegistry::new();
+    let owner = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://owner.invalid:8000")
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new("org/first")
+                    .with_context_length(4_096)
+                    .with_alias("shared")])
+                .health_config(no_health_check())
+                .build(),
+        ))
+        .expect("register owner");
+    register_worker(
+        &registry,
+        "http://loser.invalid:8000",
+        vec![ModelCard::new("org/second")
+            .with_context_length(8_192)
+            .with_alias("shared")],
+    );
+    registry.remove(&owner).expect("remove owner");
+    let handed = json_of(retrieve_model_with(&registry, &anthropic, "shared", rid()).await).await;
+    assert_eq!(handed["id"], "org/second", "{handed}");
+    assert_eq!(handed["max_tokens"], 8_192, "{handed}");
+    let list = json_of(
+        registry_models_response(&registry, ModelShape::Anthropic, &Default::default(), rid())
+            .await,
+    )
+    .await;
+    assert_eq!(listed_ids(&list), ["org/second", "shared"], "{list}");
+    assert_eq!(list["data"][1]["max_tokens"], 8_192, "{list}");
+
+    // 2. A shadowed alias never resurrects when the canonical model leaves.
+    let registry = WorkerRegistry::new();
+    let canonical = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://canonical.invalid:8000")
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new("m")])
+                .health_config(no_health_check())
+                .build(),
+        ))
+        .expect("register canonical");
+    register_worker(
+        &registry,
+        "http://other.invalid:8000",
+        vec![ModelCard::new("n").with_alias("m")],
+    );
+    registry.remove(&canonical).expect("remove canonical");
+    assert_eq!(
+        retrieve_model_with(&registry, &anthropic, "m", rid())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let list = json_of(
+        registry_models_response(&registry, ModelShape::Anthropic, &Default::default(), rid())
+            .await,
+    )
+    .await;
+    assert_eq!(listed_ids(&list), ["n"], "{list}");
+
+    // 3. Replacement promoting an alias to canonical and dropping an alias updates served cards.
+    let registry = WorkerRegistry::new();
+    let worker_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://replace.invalid:8000")
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new("m")
+                    .with_context_length(4_096)
+                    .with_alias("y")
+                    .with_alias("drop-me")])
+                .health_config(no_health_check())
+                .build(),
+        ))
+        .expect("register replaceable");
+    assert!(registry.replace(
+        &worker_id,
+        Arc::new(
+            BasicWorkerBuilder::new("http://replace.invalid:8000")
+                .worker_type(WorkerType::Regular)
+                .models(vec![
+                    ModelCard::new("y").with_context_length(4_096),
+                    ModelCard::new("m").with_context_length(32_768),
+                ])
+                .health_config(no_health_check())
+                .build(),
+        ),
+    ));
+    let get_y = json_of(retrieve_model_with(&registry, &anthropic, "y", rid()).await).await;
+    let get_m = json_of(retrieve_model_with(&registry, &anthropic, "m", rid()).await).await;
+    assert_eq!(get_y["id"], "y", "{get_y}");
+    assert_eq!(get_y["max_tokens"], 4_096, "{get_y}");
+    assert_eq!(get_m["id"], "m", "{get_m}");
+    assert_eq!(get_m["max_tokens"], 32_768, "{get_m}");
+    assert_eq!(
+        retrieve_model_with(&registry, &anthropic, "drop-me", rid())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let list = json_of(
+        registry_models_response(&registry, ModelShape::Anthropic, &Default::default(), rid())
+            .await,
+    )
+    .await;
+    assert_eq!(listed_ids(&list), ["m", "y"], "{list}");
+    assert_eq!(list["data"][0]["max_tokens"], 32_768, "{list}");
+    assert_eq!(list["data"][1]["max_tokens"], 4_096, "{list}");
+
+    // 4. An external canonical id evicts a colliding self-hosted alias.
+    let registry = WorkerRegistry::new();
+    register_worker(
+        &registry,
+        "http://local.invalid:8000",
+        vec![ModelCard::new("m").with_alias("ext")],
+    );
+    registry.register(external_worker(serde_json::json!({
+        "url": "https://api.openai.com",
+        "runtime_type": "external",
+        "models": [{"id": "ext"}]
+    })));
+    assert_eq!(
+        retrieve_model_with(&registry, &anthropic, "ext", rid())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let self_only = json_of(
+        registry_models_response(&registry, ModelShape::OpenAi, &Default::default(), rid()).await,
+    )
+    .await;
+    assert_eq!(listed_ids(&self_only), ["m"], "{self_only}");
+    let auth = AuthConfig::with_tenant_keys(Some("gateway".into()), &[]);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, "Bearer gateway".parse().unwrap());
+    let with_ext = json_of(
+        list_models_with(
+            &registry,
+            &http_client(),
+            &auth,
+            &headers,
+            Some("include_external=true"),
+            rid(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed_ids(&with_ext), ["ext", "m"], "{with_ext}");
+    assert_eq!(with_ext["data"][0]["owned_by"], "openai", "{with_ext}");
 }
