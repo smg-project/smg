@@ -551,7 +551,14 @@ async fn a_spec_that_leads_to_what_an_earlier_run_saw_is_copied_whole() {
     symlink(dir.join(SEEN_FILE), &source).unwrap();
     let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
     let client = http::client().unwrap();
-    let failed = findings(&only, &stand_ins(out), &dir, &client).await;
+    let failed = findings(
+        &only,
+        &stand_ins(out),
+        &dir,
+        &client,
+        Arc::new(Mutex::new(Vec::new())),
+    )
+    .await;
     let failed = format!("{:#}", failed.unwrap_err());
     assert!(!failed.contains("the spec"), "{failed}");
     assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), spec);
@@ -696,7 +703,7 @@ async fn join_until_surfaces_a_task_panic_during_stop() {
     let (stop_tx, stop_rx) = oneshot::channel();
     stop_tx.send("SIGINT").unwrap();
     let stop = pin!(async move { stop_rx.await.unwrap() });
-    let result = join_until(running, stop).await;
+    let result = join_until(running, stop, Arc::new(Mutex::new(Vec::new()))).await;
     assert!(
         other_dropped.load(Ordering::SeqCst),
         "remaining task did not finish dropping before join_until returned"
@@ -705,5 +712,41 @@ async fn join_until_surfaces_a_task_panic_during_stop() {
     assert!(
         error.contains("a cell's task ended on its own"),
         "expected task panic to surface, got: {error}"
+    );
+}
+
+#[tokio::test]
+async fn join_until_reports_cleanup_errors_instead_of_stopped() {
+    use tokio::sync::{mpsc, oneshot};
+
+    struct RecordCleanupError(Arc<Mutex<Vec<String>>>);
+    impl Drop for RecordCleanupError {
+        fn drop(&mut self) {
+            self.0
+                .lock()
+                .unwrap()
+                .push("worker-a (pid 42) did not exit within 5 s".to_string());
+        }
+    }
+
+    let (started_tx, mut started_rx) = mpsc::channel(1);
+    let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
+    let mut running = JoinSet::new();
+    let sink = Arc::clone(&cleanup_errors);
+    running.spawn(async move {
+        let _guard = RecordCleanupError(sink);
+        started_tx.send(()).await.unwrap();
+        pending::<(usize, Outcome)>().await
+    });
+    started_rx.recv().await.unwrap();
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    stop_tx.send("SIGINT").unwrap();
+    let stop = pin!(async move { stop_rx.await.unwrap() });
+    let result = join_until(running, stop, cleanup_errors).await;
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(
+        error.contains("worker-a (pid 42)"),
+        "expected reap failure in error, got: {error}"
     );
 }

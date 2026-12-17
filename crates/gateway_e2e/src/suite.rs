@@ -10,7 +10,7 @@ use std::{
     io::{self, ErrorKind::NotFound},
     path::{self, Component, Path, PathBuf},
     pin::{pin, Pin},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -404,21 +404,28 @@ where
     }
     let settings = Arc::new(settings);
     let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, cells.len())));
+    let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
     let mut running = JoinSet::new();
     for (index, cell) in cells.into_iter().enumerate() {
-        let (client, settings, slots) = (client.clone(), settings.clone(), slots.clone());
+        let (client, settings, slots, cleanup_errors) = (
+            client.clone(),
+            settings.clone(),
+            slots.clone(),
+            cleanup_errors.clone(),
+        );
         running.spawn(async move {
             // The semaphore is never closed, so a slot always comes.
             let _slot = slots.acquire().await;
-            (index, one(&cell, &settings, &client).await)
+            (index, one(&cell, &settings, &client, cleanup_errors).await)
         });
     }
-    join_until(running, stop).await
+    join_until(running, stop, cleanup_errors).await
 }
 
 async fn join_until<F, S>(
     mut running: JoinSet<(usize, Outcome)>,
     mut stop: Pin<&mut F>,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
 ) -> Result<Run<S>>
 where
     F: Future<Output = S>,
@@ -446,8 +453,24 @@ where
             }
         }
     }
+    let cleanup_errors = cleanup_errors
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     if let Some(error) = join_error {
-        return Err(error).context("a cell's task ended on its own");
+        if cleanup_errors.is_empty() {
+            return Err(error).context("a cell's task ended on its own");
+        }
+        return Err(error).context(format!(
+            "a cell's task ended on its own; cleanup errors:\n{}",
+            cleanup_errors.join("\n")
+        ));
+    }
+    if !cleanup_errors.is_empty() {
+        bail!(
+            "failed to clean up every bed program:\n{}",
+            cleanup_errors.join("\n")
+        );
     }
     if let Some(signal) = stopped {
         return Ok(Run::Stopped(signal));
@@ -462,10 +485,20 @@ where
 /// run to its end (a program that did not come up, a step that failed, the
 /// cell's time ran out) has that as its one finding. Only a run starts it,
 /// behind the run's own read of every cell's files.
-async fn one(cell: &Loaded, settings: &Settings, client: &Client) -> Outcome {
+async fn one(
+    cell: &Loaded,
+    settings: &Settings,
+    client: &Client,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
+) -> Outcome {
     let start = Instant::now();
     let dir = settings.out.join(&cell.name);
-    let findings = match timeout(CELL_TIMEOUT, findings(cell, settings, &dir, client)).await {
+    let findings = match timeout(
+        CELL_TIMEOUT,
+        findings(cell, settings, &dir, client, cleanup_errors),
+    )
+    .await
+    {
         Ok(Ok(findings)) => findings,
         Ok(Err(error)) => vec![format!("the cell did not run to its end: {error:#}")],
         // The cell's programs end with the bed, which the timeout dropped.
@@ -490,12 +523,14 @@ async fn findings(
     settings: &Settings,
     dir: &Path,
     client: &Client,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
 ) -> Result<Vec<String>> {
     // What an earlier run of the cell saw goes first, so that a run that
     // ends before its checks does not leave the older file as its own.
     bed::own_run_folder(dir)?;
     files::make_way(&dir.join(SEEN_FILE))?;
-    let mut bed = Bed::start(cell, &settings.programs, dir, client).await?;
+    let mut bed =
+        Bed::start_reporting(cell, &settings.programs, dir, client, cleanup_errors).await?;
     let seen = script::run(&cell.cell, &mut bed, client).await;
     let findings = match seen.and_then(|seen| write_seen(dir, &seen).map(|()| seen)) {
         Ok(seen) => {

@@ -8,6 +8,7 @@
 
 use std::{
     env,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
@@ -121,7 +122,7 @@ pub(crate) fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("gateway-e2e: {error:#}");
+            let _ = writeln!(io::stderr(), "gateway-e2e: {error:#}");
             ExitCode::from(NO_RUN)
         }
     }
@@ -239,8 +240,14 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
             Ok(code)
         }
         Run::Stopped(signal) => {
-            eprintln!("gateway-e2e: interrupted by {}", signal.name());
-            println!("the run folder is kept: {}", out.display());
+            // Fallible writes keep a closed pipe (for example from a foreground `tee`
+            // stopped by the same signal) from turning exit 130/143 into a panic.
+            let _ = writeln!(
+                io::stderr(),
+                "gateway-e2e: interrupted by {}",
+                signal.name()
+            );
+            let _ = writeln!(io::stdout(), "the run folder is kept: {}", out.display());
             Ok(ExitCode::from(signal.exit_code()))
         }
     }

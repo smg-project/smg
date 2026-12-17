@@ -35,6 +35,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
         dir: PathBuf::new(),
         client: http::client().unwrap(),
         ports: HANDED.pick(0).unwrap(),
+        cleanup_errors: None,
     }
 }
 
@@ -1592,7 +1593,7 @@ async fn each_program_writes_its_pid_file_and_removes_it_on_stop_or_drop() {
         &root.path().join("cells/only"),
         "apiVersion: smg.policy/v1\n",
     );
-    fs::write(dir.join("gateway.pid"), "999999\n").unwrap();
+    fs::write(dir.join("gateway.pid"), format!("{}\n", i32::MAX)).unwrap();
     let client = http::client().unwrap();
     let Err(_) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
         panic!("a stand-in worker came up");
@@ -1636,4 +1637,210 @@ async fn reaping_an_exited_program_in_all_alive_or_standing_removes_its_pid_file
         "standing left pid file behind after reaping"
     );
     drop(bed);
+}
+
+#[tokio::test]
+async fn reusing_a_run_folder_refuses_live_pid_files() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+    let live_pid = std::process::id();
+    let pid_file = dir.join("gateway.pid");
+    fs::write(&pid_file, format!("{live_pid}\n")).unwrap();
+
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let client = http::client().unwrap();
+    let error = format!(
+        "{:#}",
+        Bed::start(&only, &stand_ins(), &dir, &client)
+            .await
+            .err()
+            .expect("Bed::start should refuse a live pid file")
+    );
+    assert!(
+        error.contains(&live_pid.to_string()),
+        "expected live pid in error, got: {error}"
+    );
+    assert_eq!(
+        fs::read_to_string(&pid_file).unwrap(),
+        format!("{live_pid}\n"),
+        "Bed::start removed or overwrote live pid file"
+    );
+
+    let mut bed = bed_of(&[]);
+    let spawn_err = format!(
+        "{:#}",
+        bed.spawn("gateway".to_string(), Command::new("true"), &dir)
+            .unwrap_err()
+    );
+    assert!(
+        spawn_err.contains(&live_pid.to_string()),
+        "expected live pid in spawn error, got: {spawn_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&pid_file).unwrap(),
+        format!("{live_pid}\n"),
+        "spawn removed or overwrote live pid file"
+    );
+
+    // An unparseable pid file is also refused rather than treated as stale.
+    fs::write(&pid_file, "not-a-pid\n").unwrap();
+    let corrupt_err = format!("{:#}", own_run_folder(&dir).unwrap_err());
+    assert!(
+        corrupt_err.contains("valid process id"),
+        "expected invalid pid error, got: {corrupt_err}"
+    );
+    assert_eq!(fs::read_to_string(&pid_file).unwrap(), "not-a-pid\n");
+}
+
+#[tokio::test]
+async fn clear_pid_preserves_replacement_folder_and_file() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+
+    // Moving the run folder and replacing it must not delete the replacement's pid file.
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, &dir).unwrap();
+    let moved = root.path().join("run-old");
+    fs::rename(&dir, &moved).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("worker-a.pid"), "12345\n").unwrap();
+    drop(bed);
+    assert_eq!(
+        fs::read_to_string(dir.join("worker-a.pid")).unwrap(),
+        "12345\n",
+        "teardown removed replacement folder's pid file"
+    );
+    assert!(
+        !moved.join("worker-a.pid").exists(),
+        "teardown left stale pid file in original moved folder"
+    );
+
+    // Replacing the pid file in place must leave the replacement file intact.
+    let in_place = root.path().join("run-in-place");
+    own_run_folder(&in_place).unwrap();
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, &in_place)
+        .unwrap();
+    fs::remove_file(in_place.join("worker-a.pid")).unwrap();
+    fs::write(in_place.join("worker-a.pid"), "54321\n").unwrap();
+    drop(bed);
+    assert_eq!(
+        fs::read_to_string(in_place.join("worker-a.pid")).unwrap(),
+        "54321\n",
+        "teardown removed in-place replacement pid file"
+    );
+
+    // A genuine removal error (unwritable directory) must be surfaced.
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if fs::metadata(&in_place).unwrap().uid() != 0 {
+        let locked = root.path().join("run-locked");
+        own_run_folder(&locked).unwrap();
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let mut bed = bed_of(&[]);
+        bed.cleanup_errors = Some(Arc::clone(&errors));
+        let mut sleeper = Command::new("sleep");
+        sleeper.arg("30");
+        bed.spawn("worker-a".to_string(), sleeper, &locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        drop(bed);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let recorded = errors.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected one removal error: {recorded:?}"
+        );
+        assert!(
+            recorded[0].contains("worker-a.pid"),
+            "removal error did not name pid file: {}",
+            recorded[0]
+        );
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "tests reap one child externally with waitpid to trigger ECHILD in Program::reap"
+)]
+fn reap_externally(pid: u32) {
+    let pid = i32::try_from(pid).unwrap();
+    let mut status = 0;
+    loop {
+        // SAFETY: waitpid writes to a valid stack integer for an owned child pid.
+        let rc = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        if rc == pid {
+            return;
+        }
+        let err = io::Error::last_os_error();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted, "{err}");
+    }
+}
+
+#[tokio::test]
+async fn reap_reports_timeout_and_wait_error_while_continuing_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+
+    // Expired deadline: reports program name and PID and retains the pid file.
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, &dir).unwrap();
+    let pid = bed.programs[0].pid.unwrap();
+    let timeout_err = format!(
+        "{:#}",
+        bed.programs[0]
+            .reap(Instant::now())
+            .expect_err("reap should fail when deadline has expired")
+    );
+    assert!(
+        timeout_err.contains("worker-a") && timeout_err.contains(&pid.to_string()),
+        "timeout error missing name or pid: {timeout_err}"
+    );
+    assert!(
+        dir.join("worker-a.pid").is_file(),
+        "timed-out reap removed pid file"
+    );
+    drop(bed);
+    assert!(!dir.join("worker-a.pid").exists());
+
+    // `try_wait` error (ECHILD): reports name and PID, keeps its pid file,
+    // and still kills and reaps subsequent programs in the bed.
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let mut bed = bed_of(&[]);
+    bed.cleanup_errors = Some(Arc::clone(&errors));
+    bed.spawn("worker-a".to_string(), Command::new("true"), &dir)
+        .unwrap();
+    let a_pid = bed.programs[0].pid.unwrap();
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-b".to_string(), sleeper, &dir).unwrap();
+    reap_externally(a_pid);
+    drop(bed);
+
+    let recorded = errors.lock().unwrap();
+    assert_eq!(recorded.len(), 1, "expected one reap error: {recorded:?}");
+    assert!(
+        recorded[0].contains("worker-a") && recorded[0].contains(&a_pid.to_string()),
+        "wait error missing name or pid: {}",
+        recorded[0]
+    );
+    assert!(
+        dir.join("worker-a.pid").is_file(),
+        "failed reap removed unresolved pid file"
+    );
+    assert!(
+        !dir.join("worker-b.pid").exists(),
+        "cleanup did not continue to reap worker-b"
+    );
 }

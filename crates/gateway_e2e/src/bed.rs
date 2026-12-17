@@ -20,9 +20,11 @@ mod topology;
 mod worker;
 
 use std::{
+    io::{self, Write},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     slice,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -34,9 +36,9 @@ use tokio::{
     time::{sleep, timeout_at},
 };
 
-pub(crate) use self::run_folder::own_run_folder;
 #[cfg(test)]
 pub(crate) use self::run_folder::RUN_MARKER;
+pub(crate) use self::run_folder::{clear_stale_pid, own_run_folder};
 use self::{
     controller::Controller,
     gateway::Gateway,
@@ -46,7 +48,7 @@ use self::{
 pub use self::{gateway::Load, worker::Worker};
 use crate::{
     cell::{self, Loaded, SPEC_FILE},
-    files::{self, make_way},
+    files::{self, make_way, PublishedFile},
     http, suite,
 };
 
@@ -121,7 +123,8 @@ pub fn program(path: &Path) -> Result<PathBuf> {
 struct Program {
     name: String,
     log: PathBuf,
-    pid: PathBuf,
+    pid: Option<u32>,
+    pid_file: Option<PublishedFile>,
     child: Child,
 }
 
@@ -143,6 +146,8 @@ pub struct Bed {
     client: Client,
     /// The bed's ports, held here so that they go back when the bed is gone.
     ports: Ports,
+    /// Shared sink for cleanup failures observed during `stop` or `Drop`.
+    cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl Bed {
@@ -152,11 +157,34 @@ impl Bed {
     /// before any file in it is removed or written: see `own_run_folder`.
     /// The cell's own folder is refused first, by a message that says so.
     /// A cell that does not pass its check starts no program.
+    #[cfg(test)]
     pub(crate) async fn start(
         cell: &Loaded,
         programs: &Programs,
         dir: &Path,
         client: &Client,
+    ) -> Result<Self> {
+        Self::start_with_cleanup(cell, programs, dir, client, None).await
+    }
+
+    /// Like [`Self::start`], recording any teardown reaping or pid-file removal
+    /// failure in `cleanup_errors` so the suite can surface it.
+    pub(crate) async fn start_reporting(
+        cell: &Loaded,
+        programs: &Programs,
+        dir: &Path,
+        client: &Client,
+        cleanup_errors: Arc<Mutex<Vec<String>>>,
+    ) -> Result<Self> {
+        Self::start_with_cleanup(cell, programs, dir, client, Some(cleanup_errors)).await
+    }
+
+    async fn start_with_cleanup(
+        cell: &Loaded,
+        programs: &Programs,
+        dir: &Path,
+        client: &Client,
+        cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
     ) -> Result<Self> {
         ensure!(
             !suite::same(dir, &cell.dir)?,
@@ -165,30 +193,50 @@ impl Bed {
             cell.name
         );
         cell.cell.check()?;
-        Self::start_checked(cell, programs, dir, client).await
+        Self::start_checked_with_cleanup(cell, programs, dir, client, cleanup_errors).await
     }
 
     /// What `start` does once the cell has passed its check. The bed places
     /// words that the check refuses yet (`joins`): its own tests start them
     /// from here.
+    #[cfg(test)]
     async fn start_checked(
         cell: &Loaded,
         programs: &Programs,
         dir: &Path,
         client: &Client,
     ) -> Result<Self> {
+        Self::start_checked_with_cleanup(cell, programs, dir, client, None).await
+    }
+
+    async fn start_checked_with_cleanup(
+        cell: &Loaded,
+        programs: &Programs,
+        dir: &Path,
+        client: &Client,
+        cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> Result<Self> {
         // The cell's files were read at load (see `Loaded`). A start that
         // fails early shows no log of an earlier run as its own.
         own_run_folder(dir)?;
         for program in cell.cell.programs()? {
+            clear_stale_pid(&dir.join(format!("{program}.pid")))?;
             make_way(&dir.join(format!("{program}.log")))?;
-            make_way(&dir.join(format!("{program}.pid")))?;
         }
         files::publish(&dir.join(SPEC_FILE), &cell.spec_text)?;
         let deadline = Instant::now() + START_TIMEOUT;
         let mut tries = 1;
         loop {
-            match Self::start_once(&cell.cell, programs, dir, client, deadline).await {
+            match Self::start_once(
+                &cell.cell,
+                programs,
+                dir,
+                client,
+                deadline,
+                cleanup_errors.clone(),
+            )
+            .await
+            {
                 Ok(bed) => return Ok(bed),
                 Err(error) if try_again(&error, tries, deadline) => tries += 1,
                 Err(error) => return Err(error),
@@ -204,10 +252,11 @@ impl Bed {
         dir: &Path,
         client: &Client,
         deadline: Instant,
+        cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
     ) -> Result<Self> {
         let ports = HANDED.pick(Topology::ports(cell))?;
         let topology = Topology::of(cell, ports.numbers())?;
-        let mut bed = Self::empty(programs, dir, client, ports);
+        let mut bed = Self::empty(programs, dir, client, ports, cleanup_errors);
         bed.start_topology(topology, cell, deadline).await?;
         // An answer can come from another process that holds a port of this
         // bed: the bed is up only with every program of its own alive on
@@ -217,7 +266,13 @@ impl Bed {
     }
 
     /// A bed with no program yet.
-    fn empty(paths: &Programs, dir: &Path, client: &Client, ports: Ports) -> Self {
+    fn empty(
+        paths: &Programs,
+        dir: &Path,
+        client: &Client,
+        ports: Ports,
+        cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> Self {
         Self {
             gateways: Vec::new(),
             controller: None,
@@ -228,6 +283,7 @@ impl Bed {
             dir: dir.to_path_buf(),
             client: client.clone(),
             ports,
+            cleanup_errors,
         }
     }
 
@@ -281,7 +337,13 @@ impl Bed {
     /// The worker at `place`, started in a bed of its own, which ends the
     /// worker's program when dropped: by a start that failed or was given up.
     async fn started_apart(&self, place: &WorkerPlace, deadline: Instant) -> Result<Self> {
-        let mut apart = Self::empty(&self.paths, &self.dir, &self.client, HANDED.pick(0)?);
+        let mut apart = Self::empty(
+            &self.paths,
+            &self.dir,
+            &self.client,
+            HANDED.pick(0)?,
+            self.cleanup_errors.clone(),
+        );
         let place = slice::from_ref(place);
         apart.start_workers(place, deadline).await?;
         // An answer can come from another process that holds one of its ports.
@@ -293,9 +355,10 @@ impl Bed {
     /// in `<name>.pid` of the run folder.
     fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
         let log = dir.join(format!("{name}.log"));
-        let pid_file = dir.join(format!("{name}.pid"));
+        let pid_name = format!("{name}.pid");
+        let pid_file = dir.join(&pid_name);
+        clear_stale_pid(&pid_file)?;
         make_way(&log)?;
-        make_way(&pid_file)?;
         let out =
             files::create_own_file(&log).with_context(|| format!("creating {}", log.display()))?;
         let err = out.try_clone()?;
@@ -314,11 +377,15 @@ impl Bed {
         self.programs.push(Program {
             name,
             log,
-            pid: pid_file.clone(),
+            pid,
+            pid_file: None,
             child,
         });
         if let Some(pid) = pid {
-            files::publish(&pid_file, format!("{pid}\n").as_bytes())?;
+            let published = PublishedFile::publish(dir, &pid_name, format!("{pid}\n").as_bytes())?;
+            if let Some(program) = self.programs.last_mut() {
+                program.pid_file = Some(published);
+            }
         }
         Ok(())
     }
@@ -403,7 +470,9 @@ impl Bed {
             let _ = program.child.start_kill();
         }
         for program in &mut self.programs {
-            let _ = program.wait().await;
+            if let Err(error) = program.wait().await {
+                record_cleanup_error(self.cleanup_errors.as_ref(), &error);
+            }
         }
         self.programs.clear();
     }
@@ -416,42 +485,100 @@ impl Drop for Bed {
         }
         let deadline = Instant::now() + REAP_TIMEOUT;
         for program in &mut self.programs {
-            program.reap(deadline);
+            if let Err(error) = program.reap(deadline) {
+                record_cleanup_error(self.cleanup_errors.as_ref(), &error);
+            }
         }
+        self.programs.clear();
+    }
+}
+
+fn record_cleanup_error(sink: Option<&Arc<Mutex<Vec<String>>>>, error: &anyhow::Error) {
+    let message = format!("{error:#}");
+    if let Some(errors) = sink {
+        errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(message);
+    } else {
+        let _ = writeln!(io::stderr(), "gateway-e2e: {message}");
     }
 }
 
 impl Program {
+    fn pid_label(&self) -> String {
+        self.pid
+            .map_or_else(|| "unknown".to_string(), |pid| pid.to_string())
+    }
+
+    fn retained_note(&self) -> String {
+        match &self.pid_file {
+            Some(file) => format!(" (pid file kept at {})", file.path().display()),
+            None => String::new(),
+        }
+    }
+
     /// Checks whether the program has ended, removing its pid file once reaped.
-    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        let status = self.child.try_wait()?;
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        let status = self
+            .child
+            .try_wait()
+            .with_context(|| format!("checking {} (pid {})", self.name, self.pid_label()))?;
         if status.is_some() {
-            self.clear_pid();
+            self.clear_pid()?;
         }
         Ok(status)
     }
 
     /// Waits for the program to end, removing its pid file once reaped.
-    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        let status = self.child.wait().await?;
-        self.clear_pid();
+    async fn wait(&mut self) -> Result<ExitStatus> {
+        let status = self.child.wait().await.with_context(|| {
+            format!(
+                "failed to reap {} (pid {}){}",
+                self.name,
+                self.pid_label(),
+                self.retained_note()
+            )
+        })?;
+        self.clear_pid()?;
         Ok(status)
     }
 
     /// Waits until the program has been reaped, or until `deadline`.
-    fn reap(&mut self, deadline: Instant) {
+    fn reap(&mut self, deadline: Instant) -> Result<()> {
         loop {
-            match self.try_wait() {
-                Ok(Some(_)) | Err(_) => return,
-                Ok(None) if Instant::now() >= deadline => return,
+            match self.child.try_wait() {
+                Ok(Some(_)) => return self.clear_pid(),
+                Err(error) => {
+                    bail!(
+                        "failed to reap {} (pid {}): {error}{}",
+                        self.name,
+                        self.pid_label(),
+                        self.retained_note()
+                    );
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    bail!(
+                        "{} (pid {}) did not exit within {} s{}",
+                        self.name,
+                        self.pid_label(),
+                        REAP_TIMEOUT.as_secs(),
+                        self.retained_note()
+                    );
+                }
                 Ok(None) => std::thread::sleep(REAP_POLL),
             }
         }
     }
 
     /// Removes the program's pid file once its child has been reaped.
-    fn clear_pid(&self) {
-        let _ = make_way(&self.pid);
+    fn clear_pid(&mut self) -> Result<()> {
+        let Some(pid_file) = self.pid_file.as_ref() else {
+            return Ok(());
+        };
+        pid_file.remove()?;
+        self.pid_file = None;
+        Ok(())
     }
 
     /// Whether the program's log says that a port it was given was taken.
@@ -494,12 +621,12 @@ fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
 /// be held open for writing by a child that another thread forked and that
 /// has not yet become its own program: the start then fails with "text file
 /// busy" until that child has gone on, which takes no more than a moment.
-fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
+fn spawn_past_busy_file(command: &mut Command) -> io::Result<Child> {
     let mut tries = 0;
     loop {
         match command.spawn() {
             Err(error)
-                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < BUSY_TRIES =>
+                if error.kind() == io::ErrorKind::ExecutableFileBusy && tries < BUSY_TRIES =>
             {
                 tries += 1;
                 std::thread::sleep(BUSY_PAUSE);

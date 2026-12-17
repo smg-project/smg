@@ -62,7 +62,9 @@ A cell that failed before then leaves the spec's copy and the logs its programs 
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 On SIGINT or SIGTERM, the harness ends every running program, waits for it to exit, keeps the run folder, and exits with a failure.
 Each program's process id is written to `<name>.pid` in the cell's run folder as it starts and removed once the harness has reaped it.
-If the harness is killed outright (for example with SIGKILL), those `.pid` files remain so any surviving programs can be found and stopped.
+If the harness is killed outright (for example with SIGKILL) or a program cannot be reaped, its `.pid` file remains so any surviving programs can be found and stopped.
+A later run removes stale `.pid` files and refuses a cell's run folder while a `.pid` file there names a live process.
+A pid can name another process once its program has ended, so check its command line (for example `ps -o args= -p <pid>`) before stopping it.
 
 The harness runs on Unix only.
 Every folder and file a run makes is open to its owner alone.

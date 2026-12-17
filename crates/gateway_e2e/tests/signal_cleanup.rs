@@ -275,26 +275,16 @@ fn start_mid_cell(
 
     let expected_programs = cell_names.len() * 3;
     let (tx, rx) = mpsc::channel();
-    let fifo_for_reader = fifo.clone();
+    // Opening the FIFO once for both reading and writing prevents EOF gaps between
+    // stand-in writes, which could drop a startup line or kill a stand-in with SIGPIPE.
+    let fifo_file = fs::OpenOptions::new().read(true).write(true).open(&fifo)?;
     thread::spawn(move || {
-        let mut read = 0;
-        while read < expected_programs {
-            let Ok(file) = fs::File::open(&fifo_for_reader) else {
-                return;
-            };
-            for line in BufReader::new(file).lines() {
-                let Ok(line) = line else {
-                    return;
-                };
-                if line.is_empty() {
-                    continue;
-                }
-                let _ = tx.send(line);
-                read += 1;
-                if read >= expected_programs {
-                    break;
-                }
-            }
+        let lines = BufReader::new(fifo_file).lines().map_while(Result::ok);
+        for line in lines
+            .filter(|line| !line.is_empty())
+            .take(expected_programs)
+        {
+            let _ = tx.send(line);
         }
     });
 
@@ -486,6 +476,96 @@ fn sigkill_leaves_pid_files_for_surviving_children() -> Result<()> {
 
     let status = guard.kill_group_and_reap()?;
     ensure!(status.signal() == Some(libc::SIGKILL));
+    Ok(())
+}
+
+#[test]
+fn reusing_out_refuses_while_surviving_pid_files_are_live() -> Result<()> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir()?;
+    let (mut guard, out, pid_files) = start_mid_cell(root.path(), &["signal/mid-cell"])?;
+
+    send_signal(guard.pgid, libc::SIGKILL)?;
+    guard.wait_until_exited(Duration::from_secs(10))?;
+
+    let fail_bin = root.path().join("fail-bin");
+    fs::write(&fail_bin, "#!/bin/sh\nexit 1\n")?;
+    fs::set_permissions(&fail_bin, fs::Permissions::from_mode(0o755))?;
+    let rerun = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))
+        .args(["run", "--cells"])
+        .arg(root.path().join("cells"))
+        .arg("--out")
+        .arg(&out)
+        .arg("--gateway-bin")
+        .arg(&fail_bin)
+        .arg("--mock-worker-bin")
+        .arg(&fail_bin)
+        .output()?;
+    ensure!(
+        rerun.status.code() == Some(2),
+        "reusing --out with live pid files exited {}: {}",
+        rerun.status,
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&rerun.stderr);
+    ensure!(
+        stderr.contains("live process"),
+        "stderr did not report a live recorded process: {stderr:?}"
+    );
+    for (path, pid) in &pid_files {
+        ensure!(
+            path.is_file(),
+            "rerun removed live pid file {}",
+            path.display()
+        );
+        ensure!(read_pid_file(path)? == *pid);
+    }
+
+    let status = guard.kill_group_and_reap()?;
+    ensure!(status.signal() == Some(libc::SIGKILL));
+    Ok(())
+}
+
+#[test]
+fn sigint_with_closed_output_pipes_still_exits_130() -> Result<()> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir()?;
+    let (mut guard, out, pid_files) = start_mid_cell(root.path(), &["signal/mid-cell"])?;
+
+    drop(guard.harness.stdout.take());
+    drop(guard.harness.stderr.take());
+
+    send_signal(guard.pgid, libc::SIGINT)?;
+    guard.wait_until_exited(Duration::from_secs(10))?;
+
+    let survivors: Vec<i32> = guard
+        .pids
+        .iter()
+        .copied()
+        .filter(|&pid| guard.owns_alive(pid))
+        .collect();
+    ensure!(
+        survivors.is_empty(),
+        "SIGINT with closed pipes left child processes running: {survivors:?}"
+    );
+
+    let status = guard.reap_clean()?;
+    ensure!(
+        status.code() == Some(130),
+        "unexpected exit status with closed pipes after SIGINT: {status}"
+    );
+    ensure!(out.is_dir());
+    for path in pid_files.keys() {
+        ensure!(
+            !path.exists(),
+            "pid file {} remained after clean stop",
+            path.display()
+        );
+    }
     Ok(())
 }
 
