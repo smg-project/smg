@@ -60,7 +60,7 @@ pub use self::{
 };
 pub(crate) use self::{spec_yaml::read_spec, worker::is_plain_name};
 use crate::{
-    files,
+    bed, files,
     metrics::{COUNTED_AT_DECISION, EACH_GATEWAY},
     suite,
     written::{key_written, Written},
@@ -522,6 +522,24 @@ impl Cell {
         if let Some((index, word)) = under_controller {
             let at = format!("step {} of the script", index + 1);
             return Err(not_supported_yet(&format!("{word} under `controller`"))).context(at);
+        }
+        if let Some(word) =
+            self.gateway.args.first().filter(|word| {
+                !word.starts_with('-') || word.as_str() == "-" || word.as_str() == "--"
+            })
+        {
+            bail!(
+                "`gateway.args` starts with `{word}`, not a flag: the gateway would read it as a value of the harness's last flag"
+            );
+        }
+        for (flag, aliases) in bed::gateway_flags() {
+            let words = iter::once(flag).chain(aliases.iter().copied());
+            if let Some(word) = first_named(&self.gateway.args, words) {
+                if word == flag {
+                    bail!("`gateway.args` names `{word}`: the harness sets it");
+                }
+                bail!("`gateway.args` names `{word}`: the harness sets `{flag}`");
+            }
         }
         for flag in self.harness_flags() {
             let words = iter::once(flag.word()).chain(flag.gateway_aliases().iter().copied());
