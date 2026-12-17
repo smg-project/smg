@@ -341,7 +341,8 @@ pub(crate) fn execute_plan<'a>(
         // worker once per request however often the request retried on it.
         let ledger = &ctx.ledger;
 
-        // A decode Grand Central placed may have its dispatch refuse the request, or wait for the
+        // A pair's decode goes out with the dispatch, and its guard says so where it is made. A
+        // decode Grand Central placed may have its dispatch refuse the request, or wait for the
         // prefill, ahead of the decode's send ([`decode_guard_is_made_ahead`]): then the guard is
         // made ahead of that send, and the dispatch says the send where the decode goes out. A
         // classic pair is owed nothing there and takes the rule.
@@ -3578,7 +3579,7 @@ fn judge_prefill_side(
 /// The request's encode dispatch, when watched (`wait`), is raced beside both sides' dispatches by
 /// the caller ([`dispatch_pd_sides`]), bound or not, and here beside the call: once it has failed,
 /// the caller has retired the side, so the call is awaited as it is, with no silence verdict for an
-/// embedding that is not coming and without the watch, which a retired call would hold to keep the
+/// embedding that is not coming, and without the watch: held by a retired call, it would keep the
 /// request's other encode sends alive past the request ([`supervise_encode_sends`]). The
 /// first-response phase races the watch again ([`first_prefill_response_within`], through its own
 /// [`PrefillWait`]). In both phases a round whose timer was polled late is void ([`void_round`]).
@@ -5124,8 +5125,8 @@ pub(crate) mod tests {
     }
 
     /// The first-response phase races the watch ahead of the stream: a failure already reported
-    /// ends the wait at the first poll with the `first_response` phase named. (No engine stream can
-    /// be held open in a unit test.)
+    /// ends the wait at the first poll, before the stream (which ends at once here: no engine
+    /// stream stays open without its transport) is read, with the `first_response` phase named.
     #[tokio::test]
     async fn a_prefill_first_response_wait_ends_on_a_reported_encode_dispatch_failure() {
         let workers = tokenspeed_pair();
@@ -5671,8 +5672,8 @@ pub(crate) mod tests {
     }
 
     /// The encode verdict charges neither side's breaker: the prefill never got to answer and its
-    /// decode partner waited for a handoff that could not come. Each breaker starts one failure
-    /// short of opening, so a sampled success would reset the streak.
+    /// decode partner waited for a handoff that could not come. Its 400 would sample as a success,
+    /// so each breaker starts one failure short of opening and must still open on the next one.
     #[test]
     fn the_encode_verdict_charges_neither_sides_breaker() {
         let worker = |url: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
