@@ -635,6 +635,17 @@ pub(crate) fn taken_at<'a>(
     taken.expect("budget is left").placed(place)
 }
 
+/// [`taken_at`] under the controller's term `term`, received at `now`, with no place at the files.
+pub(crate) fn taken_under(
+    request: &Checked,
+    gateway: GatewayId,
+    term: u64,
+    now: Instant,
+) -> DecisionCall<'_, Checked> {
+    let taken = DecisionCall::at(request, gateway, term, now, now);
+    taken.expect("budget is left").placed(None)
+}
+
 /// First in-process target from the holder's list at call time, or `None` without a target.
 pub(crate) fn lent_pick(
     store: &MemoryStore,

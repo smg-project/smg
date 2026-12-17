@@ -38,7 +38,7 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ## The steps of `script`
 
-Each step is a map of one key: `send`, `wait`, `until` or `state_load`, or one of the keys of the last table of this section, which are not supported yet.
+Each step is a map of one key: `send`, `wait`, `until`, `state_load` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
 
 **`send`** sends requests.
 
@@ -119,6 +119,15 @@ The `load` is the body of the mock worker's `POST /admin/load/{name}`, which its
 The harness fills `{name}` with the name the worker's process goes by, which is not the cell's name of the worker.
 A `rank` beside the `load`, the rank of a worker with data-parallel ranks, is not supported yet.
 
+**`spec`** replaces the gateway's watched `spec.yaml` with another file of the cell's folder, and waits for the gateway to take or refuse it: `spec: { file: spec-2.yaml }`.
+`file` is a plain file name in the cell's folder (not `cell.yaml`), read when the cell loads, up to 128 KiB.
+A step whose file matches the spec already in force (by bytes, or as YAML ignoring comments, key order, valid `generation` integers, empty optional top-level sections, and the `view.engines` alias for `view.runtimes`) is refused at load: the gateway neither applies nor refuses an unchanged spec.
+Unwritten, `refused` is `false`: the step waits for `smg_policy_spec_generation` and `smg_policy_spec_apply_total{result="applied"}` to rise, and fails at once if `rejected` rises.
+With `refused: true`, the step waits for `smg_policy_spec_apply_total{result="rejected"}` to rise while `smg_policy_spec_generation` and `applied` stay unchanged, and fails at once if either moves.
+An open request that fails while the step waits fails the step.
+The step fails too where the gateway has neither taken nor refused the file within ten seconds.
+`spec` under `controller` or with more than one gateway is not supported yet.
+
 **These steps are not supported yet.**
 
 | Step | What it is |
@@ -131,7 +140,6 @@ A `rank` beside the `load`, the rank of a worker with data-parallel ranks, is no
 | `kill` | A process, by name, or `{ process, at }` with `at` `after-renewal` or `before-renewal` for a controller replica. |
 | `health` | `{ worker, serving }`: the worker's health route answers as stated. |
 | `reports` | `{ worker, muted }`: whether the worker sends load reports. |
-| `spec` | `{ file, refused }`: the policy spec replaced by another file of the cell's folder. |
 | `load` | `{ as, rate }` and a send's `via`, `path`, `headers`, `prompt_tokens` and `body`: requests at `rate` a second, in the background. |
 | `load_rate` | `{ of, rate }`: a load's new rate. |
 | `end_load` | A load, by name: it stops, and its requests are answered. |
