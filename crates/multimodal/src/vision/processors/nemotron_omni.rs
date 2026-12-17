@@ -589,16 +589,11 @@ fn kept_bf16_writer(mean: [f64; 3], std: [f64; 3]) -> Option<WireWriter> {
     None
 }
 
-/// Writes a kept-grid RGB image's `PATCH_SIZE x PATCH_SIZE` patches directly
-/// into `runs` as `bfloat16` words using `writer`: each patch is split into
-/// three contiguous `PATCH_SIZE x PATCH_SIZE` channel planes on the stack with
-/// [`RgbSplitter::split_rows`], then each plane is converted by
-/// [`WireWriter::write_run`]. Refuses a source whose length does not match
-/// `width x height x 3`, or a `runs` iterator shorter than the image's patches.
-///
-/// `#[inline(never)]`: keeps the stack planes and patch loop out of
-/// [`NemotronOmniProcessor::preprocess_into_wire`], which resized images and
-/// `float32` requests share.
+/// Splits each kept-grid `PATCH_SIZE x PATCH_SIZE` patch into stack planes via
+/// `RgbSplitter::split_rows` and writes `bfloat16` words through `WireWriter::write_run`.
+/// Refuses mismatched `raw` length or a short `runs` iterator. `#[inline(never)]` keeps this
+/// `bfloat16` loop out of `preprocess_into_wire`, which dispatches kept `float32` to
+/// `write_kept_f32_patches` and resized or fallback callers separately.
 #[inline(never)]
 fn write_kept_bf16_patches(
     raw: &[u8],
@@ -825,16 +820,11 @@ fn resized_bf16_entries() -> usize {
     }
 }
 
-/// Resizes `raw` on `weights` and writes its `PATCH_SIZE x PATCH_SIZE`
-/// normalized `bfloat16` patches straight into `runs`, without an intermediate
-/// float patch buffer: one AVX2 strip call per `PATCH_SIZE` output rows
-/// deinterleaves RGB floats, applies `(x / 255 - mean) / std` in exact `f32`
-/// order, rounds to `bfloat16` (ties to even), and stores each channel row as
-/// one 32-byte vector directly into the wire.
-///
-/// `#[inline(never)]`: keeps the resized `bfloat16` path out of
-/// [`NemotronOmniProcessor::preprocess_into_wire`], leaving `float32`,
-/// kept-grid, reference-layout, and non-AVX2 callers on the base code.
+/// Resizes `raw` on `weights` via one AVX2 strip per `PATCH_SIZE` output rows, normalizes
+/// `(x / 255 - mean) / std` in `f32`, rounds ties-to-even to `bfloat16`, and writes straight
+/// into `runs`. `#[inline(never)]` keeps this `bfloat16` strip road out of `preprocess_into_wire`,
+/// leaving `float32` (on `write_resized_f32_patches` or fallback), kept-grid, reference-layout,
+/// and non-AVX2 callers off this code.
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn write_resized_bf16_patches(
@@ -2013,18 +2003,11 @@ impl NemotronOmniProcessor {
         }
     }
 
-    /// Packed: [`VisionPreProcessor::preprocess`] written once in `dtype`
-    /// (`bfloat16` or `float32`) into a pooled wire: a kept-grid image in
-    /// `bfloat16` writes its patches straight from pixel bytes through
-    /// [`write_kept_bf16_patches`] where the processor holds an exact wire
-    /// writer; a resized image in `bfloat16` on an x86-64 host with AVX2
-    /// writes its resized strips straight into the wire through
-    /// `write_resized_bf16_patches`; other resized images and `float32`
-    /// requests send each patch's normalized floats through [`write_floats`],
-    /// so every word is the one the float tensor written in `dtype` holds, and
-    /// no float tensor is made. The batch is planned as
-    /// [`preprocess`](VisionPreProcessor::preprocess) plans it, with no token
-    /// budget.
+    /// Packed single-pass wire path in `bfloat16` or `float32` (no token budget, no float tensor).
+    /// Kept-grid images write straight from bytes via `write_kept_bf16_patches` (when an exact
+    /// `WireWriter` exists) or `write_kept_f32_patches`; x86-64 AVX2 resized images use
+    /// `write_resized_bf16_patches` or `write_resized_f32_patches`; other resized images
+    /// (non-x86-64 or no AVX2) and non-formula kept `bfloat16` fall back through `write_floats`.
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
