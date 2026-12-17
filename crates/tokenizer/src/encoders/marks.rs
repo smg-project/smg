@@ -815,4 +815,191 @@ mod tests {
             assert!(flatten(malformed).is_err(), "{malformed:?}");
         }
     }
+
+    fn has_marks_oracle(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut from = 0;
+        while let Some(at) = bytes[from..].iter().position(|&b| b == 0xEF) {
+            let at = from + at;
+            if bytes.get(at + 1) == Some(&0xB7) && matches!(bytes.get(at + 2), Some(0x90 | 0x91)) {
+                return true;
+            }
+            from = at + 1;
+        }
+        false
+    }
+
+    /// Compares `has_marks` and `middle` against the byte walk across edge cases
+    /// and a seeded sweep of one million strings.
+    #[test]
+    fn has_marks_and_middle_match_byte_walk_oracle() {
+        let check = |s: &str| {
+            let got = has_marks(s);
+            let want = has_marks_oracle(s);
+            assert_eq!(got, want, "has_marks mismatch on len={} {s:?}", s.len());
+            assert_eq!(
+                middle(s.as_bytes()),
+                s.as_bytes().iter().position(|&b| b == MIDDLE),
+                "middle mismatch on len={}",
+                s.len()
+            );
+        };
+
+        // Empty, tiny, single-byte, cut-short trailing bytes, and repeated 0xEF/0xB7.
+        check("");
+        check("a");
+        check("ab");
+        check("η");
+        check("з");
+        check("\u{FF01}");
+        check("\u{FDD2}");
+        check("\u{FDCF}");
+        assert_eq!(middle(&[0xEF]), None);
+        assert_eq!(middle(&[0xEF, 0xB7]), Some(1));
+        assert_eq!(middle(&[0xEF, 0xEF, 0xEF, 0xB7]), Some(3));
+        assert_eq!(middle(&[0xB7]), Some(0));
+
+        // Every mark and back-to-back pair at offsets 0..=80, ASCII and multibyte neighbors.
+        let mut buf = String::new();
+        for offset in 0..=80 {
+            for mark_seq in [
+                "\u{FDD0}",
+                "\u{FDD1}",
+                "\u{FDD0}\u{FDD1}",
+                "\u{FDD1}\u{FDD0}",
+                "\u{FDD0}\u{FDD0}",
+                "\u{FDD2}",
+                "\u{FDCF}",
+            ] {
+                for pad in ["a", "η", "\u{FF01}", "中"] {
+                    buf.clear();
+                    while buf.len() < offset {
+                        buf.push_str(pad);
+                    }
+                    buf.push_str(mark_seq);
+                    check(&buf);
+                    buf.push_str("η\u{FF01}z");
+                    check(&buf);
+                }
+            }
+        }
+
+        // 1 MiB unmarked and 1 MiB with one mark in the last three bytes.
+        let mut meg = "a".repeat(1_048_576);
+        check(&meg);
+        meg.truncate(1_048_573);
+        meg.push(START);
+        assert!(has_marks(&meg));
+        check(&meg);
+        meg.pop();
+        meg.push(END);
+        assert!(has_marks(&meg));
+        check(&meg);
+
+        // Seeded sweep of 1,000,000 strings reusing one buffer.
+        const ATOMS: &[&str] = &[
+            "a", "bc", "01234567", "η", "з", "\u{FF01}", "\u{FEFF}", "\u{FDD2}", "\u{FDCF}",
+            "中文", "\u{FDD0}", "\u{FDD1}",
+        ];
+        let mut st = 0x517C_C1B7_2722_0A95u64;
+        for _ in 0..1_000_000 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            let n = (st as usize) % 10;
+            buf.clear();
+            for _ in 0..n {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                // Keep marks rarer (~1/24 per atom) so both unmarked and marked strings hit.
+                let idx = if (st & 31) == 0 {
+                    10 + ((st >> 5) as usize & 1)
+                } else {
+                    (st as usize) % 10
+                };
+                buf.push_str(ATOMS[idx]);
+            }
+            assert_eq!(has_marks(&buf), has_marks_oracle(&buf));
+            assert_eq!(
+                middle(buf.as_bytes()),
+                buf.as_bytes().iter().position(|&b| b == MIDDLE)
+            );
+        }
+    }
+
+    /// Verifies `has_marks`, `flatten`, and `segments` across dense runs and mode switches.
+    #[test]
+    fn dense_runs_and_mode_switches_match_oracle_at_every_boundary_offset() {
+        let carriers = ["\u{00B7}", "\u{03B7}", "\u{FDD2}", "\u{FF0C}", "\u{F437}"];
+        let marked_ctrl = mark("<|c|>");
+
+        // Dense-to-sparse and sparse-to-dense with a mark at every offset around transitions.
+        for &carrier in &carriers {
+            let dense_block = carrier.repeat(320 / carrier.len());
+            let sparse_block = "a".repeat(160);
+            // Unmarked dense and alternating strings must report false.
+            let alt = format!("{dense_block}{sparse_block}{dense_block}");
+            assert!(!has_marks(&alt));
+            assert_eq!(flatten(&alt).unwrap().0, alt);
+
+            // Insert mark at every character boundary across mode rotations, scalar stretch
+            // (0..=300), scalar-to-SIMD exit (250..=280), and tail threshold (last 40 bytes).
+            let base = format!("{dense_block}{sparse_block}{dense_block}{sparse_block}");
+            let mut boundaries: Vec<usize> = base.char_indices().map(|(i, _)| i).collect();
+            boundaries.push(base.len());
+            for &pos in &boundaries {
+                let near_start = pos <= 48;
+                let near_scalar_end = (240..=295).contains(&pos);
+                let near_dense_sparse = (310..=345).contains(&pos);
+                let near_sparse_dense = (465..=505).contains(&pos);
+                let near_tail = pos + 40 >= base.len();
+                if !(near_start
+                    || near_scalar_end
+                    || near_dense_sparse
+                    || near_sparse_dense
+                    || near_tail)
+                {
+                    continue;
+                }
+                let mut with_mark = String::with_capacity(base.len() + marked_ctrl.len());
+                with_mark.push_str(&base[..pos]);
+                with_mark.push_str(&marked_ctrl);
+                with_mark.push_str(&base[pos..]);
+                assert!(
+                    has_marks(&with_mark),
+                    "missed mark at {pos} for {carrier:?}"
+                );
+                let mut end_only = String::with_capacity(base.len() + 3);
+                end_only.push_str(&base[..pos]);
+                end_only.push(END);
+                end_only.push_str(&base[pos..]);
+                assert!(has_marks(&end_only), "missed END mark at {pos}");
+                let (flat, ranges) = flatten(&with_mark).unwrap();
+                assert_eq!(ranges, vec![pos..pos + 5], "flatten mismatch at {pos}");
+                assert_eq!(flat.len(), base.len() + 5);
+                let segs = segments(&with_mark).unwrap();
+                assert!(segs.iter().any(|s| s.allow_special && s.text == "<|c|>"));
+            }
+        }
+
+        // Threshold boundaries (63/64/65 for has_marks, 79/80/81 for pieces), a mark at every
+        // offset.
+        for pad_len in [
+            0usize, 1, 2, 16, 30, 31, 32, 60, 61, 62, 63, 64, 65, 76, 77, 78, 79, 80, 81,
+        ] {
+            for pos in 0..=pad_len {
+                let mut s = "a".repeat(pad_len);
+                s.insert_str(pos, &marked_ctrl);
+                assert!(has_marks(&s), "missed mark at pos={pos} pad={pad_len}");
+                let (flat, ranges) = flatten(&s).unwrap();
+                assert_eq!(
+                    ranges,
+                    vec![pos..pos + 5],
+                    "flatten pos={pos} pad={pad_len}"
+                );
+                assert_eq!(flat.len(), pad_len + 5);
+            }
+        }
+    }
 }
