@@ -40,7 +40,7 @@ use crate::{
     native::NativeEncoder,
     python_chat::PythonChatRenderer,
     traits::{
-        AppendedStep, ChatRenderer, ChatTemplateOutput, DecodeStep, Decoder, Encoder, Encoding,
+        AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, Encoder, Encoding,
         IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer, ToolTurn,
     },
 };
@@ -530,6 +530,10 @@ impl Decoder for CachedTokenizer {
     ) -> Option<Box<dyn IncrementalDecoder>> {
         self.inner.incremental_decoder(skip_special_tokens)
     }
+
+    fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
+        self.inner.sequence_decoder(skip_special_tokens)
+    }
 }
 
 impl Tokenizer for CachedTokenizer {
@@ -638,18 +642,6 @@ impl Tokenizer for CachedTokenizer {
 
     fn native_reasoning_effort_off_values(&self) -> &'static [&'static str] {
         self.inner.native_reasoning_effort_off_values()
-    }
-
-    /// Forwarded while the wrapper holds the only handle on the tokenizer it
-    /// caches; the choice changes no id an encode returns, so the cache stays.
-    fn select_chat_renderer(&mut self, renderer: ChatRenderer) -> Result<()> {
-        Arc::get_mut(&mut self.inner)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "chat renderer: the cached tokenizer is shared; choose before caching"
-                )
-            })?
-            .select_chat_renderer(renderer)
     }
 
     fn think_in_prefill(&self) -> bool {

@@ -24,6 +24,7 @@ use smg_worker::{
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
     pd::{encode, prepared_input},
+    runtime::RoutingState,
 };
 use tracing::{debug, error, warn};
 
@@ -40,9 +41,9 @@ use crate::{
     middleware::{tenant_resolution::AcceptedAt, SHED_RETRY_AFTER_SECS},
     observability::metrics::{metrics_labels, Metrics},
     policies::{
-        hash_ring::HashRing, policy_reads_hash_ring, with_prefill_image_prefix, CacheNamespace,
-        LoadBalancingPolicy, PolicyRegistry, PrefillImagePrefix, SelectWorkerInfo, Side,
-        WorkerRole,
+        hash_ring::HashRing, policy_reads_hash_ring, selection_tag, with_prefill_image_prefix,
+        CacheNamespace, LoadBalancingPolicy, PolicyRegistry, PrefillImagePrefix, SelectWorkerInfo,
+        Side, WorkerRole,
     },
     routers::{
         common::{
@@ -239,6 +240,103 @@ impl WorkerSelectionStage {
             prefill_admission,
             queue_timeout: None,
         }
+    }
+
+    /// Prefill and decode candidates eligible for an ordinary image reference at probe time.
+    /// Grand Central lifts overload only when no eligible class is open.
+    /// Classic can also lift when the open encoders feed no usable pair.
+    pub(crate) fn reference_candidates<'a>(
+        snapshot: &'a ModelWorkerSnapshot,
+        pairs: &'a PdPairIndex,
+        shed: bool,
+    ) -> impl Fn(bool) -> std::collections::HashSet<&'a str> + 'a {
+        // A retry narrows the first pass. Reading a different set of encoder
+        // vetoes on the retry can leave two viable passes with no overlap.
+        let states: Vec<_> = snapshot
+            .pool(RoutingPool::GrpcEncode)
+            .iter()
+            .map(|w| w.routing_state())
+            .collect();
+        move |engine| Self::candidates_for_pass(snapshot, &states, pairs, engine, shed)
+    }
+
+    fn candidates_for_pass<'a>(
+        snapshot: &ModelWorkerSnapshot,
+        states: &[RoutingState],
+        pairs: &'a PdPairIndex,
+        engine: bool,
+        shed: bool,
+    ) -> std::collections::HashSet<&'a str> {
+        let serving = snapshot.pool(RoutingPool::GrpcEncode);
+        let mut registered = Vec::new();
+        let columns = engine.then(|| snapshot.encode_columns(false, false, encode_offer));
+        let mut open = Vec::new();
+        let mut overloaded = Vec::new();
+        for (i, worker) in serving.iter().enumerate() {
+            let w = worker.as_ref();
+            let capable = match columns {
+                Some(c) => c.facts[i].class != 0 && c.facts[i].references,
+                None => {
+                    accepts_media_refs(w)
+                        && match PdProtocol::encode_handoff(w.metadata().spec.runtime_type) {
+                            Some(EncodeHandoff::PreparedInput) => w.prepared_input().is_some(),
+                            Some(EncodeHandoff::Push) => ec_role(w, "ec_producer"),
+                            _ => false,
+                        }
+                }
+            };
+            if !capable || !vision_capable(w) {
+                continue;
+            }
+            registered.push(w);
+            let state = states[i];
+            if state.eligible() {
+                open.push(w);
+            } else if !shed && state.eligible_ignoring_overload() {
+                overloaded.push(w);
+            }
+        }
+        // Resolve compatibility per worker, never inside the pair walk.
+        let candidates = |encoders: &[&dyn Worker], vision: bool| {
+            pairs
+                .prefill
+                .iter()
+                .chain(pairs.decode_pool.iter())
+                .filter(|worker| {
+                    let w = worker.as_ref();
+                    if vision && !decode_vision(w) {
+                        return false;
+                    }
+                    if engine && w.worker_type() == &WorkerType::Decode {
+                        states_runtime(w) && prepared_decode_is_served(serving, w)
+                    } else {
+                        encoders.iter().any(|e| encoder_feeds(*e, w))
+                    }
+                })
+                .map(|w| w.url())
+                .collect::<std::collections::HashSet<_>>()
+        };
+        if open.is_empty() {
+            open = std::mem::take(&mut overloaded);
+        }
+        if open.is_empty() {
+            return std::collections::HashSet::new();
+        }
+        let prefer_vision = pairs.decode_pool.iter().any(|d| !decode_vision(d.as_ref())) && {
+            let all = candidates(&registered, true);
+            pair_admitted_by(pairs, None, &|w| all.contains(w.url()))
+        };
+        let mut served = candidates(&open, prefer_vision);
+        if !engine
+            && !overloaded.is_empty()
+            && !pair_admitted_by(pairs, None, &|w| {
+                served.contains(w.url())
+                    && (w.is_available() || overload::vetoed_by_overload_alone(w))
+            })
+        {
+            served.extend(candidates(&overloaded, prefer_vision));
+        }
+        served
     }
 
     /// The widest decode window among the pairs a selection of `model_id`
@@ -1219,6 +1317,10 @@ impl WorkerSelectionStage {
         ctx: &mut DispatchContext,
         plan: &ExecutionPlan,
     ) -> Result<(), Response> {
+        // The failed attempt's pick is never the retry's: a reselection that
+        // notes no pick of its own (a policy that is not cache-aware, a
+        // placement) leaves its attempt untagged, even on the same worker.
+        selection_tag::clear();
         self.reselect_workers(ctx, plan).await.map_err(|refusal| {
             self.report_refusal(
                 "WorkerSelectionStage::reselect",
@@ -2247,6 +2349,12 @@ fn sampling_defaults(worker: &dyn Worker) -> Option<&String> {
 /// Candidate predicate for requests carrying media references.
 fn accepts_media_refs(worker: &dyn Worker) -> bool {
     multimodal::worker_accepts_media_refs(worker)
+}
+
+fn decode_vision(worker: &dyn Worker) -> bool {
+    !worker.metadata().spec.runtime_type.decode_held_to_vision()
+        || worker.worker_type() != &WorkerType::Decode
+        || vision_capable(worker)
 }
 
 /// Candidate predicate for a request, or a disaggregated side of one, that
@@ -4451,11 +4559,6 @@ impl WorkerSelectionStage {
                     .iter()
                     .any(|e| capable(e) && compatible(e, worker))
         };
-        let decode_vision = |worker: &dyn Worker| {
-            !worker.metadata().spec.runtime_type.decode_held_to_vision()
-                || worker.worker_type() != &WorkerType::Decode
-                || vision_capable(worker)
-        };
         // Only a cache partition refusal precedes a transient encoder failure.
         // With no encoder registered, every pair can still be judged for its fields.
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
@@ -4922,7 +5025,11 @@ fn assign_prepared_encode_workers(
             overload_lifted,
             named: None,
         };
-        let Some(worker_idx) = policy.select_worker_bounded(&candidates, &info) else {
+        // An encoder never answers the prompt: its pick is never the
+        // request's selection tag.
+        let Some(worker_idx) =
+            selection_tag::kept(|| policy.select_worker_bounded(&candidates, &info))
+        else {
             // A concurrent status change made the remaining fan-out candidates unselectable;
             // discard provisional assignments and fall back to one encoder from the full pool.
             return assign_encode_workers(
@@ -4986,11 +5093,15 @@ fn assign_encode_workers(
                 overload_lifted,
                 named: None,
             };
-            let worker_idx = if bounded_ch {
-                policy.select_worker_bounded(encode_workers, &info)?
-            } else {
-                policy.select_worker(encode_workers, &info)?
-            };
+            // An encoder never answers the prompt: its pick is never the
+            // request's selection tag.
+            let worker_idx = selection_tag::kept(|| {
+                if bounded_ch {
+                    policy.select_worker_bounded(encode_workers, &info)
+                } else {
+                    policy.select_worker(encode_workers, &info)
+                }
+            })?;
             let worker = encode_workers[worker_idx].clone();
             Metrics::record_worker_selection(
                 metrics_labels::WORKER_ENCODE,
@@ -5371,6 +5482,10 @@ mod holds_by_tokens;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
 mod pair_callers;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/selection_tags.rs"]
+mod selection_tags;
 
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/encode_callers.rs"]
@@ -10364,7 +10479,10 @@ mod tests {
             PolicyConfig::RoundRobin,
             RoutingKeyOverrideConfig::default(),
         );
-        let document = config.policy_document().expect("the settings' document");
+        let document = config
+            .unreported()
+            .policy_document()
+            .expect("the settings' document");
         let spec = AppliedSpec::validate(&document).expect("a valid document");
         engine_on(&policies, spec);
         policies
@@ -11434,6 +11552,7 @@ mod tests {
         let policies =
             PolicyRegistry::for_engine(config.policy.clone(), config.routing_key_override.clone());
         let document = config
+            .unreported()
             .policy_document()
             .expect("the encode mode's document under the override");
         let spec = AppliedSpec::validate(&document).expect("a valid document");
@@ -12166,6 +12285,7 @@ mod tests {
         let prefills = snapshot.pool(RoutingPool::GrpcPrefill);
         assert_eq!((encoders.len(), prefills.len()), (12, 12));
         assert!(!columns.pushes);
+        assert!(columns.prepared_input);
         let mut handed = 0;
         for (encoder, of) in encoders.iter().zip(&columns.facts) {
             assert_eq!(of.handoff, store::EncodeHandoff::PreparedInput);
@@ -13597,7 +13717,10 @@ mod tests {
             connection_mode: ConnectionMode::Grpc,
             ..RouterConfig::default()
         };
-        let mut document = config.policy_document().expect("the settings' document");
+        let mut document = config
+            .unreported()
+            .policy_document()
+            .expect("the settings' document");
         document.plans.pd_pair.decode = DecodePick::AfterPrefill;
         let policies = PolicyRegistry::for_engine(
             PolicyConfig::RoundRobin,
@@ -14447,6 +14570,7 @@ mod tests {
         assert_eq!(columns.facts.len(), 5);
         assert_eq!(columns.prefill_classes.len(), 5);
         assert!(columns.pushes);
+        assert!(columns.prepared_input);
         // Whether an encoder's form, as the engine's facts state it, is a push.
         let pushes = |form: store::EncodeHandoff| form == store::EncodeHandoff::Push;
 
@@ -14486,6 +14610,7 @@ mod tests {
         assert!(hinted.facts.iter().all(|of| *of == Default::default()));
         assert_eq!(hinted.prefill_classes[..], [0; 5]);
         assert!(!hinted.pushes);
+        assert!(!hinted.prepared_input);
         let hinted_again = snapshot.encode_columns(true, false, asked_once);
         assert!(std::ptr::eq(hinted, hinted_again));
 
@@ -14514,6 +14639,7 @@ mod tests {
         assert_eq!(sglang_detailed.class, 0);
         assert_eq!(detailed.prefill_classes[..], [0; 5]);
         assert!(!detailed.pushes);
+        assert!(detailed.prepared_input);
         let detailed_again = snapshot.encode_columns(false, true, asked_once);
         assert!(std::ptr::eq(detailed, detailed_again));
 
@@ -14530,6 +14656,7 @@ mod tests {
             .all(|of| *of == Default::default()));
         assert_eq!(hinted_and_detailed.prefill_classes[..], [0; 5]);
         assert!(!hinted_and_detailed.pushes);
+        assert!(!hinted_and_detailed.prepared_input);
         let hinted_and_detailed_again = snapshot.encode_columns(true, true, asked_once);
         assert!(std::ptr::eq(hinted_and_detailed, hinted_and_detailed_again));
     }
@@ -21595,6 +21722,7 @@ mod tests {
             model: "m".to_string(),
             created: 0,
             weight_version: None,
+            selection: None,
         });
         ctx
     }

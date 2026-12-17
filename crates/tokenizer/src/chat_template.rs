@@ -4988,15 +4988,6 @@ impl ChatTemplateState {
         self.env.is_some() || self.tool_use.is_some() || self.processor.is_some()
     }
 
-    /// Whether a request that declares no tools has a Jinja template to
-    /// render through: the default one, or the processor's. A configuration
-    /// that names only a `tool_use` template has one only when the checkpoint
-    /// ships the processor's, which is then its default (see
-    /// [`Self::from_checkpoint`]).
-    pub(crate) fn renders_without_tools(&self) -> bool {
-        self.template_for_tools(false).env.is_some()
-    }
-
     pub(crate) fn set_python_fallback(
         &self,
         result: Result<PythonChatRenderer, PythonChatFailure>,
@@ -6071,7 +6062,9 @@ impl ChatTemplateState {
     /// is in place: how it writes a history tool call's arguments, the
     /// thinking switch's key and its default where its renders say them
     /// (`boolean_toggle`: the default of the boolean switch the text names,
-    /// see [`Self::rendered_thinking_key`]).
+    /// see [`Self::rendered_thinking_key`]), and whether the prefill opens a
+    /// `<think>` block the source walk missed (see
+    /// [`Self::rendered_prefill_opens_think_block`]).
     fn settle_by_behaviour(&mut self, boolean_toggle: ThinkingToggle) {
         self.raw_tool_call_arguments = self.writes_tool_call_arguments_as_text();
         self.enable_thinking_alias = false;
@@ -6091,6 +6084,29 @@ impl ChatTemplateState {
         if self.thinking_key_name == Some(ThinkingKeyName::ThinkingMode) {
             self.thinking_mode_off = self.rendered_thinking_mode_off();
         }
+        if !self.prefill_opens_think_block {
+            self.prefill_opens_think_block = self.rendered_prefill_opens_think_block();
+        }
+    }
+
+    /// Whether one bare user turn's prompt, as the template renders it with
+    /// the generation prompt, ends in `<think>`, so the completion starts
+    /// inside it. The walk misses MiniMax M2's `<think>`, built by
+    /// concatenation (`']~b]ai' ~ '\n' ~ '<think>' ~ '\n'`), and ERNIE 4.5
+    /// 21B A3B Thinking's, written after its loop outside any
+    /// `add_generation_prompt` branch; both prompts end in it all the same. A
+    /// `<think>` the template writes anywhere else, as prose in a turn, opens
+    /// nothing. `false` where the turn does not render.
+    fn rendered_prefill_opens_think_block(&self) -> bool {
+        let messages = [serde_json::json!({"role": "user", "content": "probe"})];
+        let params = ChatTemplateParams {
+            add_generation_prompt: true,
+            now: Some(render_instant()),
+            ..Default::default()
+        };
+        self.apply(&messages, params)
+            .ok()
+            .is_some_and(|prompt| prompt.trim_end().ends_with("<think>"))
     }
 
     /// The word that switches a tri-state `thinking_mode` off, where the

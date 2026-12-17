@@ -50,19 +50,19 @@ use crate::{
     encode_path::{self, EncodePath},
     encoders::{
         deepseek_v32, deepseek_v4, deepseek_v41, ends_with_generation_header, glm53, inkling2,
-        marks, tool_results_in_call_order, PromptSegment, RendererProfile, TemplateAnswers,
+        marks, tool_results_in_call_order, truthy, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
     native::{Added, AddedTokens, NativeEncoder},
     python_chat::PythonChatRenderer,
-    token_text::TokenTextTable,
+    token_text::{TokenTextStream, TokenTextTable},
     traits::{
-        append_step_text, AppendedStep, ChatRenderer, ChatTemplateOutput, DecodeStep, Decoder,
-        EncodeJob, Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding,
-        RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
+        append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
+        Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding, RendererCapabilities,
+        SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
     },
-    unigram::UnigramEncoder,
+    unigram::{UnigramEncoder, UnigramLoadError},
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
     wordpiece::WordPieceEncoder,
 };
@@ -108,9 +108,6 @@ pub struct HuggingFaceTokenizer {
     eos_token_ids: Vec<TokenIdType>,
     /// Which renderer applies chat templates for this model.
     renderer: Renderer,
-    /// The renderer the operator chose ([`TokenizerTrait::select_chat_renderer`]),
-    /// kept so a replaced template re-selects within the choice.
-    chat_renderer: ChatRenderer,
     /// Checkpoint identity and media policy resolved when binding the template.
     glm: Option<glm::Checkpoint>,
     media_handling: MediaHandling,
@@ -137,6 +134,10 @@ pub struct HuggingFaceTokenizer {
     /// read it instead of running the `tokenizers` decode. `None` for
     /// another decoder.
     token_texts: Option<Arc<TokenTextTable>>,
+    /// Constructor for [`Decoder::sequence_decoder`], chosen once at load time
+    /// so every family dispatches in one indirect tail call without branching
+    /// on unrelated tables.
+    sequence_stream: SequenceStreamFn,
     /// The opt-in v1 pipeline, when the choice took it (then the core's
     /// `native` is `None`).
     #[cfg(feature = "tokenizers-v1")]
@@ -174,6 +175,45 @@ pub struct HuggingFaceTokenizer {
     /// the prompt: a renderer with an encoder of its own writes controls
     /// no template holds.
     kept: Option<Box<[u32]>>,
+}
+
+/// Load-time constructor for [`Decoder::sequence_decoder`].
+type SequenceStreamFn = fn(&HuggingFaceTokenizer, bool) -> Option<Box<dyn IncrementalDecoder>>;
+
+fn no_sequence_stream(_: &HuggingFaceTokenizer, _: bool) -> Option<Box<dyn IncrementalDecoder>> {
+    None
+}
+
+fn byte_level_sequence_stream(
+    tokenizer: &HuggingFaceTokenizer,
+    skip_special_tokens: bool,
+) -> Option<Box<dyn IncrementalDecoder>> {
+    tokenizer.incremental_decoder(skip_special_tokens)
+}
+
+#[cold]
+fn token_text_sequence_stream(
+    tokenizer: &HuggingFaceTokenizer,
+    skip_special_tokens: bool,
+) -> Option<Box<dyn IncrementalDecoder>> {
+    let table = tokenizer.token_texts.as_ref()?;
+    Some(Box::new(TokenTextStream::new(
+        Arc::clone(table),
+        skip_special_tokens,
+    )))
+}
+
+fn sequence_stream_for(
+    byte_level: Option<&Arc<ByteLevelTable>>,
+    token_texts: Option<&Arc<TokenTextTable>>,
+) -> SequenceStreamFn {
+    if byte_level.is_some() {
+        byte_level_sequence_stream
+    } else if token_texts.is_some() {
+        token_text_sequence_stream
+    } else {
+        no_sequence_stream
+    }
 }
 
 /// Logs, once per load, which path a tokenizer's full decode takes: the
@@ -480,10 +520,14 @@ impl DirectEncoders {
     /// The first path, in order of preference, that takes `tokenizer`: the
     /// opt-in v1 pipeline (behind its feature), the direct byte-level
     /// encoder, the direct WordPiece encoder, the direct Unigram encoder,
-    /// else none and `tokenizers` encodes. The choice is logged once, with
-    /// the reasons the paths before it declined, and counted per path
-    /// ([`encode_path::encode_path_loads`]).
-    fn choose<M: Model + ModelView + Serialize>(tokenizer: &TokenizerOf<M>) -> Self {
+    /// else none and `tokenizers` encodes. Returns an error when a Unigram
+    /// tokenizer's precompiled character map is corrupt on its header or on
+    /// an ASCII lookup ([`UnigramLoadError::CorruptCharsmap`]) rather than
+    /// falling back to `tokenizers`; a map corrupt only on a non-ASCII
+    /// candidate declines like an unsupported configuration. The choice is
+    /// logged once, with the reasons the paths before it declined, and
+    /// counted per path ([`encode_path::encode_path_loads`]).
+    fn choose<M: Model + ModelView + Serialize>(tokenizer: &TokenizerOf<M>) -> Result<Self> {
         #[cfg(feature = "tokenizers-v1")]
         let v1_declined = match V1Encoder::from_tokenizer(
             tokenizer,
@@ -492,12 +536,12 @@ impl DirectEncoders {
             Ok(v1) => {
                 encode_path::note_load(EncodePath::V1);
                 tracing::info!(path = %EncodePath::V1, "tokenizer encode path");
-                return Self {
+                return Ok(Self {
                     v1: Some(v1),
                     native: None,
                     wordpiece: None,
                     unigram: None,
-                };
+                });
             }
             Err(declined) => declined,
         };
@@ -517,7 +561,12 @@ impl DirectEncoders {
                     ),
                     Err(wordpiece) => match UnigramEncoder::from_tokenizer(tokenizer) {
                         Ok(unigram) => (None, None, Some(unigram), EncodePath::Native, None),
-                        Err(unigram) => {
+                        Err(UnigramLoadError::CorruptCharsmap(reason)) => {
+                            return Err(Error::msg(format!(
+                                "Failed to load tokenizer: invalid precompiled character map: {reason}"
+                            )));
+                        }
+                        Err(UnigramLoadError::Declined(unigram)) => {
                             let declined = match tokenizer.get_model().wrapper() {
                                 ModelWrapper::WordPiece(_) => wordpiece.to_string(),
                                 ModelWrapper::Unigram(_) => unigram.to_string(),
@@ -554,13 +603,13 @@ impl DirectEncoders {
             native_declined = native_declined.as_deref(),
             "tokenizer encode path"
         );
-        Self {
+        Ok(Self {
             #[cfg(feature = "tokenizers-v1")]
             v1: None,
             native,
             wordpiece,
             unigram,
-        }
+        })
     }
 
     /// Words the `tokenizers` model may cache per thread: none behind the
@@ -1626,7 +1675,7 @@ impl HuggingFaceTokenizer {
             }
         }
 
-        let mut encoders = DirectEncoders::choose(&tokenizer);
+        let mut encoders = DirectEncoders::choose(&tokenizer)?;
         let model_max_id = tokenizer.get_model().read().and_then(|read| read.max_id);
         let listing = tokenizer
             .get_model()
@@ -1724,7 +1773,8 @@ impl HuggingFaceTokenizer {
             deepseek_v31.is_some() && deepseek_v31::Checkpoint::renders_tools_block(&chat_template);
         let byte_level =
             ByteLevelTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
-        let pieces = PieceTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
+        let pieces = PieceTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref())
+            .map(|t| t.with_bytes(&byte_fallback_values));
         let token_texts =
             TokenTextTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
         log_decode_path(
@@ -1802,10 +1852,12 @@ impl HuggingFaceTokenizer {
         if let Some(native) = &core.native {
             native.rehearse(Some(core.tokenizer.get_model()));
         }
+        let sequence_stream = sequence_stream_for(byte_level.as_ref(), token_texts.as_ref());
         Ok(HuggingFaceTokenizer {
             byte_level,
             pieces,
             token_texts,
+            sequence_stream,
             #[cfg(feature = "tokenizers-v1")]
             v1: encoders.v1,
             core,
@@ -1818,7 +1870,6 @@ impl HuggingFaceTokenizer {
             response_template,
             eos_token_ids,
             profile: renderer.profile(),
-            chat_renderer: ChatRenderer::Auto,
             renderer,
             has_byte_fallback,
             byte_fallback_values,
@@ -1949,6 +2000,12 @@ impl HuggingFaceTokenizer {
         finish_byte_level_chain(decoder, tokens)
             .map(|tokens| tokens.concat())
             .map_err(|error| Error::msg(format!("Decoding failed: {error}")))
+    }
+
+    /// The packed byte-fallback piece table (see `byte_fallback`); `None` when
+    /// the decoder chain is not the one `PieceTable` serves.
+    pub(crate) fn byte_fallback_pieces(&self) -> Option<&Arc<PieceTable>> {
+        self.pieces.as_ref()
     }
 
     /// The token-text table (see `token_text`); `None` for a decoder it does
@@ -2486,9 +2543,22 @@ impl HuggingFaceTokenizer {
         }
     }
 
-    /// Create from an existing HuggingFace tokenizer
+    /// Create from an existing HuggingFace tokenizer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tokenizer's precompiled character map cannot be read or
+    /// holds a corrupt entry on a single-byte ASCII (including `\r`) or
+    /// `"\r\n"` lookup (one `tokenizers` itself would panic on at the first
+    /// text holding it). Use a fallible loader such as [`Self::from_file`] or
+    /// [`crate::create_tokenizer_from_file`] to receive this as an error
+    /// instead.
     pub fn from_tokenizer(mut tokenizer: HfTokenizer) -> Self {
-        let mut encoders = DirectEncoders::choose(&tokenizer);
+        #[expect(
+            clippy::panic,
+            reason = "infallible constructor matches the library's load-time panic on a corrupt precompiled character map"
+        )]
+        let mut encoders = DirectEncoders::choose(&tokenizer).unwrap_or_else(|err| panic!("{err}"));
         Self::bound_bpe_cache(&mut tokenizer, encoders.bpe_words_cached());
         encoders.seed_native(tokenizer.get_model(), None, None);
         let special_tokens = Self::extract_special_tokens(&tokenizer, &ConfigTokens::default());
@@ -2504,7 +2574,7 @@ impl HuggingFaceTokenizer {
                 .get_decoder()
                 .is_some_and(end_reads_through_stages);
         let byte_level = ByteLevelTable::build(&tokenizer);
-        let pieces = PieceTable::build(&tokenizer);
+        let pieces = PieceTable::build(&tokenizer).map(|t| t.with_bytes(&byte_fallback_values));
         let token_texts = TokenTextTable::build(&tokenizer);
         log_decode_path(
             &tokenizer,
@@ -2523,10 +2593,12 @@ impl HuggingFaceTokenizer {
         if let Some(native) = &core.native {
             native.rehearse(Some(core.tokenizer.get_model()));
         }
+        let sequence_stream = sequence_stream_for(byte_level.as_ref(), token_texts.as_ref());
         HuggingFaceTokenizer {
             byte_level,
             pieces,
             token_texts,
+            sequence_stream,
             #[cfg(feature = "tokenizers-v1")]
             v1: encoders.v1,
             core: Arc::new(core),
@@ -2540,7 +2612,6 @@ impl HuggingFaceTokenizer {
             deepseek_v31: None,
             tools_block: false,
             profile: None,
-            chat_renderer: ChatRenderer::Auto,
             has_byte_fallback,
             byte_fallback_values,
             end_reads_through_stages,
@@ -3955,6 +4026,10 @@ impl Decoder for HuggingFaceTokenizer {
         )))
     }
 
+    fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
+        (self.sequence_stream)(self, skip_special_tokens)
+    }
+
     fn finish_decode(
         &self,
         ids: &mut Vec<TokenIdType>,
@@ -4351,24 +4426,12 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     }
 
     /// Refresh media handling and the tools block only after a replacement
-    /// template compiles successfully. Under [`ChatRenderer::Encoder`] a GLM
-    /// checkpoint renders with GLM-5.3's encoder, which its active template
-    /// picks: a replacement that is not that template is refused, the
-    /// template and renderer in force kept.
+    /// template compiles successfully.
     fn set_chat_template(&mut self, template: String) -> Result<()> {
         let glm_renderer = self
             .glm
             .as_ref()
             .and_then(|checkpoint| checkpoint.renderer(Some(&template)));
-        if self.chat_renderer == ChatRenderer::Encoder
-            && self.glm.is_some()
-            && glm_renderer.is_none()
-        {
-            return Err(Error::msg(
-                "chat renderer `encoder`: the replacement chat template is not GLM-5.3's, and \
-                 the tokenizer has no prompt encoder for this checkpoint with any other template",
-            ));
-        }
         let controls = self
             .structural_controls
             .then(|| self.core.added())
@@ -4392,7 +4455,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                     Some(marks::marked_special_tokens(&self.special_tokens));
             }
         }
-        if self.glm.is_some() && self.chat_renderer != ChatRenderer::Template {
+        if self.glm.is_some() {
             self.renderer = glm_renderer.map_or(Renderer::Jinja, Renderer::Glm53);
             self.profile = self.renderer.profile();
         }
@@ -4406,38 +4469,6 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
         Ok(())
     }
-
-    /// [`ChatRenderer::Template`] renders through the Jinja template the load
-    /// bound (the checkpoint's or the one given in its place), even for a
-    /// checkpoint with the model's encoder; [`ChatRenderer::Encoder`] keeps
-    /// the encoder the load picked and refuses a load without one: a
-    /// checkpoint the architecture gives none, or a GLM checkpoint whose
-    /// active template is not GLM-5.3's.
-    fn select_chat_renderer(&mut self, renderer: ChatRenderer) -> Result<()> {
-        match renderer {
-            ChatRenderer::Auto => {}
-            ChatRenderer::Encoder => {
-                if matches!(self.renderer, Renderer::Jinja) {
-                    return Err(Error::msg(
-                        "chat renderer `encoder`: the tokenizer has no prompt encoder for this \
-                         checkpoint and chat template",
-                    ));
-                }
-            }
-            ChatRenderer::Template => {
-                if !self.chat_template.renders_without_tools() {
-                    return Err(Error::msg(
-                        "chat renderer `template`: the checkpoint has no chat template for a \
-                         request without tools and none was given (--chat-template)",
-                    ));
-                }
-                self.renderer = Renderer::Jinja;
-                self.profile = self.renderer.profile();
-            }
-        }
-        self.chat_renderer = renderer;
-        Ok(())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4448,8 +4479,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
 /// erroring (debug-logged), preserving backward compatibility for every model
 /// not in the architecture list. The architecture alone decides, as it does
 /// in vLLM's and SGLang's servers: a checkpoint with the model's encoder
-/// renders with it whatever chat template it carries or is given, and
-/// [`ChatRenderer::Template`] is the operator's way to the template. GLM-5.3
+/// renders with it whatever chat template it carries or is given. GLM-5.3
 /// is decided beside this, by its architecture and its active template.
 /// `has_chat_template` (the checkpoint's configuration, a template file
 /// beside it, or the operator's) only names the case worth a warning: the
@@ -4503,9 +4533,8 @@ fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer 
         if has_chat_template {
             warn!(
                 ?path,
-                "DeepseekV4 architecture with a chat template: under --chat-renderer auto the \
-                 V4 encoder renders its prompts, and --chat-renderer template renders through \
-                 the template instead"
+                "DeepseekV4 architecture with a chat template: the V4 encoder renders its \
+                 prompts, not the template"
             );
         }
         debug!(?path, "selected DeepseekV4 chat-template renderer");
@@ -4559,7 +4588,7 @@ fn explicit_thinking(params: &ChatTemplateParams) -> Option<bool> {
 /// message declares `tools`; otherwise drop earlier reasoning. (The shims read
 /// the list with the developer role as written, as the engine's renderers
 /// hand it to their tokenizer wrappers, and a request's tools ride on the
-/// system message [`inject_tools_into_messages`] attaches them to.)
+/// system message [`inject_tools_and_response_format`] attaches them to.)
 fn resolve_drop_thinking(messages: &[serde_json::Value]) -> bool {
     !messages.iter().any(|m| {
         m.get("role").and_then(|r| r.as_str()) == Some("system")
@@ -4568,17 +4597,40 @@ fn resolve_drop_thinking(messages: &[serde_json::Value]) -> bool {
                 .is_some_and(|arr| !arr.is_empty())
     })
 }
-/// Attach `tools` to a leading system message so the V3.2/V4
-/// encoder can render the tools block. Mirrors the wrapper step in
-/// one engine's `tokenizers/deepseek_v32.py` and another engine's V4 serving path.
-/// Returns `None` when no rewrite is needed so callers can pass the input
-/// slice directly in the common path.
-fn inject_tools_into_messages(
+/// The request's `response_format` (the gateway's `template_kwargs` entry) as
+/// the DeepSeek V4 and V4.1 encoders read one: a JSON schema's own `schema`,
+/// and, where `json_object_as_schema` holds (V4.1), `{"type": "json_object"}`
+/// for a JSON object, as DeepSeek's API renders them. `None` for any other
+/// format, which the output constraint enforces alone, and for a schema the
+/// encoders would write nothing for (`{}`), so no message is added for it.
+fn deepseek_response_format(
+    params: &ChatTemplateParams,
+    json_object_as_schema: bool,
+) -> Option<serde_json::Value> {
+    let format = params.template_kwargs?.get("response_format")?;
+    let schema = match format.get("type")?.as_str()? {
+        "json_object" if json_object_as_schema => serde_json::json!({ "type": "json_object" }),
+        "json_schema" => format.get("json_schema")?.get("schema")?.clone(),
+        _ => return None,
+    };
+    truthy(&schema).then_some(schema)
+}
+
+/// Attach `tools`, and the request's response format where one is given (V4
+/// alone gives one), to a leading system message (an empty one put first when
+/// the conversation does not open with one) so the V3.2/V4 encoder renders
+/// the tools block, and V4's then the `## Response Format:` block, there. Mirrors the wrapper step in
+/// one engine's `tokenizers/deepseek_v32.py` and another engine's V4 serving
+/// path, which put the tools there; DeepSeek's API writes the response format
+/// after them. Returns `None` when no rewrite is needed so callers can pass
+/// the input slice directly in the common path.
+fn inject_tools_and_response_format(
     messages: &[serde_json::Value],
     tools: Option<&[serde_json::Value]>,
+    response_format: Option<serde_json::Value>,
 ) -> Option<Vec<serde_json::Value>> {
-    let tools = tools?;
-    if tools.is_empty() {
+    let tools = tools.filter(|tools| !tools.is_empty());
+    if tools.is_none() && response_format.is_none() {
         return None;
     }
     let mut owned: Vec<serde_json::Value> = messages.to_vec();
@@ -4590,7 +4642,12 @@ fn inject_tools_into_messages(
         owned.insert(0, serde_json::json!({ "role": "system", "content": "" }));
     }
     if let Some(obj) = owned[0].as_object_mut() {
-        obj.insert("tools".into(), serde_json::Value::Array(tools.to_vec()));
+        if let Some(tools) = tools {
+            obj.insert("tools".into(), serde_json::Value::Array(tools.to_vec()));
+        }
+        if let Some(response_format) = response_format {
+            obj.insert("response_format".into(), response_format);
+        }
     }
     Some(owned)
 }
@@ -4604,7 +4661,9 @@ fn apply_deepseek_v32(
     // rewrite on this path): the encoder renders it as a user turn under a
     // heading. The request's tools ride on the system message the wrapper
     // step attaches them to.
-    let owned = inject_tools_into_messages(messages, params.tools);
+    // No response format: DeepSeek's API, whose prompt the format follows,
+    // does not serve V3.2.
+    let owned = inject_tools_and_response_format(messages, params.tools, None);
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
     let thinking_mode = derive_thinking_mode(params);
     let encode_params = deepseek_v32::EncodeParams {
@@ -4634,7 +4693,8 @@ fn explicit_thinking_kwarg(params: &ChatTemplateParams) -> Option<bool> {
 /// server (its `tokenizers/deepseek_v4.py`) with the effort read as DeepSeek's
 /// API reads it: thinking is on unless the request says otherwise, and a
 /// thinking prompt carries the `high` effort unless `reasoning_effort` names
-/// another level.
+/// another level. A request's JSON schema (`response_format`) is written
+/// after the tools, as DeepSeek's API writes it.
 ///
 /// The thinking mode mirrors the gateway's parser-arming precedence
 /// (`resolve_thinking_pref` in `model_gateway/src/routers/grpc/utils/parsers.rs`),
@@ -4674,8 +4734,17 @@ fn apply_deepseek_v4(
     // them to. (The gateway's Responses path is unlike the chat path here: it
     // folds a developer item into the system prompt before any renderer sees
     // the conversation, so the drop is the chat path's alone.)
-    let owned = inject_tools_into_messages(messages, params.tools);
+    // The request's JSON schema goes after the tools, as DeepSeek's API
+    // writes it. A JSON object does not: the API answers one on V4 with a
+    // sentence of its own rather than the encoder's block, so it writes
+    // nothing here, as before.
+    let owned = inject_tools_and_response_format(
+        messages,
+        params.tools,
+        deepseek_response_format(params, false),
+    );
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
+    let drop_thinking = resolve_drop_thinking(msgs);
     // DeepSeek's API's reading: `none` is non-thinking mode, the encoder's
     // `low`, `high` and `max` are levels, and the names it accepts for
     // compatibility read as `minimal` -> `low`, `medium` and `xhigh` -> `high`,
@@ -4713,9 +4782,10 @@ fn apply_deepseek_v4(
     };
     let encode_params = deepseek_v4::EncodeParams {
         add_default_bos_token: true,
-        drop_thinking: resolve_drop_thinking(msgs),
+        drop_thinking,
         reasoning_effort,
     };
+    let msgs = owned.map_or(Cow::Borrowed(messages), Cow::Owned);
     deepseek_v4::render_messages(msgs, thinking_mode, &encode_params)
         .map_err(|e| Error::msg(format!("DeepSeek V4 encode failed: {e}")))
 }
@@ -4782,7 +4852,8 @@ fn continues_final_assistant_message(
 /// resolve the thinking mode -> `drop_thinking` -> stamp `wo_eos` on a
 /// trailing assistant message when `continue_final_message` asks -> encode,
 /// the encoder rendering the request's tools on the first system message (the
-/// engine's rule).
+/// engine's rule) and the request's response format after them, or, without
+/// tools, on a system message at the very start (DeepSeek's API's rule).
 ///
 /// `continue_final_message` with a trailing assistant message is the
 /// encoder's `wo_eos` route (no EOS, no generation header). The gateway sends
@@ -4829,17 +4900,17 @@ fn apply_deepseek_v41(
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
 ) -> Result<String> {
-    // `template_kwargs["response_format"]` is deliberately not attached to a
-    // message: the engine's Python renderer never renders V4.1's `## Response Format:` block
-    // (structured output is enforced by the constraint), so the gateway's
-    // projected kwarg is ignored here too. The encoder still renders a
-    // per-message `response_format` for direct callers.
     // A developer message reaches the encoder as written, as the engine's
     // renderer hands it to its tokenizer wrapper (no developer-to-system
     // rewrite on this path, see `apply_deepseek_v4`); the request's tools
     // go to the encoder as they stand, and it renders them on the first
-    // system message.
+    // system message. The request's response format goes to the encoder
+    // too, which writes it as the `## Response Format:` block after the
+    // tools on that same message, or, without tools, on a system message at
+    // the very start, as DeepSeek's API renders it; the output constraint
+    // still enforces it.
     let mut msgs: Vec<serde_json::Value> = messages.to_vec();
+    let response_format = deepseek_response_format(params, true);
 
     let effort_kwarg = params
         .template_kwargs
@@ -4904,8 +4975,14 @@ fn apply_deepseek_v41(
         reasoning_effort,
         effort_table,
     };
-    deepseek_v41::render_messages(msgs, params.tools, thinking_mode, &encode_params)
-        .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
+    deepseek_v41::render_messages(
+        msgs,
+        params.tools,
+        response_format,
+        thinking_mode,
+        &encode_params,
+    )
+    .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
 }
 
 #[cfg(test)]

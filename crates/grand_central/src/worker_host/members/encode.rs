@@ -2,7 +2,7 @@
 //! encoder list and its prefill list.
 
 use super::Members;
-use crate::engine::EncoderFacts;
+use crate::{engine::EncoderFacts, store::EncodeHandoff};
 
 /// What an encode request's decision reads beside a generation's encoders
 /// and beside its prefills, each by a worker's place in its list AS LENT:
@@ -19,6 +19,8 @@ pub struct EncodeColumns {
     facts: Box<[EncoderFacts]>,
     /// The encode class each prefill names, in the prefill list's order.
     prefill_classes: Box<[u32]>,
+    /// Whether any encoder of the list states [`EncodeHandoff::PreparedInput`].
+    prepared_input: bool,
 }
 
 impl EncodeColumns {
@@ -28,9 +30,13 @@ impl EncodeColumns {
         facts: Box<[EncoderFacts]>,
         prefill_classes: Box<[u32]>,
     ) -> Self {
+        let prepared_input = facts
+            .iter()
+            .any(|of| of.handoff == EncodeHandoff::PreparedInput);
         Self {
             facts,
             prefill_classes,
+            prepared_input,
         }
     }
 
@@ -49,6 +55,13 @@ impl EncodeColumns {
     pub fn prefill_classes(&self) -> &[u32] {
         &self.prefill_classes
     }
+
+    /// Whether any encoder of the list states [`EncodeHandoff::PreparedInput`]
+    /// ([`EncodeLists::prepared_input`](crate::engine::EncodeLists::prepared_input)).
+    #[must_use]
+    pub fn prepared_input(&self) -> bool {
+        self.prepared_input
+    }
 }
 
 impl Members {
@@ -59,6 +72,6 @@ impl Members {
         &self,
         derive: impl FnOnce() -> EncodeColumns,
     ) -> &EncodeColumns {
-        self.encode.get_or_init(derive)
+        self.encode.get_or_init(|| Box::new(derive()))
     }
 }

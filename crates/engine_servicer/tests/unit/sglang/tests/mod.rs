@@ -6,6 +6,7 @@
 mod cache_partition;
 mod lora;
 mod running_window;
+mod subscribe_readiness;
 
 use std::{
     collections::BTreeMap,
@@ -4220,6 +4221,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
         .unwrap()
         .into_inner();
     assert_eq!(loads.dp_rank_count, 2);
+    assert!(loads.loads.iter().all(|row| row.is_placeholder));
     assert_eq!(
         loads
             .loads
@@ -4243,6 +4245,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
         .into_inner();
     assert_eq!(one.loads.len(), 1);
     assert_eq!(one.loads[0].dp_rank, 1);
+    assert!(one.loads[0].is_placeholder);
     assert_eq!(one.loads[0].max_running_requests, 32);
     assert_eq!(one.loads[0].num_running_reqs, 0);
     let past = h
@@ -4287,6 +4290,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
             .collect::<Vec<_>>(),
         vec![(0, 1, 2), (1, 0, 0)]
     );
+    assert!(!loads.loads[0].is_placeholder && loads.loads[1].is_placeholder);
     assert_eq!(loads.loads[0].max_running_requests, 32);
     let idle = h
         .client
@@ -5941,12 +5945,9 @@ async fn start_tcp_sglang_servicer(
     }
 }
 
-/// Multi-node attention-DP over `tcp://`: before handshake the KV relay is
-/// pending (`SubscribeKvEvents` returns retryable `UNAVAILABLE` while
-/// `loads_only` succeeds); once both ranks handshake over TCP, pinned
-/// `Generate` routes to each rank with `routed_dp_rank` and
-/// `SubscribeKvEvents` discovers each rank's independent PUB socket and topic
-/// from `EngineCoreReadyResponse.kv_events_config`.
+/// Multi-node attention-DP over `tcp://`: before handshake `SubscribeKvEvents`
+/// is `UNAVAILABLE` (full and `loads_only`); after handshake pinned `Generate`
+/// sets `routed_dp_rank` and `SubscribeKvEvents` uses handshake PUB sockets.
 #[tokio::test]
 async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() {
     use zeromq::{
@@ -5971,13 +5972,14 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         .await
         .expect_err("early SubscribeKvEvents before TCP handshake must be UNAVAILABLE");
     assert_eq!(early.code(), Code::Unavailable);
-    let _loads_only = client
+    let early_loads = client
         .subscribe_kv_events(common::SubscribeKvEventsRequest {
             loads_only: true,
             ..Default::default()
         })
         .await
-        .expect("loads_only succeeds even while KV relay is Pending");
+        .expect_err("early loads_only before TCP handshake must be UNAVAILABLE");
+    assert_eq!(early_loads.code(), Code::Unavailable);
 
     let dial = |rank: u32, ep: &str, topic: &str| {
         connect_to_frontend(

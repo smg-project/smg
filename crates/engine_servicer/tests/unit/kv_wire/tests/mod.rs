@@ -963,8 +963,11 @@ fn stored_salt(normalizer: &Normalizer) -> Option<String> {
         .ranks
         .get(&0)
         .and_then(|rank| rank.tiers.get(&(KvCacheTier::Device as i32)))
-        .and_then(|tier| tier.values().find_map(|record| record.namespace.clone()))
-        .and_then(|namespace| namespace.cache_salt)
+        .and_then(|tier| {
+            tier.namespaces
+                .values()
+                .find_map(|ns| ns.cache_salt.clone())
+        })
 }
 
 #[test]

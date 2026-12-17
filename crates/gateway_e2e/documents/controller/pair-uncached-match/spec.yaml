@@ -1,0 +1,11 @@
+apiVersion: smg.policy/v1
+profiles:
+  p: { filter: [healthy], pick: round-robin }
+  d: { filter: [healthy], pick: round-robin }
+bindings:
+  - match: { model: "*", uncached_tokens: { min: 1024 } }
+    plan: pd-pair
+    profile: { prefill: p, decode: d }
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: p, decode: d }

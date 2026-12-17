@@ -22,7 +22,7 @@ use engine_zmq_client::{
             multimodal::MmKwargValue,
             output::{
                 EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
-                SpecDecodeMetrics, StopReason,
+                RequestError, SpecDecodeMetrics, StopReason,
             },
             pooling::{PoolingOutput, PoolingParams},
             request::{EngineCoreRequest, MmFeaturesPayload},
@@ -1120,6 +1120,92 @@ async fn an_engine_finish_on_the_matching_tick_keeps_the_engine_complete() {
         );
         assert!(stream.message().bounded().await.unwrap().is_none());
     }
+}
+
+/// vLLM's failed compile is refused under the constraint trailer, naming the grammar, without
+/// paths; any other error is not.
+#[tokio::test]
+async fn a_grammar_the_engine_fails_to_compile_is_a_refused_constraint() {
+    let mut h = harness(model_info(), None).await;
+    let compile = "Invalid structured outputs: [22:43:56] json_schema_converter.cc:4944: Invalid \
+                   range: minimum greater than maximum";
+    let refused = "Invalid structured outputs: the grammar failed to compile: [22:43:56] \
+                   json_schema_converter.cc:4944: Invalid range: minimum greater than maximum";
+    let backend = "Structured output processing only supports one backend per engine. The engine \
+                   is already using 'xgrammar'";
+    let engine_error = "engine finished the request with an error (see engine logs)";
+    for (id, code, message, retryable, expected) in [
+        (
+            "g1",
+            "validation_error",
+            compile,
+            false,
+            (Code::InvalidArgument, true, refused),
+        ),
+        (
+            "g2",
+            "validation_error",
+            "Invalid structured outputs: /project/cpp/json_schema_converter.cc:4944: Invalid range",
+            false,
+            (
+                Code::InvalidArgument,
+                true,
+                "Invalid structured outputs: the grammar failed to compile: <path>:4944: Invalid range",
+            ),
+        ),
+        (
+            "b1",
+            "validation_error",
+            backend,
+            false,
+            (Code::InvalidArgument, false, backend),
+        ),
+        (
+            "p1",
+            "engine_paused",
+            "Generation is paused.",
+            true,
+            (Code::Internal, false, engine_error),
+        ),
+    ] {
+        let mut stream = h
+            .client
+            .generate(generate_request(id, true, Vec::new()))
+            .await
+            .expect("generate")
+            .into_inner();
+        recv_add(&mut h.engine_in).await;
+        h.engine_out
+            .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.into(),
+                    finish_reason: Some(EngineCoreFinishReason::Error),
+                    error: Some(Box::new(
+                        serde_json::from_value::<RequestError>(serde_json::json!({
+                            "code": code,
+                            "message": message,
+                            "retryable": retryable,
+                        }))
+                        .unwrap(),
+                    )),
+                    ..Default::default()
+                }],
+                finished_requests: Some(BTreeSet::from([id.to_string()])),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let status = stream.message().bounded().await.expect_err(id);
+        let (code, refused, message) = expected;
+        assert_eq!(status.code(), code, "{id}: {status:?}");
+        assert_eq!(
+            smg_grpc_client::is_constraint_refusal(&status),
+            refused,
+            "{id}"
+        );
+        assert_eq!(status.message(), message, "{id}");
+    }
+    h.server.stop(Duration::from_secs(5)).unwrap();
 }
 
 /// Without a tokenizer there is nothing to match string stops with, so such
@@ -3405,9 +3491,52 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
+    assert!(
+        !answer.dp_rank_count_verified,
+        "unpinned GetLoads stays unverified while rank 0 is still an unreported placeholder"
+    );
+    assert_eq!(answer.dp_rank_count, 2);
     let ranks: Vec<i32> = answer.loads.iter().map(|load| load.dp_rank).collect();
     assert_eq!(ranks, [0, 1], "rank 0 is listed before its first step");
+    assert!(answer.loads[0].is_placeholder);
+    assert!(!answer.loads[1].is_placeholder);
+    // Pinned polls distinguish a reported rank from an unreported placeholder.
+    let pinned_reported = h
+        .client
+        .get_loads(vllm::GetLoadsRequest {
+            dp_rank: Some(1),
+            ..Default::default()
+        })
+        .await
+        .expect("rank 1 GetLoads")
+        .into_inner();
+    assert!(pinned_reported.dp_rank_count_verified);
+    let pinned_unreported = h
+        .client
+        .get_loads(vllm::GetLoadsRequest {
+            dp_rank: Some(0),
+            ..Default::default()
+        })
+        .await
+        .expect("rank 0 GetLoads")
+        .into_inner();
+    assert!(!pinned_unreported.dp_rank_count_verified);
+
     let state = &h.server.state;
+    let source = kv_events::LoadFromState(Arc::downgrade(state));
+    assert_eq!(
+        kv_events::LoadSource::load(&source, Some(0))
+            .expect("rank 0 placeholder")
+            .dp_rank_count,
+        Some(0),
+        "unreported placeholder marks dp_rank_count = 0 on the push path"
+    );
+    assert_eq!(
+        kv_events::LoadSource::load(&source, Some(1))
+            .expect("rank 1 reported")
+            .dp_rank_count,
+        Some(2)
+    );
     for load in &answer.loads {
         let mut expected = common::EngineLoad::from(load);
         expected.waiting_uncached_tokens =
@@ -3421,6 +3550,44 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     }
     assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
     assert!(state.rank_load(Some(2)).is_none());
+
+    // Once rank 0 publishes its first snapshot, unpinned GetLoads and rank 0's
+    // pushed record both report verified managed width 2.
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let verified = h
+            .client
+            .get_loads(vllm::GetLoadsRequest::default())
+            .await
+            .expect("GetLoads answers")
+            .into_inner();
+        if verified.dp_rank_count_verified {
+            assert_eq!(verified.dp_rank_count, 2);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "all ranks reported in time: {verified:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        kv_events::LoadSource::load(&source, Some(0))
+            .expect("rank 0 reported")
+            .dp_rank_count,
+        Some(2)
+    );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -7212,9 +7379,7 @@ async fn tcp_servicer_refuses_ephemeral_port_zero_fallback_when_handshake_omits_
     })
     .expect("tcp servicer starts");
 
-    // Before handshake completes, a TCP servicer's KV relay is Pending:
-    // full SubscribeKvEvents returns retryable UNAVAILABLE (never permanent
-    // UNIMPLEMENTED), while loads_only still streams immediately.
+    // Before handshake, both SubscribeKvEvents modes return retryable UNAVAILABLE.
     assert!(
         !server.kv_relay_subscribed(),
         "pending TCP KV relay must not report subscribed before handshake"
@@ -7225,13 +7390,14 @@ async fn tcp_servicer_refuses_ephemeral_port_zero_fallback_when_handshake_omits_
         .await
         .expect_err("early SubscribeKvEvents before TCP handshake must be UNAVAILABLE");
     assert_eq!(early.code(), Code::Unavailable);
-    let _loads_only = client
+    let early_loads = client
         .subscribe_kv_events(common::SubscribeKvEventsRequest {
             loads_only: true,
             ..Default::default()
         })
         .await
-        .expect("loads_only succeeds even while KV relay is Pending");
+        .expect_err("early loads_only before TCP handshake must be UNAVAILABLE");
+    assert_eq!(early_loads.code(), Code::Unavailable);
 
     let _engine = connect_to_frontend(
         &tcp_addr,

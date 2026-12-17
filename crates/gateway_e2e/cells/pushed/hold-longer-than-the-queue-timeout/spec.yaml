@@ -1,0 +1,27 @@
+# One worker may carry one running request. Only a pushed load record brings
+# the use ratio to 2; the gateway's own count of requests sent reaches 1.
+# The scheduler holds what finds no room, in one queue that takes every band.
+# A held request waits 3 seconds at the most: longer than the gateway's queue
+# timeout of 1 second, which cell.yaml sets.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running, multiplier: 2 }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 4
+          timeout_ms: 3000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

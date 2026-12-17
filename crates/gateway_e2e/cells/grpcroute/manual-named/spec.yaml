@@ -1,0 +1,24 @@
+# A manual profile: a key names the worker it is pinned to, and a request
+# with no pin is placed at random among the workers under the load limit.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-smg-routing-key]
+profiles:
+  by-rule:
+    filter: [not-overloaded]
+    pick: manual
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+sessions:
+  pinned:
+    sticky_header: x-smg-routing-key
+    assignment: random
+    inflight_cap: 65535
+bindings:
+  - match: { model: "*" }
+    profile: by-rule
+    admission: worker_load
+    sessions: pinned

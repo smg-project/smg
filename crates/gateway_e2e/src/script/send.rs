@@ -20,9 +20,9 @@ use super::{
 use crate::{bed::Bed, cell::SendStep, http};
 
 /// The model every mock worker serves.
-const MODEL: &str = "mock-model";
+pub(crate) const MODEL: &str = "mock-model";
 /// The header in which the gateway names the worker it sent a request to.
-const ROUTED_WORKER: &str = "x-smg-routed-worker-id";
+pub(crate) const ROUTED_WORKER: &str = "x-smg-routed-worker-id";
 /// One token of a prompt the harness writes: a mock HTTP worker counts one
 /// token for each word, and the word with its space is four bytes.
 const PROMPT_TOKEN: &str = "tok ";
@@ -36,10 +36,15 @@ const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sends a step's requests: read whole into `seen`, or left open in `open`
 /// until the workers have counted them. A held send waits for no count: it
 /// leaves in `held` the count of requests held before it, and how many it sends.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the step mutates the script's open set, direct counts, held mark and seen answers"
+)]
 pub(super) async fn run<'a>(
     send: &'a SendStep,
     bed: &mut Bed,
     client: &Client,
+    started: Instant,
     open: &mut JoinSet<Result<()>>,
     own: &mut BTreeMap<&'a str, u64>,
     held: &mut Option<(f64, u64)>,
@@ -57,7 +62,8 @@ pub(super) async fn run<'a>(
     };
     let sent = u64::from(send.count);
     if send.held {
-        let page = page_beside(open, client, bed).await?;
+        let via = send.via.as_ref().and_then(Option::as_deref);
+        let page = page_beside(open, client, bed, via).await?;
         *held = Some((held_so_far(&page), sent));
     }
     if send.open {
@@ -79,9 +85,9 @@ pub(super) async fn run<'a>(
         }
     } else {
         let mut answers = if send.at_once.together() {
-            together(requests).await
+            together(requests, started).await
         } else {
-            in_turn(requests).await
+            in_turn(requests, started).await
         };
         for answer in &mut answers {
             answer.worker = served_by(answer, send, bed);
@@ -193,10 +199,7 @@ fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBu
         .any(|name| name.eq_ignore_ascii_case(CONTENT_TYPE.as_str()));
     let requests = (0..send.count)
         .map(|number| {
-            let body = match &send.body {
-                Some(body) => filled(body, number, bed),
-                None => chat(send.prompt_tokens),
-            };
+            let body = request_body(send, number, &|text, n| fill(text, Some(n), bed));
             let request = if typed {
                 client.post(&url).body(body.to_string())
             } else {
@@ -208,6 +211,18 @@ fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBu
         })
         .collect();
     Ok(requests)
+}
+
+/// The JSON body of request `number` of `send`, ready to serialize.
+pub(crate) fn request_body(
+    send: &SendStep,
+    number: u32,
+    fill: &dyn Fn(&str, u32) -> String,
+) -> Value {
+    match &send.body {
+        Some(body) => filled_with(body, number, fill),
+        None => chat(send.prompt_tokens),
+    }
 }
 
 /// The chat the harness writes for a send that states no body: a prompt of
@@ -225,13 +240,21 @@ fn chat(prompt_tokens: Option<u32>) -> Value {
 }
 
 /// A body with the placeholders of its texts filled.
+#[cfg(test)]
 fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
+    filled_with(body, number, &|text, n| fill(text, Some(n), bed))
+}
+
+fn filled_with(body: &Value, number: u32, fill: &dyn Fn(&str, u32) -> String) -> Value {
     match body {
-        Value::String(text) => Value::String(fill(text, Some(number), bed)),
-        Value::Array(items) => items.iter().map(|item| filled(item, number, bed)).collect(),
+        Value::String(text) => Value::String(fill(text, number)),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| filled_with(item, number, fill))
+            .collect(),
         Value::Object(fields) => fields
             .iter()
-            .map(|(key, item)| (key.clone(), filled(item, number, bed)))
+            .map(|(key, item)| (key.clone(), filled_with(item, number, fill)))
             .collect(),
         Value::Null | Value::Bool(_) | Value::Number(_) => body.clone(),
     }
@@ -239,20 +262,20 @@ fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
 
 /// Sends the requests one after another, each when the one before it was
 /// answered.
-async fn in_turn(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+async fn in_turn(requests: Vec<RequestBuilder>, started: Instant) -> Vec<Answer> {
     let mut answers = Vec::with_capacity(requests.len());
     for request in requests {
-        answers.push(answer(request).await);
+        answers.push(answer(request, started).await);
     }
     answers
 }
 
 /// Sends the requests together. The answers stand in the requests' order.
-async fn together(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+async fn together(requests: Vec<RequestBuilder>, started: Instant) -> Vec<Answer> {
     let mut answers = vec![Answer::none("the request was not sent".to_string()); requests.len()];
     let mut sent = JoinSet::new();
     for (index, request) in requests.into_iter().enumerate() {
-        sent.spawn(async move { (index, answer(request).await) });
+        sent.spawn(async move { (index, answer(request, started).await) });
     }
     while let Some(joined) = sent.join_next().await {
         if let Ok((index, answer)) = joined {
@@ -265,7 +288,8 @@ async fn together(requests: Vec<RequestBuilder>) -> Vec<Answer> {
 }
 
 /// Sends one request and reads its answer to the end.
-async fn answer(request: RequestBuilder) -> Answer {
+async fn answer(request: RequestBuilder, started: Instant) -> Answer {
+    let sent_at = started.elapsed();
     let start = Instant::now();
     let read = async {
         let response = request.timeout(ANSWER_TIMEOUT).send().await?;
@@ -291,6 +315,8 @@ async fn answer(request: RequestBuilder) -> Answer {
         Err(error) => Answer::none(format!("{:#}", anyhow::Error::from(error))),
     };
     answer.took_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    answer.sent_at = sent_at;
+    answer.ended_at = started.elapsed();
     answer
 }
 

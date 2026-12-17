@@ -1,42 +1,28 @@
-//! The classic rows of a pair under the sticky routing-key override: a
-//! prefill pool and a decode pool, the policy each side runs under, the
-//! sticky map's assignment, and a list of steps. A step is a request, a
-//! worker of a side that stops or starts being routable, the requests a
-//! side's workers hold, or the requests of one key in flight on them. A
-//! request states the key its header carries, the key of its own id, its
-//! model and, where it is a retry, the pair its failed attempt was sent to.
-//! Two workers pair when their transports are equal or one of them names
-//! none. Each request is answered by the pair it was placed on, and a drawn
-//! row counts how often each pair took its last request: the answers and
-//! their comparison are the pair placement's
-//! ([`pair_select`](super::pair_select)).
+//! The classic rows of a pair under the sticky routing-key override: a prefill pool and a decode
+//! pool, the policy each side runs under, the sticky map's assignment, and a list of steps.
 //!
-//! The gateway asks its registry once a role: the prefill over the prefills
-//! with an open partner, then the decode over the picked prefill's open
-//! partners (`pair_pass` in
-//! `model_gateway/src/routers/common/placement.rs`). Its sticky map places
-//! a role whose policy does not keep the key's handling to itself, under
-//! the key tagged by its model and its role (`sticky_for` and
-//! `select_sticky` in `model_gateway/src/policies/registry.rs`).
-//!
-//! The replay places each request through the one call of a host in
-//! process ([`InProcess::place`]), under the engine of the document a
-//! gateway's routing settings give for the row
-//! ([`RoutingSettings::policy_document`]): the pair mode with the row's two
-//! side policies, and the override on with the row's assignment. A row's
-//! workers are worker objects, and a step writes the object itself: its
-//! status, its requests, and its requests of one key under the key's text,
-//! which is the count a host's own guard keeps. A request's key travels as
-//! its header and as its id, and the engine derives it from the sources
-//! the document names. A placement is told sent on both sides and then
-//! ended, as its host tells it: a side's pin is written at its dispatch.
-//!
-//! A pair with one side under `consistent_hashing` replays too. That policy
-//! keeps the key's handling to itself, and the settings' rule names the
-//! other side (the rule's `sides`). So the engine pins that side alone and
-//! the hash side stays its own policy's.
-//! A gateway lends the engine its own ring, which no sheet records: such a
-//! row is lent one built from its recorded answers ([`ByAnswers`]).
+//! - A step is a request, a worker of a side that stops or starts being routable, the requests a
+//!   side's workers hold, or the requests of one key in flight on them (`Step`).
+//! - Two workers pair when their transports are equal or one of them names none. Each request is
+//!   answered by the pair it was placed on, and a drawn row counts how often each pair took its
+//!   last request. The answers and their comparison are the pair placement's
+//!   ([`pair_select`](super::pair_select)).
+//! - The gateway asks its registry once a role: the prefill over the prefills with an open partner,
+//!   then the decode over the picked prefill's open partners (`pair_pass` in
+//!   `model_gateway/src/routers/common/placement.rs`). Its sticky map places a role whose policy
+//!   does not keep the key's handling to itself, under the key tagged by its model and its role
+//!   (`sticky_for` and `select_sticky` in `model_gateway/src/policies/registry.rs`).
+//! - The replay places each request through the one call of a host in process
+//!   ([`InProcess::place`]), under the engine of the document a gateway's routing settings give for
+//!   the row ([`RoutingSettings::policy_document`]).
+//! - A step writes a worker object's status, its requests, and its requests of one key under the
+//!   key's text (the count a host's own guard keeps). A request's key travels as its header and as
+//!   its id; the engine derives it from the sources the document names. A placement is told sent on
+//!   both sides and then ended, as its host tells it: a side's pin is written at its dispatch.
+//! - A pair with one side under `consistent_hashing` replays too: that policy keeps the key's
+//!   handling to itself, and the settings' rule names the other side (the rule's `sides`). So the
+//!   engine pins that side alone and the hash side stays its own policy's. No sheet records a
+//!   gateway's ring, so such a row is lent one built from its recorded answers ([`ByAnswers`]).
 
 use std::sync::Arc;
 
@@ -158,9 +144,8 @@ struct Sheet {
 
 /// The document a gateway's routing settings give for the row: the pair
 /// mode with each side's policy, the override on under the row's
-/// assignment, and every other setting at its default. The main policy is
-/// the recorder's, which no pair reads. Or the settings' refusal, in its
-/// own words.
+/// assignment and no load limits. The main policy is the recorder's, which
+/// no pair reads. Or the settings' refusal, in its own words.
 fn spec(row: &Row) -> Result<PolicySpec, String> {
     let side = |policy: &str| match policy {
         FEWEST => Ok(PolicySettings::PowerOfTwo {
@@ -183,7 +168,7 @@ fn spec(row: &Row) -> Result<PolicySpec, String> {
             max_idle_secs: 14_400,
             assignment_mode: row.assignment,
         },
-        ..RoutingSettings::default()
+        ..super::sticky_override::replay_settings()
     };
     settings.policy_document().map_err(|err| err.to_string())
 }
@@ -211,9 +196,8 @@ struct Bed<'r> {
     decodes: Arc<[Arc<dyn Worker>]>,
     classes: PartnerClasses,
     cells: [ListCell; 2],
-    /// What separates this run's keys from another run's under the one
-    /// engine: nothing for a sequence row, the draw's number for a drawn
-    /// one.
+    /// What separates this run's keys from another run's under the one engine: nothing for a
+    /// sequence row, the draw's number for a drawn one.
     run: &'r str,
     /// The ring the row's host lends, where a side runs the hash policy.
     ring: Option<ByAnswers>,
@@ -225,16 +209,14 @@ fn address(side: &str, at: usize) -> String {
     format!("http://{side}-{at}:8000")
 }
 
-/// A caller's ring built from a row's recorded answers, for a row with a
-/// side under the hash policy. A gateway lends the engine its own ring
-/// ([`PlaceRequest::ring`]), which hashes a key's text and its workers'
-/// addresses, and no row records where a key stands on it. Here a key
+/// A caller's ring built from a row's recorded answers, for a row with a side under the hash
+/// policy. A gateway lends the engine its own ring ([`PlaceRequest::ring`]), which hashes a key's
+/// text and its workers' addresses, and no row records where a key stands on it. Here a key
 /// stands at its place among the row's keys.
 ///
-/// Its walk first reaches the hash side's workers that answered its
-/// requests, in the order the row first names them. That side's other
-/// workers follow in the list's order. The order behind the answers is
-/// this replay's own.
+/// Its walk first reaches the hash side's workers that answered its requests, in the order the row
+/// first names them. That side's other workers follow in the list's order. The order behind the
+/// answers is this replay's own.
 #[derive(Debug)]
 struct ByAnswers {
     /// Each key of the row, as its run states it, and the addresses its
@@ -396,9 +378,8 @@ impl<'r> Bed<'r> {
         request.ring = self.ring.as_ref().map(|ring| ring as &dyn LentRing);
         let mut placement = match self.engine.place(&request) {
             Ok(placement) => placement,
-            // A shed by its reason, its stage and its side, as the pair
-            // placement's replay reads one. No row runs behind an admission,
-            // so no request waits at one.
+            // A shed read as the pair placement's replay reads one. No row runs behind an
+            // admission, so no request waits at one.
             Err(Unplaced::Shed {
                 reason,
                 emptied_by,
@@ -481,23 +462,20 @@ fn run(row: &Row, engine: &'static InProcess, run: &str) -> Result<Vec<Here>, &'
     Ok(answers)
 }
 
-/// The row replayed in the form its outcome was recorded in, under the
-/// engine of `spec` as a host holds it: for the life of the process.
+/// The row replayed in the form its outcome was recorded in, under the engine of `spec` as a
+/// host holds it: for the life of the process.
 ///
-/// The gateway records each draw from a fresh sticky map. The engine keeps
-/// its session table for its life, so every draw runs under the row's one
-/// engine with keys of its own, the row's with the draw's number behind
-/// them: no draw meets a pin of another.
+/// The gateway records each draw from a fresh sticky map, but the engine keeps its session table
+/// for its life. So every draw runs under the row's one engine with keys of its own, the row's
+/// with the draw's number behind them: no draw meets a pin of another.
 ///
-/// A drawn row is recorded over a hundred times the draws its replay
-/// makes, so one deviation of the recording is a tenth of a replay's. A
-/// row recorded over fewer is refused. The replay's shares are held within
-/// four deviations of the difference of two samples of the replay's size.
-/// At a ninth that is 137 counts of 6,000, about 5.7 deviations of the
-/// replay's own share.
+/// A drawn row is recorded over a hundred times the draws its replay makes, so one deviation of
+/// the recording is a tenth of a replay's. A row recorded over fewer is refused. The replay's
+/// shares are held within four deviations of the difference of two samples of the replay's size.
+/// At a ninth that is 137 counts of 6,000, about 5.7 deviations of the replay's own share.
 ///
-/// Each draw goes through the host's one call, whose seed is the calling
-/// thread's own. So a replay draws anew at every run.
+/// Each draw goes through the host's one call, whose seed is the calling thread's own, so a replay
+/// draws anew at every run.
 fn replayed(row: &Row, spec: &PolicySpec) -> Result<Replayed, String> {
     let applied = AppliedSpec::validate(spec).map_err(|err| err.to_string())?;
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
@@ -558,12 +536,8 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// The inline rows replay by themselves, so a run that reads no sheet
-/// still replays a row of each form: a key's pair kept past the loads and
-/// apart under two models, a key from the request's id, a key's turns and
-/// retries, the map's own assignments, a cap, a worker down and up, a
-/// decode that is no partner of the new prefill, a retry, and a hash
-/// prefill beside a pinned decode.
+/// The inline rows replay by themselves, so a run that reads no sheet still replays a row of
+/// each form.
 #[test]
 fn the_sticky_pair_rows_replay_answer_for_answer() {
     let (rows, found) = replay_rows(INLINE, "inline");
@@ -571,11 +545,10 @@ fn the_sticky_pair_rows_replay_answer_for_answer() {
     assert_eq!(found, Vec::<String>::new());
 }
 
-/// A drawn row's replay makes [`REPLAY_DRAWS`] draws, whatever the sheet
-/// recorded, and a row recorded over fewer than a hundred times as many is
-/// a defect. A recording of the replay's own size is one sample too: one
-/// such stood far enough from its mean that a replay in 461 left the bound
-/// by chance.
+/// A drawn row's replay makes [`REPLAY_DRAWS`] draws, whatever the sheet recorded, and a row
+/// recorded over fewer than a hundred times as many is a defect. A recording of the replay's own
+/// size is one sample too: one such stood far enough from its mean that a replay in 461 left the
+/// bound by chance.
 #[test]
 fn a_drawn_row_is_replayed_over_a_hundredth_of_its_recorded_draws() {
     let sheet: Sheet = serde_json::from_str(INLINE).expect("the inline rows");
@@ -600,16 +573,14 @@ fn a_drawn_row_is_replayed_over_a_hundredth_of_its_recorded_draws() {
     assert!(found[0].contains("recorded over 599999 draws"), "{found:?}");
 }
 
-/// Two rows of this crate's own, which no gateway recorded: a worker of a
-/// hash side that stops being routable and starts again, a row for each
-/// side. The key goes to the next worker of its ring's walk and comes back
-/// to its own, as a ring places it.
+/// Two rows of this crate's own, which no gateway recorded: a worker of a hash side stops being
+/// routable and starts again, a row for each side. The key goes to the next worker of its ring's
+/// walk and comes back to its own, as a ring places it.
 ///
-/// A pin does not: under the sticky map's `delegate` a pinned side stays
-/// with the worker placed last, as the row of a prefill down says
-/// ([`INLINE`]). The other side keeps its pin all along. The gateway's
-/// sticky map leaves a role under the hash policy to that policy
-/// (`sticky_for` in `model_gateway/src/policies/registry.rs`).
+/// A pin does not: under the sticky map's `delegate` a pinned side stays with the worker placed
+/// last, as the row of a prefill down says ([`INLINE`]). The other side keeps its pin all along.
+/// The gateway's sticky map leaves a role under the hash policy to that policy (`sticky_for` in
+/// `model_gateway/src/policies/registry.rs`).
 #[test]
 fn a_hash_sides_key_follows_its_ring_past_a_worker_down_and_back() {
     let (rows, found) = replay_rows(OWN, "own");
@@ -617,9 +588,8 @@ fn a_hash_sides_key_follows_its_ring_past_a_worker_down_and_back() {
     assert_eq!(found, Vec::<String>::new());
 }
 
-/// Rows in a sheet's form that state a ring's walk by their answers
-/// ([`ByAnswers`]). A walk is the first worker a key's requests name, then
-/// the one they name while that worker is down.
+/// Rows in a sheet's form that state a ring's walk by their answers ([`ByAnswers`]): the first
+/// worker a key's requests name, then the one they name while that worker is down.
 const OWN: &str = r#"{
   "rows": [
     {

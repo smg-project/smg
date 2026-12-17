@@ -40,8 +40,8 @@ pub(crate) use smg_grand_central::tracking::{
 use smg_grand_central::{
     engine::{
         Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
-        IssuedSession, LentList, LiftedVeto, LimitAmount, MediaCounts, OverlapSource,
-        PairAdmission, PairLists, PairSide, Phase, PlaceRequest, Preemptible, References,
+        IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
+        PairLists, PairSide, Phase, PlaceRequest, Preemptible, References,
         Refusal as EngineRefusal, RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket,
         Turn, Unplaced, WorkerLists,
     },
@@ -56,6 +56,7 @@ use smg_worker::{
     identity::basic::{
         ConnectionMode, ConnectionModeExt, RuntimeType, Worker, WorkerLoadGuard, WorkerType,
     },
+    registry::RoutingSnapshot,
 };
 use tracing::{debug, warn};
 
@@ -136,10 +137,7 @@ impl WireConstraint {
     /// every narrowing to a retained plan's wire goes through, so the pools
     /// a placement searches and the ones it judges cannot drift apart.
     pub(crate) fn admits(wire: Option<Self>, worker: &dyn Worker) -> bool {
-        wire.is_none_or(|wire| {
-            worker.metadata().spec.runtime_type == wire.runtime
-                && *worker.connection_mode() == wire.connection
-        })
+        wire.is_none_or(|wire| RoutingSnapshot::wire_of(worker) == (wire.runtime, wire.connection))
     }
 }
 
@@ -275,8 +273,8 @@ impl<'a> PlacementInputs<'a> {
 
 /// The pool a placement draws from, before the availability filter.
 ///
-/// Borrowed straight from the registry when no wire is pinned, so the hot
-/// path does not clone the snapshot per request.
+/// A list of the snapshot, borrowed, so the hot path does not clone one per
+/// request; a caller that narrows it further keeps its own.
 pub(crate) enum Candidates {
     Shared(Arc<[Arc<dyn Worker>]>),
     Pinned(Vec<Arc<dyn Worker>>),
@@ -285,16 +283,12 @@ pub(crate) enum Candidates {
 impl Candidates {
     /// `pool` whole, or its part on `wire` when a retry pins the retained
     /// plan's runtime and transport.
-    pub(crate) fn of(pool: Arc<[Arc<dyn Worker>]>, wire: Option<WireConstraint>) -> Self {
-        match wire {
-            None => Self::Shared(pool),
-            Some(_) => Self::Pinned(
-                pool.iter()
-                    .filter(|w| WireConstraint::admits(wire, w.as_ref()))
-                    .cloned()
-                    .collect(),
-            ),
-        }
+    pub(crate) fn of(
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
+        wire: Option<WireConstraint>,
+    ) -> Self {
+        Self::Shared(Arc::clone(drawn_list(snapshot, pool, wire)))
     }
 
     pub(crate) fn as_slice(&self) -> &[Arc<dyn Worker>] {
@@ -304,13 +298,28 @@ impl Candidates {
         }
     }
 
-    /// The snapshot's own list, when the candidates are that list whole.
+    /// The snapshot's own list, when the candidates are one.
     #[cfg(test)]
     fn shared(&self) -> Option<&Arc<[Arc<dyn Worker>]>> {
         match self {
             Self::Shared(shared) => Some(shared),
             Self::Pinned(_) => None,
         }
+    }
+}
+
+/// The list of `snapshot` a placement draws from: `pool` whole, or its part
+/// on the retained plan's `wire`.
+fn drawn_list(
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    wire: Option<WireConstraint>,
+) -> &Arc<[Arc<dyn Worker>]> {
+    match wire {
+        None => snapshot.pool(pool),
+        Some(wire) => snapshot
+            .routing()
+            .pool_on(pool, wire.runtime, wire.connection),
     }
 }
 
@@ -514,7 +523,7 @@ pub(crate) fn candidates(
     pool: RoutingPool,
     wire: Option<WireConstraint>,
 ) -> Candidates {
-    Candidates::of(registry.get_routing_pool(model_id, pool), wire)
+    Candidates::of(&registry.get_routing_snapshot(model_id), pool, wire)
 }
 
 /// The part of `candidates` a request's `filter` accepts, in their order,
@@ -792,10 +801,11 @@ fn row_name(policies: &PolicyRegistry, side: Option<RowSide>, label: &'static st
 /// of the request's blocks a placement states its worker holds
 /// ([`Placement::overlap`]), a miss as zero. `blocks` of `of` are that
 /// statement's two numbers. One that states nothing, `of` at zero, observes
-/// nothing.
+/// nothing. It is observed under the selection [`BY_ENGINE`]: no selection
+/// policy of the gateway decided it.
 fn observe_match_ratio(blocks: u16, of: u16) {
     if of != 0 {
-        Metrics::record_cache_aware_match_ratio(f64::from(blocks) / f64::from(of));
+        Metrics::record_cache_aware_match_ratio(BY_ENGINE, f64::from(blocks) / f64::from(of));
     }
 }
 
@@ -901,7 +911,8 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     engine: &'static InProcess,
     policies: &PolicyRegistry,
     model_id: &str,
-    lent: LentList<'_>,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
     ring: Option<&dyn LentRing>,
     wire: Option<WireConstraint>,
     inputs: &PlacementInputs<'_>,
@@ -931,7 +942,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             placed_of::<COUNTED>(
                 policies,
                 model_id,
-                cache_trace::observe(lent.workers),
+                cache_trace::observe(snapshot.pool(pool)),
                 consenting(engine, move || match held {
                     Some(_) => engine.place_by(request, held).0,
                     None => place_named(engine, request, inputs.headers),
@@ -950,7 +961,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
         placed.map(|placed| placed.issuing(issued))
     };
     with_single_request::<false, _>(
-        engine, model_id, lent, ring, wire, inputs, stated, places, says,
+        engine, model_id, snapshot, pool, ring, wire, inputs, stated, places, says,
     )
 }
 
@@ -971,10 +982,11 @@ fn place_named<'a>(
     }
 }
 
-/// Makes the engine's request for a single placement over `lent` and hands
-/// it to `with`: what [`placed_by_engine`] states of a request, for each
-/// call that states one. A gateway under a controller states its request
-/// twice, once on each side of its wait for the controller's answer.
+/// Makes the engine's request for a single placement over `snapshot`'s
+/// `pool` and hands it to `with`: what [`placed_by_engine`] states of a
+/// request, for each call that states one. A gateway under a controller
+/// states its request twice, once on each side of its wait for the
+/// controller's answer.
 ///
 /// Under a spec in force that issues session ids the request is lent a
 /// value of this call's own for the id the engine issues it
@@ -1003,7 +1015,8 @@ fn place_named<'a>(
 fn with_single_request<const REALTIME: bool, R>(
     engine: &InProcess,
     model_id: &str,
-    lent: LentList<'_>,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
     ring: Option<&dyn LentRing>,
     wire: Option<WireConstraint>,
     inputs: &PlacementInputs<'_>,
@@ -1016,7 +1029,7 @@ fn with_single_request<const REALTIME: bool, R>(
     // Made where the list holds no worker alone: a list with workers pays
     // the test of its length.
     let own;
-    let mut lent = lent;
+    let mut lent = snapshot.lent(pool);
     if lent.workers.is_empty() {
         own = smg_grand_central::engine::ListCell::default();
         lent.cell = &own;
@@ -1024,7 +1037,7 @@ fn with_single_request<const REALTIME: bool, R>(
     let mut tried = TriedIds::new();
     // Asked on a retry alone: a first attempt tried no engine and pays no call.
     if !inputs.tried.is_empty() {
-        tried_ids(lent.workers, inputs.tried, &mut tried);
+        tried_ids(snapshot.routing(), pool, inputs.tried, &mut tried);
     }
     let lacking = Cell::new(None);
     let block = Cell::new(None);
@@ -1251,9 +1264,8 @@ fn single_of_by_engine<'k, const COUNTED: bool>(
     let stated = stated();
     let ring = ModelRing::of(engine, policies, model_id, snapshot, &[Phase::Single]);
     let ring = ring.lent();
-    let lent = snapshot.lent(pool);
     placed_by_engine::<COUNTED>(
-        engine, policies, model_id, lent, ring, wire, &inputs, stated, answer,
+        engine, policies, model_id, snapshot, pool, ring, wire, &inputs, stated, answer,
     )
 }
 
@@ -1687,7 +1699,6 @@ fn single_ask<'k, const REALTIME: bool>(
     stated: Stated,
 ) -> Ask<'k> {
     let (engine, under) = (asking.engine, &*asking.under);
-    let lent = snapshot.lent(pool);
     let named = named_profile(engine, inputs.headers);
     let keyed = engine.needs_ring(&[Phase::Single]);
     // A single request's ask lends the lender of no worker too, the one a
@@ -1701,7 +1712,7 @@ fn single_ask<'k, const REALTIME: bool>(
     // The ask's frame states the issued id, and its answer is no placed
     // one yet: nothing is put on it here.
     let ask = with_single_request::<REALTIME, _>(
-        engine, model_id, lent, ring, wire, inputs, stated, asks, no_id,
+        engine, model_id, snapshot, pool, ring, wire, inputs, stated, asks, no_id,
     );
     Box::pin(async move { AskedSingle(Box::new(ask.await)) })
 }
@@ -1737,25 +1748,15 @@ fn classic_over(
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
 ) -> Option<Arc<dyn Worker>> {
-    let list = snapshot.pool(pool);
-    if wire.is_none() {
-        let whole = NamedList {
-            list,
-            positions: None,
-        };
-        return select_among(registry, policies, model_id, list, Some(whole), inputs);
-    }
-    // A retry pinned to its retained plan's wire: a list of its own, which
-    // nobody names.
-    let pinned = Candidates::of(Arc::clone(list), wire);
-    select_among(
-        registry,
-        policies,
-        model_id,
-        pinned.as_slice(),
-        None,
-        inputs,
-    )
+    // A placement pinned to its retained plan's wire draws the pool's part on
+    // it unnamed: that part may be the pool's own list, and naming it would
+    // share one rotation between a pool's placements and their retries.
+    let list = drawn_list(snapshot, pool, wire);
+    let named = wire.is_none().then_some(NamedList {
+        list,
+        positions: None,
+    });
+    select_among(registry, policies, model_id, list, named, inputs)
 }
 
 /// Why a pass of the single-worker selection placed nobody.
@@ -3742,10 +3743,17 @@ fn with_pair_request<'e, R>(
     // The gateway's standing vetoes are on its worker objects, which
     // the engine reads: none is stated beside a list.
     let lists = PairLists::of(prefill, decode, classes, admission);
-    // A failed attempt lists both its engines, whichever side failed.
+    // A failed attempt lists both its engines, whichever side failed, each
+    // looked up in its side's pool of the generation the lists are of.
     let (mut tried, mut decodes_tried) = (TriedIds::new(), TriedIds::new());
-    tried_ids(prefill.workers, inputs.tried, &mut tried);
-    tried_ids(decode.workers, inputs.tried, &mut decodes_tried);
+    let (prefills, decodes) = pairs.wire.pools();
+    tried_ids(pairs.generation(), prefills, inputs.tried, &mut tried);
+    tried_ids(
+        pairs.generation(),
+        decodes,
+        inputs.tried,
+        &mut decodes_tried,
+    );
     tried.append(&mut decodes_tried);
     let ring;
     let lacking = Cell::new(None);
@@ -3774,12 +3782,13 @@ fn with_pair_request<'e, R>(
             ring = ModelRing::of(engine, policies, model_id, encode.generation, &sides);
             // Every place of the encoder list is open and none is masked:
             // the engine's own maker says so.
-            let lists = EncodeLists::of(
+            let mut lists = EncodeLists::of(
                 lists,
                 encode.generation.lent(RoutingPool::GrpcEncode),
                 &encode.columns.facts,
                 &encode.columns.prefill_classes,
             );
+            lists.prepared_input = encode.columns.prepared_input;
             let lists = WorkerLists::Encode(lists);
             let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
             request.encode = Some(encode.items);

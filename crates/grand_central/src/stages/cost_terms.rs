@@ -8,10 +8,8 @@ pub(crate) enum CostTerm {
     InFlight,
     /// The sends to the row that no report of it shows yet.
     SentRequests,
-    /// The prompt tokens of those sends: the count each one stated, and
-    /// for a send that stated none the bytes of its text over four. A
-    /// stage that names it asks for each request's size
-    /// ([`Coefficients::sizes_sends`]).
+    /// Prompt tokens of those sends: each one's stated count, else its text's bytes over four.
+    /// A stage that names it asks for each request's size ([`Coefficients::sizes_sends`]).
     SentTokens,
 }
 
@@ -50,12 +48,11 @@ impl CostTerm {
     }
 }
 
-/// The family of names that read a signal the document declares:
-/// `signal.<name>`. A stage resolves the name where it is built.
+/// The family of names that read a signal the document declares (`signal.<name>`); a stage
+/// resolves the name where it is built.
 pub(crate) const SIGNAL_FAMILY: &str = "signal.";
 
-/// The signal a written name reads: what stands behind `signal.`, where
-/// the name is of that family.
+/// The signal a written name reads: what follows `signal.`, where the name is of that family.
 pub(crate) fn signal_named(written: &str) -> Option<&str> {
     written.strip_prefix(SIGNAL_FAMILY)
 }
@@ -114,20 +111,18 @@ impl Coefficients {
         self.active_kv != 0.0 || self.kv_usage != 0.0 || self.running != 0.0
     }
 
-    /// Whether a term prices the sends by their tokens (`sent.tokens`). A
-    /// send of text alone is counted there by its text's bytes, which a
-    /// host that can send a request on without reading its prompt may
-    /// leave unstated where no stage asks for a request's size
-    /// ([`Needs::prompt_size`](crate::document::Needs::prompt_size)). So a
-    /// stage that holds such a term asks for it.
+    /// Whether a term prices the sends by their tokens (`sent.tokens`). A send of text alone
+    /// is counted there by its text's bytes, which a host that can send a request on without
+    /// reading its prompt may leave unstated where no stage asks for a request's size
+    /// ([`Needs::prompt_size`](crate::document::Needs::prompt_size)). So a stage that holds
+    /// such a term asks for it.
     pub(crate) fn sizes_sends(&self) -> bool {
         self.sent_tokens != 0.0
     }
 
-    /// Adds the sends' two terms to `sum` in name order: the requests,
-    /// then their tokens, stated or estimated. The one routine a pass
-    /// that prices a profile's count of sends closes a row's sum by. A
-    /// pass reads the count first, so it holds no sum across that read.
+    /// Adds the sends' two terms to `sum` in name order: the requests, then their tokens,
+    /// stated or estimated. The one routine a pass that prices a profile's count of sends
+    /// closes a row's sum by. A pass reads the count first, so it holds no sum across that read.
     #[inline(always)]
     pub(crate) fn add_sent(&self, sum: &mut f64, sent: DispatchCounts) {
         *sum += f64::from(sent.requests) * self.sent_requests;
@@ -173,13 +168,13 @@ impl Coefficients {
         Some(sum)
     }
 
-    /// The report's terms summed for a reader that keeps a sum of many
-    /// rows, off a request's road ([`Self::add_report`], every optional
-    /// value asked): `None` where the report lacks a value a term names.
+    /// The report's terms summed, for a reader that keeps a sum of many rows off a request's
+    /// road ([`Self::add_report`], every optional value asked): `None` where the report lacks
+    /// a value a term names.
     #[cfg(feature = "in-process")]
     pub(crate) fn report_sum(&self, row: &LoadRow) -> Option<f64> {
         let lacks_resident = self.resident_tokens != 0.0 && !row.resident_counted;
-        // A queue reported by depth alone gives no count of its tokens.
+        // Depth alone, as in `add_report`, gives no count of the queue's tokens.
         let lacks_waiting = self.waiting_uncached_tokens != 0.0
             && row.waiting_uncached_tokens == 0
             && row.queued != 0;
