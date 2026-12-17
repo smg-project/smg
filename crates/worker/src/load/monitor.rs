@@ -114,7 +114,7 @@ use tracing::{debug, info, warn};
 #[cfg(feature = "workflow")]
 use crate::connection::engine::EngineConnector;
 use crate::{
-    connection::engine::LoadSource,
+    connection::engine::{LoadObservation, LoadSource},
     health::liveness,
     identity::{
         basic::{try_http_client, ConnectionMode, Worker},
@@ -1040,15 +1040,14 @@ impl PolledWidth {
     }
 }
 
-/// A native observation is ordered by the shared cache clock. The only
-/// in-place change is zero_queue_counts on the last cancellation, which
-/// clears request and resident counts without advancing that clock.
-fn native_order(row: &SchedulerLoadSnapshot) -> (Option<Instant>, bool) {
+/// Cache revisions order local KV changes without redating pressure.
+/// For an unversioned tie, clearing the last request still wins.
+fn native_order(row: &SchedulerLoadSnapshot) -> (Option<Instant>, u16, bool) {
     let drained = row.num_running_reqs == 0
         && row.num_waiting_reqs == 0
         && row.num_waiting_uncached_tokens == 0
         && row.num_resident_tokens.unwrap_or(0) == 0;
-    (row.sampled_at, drained)
+    (row.sampled_at, row.native_revision, drained)
 }
 
 impl PushedFile {
@@ -1248,6 +1247,15 @@ impl PushedFile {
         let floor = w.coverage.floor().max(observed).max(polled_w.unwrap_or(0));
         let count = rows.max(if pinned { 1 } else { floor });
         self.report.dp_rank_count = i32::try_from(count).unwrap_or(i32::MAX);
+        // A native cache can corroborate the exact same connection's
+        // rows even when its pressure changes between polls.
+        if *self.pusher.connection_mode() == ConnectionMode::Zmq {
+            self.report.dp_rank_count_unverified = !(unanimous
+                && rows == count
+                && w.conflict.is_none()
+                && !different_members
+                && polled_w == Some(rows));
+        }
         if unanimous
             && !pinned
             && w.conflict.is_none()
@@ -1953,7 +1961,7 @@ impl<G: Generation> WorkerMonitor<G> {
         dp_rank: i32,
         record: &R,
         received_at: Instant,
-        observed_at: Option<Instant>,
+        observed_at: Option<LoadObservation>,
     ) {
         if dp_rank < 0
             || worker
@@ -1966,7 +1974,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let version = self.classic.as_ref().and_then(|sink| sink.version());
         // Direct ZMQ measures age from receipt in this gateway.
         let margin = push_margin(worker.as_ref());
-        let sampled_at = observed_at.unwrap_or_else(|| {
+        let sampled_at = observed_at.map(|o| o.sampled_at).unwrap_or_else(|| {
             record
                 .age()
                 .checked_add(margin)
@@ -2035,6 +2043,7 @@ impl<G: Generation> WorkerMonitor<G> {
         fresh.dp_rank = dp_rank;
         // Each rank keeps its own sample time. The report dates its last push.
         fresh.sampled_at = Some(sampled_at);
+        fresh.native_revision = observed_at.map_or(0, |o| o.revision);
         // The values the record named and its snapshot does not hold were
         // dropped at the snapshot's bounds. They are counted here, where
         // the record and its snapshot stand together.
@@ -2046,6 +2055,7 @@ impl<G: Generation> WorkerMonitor<G> {
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank);
         let mut retired = file.width.retired(dp_rank, sampled_at);
+        let mut native_width = None;
         if observed_at.is_some() && *worker.connection_mode() == ConnectionMode::Zmq {
             if let Some(i) = slot.ok().filter(|&i| file.samples[i].belongs_to(version)) {
                 let current = &report.loads[i];
@@ -2057,7 +2067,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     liveness::on_load_report(
                         worker,
                         runtime.as_deref(),
-                        report.total_waiting_reqs(),
+                        file.for_verdict(&file.report, version).total_waiting_reqs(),
                         record.engine_silence(),
                         record.reports_every_step(),
                         record.prefill_pending(),
@@ -2071,6 +2081,11 @@ impl<G: Generation> WorkerMonitor<G> {
                     && !current.is_placeholder
                 {
                     retired = false;
+                    native_width = file
+                        .width
+                        .polled
+                        .map(|(n, ..)| n)
+                        .filter(|&n| record.dp_rank_count().map(|v| v as usize) == Some(n));
                 }
             }
         }
@@ -2193,7 +2208,20 @@ impl<G: Generation> WorkerMonitor<G> {
             row.is_placeholder = stated == Some(0);
             s.date(row, (sampled_at, received_at), version, width);
             s.verdict_excluded = exclude;
-            report.sampled_at = Some(sampled_at);
+            // A native cache correction updates the reading, not the
+            // membership certified by the poll or its peers' sample times.
+            if let Some(count) = native_width.filter(|_| stale) {
+                s.width = RowWidth::Verified {
+                    count,
+                    pushed_floor: 0,
+                };
+                s.pushed_sample_at = None;
+            }
+            report.sampled_at = if observed_at.is_some() {
+                report.loads.iter().filter_map(|r| r.sampled_at).min()
+            } else {
+                Some(sampled_at)
+            };
         }
         report.timestamp.clear();
         file.refresh_rank_count();
@@ -2594,6 +2622,7 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         let listed = load.loads.len();
         let mut pushed = 0;
+        let mut native_covered = 0;
         let mut copied_pressure = 0;
         let mut oldest_copied = received;
         let mut refreshed = false;
@@ -2618,7 +2647,8 @@ impl<G: Generation> WorkerMonitor<G> {
                 && newer
                 && !row.is_placeholder
                 && sample.counts_for_verdict(version)
-                && sample.advertised_width() == poll_target;
+                && (sample.advertised_width() == poll_target
+                    || matches!(sample.width,RowWidth::Verified{count,..} if count==poll_target));
             if newer && slot.is_some() && dated & rank_bit(*rank) != 0 {
                 sample.corroborate(poll_target, asked);
             }
@@ -2726,6 +2756,15 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
             sample.unpublished = false;
+            // Keep the verified cache's membership independently of
+            // a newer pressure observation from the same engine.
+            if current_native && clear_floor && !stale {
+                sample.width = row_width(sample.width);
+                if sample.pushed_sample_at.is_some_and(|at| at < asked) {
+                    sample.pushed_sample_at = None;
+                }
+                native_covered += 1;
+            }
             if clear_floor
                 && slot.is_some()
                 && polled_verified.is_some()
@@ -2810,7 +2849,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 ctx,
             );
         }
-        if native && !stale && width.mask & !rank_mask(&file.report) != 0 {
+        if native && !stale && (width.pinned || width.mask & !rank_mask(&file.report) != 0) {
             file.seed_native_rows(load, version);
         }
         file.refresh_rank_count();
@@ -2821,8 +2860,9 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         if pushed > 0 {
-            // A mixed answer still needs independent width verification.
-            load.dp_rank_count_unverified = true;
+            // Only the exact native listing independently verified each
+            // retained pressure row against the same connection.
+            load.dp_rank_count_unverified |= native_covered != pushed || !same_members;
             load.sampled_at = Some(report.sampled_at.map_or(received, |at| at.min(received)));
         }
         if copied_pressure > 0 {

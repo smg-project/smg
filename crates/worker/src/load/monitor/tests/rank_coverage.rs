@@ -2141,6 +2141,13 @@ async fn rank_width_a_rejected_receipt_keeps_poll_only_queues() {
     assert_eq!(report.loads[1].num_waiting_uncached_tokens, 10000);
 }
 
+fn observed(sampled_at: Instant) -> LoadObservation {
+    LoadObservation {
+        sampled_at,
+        revision: 0,
+    }
+}
+
 fn direct_monitor() -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
     let (registry, monitor) = build_monitor();
     let w: Arc<dyn Worker> = Arc::new(
@@ -2148,7 +2155,7 @@ fn direct_monitor() -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
             .connection_mode(ConnectionMode::Zmq)
             .overload_defaults(OverloadThresholds {
                 waiting_requests: Some(8),
-                token_usage: None,
+                token_usage: Some(0.8),
             })
             .runtime_type(RuntimeType::TokenSpeed)
             .build(),
@@ -2182,7 +2189,7 @@ async fn rank_width_zmq_orders_observations_across_a_cache_read() {
             0,
             &row,
             at(61500),
-            at(us),
+            observed(at(us)),
         );
         monitor.flush_pushed();
         let report = published_report(&monitor, w.url());
@@ -2278,14 +2285,14 @@ async fn rank_width_the_native_stream_cannot_vote_twice_on_a_cached_reading() {
     polled_between(&monitor, &w, (at(200), at(210)), poll);
     assert!(w.is_overloaded());
     let before = monitor.load_snapshot();
-    monitor.apply_load_observation(&w, 0, &idle, at(220), Some(at(190)));
+    monitor.apply_load_observation(&w, 0, &idle, at(220), Some(observed(at(190))));
     monitor.flush_pushed();
     assert!(w.is_overloaded());
     assert!(Arc::ptr_eq(&before, &monitor.load_snapshot()));
     let busy = rank_push(2, 4).with_requests(0, 8);
-    monitor.apply_load_observation(&w, 1, &busy, at(230), Some(at(195)));
+    monitor.apply_load_observation(&w, 1, &busy, at(230), Some(observed(at(195))));
     assert!(w.is_overloaded());
-    monitor.apply_load_observation(&w, 0, &idle, at(240), Some(at(235)));
+    monitor.apply_load_observation(&w, 0, &idle, at(240), Some(observed(at(235))));
     monitor.flush_pushed();
     assert!(w.is_overloaded());
     assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 8);
@@ -2313,8 +2320,15 @@ async fn rank_width_zmq_cache_cancellation_survives_queued_push() {
             let mut poll = poll_response(&[(0, 0)], 1, false);
             poll.loads[0].sampled_at = Some(at(100));
             poll.sampled_at = Some(at(100));
-            let deliver =
-                || monitor.apply_load_observation(&w, 0, &busy, at(delivery), Some(at(measured)));
+            let deliver = || {
+                monitor.apply_load_observation(
+                    &w,
+                    0,
+                    &busy,
+                    at(delivery),
+                    Some(observed(at(measured))),
+                );
+            };
             if delivery < 160 {
                 deliver();
             }
@@ -2367,7 +2381,8 @@ async fn rank_width_a_replayed_receipt_cannot_outlive_a_cache_refresh() {
         let t = Instant::now();
         let at = |ms| t + Duration::from_millis(ms);
         let busy = rank_push(1, 4).with_requests(0, 8);
-        let observe = |ms| monitor.apply_load_observation(&w, 0, &busy, at(ms), Some(at(100)));
+        let observe =
+            |ms| monitor.apply_load_observation(&w, 0, &busy, at(ms), Some(observed(at(100))));
         observe(110);
         let mut first = poll_response(&[(0, 0)], 1, false);
         first.loads[0].sampled_at = Some(at(100));
@@ -2395,7 +2410,8 @@ async fn rank_width_a_native_clear_wins_a_tie_in_both_orders() {
         poll.loads[0].sampled_at = Some(at(100));
         poll.loads[0].num_waiting_reqs = 8;
         let idle = rank_push(1, 4).with_requests(0, 0);
-        let clear = || monitor.apply_load_observation(&w, 0, &idle, at(delivered), Some(at(100)));
+        let clear =
+            || monitor.apply_load_observation(&w, 0, &idle, at(delivered), Some(observed(at(100))));
         if delivered < 160 {
             clear();
         }
@@ -2424,7 +2440,8 @@ async fn rank_width_a_surviving_native_rank_can_advance_before_the_shrink_poll()
         poll.loads[0].sampled_at = Some(at(90));
         poll.sampled_at = Some(at(90));
         let busy = rank_push(1, 4).with_requests(0, 8);
-        let deliver = || monitor.apply_load_observation(&w, 0, &busy, at(delivered), Some(at(99)));
+        let deliver =
+            || monitor.apply_load_observation(&w, 0, &busy, at(delivered), Some(observed(at(99))));
         if delivered < 110 {
             deliver();
         }
@@ -2434,7 +2451,13 @@ async fn rank_width_a_surviving_native_rank_can_advance_before_the_shrink_poll()
         }
         monitor.flush_pushed();
         assert!(w.is_overloaded(), "delivery at {delivered}");
-        assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 8);
+        let report = published_report(&monitor, w.url());
+        assert_eq!(report.total_waiting_reqs(), 8);
+        assert_eq!(
+            report.verified_dp_rank_count(),
+            Some(1),
+            "delivery at {delivered}"
+        );
     }
 }
 
@@ -2443,7 +2466,7 @@ async fn rank_width_a_replacement_can_report_the_same_native_sample() {
     let (monitor, w) = direct_monitor();
     let t = Instant::now();
     let busy = rank_push(1, 4).with_requests(0, 8);
-    monitor.apply_load_observation(&w, 0, &busy, t, Some(t));
+    monitor.apply_load_observation(&w, 0, &busy, t, Some(observed(t)));
     monitor.flush_pushed();
     let registry = &monitor.worker_registry;
     let id = registry.get_id_by_url(w.url()).unwrap();
@@ -2459,7 +2482,13 @@ async fn rank_width_a_replacement_can_report_the_same_native_sample() {
     );
     next.set_status(WorkerStatus::Ready);
     assert!(registry.replace(&id, Arc::clone(&next)));
-    monitor.apply_load_observation(&next, 0, &busy, t + Duration::from_millis(10), Some(t));
+    monitor.apply_load_observation(
+        &next,
+        0,
+        &busy,
+        t + Duration::from_millis(10),
+        Some(observed(t)),
+    );
     monitor.flush_pushed();
     assert!(next.is_overloaded());
     assert!(monitor.load_snapshot().report_for_worker(&next).is_some());
@@ -2473,11 +2502,135 @@ async fn rank_width_a_peer_replay_uses_the_unpublished_queue_for_liveness() {
     let at = |ms| t + Duration::from_millis(ms);
     let busy = rank_push(2, 4).with_requests(0, 8);
     let idle = rank_push(2, 4).with_requests(0, 0);
-    monitor.apply_load_observation(&w, 0, &busy, at(10), Some(t));
-    monitor.apply_load_observation(&w, 1, &idle, at(20), Some(t));
+    monitor.apply_load_observation(&w, 0, &busy, at(10), Some(observed(t)));
+    monitor.apply_load_observation(&w, 1, &idle, at(20), Some(observed(t)));
     monitor.flush_pushed();
-    monitor.apply_load_observation(&w, 0, &idle, at(30), Some(at(25)));
-    monitor.apply_load_observation(&w, 1, &idle, at(40), Some(t));
+    monitor.apply_load_observation(&w, 0, &idle, at(30), Some(observed(at(25))));
+    monitor.apply_load_observation(&w, 1, &idle, at(40), Some(observed(t)));
     assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 8);
     assert_eq!(w.runtime_state().unwrap().swap_waiting_reqs(0), 0);
+}
+
+#[tokio::test]
+async fn rank_width_a_native_clear_keeps_the_peer_dispatch_cutoff() {
+    let (monitor, w) = direct_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut poll = poll_response(&[(0, 0), (1, 0)], 2, false);
+    poll.loads[0].sampled_at = Some(at(50));
+    poll.loads[1].sampled_at = Some(at(100));
+    poll.loads[1].num_waiting_reqs = 8;
+    poll.sampled_at = Some(at(50));
+    polled_at(&monitor, &w, at(150), poll);
+    let idle = rank_push(2, 4).with_requests(0, 0);
+    monitor.apply_load_observation(&w, 1, &idle, at(160), Some(observed(at(100))));
+    monitor.flush_pushed();
+    let report = published_report(&monitor, w.url());
+    assert_eq!(report.total_waiting_reqs(), 0);
+    assert_eq!(report.sampled_at, Some(at(50)));
+}
+
+#[tokio::test]
+async fn rank_width_a_native_replay_does_not_count_omitted_waiters() {
+    let (monitor, w) = direct_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let busy = rank_push(2, 4).with_requests(0, 8);
+    monitor.apply_load_observation(&w, 1, &busy, at(10), Some(observed(t)));
+    monitor.flush_pushed();
+    let mut reply = poll_response(&[(0, 0)], 2, true);
+    reply.loads[0].sampled_at = Some(at(100));
+    polled_at(&monitor, &w, at(150), reply);
+    let idle = rank_push(2, 4).with_requests(0, 0);
+    monitor.apply_load_observation(&w, 0, &idle, at(160), Some(observed(at(100))));
+    assert_eq!(w.runtime_state().unwrap().swap_waiting_reqs(0), 0);
+}
+
+#[tokio::test]
+async fn rank_width_a_pinned_reconnect_restores_the_native_cache_row() {
+    let (registry, monitor) = build_monitor();
+    let w: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("tcp://localhost:31005")
+            .connection_mode(ConnectionMode::Zmq)
+            .dp_config(1, 2)
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(8),
+                token_usage: None,
+            })
+            .build(),
+    );
+    w.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let busy = rank_push(2, 4).with_requests(0, 8);
+    monitor.apply_load_observation(&w, 1, &busy, at(10), Some(observed(t)));
+    monitor.flush_pushed();
+    polled_at(&monitor, &w, at(50), WorkerLoadResponse::default());
+    let mut poll = poll_response(&[(1, 0)], 1, false);
+    poll.loads[0].sampled_at = Some(at(100));
+    polled_at(&monitor, &w, at(150), poll);
+    monitor.apply_load_observation(&w, 1, &busy, at(160), Some(observed(at(100))));
+    monitor.flush_pushed();
+    assert!(!w.is_overloaded());
+    assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 0);
+}
+
+#[tokio::test]
+async fn rank_width_a_native_admission_can_revoke_idle_kv_without_a_new_sample() {
+    let (monitor, w) = direct_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut poll = poll_response(&[(0, 0)], 1, false);
+    poll.loads[0].sampled_at = Some(at(100));
+    poll.loads[0].token_usage = 0.9;
+    poll.loads[0].active_token_usage = Some(0.);
+    let live = rank_push(1, 4).with_requests(0, 0).token_usage(0.9);
+    monitor.apply_load_observation(
+        &w,
+        0,
+        &live,
+        at(155),
+        Some(LoadObservation {
+            sampled_at: at(100),
+            revision: 1,
+        }),
+    );
+    assert!(w.is_overloaded());
+    polled_between(&monitor, &w, (at(150), at(160)), poll);
+    assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_a_second_cache_read_cannot_reverse_a_survivors_clear() {
+    let (monitor, w) = direct_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), t);
+    }
+    monitor.flush_pushed();
+    let mut poll = poll_response(&[(0, 0)], 1, false);
+    poll.loads[0].num_waiting_reqs = 8;
+    poll.loads[0].sampled_at = Some(at(90));
+    poll.sampled_at = Some(at(90));
+    polled_at(&monitor, &w, at(100), poll.clone());
+    assert!(w.is_overloaded());
+    let idle = rank_push(1, 4).with_requests(0, 0);
+    monitor.apply_load_observation(
+        &w,
+        0,
+        &idle,
+        at(130),
+        Some(LoadObservation {
+            sampled_at: at(90),
+            revision: 1,
+        }),
+    );
+    assert!(!w.is_overloaded());
+    polled_between(&monitor, &w, (at(120), at(140)), poll);
+    assert!(!w.is_overloaded());
+    let report = published_report(&monitor, w.url());
+    assert_eq!(report.total_waiting_reqs(), 0);
+    assert_eq!(report.verified_dp_rank_count(), Some(1));
 }

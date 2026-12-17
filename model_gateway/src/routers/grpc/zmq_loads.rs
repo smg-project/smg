@@ -1,11 +1,11 @@
 //! Load records from direct-ZMQ reports, retaining their receipt times.
 
-use std::{collections::VecDeque, time::Instant};
+use std::collections::VecDeque;
 
 use engine_zmq_client::protocol::EngineLoad as NativeLoad;
 use futures::stream;
 use smg_grpc_client::common_proto::{EngineLoad, KvEventBatch};
-use smg_worker::connection::engine::LoadObservationStream;
+use smg_worker::connection::engine::{LoadObservation, LoadObservationStream};
 use tokio::sync::watch;
 use tonic::Status;
 
@@ -15,8 +15,8 @@ struct ZmqLoads {
     client: ZmqEngineClient,
     updates: watch::Receiver<()>,
     ranks: Vec<(i32, u32)>,
-    seen: Vec<Option<Instant>>,
-    pending: VecDeque<(i32, NativeLoad, Instant)>,
+    seen: Vec<Option<LoadObservation>>,
+    pending: VecDeque<(i32, NativeLoad, LoadObservation)>,
     sample: u64,
 }
 
@@ -33,7 +33,7 @@ pub(super) fn ensure_alive(client: &ZmqEngineClient) -> Result<(), Status> {
 }
 
 impl ZmqLoads {
-    async fn next(&mut self) -> Result<(KvEventBatch, Option<Instant>), Status> {
+    async fn next(&mut self) -> Result<(KvEventBatch, Option<LoadObservation>), Status> {
         loop {
             // Mark the version before checking liveness so a concurrent
             // shutdown wakes changed(). Only consume updates for a new scan.
@@ -41,7 +41,8 @@ impl ZmqLoads {
                 self.updates.borrow_and_update();
             }
             ensure_alive(&self.client)?;
-            if let Some((rank, load, received_at)) = self.pending.pop_front() {
+            if let Some((rank, load, observation)) = self.pending.pop_front() {
+                let received_at = observation.sampled_at;
                 self.sample += 1;
                 let batch = KvEventBatch {
                     sequence_number: 0,
@@ -76,17 +77,22 @@ impl ZmqLoads {
                     }),
                     ..Default::default()
                 };
-                return Ok((batch, Some(received_at)));
+                return Ok((batch, Some(observation)));
             }
             for (slot, &(rank, index)) in self.ranks.iter().enumerate() {
-                let Some((load, received_at)) = self.client.engine_load_observation(index) else {
+                let Some((load, sampled_at, revision)) = self.client.engine_load_revision(index)
+                else {
                     continue;
                 };
-                if self.seen[slot] == Some(received_at) {
+                let observation = LoadObservation {
+                    sampled_at,
+                    revision,
+                };
+                if self.seen[slot] == Some(observation) {
                     continue;
                 }
-                self.seen[slot] = Some(received_at);
-                self.pending.push_back((rank, load, received_at));
+                self.seen[slot] = Some(observation);
+                self.pending.push_back((rank, load, observation));
             }
             if self.pending.is_empty() {
                 self.updates.changed().await.map_err(|_| closed())?;

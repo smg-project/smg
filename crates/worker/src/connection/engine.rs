@@ -45,10 +45,21 @@ type ConnectionCell = OnceCell<Arc<dyn EngineConnection>>;
 pub type LoadRecordStream =
     Pin<Box<dyn futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Send>>;
 
+/// A direct ZMQ cache can change local queue and KV state between
+/// engine reports. A revision orders those changes within one sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadObservation {
+    pub sampled_at: Instant,
+    pub revision: u16,
+}
+
 /// A native stream can supply the cache's monotonic observation time.
 /// Remote records carry only their age relative to local delivery.
 pub type LoadObservationStream = Pin<
-    Box<dyn futures::Stream<Item = Result<(KvEventBatch, Option<Instant>), tonic::Status>> + Send>,
+    Box<
+        dyn futures::Stream<Item = Result<(KvEventBatch, Option<LoadObservation>), tonic::Status>>
+            + Send,
+    >,
 >;
 
 /// A worker's connection generation. Compatible replacements adopt the slot

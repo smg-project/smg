@@ -17,7 +17,7 @@ use tracing::{error, info, warn};
 use super::port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk};
 use crate::{
     common_proto::{kv_cache_event, EngineLoad, KvEventBatch, KvSnapshotChunk},
-    connection::engine::{EngineConnection, LoadObservationStream},
+    connection::engine::{EngineConnection, LoadObservation, LoadObservationStream},
     health::liveness,
     identity::{basic::Worker, endpoint::Endpoint},
     load::monitor::WorkerMonitor,
@@ -70,7 +70,7 @@ pub trait PushedLoadSink: Send + Sync {
         dp_rank: i32,
         record: &EngineLoad,
         received_at: Instant,
-        _observed_at: Instant,
+        _observed_at: LoadObservation,
     ) {
         self.push_load(worker, dp_rank, record, received_at);
     }
@@ -93,7 +93,7 @@ impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
         dp_rank: i32,
         record: &EngineLoad,
         received_at: Instant,
-        observed_at: Instant,
+        observed_at: LoadObservation,
     ) {
         self.apply_load_observation(worker, dp_rank, record, received_at, Some(observed_at));
     }
@@ -746,7 +746,7 @@ impl Rounds {
         sub: &WorkerSubscription<'_, S>,
         batch: &KvEventBatch,
         load: &EngineLoad,
-        observed_at: Option<Instant>,
+        observed_at: Option<LoadObservation>,
     ) {
         let dp_rank = batch.dp_rank.unwrap_or(0);
         if dp_rank < 0
@@ -817,7 +817,7 @@ impl Rounds {
         mut stream: LoadObservationStream,
         worker_url: &str,
         mut on_batch: impl FnMut(&KvEventBatch),
-        mut on_load: impl FnMut(&KvEventBatch, &EngineLoad, Option<Instant>),
+        mut on_load: impl FnMut(&KvEventBatch, &EngineLoad, Option<LoadObservation>),
     ) -> StreamResult {
         use futures::StreamExt;
 
@@ -857,7 +857,7 @@ impl Rounds {
         id: S::Id,
         snapshot: &mut Option<SnapshotProgress>,
         mut on_batch: impl FnMut(),
-        mut on_load: impl FnMut(&KvEventBatch, &EngineLoad, Option<Instant>),
+        mut on_load: impl FnMut(&KvEventBatch, &EngineLoad, Option<LoadObservation>),
     ) -> StreamResult {
         use futures::StreamExt;
 
