@@ -3453,6 +3453,24 @@ async fn read_snapshot(stream: &mut BoxStream<common::KvEventBatch>) -> Vec<comm
     }
 }
 
+/// Read `stream` until its next chunk is paced (a slot held on the relay's
+/// pacer, the read pending on its wait), then leave the read in flight.
+async fn read_until_paced(relay: &KvEventRelay, stream: &mut BoxStream<common::KvEventBatch>) {
+    let deadline = Instant::now() + MOCK_DEADLINE;
+    loop {
+        assert!(
+            timeout(Duration::from_millis(10), stream.next())
+                .await
+                .is_err(),
+            "the chunk went out unpaced"
+        );
+        if !relay.snapshot_pacer.slots.lock().held.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the chunk never reached the pacer");
+    }
+}
+
 /// Past the cap, a stream gets no chunk until a served one has its last chunk or goes away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_streams_past_the_cap_wait_for_a_served_one_to_finish() {
@@ -3574,9 +3592,7 @@ async fn streams_that_leave_while_waiting_are_counted_and_owe_the_pacer_nothing(
     assert_eq!(counts.snapshot_permit_waits, 1, "{counts:?}");
     assert!(counts.snapshot_permit_wait_ms >= 100, "{counts:?}");
     // The first stream's chunk is paced past a second; it leaves meanwhile.
-    assert!(timeout(Duration::from_millis(100), first.next())
-        .await
-        .is_err());
+    read_until_paced(&relay, &mut first).await;
     drop(first);
     let started = Instant::now();
     let mut next = subscribe_from_zero(&relay);
@@ -3588,6 +3604,63 @@ async fn streams_that_leave_while_waiting_are_counted_and_owe_the_pacer_nothing(
         "the next stream waited {:?}, owing the left stream's {paced:?} too",
         started.elapsed()
     );
+}
+
+/// A stream whose snapshot build fails gives its permit back as it ends
+/// with INTERNAL, though its caller keeps it: the stream queued behind it
+/// is served without waiting for the stall watchdog.
+#[tokio::test]
+async fn a_stream_whose_snapshot_build_fails_gives_its_permit_back_as_it_ends() {
+    let lab = start_rank_lab_serving(2, 50, 1).await;
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let (build, pending) = {
+        let mut shared = lock(&lab.relay.shared);
+        let (done, built) = watch::channel(None);
+        let cut = RankCut {
+            through: 100,
+            unknown_before: 0,
+        };
+        let build = Arc::new(SnapshotBuild {
+            cuts: BTreeMap::from([(Some(0), cut), (Some(1), cut)]),
+            generation: shared.generation,
+            timestamp: 0.0,
+            built,
+        });
+        shared.snapshot_build = Arc::downgrade(&build);
+        let pending = PendingCopy {
+            shared: Arc::clone(&lab.relay.shared),
+            copy: Some(shared.state.begin_snapshot()),
+            build: Arc::downgrade(&build),
+            done,
+            endpoint: "test".to_string(),
+            oldest: None,
+            holes: 0,
+            unknown_before: 0,
+        };
+        (build, pending)
+    };
+    let mut failed = lab.subscribe(0).expect("joins the build in flight");
+    let mut queued = lab.subscribe(0).expect("queued for the one permit");
+    assert!(
+        timeout(Duration::from_millis(50), queued.next())
+            .await
+            .is_err(),
+        "the one permit is taken"
+    );
+    drop(build);
+    SNAPSHOT_BUILD_PANIC_FOR_TEST.with(|reason| reason.set(Some("an injected panic")));
+    pending.run();
+    SNAPSHOT_BUILD_PANIC_FOR_TEST.with(|reason| reason.set(None));
+    let status = read_error(&mut failed).await;
+    assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+    // `failed` is kept, not read to its end.
+    let chunk = timeout(Duration::from_secs(5), queued.next())
+        .await
+        .expect("the permit went back with the failed stream's error")
+        .expect("stream open")
+        .expect("a chunk");
+    assert!(chunk.snapshot.is_some(), "{chunk:?}");
+    drop(failed);
 }
 
 /// A stream queued for a permit ends when its relay goes away, though the
@@ -3821,12 +3894,7 @@ async fn a_stream_left_unread_mid_poll_gives_its_permit_back_after_its_wait() {
     const RATE: u64 = 16 << 10;
     let relay = relay_with_snapshot_stall(1, RATE, 4, Duration::from_millis(200));
     let mut stream = subscribe_from_zero(&relay);
-    assert!(
-        timeout(Duration::from_millis(100), stream.next())
-            .await
-            .is_err(),
-        "the chunk is paced past the read's deadline"
-    );
+    read_until_paced(&relay, &mut stream).await;
     assert_eq!(relay.snapshot_permits.available_permits(), 0);
     let deadline = Instant::now() + Duration::from_secs(10);
     while relay.snapshot_permits.available_permits() == 0 {

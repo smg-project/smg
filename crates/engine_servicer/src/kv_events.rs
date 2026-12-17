@@ -2837,6 +2837,9 @@ impl Subscriber {
                             let reason = failed
                                 .and_then(Result::err)
                                 .unwrap_or_else(|| "its build stopped".to_string());
+                            // The permit goes back with the stream's end, not
+                            // with the stream.
+                            self.snapshot = SnapshotPhase::None;
                             self.done = true;
                             return Some(Err(Status::internal(format!(
                                 "SubscribeKvEvents: the snapshot of {} could not be built: \
@@ -2935,6 +2938,7 @@ impl Subscriber {
                         }
                         Ok(None) => self.snapshot = SnapshotPhase::None,
                         Err(error) => {
+                            self.snapshot = SnapshotPhase::None;
                             self.done = true;
                             return Some(Err(Status::internal(format!(
                                 "SubscribeKvEvents: a snapshot chunk of {} could not be built: \
