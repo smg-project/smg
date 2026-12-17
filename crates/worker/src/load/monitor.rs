@@ -1543,7 +1543,13 @@ fn age_at(stated: &mut Option<CountTime>, kept: bool, at: Instant) -> Option<u32
         *stated = Some(CountTime::pushed(at));
         return None;
     }
-    let since = at.saturating_duration_since((*stated)?.published);
+    let time = stated.as_mut()?;
+    // Once readers have seen a poll count on an earlier pressure
+    // sample, publishing it again cannot make the count younger.
+    if time.poll.is_some() {
+        time.published = time.published.min(at);
+    }
+    let since = at.saturating_duration_since(time.published);
     Some(u32::try_from(since.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX))
 }
 
@@ -2020,8 +2026,19 @@ impl<G: Generation> WorkerMonitor<G> {
                 && s.pushed_sample_at.is_none()
                 && s.last_pushed_at.is_none_or(|last| sampled_at > last)
                 && s.explicit_width.is_some_and(|(_, at)| at == sampled_at)
+                && s.advertised.is_none_or(|(_, at)| at <= sampled_at)
+                && file.width.barrier.is_none_or(|at| sampled_at >= at)
             {
                 s.advertised = s.explicit_width;
+                if let RowWidth::Verified {
+                    count,
+                    pushed_floor,
+                } = &mut s.width
+                {
+                    if stated == Some(*count) {
+                        *pushed_floor = (*pushed_floor).max(*count);
+                    }
+                }
             }
             s.rejected = true;
             let corroborated = !retired
@@ -2117,6 +2134,17 @@ impl<G: Generation> WorkerMonitor<G> {
         //
         // The window's publish takes the report once, under the incarnation
         // that pushed last: the file's pusher, queued once a window.
+        // A receipt alone cannot replace a newer snapshot containing
+        // queues on ranks that have never pushed into this file.
+        if keep_live
+            && !file.queued
+            && self
+                .load_snapshot()
+                .get(url)
+                .is_some_and(|published| rank_mask(published) & !rank_mask(report) != 0)
+        {
+            return;
+        }
         if !file.queued {
             file.queued = true;
             self.pending_pushed
@@ -2474,7 +2502,19 @@ impl<G: Generation> WorkerMonitor<G> {
             if newer && slot.is_some() && dated & rank_bit(*rank) != 0 {
                 sample.corroborate(poll_target, asked);
             }
-            let pre_join = sample.verdict_excluded && slot.is_some()
+            // A push received during the RPC can carry a reading older
+            // than the request. Respect explicit host ordering otherwise.
+            let stale_pressure = !stale
+                && sample.received.is_some_and(|at| at >= asked)
+                && slot.is_some()
+                && !width.pinned
+                && polled_verified.is_some_and(|n| projected.observed.count_ones() as usize > n)
+                && sample.pushed_sample_at.is_some_and(|at| {
+                    at.checked_add(PUSHED_ONE_WAY_MARGIN)
+                        .is_some_and(|end| end < asked)
+                });
+            let pre_join = stale_pressure
+                || sample.verdict_excluded && slot.is_some()
                 || (dated & rank_bit(*rank) != 0
                     && (sample.rejected || sample.pushed_sample_at.is_some_and(|at| at < asked)));
             if !sample.keeps_rank(version, newer && !pre_join) {
@@ -2580,12 +2620,18 @@ impl<G: Generation> WorkerMonitor<G> {
                 sample.width = RowWidth::Unknown(retained);
             }
             if let Some(i) = slot {
-                if dated & rank_bit(*rank) != 0
+                if !stale
                     && sample.belongs_to(version)
                     && !row.is_placeholder
                     && !load.loads[i].is_placeholder
                 {
-                    sample.reconcile_limits(row, &load.loads[i], (asked, received));
+                    if dated & rank_bit(*rank) != 0 {
+                        sample.reconcile_limits(row, &load.loads[i], (asked, received));
+                    } else if row.max_running_requests == 0
+                        && load.loads[i].max_running_requests > 0
+                    {
+                        row.max_running_requests = load.loads[i].max_running_requests;
+                    }
                 }
                 load.loads[i].clone_from(row);
             } else {
