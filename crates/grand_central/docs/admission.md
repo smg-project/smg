@@ -441,22 +441,16 @@ The scheduler uses only those that count sends.
   At zero or less, that worker is left out.
 
 - **The running window as a limit.**
-  `limit: load.max_running` takes each worker's own running window as its limit: the most requests that it runs at once.
-  Each worker is judged by its own window, as under any limit.
-  The window is the one that the worker's fresh load report states.
-  Where no fresh report states one, it is the one that the worker's registration states by a label, `max_num_seqs` or `max_running_requests`.
-  A label has no age, so it binds a worker from its registration on, ahead of its first report.
-  The headroom is kept free of each worker's own window.
-  Such a limit needs no `view.max_report_age_ms` of its own: a stale report closes nothing there.
-  Where the spec writes none, a report never turns stale, and its window stands until the worker's next report.
+  `limit: load.max_running` reserves headroom against each worker's maximum concurrent requests.
+  A positive reported window applies within `view.max_report_age_ms` or at any age by default.
+  Otherwise the worker's `max_num_seqs` or `max_running_requests` registration label applies without expiring.
 
 - **A worker that states no window is counted and not bound.**
-  Its ceiling is infinite, so the limit never finds it overloaded: it always has capacity under that limit.
-  The pool's other workers are judged by their own windows.
-  This worker can take a turn if it has room under the other limits that count sends.
-  The gauge `smg_policy_admission_load_limit_workers_without_window` counts such workers, and the engine logs one warning for each, by its name.
-  The limit's use ratio leaves such a worker out of both of its sums.
-  Under a metric of the load report, a worker with no fresh report is left out, as under every such limit.
+  Its infinite ceiling keeps it under this limit while other workers keep their own windows.
+  It can take a turn if the other limits that count sends have room.
+- The engine names each such worker in one warning and counts it in `smg_policy_admission_load_limit_workers_without_window`.
+  The use ratio omits them from both sums.
+  A limit using a load metric still needs a valid measurement to count the worker toward queue capacity.
 
 - **A window that a controller is given as a field alone binds late.**
   A load limit asks the worker for its label, in a gateway and in a controller.
@@ -659,6 +653,7 @@ To bound the work in flight, a load limit reads a `load.` metric beside its `sen
 A failed poll leaves the last sample and its original time intact.
 A report remains fresh through `view.max_report_age_ms`, and a signal through its own `max_age_ms`.
 A limit on sends alone needs neither.
+A worker with no load record, joining or withdrawn, is vetoed only by limits that read no report.
 
 **A worker starts idle until its first report.**
 At join or startup, the monitor publishes any queued report of the `Ready` worker with its original sample time.
@@ -1792,7 +1787,7 @@ A flag passes three steps, each in a release of its own:
 | 41 | The tenant rate limiter: `--tenant-rate-limit-enabled` and `--tenant-rate-limit-config`. | An admission's `rate_limits`. | Amounts of their own for any number of tenants. A model's rule on a tenant's budget. | It stays. The row is put again once the spec's limit has run beside it. |
 | 42 | The prefill admission: `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`. | The filter `has-capacity` reads it, and a load limit bounds the pool. | Bound each worker: a profile may pick an overloaded worker where another has capacity. Hold a request for one worker's slot. | It stays until a load limit can bound one worker, which is a design of its own. |
 | 43 | A decode worker's rooms: `--pd-admission-wait-secs`, and `--disable-pd-admission`, which leaves admission to the decode engine. | The filter `has-room` reads them. | Claim a room, and wait for one. | They stay, with the row above. |
-| 44 | The overload switches: `--worker-overload-protection`, `--disable-worker-overload-protection` and `--worker-overload-shed`. | A binding's `overload.enabled` and `overload.shed_when_all_vetoed`, built. | Nothing. Under a supplied spec its words are in force today. With none, the flags set the two words of the spec that the gateway builds. | Step 1 is on main beside `--policy-spec`. Step 2 once the row is decided. Step 3 once no engine-off gateway needs them. The threshold flags stay: no spec states one. |
+| 44 | Worker overload protection, both thresholds and `--worker-overload-shed`. | Each role's load limits and the binding's `overload.shed_when_all_vetoed`. | The gateway names each supplied binding's ignored `overload.enabled` switch in one warning. | The gateway refuses the flags beside `--policy-spec`. Otherwise it prints each active threshold as a load limit. |
 | 45 | One process's guards: `--max-concurrent-requests`, `--max-connections`, `--max-payload-size`, `--multimodal-max-inflight-bytes` and `--max-background-responses`. | None. A spec is a fleet's word, and each of these guards one process. | | They stay flags. |
 
 - **Three clocks, one behind the other.**
@@ -1858,8 +1853,8 @@ A spec lists at most 16, so no label is folded.
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets by their end: `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under an entry that ages. |
 | `smg_policy_admission_held{admission}` | The tickets held now. |
 | `smg_policy_admission_wait_seconds{admission}` | How long a ticket waited, as a histogram. |
-| `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}` | The summed load of the counted workers over their summed ceilings, in one model's pool. No request is judged by it. A worker that states no running window is in neither sum. An encoders' load limit that closes nothing reads 0. |
-| `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` | The workers the load limit counts in that pool. Zero says its reports are stale, or that the encoders' pool has no list with a worker. |
+| `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}` | Summed load over summed ceilings, excluding infinite ceilings and their load. An inactive encoder limit and a pool with only infinite ceilings read 0. |
+| `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` | Workers contributing measured capacity. When this count is zero, the ratio can read 1 while the pool still serves requests. Neither gauge decides placement. |
 | `smg_policy_admission_load_limit_workers_without_window{admission,model,role,load_limit}` | The counted workers that state no running window, under a load limit of `limit: load.max_running`. Such a worker always has capacity under that load limit. |
 | `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests that an arrival put out, whether they were put back or ended: `band` is the request's own, `by_band` the arrival's. |
 | `smg_policy_tenant_priority_cut_total` | Every spec that states or reads priority shows this [unlabelled count](metrics.md#a-tenants-highest-band) of requests the engine lowered to their tenant's cap at their first decision. |
