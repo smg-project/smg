@@ -103,6 +103,26 @@ pub const fn kv_stream_error_slot(code: tonic::Code) -> usize {
     }
 }
 
+const KV_STREAM_ERROR_CODES: [tonic::Code; 17] = [
+    tonic::Code::Ok,
+    tonic::Code::Cancelled,
+    tonic::Code::Unknown,
+    tonic::Code::InvalidArgument,
+    tonic::Code::DeadlineExceeded,
+    tonic::Code::NotFound,
+    tonic::Code::AlreadyExists,
+    tonic::Code::PermissionDenied,
+    tonic::Code::ResourceExhausted,
+    tonic::Code::FailedPrecondition,
+    tonic::Code::Aborted,
+    tonic::Code::OutOfRange,
+    tonic::Code::Unimplemented,
+    tonic::Code::Internal,
+    tonic::Code::Unavailable,
+    tonic::Code::DataLoss,
+    tonic::Code::Unauthenticated,
+];
+
 /// Resync reasons in [`KvEventTotals::resyncs`] order; the first five are seeded at zero.
 pub const KV_RESYNC_REASONS: [ResyncReason; 6] = [
     ResyncReason::OutOfRange,
@@ -123,6 +143,29 @@ const fn resync_slot(reason: ResyncReason) -> usize {
         ResyncReason::SnapshotAbandoned => 5,
     }
 }
+
+const _: () = {
+    let mut i = 0;
+    while i < KvBatchDisposition::ALL.len() {
+        assert!(KvBatchDisposition::ALL[i] as usize == i);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < KvGapOutcome::ALL.len() {
+        assert!(KvGapOutcome::ALL[i] as usize == i);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < KV_RESYNC_REASONS.len() {
+        assert!(resync_slot(KV_RESYNC_REASONS[i]) == i);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < KV_STREAM_ERROR_CODES.len() {
+        assert!(kv_stream_error_slot(KV_STREAM_ERROR_CODES[i]) == i);
+        i += 1;
+    }
+};
 
 /// Snapshot of a worker's KV event counters and availability state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -155,6 +198,11 @@ impl KvEventStats {
         self.unavailable.store(false, Relaxed);
     }
 
+    pub(crate) fn clear_subscription(&self) {
+        self.events_subscribed.store(false, Relaxed);
+        self.unavailable.store(false, Relaxed);
+    }
+
     pub(crate) fn set_unavailable(&self, unavailable: bool) {
         self.unavailable.store(unavailable, Relaxed);
     }
@@ -169,6 +217,10 @@ impl KvEventStats {
 
     pub(crate) fn record_gap(&self, outcome: KvGapOutcome, missed: u64) {
         self.gaps[outcome as usize].fetch_add(1, Relaxed);
+        self.record_missed_batches(missed);
+    }
+
+    pub(crate) fn record_missed_batches(&self, missed: u64) {
         if missed > 0 {
             self.missed_batches.fetch_add(missed, Relaxed);
         }

@@ -850,7 +850,10 @@ impl Rounds {
             if let Some(load) = &batch.load {
                 on_load(&batch, load);
                 if Self::is_load_only(&batch) {
-                    Metrics::record_kv_event_batch(worker_url, "load_only");
+                    Metrics::record_kv_event_batch(
+                        worker_url,
+                        KvBatchDisposition::LoadOnly.as_str(),
+                    );
                     if let Some(state) = runtime {
                         state.record_kv_event_batch(KvBatchDisposition::LoadOnly);
                     }
@@ -870,7 +873,7 @@ impl Rounds {
                          this stream's batches of such a rank are dropped"
                     );
                 }
-                Metrics::record_kv_event_batch(worker_url, "not_indexed");
+                Metrics::record_kv_event_batch(worker_url, KvBatchDisposition::NotIndexed.as_str());
                 if let Some(state) = runtime {
                     state.record_kv_event_batch(KvBatchDisposition::NotIndexed);
                 }

@@ -29,7 +29,9 @@ use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, Prometheu
 use parking_lot::Mutex;
 use smg_worker::{
     identity::basic::Worker,
-    kv_events::{KvBatchDisposition, KvGapOutcome, KV_RESYNC_REASONS, KV_STREAM_ERRORS},
+    kv_events::{
+        port::ResyncReason, KvBatchDisposition, KvGapOutcome, KV_RESYNC_REASONS, KV_STREAM_ERRORS,
+    },
     load::{
         counts::{FailureTotals, PollTotals},
         state::LoadReceiver,
@@ -487,13 +489,8 @@ impl HeldKv {
                     );
                 }
             }
-            for (index, (reason, count)) in KV_RESYNC_REASONS
-                .into_iter()
-                .zip(totals.resyncs)
-                .enumerate()
-            {
-                // Seed the first five core resync reasons at zero for active event streams.
-                if count > 0 || (seeded && index < 5) {
+            for (reason, count) in KV_RESYNC_REASONS.into_iter().zip(totals.resyncs) {
+                if count > 0 || (seeded && reason != ResyncReason::SnapshotAbandoned) {
                     set_counter(
                         KV_EVENT_RESYNCS_TOTAL,
                         vec![

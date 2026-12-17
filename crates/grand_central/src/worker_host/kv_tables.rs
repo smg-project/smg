@@ -190,10 +190,15 @@ impl Drop for Lent<'_> {
     }
 }
 
+/// Side effects of admitting a batch through [`KvTables::admit_noted`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AdmitNote {
+    /// Reason the cursor emptied the rank ahead of the batch.
     pub(super) resync: Option<ResyncReason>,
+    /// Missed batches and whether the rank was cleared for an unrecovered gap.
     pub(super) unrecovered: Option<(u64, bool)>,
+    /// Pending replay batches dropped without an unrecovered gap outcome (publisher restart).
+    pub(super) missed: u64,
 }
 
 /// Run one batch's header through `cursor`. `Ok` where the batch is
@@ -210,6 +215,7 @@ fn admitted<B: Blocks>(
         cursor.resync_to(facts.sequence, chunk.unknown_before);
         return Ok(AdmitNote::default());
     }
+    let pending = cursor.pending_gap();
     match cursor.admit(facts.sequence, facts.clears) {
         BatchAdmission::Stale => Err(BatchOutcome::Skipped),
         BatchAdmission::Replay { expected } => Err(BatchOutcome::Gap {
@@ -221,6 +227,7 @@ fn admitted<B: Blocks>(
             Ok(AdmitNote {
                 resync: Some(ResyncReason::PublisherRestart),
                 unrecovered: None,
+                missed: pending,
             })
         }
         BatchAdmission::Unrecovered { missed, cleared } => {
@@ -230,6 +237,7 @@ fn admitted<B: Blocks>(
             Ok(AdmitNote {
                 resync: cleared.then_some(ResyncReason::GapCleared),
                 unrecovered: Some((missed, cleared)),
+                missed: 0,
             })
         }
         BatchAdmission::Apply => Ok(AdmitNote::default()),
@@ -529,16 +537,7 @@ impl KvTables {
         })
     }
 
-    /// Run one batch through its row's lane, for its host's own rules to
-    /// apply: the cursor reads the header alone, and an admitted batch
-    /// lends the lane to `body`, once, inside the lane's turn. A body that
-    /// unwinds has the lane start over ([`Lent`]).
-    ///
-    /// A batch the cursor skips or answers with a gap runs no body. The
-    /// cursor reads `facts` alone, since it holds no batch to look into: a
-    /// batch that carries the engine's own clear says so in
-    /// [`BatchFacts::clears`]. The body runs under the lane's lock and
-    /// calls nothing of the tables for its own row.
+    /// Test entry: [`Self::admit_noted`] discarding its note.
     #[cfg(test)]
     pub(crate) fn admit_through(
         &self,
@@ -550,6 +549,18 @@ impl KvTables {
         self.admit_noted(id, rank, facts, body).0
     }
 
+    /// Run one batch through its row's lane, for its host's own rules to
+    /// apply: the cursor reads the header alone, and an admitted batch
+    /// lends the lane to `body`, once, inside the lane's turn. A body that
+    /// unwinds has the lane start over ([`Lent`]).
+    ///
+    /// A batch the cursor skips or answers with a gap runs no body. The
+    /// cursor reads `facts` alone, since it holds no batch to look into: a
+    /// batch that carries the engine's own clear says so in
+    /// [`BatchFacts::clears`]. The body runs under the lane's lock and
+    /// calls nothing of the tables for its own row. Returns the batch
+    /// outcome alongside [`AdmitNote`] recording any cursor resync,
+    /// unrecovered gap, or pending replay batches dropped on restart.
     pub(super) fn admit_noted(
         &self,
         id: WorkerId,
@@ -595,15 +606,15 @@ impl KvTables {
         }
     }
 
-    /// Starts the lane's cursor over for `reason` and empties the lane. A
-    /// snapshot its stream did not finish is the one reason that keeps the
-    /// blocks: the stream cannot be trusted, so the next subscription asks
-    /// from zero, and what the chunks showed stays until the next
-    /// snapshot's start empties the lane. A `rank` that is not the row's
-    /// resets nothing; `None` asks no check.
-    pub(super) fn resync(&self, id: WorkerId, rank: Option<u16>, reason: ResyncReason) {
-        if let Some(lane) = self.lane(id, rank) {
+    /// Starts the lane's cursor over for `reason` and empties the lane, returning any pending
+    /// replay gap width dropped by the reset. A snapshot its stream did not finish is the one
+    /// reason that keeps the blocks: the stream cannot be trusted, so the next subscription asks
+    /// from zero, and what the chunks showed stays until the next snapshot's start empties the
+    /// lane. A `rank` that is not the row's resets nothing; `None` asks no check.
+    pub(super) fn resync(&self, id: WorkerId, rank: Option<u16>, reason: ResyncReason) -> u64 {
+        let pending = if let Some(lane) = self.lane(id, rank) {
             let mut lane = lane.lock();
+            let pending = lane.cursor.pending_gap();
             lane.cursor.reset();
             lane.degraded.store(false, Ordering::Relaxed);
             if reason != ResyncReason::SnapshotAbandoned {
@@ -611,8 +622,12 @@ impl KvTables {
                     held.cleared();
                 }
             }
-        }
+            pending
+        } else {
+            0
+        };
         self.note(reason);
+        pending
     }
 
     /// The cursor of the row `id` at `rank`, once the rank has been heard

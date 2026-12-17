@@ -459,3 +459,202 @@ fn a_stream_that_left_names_no_series() {
         assert!(!series.names_the_worker());
     });
 }
+
+/// Refused replay (`OutOfRange`/`DataLoss`) and publisher restart each count the pending gap
+/// width once in `smg_kv_event_missed_batches_total` without recording an unrecovered gap outcome.
+#[test]
+fn a_refused_replay_and_restart_count_pending_gap_as_missed_once() {
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let f = Fixture::single(Some(BLOCK_SIZE));
+        let (host, sink) = opened(&f);
+        let worker = host
+            .objects
+            .registry()
+            .get_by_url(URL)
+            .expect("the worker's object");
+        let rt = worker.runtime_state().expect("runtime");
+        rt.init_kv_event_stats(true);
+
+        // Gap 3..6 dropped by OutOfRange resync.
+        assert_eq!(
+            sink.admit(f.row, 0, facts(1), &wide(1, 32)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sink.admit(f.row, 0, facts(2), &wide(2, 32)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sink.admit(f.row, 0, facts(6), &wide(6, 32)),
+            BatchOutcome::Gap {
+                expected: 3,
+                received: 6
+            }
+        );
+        assert_eq!(series.read("smg_kv_event_missed_batches_total", &[]), None);
+        assert_eq!(rt.kv_event_totals().expect("stats").missed_batches, 0);
+
+        sink.resync(f.row, None, ResyncReason::OutOfRange);
+        assert_eq!(
+            series.read("smg_kv_event_missed_batches_total", &[]),
+            Some(3.0)
+        );
+        let totals = rt.kv_event_totals().expect("stats");
+        assert_eq!(totals.missed_batches, 3);
+        assert_eq!(totals.gaps[KvGapOutcome::UnrecoveredKept as usize], 0);
+        assert_eq!(totals.gaps[KvGapOutcome::UnrecoveredCleared as usize], 0);
+
+        // A second resync with no pending gap adds nothing.
+        sink.resync(f.row, None, ResyncReason::DataLoss);
+        assert_eq!(rt.kv_event_totals().expect("stats").missed_batches, 3);
+
+        // Gap 3..6 dropped by publisher restart.
+        assert_eq!(
+            sink.admit(f.row, 0, facts(1), &wide(10, 32)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sink.admit(f.row, 0, facts(2), &wide(11, 32)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sink.admit(f.row, 0, facts(6), &wide(12, 32)),
+            BatchOutcome::Gap {
+                expected: 3,
+                received: 6
+            }
+        );
+        sink.reconnected(f.row);
+        assert_eq!(
+            sink.admit(f.row, 0, facts(1), &wide(13, 32)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            series.read("smg_kv_event_missed_batches_total", &[]),
+            Some(6.0)
+        );
+        assert_eq!(rt.kv_event_totals().expect("stats").missed_batches, 6);
+
+        // Gap 3..5 dropped by DataLoss resync.
+        assert_eq!(
+            sink.admit(f.row, 0, facts(2), &wide(14, 32)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sink.admit(f.row, 0, facts(5), &wide(15, 32)),
+            BatchOutcome::Gap {
+                expected: 3,
+                received: 5
+            }
+        );
+        sink.resync(f.row, None, ResyncReason::DataLoss);
+        assert_eq!(
+            series.read("smg_kv_event_missed_batches_total", &[]),
+            Some(8.0)
+        );
+        assert_eq!(rt.kv_event_totals().expect("stats").missed_batches, 8);
+    });
+}
+
+/// `KvAdapter::admit_under` records unrecovered kept/cleared gaps, restart and gap-cleared
+/// resyncs, missed batches, and stale batches on both the global recorder and `WorkerRuntime`.
+#[test]
+fn admit_records_unrecovered_gaps_restarts_and_stale_batches_on_runtime() {
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let f = Fixture::single(Some(BLOCK_SIZE));
+        let (host, sink) = opened(&f);
+        let worker = host
+            .objects
+            .registry()
+            .get_by_url(URL)
+            .expect("the worker's object");
+        let rt = worker.runtime_state().expect("runtime");
+        rt.init_kv_event_stats(true);
+
+        // Unrecovered kept gap: 1 -> 5 (replay), then 5 again -> 3 missed, kept.
+        assert_eq!(
+            sink.admit(f.row, 0, facts(1), &wide(1, 32)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sink.admit(f.row, 0, facts(5), &wide(2, 32)),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 5
+            }
+        );
+        assert_eq!(
+            sink.admit(f.row, 0, facts(5), &wide(2, 32)),
+            BatchOutcome::Applied
+        );
+
+        // Unrecovered cleared gap (> 1,024 missed): 5 -> 2_000 (replay), then 2_000 -> 1_994 missed, cleared.
+        assert_eq!(
+            sink.admit(f.row, 0, facts(2_000), &wide(3, 32)),
+            BatchOutcome::Gap {
+                expected: 6,
+                received: 2_000
+            }
+        );
+        assert_eq!(
+            sink.admit(f.row, 0, facts(2_000), &wide(3, 32)),
+            BatchOutcome::Applied
+        );
+
+        // Restart via clears: true.
+        let clear = BatchFacts {
+            clears: true,
+            ..facts(10)
+        };
+        assert_eq!(
+            sink.admit(f.row, 0, clear, &wide(4, 32)),
+            BatchOutcome::Applied
+        );
+
+        // Stale duplicate.
+        assert_eq!(
+            sink.admit(f.row, 0, facts(10), &wide(5, 32)),
+            BatchOutcome::Skipped
+        );
+
+        let totals = rt.kv_event_totals().expect("stats");
+        assert_eq!(totals.gaps[KvGapOutcome::UnrecoveredKept as usize], 1);
+        assert_eq!(totals.gaps[KvGapOutcome::UnrecoveredCleared as usize], 1);
+        assert_eq!(totals.missed_batches, 3 + 1_994);
+        assert_eq!(totals.resyncs[2], 1, "publisher_restart");
+        assert_eq!(totals.resyncs[3], 1, "gap_cleared");
+        assert_eq!(totals.batches[KvBatchDisposition::Stale as usize], 1);
+        assert_eq!(
+            series.read("smg_kv_event_gaps_total", &["outcome=\"unrecovered_kept\""]),
+            Some(1.0)
+        );
+        assert_eq!(
+            series.read(
+                "smg_kv_event_gaps_total",
+                &["outcome=\"unrecovered_cleared\""]
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            series.read("smg_kv_event_missed_batches_total", &[]),
+            Some(1_997.0)
+        );
+        assert_eq!(
+            series.read(
+                "smg_kv_event_resyncs_total",
+                &["reason=\"publisher_restart\""]
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            series.read("smg_kv_event_resyncs_total", &["reason=\"gap_cleared\""]),
+            Some(1.0)
+        );
+        assert_eq!(
+            series.read("smg_kv_event_batches_total", &["disposition=\"stale\""]),
+            Some(1.0)
+        );
+    });
+}

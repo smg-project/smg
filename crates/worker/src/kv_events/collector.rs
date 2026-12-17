@@ -26,6 +26,7 @@ use crate::{
     identity::{basic::Worker, endpoint::Endpoint},
     metrics::writers::Metrics,
     registry::{Generation, WorkerRegistry},
+    runtime::WorkerRuntime,
     worker::ConnectionMode,
     UNKNOWN_MODEL_ID,
 };
@@ -144,6 +145,8 @@ struct Reservation {
     /// it.
     model_id: String,
     kind: SubscriptionKind,
+    /// Shared runtime whose KV subscription flags clear when this slot retires.
+    runtime: Option<Weak<WorkerRuntime>>,
 }
 
 /// Tracks a single worker's subscription state.
@@ -157,6 +160,8 @@ struct WorkerSubscription {
     /// the object under the URL, and the records on the stream reach the
     /// one the task holds, so an add with another object restarts it.
     started_for: Weak<dyn Worker>,
+    /// Shared runtime whose KV subscription flags clear when this slot retires.
+    runtime: Option<Weak<WorkerRuntime>>,
     /// Signals the subscription task to shut down gracefully. On exit the
     /// task tells the sink the worker left, and the sink drops what it
     /// holds of the worker.
@@ -339,9 +344,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
         };
         // The worker's integrity series exist before its stream does.
         Metrics::init_kv_event_series(&url);
-        if let Some(state) = worker.runtime_state() {
+        let runtime = worker.runtime_state();
+        if let Some(state) = &runtime {
             state.init_kv_event_stats(kind == SubscriptionKind::Events);
         }
+        let runtime = runtime.as_ref().map(Arc::downgrade);
 
         let started_for = Arc::downgrade(worker);
         let worker = Arc::clone(worker);
@@ -436,6 +443,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 model_id,
                 kind,
                 started_for,
+                runtime,
                 shutdown_tx,
                 done,
                 ended: false,
@@ -486,18 +494,27 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let Some(Slot::Removing(held)) = handles.remove(worker_url) else {
             return;
         };
-        Self::subscription_gone(handles, host, worker_url, &held.model_id, held.kind);
+        Self::subscription_gone(
+            handles,
+            host,
+            worker_url,
+            &held.model_id,
+            held.kind,
+            held.runtime.as_ref(),
+        );
     }
 
     /// A subscription's task has ended and its slot is free: lower the
-    /// worker's gauge, and tell the host when the model's last events
-    /// subscription went with it. The caller holds the slot lock.
+    /// worker's gauge, clear its runtime subscription flags, and tell the host
+    /// when the model's last events subscription went with it. The caller
+    /// holds the slot lock.
     fn subscription_gone(
         handles: &HashMap<String, Slot>,
         host: &H,
         worker_url: &str,
         model_id: &str,
         kind: SubscriptionKind,
+        runtime: Option<&Weak<WorkerRuntime>>,
     ) {
         // A backend without KV events is no longer a blind spot once its
         // worker has left: lowered here, under the slot lock and only by
@@ -506,6 +523,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
         // stale caller, and a caller that dropped `on_worker_removed` early
         // does not leave it raised.
         Metrics::set_kv_events_unavailable(worker_url, false);
+        if let Some(state) = runtime.and_then(Weak::upgrade) {
+            state.clear_kv_event_subscription();
+        }
         // Under the slot lock, which `on_worker_added` holds from its
         // `enroll` to its insert: an add of the model racing with this is
         // either counted below (its slot is already in) or enrolls after the
@@ -609,7 +629,14 @@ impl<H: KvEventHost> KvEventCollector<H> {
         match handles.remove(worker_url) {
             Some(Slot::Active(sub)) => {
                 if sub.ended || sub.done.has_changed().is_err() {
-                    Self::subscription_gone(handles, host, worker_url, &sub.model_id, sub.kind);
+                    Self::subscription_gone(
+                        handles,
+                        host,
+                        worker_url,
+                        &sub.model_id,
+                        sub.kind,
+                        sub.runtime.as_ref(),
+                    );
                     return Some(sub);
                 }
                 handles.insert(
@@ -619,6 +646,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         done: sub.done.clone(),
                         model_id: sub.model_id.clone(),
                         kind: sub.kind,
+                        runtime: sub.runtime.clone(),
                     }),
                 );
                 Some(sub)
@@ -1016,6 +1044,7 @@ mod tests {
                         done: sub.done.clone(),
                         model_id: sub.model_id.clone(),
                         kind: sub.kind,
+                        runtime: sub.runtime.clone(),
                     }),
                 );
                 let _ = sub.shutdown_tx.send(());
@@ -1803,6 +1832,7 @@ mod tests {
                 model_id: "m".to_string(),
                 kind: SubscriptionKind::Events,
                 started_for: Arc::downgrade(&worker),
+                runtime: None,
                 shutdown_tx,
                 done,
                 ended: true,
@@ -1874,6 +1904,7 @@ mod tests {
                     done,
                     model_id: "m".to_string(),
                     kind: SubscriptionKind::Events,
+                    runtime: None,
                 }),
             );
         }
@@ -2015,6 +2046,7 @@ mod tests {
                 done,
                 model_id: "m".to_string(),
                 kind: SubscriptionKind::Loads,
+                runtime: None,
             }),
         );
 
@@ -2108,5 +2140,73 @@ mod tests {
     async fn removing_an_unknown_worker_is_a_no_op() {
         let collector = new_collector();
         collector.on_worker_removed("http://nonexistent:8000").await;
+    }
+
+    /// Replacing a gRPC worker whose subscription set `unavailable` with an HTTP worker at the
+    /// same URL shares `WorkerRuntime`; retiring the old slot clears both subscription flags
+    /// whether the old task already exited or is stopped during replacement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_non_streaming_http_replacement_clears_runtime_kv_subscription_flags() {
+        for (url, refuses_open) in [
+            ("grpc://127.0.0.1:24", true),
+            ("grpc://127.0.0.1:25", false),
+        ] {
+            let host = Arc::new(RecordingHost {
+                refuses_open,
+                ..RecordingHost::default()
+            });
+            let collector = Arc::new(KvEventCollector::new(host));
+            let registry = Arc::new(WorkerRegistry::new());
+            collector.set_worker_registry(&registry);
+
+            let grpc = unconnected_grpc_worker_at(url);
+            registry
+                .register(Arc::clone(&grpc))
+                .expect("first registration");
+            collector
+                .on_worker_added(&grpc, SubscriptionKind::Events)
+                .await;
+            if refuses_open {
+                for _ in 0..200 {
+                    if collector.task_ended(url).await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(collector.task_ended(url).await, "task should have ended");
+            }
+            let grpc_rt = grpc.runtime_state().expect("runtime");
+            grpc_rt.set_kv_events_unavailable(true);
+
+            let http: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Http)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            );
+            registry.register_or_replace(Arc::clone(&http));
+            let http_rt = http.runtime_state().expect("runtime");
+            assert!(
+                Arc::ptr_eq(&grpc_rt, &http_rt),
+                "same-URL replacement shares WorkerRuntime"
+            );
+
+            collector.on_worker_added_without_stream(&http).await;
+            let totals = http_rt.kv_event_totals().expect("stats initialized");
+            assert!(
+                !totals.events_subscribed,
+                "refuses_open={refuses_open}: non-streaming replacement must clear events_subscribed"
+            );
+            assert!(
+                !totals.unavailable,
+                "refuses_open={refuses_open}: non-streaming replacement must clear unavailable"
+            );
+            collector.stop().await;
+        }
     }
 }

@@ -1032,6 +1032,12 @@ impl WorkerRuntime {
         self.kv_stats().init(events);
     }
 
+    pub fn clear_kv_event_subscription(&self) {
+        if let Some(stats) = self.kv_events.get() {
+            stats.clear_subscription();
+        }
+    }
+
     pub fn set_kv_events_unavailable(&self, unavailable: bool) {
         self.kv_stats().set_unavailable(unavailable);
     }
@@ -1046,6 +1052,10 @@ impl WorkerRuntime {
 
     pub fn record_kv_event_gap(&self, outcome: KvGapOutcome, missed: u64) {
         self.kv_stats().record_gap(outcome, missed);
+    }
+
+    pub fn record_kv_event_missed_batches(&self, missed: u64) {
+        self.kv_stats().record_missed_batches(missed);
     }
 
     pub fn record_kv_event_stream_error(&self, code: tonic::Code) {

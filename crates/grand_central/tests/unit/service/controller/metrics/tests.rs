@@ -1950,4 +1950,70 @@ mod worker_kv {
             ]
         );
     }
+
+    #[test]
+    fn dp_ranks_export_per_rank_index_gauges_and_rank_zero_stream_counters() {
+        let store = MemoryStore::new();
+        let tables = Arc::new(KvTables::default());
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let objects =
+            Arc::new(Objects::new(Arc::clone(&registry)).with_kv_tables(Arc::clone(&tables)));
+        let engine = "grpc://dp:1";
+        let mut rows = Vec::new();
+        for dp_rank in 0..2u16 {
+            let mut facts = events_facts(&format!("{engine}@{dp_rank}"), "m", true);
+            facts.engine = engine.to_owned();
+            facts.dp_rank = dp_rank;
+            facts.dp_size = 2;
+            rows.push(
+                objects
+                    .upsert(&store, facts, Registrant::Control)
+                    .expect("upsert")
+                    .id(),
+            );
+        }
+        let rank0 = registry.get_by_url("grpc://dp:1@0").expect("rank 0");
+        let rt0 = rank0.runtime_state().expect("runtime");
+        rt0.init_kv_event_stats(true);
+        rt0.record_kv_event_gap(KvGapOutcome::UnrecoveredKept, 2);
+
+        // Degrade rank 1's lane and store a block on rank 1 only.
+        let block = [kv_index::StoredBlock {
+            seq_hash: kv_index::SequenceHash(20),
+            content_hash: kv_index::ContentHash(200),
+        }];
+        for seq in [1, 4, 4] {
+            tables.admit_through(
+                rows[1],
+                1,
+                BatchFacts {
+                    sequence: seq,
+                    clears: false,
+                    snapshot: None,
+                },
+                &mut |lane| {
+                    if seq == 1 {
+                        let mut map = std::mem::take(lane.map());
+                        lane.stored(&block, None, &mut map).expect("store");
+                        *lane.map() = map;
+                    }
+                },
+            );
+        }
+
+        let metrics = Metrics::new();
+        metrics.worker_kv(objects);
+        let page = scrape(&metrics);
+        let lines = kv_samples(&page);
+        assert!(lines.contains(&r#"smg_kv_index_blocks{worker="grpc://dp:1@0"} 0"#));
+        assert!(lines.contains(&r#"smg_kv_index_blocks{worker="grpc://dp:1@1"} 1"#));
+        assert!(lines.contains(&r#"smg_kv_event_degraded_ranks{worker="grpc://dp:1@0"} 0"#));
+        assert!(lines.contains(&r#"smg_kv_event_degraded_ranks{worker="grpc://dp:1@1"} 1"#));
+        assert!(lines.contains(
+            &r#"smg_kv_event_gaps_total{worker="grpc://dp:1@0",outcome="unrecovered_kept"} 1"#
+        ));
+        assert!(!lines
+            .iter()
+            .any(|line| line.starts_with(KV_EVENT_GAPS_TOTAL) && line.contains("grpc://dp:1@1")));
+    }
 }
