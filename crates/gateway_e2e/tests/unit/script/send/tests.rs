@@ -156,14 +156,15 @@ async fn requests_sent_together_are_answered_in_their_own_order_and_one_hung_up_
             client.post(format!("{address}/v1/chat/completions")),
         )
     };
-    let answers = together(vec![lost("r1"), lost("r2"), lost("r3")]).await;
+    let started = Instant::now();
+    let answers = together(vec![lost("r1"), lost("r2"), lost("r3")], started).await;
     assert_eq!(answers.len(), 3);
     for (index, answer) in answers.iter().enumerate() {
         assert_eq!(answer.id, format!("r{}", index + 1));
         assert_eq!(answer.status, 0, "{answer:?}");
         assert!(answer.in_short().starts_with("no answer ("), "{answer:?}");
     }
-    assert_eq!(in_turn(vec![lost("r4")]).await.len(), 1);
+    assert_eq!(in_turn(vec![lost("r4")], started).await.len(), 1);
 }
 
 #[tokio::test]
@@ -327,6 +328,7 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
     let mut held = None;
     let mut seen = Seen::default();
     let mut state = State {
+        started: Instant::now(),
         open: &mut open,
         own: &mut own,
         held: &mut held,
@@ -349,6 +351,7 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
     let held_send: SendStep =
         serde_yaml::from_str("{ as: queued, count: 2, open: true, held: true }").unwrap();
     let mut state = State {
+        started: Instant::now(),
         open: &mut open,
         own: &mut own,
         held: &mut held,
@@ -386,6 +389,7 @@ async fn echoed_shared_request_id_keeps_answer_ids_distinct_and_records_echoed_i
     let mut held = None;
     let mut seen = Seen::default();
     let mut state = State {
+        started: Instant::now(),
         open: &mut open,
         own: &mut own,
         held: &mut held,

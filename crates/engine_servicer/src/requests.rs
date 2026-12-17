@@ -209,6 +209,11 @@ impl RequestRegistry {
         !self.draining.load(Ordering::Acquire)
     }
 
+    /// Whether readiness is held for the planned warm-up.
+    pub(crate) fn is_warming(&self) -> bool {
+        self.warming.load(Ordering::Acquire)
+    }
+
     /// Serialize admission with the warm-up boundary: while readiness is
     /// held (`true`), only the lifecycle owner's own requests (the planned
     /// warm-up's, by their id) are admitted, so nothing else reaches the

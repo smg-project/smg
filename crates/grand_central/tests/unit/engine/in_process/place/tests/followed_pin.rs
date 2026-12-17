@@ -447,3 +447,117 @@ fn a_keyed_request_of_a_pickers_place_is_made_beside_one_that_follows() {
         next.sent(Side::Single);
     }
 }
+
+/// Every lifecycle end of an unleased session-table send reports its pin once in order.
+#[test]
+fn a_followed_pin_reports_its_send_once_through_every_end() {
+    #[derive(Clone, Copy)]
+    enum EndKind {
+        DroppedUnsent,
+        SentThenEnded,
+        EndedUnsent,
+        SideDroppedUnsent,
+        SideSentThenDropped,
+    }
+
+    let cases = [
+        (EndKind::DroppedUnsent, false, "dropped unsent"),
+        (EndKind::SentThenEnded, true, "sent then ended"),
+        (EndKind::EndedUnsent, true, "ended unsent"),
+        (EndKind::SideDroppedUnsent, false, "side dropped unsent"),
+        (EndKind::SideSentThenDropped, true, "side sent then dropped"),
+    ];
+    for (kind, expects_send, label) in cases {
+        let engine = manual(|rule| rule.recovery = Recovery::Original);
+        let list = pool(8);
+        let members = PublishedList::new(Arc::clone(&list));
+        let pins = || held(engine).map(|(pins, _)| pins);
+
+        let home = pinned(engine, &members);
+        let at = list
+            .iter()
+            .position(|worker| worker_id(worker.as_ref()) == home)
+            .expect("pinned worker stands in the list");
+        assert!(list[at].set_overloaded(true));
+        let mut moved = engine.place(&keyed(&members)).expect("a placement");
+        moved.sent(Side::Single);
+        let second = moved.id();
+        assert!(list[at].set_overloaded(false));
+        assert_eq!(pins(), Some([home, second]));
+
+        let mut followed = engine.place(&keyed(&members)).expect("a placement");
+        assert_eq!(followed.id(), home);
+        assert!(!followed.leased() && followed.owes_events());
+
+        let tried = [home, second];
+        let retry = PlaceRequest {
+            attempt: 1,
+            tried: &tried,
+            ..keyed(&members)
+        };
+        let claimed = engine.place(&retry).expect("a placement");
+        let third = claimed.id();
+        assert_eq!(pins(), Some([second, third]));
+
+        let forget_home = || {
+            engine
+                .standing_spec()
+                .engine()
+                .sessions()
+                .forget_workers(&[home]);
+            assert_eq!(
+                pins(),
+                Some([third, WorkerId(0)]),
+                "{label}: home forgotten"
+            );
+        };
+
+        match kind {
+            EndKind::DroppedUnsent => drop(followed),
+            EndKind::SentThenEnded => {
+                followed.sent(Side::Single);
+                assert!(followed.owes_events());
+                assert_eq!(pins(), Some([third, home]), "{label}: sent restores pin");
+                forget_home();
+                followed.sent(Side::Single);
+                followed.ended(Side::Single, fine());
+                assert!(!followed.owes_events());
+                drop(followed);
+            }
+            EndKind::EndedUnsent => {
+                followed.ended(Side::Single, fine());
+                assert!(!followed.owes_events());
+                assert_eq!(pins(), Some([third, home]), "{label}: end restores pin");
+                forget_home();
+                followed.sent(Side::Single);
+                followed.ended(Side::Single, fine());
+                drop(followed);
+            }
+            EndKind::SideDroppedUnsent => {
+                let (side, decode) = followed.kept().sides();
+                assert!(decode.is_none());
+                drop(side);
+            }
+            EndKind::SideSentThenDropped => {
+                let (mut side, decode) = followed.kept().sides();
+                assert!(decode.is_none());
+                side.sent();
+                assert_eq!(
+                    pins(),
+                    Some([third, home]),
+                    "{label}: side sent restores pin"
+                );
+                forget_home();
+                side.sent();
+                drop(side);
+            }
+        }
+
+        let expected = if expects_send {
+            Some([third, WorkerId(0)])
+        } else {
+            Some([second, third])
+        };
+        assert_eq!(pins(), expected, "{label}");
+    }
+}

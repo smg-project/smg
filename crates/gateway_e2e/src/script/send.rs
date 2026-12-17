@@ -40,6 +40,7 @@ const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Mutable script state updated while running a `send` step.
 pub(super) struct State<'a, 'b> {
+    pub(super) started: Instant,
     pub(super) open: &'b mut JoinSet<Result<()>>,
     pub(super) own: &'b mut BTreeMap<&'a str, u64>,
     pub(super) held: &'b mut Option<(f64, u64)>,
@@ -99,9 +100,9 @@ pub(super) async fn run<'a>(
         }
     } else {
         let mut answers = if send.at_once.together() {
-            together(requests).await
+            together(requests, state.started).await
         } else {
-            in_turn(requests).await
+            in_turn(requests, state.started).await
         };
         for (number, answer) in answers.iter_mut().enumerate() {
             if send.to.is_none() && answer.came() {
@@ -243,10 +244,7 @@ fn requests(
         .flatten();
     let requests = (0..send.count)
         .map(|number| {
-            let body = match &send.body {
-                Some(body) => filled(body, number, bed),
-                None => chat(send.prompt_tokens),
-            };
+            let body = request_body(send, number, &|text, n| fill(text, Some(n), bed));
             let rid = body.get("rid").and_then(Value::as_str);
             let filled_id = explicit_id.map(|value| fill(value, Some(number), bed));
             let id = receipts.issue(
@@ -311,6 +309,18 @@ fn transport_header_value(name: &str, url: &str, body: &Value) -> Option<String>
     None
 }
 
+/// The JSON body of request `number` of `send`, ready to serialize.
+pub(crate) fn request_body(
+    send: &SendStep,
+    number: u32,
+    fill: &dyn Fn(&str, u32) -> String,
+) -> Value {
+    match &send.body {
+        Some(body) => filled_with(body, number, fill),
+        None => chat(send.prompt_tokens),
+    }
+}
+
 /// The chat the harness writes for a send that states no body: a prompt of
 /// `prompt_tokens` tokens, or of one word, and a short answer asked.
 fn chat(prompt_tokens: Option<u32>) -> Value {
@@ -326,13 +336,21 @@ fn chat(prompt_tokens: Option<u32>) -> Value {
 }
 
 /// A body with the placeholders of its texts filled.
+#[cfg(test)]
 fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
+    filled_with(body, number, &|text, n| fill(text, Some(n), bed))
+}
+
+fn filled_with(body: &Value, number: u32, fill: &dyn Fn(&str, u32) -> String) -> Value {
     match body {
-        Value::String(text) => Value::String(fill(text, Some(number), bed)),
-        Value::Array(items) => items.iter().map(|item| filled(item, number, bed)).collect(),
+        Value::String(text) => Value::String(fill(text, number)),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| filled_with(item, number, fill))
+            .collect(),
         Value::Object(fields) => fields
             .iter()
-            .map(|(key, item)| (key.clone(), filled(item, number, bed)))
+            .map(|(key, item)| (key.clone(), filled_with(item, number, fill)))
             .collect(),
         Value::Null | Value::Bool(_) | Value::Number(_) => body.clone(),
     }
@@ -340,20 +358,20 @@ fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
 
 /// Sends the requests one after another, each when the one before it was
 /// answered.
-async fn in_turn(requests: Vec<(String, RequestBuilder)>) -> Vec<Answer> {
+async fn in_turn(requests: Vec<(String, RequestBuilder)>, started: Instant) -> Vec<Answer> {
     let mut answers = Vec::with_capacity(requests.len());
     for (id, request) in requests {
-        answers.push(answer(id, request).await);
+        answers.push(answer(id, request, started).await);
     }
     answers
 }
 
 /// Sends the requests together. The answers stand in the requests' order.
-async fn together(requests: Vec<(String, RequestBuilder)>) -> Vec<Answer> {
+async fn together(requests: Vec<(String, RequestBuilder)>, started: Instant) -> Vec<Answer> {
     let mut answers = vec![Answer::none("the request was not sent".to_string()); requests.len()];
     let mut sent = JoinSet::new();
     for (index, (id, request)) in requests.into_iter().enumerate() {
-        sent.spawn(async move { (index, answer(id, request).await) });
+        sent.spawn(async move { (index, answer(id, request, started).await) });
     }
     while let Some(joined) = sent.join_next().await {
         if let Ok((index, answer)) = joined {
@@ -366,7 +384,8 @@ async fn together(requests: Vec<(String, RequestBuilder)>) -> Vec<Answer> {
 }
 
 /// Sends one request and reads its answer to the end.
-async fn answer(id: String, request: RequestBuilder) -> Answer {
+async fn answer(id: String, request: RequestBuilder, started: Instant) -> Answer {
+    let sent_at = started.elapsed();
     let start = Instant::now();
     let read = async {
         let response = request.timeout(ANSWER_TIMEOUT).send().await?;
@@ -396,6 +415,8 @@ async fn answer(id: String, request: RequestBuilder) -> Answer {
         },
     };
     answer.took_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    answer.sent_at = sent_at;
+    answer.ended_at = started.elapsed();
     answer
 }
 

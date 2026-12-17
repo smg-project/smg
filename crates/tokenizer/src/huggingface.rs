@@ -50,7 +50,7 @@ use crate::{
     encode_path::{self, EncodePath},
     encoders::{
         deepseek_v32, deepseek_v4, deepseek_v41, ends_with_generation_header, glm53, inkling2,
-        marks, tool_results_in_call_order, PromptSegment, RendererProfile, TemplateAnswers,
+        marks, tool_results_in_call_order, truthy, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
@@ -1773,7 +1773,8 @@ impl HuggingFaceTokenizer {
             deepseek_v31.is_some() && deepseek_v31::Checkpoint::renders_tools_block(&chat_template);
         let byte_level =
             ByteLevelTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
-        let pieces = PieceTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
+        let pieces = PieceTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref())
+            .map(|t| t.with_bytes(&byte_fallback_values));
         let token_texts =
             TokenTextTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
         log_decode_path(
@@ -1999,6 +2000,12 @@ impl HuggingFaceTokenizer {
         finish_byte_level_chain(decoder, tokens)
             .map(|tokens| tokens.concat())
             .map_err(|error| Error::msg(format!("Decoding failed: {error}")))
+    }
+
+    /// The packed byte-fallback piece table (see `byte_fallback`); `None` when
+    /// the decoder chain is not the one `PieceTable` serves.
+    pub(crate) fn byte_fallback_pieces(&self) -> Option<&Arc<PieceTable>> {
+        self.pieces.as_ref()
     }
 
     /// The token-text table (see `token_text`); `None` for a decoder it does
@@ -2567,7 +2574,7 @@ impl HuggingFaceTokenizer {
                 .get_decoder()
                 .is_some_and(end_reads_through_stages);
         let byte_level = ByteLevelTable::build(&tokenizer);
-        let pieces = PieceTable::build(&tokenizer);
+        let pieces = PieceTable::build(&tokenizer).map(|t| t.with_bytes(&byte_fallback_values));
         let token_texts = TokenTextTable::build(&tokenizer);
         log_decode_path(
             &tokenizer,
@@ -4577,7 +4584,7 @@ fn explicit_thinking(params: &ChatTemplateParams) -> Option<bool> {
 /// message declares `tools`; otherwise drop earlier reasoning. (The shims read
 /// the list with the developer role as written, as the engine's renderers
 /// hand it to their tokenizer wrappers, and a request's tools ride on the
-/// system message [`inject_tools_into_messages`] attaches them to.)
+/// system message [`inject_tools_and_response_format`] attaches them to.)
 fn resolve_drop_thinking(messages: &[serde_json::Value]) -> bool {
     !messages.iter().any(|m| {
         m.get("role").and_then(|r| r.as_str()) == Some("system")
@@ -4586,17 +4593,40 @@ fn resolve_drop_thinking(messages: &[serde_json::Value]) -> bool {
                 .is_some_and(|arr| !arr.is_empty())
     })
 }
-/// Attach `tools` to a leading system message so the V3.2/V4
-/// encoder can render the tools block. Mirrors the wrapper step in
-/// one engine's `tokenizers/deepseek_v32.py` and another engine's V4 serving path.
-/// Returns `None` when no rewrite is needed so callers can pass the input
-/// slice directly in the common path.
-fn inject_tools_into_messages(
+/// The request's `response_format` (the gateway's `template_kwargs` entry) as
+/// the DeepSeek V4 and V4.1 encoders read one: a JSON schema's own `schema`,
+/// and, where `json_object_as_schema` holds (V4.1), `{"type": "json_object"}`
+/// for a JSON object, as DeepSeek's API renders them. `None` for any other
+/// format, which the output constraint enforces alone, and for a schema the
+/// encoders would write nothing for (`{}`), so no message is added for it.
+fn deepseek_response_format(
+    params: &ChatTemplateParams,
+    json_object_as_schema: bool,
+) -> Option<serde_json::Value> {
+    let format = params.template_kwargs?.get("response_format")?;
+    let schema = match format.get("type")?.as_str()? {
+        "json_object" if json_object_as_schema => serde_json::json!({ "type": "json_object" }),
+        "json_schema" => format.get("json_schema")?.get("schema")?.clone(),
+        _ => return None,
+    };
+    truthy(&schema).then_some(schema)
+}
+
+/// Attach `tools`, and the request's response format where one is given (V4
+/// alone gives one), to a leading system message (an empty one put first when
+/// the conversation does not open with one) so the V3.2/V4 encoder renders
+/// the tools block, and V4's then the `## Response Format:` block, there. Mirrors the wrapper step in
+/// one engine's `tokenizers/deepseek_v32.py` and another engine's V4 serving
+/// path, which put the tools there; DeepSeek's API writes the response format
+/// after them. Returns `None` when no rewrite is needed so callers can pass
+/// the input slice directly in the common path.
+fn inject_tools_and_response_format(
     messages: &[serde_json::Value],
     tools: Option<&[serde_json::Value]>,
+    response_format: Option<serde_json::Value>,
 ) -> Option<Vec<serde_json::Value>> {
-    let tools = tools?;
-    if tools.is_empty() {
+    let tools = tools.filter(|tools| !tools.is_empty());
+    if tools.is_none() && response_format.is_none() {
         return None;
     }
     let mut owned: Vec<serde_json::Value> = messages.to_vec();
@@ -4608,7 +4638,12 @@ fn inject_tools_into_messages(
         owned.insert(0, serde_json::json!({ "role": "system", "content": "" }));
     }
     if let Some(obj) = owned[0].as_object_mut() {
-        obj.insert("tools".into(), serde_json::Value::Array(tools.to_vec()));
+        if let Some(tools) = tools {
+            obj.insert("tools".into(), serde_json::Value::Array(tools.to_vec()));
+        }
+        if let Some(response_format) = response_format {
+            obj.insert("response_format".into(), response_format);
+        }
     }
     Some(owned)
 }
@@ -4622,7 +4657,9 @@ fn apply_deepseek_v32(
     // rewrite on this path): the encoder renders it as a user turn under a
     // heading. The request's tools ride on the system message the wrapper
     // step attaches them to.
-    let owned = inject_tools_into_messages(messages, params.tools);
+    // No response format: DeepSeek's API, whose prompt the format follows,
+    // does not serve V3.2.
+    let owned = inject_tools_and_response_format(messages, params.tools, None);
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
     let thinking_mode = derive_thinking_mode(params);
     let encode_params = deepseek_v32::EncodeParams {
@@ -4652,7 +4689,8 @@ fn explicit_thinking_kwarg(params: &ChatTemplateParams) -> Option<bool> {
 /// server (its `tokenizers/deepseek_v4.py`) with the effort read as DeepSeek's
 /// API reads it: thinking is on unless the request says otherwise, and a
 /// thinking prompt carries the `high` effort unless `reasoning_effort` names
-/// another level.
+/// another level. A request's JSON schema (`response_format`) is written
+/// after the tools, as DeepSeek's API writes it.
 ///
 /// The thinking mode mirrors the gateway's parser-arming precedence
 /// (`resolve_thinking_pref` in `model_gateway/src/routers/grpc/utils/parsers.rs`),
@@ -4692,8 +4730,17 @@ fn apply_deepseek_v4(
     // them to. (The gateway's Responses path is unlike the chat path here: it
     // folds a developer item into the system prompt before any renderer sees
     // the conversation, so the drop is the chat path's alone.)
-    let owned = inject_tools_into_messages(messages, params.tools);
+    // The request's JSON schema goes after the tools, as DeepSeek's API
+    // writes it. A JSON object does not: the API answers one on V4 with a
+    // sentence of its own rather than the encoder's block, so it writes
+    // nothing here, as before.
+    let owned = inject_tools_and_response_format(
+        messages,
+        params.tools,
+        deepseek_response_format(params, false),
+    );
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
+    let drop_thinking = resolve_drop_thinking(msgs);
     // DeepSeek's API's reading: `none` is non-thinking mode, the encoder's
     // `low`, `high` and `max` are levels, and the names it accepts for
     // compatibility read as `minimal` -> `low`, `medium` and `xhigh` -> `high`,
@@ -4731,9 +4778,10 @@ fn apply_deepseek_v4(
     };
     let encode_params = deepseek_v4::EncodeParams {
         add_default_bos_token: true,
-        drop_thinking: resolve_drop_thinking(msgs),
+        drop_thinking,
         reasoning_effort,
     };
+    let msgs = owned.map_or(Cow::Borrowed(messages), Cow::Owned);
     deepseek_v4::render_messages(msgs, thinking_mode, &encode_params)
         .map_err(|e| Error::msg(format!("DeepSeek V4 encode failed: {e}")))
 }
@@ -4800,7 +4848,8 @@ fn continues_final_assistant_message(
 /// resolve the thinking mode -> `drop_thinking` -> stamp `wo_eos` on a
 /// trailing assistant message when `continue_final_message` asks -> encode,
 /// the encoder rendering the request's tools on the first system message (the
-/// engine's rule).
+/// engine's rule) and the request's response format after them, or, without
+/// tools, on a system message at the very start (DeepSeek's API's rule).
 ///
 /// `continue_final_message` with a trailing assistant message is the
 /// encoder's `wo_eos` route (no EOS, no generation header). The gateway sends
@@ -4847,17 +4896,17 @@ fn apply_deepseek_v41(
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
 ) -> Result<String> {
-    // `template_kwargs["response_format"]` is deliberately not attached to a
-    // message: the engine's Python renderer never renders V4.1's `## Response Format:` block
-    // (structured output is enforced by the constraint), so the gateway's
-    // projected kwarg is ignored here too. The encoder still renders a
-    // per-message `response_format` for direct callers.
     // A developer message reaches the encoder as written, as the engine's
     // renderer hands it to its tokenizer wrapper (no developer-to-system
     // rewrite on this path, see `apply_deepseek_v4`); the request's tools
     // go to the encoder as they stand, and it renders them on the first
-    // system message.
+    // system message. The request's response format goes to the encoder
+    // too, which writes it as the `## Response Format:` block after the
+    // tools on that same message, or, without tools, on a system message at
+    // the very start, as DeepSeek's API renders it; the output constraint
+    // still enforces it.
     let mut msgs: Vec<serde_json::Value> = messages.to_vec();
+    let response_format = deepseek_response_format(params, true);
 
     let effort_kwarg = params
         .template_kwargs
@@ -4922,8 +4971,14 @@ fn apply_deepseek_v41(
         reasoning_effort,
         effort_table,
     };
-    deepseek_v41::render_messages(msgs, params.tools, thinking_mode, &encode_params)
-        .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
+    deepseek_v41::render_messages(
+        msgs,
+        params.tools,
+        response_format,
+        thinking_mode,
+        &encode_params,
+    )
+    .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
 }
 
 #[cfg(test)]
