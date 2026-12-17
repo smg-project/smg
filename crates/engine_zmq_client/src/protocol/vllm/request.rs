@@ -27,8 +27,8 @@ use crate::{
     Error, Result,
 };
 
-/// Request types are single-byte protocol constants sent as a raw ZMQ frame
-/// (no encoding step). Mirrors Python `EngineCoreRequestType`.
+/// Single-byte protocol constants sent as a raw ZMQ frame, with no encoding step. Mirrors
+/// Python `EngineCoreRequestType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum EngineCoreRequestType {
@@ -71,10 +71,9 @@ pub struct ReasoningParserKwargs {
     pub chat_template_kwargs: HashMap<String, serde_json::Value>,
 }
 
-/// `mm_features` as this client sends it: built here from Router-preprocessed
-/// tensors (`Typed`), or produced by vLLM's own input processor and relayed
-/// as the msgpack its encoder wrote (`Raw`; tensors over vLLM's zero-copy
-/// threshold then ride the request's aux frames, see
+/// `mm_features` as this client sends it: built here from Router-preprocessed tensors (`Typed`),
+/// or produced by vLLM's own input processor and relayed as the msgpack its encoder wrote (`Raw`;
+/// tensors over vLLM's zero-copy threshold then ride the request's aux frames, see
 /// [`EngineCoreClient::submit_with_aux`](crate::connector::EngineCoreClient::submit_with_aux)).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -101,10 +100,9 @@ impl MmFeaturesPayload {
 
 /// Engine-core add-request payload sent from frontend to engine.
 ///
-/// This is a msgspec `array_like=True` struct: it serializes as a positional
-/// msgpack array of exactly 21 elements. **Field order is the wire contract** —
-/// do not reorder. Mirrors Python `EngineCoreRequest`. The write side names
-/// every field once more (`OnWire`).
+/// A msgspec `array_like=True` struct: it serializes as a positional msgpack array of exactly 21
+/// elements. **Field order is the wire contract**: do not reorder. Mirrors Python
+/// `EngineCoreRequest`; `OnWire` writes it.
 #[derive(Debug, Clone, PartialEq, Deserialize_tuple, DefaultFromSerde)]
 pub struct EngineCoreRequest {
     pub request_id: String,
@@ -112,8 +110,7 @@ pub struct EngineCoreRequest {
     /// Multimodal features, one per input item, sorted by placeholder offset.
     pub mm_features: Option<MmFeaturesPayload>,
     pub sampling_params: Option<EngineCoreSamplingParams>,
-    /// Pooling (embedding) parameters: set, with `sampling_params` unset, on
-    /// a pooling request.
+    /// Pooling (embedding) parameters: set, with `sampling_params` unset, on a pooling request.
     pub pooling_params: Option<PoolingParams>,
     pub arrival_time: f64,
     /// The adapter the request names, in the positions of vLLM 0.31 (see
@@ -132,8 +129,7 @@ pub struct EngineCoreRequest {
     /// `None` for pure-tokens and pure-embeds requests.
     #[serde(default)]
     pub prompt_is_token_ids: Option<Vec<bool>>,
-    /// Client index, so outputs return to the same client when the frontend
-    /// scales out.
+    /// Client index, so outputs return to the same client when the frontend scales out.
     #[serde(default)]
     pub client_index: u32,
     /// In DP mode, the wave this request is expected to belong to.
@@ -190,9 +186,9 @@ impl Serialize for EngineCoreRequest {
     }
 }
 
-/// An add-request as an engine of `layout` reads it: the one writer of the
-/// positional array. The request stays borrowed unless its large tensors
-/// leave for auxiliary frames, which rewrites a copy.
+/// An add-request as an engine of `layout` reads it: the one writer of the positional array. The
+/// request stays borrowed unless its large tensors leave for auxiliary frames, which rewrites a
+/// copy.
 #[derive(Debug, Clone)]
 pub(super) struct OnWire<'a> {
     request: Cow<'a, EngineCoreRequest>,
@@ -201,8 +197,7 @@ pub(super) struct OnWire<'a> {
 
 impl Serialize for OnWire<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        // Every field is named: one added to the struct does not compile
-        // until it is written here.
+        // Every field is named: one added to the struct does not compile until it is written here.
         let EngineCoreRequest {
             request_id,
             prompt_token_ids,
@@ -265,10 +260,9 @@ impl TensorFields for OnWire<'_> {
     }
 }
 
-/// Prompt token ids as 0.34 reads them: an `int32` array in the engine's
-/// `(dtype, shape, data)` form, its bytes inline as a raw view. The engine's
-/// own frontend moves a long array to an auxiliary frame to spare itself a
-/// copy; its decoder reads inline data at any size.
+/// Prompt token ids as 0.34 reads them: an `int32` array in the engine's `(dtype, shape, data)`
+/// form, its bytes inline as a raw view. The engine's own frontend moves a long array to an
+/// auxiliary frame to spare itself a copy; its decoder reads inline data at any size.
 struct TokenArray<'a>(&'a [u32]);
 
 impl Serialize for TokenArray<'_> {
@@ -284,8 +278,8 @@ impl Serialize for TokenArray<'_> {
             }
         }
 
-        // numpy's spelling of the host's `int32`; a token id is below 2^31,
-        // so the bytes of its `u32` are that `int32`.
+        // numpy's spelling of the host's `int32`; a token id is below 2^31, so the bytes of its
+        // `u32` are that `int32`.
         const INT32: &str = if cfg!(target_endian = "little") {
             "<i4"
         } else {
@@ -301,8 +295,8 @@ impl Serialize for TokenArray<'_> {
 }
 
 impl TensorFields for EngineCoreRequest {
-    /// The tensors of features this client built. Raw features are the
-    /// encoder's own bytes, already split the way it chose: left as they are.
+    /// The tensors of features this client built. Raw features are the encoder's own bytes,
+    /// already split the way it chose: left as they are.
     fn for_each_tensor(&self, visit: &mut dyn FnMut(&WireArrayData)) {
         if let Some(MmFeaturesPayload::Typed(features)) = &self.mm_features {
             features.for_each_tensor(visit);
@@ -316,18 +310,16 @@ impl TensorFields for EngineCoreRequest {
     }
 }
 
-/// A utility RPC to one engine (`EngineCoreRequestType::Utility`): the
-/// positional tuple vLLM's client sends, `(client_index, call_id, method,
-/// args)`. The engine runs `getattr(EngineCore, method)(*args)` and answers
-/// with a [`UtilityOutput`](super::output::UtilityOutput) carrying the same
-/// `call_id`.
+/// A utility RPC to one engine (`EngineCoreRequestType::Utility`): the positional tuple vLLM's
+/// client sends, `(client_index, call_id, method, args)`. The engine runs
+/// `getattr(EngineCore, method)(*args)` and answers with a
+/// [`UtilityOutput`](super::output::UtilityOutput) carrying the same `call_id`.
 #[derive(Debug, Clone, PartialEq, Serialize_tuple, Deserialize_tuple)]
 pub struct UtilityCall {
-    /// Which of the frontend's output sockets gets the reply; this client has
-    /// one.
+    /// Which of the frontend's output sockets gets the reply; this client has one.
     pub client_index: u32,
-    /// Correlates the reply. vLLM reserves negative ids for notices an engine
-    /// sends unprompted, so callers issue positive ones.
+    /// Correlates the reply. vLLM reserves negative ids for notices an engine sends unprompted,
+    /// so callers issue positive ones.
     pub call_id: i64,
     pub method: String,
     pub args: Vec<OpaqueValue>,
@@ -340,9 +332,8 @@ mod tests {
     use super::*;
     use crate::codec::{decode_msgpack, decode_value, encode_msgpack, hex};
 
-    /// Golden bytes from vLLM's own encoder (`vllm.v1.serial_utils.MsgpackEncoder`,
-    /// vLLM 0.30.1rc1): `encode((0, 0x0123456789ABCDEF, "reset_prefix_cache",
-    /// (False, False)))`, the tuple `AsyncMPClient._call_utility_async` sends.
+    /// Golden bytes from vLLM 0.30.1rc1's `vllm.v1.serial_utils.MsgpackEncoder`: `encode((0,
+    /// 0x0123456789ABCDEF, "reset_prefix_cache", (False, False)))`, as `_call_utility_async` sends.
     #[test]
     fn utility_call_encodes_as_vllm_client_does() {
         let call = UtilityCall {
@@ -432,15 +423,15 @@ mod tests {
         assert_eq!(array[10], Value::Array(vec![Value::from(true); 3])); // prompt_is_token_ids
         assert_eq!(array[11], Value::from(7)); // client_index
 
-        // The reader takes its order from the struct, so neighbours of one
-        // type written in each other's place are read back exchanged.
+        // The reader takes its order from the struct, so neighbours of one type written in each
+        // other's place are read back exchanged.
         let decoded: EngineCoreRequest = decode_msgpack(&encoded).unwrap();
         assert_eq!(decoded, request);
     }
 
-    /// A pooling request carries typed `pooling_params` at position 4 and no
-    /// sampling params; the nested array is byte-identical to vLLM's own
-    /// `msgspec` encoding of the verified `PoolingParams(task="embed")`.
+    /// A pooling request carries typed `pooling_params` at position 4 and no sampling params; the
+    /// nested array is byte-identical to vLLM's `msgspec` encoding of
+    /// `PoolingParams(task="embed")`.
     #[test]
     fn pooling_request_nests_vllm_encoded_pooling_params() {
         let request = EngineCoreRequest {
