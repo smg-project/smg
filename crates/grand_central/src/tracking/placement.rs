@@ -183,16 +183,16 @@ enum Owes {
 /// ([`Encoders`]): a placement that owes no send keeps none of it and
 /// tests that pointer alone.
 pub(super) struct SendOwed {
-    pub(super) door: &'static InProcess,
+    door: &'static InProcess,
     /// The worker of the target taken, by the id its decision knew it by,
     /// and the rank taken of it.
-    pub(super) worker: WorkerId,
-    pub(super) dp_rank: u16,
+    worker: WorkerId,
+    dp_rank: u16,
     /// What the call that placed the request stated of the send
     /// ([`Unleased`]): its size, and the decision's instant on its
     /// engine's clock.
-    pub(super) size: SendSize,
-    pub(super) issued_micros: u64,
+    size: SendSize,
+    issued_micros: u64,
     /// The decision's instant on its host's clock. The send is dated the
     /// whole microseconds from here behind the issue's instant, as a
     /// lease's dispatch is
@@ -206,7 +206,7 @@ pub(super) struct SendOwed {
     /// send's remainder counts the send less it. Four bytes inside the 56.
     /// The send keeps its own: a host may write its placement's statement
     /// ([`Placement::overlap`]).
-    pub(super) share: Share,
+    share: Share,
     /// What the send's word took of the document whose counts took the
     /// send (`InForce::ends_unleased`), by which the send's end is told to
     /// those counts ([`InProcess::sent_ended`]). Zero ahead of the send,
@@ -226,6 +226,37 @@ impl fmt::Debug for SendOwed {
 }
 
 impl SendOwed {
+    #[inline]
+    pub(super) fn door(&self) -> &'static InProcess {
+        self.door
+    }
+
+    #[inline]
+    pub(super) fn target(&self) -> (WorkerId, u16) {
+        (self.worker, self.dp_rank)
+    }
+
+    #[inline]
+    fn rank_send(&self, at_micros: u64) -> RankSend {
+        RankSend {
+            rank: (self.worker, self.dp_rank),
+            at_micros,
+            size: self.size,
+            share: self.share,
+        }
+    }
+
+    #[inline]
+    pub(super) fn sent_at(&self, now: Instant) -> RankSend {
+        let since = micros(now.saturating_duration_since(self.decided));
+        self.rank_send(self.issued_micros + u64::from(since))
+    }
+
+    #[inline]
+    pub(super) fn end_record(&self) -> RankSend {
+        self.rank_send(self.issued_micros)
+    }
+
     /// The request went out at `now`: every count of sends in force takes
     /// the send ([`InProcess::sent`]), once. A second word says nothing, as
     /// a lease's second dispatch says nothing. The door hands the send
@@ -237,16 +268,11 @@ impl SendOwed {
             return;
         }
         self.owes = Owes::End;
-        let since = micros(now.saturating_duration_since(self.decided));
+        let sent = self.sent_at(now);
         let door = self.door;
         let _ = door.sent(|ends| {
             self.ends = ends;
-            RankSend {
-                rank: (self.worker, self.dp_rank),
-                at_micros: self.issued_micros + u64::from(since),
-                size: self.size,
-                share: self.share,
-            }
+            sent
         });
     }
 
@@ -285,15 +311,7 @@ impl SendOwed {
     #[inline(never)]
     fn end_said(&mut self) {
         let ends = std::mem::take(&mut self.ends);
-        self.door.sent_ended(
-            RankSend {
-                rank: (self.worker, self.dp_rank),
-                at_micros: self.issued_micros,
-                size: self.size,
-                share: self.share,
-            },
-            ends,
-        );
+        self.door.sent_ended(self.end_record(), ends);
     }
 }
 

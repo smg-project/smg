@@ -1130,27 +1130,21 @@ fn placed_of<const COUNTED: bool>(
     count_key_read(placement.key_read()[0]);
     let named = || row_name(policies, None, placement.profile);
     engine_row(seen, named, Some(&placement.worker));
-    // The count of a placement made in its controller's stead goes with the
-    // answer, and is made where the request is sent.
-    let owed = placement.without_controller();
-    // A placement is moved whole only where the engine is owed the request's
-    // events and keeps its side: of every other the worker is taken in place.
-    if !placement.owes_events() {
-        return match answer {
-            Ok(Placement {
-                worker,
-                routing_key,
-                ..
-            }) => Ok(Placed::by_engine(worker, None, routing_key).counting(owed)),
-            // Answered above, with its report: this arm only completes the match.
-            Err(unplaced) => Err(SingleMiss::of(&unplaced)),
-        };
-    }
     match answer {
-        Ok(placement) => Ok(Placed::from(placement)),
-        // Answered above too.
+        Ok(placement) => Placed::try_from(placement).map_err(unexpected_pair),
+        // Answered above, with its report: this arm only completes the match.
         Err(unplaced) => Err(SingleMiss::of(&unplaced)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn unexpected_pair(placement: Placement<'_>) -> SingleMiss {
+    debug_assert!(
+        placement.decode.is_none(),
+        "single placement answered with a decode worker"
+    );
+    SingleMiss::unnamed(Unnamed::Refused)
 }
 
 /// Writes on a response's `headers` the session id the request of `placed`

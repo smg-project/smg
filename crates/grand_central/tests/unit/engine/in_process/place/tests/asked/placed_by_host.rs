@@ -273,3 +273,43 @@ async fn no_target_held_counts_an_answer_none_of_whose_targets_holds() {
     assert_eq!(by_host(&host, "no-target-held"), 1);
     assert!(written(&host, &["no-target-held"]));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_placed_from_a_host_placed_unleased_request_keeps_its_count_and_tells_its_end() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::of(preset("power_of_two"), 3, &peer);
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy).await;
+    let placement = asked.place(&host.request()).expect("a placement");
+    assert!(placement.owes_events() && !placement.leased());
+    assert!(placement.decode.is_none() && placement.routing_key.is_none());
+    let next = host.engine.own_id().0;
+    let listed = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+    let at = host
+        .workers
+        .iter()
+        .position(listed)
+        .expect("a listed worker");
+    let taken = placement.id();
+    let counted = || unleased::counted(host.engine, taken).0[0];
+
+    let placed = Placed::try_from(placement).expect("single placement");
+    assert_eq!(by_host(&host, "busy"), 0, "selection alone counts nothing");
+    placed.take_count().count();
+    placed.take_count().count();
+    assert_eq!(by_host(&host, "busy"), 1, "take_count counts once");
+    assert!(written(&host, &["busy"]));
+
+    let guard = placed.guard_keeping_end(None);
+    assert_eq!(counted(), 1, "the send is counted once");
+    assert!(silent(&mut peer), "no dispatch is said");
+    placed.ended(200, || true);
+    drop(guard);
+
+    let told = told_of(report(&mut peer).await);
+    assert_eq!(told.served, host.rows[at].0);
+    assert_eq!(told.lease_id, next - 1, "one of the engine's count");
+    assert_eq!(counted(), 1, "an end counts nothing more");
+    assert!(silent(&mut peer));
+}

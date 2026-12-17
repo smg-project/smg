@@ -960,11 +960,6 @@ impl InProcess {
     }
 
     #[inline]
-    pub(crate) fn clock_micros(&self, now: Instant) -> u64 {
-        self.clock.micros(now)
-    }
-
-    #[inline]
     pub(crate) fn reads_in_flight(&self) -> bool {
         self.reads_in_flight.load(Ordering::Acquire)
     }

@@ -1357,7 +1357,8 @@ mod in_process {
         };
         let placed_serve = || {
             let placement = engine.place(&request).expect("a worker of the list");
-            let placed = smg_grand_central::tracking::Placed::from(placement);
+            let placed =
+                smg_grand_central::tracking::Placed::try_from(placement).expect("single placement");
             drop(placed.guard(None));
         };
         classic_serve();
@@ -1369,16 +1370,18 @@ mod in_process {
             assert_eq!(
                 (allocations, frees() - freed),
                 (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
-                "Placed::from adds no side or Kept box over OWED_SEND"
+                "Placed::try_from adds no side or Kept box over OWED_SEND"
             );
         }
         let pair_serve = || {
-            let p0 = smg_grand_central::tracking::Placed::from(
+            let p0 = smg_grand_central::tracking::Placed::try_from(
                 engine.place(&request).expect("a worker of the list"),
-            );
-            let p1 = smg_grand_central::tracking::Placed::from(
+            )
+            .expect("single placement");
+            let p1 = smg_grand_central::tracking::Placed::try_from(
                 engine.place(&request).expect("a worker of the list"),
-            );
+            )
+            .expect("single placement");
             let g0 = p0.guard(None);
             let g1 = p1.guard(None);
             drop((g0, g1, p0, p1));
@@ -1391,7 +1394,7 @@ mod in_process {
                 2 * (classic_allocs + OWED_SEND) + 1,
                 2 * (classic_allocs + OWED_SEND) + 1
             ),
-            "second concurrent Placed::from allocates and frees its overflow slot without leaking"
+            "second concurrent Placed::try_from allocates and frees its overflow slot without leaking"
         );
         let freed = frees();
         let ((), allocations) = allocations_during(placed_serve);

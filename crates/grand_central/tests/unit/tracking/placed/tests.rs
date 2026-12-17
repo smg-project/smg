@@ -214,17 +214,33 @@ mod kept_send {
     use crate::{
         document::{AppliedSpec, PolicySpec},
         engine::{
+            decision::Targets,
+            framework::{Picker, TieBand},
             records::worker_id,
             view::{Candidate, RequestFacts},
-            IssuedSession, PlaceRequest, PublishedList, Ticket, Turn, Unplaced, WorkerLists,
+            IssuedSession, PairAdmission, PairLists, PartnerClasses, PlaceRequest, PublishedList,
+            Ticket, Turn, Unplaced, WorkerLists,
         },
-        stages::StageRegistry,
+        stages::{pickers::push_drawn, Lifecycle, StageRegistry},
         tracking::{
             placement::{Encoders, Unleased},
             rank_credit::SendSize,
-            Side,
+            EventKind, EventSet, Lease, ReleaseReason, Side,
         },
     };
+
+    #[derive(Debug)]
+    struct Open;
+
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
 
     struct RecordingWake(AtomicBool);
 
@@ -362,7 +378,7 @@ mod kept_send {
         let placement = engine
             .place(&req(MODEL, &members, None))
             .expect("gen1 power_of_two places");
-        let placed = Placed::from(placement);
+        let placed = Placed::try_from(placement).expect("single");
         assert!(matches!(placed.engine.as_deref(), Some(Kept::Send(_))));
 
         engine
@@ -413,7 +429,7 @@ mod kept_send {
         let placement = engine
             .place(&req(MODEL, &members, None))
             .expect("gen1 power_of_two places");
-        let placed = Placed::from(placement);
+        let placed = Placed::try_from(placement).expect("single");
         assert!(matches!(placed.engine.as_deref(), Some(Kept::Send(_))));
 
         engine
@@ -456,7 +472,7 @@ mod kept_send {
         let placement = engine
             .place(&req(MODEL, &members, None))
             .expect("gen1 power_of_two places");
-        let placed = Placed::from(placement);
+        let placed = Placed::try_from(placement).expect("single");
         assert!(matches!(placed.engine.as_deref(), Some(Kept::Send(_))));
 
         let g1 = placed.guard(None);
@@ -501,6 +517,322 @@ mod kept_send {
         );
     }
 
+    #[tokio::test]
+    async fn issuing_after_sending_a_kept_send_wakes_sent_in_flight_waiter_when_first_guard_drops_last(
+    ) {
+        let engine = hosted(&power_of_two_spec());
+        let raw = ready_worker("http://w-issued-g1-last:8000", MODEL);
+        let custom = without_runtime_state(raw);
+        let members = single_pool(vec![Arc::clone(&custom)]);
+
+        let placement = engine
+            .place(&req(MODEL, &members, None))
+            .expect("gen1 power_of_two places");
+        let placed = Placed::try_from(placement).expect("single");
+        assert!(matches!(placed.engine.as_deref(), Some(Kept::Send(_))));
+
+        let g1 = placed.guard(None);
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-request-id",
+            http::HeaderValue::from_static("req-g1-last"),
+        );
+        let issued = IssuedSession::over(&headers, "x-request-id");
+        assert!(issued.asked("x-session-id").is_some());
+        let placed = placed.issuing(&issued);
+        assert!(placed.issued_session().is_some());
+
+        engine
+            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .expect("gen2 sent.in_flight applies");
+
+        let g2 = placed.guard(None);
+        assert_eq!(custom.load(), 2);
+
+        let Err(Unplaced::Held(ticket)) = engine.place(&req(MODEL, &members, None)) else {
+            panic!("gen2 arrival must wait at load 2/1");
+        };
+        let mut turn = pin!(engine.turn(ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+        drop(g2);
+        assert_eq!(custom.load(), 1);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+        woke.0.store(false, Ordering::SeqCst);
+
+        drop(g1);
+        assert_eq!(custom.load(), 0);
+        assert!(
+            woke.0.load(Ordering::SeqCst),
+            "pre-reload g1 dropping last after issuing() must wake sent.in_flight waiter"
+        );
+        assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        drop(
+            engine
+                .place(&req(MODEL, &members, Some(ticket)))
+                .expect("woken ticket places"),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kept_send_first_guard_before_reload_wakes_sent_in_flight_waiter() {
+        let engine = hosted(&power_of_two_spec());
+        let custom = without_runtime_state(ready_worker("http://w-pre-g1:8000", MODEL));
+        let members = single_pool(vec![Arc::clone(&custom)]);
+
+        let placed = Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
+            .expect("single");
+        assert!(matches!(placed.engine.as_deref(), Some(Kept::Send(_))));
+        let g1 = placed.guard(None);
+        assert_eq!(custom.load(), 1);
+
+        engine
+            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .expect("gen2 sent.in_flight applies");
+
+        let Err(Unplaced::Held(ticket)) = engine.place(&req(MODEL, &members, None)) else {
+            panic!("gen2 arrival must wait at load 1/1");
+        };
+        let mut turn = pin!(engine.turn(ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+        woke.0.store(false, Ordering::SeqCst);
+
+        drop(g1);
+        assert_eq!(custom.load(), 0);
+        assert!(
+            woke.0.load(Ordering::SeqCst),
+            "pre-reload first guard on unobservable worker must wake sent.in_flight waiter"
+        );
+        assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        drop(
+            engine
+                .place(&req(MODEL, &members, Some(ticket)))
+                .expect("woken ticket places"),
+        );
+
+        // Observable BasicWorker stays bare and still wakes post-reload via its load observer.
+        let engine_obs = hosted(&power_of_two_spec());
+        let obs = ready_worker("http://w-pre-obs:8000", MODEL);
+        let obs_members = single_pool(vec![Arc::clone(&obs)]);
+        let placed_obs = Placed::try_from(
+            engine_obs
+                .place(&req(MODEL, &obs_members, None))
+                .expect("places"),
+        )
+        .expect("single");
+        let g_obs = placed_obs.guard(None);
+        assert!(g_obs.kept().is_none(), "BasicWorker keeps a bare guard");
+        engine_obs
+            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .expect("gen2 applies");
+        let Err(Unplaced::Held(obs_ticket)) = engine_obs.place(&req(MODEL, &obs_members, None))
+        else {
+            panic!("gen2 arrival must wait at load 1/1");
+        };
+        let mut obs_turn = pin!(engine_obs.turn(obs_ticket));
+        let (obs_woke, obs_waker) = recording_waker();
+        let mut obs_cx = Context::from_waker(&obs_waker);
+        assert!(obs_turn.as_mut().poll(&mut obs_cx).is_pending());
+        obs_woke.0.store(false, Ordering::SeqCst);
+        drop(g_obs);
+        assert!(obs_woke.0.load(Ordering::SeqCst));
+        assert_eq!(obs_turn.as_mut().poll(&mut obs_cx), Poll::Ready(Turn::Now));
+        drop(
+            engine_obs
+                .place(&req(MODEL, &obs_members, Some(obs_ticket)))
+                .expect("woken ticket places"),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kept_send_extra_guard_before_reload_wakes_sent_in_flight_waiter() {
+        let engine = hosted(&power_of_two_spec());
+        let custom = without_runtime_state(ready_worker("http://w-pre-extra:8000", MODEL));
+        let members = single_pool(vec![Arc::clone(&custom)]);
+
+        let placed = Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
+            .expect("single");
+        assert!(matches!(placed.engine.as_deref(), Some(Kept::Send(_))));
+        let g1 = placed.guard(None);
+        let g2 = placed.guard(None);
+        assert_eq!(custom.load(), 2);
+
+        engine
+            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .expect("gen2 sent.in_flight applies");
+
+        let Err(Unplaced::Held(ticket)) = engine.place(&req(MODEL, &members, None)) else {
+            panic!("gen2 arrival must wait at load 2/1");
+        };
+        let mut turn = pin!(engine.turn(ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+        drop(g1);
+        assert_eq!(custom.load(), 1);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+        woke.0.store(false, Ordering::SeqCst);
+
+        drop(g2);
+        assert_eq!(custom.load(), 0);
+        assert!(
+            woke.0.load(Ordering::SeqCst),
+            "pre-reload extra guard on unobservable worker must wake sent.in_flight waiter"
+        );
+        assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        drop(
+            engine
+                .place(&req(MODEL, &members, Some(ticket)))
+                .expect("woken ticket places"),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kept_send_ahead_guard_before_reload_wakes_sent_in_flight_waiter() {
+        let engine = hosted(&power_of_two_spec());
+        let custom = without_runtime_state(ready_worker("http://w-pre-ahead:8000", MODEL));
+        let members = single_pool(vec![Arc::clone(&custom)]);
+
+        let placed = Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
+            .expect("single");
+        assert!(matches!(placed.engine.as_deref(), Some(Kept::Send(_))));
+        let ahead = placed.ahead(None);
+        assert_eq!(custom.load(), 1);
+
+        engine
+            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .expect("gen2 sent.in_flight applies");
+
+        let Err(Unplaced::Held(ticket)) = engine.place(&req(MODEL, &members, None)) else {
+            panic!("gen2 arrival must wait at load 1/1 behind pre-reload ahead guard");
+        };
+        let mut turn = pin!(engine.turn(ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+        woke.0.store(false, Ordering::SeqCst);
+
+        drop(ahead);
+        assert_eq!(custom.load(), 0);
+        assert!(
+            woke.0.load(Ordering::SeqCst),
+            "pre-reload ahead guard on unobservable worker must wake sent.in_flight waiter"
+        );
+        assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        drop(
+            engine
+                .place(&req(MODEL, &members, Some(ticket)))
+                .expect("woken ticket places"),
+        );
+    }
+
+    #[test]
+    fn a_paired_placement_keeps_its_booked_decode_when_passed_to_single_conversion() {
+        #[derive(Debug)]
+        struct RecordRelease(Arc<Mutex<Vec<(Side, ReleaseReason)>>>);
+
+        impl Lifecycle for RecordRelease {
+            fn hears(&self) -> EventSet {
+                EventSet::of([EventKind::Released])
+            }
+
+            fn on_released(&self, lease: &Lease, reason: ReleaseReason) {
+                self.0.lock().push((lease.side, reason));
+            }
+        }
+
+        impl Picker for RecordRelease {
+            fn name(&self) -> &'static str {
+                "record-release"
+            }
+
+            fn pick(
+                &self,
+                _: &RequestFacts<'_>,
+                candidates: &[Candidate],
+                kept: &[u32],
+                _: &[f32],
+                _: TieBand,
+                out: &mut Targets,
+            ) {
+                push_drawn(candidates, kept, out);
+            }
+        }
+
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&released);
+        let mut stages = catalog();
+        stages
+            .picker("record-release", move || {
+                Box::new(RecordRelease(Arc::clone(&recorded)))
+            })
+            .expect("free stage name");
+
+        let mut spec = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        spec.generation = 1;
+        spec.profiles
+            .get_mut("decode")
+            .expect("decode profile")
+            .pick = "record-release".into();
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
+            AppliedSpec::validate_in(&spec, &stages, &[]).expect("pair spec validates"),
+        )));
+
+        let prefill = ready_worker("http://p-pair:8000", MODEL);
+        let decode = ready_worker("http://d-pair:8000", MODEL);
+        let prefill_list = single_pool(vec![Arc::clone(&prefill)]);
+        let decode_list = single_pool(vec![Arc::clone(&decode)]);
+        let classes = PartnerClasses::number(1, [&[0][..]]);
+        let request = PlaceRequest::of(
+            MODEL,
+            WorkerLists::Pair(PairLists {
+                prefill: prefill_list.lent(),
+                decode: decode_list.lent(),
+                classes: &classes,
+                admission: &Open,
+                prefill_places: None,
+                decode_places: None,
+                prefill_stalled: &[],
+                prefill_held: &[],
+                decode_stalled: &[],
+                decode_held: &[],
+            }),
+        );
+
+        let p1 = engine.place(&request).expect("first pair places");
+        assert!(p1.decode.is_some());
+        assert!(p1.leased());
+        let Err(returned) = Placed::try_from(p1) else {
+            panic!("Placed::try_from must reject a paired placement");
+        };
+        assert_eq!(
+            *released.lock(),
+            Vec::<(Side, ReleaseReason)>::new(),
+            "single conversion must not release a paired placement's decode as abandoned"
+        );
+        let pair = PlacedPair::by_engine(returned, Stated::nothing()).expect("pair stays intact");
+        assert!(pair.prefill.keeps_side() && pair.decode.keeps_side());
+        drop((pair.prefill.guard(None), pair.decode.guard(None)));
+        assert_eq!(*released.lock(), Vec::<(Side, ReleaseReason)>::new());
+
+        // An unleased (!owes_events) pair is rejected without dropping its decode too.
+        let mut unleased_spec =
+            PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        unleased_spec.generation = 1;
+        let unleased_engine = hosted(&unleased_spec);
+        let p_unleased = unleased_engine.place(&request).expect("unleased pair");
+        assert!(p_unleased.decode.is_some() && !p_unleased.owes_events());
+        let Err(returned) = Placed::try_from(p_unleased) else {
+            panic!("Placed::try_from must reject an unleased paired placement");
+        };
+        assert!(PlacedPair::by_engine(returned, Stated::nothing()).is_some());
+    }
+
     #[test]
     fn unleased_end_at_zero_issued_micros_matches_send_owed_end_said() {
         let engine_side = hosted(&sent_requests_limit_spec());
@@ -521,7 +853,7 @@ mod kept_send {
 
         let mut p_fast = Placement::alone(Arc::clone(&w), "");
         p_fast.encoders = Encoders::owing(engine_fast, (id, 0), stated, now);
-        let placed_fast = Placed::from(p_fast);
+        let placed_fast = Placed::try_from(p_fast).expect("single");
         assert!(matches!(placed_fast.engine.as_deref(), Some(Kept::Send(_))));
         drop(placed_fast.guard(None));
 
@@ -537,7 +869,10 @@ mod kept_send {
         let engine = hosted(&power_of_two_spec());
         let w = ready_worker("http://w-life:8000", MODEL);
         let members = single_pool(vec![Arc::clone(&w)]);
-        let place = || Placed::from(engine.place(&req(MODEL, &members, None)).expect("places"));
+        let place = || {
+            Placed::try_from(engine.place(&req(MODEL, &members, None)).expect("places"))
+                .expect("single")
+        };
 
         // Unsent drop records nothing.
         let unsent = place();
@@ -607,14 +942,16 @@ mod kept_send {
         let members = single_pool(vec![Arc::clone(&w)]);
 
         // Unsent drop records neither send nor end.
-        let unsent = Placed::from(engine.place(&req("plain", &members, None)).expect("places"));
+        let unsent = Placed::try_from(engine.place(&req("plain", &members, None)).expect("places"))
+            .expect("single");
         assert!(matches!(unsent.engine.as_deref(), Some(Kept::Send(_))));
         drop(unsent);
         assert_eq!(sends_for(engine, w.as_ref()), 0);
         assert_eq!(ended_for(engine, w.as_ref()), (0, 0));
 
         // First guard attaches UnleasedEnd; second guard does not double-report end.
-        let placed = Placed::from(engine.place(&req("plain", &members, None)).expect("places"));
+        let placed = Placed::try_from(engine.place(&req("plain", &members, None)).expect("places"))
+            .expect("single");
         assert!(matches!(placed.engine.as_deref(), Some(Kept::Send(_))));
         let g1 = placed.guard(None);
         let g2 = placed.guard(None);
@@ -637,8 +974,10 @@ mod kept_send {
         let m1 = single_pool(vec![Arc::clone(&w1)]);
 
         // Two concurrent placements targeting distinct workers must not alias or overwrite each other.
-        let p0 = Placed::from(engine.place(&req(MODEL, &m0, None)).expect("w0"));
-        let p1 = Placed::from(engine.place(&req(MODEL, &m1, None)).expect("w1"));
+        let p0 =
+            Placed::try_from(engine.place(&req(MODEL, &m0, None)).expect("w0")).expect("single");
+        let p1 =
+            Placed::try_from(engine.place(&req(MODEL, &m1, None)).expect("w1")).expect("single");
         assert!(matches!(p0.engine.as_deref(), Some(Kept::Send(_))));
         assert!(matches!(p1.engine.as_deref(), Some(Kept::Send(_))));
         drop(p0.guard(None));
@@ -661,7 +1000,10 @@ mod kept_send {
 
         // Burst of concurrent placements frees overflow and leaves one slot in KEPT_SLOT.
         let burst: Vec<_> = (0..64)
-            .map(|_| Placed::from(engine.place(&req(MODEL, &m0, None)).expect("burst")))
+            .map(|_| {
+                Placed::try_from(engine.place(&req(MODEL, &m0, None)).expect("burst"))
+                    .expect("single")
+            })
             .collect();
         drop(burst);
         assert!(KEPT_SLOT.with(|s| {
@@ -673,8 +1015,10 @@ mod kept_send {
 
         // Cross-thread drop and thread exit with a full thread-local KEPT_SLOT.
         for _ in 0..8 {
-            let p_a = Placed::from(engine.place(&req(MODEL, &m0, None)).expect("cross a"));
-            let p_b = Placed::from(engine.place(&req(MODEL, &m1, None)).expect("cross b"));
+            let p_a = Placed::try_from(engine.place(&req(MODEL, &m0, None)).expect("cross a"))
+                .expect("single");
+            let p_b = Placed::try_from(engine.place(&req(MODEL, &m1, None)).expect("cross b"))
+                .expect("single");
             thread::spawn(move || {
                 drop(p_a.guard(None));
                 drop(p_b.guard(None));
@@ -687,7 +1031,8 @@ mod kept_send {
         assert_eq!(sends_for(engine, w1.as_ref()), 9);
 
         // Panic while holding an unsent Placed recycles the slot without recording a send.
-        let p_panic = Placed::from(engine.place(&req(MODEL, &m0, None)).expect("panic"));
+        let p_panic =
+            Placed::try_from(engine.place(&req(MODEL, &m0, None)).expect("panic")).expect("single");
         let res = catch_unwind(AssertUnwindSafe(move || {
             let _held = p_panic;
             panic!("simulated panic between take and guard");
@@ -695,7 +1040,8 @@ mod kept_send {
         assert!(res.is_err());
         assert_eq!(sends_for(engine, w0.as_ref()), 9);
 
-        let p_after = Placed::from(engine.place(&req(MODEL, &m0, None)).expect("after panic"));
+        let p_after = Placed::try_from(engine.place(&req(MODEL, &m0, None)).expect("after panic"))
+            .expect("single");
         drop(p_after.guard(None));
         assert_eq!(sends_for(engine, w0.as_ref()), 10);
     }
@@ -708,7 +1054,8 @@ mod kept_send {
         let rr_engine = hosted(&rr_spec);
         let w = ready_worker("http://w-fallback:8000", MODEL);
         let members = single_pool(vec![Arc::clone(&w)]);
-        let rr_placed = Placed::from(rr_engine.place(&req(MODEL, &members, None)).expect("rr"));
+        let rr_placed = Placed::try_from(rr_engine.place(&req(MODEL, &members, None)).expect("rr"))
+            .expect("single");
         assert!(rr_placed.engine.is_none());
         assert!(!rr_placed.tells_end());
         assert!(!rr_placed.keeps_side());
@@ -717,7 +1064,7 @@ mod kept_send {
         let engine = hosted(&power_of_two_spec());
         let mut p_keyed = engine.place(&req(MODEL, &members, None)).expect("p2c");
         p_keyed.routing_key = Some("engine-key");
-        let placed_keyed = Placed::from(p_keyed);
+        let placed_keyed = Placed::try_from(p_keyed).expect("single");
         assert!(matches!(
             placed_keyed.engine.as_deref(),
             Some(Kept::Engine(_))
@@ -736,7 +1083,7 @@ mod kept_send {
             .expect("places");
         p_sent.sent(Side::Single);
         assert_eq!(sends_for(limit_engine, w_lim.as_ref()), 1);
-        let placed_sent = Placed::from(p_sent);
+        let placed_sent = Placed::try_from(p_sent).expect("single");
         assert!(matches!(
             placed_sent.engine.as_deref(),
             Some(Kept::Engine(_))
@@ -747,12 +1094,17 @@ mod kept_send {
         drop(g);
         assert_eq!(ended_for(limit_engine, w_lim.as_ref()).0, 1);
 
-        // reads_in_flight() == true falls back to Kept::Engine.
-        let if_engine = hosted(&sent_in_flight_limit_spec(1, 4));
-        let p_if = if_engine
+        // Unleased power_of_two placement converted after reload to sent.in_flight falls back via
+        // take_unsent_send's !s.door.reads_in_flight() exclusion, not held.guard().is_none().
+        let reload_engine = hosted(&power_of_two_spec());
+        let p_if = reload_engine
             .place(&req(MODEL, &members, None))
-            .expect("in_flight");
-        let placed_if = Placed::from(p_if);
+            .expect("unleased power_of_two");
+        assert!(p_if.held.guard().is_none() && p_if.decode.is_none() && p_if.routing_key.is_none());
+        reload_engine
+            .apply(validated(&sent_in_flight_limit_spec(2, 4)))
+            .expect("gen2 sent.in_flight applies");
+        let placed_if = Placed::try_from(p_if).expect("single");
         assert!(matches!(placed_if.engine.as_deref(), Some(Kept::Engine(_))));
     }
 }

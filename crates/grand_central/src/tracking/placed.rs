@@ -23,7 +23,7 @@ use std::{
 };
 
 use parking_lot::{Mutex, MutexGuard};
-use smg_worker::identity::basic::{GuardKept, RuntimeType, Worker, WorkerLoadGuard};
+use smg_worker::identity::basic::{BasicWorker, GuardKept, RuntimeType, Worker, WorkerLoadGuard};
 
 use super::{
     ahead_guard::AheadGuard,
@@ -589,6 +589,20 @@ thread_local! {
     static KEPT_SLOT: Cell<Option<Box<Kept>>> = const { Cell::new(None) };
 }
 
+const _: () = assert!(!std::mem::needs_drop::<OwedSend>());
+
+#[cold]
+#[inline(never)]
+fn runtime_state_absent(worker: &dyn Worker) -> bool {
+    worker.runtime_state().is_none()
+}
+
+#[inline(always)]
+fn is_unobservable(worker: &dyn Worker) -> bool {
+    let object: &dyn Any = worker;
+    !object.is::<BasicWorker>() && runtime_state_absent(worker)
+}
+
 #[inline(always)]
 fn overwrite_send(mut boxed: Box<Kept>, owed: OwedSend) -> Box<Kept> {
     if let Kept::Send(slot) = &mut *boxed {
@@ -656,6 +670,7 @@ impl Drop for KeptSlot {
 struct OwedSend {
     send: SendOwed,
     sent: AtomicBool,
+    unobservable: bool,
 }
 
 struct UnleasedEnd {
@@ -678,17 +693,17 @@ impl Drop for UnleasedEnd {
 
 impl OwedSend {
     #[inline]
-    fn of(send: SendOwed) -> Self {
+    fn of(send: SendOwed, unobservable: bool) -> Self {
         Self {
             send,
             sent: AtomicBool::new(false),
+            unobservable,
         }
     }
 
     fn into_slot(self, worker: Arc<dyn Worker>) -> SideSlot {
         if self.sent.load(Ordering::Acquire) {
-            let s = &self.send;
-            return SideSlot::Sent(Some((s.door, (s.worker, s.dp_rank), None)));
+            return SideSlot::Sent(Some((self.send.door(), self.send.target(), None)));
         }
         let mut placement = Placement::alone(worker, "");
         placement.encoders = Encoders::from_send(self.send);
@@ -698,16 +713,9 @@ impl OwedSend {
     #[cold]
     #[inline(never)]
     fn attach_end(&self, guard: WorkerLoadGuard, ends: u32) -> WorkerLoadGuard {
-        let s = &self.send;
-        let sent = RankSend {
-            rank: (s.worker, s.dp_rank),
-            at_micros: s.issued_micros,
-            size: s.size,
-            share: s.share,
-        };
         guard.keeping_with_release(Box::new(UnleasedEnd {
-            door: s.door,
-            sent,
+            door: self.send.door(),
+            sent: self.send.end_record(),
             ends,
         }))
     }
@@ -715,37 +723,37 @@ impl OwedSend {
     #[cold]
     #[inline(never)]
     fn attach_in_flight_drop(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
-        let s = &self.send;
-        if guard.has_kept::<InFlightDrop>(|d| d.matches(s.door, s.worker, s.dp_rank)) {
+        let door = self.send.door();
+        let (worker, rank) = self.send.target();
+        if guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank)) {
             return guard;
         }
-        guard.keeping_with_release(Box::new(InFlightDrop::new(s.door, s.worker, s.dp_rank)))
+        guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)))
     }
 
     #[cold]
     #[inline(never)]
     fn extra_guard(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
-        let s = &self.send;
-        if !s.door.reads_in_flight() {
-            return guard;
+        let door = self.send.door();
+        let (worker, rank) = self.send.target();
+        if door.reads_in_flight() {
+            let _ = InProcess::in_flight_guard_added(door, worker, rank, None);
         }
-        let _ = InProcess::in_flight_guard_added(s.door, s.worker, s.dp_rank, None);
         self.attach_in_flight_drop(guard)
     }
 
     #[cold]
     #[inline(never)]
     fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
-        let s = &self.send;
-        if !s.door.reads_in_flight() || self.sent.load(Ordering::Acquire) {
+        if self.sent.load(Ordering::Acquire) {
             return WorkerLoadGuard::with_key(worker, key);
         }
-        let (guard, _) = s
-            .door
-            .pair_primary_guard(None, Some((s.worker, s.dp_rank)), true, || {
-                WorkerLoadGuard::with_key(worker, key)
-            });
-        guard.keeping_with_release(Box::new(InFlightDrop::new(s.door, s.worker, s.dp_rank)))
+        let door = self.send.door();
+        let (worker_id, rank) = self.send.target();
+        let (guard, _) = door.pair_primary_guard(None, Some((worker_id, rank)), true, || {
+            WorkerLoadGuard::with_key(worker, key)
+        });
+        guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
     }
 
     #[inline]
@@ -758,22 +766,16 @@ impl OwedSend {
         if self.sent.swap(true, Ordering::AcqRel) {
             return self.extra_guard(guard);
         }
-        let s = &self.send;
-        let at_micros = s.door.clock_micros(Instant::now()).max(s.issued_micros);
+        let sent = self.send.sent_at(Instant::now());
         let mut ends = 0;
-        let reads_in_flight = s.door.sent(|e| {
+        let reads_in_flight = self.send.door().sent(|e| {
             ends = e;
-            RankSend {
-                rank: (s.worker, s.dp_rank),
-                at_micros,
-                size: s.size,
-                share: s.share,
-            }
+            sent
         });
         if ends != 0 {
             return self.attach_end(guard, ends);
         }
-        if reads_in_flight {
+        if reads_in_flight || self.unobservable {
             return self.attach_in_flight_drop(guard);
         }
         guard
@@ -1206,9 +1208,16 @@ impl From<Arc<dyn Worker>> for Placed {
     }
 }
 
-impl From<Placement<'_>> for Placed {
+impl<'a> TryFrom<Placement<'a>> for Placed {
+    type Error = Placement<'a>;
+
+    /// Converts a single-worker placement into a [`Placed`] answer, returning
+    /// any paired placement intact for [`PlacedPair::by_engine`].
     #[inline(always)]
-    fn from(mut placement: Placement<'_>) -> Self {
+    fn try_from(mut placement: Placement<'a>) -> Result<Self, Self::Error> {
+        if placement.decode.is_some() {
+            return Err(placement);
+        }
         if !placement.owes_events() {
             #[cfg(feature = "follower")]
             let owed = placement.without_controller();
@@ -1220,20 +1229,18 @@ impl From<Placement<'_>> for Placed {
             let placed = Self::by_engine(worker, None, routing_key);
             #[cfg(feature = "follower")]
             let placed = placed.counting(owed);
-            return placed;
+            return Ok(placed);
         }
-        if placement.held.guard().is_none()
-            && placement.decode.is_none()
-            && placement.routing_key.is_none()
-        {
+        if placement.held.guard().is_none() && placement.routing_key.is_none() {
             if let Some(send) = placement.encoders.take_unsent_send() {
-                return Self {
+                let unobservable = is_unobservable(placement.worker.as_ref());
+                return Ok(Self {
                     worker: placement.worker,
-                    engine: KeptSlot::send(OwedSend::of(send)),
-                };
+                    engine: KeptSlot::send(OwedSend::of(send, unobservable)),
+                });
             }
         }
-        Self::from_owed_placement(placement)
+        Ok(Self::from_owed_placement(placement))
     }
 }
 
