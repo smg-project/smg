@@ -52,12 +52,16 @@ def nothing_of_the_launchers_in_the_environment():
     the guard protects, and a test that wants a value makes it itself
     (``monkeypatch.setenv``); the planned warm-up's knob of each launcher is
     among them, so a shell that turns the warm-up off for its own servers
-    does not turn it off under a test that expects a plan. The restore is by
+    does not turn it off under a test that expects a plan. So are the
+    variables of the servicer's TLS (``rust_lifecycle.TLS_ENVS``): under TLS
+    a launcher applies no default KV event publisher and refuses the Python
+    servicer, so a shell that exports one for its own servers would fail
+    every test that expects either. The restore is by
     hand because
     ``monkeypatch.delenv`` of a name that is absent records nothing, and a
     write-back after it would survive the test.
     """
-    from smg_grpc_servicer import sglang, tokenspeed, vllm
+    from smg_grpc_servicer import rust_lifecycle, sglang, tokenspeed, vllm
     from smg_grpc_servicer.sglang import warmup as sglang_warmup
     from smg_grpc_servicer.tokenspeed import warmup as tokenspeed_warmup
     from smg_grpc_servicer.vllm import warmup as vllm_warmup
@@ -74,6 +78,7 @@ def nothing_of_the_launchers_in_the_environment():
         sglang_warmup.PREFILL_STEP_ENV,
         tokenspeed_warmup.WARMUP_ENV,
         tokenspeed_warmup.REMAINDERS_ENV,
+        *rust_lifecycle.TLS_ENVS,
     )
     before = {name: os.environ.pop(name, None) for name in names}
     try:
