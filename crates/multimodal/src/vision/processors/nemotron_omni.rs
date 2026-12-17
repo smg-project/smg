@@ -4105,19 +4105,21 @@ mod tests {
         for (w, h) in [(0u32, 0u32), (0, 16), (16, 0)] {
             let empty = DynamicImage::new_rgb8(w, h);
             let want_err = proc.preprocess(&[&empty]).unwrap_err().to_string();
-            let got_err = proc
-                .preprocess_wire(&[&empty], EncoderDtype::BFloat16)
-                .unwrap()
-                .unwrap_err()
-                .to_string();
-            assert_eq!(got_err, want_err, "zero {w}x{h}");
+            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+                let got_err = proc
+                    .preprocess_wire(&[&empty], dtype)
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(got_err, want_err, "zero {w}x{h} {dtype:?}");
+            }
         }
     }
 
-    /// Pins direct `float32` kept-grid and resized strip roads against two-pass
-    /// `preprocess()`, covering dirty-pool reuse, mixed batches, scalar parity, and zero sides.
+    /// Pins direct `float32` kept-grid, resized (including downscales), and mixed-batch roads
+    /// against two-pass `preprocess()` with dirty-pool reuse and scalar helper parity.
     #[test]
-    fn direct_f32_wire_pins_kept_resized_mixed_scalar_and_zero_refusals() {
+    fn direct_f32_wire_pins_kept_resized_downscale_mixed_and_scalar() {
         use crate::test_support::{assert_same_bytes, lcg_rgb_image};
 
         let proc = NemotronOmniProcessor::new();
@@ -4160,16 +4162,27 @@ mod tests {
             assert_eq!(resized_bf16_entries() - before_bf, 0, "no bf16 {w}x{h}");
         }
 
-        // Resized shapes: upscale, kept-width, strips, odd dimensions, downscale.
-        for (w, h) in [
-            (1u32, 1u32),
-            (1, 320),
-            (320, 1),
-            (256, 256),
-            (512, 500),
-            (513, 511),
-            (1000, 600),
+        // Resized shapes: upscale, kept-width, strips, odd dimensions, and true downscales.
+        for (w, h, expect_downscale) in [
+            (1u32, 1u32, false),
+            (1, 320, false),
+            (320, 1, false),
+            (256, 256, false),
+            (512, 500, false),
+            (513, 511, false),
+            (1000, 600, false),
+            (2048, 2048, true),
+            (1920, 1920, true),
+            (5120, 1024, true),
         ] {
+            if expect_downscale {
+                let (rows, cols) = proc.plan_grids(&[(w, h)], None).unwrap()[0];
+                let (pw, ph) = (cols * PATCH_SIZE, rows * PATCH_SIZE);
+                assert!(
+                    pw < w as usize && ph < h as usize,
+                    "expected downscale on both sides for {w}x{h}, got {pw}x{ph}"
+                );
+            }
             let img = lcg_rgb_image(w, h, w * 31 + h);
             let want = proc
                 .preprocess(&[&img])
@@ -4273,17 +4286,58 @@ mod tests {
                 &mut short_out.chunks_exact_mut(run_bytes),
             ));
         }
+    }
 
-        // Zero-row and zero-column refusals on float32 into a dirty pool match preprocess().
-        for (w, h) in [(0u32, 0u32), (0, 16), (16, 0)] {
-            let empty = DynamicImage::new_rgb8(w, h);
-            let want_err = proc.preprocess(&[&empty]).unwrap_err().to_string();
-            let got_err = proc
-                .preprocess_wire(&[&empty], EncoderDtype::Float32)
-                .unwrap()
-                .unwrap_err()
-                .to_string();
-            assert_eq!(got_err, want_err, "zero f32 {w}x{h}");
+    /// Pins direct `float32` kept and resized wire writers' refusals on mismatched RGB
+    /// source length and short output run buffers.
+    #[test]
+    fn direct_f32_wire_writers_refuse_bad_source_length_and_short_runs() {
+        let run_bytes = PATCH_VALUES * EncoderDtype::Float32.element_size();
+        // Kept writer refuses mismatched source length with torch_bicubic_source's exact message.
+        let mut out = vec![0_u8; run_bytes];
+        let mut runs = out.chunks_exact_mut(run_bytes);
+        let err =
+            write_kept_f32_patches(&[0; 16 * 16 * 3 - 3], (16, 16), 1, &mut runs, PATCH_VALUES)
+                .unwrap_err();
+        assert!(
+            matches!(&err, TransformError::ShapeError(msg)
+                if msg == "torch bicubic RGB source has 765 bytes, expected 768 for 16x16"),
+            "{err:?}"
+        );
+        // Kept writer refuses when output runs exhaust before all patches are written.
+        let mut short_out = vec![0_u8; run_bytes];
+        let mut short_runs = short_out.chunks_exact_mut(run_bytes);
+        let err = write_kept_f32_patches(
+            &vec![7; 32 * 16 * 3],
+            (32, 16),
+            2,
+            &mut short_runs,
+            2 * PATCH_VALUES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, TransformError::ShapeError(msg)
+                if msg == &format!("more Nemotron-H Omni patch values than the {} planned", 2 * PATCH_VALUES)),
+            "{err:?}"
+        );
+        // Resized writer refuses when strip writing encounters fewer runs than planned.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let weights = TorchAaBicubicWeights::new(20, 20, 32, 16).unwrap();
+            let mut out = vec![0_u8; run_bytes];
+            let err = write_resized_f32_patches(
+                &vec![7; 20 * 20 * 3],
+                &weights,
+                2,
+                &mut out.chunks_exact_mut(run_bytes),
+                2 * PATCH_VALUES,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, TransformError::ShapeError(msg)
+                    if msg == &format!("more Nemotron-H Omni patch values than the {} planned", 2 * PATCH_VALUES)),
+                "{err:?}"
+            );
         }
     }
 }
