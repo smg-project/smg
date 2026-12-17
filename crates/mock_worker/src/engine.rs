@@ -433,7 +433,7 @@ pub struct EngineParams {
     /// The data-parallel rank stamped on this engine's KV-event batches (`KvEventBatch.dp_rank`): 0
     /// for a single-rank engine, else the index among a gRPC worker's `--grpc-dp-size` ranks.
     pub dp_rank: i32,
-    /// The KV cache groups published, exactly one of them the main-attention group, at any index
+    /// The KV cache groups published, at most one of them the main-attention group, at any index
     /// (one full-attention group by default). Every group's events carry its index, kind and window
     /// ([`KvCacheGroup`]); the main group's index is [`KvCacheGroup::main_index`].
     pub kv_cache_groups: Vec<KvCacheGroup>,
@@ -474,7 +474,7 @@ pub struct KvCacheGroup {
 }
 
 impl KvCacheGroup {
-    /// The main-attention kinds, the gateway's list: exactly one group is one of them, at any
+    /// The main-attention kinds, the gateway's list: at most one group is one of them, at any
     /// index, the dense group every block is stored in (the pool's default mask of an unrecorded
     /// block is that group alone).
     pub const MAIN_KINDS: [&'static str; 3] =
@@ -887,9 +887,9 @@ pub(crate) struct Published {
     /// makes it.
     pub batch: Arc<common::KvEventBatch>,
     /// The whole token span of each sparse cache-group store in `batch`, by event index: what
-    /// `cache_full_blocks` writes as a masked group's `token_ids` while the store's hashes name
-    /// only the blocks the group retains. The vLLM wire writes it; the gRPC stream carries the
-    /// blocks alone.
+    /// vLLM's `cache_full_blocks` writes as a masked group's `token_ids` while the store's hashes
+    /// name only the blocks the group retains. The vLLM wire writes it; the gRPC stream carries
+    /// the blocks alone.
     pub spans: Vec<(usize, Vec<u32>)>,
     /// Lost on the wire by a drop hook: not delivered live, kept for replay.
     pub dropped: bool,
@@ -1704,10 +1704,10 @@ impl Engine {
         prompt_blocks(prompt_token_ids, block_size).0
     }
 
-    /// Current load snapshot. The measured input capacity expires here, at the read: an idle (or
-    /// paused) engine builds no new snapshot, so the one published when its last pass ended would
-    /// carry that pass's rate on (`PREFILL_RATE_TTL`). Under the load-freeze hook it is the report
-    /// that stood when the hook was set, whole.
+    /// Current load snapshot. The measured input capacity expires here, at the read, once the last
+    /// prefill pass is `PREFILL_RATE_TTL` old: an idle (or paused) engine builds no new snapshot,
+    /// so the one published when its last pass ended would otherwise keep that pass's rate.
+    /// Under the load-freeze hook it is the report that stood when the hook was set, whole.
     pub fn load(&self) -> LoadSnapshot {
         let faults = &self.shared.faults;
         let standing = if faults.load_frozen.load(Ordering::Relaxed) {
@@ -4131,8 +4131,9 @@ mod tests {
         panic!("the zero-limit request did not finish");
     }
 
-    /// A zero-limit prompt longer than the pass budget finishes in a later pass, in the
-    /// chunked-prefill arm, which samples no first token either: no `Token`, `length`, zero count.
+    /// A zero-limit prompt longer than the pass budget finishes in a later pass, in the arm that
+    /// continues a chunked prefill, which samples no first token either: no `Token`, `length`,
+    /// zero count.
     #[test]
     fn a_zero_limit_prompt_longer_than_the_budget_finishes_with_no_output_token() {
         let p = EngineParams {
@@ -5670,7 +5671,7 @@ mod tests {
 
     /// A sliding-window-only engine (no main-attention group): the hit is the window rule from the
     /// prompt's end, whatever leading run the caller measured; window 13 at block 4 needs three
-    /// kept blocks ending at the hit, else the leading run.
+    /// kept blocks ending at the hit, else the leading run of kept blocks from the first.
     #[test]
     fn a_window_only_engines_hit_is_the_window_rule_from_the_prompts_end() {
         let keys: Vec<u64> = (0..10).collect();
@@ -6732,7 +6733,7 @@ mod tests {
     }
 
     /// Under the load-freeze hook every report states the one that stood when the hook was set, the
-    /// admin API's truth the engine's own; a report follows the engine again once it is off.
+    /// admin API's truth the engine's own; a report follows the engine again once the hook is off.
     #[tokio::test]
     async fn a_load_freeze_holds_the_report_while_the_engine_serves() {
         let engine = live();
