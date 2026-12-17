@@ -21,8 +21,8 @@
 //! A buffer beyond the top class waits inside the bound for the next take it fits while another is
 //! out, until none is out or the next [`trim_if_quiet`] (a wire dropped on an error never returns).
 //!
-//! One pool per process, not per thread: a buffer is taken on the thread that decodes or
-//! preprocesses, returned by the one that finishes the request; the lock covers one push or pop.
+//! One pool per process, not per thread: the thread that decodes or preprocesses takes a buffer
+//! and the one that finishes the request returns it; the lock covers one push or pop per buffer.
 
 use std::{
     collections::TryReserveError,
