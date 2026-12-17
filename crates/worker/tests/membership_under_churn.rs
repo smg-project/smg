@@ -261,6 +261,10 @@ impl Shared {
         )
     }
 
+    fn failures(&self) -> [u64; 7] {
+        self.failed.each_ref().map(|n| n.load(Ordering::SeqCst))
+    }
+
     fn total(&self, what: Occurrence) -> u64 {
         (0..self.occurred.len())
             .map(|round| self.counts_of(round).of(what))
@@ -594,15 +598,16 @@ fn check_members(
 }
 
 /// Promise 1 on a read of `model`'s entry: its generation, then the list
-/// `list` takes, whose first member is asked if it is routable. Whether
-/// their lives differ: both are snapshots of the entry, so a write that
-/// changed the model landed between them, during the read.
+/// `list` takes, whose first member is asked if it is routable. Where their
+/// lives differ, a write that changed the model landed between the two
+/// snapshots, during the read: it counts a changed read to the round of
+/// `view`, the round the read was held against.
 fn read_model(
     shared: &Shared,
     view: &View,
     model: usize,
     list: impl FnOnce() -> Arc<[Arc<dyn Worker>]>,
-) -> bool {
+) {
     let name = shared.models[model].as_str();
     let generation = shared.timed(|| shared.registry.generation(name));
     let before = check_members(shared, view, generation.members(), Some(model));
@@ -611,7 +616,9 @@ fn read_model(
     if let Some(member) = list.first() {
         shared.timed(|| member.is_available());
     }
-    before != after
+    if before != after {
+        shared.count(Occurrence::ChangedRead, view.round);
+    }
 }
 
 fn reader(shared: &Shared, seed: u64) {
@@ -626,9 +633,7 @@ fn reader(shared: &Shared, seed: u64) {
             rng.below(MODELS)
         };
         let name = shared.models[model].as_str();
-        if read_model(shared, &view, model, || registry.get_by_model(name)) {
-            shared.count(Occurrence::ChangedRead, view.round);
-        }
+        read_model(shared, &view, model, || registry.get_by_model(name));
         if read.is_multiple_of(32) {
             let global = shared.timed(|| registry.global_generation());
             check_members(shared, &view, global.members(), None);
@@ -1021,6 +1026,7 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
     shared.wait_for("the subscriber did not read the registrations", || {
         shared.counts_of(0).of(Occurrence::Event) >= WORKERS as u64
     });
+    let mut failed_before = shared.failures();
     shared.round.store(1, Ordering::SeqCst);
     let mut seeds = Rng(seed);
     for me in 0..WRITERS {
@@ -1041,11 +1047,6 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
     let mut complete_rounds = 0;
     let deadline = Instant::now() + run_for;
     while Instant::now() < deadline {
-        let failed_before: Vec<u64> = shared
-            .failed
-            .iter()
-            .map(|failed| failed.load(Ordering::SeqCst))
-            .collect();
         thread::sleep(ROUND);
         rounds += 1;
         shared.hold.store(true, Ordering::SeqCst);
@@ -1083,6 +1084,9 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
         if !settled {
             break;
         }
+        // Taken with the writers parked, so that a break of the next round
+        // is never in its baseline.
+        failed_before = shared.failures();
         shared.round.store(rounds + 1, Ordering::SeqCst);
         shared.hold.store(false, Ordering::SeqCst);
     }
@@ -1261,7 +1265,7 @@ fn a_read_sees_a_change_only_where_its_model_changed_during_it() {
         for url in [3, 4] {
             assert!(shared.registry.register(shared.worker(url, url)).is_some());
         }
-        let changed = read_model(&shared, &View::default(), 3, || {
+        read_model(&shared, &View::default(), 3, || {
             match write {
                 Some((url, Some(model))) => {
                     shared
@@ -1275,6 +1279,7 @@ fn a_read_sees_a_change_only_where_its_model_changed_during_it() {
             }
             shared.registry.get_by_model(&shared.models[3])
         });
+        let changed = shared.counts_of(0).of(Occurrence::ChangedRead) > 0;
         assert_eq!(changed, saw, "{write:?}");
     }
 }
@@ -1315,18 +1320,25 @@ fn a_check_counts_a_round_only_where_its_check_ran_and_all_it_claims_occurred() 
     }
 }
 
-/// A count goes to the round it occurred in, also where it lands in another.
+/// A read counts to the round of its view, also where it ends in the next.
 #[test]
-fn a_count_goes_to_the_round_it_occurred_in() {
+fn a_changed_read_counts_to_the_round_of_its_view() {
     let shared = Shared::new(2);
-    // Writer 1 empties a model as round 1 opens, before the first look.
-    shared.round.store(1, Ordering::SeqCst);
-    shared.count(Occurrence::Emptied, 1);
-    // A read of round 1 that saw its model change lands during round 2.
-    shared.round.store(2, Ordering::SeqCst);
-    shared.count(Occurrence::Move, 2);
-    shared.count(Occurrence::ChangedRead, 1);
-    assert_eq!(shared.counts_of(1).of(Occurrence::Emptied), 1);
+    for url in [3, 4] {
+        assert!(shared.registry.register(shared.worker(url, url)).is_some());
+    }
+    let view = View {
+        round: 1,
+        ..View::default()
+    };
+    read_model(&shared, &view, 3, || {
+        // Round 2 opens during the read, and its writers move the pair.
+        shared.round.store(2, Ordering::SeqCst);
+        shared.count(Occurrence::Move, 2);
+        shared.registry.register_or_replace(shared.worker(5, 3));
+        shared.registry.get_by_model(&shared.models[3])
+    });
     assert_eq!(shared.counts_of(1).of(Occurrence::ChangedRead), 1);
+    assert_eq!(shared.counts_of(2).of(Occurrence::ChangedRead), 0);
     assert!(!shared.counts_of(2).claims(Checkpoint::Complete)[1]);
 }
