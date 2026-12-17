@@ -47,7 +47,7 @@ A name with no folder is read in the folder the run starts in, and never on the 
 | `gateway-e2e list` | Lists the cells, each with what it shows. |
 | `gateway-e2e coverage` | Counts the cells that use each path and choice of the policy spec ([`docs/coverage.md`](docs/coverage.md)). |
 
-The exit code is 0 when every cell passed, 1 when a cell or bed cleanup failed, 2 when the run could not be made, and 130 or 143 when stopped by SIGINT or SIGTERM.
+The exit code is 0 when every cell passed, 1 when a cell failed, 2 when the run could not be made, 3 when bed cleanup failed after the run, and 130 or 143 when stopped by SIGINT or SIGTERM.
 
 Each cell gets a gateway and mock workers of its own, on free loopback ports.
 No program takes a proxy from the environment, nor a setting by which a gateway asks its callers for a key or a token.
@@ -68,8 +68,8 @@ A pid can name another process once its program has ended, so check its command 
 
 The harness runs on Unix only.
 Every folder and file a run makes is open to its owner alone.
-Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and removes it once every cell passed.
-Where a cell failed, the run folder stays and the run's last line names it.
+Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and removes it once every cell passed and every bed program was reaped with its `.pid` file removed.
+Where a cell failed, a program could not be reaped or its `.pid` file removed, or a signal stopped the run, the run folder stays and the run's last line names it.
 A run folder named with `--out` is never removed: name one to keep the logs of a passing run.
 The first line names the run folder as the run writes to it, with every link on its path followed.
 A link on that path that leads to nothing refuses the run: the folder such a path will name is not known yet.

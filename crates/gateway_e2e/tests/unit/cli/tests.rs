@@ -93,7 +93,7 @@ fn finish_run_prints_report_keeps_folder_and_fails_on_cleanup_errors() {
 
     let stdout = String::from_utf8(stdout).unwrap();
     let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(code, suite::A_CELL_FAILED);
+    assert_eq!(code, suite::CLEANUP_FAILED);
     assert!(kept, "run folder was removed despite cleanup errors");
     assert!(stdout.contains("ok   plans/one"), "stdout:\n{stdout}");
     assert!(

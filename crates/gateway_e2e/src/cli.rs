@@ -95,7 +95,7 @@ struct RunCmd {
 
     /// The run folder, for each cell's logs and what it saw (default: a new
     /// private folder under the system's temporary folder, removed when every
-    /// cell passed)
+    /// cell passed and bed cleanup succeeded)
     #[arg(long)]
     out: Option<PathBuf>,
 
@@ -271,7 +271,7 @@ fn finish_run(
                     cleanup_errors.join("\n")
                 );
                 let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
-                suite::A_CELL_FAILED
+                suite::CLEANUP_FAILED
             }
         }
         Run::Stopped {

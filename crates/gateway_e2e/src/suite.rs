@@ -41,6 +41,8 @@ const NEW_FOLDER_TRIES: u32 = 16;
 pub const ALL_PASSED: u8 = 0;
 /// The exit code of a run in which a cell failed.
 pub const A_CELL_FAILED: u8 = 1;
+/// The exit code of a completed run in which bed cleanup failed.
+pub const CLEANUP_FAILED: u8 = 3;
 
 /// What a run needs beside its cells.
 #[derive(Debug, Clone)]

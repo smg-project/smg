@@ -69,6 +69,14 @@ EXPECTED = {
     "harness exit 0": ("success", "success", (), False, False, True),
     "harness exit 1": ("failure", "success", (CELLS,), True, True, True),
     "harness exit 2": ("failure", "failure", ("the harness exited 2", TAIL), False, True, True),
+    "harness exit 3": (
+        "failure",
+        "failure",
+        ("Bed cleanup failed after the run: the harness exited 3", TAIL),
+        False,
+        True,
+        True,
+    ),
     "harness exit 101": ("failure", "failure", ("the harness exited 101", TAIL), False, True, True),
     "log file unwritable, harness 0": ("failure", "failure", (NO_LOG,), False, True, True),
     "log file unwritable, harness 1": ("failure", "failure", (NO_LOG,), False, True, True),
@@ -84,6 +92,7 @@ EXPECTED = {
 CODES = {
     "harness exit 0": 0,
     "harness exit 2": 2,
+    "harness exit 3": 3,
     "harness exit 101": 101,
     "log file unwritable, harness 0": 0,
 }
@@ -254,6 +263,8 @@ BOTH = {
     (2, 0): (2, False),
     (101, 0): (101, False),
     (1, 2): (2, True),
+    (0, 3): (3, True),
+    (1, 3): (3, True),
     (0, 101): (101, True),
 }
 
