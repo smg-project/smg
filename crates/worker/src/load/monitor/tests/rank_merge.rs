@@ -23,7 +23,10 @@ fn counting_monitor_for(
         fn version(&self) -> Option<(u64, u64)> {
             Some((1, self.2.load(Ordering::Relaxed) as u64))
         }
-        fn write(&self, w: &Arc<dyn Worker>, veto: bool, _: (u64, u64)) -> bool {
+        fn write(&self, w: &Arc<dyn Worker>, veto: bool, version: (u64, u64)) -> bool {
+            if self.version() != Some(version) {
+                return false;
+            }
             if !veto {
                 self.1.fetch_add(1, Ordering::Relaxed);
             }
@@ -1389,6 +1392,24 @@ async fn rank_width_copied_pressure_cannot_backdate_the_placeholder_cutoff() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn rank_width_confirmation_needs_agreement_in_the_current_generation() {
+    let generation = Arc::new(AtomicUsize::new(1));
+    let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
+    let t = tokio::time::Instant::now().into_std();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), at(995));
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(1010));
+    versioned_poll(&monitor, &w, at(1000), poll_response(&[(0, 0)], 2, true));
+    assert_eq!(mode(1060), PollMode::Fallback);
+    generation.store(2, Ordering::Relaxed);
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(1080));
+    assert_eq!(mode(1090), PollMode::Fallback);
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), at(1100));
+    assert_eq!(mode(1110), PollMode::Suppressed);
+}
+
+#[tokio::test(start_paused = true)]
 async fn rank_width_an_old_generation_cannot_end_a_pending_confirmation() {
     for pending in [false, true] {
         let (monitor, w) = versioned_monitor();
@@ -2313,5 +2334,170 @@ async fn rank_width_a_versioned_poll_counts_a_native_clear_once() {
             versioned_poll(&monitor, &w, at(asked), poll);
             assert_eq!(clears.load(Ordering::Relaxed), expected);
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_pre_push_confirmation_tracks_width_independently_of_known_ids() {
+    for complete in [true, false] {
+        let generation = Arc::new(AtomicUsize::new(1));
+        let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
+        let t = tokio::time::Instant::now().into_std();
+        let at = |ms| t + Duration::from_millis(ms);
+        if !complete {
+            // Both IDs are known, but no poll has announced width two.
+            for rank in [0, 1] {
+                versioned_poll(
+                    &monitor,
+                    &w,
+                    at(100 * rank as u64),
+                    poll_response(&[(rank, 0)], 1, true),
+                );
+            }
+        }
+        generation.store(2, Ordering::Relaxed);
+        versioned_poll(
+            &monitor,
+            &w,
+            at(200),
+            poll_response(&[(0, 0), (1, 0)], 2, false),
+        );
+        let mut reply = poll_response(&[(0, 0)], 1, false);
+        if complete {
+            reply = poll_response(&[(0, 0), (1, 0)], 2, false);
+        }
+        monitor.merge_poll(
+            monitor.interval(),
+            &mut monitor.pushed_reports.lock(),
+            &mut [(w.clone(), Some(reply))],
+            (at(300), at(320)),
+            Some((1, 2)),
+            &FxHashMap::default(),
+        );
+        monitor.apply_pushed_load(&w, 0, &pushed(1), at(400));
+        if complete {
+            monitor.apply_pushed_load(&w, 1, &pushed(1), at(410));
+        }
+        assert_eq!(
+            monitor.poll_mode_for(&w, at(450), Duration::from_secs(1)),
+            if complete {
+                PollMode::Suppressed
+            } else {
+                PollMode::Fallback
+            },
+            "complete={complete}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rank_width_a_repeated_native_clear_counts_after_a_veto_leaves() {
+    let clears = Arc::new(AtomicUsize::new(0));
+    let (monitor, w) = counting_monitor_for(
+        clears.clone(),
+        Arc::new(AtomicUsize::new(1)),
+        ConnectionMode::Zmq,
+    );
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for (rank, waiting, ms) in [(0, 0, 50), (1, 8, 51)] {
+        monitor.apply_load_observation(
+            &w,
+            rank,
+            &rank_push(2, 4).with_requests(0, waiting),
+            at(ms + 2),
+            Some(LoadObservation {
+                sampled_at: at(ms),
+                revision: 0,
+            }),
+        );
+    }
+    assert!(w.is_overloaded());
+    assert_eq!(clears.load(Ordering::Relaxed), 1);
+
+    // Rank 1 vetoed the first clear. With that rank gone, the same cached
+    // sample can clear once more, even though it predates the shrink.
+    for asked in [60, 140] {
+        let mut poll = poll_response(&[(0, 0)], 1, false);
+        poll.loads[0].sampled_at = Some(at(50));
+        versioned_poll(&monitor, &w, at(asked), poll);
+        assert_eq!(clears.load(Ordering::Relaxed), 2);
+        assert!(!w.is_overloaded());
+    }
+}
+
+#[tokio::test]
+async fn rank_width_a_native_replay_must_vote_in_a_new_generation() {
+    let generation = Arc::new(AtomicUsize::new(1));
+    let (monitor, w) =
+        counting_monitor_for(Arc::default(), generation.clone(), ConnectionMode::Zmq);
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut busy = poll_response(&[(0, 0)], 1, false);
+    busy.loads[0].num_waiting_reqs = 8;
+    busy.loads[0].sampled_at = Some(t);
+    let run = monitor.polls.lock().run;
+    generation.store(2, Ordering::Relaxed);
+    let publish = |ms, version| {
+        monitor.publish_polled(
+            run,
+            w.model_id(),
+            std::slice::from_ref(&w),
+            vec![PollAnswer {
+                received: at(ms + 10),
+                ..PollAnswer::new(
+                    at(ms),
+                    monitor.interval(),
+                    Some((1, version)),
+                    vec![(w.clone(), Some(busy.clone()))],
+                )
+            }],
+        )
+    };
+    assert!(publish(10, 1));
+    assert!(!w.is_overloaded());
+    monitor.apply_load_observation(
+        &w,
+        0,
+        &rank_push(1, 4).with_requests(0, 8),
+        at(30),
+        Some(LoadObservation {
+            sampled_at: t,
+            revision: 0,
+        }),
+    );
+    assert!(publish(40, 2));
+    assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_a_polled_native_clear_counts_after_a_veto_leaves() {
+    let clears = Arc::new(AtomicUsize::new(0));
+    let (monitor, w) = counting_monitor_for(
+        clears.clone(),
+        Arc::new(AtomicUsize::new(1)),
+        ConnectionMode::Zmq,
+    );
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_load_observation(
+        &w,
+        1,
+        &rank_push(2, 4).with_requests(0, 8),
+        at(65),
+        Some(LoadObservation {
+            sampled_at: at(65),
+            revision: 0,
+        }),
+    );
+    let mut poll = poll_response(&[(0, 0)], 1, false);
+    poll.loads[0].sampled_at = Some(at(50));
+    versioned_poll(&monitor, &w, at(60), poll.clone());
+    assert!(w.is_overloaded());
+    assert_eq!(clears.load(Ordering::Relaxed), 0);
+    for asked in [140, 220] {
+        versioned_poll(&monitor, &w, at(asked), poll.clone());
+        assert_eq!(clears.load(Ordering::Relaxed), 1);
+        assert!(!w.is_overloaded());
     }
 }

@@ -2536,11 +2536,11 @@ async fn rank_width_only_an_owned_complete_batch_can_supply_placeholder_limits()
     assert_eq!(w.max_running_requests(), Some(24));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_only_a_new_sample_refreshes_the_confirmation_clock() {
     for (sample, expected) in [(2000, PollMode::Fallback), (2100, PollMode::Suppressed)] {
         let (monitor, w) = rank_monitor("grpc://confirmation-expiry:9000");
-        let t = Instant::now();
+        let t = tokio::time::Instant::now().into_std();
         let at = |ms| t + Duration::from_millis(ms);
         for rank in [0, 1] {
             monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(100));
@@ -2592,7 +2592,7 @@ async fn rank_width_filling_a_declared_group_clears_only_the_replay_floor() {
     registry.register(Arc::clone(&w)).unwrap();
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
-    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(100));
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 0), at(100));
     let mut old = pushed(1);
     old.age = Duration::from_millis(500);
     monitor.apply_pushed_load(&w, 0, &old, at(500));
@@ -2602,12 +2602,66 @@ async fn rank_width_filling_a_declared_group_clears_only_the_replay_floor() {
         PollMode::Fallback
     );
     monitor.reconcile_poll(&mut [(Arc::clone(&w), None)], at(1000), None);
-    for rank in [0, 1] {
-        monitor.apply_pushed_load(&w, rank, &pushed(1), at(1100));
-    }
+    // A peer cannot make a replay advance the rejected rank's clock.
+    let mut replay = rank_push(2, 0);
+    replay.age = Duration::from_millis(1000);
+    monitor.apply_pushed_load(&w, 0, &replay, at(1100));
+    monitor.apply_pushed_load(&w, 1, &pushed(1), at(1100));
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(1110), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1150));
     monitor.flush_pushed();
     assert_eq!(
         monitor.poll_mode_for(&w, at(1200), Duration::from_secs(1)),
         PollMode::Suppressed
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_a_sparse_poll_needs_confirmation_even_without_a_racing_push() {
+    let (monitor, w) = rank_monitor("grpc://sparse-poll:9000");
+    let t = tokio::time::Instant::now().into_std();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 0, &pushed(1), t);
+    monitor.flush_pushed();
+    polled_at(&monitor, &w, at(1100), poll_response(&[(0, 0)], 2, true));
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1200));
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(1210), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_a_contradiction_still_dates_an_omitted_rank() {
+    let (mut monitor, w) = rank_monitor("grpc://contradictory-omission:9000");
+    Arc::get_mut(&mut monitor).unwrap().default_interval = Duration::from_secs(1);
+    let t = tokio::time::Instant::now().into_std();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    monitor.apply_pushed_load(&w, 2, &pushed(1), at(1030));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1040)),
+        poll_response(&[(0, 1000)], 1, false),
+    );
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &live, at(1995));
+    live.age = Duration::from_millis(1100);
+    live.snapshot.max_running_requests = 16;
+    monitor.apply_pushed_load(&w, 1, &live, at(1995));
+    let mut reply = poll_response(&[(0, 1000), (1, 1000)], 2, true);
+    reply.loads[1].is_placeholder = true;
+    polled_between(&monitor, &w, (at(2000), at(2010)), reply);
+    assert_eq!(w.max_running_requests(), Some(8));
 }
