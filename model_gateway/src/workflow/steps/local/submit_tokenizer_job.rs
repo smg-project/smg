@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
-use smg_worker::{identity::basic::ConnectionMode, workflow::WorkerKind};
+use smg_worker::{
+    identity::basic::ConnectionMode, registry::worker_model_ids, workflow::WorkerKind,
+};
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -54,23 +56,24 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
             }
         };
 
-        let chat_template = context
-            .data
-            .config
-            .models
-            .primary()
-            .and_then(|m| m.chat_template.clone())
-            .or_else(|| app_context.router_config.chat_template.clone());
-
         for worker in workers {
-            submit_tokenizer_job(
-                app_context,
-                job_queue,
-                worker.model_id(),
-                labels,
-                chat_template.clone(),
-            )
-            .await;
+            let spec = &worker.metadata().spec;
+            for model_id in worker_model_ids(worker) {
+                let chat_template = context
+                    .data
+                    .config
+                    .models
+                    .find(&model_id)
+                    .and_then(|m| m.chat_template.clone())
+                    .or_else(|| {
+                        spec.models
+                            .find(&model_id)
+                            .and_then(|m| m.chat_template.clone())
+                    })
+                    .or_else(|| app_context.router_config.chat_template.clone());
+                submit_tokenizer_job(app_context, job_queue, &model_id, labels, chat_template)
+                    .await;
+            }
         }
 
         Ok(StepResult::Success)
