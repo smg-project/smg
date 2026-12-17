@@ -252,6 +252,23 @@ def test_dispatch_with_no_encoder_registered_leaves_the_wait_flag_off(sglang):
     )
 
 
+def test_a_receiver_without_a_failure_sink_is_called_as_sglang_0_5_19_calls_it(sglang):
+    """SGLang 0.5.19's ``send_encode_request(obj, time_stats_json=None)`` takes
+    no ``on_dispatch_error`` and returns no release."""
+
+    class Receiver0519(FakeReceiver):
+        def send_encode_request(self, obj, time_stats_json=None):
+            super().send_encode_request(obj, time_stats_json)
+
+    sglang["receiver"] = Receiver0519(encode_urls=["http://e0:9000"])
+    bridge = rust_encode.EncodeDispatchBridge(_args(encoder_urls=["http://e0:9000"]))
+    bridge.start()
+    need_wait, _, encoder_urls, release = bridge.dispatch(
+        "r3", ["https://example.test/a.png"], [], [], lambda *_: None
+    )
+    assert (need_wait, encoder_urls, release) == (True, ["http://e0:9000"], None)
+
+
 def test_dispatch_before_start_is_an_error(sglang):
     with pytest.raises(RuntimeError, match="not started"):
         rust_encode.EncodeDispatchBridge(_args()).dispatch("r", ["u"], [], [], lambda *_: None)
