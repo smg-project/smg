@@ -7506,3 +7506,73 @@ async fn tcp_servicer_subscribe_kv_events_surfaces_connection_failure_when_hands
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+/// Once a connected engine link dies (`ENGINE_CORE_DEAD`), `GetLoads` must
+/// return tagged `Unavailable` instead of cached statistics, and a `loads_only`
+/// subscription must suppress stale pushed load records.
+#[tokio::test]
+async fn dead_engine_link_fails_get_loads_with_tag_and_suppresses_pushed_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = format!("ipc://{}/hs-dead-link.sock", dir.path().display());
+    let cfg = config(dir.path(), &handshake, model_info());
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_response())
+        .await
+        .expect("mock engine handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    // Sanity check: while the engine link is alive, GetLoads succeeds.
+    client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("GetLoads succeeds while engine link is alive");
+
+    // Kill the engine link with ENGINE_CORE_DEAD and wait for GetLoads to flip
+    // from Ok to tagged Unavailable once the dispatcher marks the link closed.
+    let (_engine_in, mut engine_out) = engine.split();
+    engine_out
+        .send_frames(vec![Bytes::from_static(
+            engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL,
+        )])
+        .await
+        .expect("send ENGINE_CORE_DEAD");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let loads_err = loop {
+        match client.get_loads(vllm::GetLoadsRequest::default()).await {
+            Err(status) => break status,
+            Ok(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "GetLoads on a dead engine link must fail with UNAVAILABLE"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    assert_eq!(loads_err.code(), Code::Unavailable);
+    assert_eq!(
+        loads_err
+            .metadata()
+            .get(smg_grpc_client::ENGINE_UNAVAILABLE_METADATA_KEY)
+            .and_then(|v| v.to_str().ok()),
+        Some("1"),
+        "dead engine link must carry the engine-unavailable metadata tag"
+    );
+
+    let mut load_stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only stream opens")
+        .into_inner();
+    let pushed = tokio::time::timeout(Duration::from_millis(150), load_stream.message()).await;
+    assert!(
+        pushed.is_err(),
+        "dead engine link must suppress stale pushed loads, got: {pushed:?}"
+    );
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}

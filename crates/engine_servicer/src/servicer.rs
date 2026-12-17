@@ -169,13 +169,15 @@ impl Shared {
     }
 
     pub(crate) fn engine(&self) -> Result<&ZmqEngineClient, Status> {
-        if let Some(client) = self.engine.client.get() {
-            return Ok(client);
-        }
-        let mut status = match self.engine.error() {
-            Some(error) => Status::unavailable(format!("engine connection failed: {error}")),
-            None => Status::unavailable("engine is still connecting"),
+        let message = match self.engine.client.get() {
+            Some(client) if client.is_alive() => return Ok(client),
+            Some(_) => "engine is not alive".to_string(),
+            None => match self.engine.error() {
+                Some(error) => format!("engine connection failed: {error}"),
+                None => "engine is still connecting".to_string(),
+            },
         };
+        let mut status = Status::unavailable(message);
         status.metadata_mut().insert(
             smg_grpc_client::ENGINE_UNAVAILABLE_METADATA_KEY,
             tonic::metadata::MetadataValue::from_static("1"),
