@@ -137,13 +137,14 @@ async fn requests_sent_together_are_answered_in_their_own_order_and_one_hung_up_
     let address = hanging_up("");
     let client = http::client().unwrap();
     let lost = || client.post(format!("{address}/v1/chat/completions"));
-    let answers = together(vec![lost(), lost(), lost()]).await;
+    let started = Instant::now();
+    let answers = together(vec![lost(), lost(), lost()], started).await;
     assert_eq!(answers.len(), 3);
     for answer in &answers {
         assert_eq!(answer.status, 0, "{answer:?}");
         assert!(answer.in_short().starts_with("no answer ("), "{answer:?}");
     }
-    assert_eq!(in_turn(vec![lost()]).await.len(), 1);
+    assert_eq!(in_turn(vec![lost()], started).await.len(), 1);
 }
 
 #[tokio::test]
@@ -274,7 +275,14 @@ async fn direct_worker_transport_failures_are_harness_errors_not_recorded_answer
         let mut held = None;
         let mut seen = Seen::default();
         let err = run(
-            &step, &mut bed, &client, &mut open, &mut own, &mut held, &mut seen,
+            &step,
+            &mut bed,
+            &client,
+            Instant::now(),
+            &mut open,
+            &mut own,
+            &mut held,
+            &mut seen,
         )
         .await
         .unwrap_err();

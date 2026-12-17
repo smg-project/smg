@@ -1,16 +1,16 @@
 //! The `spec` step: atomically replaces the bed's watched `spec.yaml` and
 //! waits on the gateway's metrics page for the next generation or a refusal.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::Client;
-use tokio::{
-    task::JoinSet,
-    time::{sleep, Instant},
-};
+use tokio::{task::JoinSet, time::sleep};
 
-use super::{beside_open, observe, page_beside, Failure, POLL};
+use super::{beside_open, observe, page_beside, Failure, SpecEdit, POLL};
 use crate::{
     bed::Bed,
     cell::SpecChange,
@@ -31,37 +31,53 @@ struct SpecState {
 
 pub(super) async fn run(
     change: &SpecChange,
+    step_index: usize,
+    started: Instant,
     bed: &mut Bed,
     client: &Client,
     open: &mut JoinSet<Result<(), Failure>>,
-) -> Result<(), Failure> {
-    run_within(change, SPEC_TIMEOUT, bed, client, open).await
+) -> Result<Option<SpecEdit>, Failure> {
+    run_within(change, step_index, SPEC_TIMEOUT, started, bed, client, open).await
 }
 
 async fn run_within(
     change: &SpecChange,
+    step_index: usize,
     within: Duration,
+    started: Instant,
     bed: &mut Bed,
     client: &Client,
     open: &mut JoinSet<Result<(), Failure>>,
-) -> Result<(), Failure> {
-    let before =
-        spec_state(&page_beside(open, client, bed, None).await?).map_err(Failure::Harness)?;
+) -> Result<Option<SpecEdit>, Failure> {
+    let before_page = page_beside(open, client, bed, None).await?;
+    let before_at = started.elapsed();
+    let before = spec_state(&before_page).map_err(Failure::Harness)?;
     bed.replace_spec(&change.file).map_err(Failure::Harness)?;
-    wait_for_change(change, before, within, bed, client, open).await
+    let (after_page, after_at) =
+        wait_for_change(change, before, within, started, bed, client, open).await?;
+    Ok((!change.refused).then_some(SpecEdit {
+        step_index,
+        before_page,
+        before_at,
+        after_page,
+        after_at,
+    }))
 }
 
 async fn wait_for_change(
     change: &SpecChange,
     before: SpecState,
     within: Duration,
+    started: Instant,
     bed: &mut Bed,
     client: &Client,
     open: &mut JoinSet<Result<(), Failure>>,
-) -> Result<(), Failure> {
-    let deadline = Instant::now() + within;
+) -> Result<(Vec<Sample>, Duration), Failure> {
+    let deadline = tokio::time::Instant::now() + within;
     let mut observed = false;
+    let mut confirmed: Option<f64> = None;
     let last = loop {
+        let poll_started = started.elapsed();
         let url = bed.metrics_page(None).map_err(Failure::Harness)?;
         let page = observe(
             open,
@@ -70,20 +86,31 @@ async fn wait_for_change(
             http::get_text(client, url),
         )
         .await?;
-        let now = spec_state(&metrics::parse(&page)).map_err(Failure::Harness)?;
-        let in_time = Instant::now() < deadline;
+        let parsed = metrics::parse(&page);
+        let now = spec_state(&parsed).map_err(Failure::Harness)?;
+        let in_time = tokio::time::Instant::now() < deadline;
         match verdict(change, before, now) {
             Ok(true) => {
-                if in_time {
-                    return Ok(());
+                if !in_time {
+                    return Err(Failure::Harness(anyhow!(
+                        "the gateway changed `{}` only on a read that ended after {} ms",
+                        change.file,
+                        within.as_millis()
+                    )));
                 }
-                return Err(Failure::Harness(anyhow!(
-                    "the gateway changed `{}` only on a read that ended after {} ms",
-                    change.file,
-                    within.as_millis()
-                )));
+                if change.refused || confirmed == Some(now.generation) {
+                    return Ok((parsed, poll_started));
+                }
+                // `render_series` reads admissions before the generation, so take a fresh timed
+                // scrape once the new generation and `applied` count are already visible.
+                confirmed = Some(now.generation);
+                observed = true;
+                bed.all_alive().map_err(Failure::Harness)?;
+                continue;
             }
-            Ok(false) => {}
+            Ok(false) => {
+                confirmed = None;
+            }
             Err(error) => {
                 if in_time || observed {
                     return Err(Failure::Behavior(error));
@@ -105,12 +132,12 @@ async fn wait_for_change(
             )));
         }
         observed = true;
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break now;
         }
         beside_open(open, sleep(POLL.min(remaining))).await?;
-        if Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             break now;
         }
     };
