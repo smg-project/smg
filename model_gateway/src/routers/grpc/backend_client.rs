@@ -2137,17 +2137,80 @@ mod tests {
     }
 
     /// Stock gateway `BackendClient` wrapping a gRPC engine client reports
-    /// isolated KV events and pre-connects the sibling channel rather than
-    /// inheriting `EngineConnection`'s default `false`.
+    /// isolated KV events and opens a second TCP connection for the sibling
+    /// channel during `prepare_kv_events_channel()` (before any subscription
+    /// call), rather than inheriting `EngineConnection`'s default no-op.
     #[tokio::test]
     async fn backend_client_forwards_kv_channel_isolation_and_preconnect() {
-        let (url, engine) = mock_engine("m").await;
-        let url = url.replacen("http://", "grpc://", 1);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (mock_url, engine) = mock_engine("m").await;
+        let upstream = mock_url.trim_start_matches("http://").to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback proxy");
+        let proxy_addr = listener.local_addr().expect("proxy local_addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_notify = Arc::new(tokio::sync::Notify::new());
+        let accepted_bg = Arc::clone(&accepted);
+        let notify_bg = Arc::clone(&accepted_notify);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test TCP proxy counting connections; aborted at test end"
+        )]
+        let proxy = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                accepted_bg.fetch_add(1, Ordering::SeqCst);
+                notify_bg.notify_waiters();
+                let upstream = upstream.clone();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test TCP proxy per-connection forwarder"
+                )]
+                tokio::spawn(async move {
+                    if let Ok(mut server) = tokio::net::TcpStream::connect(&upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
+            }
+        });
+
+        let wait_accepted = |want: usize| {
+            let accepted = Arc::clone(&accepted);
+            let notify = Arc::clone(&accepted_notify);
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let notified = notify.notified();
+                        if accepted.load(Ordering::SeqCst) >= want {
+                            return;
+                        }
+                        notified.await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for {want} accepted TCP connections (got {})",
+                        accepted.load(Ordering::SeqCst)
+                    )
+                });
+            }
+        };
+
+        let url = format!("grpc://{proxy_addr}");
         for runtime in [RuntimeType::Vllm, RuntimeType::TokenSpeed] {
+            let before = accepted.load(Ordering::SeqCst);
             let conn = BackendConnector::shared()
                 .connect_grpc(&url, runtime)
                 .await
                 .expect("connect stock gRPC backend client");
+            wait_accepted(before + 1).await;
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                before + 1,
+                "connect_grpc({runtime:?}) should open the primary TCP connection"
+            );
             assert!(
                 conn.isolates_kv_events(),
                 "BackendClient over {runtime:?} must report isolates_kv_events() == true"
@@ -2155,7 +2218,14 @@ mod tests {
             conn.prepare_kv_events_channel()
                 .await
                 .expect("pre-connect isolated KV sibling channel");
+            wait_accepted(before + 2).await;
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                before + 2,
+                "prepare_kv_events_channel({runtime:?}) must open a second TCP connection before subscribing"
+            );
         }
+        proxy.abort();
         engine.abort();
     }
 
