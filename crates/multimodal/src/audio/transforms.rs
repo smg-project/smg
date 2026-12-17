@@ -781,21 +781,31 @@ fn convolve_rows(
 const EXACT_RESAMPLE_SAMPLE_BITS: i32 = 40;
 /// Fractional bits of the filter coefficient grid (`|coefficient| <= 1`).
 const EXACT_RESAMPLE_COEFFICIENT_BITS: i32 = 62;
+const EXACT_FILTER_WIDTH: f64 = 6.0;
+const EXACT_ROLLOFF: f64 = 0.99;
 
-/// [`bandlimited_resample`]'s filter (Hann-windowed sinc, width 6, rolloff
-/// 0.99, torchaudio's definition) evaluated exactly: the samples and the
-/// coefficients are placed on fixed-point grids and convolved in integer
-/// arithmetic, and each output is rounded to `f32` once.
-///
-/// For a model whose encoder consumes the resampled samples themselves the
-/// rounding of this step is the feature. A floating-point evaluation depends
-/// on the summation order (which differs between implementations and CPU
-/// kernels) and leaves exact cancellations as rounding noise; the integer
-/// convolution computes one rational number for each output, so every
-/// implementation of the same grids rounds to the same `f32`.
 /// Quantized strip target size in `i64` samples (256 KiB), keeping each strip L2-resident.
 const EXACT_RESAMPLE_STRIP_SAMPLES: usize = 32_768;
 
+/// Validates the exact resampler's kernel bounds without allocating, returning
+/// `(orig_freq, new_freq, base_freq, width, kernel_len)`.
+pub(super) fn exact_resample_kernel_bounds(
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+) -> Result<(usize, usize, f64, usize, usize), TransformError> {
+    let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
+    let orig_freq = src_sample_rate / gcd;
+    let new_freq = dst_sample_rate / gcd;
+    let base_freq = orig_freq.min(new_freq) as f64 * EXACT_ROLLOFF;
+    let width = (EXACT_FILTER_WIDTH * orig_freq as f64 / base_freq).ceil() as usize;
+    // The shared bounds refuse an impractical rate before anything is built;
+    // the kernel bound (`MAX_RESAMPLE_KERNEL_LEN`) also keeps `i128` sums under 2^114.
+    let (kernel_len, _) =
+        resample_kernel_size(src_sample_rate, dst_sample_rate, orig_freq, new_freq, width)?;
+    Ok((orig_freq, new_freq, base_freq, width, kernel_len))
+}
+
+/// Test wrapper over [`bandlimited_resample_exact_into`] returning an owned `Vec`.
 #[cfg(test)]
 pub(super) fn bandlimited_resample_exact(
     samples: &[f32],
@@ -811,6 +821,7 @@ pub(super) fn bandlimited_resample_exact(
         return Ok(samples.to_vec());
     }
     let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
+    exact_resample_kernel_bounds(src_sample_rate, dst_sample_rate)?;
     let mut output = Vec::new();
     output
         .try_reserve_exact(target_len)
@@ -819,7 +830,11 @@ pub(super) fn bandlimited_resample_exact(
     Ok(output)
 }
 
-/// Exact integer-grid band-limited resample appended directly into `output`.
+/// [`bandlimited_resample`]'s Hann-windowed sinc filter (width 6, rolloff 0.99)
+/// evaluated on fixed-point `i64` grids in exact `i128` arithmetic and appended
+/// directly into `output`, rounding each output to `f32` once. Because the
+/// convolution computes one exact rational per output, every target and strip
+/// layout yields bit-identical `f32` samples regardless of summation order.
 pub(super) fn bandlimited_resample_exact_into(
     samples: &[f32],
     src_sample_rate: usize,
@@ -842,9 +857,6 @@ fn bandlimited_resample_exact_into_with_strip(
     strip_target_samples: usize,
     output: &mut Vec<f32>,
 ) -> Result<usize, TransformError> {
-    const LOWPASS_FILTER_WIDTH: f64 = 6.0;
-    const ROLLOFF: f64 = 0.99;
-
     if src_sample_rate == 0 || dst_sample_rate == 0 {
         return Err(TransformError::ShapeError(
             "audio resampling rates must be positive".to_string(),
@@ -858,14 +870,8 @@ fn bandlimited_resample_exact_into_with_strip(
         return Ok(samples.len());
     }
     let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
-
-    let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
-    let orig_freq = src_sample_rate / gcd;
-    let new_freq = dst_sample_rate / gcd;
-    let base_freq = orig_freq.min(new_freq) as f64 * ROLLOFF;
-    let width = (LOWPASS_FILTER_WIDTH * orig_freq as f64 / base_freq).ceil() as usize;
-    let (kernel_len, _) =
-        resample_kernel_size(src_sample_rate, dst_sample_rate, orig_freq, new_freq, width)?;
+    let (orig_freq, new_freq, base_freq, width, kernel_len) =
+        exact_resample_kernel_bounds(src_sample_rate, dst_sample_rate)?;
 
     let kernel = EXACT_KERNELS.get_or_build((orig_freq, new_freq), || {
         let orig_freq_f64 = orig_freq as f64;
@@ -880,8 +886,9 @@ fn bandlimited_resample_exact_into_with_strip(
             |phase, kernel_index| {
                 let idx = (kernel_index as f64 - width as f64) / orig_freq_f64;
                 let mut t = (idx - phase as f64 / new_freq_f64) * base_freq;
-                t = t.clamp(-LOWPASS_FILTER_WIDTH, LOWPASS_FILTER_WIDTH);
-                let window = (t * PI / LOWPASS_FILTER_WIDTH / 2.0).cos().powi(2);
+                // `(PI / 2.0).cos().powi(2)` is 3.75e-33 (~2^-108), rounding to `0_i64` at 2^-62.
+                t = t.clamp(-EXACT_FILTER_WIDTH, EXACT_FILTER_WIDTH);
+                let window = (t * PI / EXACT_FILTER_WIDTH / 2.0).cos().powi(2);
                 let radians = t * PI;
                 let sinc = if radians == 0.0 {
                     1.0
@@ -893,6 +900,7 @@ fn bandlimited_resample_exact_into_with_strip(
         )
     })?;
 
+    // Samples sit on the 2^-40 grid of the peak bound 2^peak_exponent.
     let Some(peak) = peak_abs_if_finite(samples) else {
         return Err(TransformError::ShapeError(
             "audio samples must be finite".to_string(),
@@ -1096,6 +1104,7 @@ fn convolve_exact_strip(
             let s1 = &quantized[base0 + orig_freq + wo..base0 + orig_freq + wo + len];
             let s2 = &quantized[base0 + 2 * orig_freq + wo..base0 + 2 * orig_freq + wo + len];
             let s3 = &quantized[base0 + 3 * orig_freq + wo..base0 + 3 * orig_freq + wo + len];
+            // `MAX_RESAMPLE_KERNEL_LEN` (<= 2^12) products of 2^40 * 2^62 stay under 2^114.
             let (mut acc0, mut acc1, mut acc2, mut acc3) = (0_i128, 0_i128, 0_i128, 0_i128);
             for i in 0..len {
                 let c = i128::from(taps[i]);
@@ -1104,6 +1113,7 @@ fn convolve_exact_strip(
                 acc2 += c * i128::from(s2[i]);
                 acc3 += c * i128::from(s3[i]);
             }
+            // Exact sum to f64 (one rounding), power-of-two scale (exact), then f32 (one rounding).
             out_quad[phase_idx] = (i128_to_f64_exact(acc0) * output_scale) as f32;
             out_quad[new_freq + phase_idx] = (i128_to_f64_exact(acc1) * output_scale) as f32;
             out_quad[2 * new_freq + phase_idx] = (i128_to_f64_exact(acc2) * output_scale) as f32;
@@ -1131,6 +1141,7 @@ fn convolve_exact_strip(
             for (&c, &v) in taps.iter().zip(s) {
                 acc += i128::from(c) * i128::from(v);
             }
+            // Exact sum to f64 (one rounding), power-of-two scale (exact), then f32 (one rounding).
             out[idx] = (i128_to_f64_exact(acc) * output_scale) as f32;
         }
         b += 1;
