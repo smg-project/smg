@@ -1,16 +1,16 @@
-//! A bounded, contiguous history of relayed KV-event batches: what a
-//! subscriber's `start_sequence_number` is served from, and what a lagging
-//! subscriber catches up from.
+//! A bounded, contiguous history of relayed KV-event batches: what a subscriber's
+//! `start_sequence_number` is served from, and what a lagging subscriber catches up from.
 //!
-//! The history covers one unbroken range of the publisher's sequence numbers.
-//! A sequence the relay could not obtain (the publisher dropped it and its
-//! replay did not have it) occupies its slot as a hole, so the window stays
-//! contiguous and a resume past it skips it the way the live stream did.
-//! Two caps bound it: a batch count (the engines keep `buffer_steps`, 10,000,
-//! for their own replay) and a byte budget over the encoded batches. The
-//! window keeps each batch as those bytes (one encode at the push, a decode
-//! by each stream that replays it), so the relayed batch itself is shared
-//! with nobody and the live channel can hand it to its subscriber as it is.
+//! - The window covers one unbroken range of the publisher's sequence numbers. A sequence the
+//!   relay could not obtain (the publisher dropped it and its replay lacked it) occupies its
+//!   slot as a hole, so the window stays contiguous and a resume past it skips it as the live
+//!   stream did.
+//! - Two caps bound it: a batch count (default
+//!   [`crate::kv_events::DEFAULT_HISTORY_BATCHES`], the engines' `buffer_steps`) and a byte
+//!   budget over the encoded batches plus entry overhead. Eviction always spares the newest
+//!   entry.
+//! - Each batch is kept encoded (one encode at the push, a decode by each stream that replays
+//!   it), so the live channel can hand the relayed batch itself on as it is.
 
 use std::collections::VecDeque;
 
@@ -19,19 +19,16 @@ use prost::Message;
 use smg_grpc_client::common_proto::KvEventBatch;
 use tracing::error;
 
-/// What a slot of the window holds.
 enum Entry {
     Batch(EncodedBatch),
-    /// The publisher's sequence passed with no batch to show for it.
     Lost,
 }
 
-/// The per-entry bookkeeping charged against the byte budget on top of the
-/// encoded batch: the queue slot and the heap block that holds the bytes.
+/// Bookkeeping charged per slot against the byte budget on top of the encoded batch: the queue
+/// slot and the heap block that holds the bytes.
 const ENTRY_OVERHEAD: usize = 96;
 
-/// A relayed batch as the window keeps it: encoded, and decoded by each
-/// stream that replays it.
+/// A relayed batch as the window keeps it: encoded once, decoded by each stream that replays it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedBatch(Bytes);
 
@@ -45,9 +42,8 @@ impl EncodedBatch {
         self.0.len()
     }
 
-    /// The batch. `None` for bytes that do not decode, which this module
-    /// encoded itself: a defect, logged, and the stream passes the slot over
-    /// the way it passes a hole.
+    /// The batch. `None` for bytes that do not decode: this module encoded them itself, so that
+    /// is a defect, logged; the stream passes the slot over as it passes a hole.
     pub(crate) fn decode(&self) -> Option<KvEventBatch> {
         match KvEventBatch::decode(self.0.as_ref()) {
             Ok(batch) => Some(batch),
@@ -70,8 +66,7 @@ pub(crate) enum Window {
     Empty,
     /// The batch after the cursor is older than the oldest one kept.
     Behind { oldest: u64 },
-    /// The cursor is past the newest sequence relayed: it belongs to another
-    /// publisher incarnation.
+    /// A cursor past the newest sequence belongs to another publisher incarnation.
     Ahead { newest: u64 },
 }
 
@@ -105,7 +100,6 @@ impl History {
         self.entries.len()
     }
 
-    /// Slots occupied by holes.
     pub(crate) fn holes(&self) -> usize {
         self.holes
     }
@@ -123,30 +117,26 @@ impl History {
             .map(|first| first + self.entries.len() as u64 - 1)
     }
 
-    /// The window holds every batch the publisher ever numbered: it starts at
-    /// 0 and has no holes. A subscriber without a cursor can take it as the
-    /// publisher's whole state.
+    /// A subscriber without a cursor can take a nonempty, hole-free history starting at zero
+    /// as the publisher's whole state.
     pub(crate) fn complete_from_start(&self) -> bool {
         !self.entries.is_empty() && self.first == 0 && self.holes == 0
     }
 
-    /// Append the batch for `seq`, which must be the next sequence (any
-    /// sequence when the history is empty), encoded. A non-contiguous append
-    /// is a caller bug and is ignored.
+    /// Append the batch for `seq`, which must be the next sequence (any when the history is
+    /// empty). A non-contiguous append is a caller bug and is ignored.
     pub fn push(&mut self, seq: u64, encoded: EncodedBatch) {
         let bytes = encoded.len() + ENTRY_OVERHEAD;
         self.append(seq, Entry::Batch(encoded), bytes);
     }
 
-    /// Record that `seq` passed without a batch.
     pub(crate) fn push_lost(&mut self, seq: u64) {
         self.append(seq, Entry::Lost, ENTRY_OVERHEAD);
     }
 
-    /// Record that `from..=to` passed without batches (`from` the next
-    /// sequence, any when the history is empty). Only the newest
-    /// `max_batches` of them could stay in the window, so a longer run
-    /// starts the window over at the slots that would have survived.
+    /// Record that `from..=to` passed without batches (`from` as for [`Self::push`]). Only the
+    /// newest `max_batches` could stay in the window, so a longer run starts the window over at
+    /// the slots that would have survived.
     pub(crate) fn push_lost_range(&mut self, from: u64, to: u64) {
         if to < from {
             return;
@@ -204,9 +194,8 @@ impl History {
         self.first = 0;
     }
 
-    /// The batches after `cursor`, in order, holes skipped; or why the window
-    /// cannot serve that cursor. A cursor equal to the newest sequence yields
-    /// nothing and is fine.
+    /// The batches after `cursor`, in order, holes skipped; or why the window cannot serve that
+    /// cursor. A cursor equal to the newest sequence yields nothing and is fine.
     pub(crate) fn after(&self, cursor: u64) -> Result<Vec<EncodedBatch>, Window> {
         let (Some(oldest), Some(newest)) = (self.oldest(), self.newest()) else {
             return Err(Window::Empty);
