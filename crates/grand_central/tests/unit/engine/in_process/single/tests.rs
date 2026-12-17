@@ -1282,8 +1282,8 @@ fn a_request_its_sessions_rule_places_alone_is_recorded_by_the_rules_word() {
 /// A conversation whose host lends its token tree and names its entry
 /// there goes back to its worker however long it grows, whatever a
 /// turn's seed: the tree matches the whole prompt. The record of hashed
-/// prefixes holds a prompt's first 256 blocks, under the share a match
-/// needs once the prompt is past 13,653 tokens. The host is asked for
+/// prefixes holds a prompt's first 4,096 blocks, under the share a match
+/// needs once the prompt is past 218,453 tokens. The host is asked for
 /// the entry once a decision, and a worker its host took out of the tree
 /// holds no prompt. A binding that names a shadow is answered the same:
 /// its live decision is made inside the tree as well. So is a request

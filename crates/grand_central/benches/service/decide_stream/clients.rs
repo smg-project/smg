@@ -39,7 +39,7 @@ const GATEWAY: &str = "bench-gateway";
 /// request's slot, so check the ID before timing its answer.
 const RING: u64 = 1_024;
 const BUDGET_MICROS: u32 = 5_000_000;
-/// Cycle through prompts at the default decision depth in blocks of 16 tokens.
+/// Cycle through 4,096-token prompts in blocks of 16 tokens.
 const PROMPTS: u64 = 64;
 const BLOCKS: u64 = 256;
 const BLOCK_TOKENS: u64 = 16;

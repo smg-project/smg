@@ -142,6 +142,6 @@ fn a_document_that_lists_runtimes_keeps_the_digest_it_had_under_engines() {
     let digest = document(list_alone).digest().expect("a digest");
     assert_eq!(
         digest.to_string(),
-        "sha256:eed71649ac53f5123baded051dea757bfde9d6d40fefdffb5919dc4fe8992768"
+        "sha256:a306a2c48074001df859f3569742b0f9c16adaf8d1ef95dd1463992c77d3114f"
     );
 }

@@ -411,7 +411,7 @@ A controller keeps its own prefix ring, and places on it a frame that does not s
 That ring reads a key in the request's blocks, hashed by the size its model's workers state.
 There a size above the ring's depth leaves no key, and the next stage places it.
 A frame that states those places is placed on the controller's lay of its gateway's ring, which reads no block.
-The settings name the size only where each of those depths holds no more blocks of it than a request carries (`view.max_block_hashes`, 256 at every size).
+The settings name the size only where each of those depths holds no more blocks of it than a request carries (`view.max_block_hashes`, 4,096 at every size).
 Past that they write the document they wrote, and the check refuses it as it did.
 A size a policy names is never turned: beside `cache_aware` a ring under one block stands as it stood, and the size's own flag at the ring's depth (`--block-size 8`) binds both.
 

@@ -46,7 +46,7 @@ view:
   headers: []                      # request headers a stage may read; at most 256, lower case
   block_size:                      # token block size for prefix hashes; unset = the gateway's own
   boundaries: []                   # token positions the hash index and the prefix ring key on
-  max_block_hashes: 256            # prefix block hashes a request carries; 1 to 8190
+  max_block_hashes: 4096           # prefix block hashes a request carries; 1 to 8190
   max_report_age_ms:               # an older load report counts as missing; unset = no limit
   labels: []                       # worker labels a stage may read; at most 64; key or key=value
   zones: []                        # zones a stage may tell apart; at most 256

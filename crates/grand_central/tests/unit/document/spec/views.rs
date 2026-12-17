@@ -306,7 +306,7 @@ fn the_view_checks_block_size_boundaries_and_the_hash_cap() {
     );
     let spec = spec_with_view(r#"{"block_size":128,"boundaries":[256,1024,4096]}"#);
     assert!(spec.validate().is_ok());
-    assert_eq!(spec.view.max_block_hashes, 256);
+    assert_eq!(spec.view.max_block_hashes, 4_096);
 }
 
 #[test]

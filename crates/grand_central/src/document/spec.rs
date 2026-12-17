@@ -581,7 +581,7 @@ impl Default for ViewSpec {
             priority: PrioritySpec::default(),
             block_size: None,
             boundaries: Vec::new(),
-            max_block_hashes: 256,
+            max_block_hashes: 4_096,
             max_report_age_ms: None,
             labels: Vec::new(),
             zones: Vec::new(),
