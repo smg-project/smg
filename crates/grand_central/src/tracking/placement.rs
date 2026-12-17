@@ -188,7 +188,6 @@ impl Named {
         true
     }
 
-    #[cfg(debug_assertions)]
     #[inline]
     fn vacant(&self) -> bool {
         let Self {
