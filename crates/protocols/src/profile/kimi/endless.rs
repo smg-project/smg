@@ -1,6 +1,6 @@
 //! A strict K3 tool whose parameters no finite arguments satisfy: every value
-//! needs another value of the same schema, with no way to stop. Constrained
-//! decoding of such a tool writes until the length limit, so it is refused.
+//! needs another value of the same schema, with no way to stop. No call can
+//! follow such a schema, so `strict` cannot be honored: the tool is refused.
 //!
 //! The rule is ONE-SIDED. A tool is refused only where the check has proven
 //! that no finite value exists; every keyword it does not read counts as
@@ -9,6 +9,7 @@
 //! served, as a call can leave it out.
 //!
 //! What a value of a schema needs, all of them:
+//! - with OpenAPI's `"nullable": true`, nothing: `null` is a value;
 //! - with `$ref`, its target and nothing else of the schema (drafts up to 7
 //!   ignore the keywords beside it). Only a string `#` or `#/...` without `%`
 //!   is read, from the root of the parameters; any other needs nothing;
@@ -22,8 +23,8 @@
 //! A schema has a finite value once all its needs and one branch of each of
 //! its choices have one. The check grows that set from the schemas that need
 //! nothing, each schema read once, so its cost is linear in the schema. A
-//! string `$id` or `id` below the root can change what `#` means; when one is
-//! there the tool is served.
+//! tool with a string `$id` or `id` anywhere below the root, `examples`
+//! included, is served: an embedded `$id` can change what `#` means.
 //!
 //! Not read, on purpose: `if`/`then`/`else`, `not`, `dependentRequired`,
 //! `patternProperties`, `propertyNames`, `minProperties`, `contains`,
@@ -134,6 +135,9 @@ fn groups_of<'a>(root: &'a Value, schema: &'a Value) -> Vec<&'a [Value]> {
     let Some(schema) = schema.as_object() else {
         return groups;
     };
+    if schema.get("nullable").and_then(Value::as_bool) == Some(true) {
+        return groups;
+    }
     if let Some(reference) = schema.get("$ref") {
         let pointer = reference.as_str().filter(|r| !r.contains('%'));
         let target = pointer

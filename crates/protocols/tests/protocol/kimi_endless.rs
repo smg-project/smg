@@ -204,6 +204,25 @@ fn a_strict_k3_tool_the_check_does_not_prove_endless_is_served() {
                 json!({"leaf": {"type": "string"}}),
             )),
         ),
+        (
+            // OpenAPI's `"nullable": true` admits `null`, so `{"name": null}` is a call.
+            "a nullable node",
+            strict(with_defs(
+                requiring(json!({"$ref": "#/$defs/node"})),
+                json!({"node": {
+                    "type": "object",
+                    "nullable": true,
+                    "properties": {"next": {"$ref": "#/$defs/node"}},
+                    "required": ["next"]
+                }}),
+            )),
+        ),
+        (
+            "a nullable allOf of a reference, as zod writes it",
+            strict(requiring(
+                json!({"allOf": [{"$ref": "#"}], "nullable": true}),
+            )),
+        ),
         ("strict false", with_tool(K3, Some(false), self_loop("#"))),
         ("strict absent", with_tool(K3, None, self_loop("#"))),
         (
@@ -235,26 +254,32 @@ fn a_strict_k3_tool_the_check_does_not_prove_endless_is_served() {
     }
 }
 
-/// Each definition needs the next, and the last needs the first: the check
-/// reads each once, so 10,000 of them take far less than a second.
+/// Each definition needs the next. Ending in a loop they are refused; ending
+/// in a string they are served, the finite value carried back up the chain.
+/// The check reads each once, so 10,000 of them take far less than a second.
 #[test]
 fn a_chain_of_ten_thousand_definitions_is_judged_in_well_under_a_second() {
     const LENGTH: usize = 10_000;
-    let defs: Map<String, Value> = (0..LENGTH)
-        .map(|i| {
-            (
-                format!("d{i}"),
-                requiring(json!({"$ref": format!("#/$defs/d{}", (i + 1) % LENGTH)})),
-            )
-        })
-        .collect();
-    let req = parsed(strict(with_defs(
-        requiring(json!({"$ref": "#/$defs/d0"})),
-        Value::Object(defs),
-    )));
-    let started = Instant::now();
-    let refused = refusal(&req);
-    let elapsed = started.elapsed();
-    assert!(refused.is_some());
-    assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    let endings = [
+        (requiring(json!({"$ref": "#/$defs/d0"})), true),
+        (json!({"type": "string"}), false),
+    ];
+    for (last, endless) in endings {
+        let mut defs: Map<String, Value> = (0..LENGTH - 1)
+            .map(|i| {
+                let next = json!({"$ref": format!("#/$defs/d{}", i + 1)});
+                (format!("d{i}"), requiring(next))
+            })
+            .collect();
+        defs.insert(format!("d{}", LENGTH - 1), last);
+        let req = parsed(strict(with_defs(
+            requiring(json!({"$ref": "#/$defs/d0"})),
+            Value::Object(defs),
+        )));
+        let started = Instant::now();
+        let refused = refusal(&req);
+        let elapsed = started.elapsed();
+        assert_eq!(refused.is_some(), endless, "{refused:?}");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    }
 }
