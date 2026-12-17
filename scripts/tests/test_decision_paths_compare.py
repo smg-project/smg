@@ -1568,6 +1568,11 @@ def test_perf_timeout_kills_grandchild_process_group(mod, tmp_path, monkeypatch)
                 pass
 
 
+def _reset_term_signals() -> None:
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(sig, signal.SIG_DFL)
+
+
 def test_sigint_and_sigterm_kill_grandchild_process_group(tmp_path):
     tools = tmp_path / "tools"
     tools.mkdir()
@@ -1623,6 +1628,7 @@ def test_sigint_and_sigterm_kill_grandchild_process_group(tmp_path):
             text=True,
             env=env,
             start_new_session=True,
+            preexec_fn=_reset_term_signals,
         )
         grandchild: int | None = None
         try:
@@ -1672,8 +1678,8 @@ def test_sigint_and_sigterm_kill_grandchild_process_group(tmp_path):
 def test_sigint_kills_grandchild_after_counter_leader_exits(tmp_path):
     tools = tmp_path / "tools"
     tools.mkdir()
-    leader_done = tmp_path / "leader.done"
     pid_file = tmp_path / "grandchild.pid"
+    reparented_file = tmp_path / "grandchild.reparented"
     _write_exec(
         tools / "perf",
         f"#!{sys.executable}\n"
@@ -1684,25 +1690,34 @@ cmd = args[args.index("--") + 1 :]
 if cmd == ["true"]:
     print("12345,,instructions:u,100,100.00,,", file=sys.stderr)
     sys.exit(0)
-subprocess.Popen(cmd)
+subprocess.Popen(cmd, env=dict(os.environ, FAKE_LEADER_PID=str(os.getpid())))
 pid_file = Path(os.environ["FAKE_BENCH_PID_FILE"])
 deadline = time.monotonic() + 5.0
 while time.monotonic() < deadline and not pid_file.exists():
     time.sleep(0.01)
-Path(os.environ["FAKE_LEADER_DONE"]).write_text(str(os.getpid()))
 sys.exit(0)
 """,
     )
-    bench = _make_fake_bench(tmp_path / "decision_paths")
-    bench_cfg = tmp_path / "bench.json"
-    bench_cfg.write_text(json.dumps({"classic": {"sleep": 10.0}, "engine": {}}))
+    bench = _write_exec(
+        tmp_path / "decision_paths",
+        f"#!{sys.executable}\n"
+        + """import os, time
+from pathlib import Path
+leader_pid = int(os.environ["FAKE_LEADER_PID"])
+Path(os.environ["FAKE_BENCH_PID_FILE"]).write_text(str(os.getpid()))
+deadline = time.monotonic() + 5.0
+while os.getppid() == leader_pid and time.monotonic() < deadline:
+    time.sleep(0.01)
+if os.getppid() != leader_pid:
+    Path(os.environ["FAKE_REPARENTED_FILE"]).write_text(str(os.getppid()))
+time.sleep(10.0)
+""",
+    )
     env = dict(
         os.environ,
         PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
-        FAKE_BENCH_CFG=str(bench_cfg),
-        FAKE_BENCH_LOG=str(tmp_path / "bench.log"),
         FAKE_BENCH_PID_FILE=str(pid_file),
-        FAKE_LEADER_DONE=str(leader_done),
+        FAKE_REPARENTED_FILE=str(reparented_file),
     )
     driver = subprocess.Popen(
         [
@@ -1734,21 +1749,25 @@ sys.exit(0)
         text=True,
         env=env,
         start_new_session=True,
+        preexec_fn=_reset_term_signals,
     )
     grandchild: int | None = None
     try:
+        reparented = False
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
-            if (
-                leader_done.exists()
-                and pid_file.exists()
-                and (raw := pid_file.read_text().strip()).isdigit()
-            ):
+            if pid_file.exists() and (raw := pid_file.read_text().strip()).isdigit():
                 grandchild = int(raw)
+            if (
+                grandchild is not None
+                and reparented_file.exists()
+                and reparented_file.read_text().strip().isdigit()
+            ):
+                reparented = True
                 break
             time.sleep(0.02)
         assert grandchild is not None, "grandchild pid never appeared"
-        time.sleep(0.1)
+        assert reparented, "grandchild was not reparented after counter leader exit"
         assert _pid_is_alive(grandchild)
 
         sent_at = time.monotonic()
