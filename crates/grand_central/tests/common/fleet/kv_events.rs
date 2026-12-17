@@ -21,9 +21,10 @@ use tokio::sync::watch;
 
 use super::{Harness, Probed, DIAL_TIMEOUT, PROBE_INTERVAL};
 
-const RESYNCS: [ResyncReason; 6] = [
+const RESYNCS: [ResyncReason; 7] = [
     ResyncReason::OutOfRange,
     ResyncReason::DataLoss,
+    ResyncReason::StreamAborted,
     ResyncReason::SnapshotAbandoned,
     ResyncReason::PublisherRestart,
     ResyncReason::GapCleared,
@@ -35,10 +36,11 @@ const fn place(reason: ResyncReason) -> usize {
     match reason {
         ResyncReason::OutOfRange => 0,
         ResyncReason::DataLoss => 1,
-        ResyncReason::SnapshotAbandoned => 2,
-        ResyncReason::PublisherRestart => 3,
-        ResyncReason::GapCleared => 4,
-        ResyncReason::Snapshot => 5,
+        ResyncReason::StreamAborted => 2,
+        ResyncReason::SnapshotAbandoned => 3,
+        ResyncReason::PublisherRestart => 4,
+        ResyncReason::GapCleared => 5,
+        ResyncReason::Snapshot => 6,
     }
 }
 

@@ -194,8 +194,19 @@ enum Round {
     BackoffQuiet,
     /// The worker is leaving: end the task.
     Shutdown,
-    /// The backend serves no KV events: end the task and say so.
-    Unsupported,
+    /// The backend serves no KV events: end the subscription loop and, when the
+    /// channel isolates KV events, retain the already-acquired connection for
+    /// any pending primary recovery without a second client lookup.
+    Unsupported(Option<Arc<dyn EngineConnection>>),
+}
+
+/// How [`Rounds::rounds_to_end`] exited.
+enum LoopEnd {
+    /// The worker is shutting down.
+    Shutdown,
+    /// The backend returned `Unimplemented`; carries the isolated engine
+    /// connection when one was already acquired in the final round.
+    Unsupported(Option<Arc<dyn EngineConnection>>),
 }
 
 /// Raw outcome of one `get_loads()` probe on the primary channel before
@@ -597,9 +608,14 @@ impl Rounds {
     /// worker) it says to the sink what the stream brings and, on exit, that
     /// the worker left; without one it streams the worker's load records
     /// alone. Exits when `shutdown_rx` fires or the backend returns
-    /// `Unimplemented`. A panic inside a round is an exit too: the sink
-    /// hears that the worker left, then the panic goes on to the task that
-    /// runs the loop. This is the one place that ends the task.
+    /// `Unimplemented`; after an `Unimplemented` on an isolated connection
+    /// with a primary failure or `Unreachable` veto still pending, it raises
+    /// the unavailable gauge immediately and drives sink retirement and
+    /// primary confirmation concurrently (retaining the original isolated
+    /// connection) until both complete or `shutdown_rx` ends recovery. A panic
+    /// inside a round is an exit too: the sink hears that the worker left,
+    /// then the panic goes on to the task that runs the loop. This is the one
+    /// place that ends the task.
     pub(super) async fn subscription_loop<S>(
         worker: Arc<dyn Worker>,
         worker_url: String,
@@ -638,82 +654,78 @@ impl Rounds {
                 .catch_unwind()
                 .await;
         let events = feed.is_some();
-        if let Some((sink, id)) = feed {
-            Self::remove_from_sink(sink, id, &worker_url).await;
-        }
-        let unsupported = match ended {
-            Ok(unsupported) => unsupported,
-            // On to the task that runs the loop, which reports it.
-            Err(panic) => std::panic::resume_unwind(panic),
+        let unsupported_client = match ended {
+            Ok(LoopEnd::Shutdown) => {
+                if let Some((sink, id)) = feed {
+                    Self::remove_from_sink(sink, id, &worker_url).await;
+                }
+                return;
+            }
+            Ok(LoopEnd::Unsupported(client)) => client,
+            Err(panic) => {
+                if let Some((sink, id)) = feed {
+                    Self::remove_from_sink(sink, id, &worker_url).await;
+                }
+                // On to the task that runs the loop, which reports it.
+                std::panic::resume_unwind(panic);
+            }
         };
         // The gauge is the events subscription's: a loads-only one a backend
         // refuses leaves the worker on the poll, which is the designed
-        // fallback.
-        if unsupported && events {
+        // fallback. Publish it immediately — never behind cleanup permits or
+        // primary recovery retries.
+        if events {
             Metrics::set_kv_events_unavailable(&worker_url, true);
         }
-        // Only AFTER retiring the unsupported KV feed and publishing its gauge,
-        // continue shutdown-cancellable primary recovery if an earlier startup
-        // or transport failure/veto is still pending: load polling skips
-        // `NotReady` workers, so exiting while the veto stands would strand a
-        // later-recovered primary.
-        if unsupported && Self::has_pending_primary_failure(&worker) {
-            Self::confirm_primary_after_unsupported(&worker, wake.as_ref(), &mut shutdown_rx).await;
-        }
+        // Drive sink retirement and any pending isolated primary confirmation
+        // concurrently using the already-acquired connection so neither
+        // `SINK_REMOVAL_PERMITS` / blocking deletion nor recovery retries can
+        // delay the other, and transient lookup failures cannot abort recovery.
+        let remove_fut = async {
+            if let Some((sink, id)) = feed {
+                Self::remove_from_sink(sink, id, &worker_url).await;
+            }
+        };
+        let confirm_fut = async {
+            if let Some(backend_client) = unsupported_client {
+                if Self::has_pending_primary_failure(&worker) {
+                    let mut confirmer =
+                        PrimaryConfirmer::new(&worker, backend_client.as_ref(), wake.as_ref());
+                    let _ = confirmer
+                        .confirm_until_cleared("kv unsupported", &mut shutdown_rx)
+                        .await;
+                }
+            }
+        };
+        tokio::join!(remove_fut, confirm_fut);
     }
 
-    /// Continue guarded primary confirmation with bounded exponential backoff
-    /// after an `Unimplemented` KV feed has already been retired from the sink,
-    /// until the pending failure/veto clears or worker removal (`shutdown_rx`).
-    async fn confirm_primary_after_unsupported(
-        worker: &Arc<dyn Worker>,
-        wake: Option<&Arc<tokio::sync::Notify>>,
-        shutdown_rx: &mut oneshot::Receiver<()>,
-    ) {
-        let connected = tokio::select! {
-            biased;
-            _ = &mut *shutdown_rx => return,
-            connected = worker.engine_connection() => connected,
-        };
-        let Ok(Some(backend_client)) = connected else {
-            return;
-        };
-        if !backend_client.isolates_kv_events() {
-            return;
-        }
-        let mut confirmer = PrimaryConfirmer::new(worker, backend_client.as_ref(), wake);
-        let _ = confirmer
-            .confirm_until_cleared("kv unsupported", shutdown_rx)
-            .await;
-    }
-
-    /// Round after round until the task is to end: `true` when the backend
-    /// serves no KV events, `false` when the worker left. Each round
+    /// Round after round until the task is to end. Each round
     /// (`subscription_round`) gets the engine connection, subscribes under
     /// the deadline and drains one stream, then says what comes next; this
     /// is the one place that sleeps the reconnect backoff.
     async fn rounds_to_end<S: KvEventSink<Batch = KvEventBatch>>(
         sub: &WorkerSubscription<'_, S>,
         shutdown_rx: &mut oneshot::Receiver<()>,
-    ) -> bool {
+    ) -> LoopEnd {
         let mut backoff = Backoff::new();
         loop {
             match Self::subscription_round(sub, &mut backoff, shutdown_rx).await {
                 Round::Again => {}
                 Round::Backoff => {
                     if sleep_or_shutdown(backoff.delay(), sub.wake, shutdown_rx).await {
-                        return false;
+                        return LoopEnd::Shutdown;
                     }
                     backoff.grow();
                 }
                 Round::BackoffQuiet => {
                     if sleep_or_shutdown(backoff.delay(), None, shutdown_rx).await {
-                        return false;
+                        return LoopEnd::Shutdown;
                     }
                     backoff.grow();
                 }
-                Round::Shutdown => return false,
-                Round::Unsupported => return true,
+                Round::Shutdown => return LoopEnd::Shutdown,
+                Round::Unsupported(client) => return LoopEnd::Unsupported(client),
             }
         }
     }
@@ -897,11 +909,14 @@ impl Rounds {
                              stays polled"
                         ),
                     }
-                    // Return immediately so `subscription_loop` retires the
-                    // unsupported feed from the KV index and publishes
-                    // `smg_kv_events_unavailable` before continuing any pending
-                    // primary recovery.
-                    return Round::Unsupported;
+                    // Return immediately with the retained isolated connection
+                    // so `subscription_loop` raises `smg_kv_events_unavailable`
+                    // and drives sink retirement concurrently with any pending
+                    // primary recovery without a second client lookup.
+                    let retained = backend_client
+                        .isolates_kv_events()
+                        .then_some(backend_client);
+                    return Round::Unsupported(retained);
                 }
                 if e.code() == tonic::Code::OutOfRange {
                     warn!(
@@ -985,12 +1000,14 @@ impl Rounds {
                 (result, applied)
             }
             DrainOutcome::PrimaryFailed => {
-                // Before dropping the aborted stream, scan already-ready frames
-                // non-blockingly so a publisher-restart `DataLoss` cannot be
-                // discarded. If `MAX_READY_SCAN` buffered batches are still
-                // ready ahead of `Pending`, invalidate the index conservatively
-                // so a `DataLoss` queued behind them cannot leave the old
-                // blocks and cursor intact.
+                // Before dropping the aborted stream, scan up to
+                // `MAX_READY_SCAN` already-ready batches non-blockingly so a
+                // publisher-restart `DataLoss` cannot be discarded. Only if
+                // more than `MAX_READY_SCAN` ready batches remain buffered
+                // ahead of `Pending` / EOF / error, invalidate the index under
+                // `ResyncReason::StreamAborted` so a `DataLoss` queued behind
+                // them cannot leave the old blocks and cursor intact without
+                // mislabeling scan exhaustion as server `data_loss`.
                 const MAX_READY_SCAN: usize = 64;
                 let mut resynced_data_loss = false;
                 if let Role::Index { sink, id } = sub.role {
@@ -1015,14 +1032,14 @@ impl Rounds {
                             }
                             Some(Some(Ok(_))) => {
                                 scanned += 1;
-                                if scanned >= MAX_READY_SCAN {
+                                if scanned > MAX_READY_SCAN {
                                     warn!(
                                         worker_url = %Endpoint::redacted_str(worker_url),
                                         scanned,
                                         resume_from = sub.role.resume_sequence(),
-                                        "KV event stream still had ready batches when primary confirmation failed; invalidating worker KV index"
+                                        "KV event stream still had ready batches beyond scan limit when primary confirmation failed; invalidating worker KV index"
                                     );
-                                    sink.resync(id, None, ResyncReason::DataLoss);
+                                    sink.resync(id, None, ResyncReason::StreamAborted);
                                     resynced_data_loss = true;
                                     break;
                                 }
@@ -3239,7 +3256,7 @@ mod tests {
         let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
         pinger.abort();
         assert!(
-            matches!(round, Round::Unsupported),
+            matches!(round, Round::Unsupported(_)),
             "slow sibling dial must finish and reach subscribe instead of being cancelled by contact wake"
         );
         assert_eq!(prepare_calls.load(Ordering::Relaxed), 1);
@@ -4179,15 +4196,19 @@ mod tests {
             kv_disabled.store(true, Ordering::Relaxed);
             primary_ready.store(true, Ordering::Relaxed);
             let (_tx2, rx2) = oneshot::channel::<()>();
-            Rounds::subscription_loop(
-                Arc::clone(&worker),
-                worker.url().to_string(),
-                Some((Arc::clone(&sink), 1)),
-                "m".to_string(),
-                rx2,
-                None,
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                Rounds::subscription_loop(
+                    Arc::clone(&worker),
+                    worker.url().to_string(),
+                    Some((Arc::clone(&sink), 1)),
+                    "m".to_string(),
+                    rx2,
+                    None,
+                ),
             )
-            .await;
+            .await
+            .expect("Scenario A must finish promptly");
             assert!(
                 sink.calls().iter().any(|c| c == "removed 1"),
                 "Unimplemented must retire the unsupported KV feed from the sink"
@@ -4236,15 +4257,19 @@ mod tests {
             kv_disabled.store(true, Ordering::Relaxed);
             primary_ready.store(true, Ordering::Relaxed);
             let (_tx2, rx2) = oneshot::channel::<()>();
-            Rounds::subscription_loop(
-                Arc::clone(&worker),
-                worker.url().to_string(),
-                Some((Arc::clone(&sink), 2)),
-                "m".to_string(),
-                rx2,
-                None,
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                Rounds::subscription_loop(
+                    Arc::clone(&worker),
+                    worker.url().to_string(),
+                    Some((Arc::clone(&sink), 2)),
+                    "m".to_string(),
+                    rx2,
+                    None,
+                ),
             )
-            .await;
+            .await
+            .expect("Scenario B must finish promptly");
             assert!(sink.calls().iter().any(|c| c == "removed 2"));
             assert_eq!(load_calls.load(Ordering::Relaxed), 2);
             assert!(!worker
@@ -4302,18 +4327,16 @@ mod tests {
                     ),
                     async move {
                         let deadline = Instant::now() + Duration::from_secs(2);
-                        while calls_check.load(Ordering::Relaxed) < 3 {
+                        while calls_check.load(Ordering::Relaxed) < 3
+                            || !sink_check.calls().iter().any(|c| c == "removed 3")
+                        {
                             assert!(
                                 Instant::now() < deadline,
-                                "Unimplemented must keep retrying primary confirmation while failing"
+                                "Unimplemented must retire feed and keep retrying primary confirmation while failing; calls={:?}",
+                                sink_check.calls()
                             );
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
-                        assert!(
-                            sink_check.calls().iter().any(|c| c == "removed 3"),
-                            "sink must already have retired the unsupported feed while primary confirmation retries; calls={:?}",
-                            sink_check.calls()
-                        );
                         let _ = tx2.send(());
                     }
                 )
@@ -5441,22 +5464,31 @@ mod tests {
         };
         let mut backoff = Backoff::new();
         let (_tx, mut rx) = oneshot::channel::<()>();
-        let worker_recover = Arc::clone(&worker);
+        let round_fut = Rounds::subscription_round(&sub, &mut backoff, &mut rx);
+        tokio::pin!(round_fut);
+
         let started_wait = Arc::clone(&probe_started);
-        let release_go = Arc::clone(&release_failure);
-        let (round, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                Rounds::subscription_round(&sub, &mut backoff, &mut rx),
-                async move {
-                    started_wait.notified().await;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    liveness::on_contact(&worker_recover);
-                    release_go.notify_one();
-                }
-            )
-        })
-        .await
-        .expect("first-message Unavailable reuse test must finish promptly");
+        tokio::select! {
+            biased;
+            _ = &mut round_fut => panic!("round returned before primary probe started"),
+            () = started_wait.notified() => {}
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut round_fut)
+                .await
+                .is_err(),
+            "round must stay pending waiting on the reused probe before contact arrives"
+        );
+        assert!(
+            Rounds::has_pending_primary_failure(&worker),
+            "pending failure must still be armed before concurrent contact is injected"
+        );
+
+        liveness::on_contact(&worker);
+        release_failure.notify_one();
+        let round = tokio::time::timeout(Duration::from_secs(5), &mut round_fut)
+            .await
+            .expect("first-message Unavailable reuse test must finish promptly");
 
         assert!(
             matches!(round, Round::BackoffQuiet),
@@ -6060,22 +6092,31 @@ mod tests {
         };
         let mut backoff = Backoff::new();
         let (_tx, mut rx) = oneshot::channel::<()>();
-        let worker_recover = Arc::clone(&worker);
+        let round_fut = Rounds::subscription_round(&sub, &mut backoff, &mut rx);
+        tokio::pin!(round_fut);
+
         let started_wait = Arc::clone(&probe_started);
-        let release_go = Arc::clone(&release_failure);
-        let (round, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                Rounds::subscription_round(&sub, &mut backoff, &mut rx),
-                async move {
-                    started_wait.notified().await;
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                    liveness::on_contact(&worker_recover);
-                    release_go.notify_one();
-                }
-            )
-        })
-        .await
-        .expect("prepare_kv_events_channel contact race test must finish promptly");
+        tokio::select! {
+            biased;
+            _ = &mut round_fut => panic!("round returned before prepare_kv_events_channel probe started"),
+            () = started_wait.notified() => {}
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut round_fut)
+                .await
+                .is_err(),
+            "round must stay pending waiting on the guarded connect probe before contact arrives"
+        );
+        assert!(
+            Rounds::has_pending_primary_failure(&worker),
+            "pending failure must still be armed before concurrent contact is injected"
+        );
+
+        liveness::on_contact(&worker);
+        release_failure.notify_one();
+        let round = tokio::time::timeout(Duration::from_secs(5), &mut round_fut)
+            .await
+            .expect("prepare_kv_events_channel contact race test must finish promptly");
 
         assert!(matches!(round, Round::BackoffQuiet));
         assert_eq!(load_calls.load(Ordering::Relaxed), 1);
@@ -6159,55 +6200,365 @@ mod tests {
             }
         }
 
-        let mut items: Vec<Result<KvEventBatch, Status>> = (1..=20)
-            .map(|seq| {
-                Ok(KvEventBatch {
-                    sequence_number: seq,
-                    ..Default::default()
+        let run_case = |url: &'static str, id: u8, batch_count: u64, trailing_data_loss: bool| async move {
+            let mut items: Vec<Result<KvEventBatch, Status>> = (1..=batch_count)
+                .map(|seq| {
+                    Ok(KvEventBatch {
+                        sequence_number: seq,
+                        ..Default::default()
+                    })
                 })
-            })
-            .collect();
-        items.push(Err(Status::data_loss("publisher restarted behind burst")));
-        let worker: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://buffered-dataloss-primary-fail:8000")
-                .worker_type(WorkerType::Regular)
-                .connection_mode(ConnectionMode::Grpc)
-                .engine_connection(BufferedDataLossEngine {
-                    inner: ScriptedEngine::new(Script::Stream(items)),
-                })
-                .build(),
-        );
-        liveness::on_contact_failed(&worker, "prior outage");
+                .collect();
+            if trailing_data_loss {
+                items.push(Err(Status::data_loss("publisher restarted behind burst")));
+            }
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .engine_connection(BufferedDataLossEngine {
+                        inner: ScriptedEngine::new(Script::Stream(items)),
+                    })
+                    .build(),
+            );
+            liveness::on_contact_failed(&worker, "prior outage");
 
-        let sink = Said::default();
-        let wake = worker.runtime_state().map(|s| s.contact_wake());
-        let sub = WorkerSubscription {
-            worker: &worker,
-            worker_url: worker.url(),
-            model_id: "m",
-            role: Role::Index {
-                sink: &sink,
-                id: 17,
-            },
-            load_sink: None,
-            wake: wake.as_ref(),
-        };
-        let mut backoff = Backoff::new();
-        let (_tx, mut rx) = oneshot::channel::<()>();
-        let round = tokio::time::timeout(
-            Duration::from_secs(5),
-            Rounds::subscription_round(&sub, &mut backoff, &mut rx),
-        )
-        .await
-        .expect("buffered DataLoss test must finish promptly");
-
-        assert!(matches!(round, Round::Backoff));
-        assert!(
+            let sink = Said::default();
+            let wake = worker.runtime_state().map(|s| s.contact_wake());
+            let sub = WorkerSubscription {
+                worker: &worker,
+                worker_url: worker.url(),
+                model_id: "m",
+                role: Role::Index { sink: &sink, id },
+                load_sink: None,
+                wake: wake.as_ref(),
+            };
+            let mut backoff = Backoff::new();
+            let (_tx, mut rx) = oneshot::channel::<()>();
+            let round = tokio::time::timeout(
+                Duration::from_secs(5),
+                Rounds::subscription_round(&sub, &mut backoff, &mut rx),
+            )
+            .await
+            .expect("buffered DataLoss boundary test must finish promptly");
+            assert!(matches!(round, Round::Backoff));
             sink.calls()
+        };
+
+        // Case 1: 64 ready batches + trailing DataLoss -> exact `data_loss`.
+        let calls_64_loss = run_case("grpc://buffered-dataloss-64-loss:8000", 17, 64, true).await;
+        assert!(
+            calls_64_loss
                 .iter()
                 .any(|call| call == "resync 17 None data_loss"),
-            "DataLoss behind >16 buffered batches must still invalidate KV index; calls={:?}",
-            sink.calls()
+            "DataLoss behind 64 buffered batches must emit data_loss; calls={calls_64_loss:?}"
         );
+
+        // Case 2: 64 ready batches + clean EOF -> no spurious resync.
+        let calls_64_eof = run_case("grpc://buffered-dataloss-64-eof:8000", 18, 64, false).await;
+        assert!(
+            !calls_64_eof.iter().any(|call| call.starts_with("resync ")),
+            "64 buffered batches followed by EOF must not trigger scan-limit resync; calls={calls_64_eof:?}"
+        );
+
+        // Case 3: 65 ready batches (>64 scan limit) -> conservative `stream_aborted`
+        // (distinct from server `data_loss`).
+        let calls_65_overflow =
+            run_case("grpc://buffered-dataloss-65-overflow:8000", 19, 65, true).await;
+        assert!(
+            calls_65_overflow
+                .iter()
+                .any(|call| call == "resync 19 None stream_aborted"),
+            ">64 buffered batches must emit stream_aborted instead of data_loss; calls={calls_65_overflow:?}"
+        );
+        assert!(
+            !calls_65_overflow.iter().any(|call| call.contains("data_loss")),
+            "scan-limit overflow must not be mislabeled as server data_loss; calls={calls_65_overflow:?}"
+        );
+    }
+
+    /// After `Unimplemented`, primary confirmation must run concurrently with
+    /// blocking sink removal (so a slow cleanup queue cannot delay recovery
+    /// past the stall threshold) and reuse the already-acquired isolated
+    /// connection without issuing a second `worker.engine_connection()` lookup.
+    #[tokio::test]
+    async fn isolated_unimplemented_confirms_primary_concurrently_with_slow_sink_removal_without_second_client_lookup(
+    ) {
+        use std::{
+            any::Any,
+            collections::HashMap,
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                mpsc, Mutex,
+            },
+        };
+
+        use tonic::Status;
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer, PrimaryErrorOrigin},
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{
+                basic::{BasicWorker, ConnectionMode, WorkerType},
+                error::{WorkerError, WorkerResult},
+                metadata::WorkerMetadata,
+            },
+            worker::{ProfileOptions, WorkerLoadResponse, WorkerStatus},
+        };
+
+        struct UnsupportedFastPrimaryEngine {
+            load_calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl EngineConnection for UnsupportedFastPrimaryEngine {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn isolates_kv_events(&self) -> bool {
+                true
+            }
+            fn classify_primary_error(&self, status: &Status) -> PrimaryStatusKind {
+                PrimaryStatusKind::from_status(status, PrimaryErrorOrigin::WireStatus)
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                self.load_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(WorkerLoadResponse::default())
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn model_labels(&self) -> Result<HashMap<String, String>, Status> {
+                Ok(HashMap::new())
+            }
+            async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
+                Ok(HashMap::new())
+            }
+            async fn subscribe_kv_events(
+                &self,
+                _: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                Err(Status::unimplemented("KV events disabled"))
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+        }
+
+        #[derive(Debug)]
+        struct OneShotLookupWorker {
+            inner: BasicWorker,
+            lookups: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl Worker for OneShotLookupWorker {
+            fn as_any(&self) -> &dyn Any {
+                self.inner.as_any()
+            }
+            fn url(&self) -> &str {
+                self.inner.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.inner.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.inner.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.inner.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.inner.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.inner.set_status(status);
+            }
+            fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+                self.inner.runtime_state()
+            }
+            fn load(&self) -> usize {
+                self.inner.load()
+            }
+            fn increment_load(&self) {
+                self.inner.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.inner.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.inner.routing_key_load()
+            }
+            fn routing_key_inflight(&self, routing_key: &str) -> usize {
+                self.inner.routing_key_inflight(routing_key)
+            }
+            fn increment_routing_key_load(&self, routing_key: &str) {
+                self.inner.increment_routing_key_load(routing_key);
+            }
+            fn decrement_routing_key_load(&self, routing_key: &str) {
+                self.inner.decrement_routing_key_load(routing_key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.inner.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.inner.increment_processed();
+            }
+            fn metadata(&self) -> &WorkerMetadata {
+                self.inner.metadata()
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.inner.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.inner.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.inner.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.inner.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.inner.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.inner.http_client_handle_if_initialized()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.inner.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                if self.lookups.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Err(WorkerError::ConnectionFailed {
+                        url: self.inner.url().to_owned(),
+                        reason: "transient policy change on second lookup".to_owned(),
+                    });
+                }
+                self.inner.engine_connection().await
+            }
+        }
+
+        struct BlockingRemovedSink {
+            removed_entered: Arc<tokio::sync::Notify>,
+            release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+            removed_count: Arc<AtomicUsize>,
+        }
+
+        impl KvEventSink for BlockingRemovedSink {
+            type Batch = KvEventBatch;
+            type Id = u8;
+
+            fn admit(&self, _: u8, _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+                BatchOutcome::Applied
+            }
+            fn reconnected(&self, _: u8) {}
+            fn resync(&self, _: u8, _: Option<u16>, _: ResyncReason) {}
+            fn cursor(&self, _: u8, _: u16) -> Option<KvCursor> {
+                None
+            }
+            fn removed(&self, _: u8) {
+                self.removed_entered.notify_one();
+                if let Some(rx) = self.release_rx.lock().expect("lock").take() {
+                    let _ = rx.recv();
+                }
+                self.removed_count.fetch_add(1, Ordering::SeqCst);
+            }
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let basic = BasicWorkerBuilder::new("grpc://concurrent-remove-unimplemented:8000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(UnsupportedFastPrimaryEngine {
+                load_calls: Arc::clone(&load_calls),
+            })
+            .build();
+        let worker: Arc<dyn Worker> = Arc::new(OneShotLookupWorker {
+            inner: basic,
+            lookups: Arc::clone(&lookups),
+        });
+        liveness::on_contact_failed(&worker, "prior startup outage");
+        assert!(Rounds::has_pending_primary_failure(&worker));
+
+        let removed_entered = Arc::new(tokio::sync::Notify::new());
+        let removed_count = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let sink = Arc::new(BlockingRemovedSink {
+            removed_entered: Arc::clone(&removed_entered),
+            release_rx: Mutex::new(Some(release_rx)),
+            removed_count: Arc::clone(&removed_count),
+        });
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let loop_fut = Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            Some((Arc::clone(&sink), 42)),
+            "m".to_string(),
+            shutdown_rx,
+            None,
+        );
+        tokio::pin!(loop_fut);
+
+        // Wait for blocking sink removal to start, then verify primary recovery
+        // already completes while `sink.removed` is still blocked and without
+        // issuing a second `engine_connection()` lookup.
+        tokio::select! {
+            biased;
+            () = &mut loop_fut => panic!("subscription_loop exited before sink.removed was released"),
+            () = removed_entered.notified() => {}
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Rounds::has_pending_primary_failure(&worker) {
+            assert!(
+                Instant::now() < deadline,
+                "primary confirmation must complete concurrently without waiting on blocked sink.removed"
+            );
+            tokio::select! {
+                biased;
+                () = &mut loop_fut => panic!("subscription_loop exited while sink.removed was still blocked"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        assert_eq!(
+            removed_count.load(Ordering::SeqCst),
+            0,
+            "sink.removed must still be blocked when primary recovery completes"
+        );
+        assert_eq!(
+            load_calls.load(Ordering::Relaxed),
+            1,
+            "primary confirmation must have succeeded using the retained connection"
+        );
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            1,
+            "subscription_loop must not re-lookup worker.engine_connection() after Unimplemented"
+        );
+
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), &mut loop_fut)
+            .await
+            .expect("subscription_loop must finish promptly once sink.removed unblocks");
+        assert_eq!(removed_count.load(Ordering::SeqCst), 1);
     }
 }

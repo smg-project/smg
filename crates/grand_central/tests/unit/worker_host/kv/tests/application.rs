@@ -882,6 +882,7 @@ fn each_reason_reaches_the_store_under_its_own_name() {
     for reason in [
         ResyncReason::OutOfRange,
         ResyncReason::DataLoss,
+        ResyncReason::StreamAborted,
         ResyncReason::SnapshotAbandoned,
         ResyncReason::PublisherRestart,
         ResyncReason::GapCleared,

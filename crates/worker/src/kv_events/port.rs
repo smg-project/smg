@@ -56,17 +56,22 @@ pub enum BatchOutcome {
 }
 
 /// Why a rank's cursor was reset or its blocks replaced, and the label the
-/// resync is counted under. This crate's collector says four: `OutOfRange`
-/// and `DataLoss`, the server's own status codes, and a snapshot's two ends,
-/// `Snapshot` and `SnapshotAbandoned`. A host's sink may find two with its
-/// cursor, `PublisherRestart` and `GapCleared`, and count a `Snapshot`
-/// where it clears for one.
+/// resync is counted under. This crate's collector says five: `OutOfRange`
+/// and `DataLoss`, the server's own status codes, `StreamAborted`, when the
+/// collector aborts a stream before buffered frames can be drained, and a
+/// snapshot's two ends, `Snapshot` and `SnapshotAbandoned`. A host's sink may
+/// find two with its cursor, `PublisherRestart` and `GapCleared`, and count a
+/// `Snapshot` where it clears for one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResyncReason {
     /// The server's history no longer reaches the cursor.
     OutOfRange,
     /// The server lost batches it cannot name.
     DataLoss,
+    /// The collector aborted the stream before its buffered frames could be
+    /// drained, conservatively resetting state in case a server `DataLoss`
+    /// stood behind them.
+    StreamAborted,
     /// The stream ended or sent a malformed chunk before finishing a snapshot.
     SnapshotAbandoned,
     /// A sequence far below the cursor, or a clear below it: the publisher
@@ -87,6 +92,7 @@ impl ResyncReason {
         match self {
             Self::OutOfRange => "out_of_range",
             Self::DataLoss => "data_loss",
+            Self::StreamAborted => "stream_aborted",
             Self::SnapshotAbandoned => "snapshot_abandoned",
             Self::PublisherRestart => "publisher_restart",
             Self::GapCleared => "gap_cleared",

@@ -353,16 +353,17 @@ struct Table {
 }
 
 /// The resync reasons, counted apart.
-const REASONS: usize = 6;
+const REASONS: usize = 7;
 
 const fn slot(reason: ResyncReason) -> usize {
     match reason {
         ResyncReason::OutOfRange => 0,
         ResyncReason::DataLoss => 1,
-        ResyncReason::SnapshotAbandoned => 2,
-        ResyncReason::PublisherRestart => 3,
-        ResyncReason::GapCleared => 4,
-        ResyncReason::Snapshot => 5,
+        ResyncReason::StreamAborted => 2,
+        ResyncReason::SnapshotAbandoned => 3,
+        ResyncReason::PublisherRestart => 4,
+        ResyncReason::GapCleared => 5,
+        ResyncReason::Snapshot => 6,
     }
 }
 
