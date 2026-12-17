@@ -2975,9 +2975,9 @@ fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
 /// When a trailing LLaVA 1.5 image has the same emitted size as the first image but fails
 /// the decoder limit inside the write loop, the reserved wire buffer is freed rather than
 /// leaked or returned to the pool: on a cold pool, `HELD_BYTES` rises by at least the wire
-/// buffer during the call and returns to its baseline afterward on both the formula road
-/// (square `bfloat16`) and the table road (`float16`, `float32`, and rectangular
-/// `bfloat16`).
+/// buffer during the call and returns to its baseline afterward on every road the wire
+/// takes: the patch formula (square `bfloat16`), the plane formula or the table
+/// (rectangular `bfloat16`), the packed table (`float16`) and the direct road (`float32`).
 #[test]
 fn a_trailing_llava_refusal_frees_its_reserved_wire() {
     use std::collections::HashMap;
@@ -3005,12 +3005,12 @@ fn a_trailing_llava_refusal_frees_its_reserved_wire() {
 
     let roads = [
         (
-            "default square (formula bf16 + table f16/f32)",
+            "default square (formula bf16, table f16, direct f32)",
             &square,
             336usize * 336,
         ),
         (
-            "rectangular crop (table bf16/f16/f32)",
+            "rectangular crop (plane-formula/table bf16, table f16, direct f32)",
             &rect,
             320usize * 336,
         ),
@@ -3068,9 +3068,11 @@ fn a_trailing_llava_refusal_frees_its_reserved_wire() {
     }
 }
 
-/// Small and non-formula LLaVA 1.5 passthrough batches (`8 x 8` and `17 x 17` RGB in every
-/// float dtype) allocate no per-batch 1,536-byte or 3,072-byte heap wire table: total
-/// allocated bytes on a cold pool stay strictly below `wire_bytes + 1_536`.
+/// Small and non-formula LLaVA 1.5 passthrough batches (`8 x 8`, `17 x 17`, and `18 x 18` RGB in
+/// every float dtype, where `18 x 18 = 324` px exceeds `DIRECT_F16_MAX_PIXELS` so `float16`
+/// exercises `fill_u16_table` + `write_u16_planes`) allocate no per-batch 1,536-byte or
+/// 3,072-byte heap wire table: total allocated bytes on a cold pool stay strictly below
+/// `wire_bytes + 1_536`.
 #[test]
 fn small_llava_wires_allocate_no_heap_table() {
     use llm_multimodal::vision::processors::LlavaProcessor;
@@ -3088,7 +3090,7 @@ fn small_llava_wires_allocate_no_heap_table() {
     };
     let processor = LlavaProcessor::new().with_preprocessor_config(&config);
 
-    for side in [8u32, 17] {
+    for side in [8u32, 17, 18] {
         let image = DynamicImage::ImageRgb8(RgbImage::new(side, side));
         for dtype in [
             EncoderDtype::BFloat16,
@@ -3122,5 +3124,55 @@ fn small_llava_wires_allocate_no_heap_table() {
                 count.bytes
             );
         }
+    }
+}
+
+/// Llama 4's gathered `bfloat16` wire on x86-64 AVX2 writes a 336x336 RGB
+/// passthrough tile directly into the output wire buffer without taking a
+/// 338,688-byte `tile_blocks` planar buffer: only 1 large allocation (`wire`)
+/// on a cold pool, compared to 2 (`wire` + planar buffer) for `float16` and
+/// `float32`.
+#[test]
+fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
+    use llm_multimodal::vision::processors::Llama4VisionProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = Llama4VisionProcessor::default();
+    let image = DynamicImage::ImageRgb8(RgbImage::new(336, 336));
+
+    #[cfg(target_arch = "x86_64")]
+    let gathered_bf16 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let gathered_bf16 = false;
+
+    for (dtype, expected_large) in [
+        (EncoderDtype::BFloat16, if gathered_bf16 { 1 } else { 2 }),
+        (EncoderDtype::Float16, 2),
+        (EncoderDtype::Float32, 2),
+    ] {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (inputs, count) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    counted(|| {
+                        processor
+                            .preprocess_wire(&[&image], dtype)
+                            .expect("float dtype returns Some")
+                            .expect("336x336 passthrough succeeds")
+                    })
+                })
+                .join()
+                .expect("wire thread")
+        });
+        returned(inputs);
+        assert_eq!(
+            count.large, expected_large,
+            "336x336 ({dtype}): expected {expected_large} large buffer(s), got {count:?}"
+        );
     }
 }
