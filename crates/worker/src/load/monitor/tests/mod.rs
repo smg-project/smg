@@ -5295,3 +5295,55 @@ async fn a_flapping_successor_push_stays_queued_so_subsequent_failure_clears_its
         );
     }
 }
+
+/// A delayed eviction that clears a newer queued rank on the same worker
+/// handle marks the surviving pushed file `series_held` so returning to
+/// `Ready` before the second leave event restores that rank's gauges when
+/// `flush_pushed` publishes it.
+#[tokio::test]
+async fn a_delayed_eviction_marks_a_surviving_pushed_file_for_restoration() {
+    let run = |recover: bool| {
+        render_with_recorder(|| {
+            let (registry, monitor) = build_monitor();
+            let worker = ready_worker("http://w:1", "m");
+            let id = registry.register(Arc::clone(&worker)).unwrap();
+            let now = Instant::now();
+            monitor.apply_pushed_load(&worker, 0, &pushed(2), now);
+            monitor.flush_pushed();
+
+            registry.transition_status(&id, WorkerStatus::NotReady);
+            monitor.evict_worker_loads(&worker);
+
+            registry.transition_status(&id, WorkerStatus::Ready);
+            monitor.apply_pushed_load(&worker, 1, &pushed(5), now);
+
+            registry.transition_status(&id, WorkerStatus::NotReady);
+            monitor.flush_pending_evictions();
+
+            if recover {
+                registry.transition_status(&id, WorkerStatus::Ready);
+                monitor.flush_pushed();
+                let snapshot = monitor.load_snapshot();
+                let (report, _) = snapshot
+                    .report_or_kept(worker.url())
+                    .expect("queued rank 1 published live");
+                assert_eq!(
+                    report.loads.iter().map(|r| r.dp_rank).collect::<Vec<_>>(),
+                    vec![1]
+                );
+            }
+        })
+    };
+
+    let after_eviction = run(false);
+    assert!(
+        running_series_of(&after_eviction, 1).ends_with(" -1"),
+        "delayed eviction while NotReady must clear rank 1:\n{after_eviction}"
+    );
+
+    let after_recovery = run(true);
+    assert!(
+        running_series_of(&after_recovery, 1).ends_with(" 5"),
+        "republishing surviving queued rank 1 after recovery must restore its gauge:\n{after_recovery}"
+    );
+}

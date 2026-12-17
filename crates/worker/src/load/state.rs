@@ -2269,7 +2269,7 @@ mod tests {
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).expect("registered");
 
-        // Detaching `load` after ingestion proves `dropped_from` reads only the
+        // Detaching `load` after ingestion proves `apply` reads only the
         // precomputed `RankSet` without rescanning `load.loads` under the lock.
         let now = Instant::now();
         let rollup_of = |ranks: &[i32]| {
@@ -2296,10 +2296,22 @@ mod tests {
             Reading::new(Arc::new(rollup_of(&[0, 0, 150])), now, SampleState::Live);
         prev_reading.load = Arc::default();
         curr_reading.load = Arc::default();
-        assert_eq!(
-            prev_reading.ranks.dropped_from(&curr_reading.ranks),
-            vec![1, 63, 100, 200]
-        );
+        assert!(state
+            .publish(vec![(
+                Arc::clone(&worker),
+                LoadOutcome::Report(prev_reading),
+            )])
+            .is_empty());
+        let detached_shrunk = state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::Report(curr_reading),
+        )]);
+        assert!(matches!(
+            detached_shrunk.as_slice(),
+            [Replaced::DroppedRanks(owner, ranks)]
+                if Arc::ptr_eq(owner, &worker) && ranks == &[1, 63, 100, 200]
+        ));
+        let _ = state.publish(vec![(Arc::clone(&worker), Empty)]);
 
         // Large duplicate rollup: losing N rank-1 rows while retaining N rank-0
         // rows plus a pinned rank past MAX_RANKS stays linear and emits `[1, 100]`.

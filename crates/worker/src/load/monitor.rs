@@ -1404,7 +1404,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 // wrote, with the row it published, is not cleared.
                 self.unqueue(&left);
                 self.sink.forget(&left.pusher);
-                self.clear_series(&reports, &left.pusher, Some(&left.report));
+                self.clear_series(&mut reports, &left.pusher, Some(&left.report));
             }
             on_file = reports.get_mut(url);
         }
@@ -1989,20 +1989,12 @@ impl<G: Generation> WorkerMonitor<G> {
     /// poll can retire a `Ready` worker's own row out of scoring, and a
     /// shrinking report can drop ranks while staying live. End those series
     /// here under the reports lock, except where a live writer still holds
-    /// them ([`Self::clear_ended_series`], [`Self::clear_dropped_ranks`]), and
-    /// mark a cleared worker's own pushed file so its next live publication
-    /// restores every rank it republishes.
+    /// them ([`Self::clear_ended_series`], [`Self::clear_dropped_ranks`]).
     fn clear_replaced(&self, reports: &mut FxHashMap<String, PushedFile>, replaced: Vec<Replaced>) {
         for item in replaced {
             match item {
                 Replaced::Row(worker, row) => {
                     self.clear_ended_series(reports, &worker, Some(&row));
-                    if let Some(file) = reports
-                        .get_mut(worker.url())
-                        .filter(|file| file.pushed_by(&worker))
-                    {
-                        file.series_held = true;
-                    }
                 }
                 Replaced::DroppedRanks(worker, ranks) => {
                     self.clear_dropped_ranks(reports, &worker, &ranks);
@@ -2675,7 +2667,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 // publish wrote them too.
                 if let Some(file) = report {
                     self.unqueue(&file);
-                    self.clear_series(&reports, worker, Some(&file.report));
+                    self.clear_series(&mut reports, worker, Some(&file.report));
                 }
             }
         }
@@ -2700,8 +2692,8 @@ impl<G: Generation> WorkerMonitor<G> {
         for (worker, row) in self.load_state.apply_pending_evictions() {
             // One hold a worker: a removal wave does not keep the records
             // waiting behind every sentinel of the batch at once.
-            let reports = self.pushed_reports.lock();
-            self.clear_series(&reports, &worker, row.as_deref());
+            let mut reports = self.pushed_reports.lock();
+            self.clear_series(&mut reports, &worker, row.as_deref());
         }
     }
 
@@ -2709,7 +2701,7 @@ impl<G: Generation> WorkerMonitor<G> {
     /// returning early if `worker` is the registry's `Ready` worker again.
     fn clear_series(
         &self,
-        reports: &FxHashMap<String, PushedFile>,
+        reports: &mut FxHashMap<String, PushedFile>,
         worker: &Arc<dyn Worker>,
         ended: Option<&WorkerLoadResponse>,
     ) {
@@ -2742,12 +2734,16 @@ impl<G: Generation> WorkerMonitor<G> {
     /// is what ends with the worker's feed, where there is one: the report an
     /// eviction or a successor's first record took off the file, or the load
     /// of a row the batch removed, a publish displaced or withdrew, or a
-    /// failed poll retired from scoring. For a rank-pinned worker the sentinel
-    /// covers its own rank and any rank `ended` holds; otherwise it covers the
-    /// worker's own width and each rank `ended` holds past that.
+    /// failed poll retired from scoring. The report the worker's own file
+    /// still holds ends with it too: a partial poll can keep a pushed rank on
+    /// file but out of the row, and any surviving own file is marked
+    /// `series_held` so its next live publication restores its gauges. For a
+    /// rank-pinned worker the sentinel covers its own rank and any rank `ended`
+    /// or that report holds; otherwise it covers the worker's own width and
+    /// each rank they hold past that.
     fn clear_ended_series(
         &self,
-        reports: &FxHashMap<String, PushedFile>,
+        reports: &mut FxHashMap<String, PushedFile>,
         worker: &Arc<dyn Worker>,
         ended: Option<&WorkerLoadResponse>,
     ) {
@@ -2763,6 +2759,12 @@ impl<G: Generation> WorkerMonitor<G> {
             .map(|file| &file.report);
         let ranks = sentinel_ranks(worker, ended, own);
         Self::sentinel_ranks_with_writers(worker, &ranks, row, other);
+        if let Some(file) = reports
+            .get_mut(worker.url())
+            .filter(|file| file.pushed_by(worker))
+        {
+            file.series_held = true;
+        }
     }
 
     /// Clear only the ranks that disappeared when `worker`'s own live report
