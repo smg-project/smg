@@ -1,33 +1,25 @@
 //! Pythonic calls: the events of the calls a model writes as Python, `name(key=value, ...)`.
 //!
 //! Olmo 3 writes a turn's calls between `<function_calls>` and `</function_calls>`, one per line:
-//!
 //! ```text
 //! <function_calls>get_weather(city="Paris", days=3)
 //! get_stock_price()</function_calls>
 //! ```
-//!
 //! LFM2.5 writes them as a Python list between `<|tool_call_start|>` and `<|tool_call_end|>`:
-//!
 //! ```text
 //! <|tool_call_start|>[get_weather(city='Paris', days=3), get_stock_price()]<|tool_call_end|>
 //! ```
-//!
-//! Llama 4 writes the list with no markers at all, right after the turn's content when there is
-//! one, and every value between double quotes:
-//!
+//! Llama 4 writes the list with no markers, right after any content, every value in double quotes:
 //! ```text
 //! Let me check.[get_weather(city="Paris", days="3"), get_stock_price()]
 //! ```
 //!
 //! The engine's table owns the markers; this assembler reads what lies between them: one call or
-//! several, bare or in a list, and gives each its own index. Where no marker frames the list
-//! ([`Assembler::bare`]), it reads the whole turn: the list where the turn starts with one, after
-//! whitespace alone, as it arrives; content otherwise, and after content a list only once it is
-//! whole and well formed; after the list whitespace alone is the template's wrapping, and prose
-//! is the model's, whitespace included.
-//!
-//! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
+//! several, bare or in a list, each with its own index. Where no marker frames the list
+//! ([`Assembler::bare`]), it reads the whole turn: a list at the start (after whitespace alone) as
+//! it arrives; otherwise content, and after content a list only once whole and well formed. After
+//! the list, whitespace alone is the template's wrapping; prose is the model's, whitespace
+//! included. What this module decides and leaves open: `docs/assemblers.md`.
 
 pub(crate) mod dicts;
 
@@ -56,12 +48,12 @@ pub enum Framing {
     List,
 }
 
-/// How a template writes a value: LFM2.5's template writes Python (`True`, `None`, a string in
-/// either quote); Olmo 3's writes every value through `tojson`, so JSON (`true`, `null`, a string
-/// in double quotes); Llama 4's writes every value between double quotes, whatever its type. The
-/// grammar derived from the table writes the dialect's spelling, and the assembler reads every
-/// spelling; the quotes of the last one carry no type, so it reads a quoted value by the type
-/// the request's tool declares for the parameter ([`Declared`]), as a tagged value reads.
+/// How a template writes a value: LFM2.5 as Python (`True`, `None`, a string in either quote); Olmo
+/// 3 through `tojson` (`true`, `null`, a string in double quotes); Llama 4 between double quotes,
+/// whatever its type. The grammar derived from the table writes the dialect's spelling; the
+/// assembler reads every spelling. Llama 4's quotes carry no type, so it reads a quoted value by
+/// the type the request's tool declares for the parameter ([`Declared`]), as a tagged value is
+/// read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Values {
     /// `True`, `False`, `None`, `'Paris'` or `"Paris"`.
@@ -69,21 +61,19 @@ pub enum Values {
     /// `true`, `false`, `null`, `"Paris"`: a double-quoted string is JSON's, so an escaped slash
     /// in it is the slash (`"a\/b"` is `a/b`, where Python keeps the backslash).
     Json,
-    /// `"Paris"`, `"3"`, `"True"`, `"['a', 'b']"`: every value as `"%s"` of it, the quotes
-    /// carrying no type and the text between them the value's characters as they are, no escape
-    /// among them, so the next `"` ends the value whatever stands before it (a value that ends
-    /// in a backslash closes at its quote), save that a `"` right after a backslash is the model's
-    /// own escaped quote unless the value's end follows it, and reads as the quote alone where
-    /// the value reads as its text (`5\" screen` is `5" screen`, as the family's own readers
-    /// decode it). A value between double quotes otherwise reads as written, by
-    /// the kind the request's tool declares for its parameter, by its text where none is
-    /// declared; a value the model writes bare, a single-quoted string included and the strings
-    /// inside a bare list or object, reads as Python's, escapes and all.
+    /// `"Paris"`, `"3"`, `"True"`, `"['a', 'b']"`: every value as `"%s"`, the quotes carrying no
+    /// type. The text between them is the value's characters as they are, no escape among them: the
+    /// next `"` ends the value (a value ending in a backslash closes at its quote), save that a `"`
+    /// right after a backslash is the model's own escaped quote unless the value's end follows it,
+    /// and where the value reads as its text it reads as the quote alone (`5\" screen` is `5"
+    /// screen`, as the family's own readers decode it). Otherwise it reads as written, by the kind
+    /// the request's tool declares for the parameter, by its text where none is declared. A value
+    /// written bare (a single-quoted string, the strings inside a bare list or object) reads as
+    /// Python's, escapes and all.
     Quoted,
-    /// `"Paris"`, `True`, `None`, `3`, `['a', 'b']`: Python's values, save that the template
-    /// writes a string between its `quote` as it is, so the text between them reads as under
-    /// [`Values::Quoted`] with that quote and is always a string: the quotes are a string's,
-    /// `"None"` and `"3"` those strings whatever the tool declares.
+    /// `"Paris"`, `True`, `None`, `3`, `['a', 'b']`: Python's values, except that a string is
+    /// written between `quote` as it is: it reads as under [`Values::Quoted`] with that quote,
+    /// always a string (`"None"` and `"3"` are those strings whatever the tool declares).
     QuotedStrings {
         /// The quote the template writes a string between: `"` or `'`.
         quote: char,
@@ -144,10 +134,9 @@ impl Dialect {
     };
 }
 
-/// The most bytes a list held after content may grow to before it is given back as content. A
-/// hold whose first name no tool declares is given back at its `(` already, so this is the
-/// backstop for a declared name followed by a stray quote, and it sits far above any real call's
-/// arguments: a call that writes a whole file stays a call.
+/// The most bytes a list held after content may grow to before it is given back as content: a
+/// backstop for a declared name followed by a stray quote, far above any real call (a hold whose
+/// first name no tool declares is given back at its `(` already).
 const HOLD_CAP_BYTES: usize = 256 * 1024;
 
 /// The events of the pythonic calls in one region, each call with its own index from `first` and
@@ -169,20 +158,17 @@ pub struct Assembler {
     written: u32,
     /// How the template writes a value.
     values: Values,
-    /// Whether the list stands bare in the turn, no marker before or after it: the turn is the
-    /// list, with the template's wrapping after it, or content.
+    /// Whether the list stands bare in the turn, no marker before or after it.
     bare: bool,
     /// Under the bare list: whether the turn has read anything but whitespace before the list's
     /// `[`; after that a list is held until it is whole.
     begun: bool,
     /// Under the bare list: whether text followed the list's `]`. From there on every byte,
-    /// whitespace included, is the model's prose after its calls, which the template's reference
-    /// keeps as written; before it, whitespace is held, the template's wrapping if nothing
-    /// follows.
+    /// whitespace included, is the model's prose (the template's reference keeps it as written);
+    /// before it, whitespace is held, the template's wrapping if nothing follows.
     prose_after: bool,
-    /// Between calls: whether the word before the name now held left as text, a word another
-    /// word followed after whitespace on its line. The name is then a word of the same prose,
-    /// not a lone name.
+    /// Between calls: whether the word before the held name left as text, another word following it
+    /// after whitespace on its line; the name is then a word of the same prose, not a lone name.
     in_prose: bool,
 }
 
@@ -191,8 +177,8 @@ enum Stage {
     /// Under the bare list: the turn's content. `carried` holds the content not yet given back:
     /// whitespace alone until the turn has begun, which may still be a list's wrapping.
     Prose,
-    /// Under the bare list: a `[` arrived, and `carried` holds it with the whitespace and the name
-    /// after it, until a `(` says it opens a list of calls or any other character gives it back as
+    /// Under the bare list: a `[` arrived; `carried` holds it with the whitespace and name after
+    /// it, until a `(` says it opens a list of calls or any other character gives it back as
     /// content.
     Opening { named: bool, spaced: bool },
     /// Under the bare list, after content: a list opened, and `carried` holds it until its `]`
@@ -228,17 +214,16 @@ struct Extent {
     depth: u32,
     quote: Option<char>,
     escaped: bool,
-    /// Where [`Values::verbatim`] holds, the spelling's quote: a string between it at the value's
-    /// top level is the template's text as it stands, so no backslash in it escapes the quote
-    /// that ends it; a string inside a list or an object the model writes bare is Python's,
-    /// escapes and all.
+    /// Where [`Values::verbatim`] holds, the spelling's quote: a string in it at the value's top
+    /// level takes no escape, so no backslash escapes its end; a string inside a list or object the
+    /// model writes bare is Python's, escapes and all.
     verbatim: Option<char>,
     /// Whether a backslash escapes the next character in the open string: Python's rule, off in
     /// the template's own quotes, where `escaped` only remembers that a backslash came last.
     escapes: bool,
-    /// In the template's own quotes: the quote came right after a backslash, which is the value's
-    /// end if `,` or `)` follows it, whitespace aside, and the model's own escaped quote
-    /// otherwise, after which the string goes on.
+    /// In the template's own quotes: the quote came right after a backslash. It is the value's end
+    /// if `,` or `)` follows it (whitespace aside), else the model's own escaped quote and the
+    /// string goes on.
     tentative: bool,
     /// A quote in doubt was the model's own: its backslash is the model's escape and none of the
     /// value's characters ([`without_the_models_escapes`]).
@@ -432,16 +417,14 @@ impl Assembler {
 
     /// An assembler for the list bare in the turn, no marker before or after it (Llama 4), the
     /// first call taking index `first`. A turn that starts, after whitespace alone, with a `[` that
-    /// a name and its `(` follow is the list, read as it arrives, with the whitespace as its
-    /// wrapping. A turn that starts with anything else is content; a `[name(` after that content,
-    /// the shape the template renders for a message that holds both, is held until the `]` that
-    /// closes it and read as its calls only if the whole is a well-formed list of calls with
-    /// keyword arguments to tools the request declares, since code holds `[name(` of its own
-    /// (`[f(a+h) - f(a)]/h`, `[Authorize(Roles = "Manager")]`); anything else, a list the stream's
-    /// end cut included, is content. After the list's `]` whitespace alone is the template's
-    /// wrapping; once text follows, every byte after the `]` is the model's prose, whitespace
-    /// included, reported malformed as it is after xLAM's bare list. A `[` that no call follows
-    /// (`[Note]`, `[1, 2]`, a markdown link) is content too.
+    /// a name and its `(` follow is the list, read as it arrives, the whitespace its wrapping.
+    /// Anything else starts content; a `[name(` after content is held until its `]` and read as
+    /// calls only if the whole is a well-formed list of calls with keyword arguments to tools the
+    /// request declares, since code holds `[name(` of its own (`[f(a+h) - f(a)]/h`,
+    /// `[Authorize(Roles = "Manager")]`); anything else, a list the stream's end cut included, is
+    /// content, as is a `[` that no call follows (`[Note]`, `[1, 2]`, a markdown link). After the
+    /// `]`, whitespace alone is the template's wrapping; once text follows, every byte after it,
+    /// whitespace included, is the model's prose, reported malformed as after xLAM's bare list.
     pub fn bare(first: u32, ids: CallIds, dialect: Dialect) -> Self {
         Self {
             stage: Stage::Prose,
@@ -458,9 +441,9 @@ impl Assembler {
             self.take(c, declared, out);
         }
         // Content and the words after a bare list are given back as they arrive; a `[` under
-        // consideration and a list held after content stay held, and so do the whitespace before
-        // the turn's first byte, which a list would make its wrapping, and the whitespace after
-        // the list, which the next word makes the prose's and the end the template's.
+        // consideration and a list held after content stay held, and so does the whitespace before
+        // the turn's first byte (a list would make it wrapping) and after the list (the next word
+        // makes it prose, the end wrapping).
         match self.stage {
             Stage::Prose if self.begun => self.release_content(out),
             Stage::After if self.prose_after && !self.carried.ends_with(char::is_whitespace) => {
@@ -470,18 +453,14 @@ impl Assembler {
         }
     }
 
-    /// The region's end: its closing marker, or the next opener. A call still open is one the
-    /// model never finished, since every template writes the call's `)` before the marker: it
-    /// ends with the fragments it sent, nothing made up for the object the model never closed,
-    /// and one `Malformed` event that carries what was held, a key, a value or a separator cut
-    /// short, or no bytes ([`end_cut_call`]; the engine names the reason for a region a marker
-    /// closed); the stream's end (a cut by the token limit, an abort, or the model's own stop,
-    /// which ends a pythonic call as a cut does, since its quotes and braces are the model's own)
-    /// writes the held member as the call's own instead ([`Self::finish`]). A name that never got
-    /// its `(` comes back as
-    /// `Malformed`, and the wrapping before any call is dropped. The marker that closed the
-    /// region is not passed: it belongs to the region, not to the last call, and the engine
-    /// drops it.
+    /// The region's end: its closing marker, or the next opener. A call still open is one the model
+    /// never finished, since every template writes the call's `)` before the marker: it ends with
+    /// the fragments it sent, nothing made up for the object the model never closed, and one
+    /// `Malformed` event that carries what was held (a key, a value or a separator cut short, or no
+    /// bytes; [`end_cut_call`]; the engine names the reason for a region a marker closed). The
+    /// stream's end writes the held member as the call's own instead ([`Self::finish`]). A name
+    /// that never got its `(` comes back as `Malformed`; the wrapping before any call is dropped.
+    /// The closing marker is not passed: it belongs to the region, and the engine drops it.
     pub fn close(mut self, out: &mut Events) {
         match std::mem::replace(&mut self.stage, Stage::Between) {
             Stage::Prose | Stage::Opening { .. } | Stage::Holding(_) => self.release_content(out),
@@ -497,24 +476,19 @@ impl Assembler {
         }
     }
 
-    /// The stream was cut: nothing is closed, so arguments cut short never look complete to a
-    /// client, and the call's bytes stay the call's. A call that started still ends, with no
-    /// bytes of its own, as every assembler ends one, after the one `Malformed {
-    /// UnterminatedRegion }` event of no bytes that says its arguments are no whole value
-    /// ([`end_cut_call`]), so that a call the end cut before its `)` is never handed over as
-    /// finished without a word. Before it, the member the cut found inside its value leaves as
-    /// the call's own fragment, its key and the JSON the assembler would have written for the
-    /// value as far as that is known ([`Self::cut_value`]), since a client reads the prefix as
-    /// written under `length`, never the call's bytes as the answer's prose; a key the cut found
-    /// open, the separator and the whitespace after a member leave as the syntax's wrapping
-    /// (`Dropped`), as a parameter tag the end cut short does under a tagged syntax, since no
-    /// member can be written for them. Outside a call, what was held, a name that never got its
-    /// `(` or the list's wrapping, comes back as `Malformed { UnterminatedRegion }`. Under the
-    /// bare list, content, a `[` no call followed yet and a list held after content come back as
-    /// the content they are, and the text after the list as what it was. The stream's end is a
-    /// cut by the token limit, an abort, or the model's own stop, which ends a pythonic call as a
-    /// cut does since its quotes and braces are the model's own (nothing closes for it either
-    /// way); the region's marker inside a call ([`Self::close`]) still reports what was held.
+    /// The stream was cut (by the token limit, an abort, or the model's own stop: its quotes and
+    /// braces are the model's own, so nothing closes for it): arguments cut short never look
+    /// complete to a client, and the call's bytes stay the call's. A call that started still ends,
+    /// with no bytes of its own, after one `Malformed { UnterminatedRegion }` of no bytes that says
+    /// its arguments are no whole value ([`end_cut_call`]). Before it, the member the cut found
+    /// inside its value leaves as the call's own fragment: its key and the JSON the assembler would
+    /// have written for the value as far as known ([`Self::cut_value`]), since a client reads the
+    /// prefix as written under `length`. A key the cut found open, the separator and the whitespace
+    /// after a member leave as `Dropped` wrapping, as a parameter tag the end cut short does under
+    /// a tagged syntax, since no member can be written for them. Outside a call, what was held (a
+    /// name that never got its `(`, the list's wrapping) comes back as `Malformed {
+    /// UnterminatedRegion }`. Under the bare list, content, a `[` no call followed yet and a list
+    /// held after content come back as content, and the text after the list as it was.
     pub fn finish(mut self, out: &mut Events) {
         match std::mem::replace(&mut self.stage, Stage::Between) {
             Stage::Prose | Stage::Opening { .. } | Stage::Holding(_) => self.release_content(out),
@@ -814,12 +788,11 @@ impl Assembler {
         }
     }
 
-    /// The value's extent is complete: `"key": <json>` with the key, the `=`, the value and the
-    /// whitespace before them as its source. An extent with no value in it (`key=` right before
-    /// the comma or the close) is a member Python refuses and the templates never write: its
-    /// bytes are reported whole under `KeyWithoutAValue` and nothing is written for it, so the
-    /// object closes whole without it and no empty string is made up for a value the model did
-    /// not write.
+    /// The value's extent is complete: `"key": <json>`, with the key, the `=`, the value and the
+    /// whitespace before them as its source. An extent with no value (`key=` right before the comma
+    /// or the close) is a member Python refuses and the templates never write: its bytes are
+    /// reported whole under `KeyWithoutAValue`, nothing is written for it, the object closes whole
+    /// without it and no empty string is made up.
     fn write_value(
         &mut self,
         key: &str,
@@ -861,19 +834,22 @@ impl Assembler {
         });
     }
 
-    /// The member the end of the stream cut inside its value ([`Self::finish`]), written as far
-    /// as the JSON the assembler writes for it can be known from the bytes so far, with the key,
-    /// the `=`, the value's bytes and the whitespace before them as its source: a string still
-    /// open, in either quote, as an open JSON string holding its text so far ([`open_string`]), and
-    /// so a value under [`Values::Quoted`] that went on behind a quote that closed its string,
-    /// or as `"key": ` alone where a quote in it was the model's own and no string is declared; a
-    /// value whole before the separator that never came (`"Paris"`, `3`, `None`) as it would
-    /// have been written ([`Self::whole_value`]); a number's digits, the start of a word or a
-    /// list or a dict still open as the JSON they stand for so far ([`cut_word`], [`cut_json`]:
-    /// as written where that is a prefix of a JSON value, a string holding the text where it is
-    /// not); a key with no byte of its value yet as `"key": ` alone. Nothing is made up: no
-    /// closing quote, bracket or brace, and every fragment keeps the arguments a strict prefix of
-    /// a JSON value.
+    /// The member the end of the stream cut inside its value ([`Self::finish`]), written as far as
+    /// its JSON can be known from the bytes so far, with the key, the `=`, the value's bytes and
+    /// the whitespace before them as its source:
+    /// - a string still open, in either quote: an open JSON string holding its text so far
+    ///   ([`open_string`]), which under [`Values::Quoted`] includes a value that went on behind a
+    ///   quote that closed its string; `"key": ` alone where a quote in it was the model's own and
+    ///   no string is declared;
+    /// - a value whole before the separator that never came (`"Paris"`, `3`, `None`): as it would
+    ///   have been written ([`Self::whole_value`]);
+    /// - a number's digits, the start of a word, a list or dict still open: the JSON they stand for
+    ///   so far ([`cut_word`], [`cut_json`]: as written where that is a prefix of a JSON value,
+    ///   else a string holding the text);
+    /// - a key with no byte of its value yet: `"key": ` alone.
+    ///
+    /// Nothing is made up (no closing quote, bracket or brace): every fragment keeps the arguments
+    /// a strict prefix of a JSON value.
     fn cut_value(
         &mut self,
         key: &str,
@@ -883,9 +859,8 @@ impl Assembler {
         out: &mut Events,
     ) {
         let raw = self.carried[start..].trim_start();
-        // A value the template quoted, read below where the scan no longer stands in its string:
-        // it went on behind a quote that closed that string, into text, a bracket or the other
-        // quote, so that quote was one of its characters and the value is still open, and it is
+        // A quoted value that went on behind a quote that closed its string (into text, a bracket
+        // or the other quote) had that quote as one of its characters: it is still open, so it is
         // read again as that open string. No quote of the template is open at its end, so no
         // backslash there is in doubt.
         let template_quoted = self
@@ -958,8 +933,8 @@ impl Assembler {
     }
 
     /// `key=` with nothing before the comma or the close: the member's bytes come back as
-    /// `Malformed { KeyWithoutAValue }` and nothing is written for it. Out of line: the templates
-    /// never write the shape, and the value path stays as it is for the values they do write.
+    /// `Malformed { KeyWithoutAValue }` and nothing is written for it. The templates never write
+    /// it.
     #[cold]
     #[inline(never)]
     fn skip_member_without_a_value(&mut self, out: &mut Events) {
@@ -991,7 +966,6 @@ impl Assembler {
         crate::event::drop_carried(std::mem::take(&mut self.carried), out);
     }
 
-    /// The content held under the bare list, given back.
     fn release_content(&mut self, out: &mut Events) {
         if self.carried.is_empty() {
             return;
@@ -1001,9 +975,8 @@ impl Assembler {
         ))));
     }
 
-    /// What is held after the bare list, given back: the model's prose after its calls once text
-    /// followed the list, whitespace included; whitespace nothing followed as the template's
-    /// wrapping.
+    /// What is held after the bare list, given back: the model's prose once text followed the list,
+    /// whitespace included, else the template's wrapping.
     fn release_after(&mut self, out: &mut Events) {
         if self.carried.is_empty() {
             return;
@@ -1023,14 +996,12 @@ impl Assembler {
     }
 }
 
-/// A value under [`Values::Quoted`]: between double quotes, the text inside them as it stands,
-/// since the template writes the string's characters as they are and decodes no escape (a
-/// backslash and an `r` in a value are those two characters, not a carriage return, and a
-/// backslash at the value's end is the value's last character, before the quote that ends it),
-/// save the model's own escaped quotes ([`typed`]), typed by
-/// `kind`, the one the request's tool declares for the parameter, or by its text where none is
-/// declared; a value the model wrote bare, a single-quoted Python string included, reads as a
-/// Python literal, and any other text as the tagged tables read theirs.
+/// A value under [`Values::Quoted`]: the text between the double quotes as it stands, since the
+/// template decodes no escape (a backslash and an `r` are those two characters; a backslash at the
+/// value's end is its last character), save the model's own escaped quotes ([`typed`]). Typed by
+/// `kind`, the one the request's tool declares, or by its text where none is declared; a value
+/// written bare (a single-quoted Python string included) reads as a Python literal, any other text
+/// as the tagged tables read theirs.
 fn quoted_value(text: &str, kind: Option<Kind>, own_quote: bool) -> String {
     if let Some(inner) = between_quotes(text, '"') {
         return typed(inner, '"', kind, own_quote);
@@ -1109,19 +1080,19 @@ fn cut_word(text: &str) -> String {
     cut_json(text)
 }
 
-/// A string the end of the stream cut open, as the open JSON string the dialect would have
-/// written for its text so far: `inner`, the bytes after the opening `quote`, decoded as the
-/// dialect reads them and escaped as JSON requires, after the opening `"` and with no closing
-/// one. Where [`Values::verbatim`] holds nothing is decoded but the model's own escaped quotes in a
-/// value in the spelling's quote ([`without_the_models_escapes`]), a backslash the cut left in
-/// doubt held back with the quote and the whitespace after it, since the next character decides
-/// whether it is the model's escape or the value's last character; under the
-/// other dialects the string is closed as the model would have closed it and read whole, the
-/// closing quote then taken off again, and when the cut left an escape unfinished (`\u00`) the
-/// text from the last backslash that begins an escape is left out, since what it would have
-/// stood for is not known, the escapes before it decoded as before; when that escape can
-/// still become the second of a surrogate pair the first half is left out with it, since a half
-/// alone is no character; text the literal reader cannot read even so stands as written.
+/// A string the end of the stream cut open, as the open JSON string the dialect would have written
+/// for its text so far: `inner`, the bytes after the opening `quote`, decoded as the dialect reads
+/// them and JSON-escaped, after the opening `"` and with no closing one.
+/// - Where [`Values::verbatim`] holds: nothing is decoded but the model's own escaped quotes in a
+///   value in the spelling's quote ([`without_the_models_escapes`]); a backslash the cut left in
+///   doubt is held back with the quote and the whitespace after it, since the next character
+///   decides whether it is the model's escape or the value's last character.
+/// - Under the other dialects: the string is closed as the model would have closed it, read whole,
+///   and the closing quote taken off again. An escape the cut left unfinished (`\u00`) is left out
+///   from its last backslash that begins an escape, the escapes before it decoded as before, since
+///   what it would have stood for is not known; if it could still become the second of a surrogate
+///   pair, the first half goes too, since a half alone is no character. Text the literal reader
+///   cannot read even so stands as written.
 fn open_string(inner: &str, quote: char, scan: Extent, values: Values) -> String {
     if !values.verbatim() {
         let escape = last_escape_start(inner);
@@ -1273,11 +1244,8 @@ mod tests {
             .collect()
     }
 
-    /// A list nested past the bound the crate's JSON reader puts on a call's arguments, the
-    /// arguments object counted: the value is a string holding its text, as any text that reader
-    /// does not take is, whole at the call's `)` and at a cut alike, so that the fragments stay a
-    /// prefix the reader takes (the fuzz campaign's `json-prefix` class on this syntax). One level
-    /// shallower reads as the JSON it is.
+    /// Past the crate's JSON bound on arguments (the object counted), a nested list is a string
+    /// holding its text, whole and at a cut alike; one level shallower reads as JSON.
     #[test]
     fn a_value_nested_past_the_json_readers_bound_is_a_string_whole_and_cut() {
         let past = PartialJson::DEFAULT_MAX_DEPTH;
@@ -1296,9 +1264,9 @@ mod tests {
             arguments(&Ending::Stream.run(&[&format!("f(a={open}")])),
             format!("{{\"a\": \"{open}")
         );
-        // A value cut right after a `\u` escape short of its digits: no JSON prefix the crate's
-        // own judge takes (a strict reader reads four bytes past the text's end rather than
-        // refuse the quote), so a string holding its text.
+        // A value cut right after a `\u` escape short of its digits has no JSON prefix the crate's
+        // own judge takes (a strict reader reads four bytes past the text's end), so a string
+        // holding its text.
         let short = "[\"\\u1\"]";
         assert_eq!(
             arguments(&Ending::Stream.run(&[&format!("f(a={short}")])),
@@ -1328,9 +1296,8 @@ mod tests {
         assert_eq!(malformed(&events), "");
     }
 
-    /// A declared name after content with a lone quote after it: the hold would never close, so
-    /// it is given back as content once it passes the cap, before the region ends, and the turn
-    /// streams on.
+    /// A declared name after content with a lone quote after it: the hold never closes, so it is
+    /// given back as content once past the cap, before the region ends, and the turn streams on.
     #[test]
     fn a_hold_after_content_is_given_back_once_it_passes_the_cap() {
         let text = format!(
@@ -1355,11 +1322,8 @@ mod tests {
         assert_eq!(malformed(&events), "");
     }
 
-    /// Under the quoted dialect a double-quoted value is the template's text as it stands: a
-    /// backslash before the closing quote is the value's last character, not an escape, so the
-    /// value closes at its quote, whole and at every cut, in the turn's list and in a list held
-    /// after content alike; a single-quoted value is the model's Python, escapes and all, and the
-    /// Python dialect keeps the escape in a double-quoted value too.
+    /// Quoted dialect: a backslash before a double-quoted value's closing quote is its last
+    /// character; a single-quoted value, or any Python-dialect value, keeps Python's escapes.
     #[test]
     fn a_quoted_value_ending_in_a_backslash_closes_at_its_quote() {
         let output = "[get_weather(city=\"dir C:\\\", unit=\"N/A\")]";
@@ -1415,11 +1379,8 @@ mod tests {
         );
     }
 
-    /// The single-quoted spelling reads a value between its quotes as the quoted dialect reads
-    /// one between double quotes, the quotes the other way round: a backslash is one of the
-    /// value's characters, a double quote after one included, and a single quote right after a
-    /// backslash is the model's own escaped quote unless the value's end follows it, read as the
-    /// quote alone. Each shape whole and at every cut.
+    /// The single-quoted spelling reads as the quoted dialect with the quotes swapped: a backslash
+    /// is a value character; a `'` right after one is the model's escape unless the value ends.
     #[test]
     fn a_single_quoted_value_reads_the_models_own_escaped_quote_as_the_quote_alone() {
         let declared = Declared::of(&[tool(
@@ -1454,13 +1415,8 @@ mod tests {
         }
     }
 
-    /// The quoted dialect's rule on every shape of backslash a value may hold, as the recorded
-    /// benchmark sets write them: a double-quoted value is the template's bytes as they stand, so
-    /// a backslash inside it is one of the value's characters, however many stand before the
-    /// closing quote and whatever follows one, and the next `"` ends the value, save that a `"`
-    /// right after a backslash is the model's own escaped quote unless the value's end follows
-    /// it, and reads as the quote alone, that backslash its escape. Each shape whole, at every
-    /// cut, in the turn's list and in a list held after content.
+    /// The quoted dialect on every backslash shape the benchmark sets write: the next `"` ends the
+    /// value, save a `"` after a backslash that the value's end does not follow.
     #[test]
     fn a_quoted_values_backslashes_are_its_characters_wherever_they_stand() {
         let declared = Declared::of(&[tool(
@@ -1631,11 +1587,10 @@ mod tests {
             (r#"command="5\" s"#, r#"{"command": "5\" s"#),
             (r#"command="a\"\"#, r#"{"command": "a\""#),
             (r#"tags="['a\\"b', 'c']"#, r#"{"tags": "#),
-            // The stream's end behind a quote that closed the string with more of the value
-            // after it, whatever is open there: that quote was one of the value's characters,
-            // so the value is still open and the fragment holds the text behind its opening
-            // quote, not that quote, and a last backslash too, which no quote of the template
-            // is open to leave in doubt.
+            // The stream's end behind a quote that closed the string with more of the value after
+            // it, whatever is open there: that quote was one of the value's characters, so the
+            // value is still open and the fragment holds the text behind its opening quote, and a
+            // last backslash too (no template quote is open to leave it in doubt).
             (r#"command="say "hi"#, r#"{"command": "say \"hi"#),
             (r#"command="x\"y" \"#, r#"{"command": "x\"y\" \\"#),
             (r#"command="x\"y" 'q' z"#, r#"{"command": "x\"y\" 'q' z"#),
@@ -1835,15 +1790,8 @@ mod tests {
         assert_eq!(said(&events), [""]);
     }
 
-    /// A call the end of the stream cut inside a member, after a key or between members, under
-    /// the three dialects: the member leaves as the call's own fragment, its key and the JSON the
-    /// assembler would have written for the value as far as that is known (an open string as an
-    /// open JSON string, decoded as the dialect reads it; a value whole before its separator
-    /// written whole; a number's digits, a word or a container still open as written; a key and
-    /// no byte of its value as the key alone), a key or a separator cut short leaves as wrapping,
-    /// nothing of the call reaches a chat client as content, and the one `Malformed` event of no
-    /// bytes still says that the arguments are no whole value before the call's end; whole and
-    /// one character at a time.
+    /// A call cut by the stream's end inside a member, under the three dialects: the member is the
+    /// fragment, a cut key or separator is wrapping, a no-byte `Malformed` ends it.
     #[test]
     fn a_member_the_stream_end_cuts_leaves_as_the_calls_own_fragment_and_nothing_as_content() {
         let cases: [(Dialect, &str, &str, &[&str]); 31] = [
@@ -2122,12 +2070,8 @@ mod tests {
         );
     }
 
-    /// A parameter whose value is missing before the comma or the close is a member Python
-    /// refuses and the templates never write: its bytes, the separator before it, the key and
-    /// the `=` with the whitespace around them, come back under the one reason, nothing is
-    /// written for it, and the object
-    /// closes whole without it, whole and by the character alike; no empty string stands for the
-    /// value the model did not write.
+    /// A parameter with no value before the comma or the close is a member Python refuses: its
+    /// bytes come back under one reason, and the object closes whole without it.
     #[test]
     fn a_parameter_without_a_value_is_reported_and_skipped_and_the_object_closes_whole() {
         let cases: &[(&str, &str, &[&str])] = &[
