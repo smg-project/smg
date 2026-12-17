@@ -233,6 +233,7 @@ async fn rank_width_stale_generation_floors_the_outgoing_union() {
     let mut poll = poll_response(&[(0, 0), (1, 0)], 2, true);
     poll.loads[1].num_running_reqs = 1;
     monitor.lay_polled(
+        monitor.interval(),
         file,
         &mut poll,
         None,
@@ -755,6 +756,7 @@ async fn rank_width_retains_the_replaced_rows_floor_across_versions() {
         let mut stale_poll = poll_response(&[(1, 1000)], 1, false);
         let t_stale = t0 + Duration::from_secs(1);
         let _ = monitor.lay_polled(
+            monitor.interval(),
             file,
             &mut stale_poll,
             None,
@@ -1941,25 +1943,29 @@ async fn rank_width_a_retired_id_cannot_suppress_remap_recovery() {
 
 #[tokio::test]
 async fn rank_width_a_retired_first_receipt_cannot_replace_a_busy_poll() {
-    let (registry, monitor) = build_monitor();
-    let w = overload_worker("http://first-retired:9000");
-    registry.register(Arc::clone(&w)).unwrap();
-    let t = Instant::now();
-    let at = |ms| t + Duration::from_millis(ms);
-    polled_at(
-        &monitor,
-        &w,
-        t,
-        poll_with_slots(&[(0, 1000), (1, 1000)], 3, 4),
-    );
-    let mut one = poll_with_slots(&[(0, 1000)], 1, 4);
-    polled_at(&monitor, &w, at(1000), one.clone());
-    let mut old = rank_push(1, 4).with_requests(1, 8);
-    old.age = Duration::from_millis(1500);
-    monitor.apply_pushed_load(&w, 0, &old, at(2010));
-    one.loads[0].num_waiting_reqs = 8;
-    polled_between(&monitor, &w, (at(2000), at(2060)), one);
-    assert!(w.is_overloaded());
+    for age in [4, 500] {
+        let (registry, monitor) = build_monitor();
+        let w = overload_worker("http://first-retired:9000");
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        polled_at(
+            &monitor,
+            &w,
+            t,
+            poll_with_slots(&[(0, 1000), (1, 1000)], 3, 4),
+        );
+        let mut one = poll_with_slots(&[(0, 1000)], 1, 4);
+        polled_between(&monitor, &w, (at(1000), at(1012)), one.clone());
+        // Even a sample just inside the next RPC's transport margin
+        // predates the join reply and cannot supply the poll's pressure.
+        let mut old = rank_push(1, 4).with_requests(1, 0);
+        old.age = Duration::from_millis(age);
+        monitor.apply_pushed_load(&w, 0, &old, at(1013));
+        one.loads[0].num_waiting_reqs = 8;
+        polled_between(&monitor, &w, (at(1001), at(1060)), one);
+        assert!(w.is_overloaded());
+    }
 }
 
 #[tokio::test]

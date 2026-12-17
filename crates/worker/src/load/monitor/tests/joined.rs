@@ -154,7 +154,12 @@ async fn a_start_ends_the_predecessors_engine_series_before_eviction() {
                 polled(&monitor, &old, answer_of(5, 7));
                 if failed {
                     let at = time::Instant::now().into_std();
-                    let failure = PollAnswer::new(at, None, vec![(Arc::clone(&old), None)]);
+                    let failure = PollAnswer::new(
+                        at,
+                        Duration::from_secs(5),
+                        None,
+                        vec![(Arc::clone(&old), None)],
+                    );
                     let run = monitor.polls.lock().run;
                     monitor.publish_polled(run, "m", std::slice::from_ref(&old), vec![failure]);
                 }
@@ -194,7 +199,7 @@ fn open_poll(
     }
     let engine = members.iter().cloned().zip(answers).collect();
     let version = monitor.classic.as_ref().and_then(|sink| sink.version());
-    let completed = PollAnswer::new(asked, version, engine);
+    let completed = PollAnswer::new(asked, monitor.interval(), version, engine);
     open.answers.push(Box::pin(async move { completed }));
     open
 }
@@ -279,7 +284,12 @@ async fn a_short_poll_keeps_newer_pushes_even_when_no_polled_rank_fits() {
             let dropped = value_bounds::bound_ranks(&mut answer.loads, None, true);
             answer.dp_rank_count = 65 - i32::try_from(dropped).expect("one rank at most");
             assert_eq!(answer.loads.is_empty(), !listed);
-            let poll = PollAnswer::new(earlier, None, vec![(Arc::clone(&worker), Some(answer))]);
+            let poll = PollAnswer::new(
+                earlier,
+                Duration::from_secs(5),
+                None,
+                vec![(Arc::clone(&worker), Some(answer))],
+            );
             let record = PushedRecord::requests(7, 8);
             monitor.apply_pushed_load(&worker, 0, &record, now);
             let edges = registry.overload_edges();
@@ -663,8 +673,14 @@ fn deliver_both(
     reversed: bool,
 ) {
     let now = time::Instant::now().into_std();
-    let [first, second] =
-        answers.map(|load| PollAnswer::new(now, None, vec![(Arc::clone(worker), load)]));
+    let [first, second] = answers.map(|load| {
+        PollAnswer::new(
+            now,
+            Duration::from_secs(5),
+            None,
+            vec![(Arc::clone(worker), load)],
+        )
+    });
     let mut polls = [("a", first), ("b", second)];
     if reversed {
         polls.reverse();
@@ -727,7 +743,12 @@ async fn a_failure_retires_an_earlier_push_even_before_its_flush() {
         if flushed {
             monitor.flush_pushed();
         }
-        let failed = PollAnswer::new(at, None, vec![(Arc::clone(&worker), None)]);
+        let failed = PollAnswer::new(
+            at,
+            Duration::from_secs(5),
+            None,
+            vec![(Arc::clone(&worker), None)],
+        );
         let run = monitor.polls.lock().run;
         assert!(monitor.publish_polled(run, "m", std::slice::from_ref(&worker), vec![failed]));
         let snapshot = monitor.load_snapshot();
@@ -750,7 +771,14 @@ async fn a_buffered_failure_cannot_retire_a_push_received_after_it() {
             let (registry, monitor) = build_monitor();
             let worker = serving_two_models();
             registry.register(Arc::clone(&worker)).expect("registered");
-            let poll = |load| PollAnswer::new(at, None, vec![(Arc::clone(&worker), load)]);
+            let poll = |load| {
+                PollAnswer::new(
+                    at,
+                    Duration::from_secs(5),
+                    None,
+                    vec![(Arc::clone(&worker), load)],
+                )
+            };
             let mut polls = [("a", poll(Some(answer_of(0, 2)))), ("b", poll(None))];
             if reversed {
                 polls.reverse();
@@ -854,7 +882,14 @@ async fn a_turn_out_of_ready_and_back_keeps_the_order_of_the_answers() {
             let worker = serving_two_models();
             let id = registry.register(Arc::clone(&worker)).expect("registered");
             let now = time::Instant::now().into_std();
-            let poll = |load| PollAnswer::new(now, None, vec![(Arc::clone(&worker), load)]);
+            let poll = |load| {
+                PollAnswer::new(
+                    now,
+                    Duration::from_secs(5),
+                    None,
+                    vec![(Arc::clone(&worker), load)],
+                )
+            };
             let (older, newer) = (poll(older), poll(Some(answer_of(0, 7))));
             let run = monitor.polls.lock().run;
             let members = std::slice::from_ref(&worker);
@@ -1044,7 +1079,12 @@ async fn a_restart_from_a_trim_leaves_no_rank_load_of_the_run_it_ended() {
     let mut answer = answer_of(0, 2);
     answer.loads[0].max_total_num_tokens = 100;
     let now = time::Instant::now().into_std();
-    let poll = PollAnswer::new(now, None, vec![(Arc::clone(&worker), Some(answer))]);
+    let poll = PollAnswer::new(
+        now,
+        Duration::from_secs(5),
+        None,
+        vec![(Arc::clone(&worker), Some(answer))],
+    );
     let run = monitor.polls.lock().run;
     assert!(monitor.publish_polled(run, "m", std::slice::from_ref(&worker), vec![poll]));
     assert!(consumer.0.lock().is_none(), "the trim restarted nothing");
@@ -1168,6 +1208,7 @@ async fn rank_width_copied_pressure_only_revotes_for_a_new_veto() {
         let t = Instant::now();
         let at = |ms| t + Duration::from_millis(ms);
         monitor.merge_poll(
+            monitor.interval(),
             &mut monitor.pushed_reports.lock(),
             &mut [(
                 Arc::clone(&w),
@@ -1189,6 +1230,7 @@ async fn rank_width_copied_pressure_only_revotes_for_a_new_veto() {
         full.loads[0].num_waiting_reqs = 8;
         let mut engine = [(Arc::clone(&w), Some(full))];
         monitor.merge_poll(
+            monitor.interval(),
             &mut monitor.pushed_reports.lock(),
             &mut engine,
             (at(1000), at(1005)),

@@ -4041,7 +4041,12 @@ fn polled(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>, answer: WorkerLoadR
         run,
         worker.model_id(),
         members,
-        vec![PollAnswer::new(Instant::now(), None, engine)]
+        vec![PollAnswer::new(
+            Instant::now(),
+            Duration::from_secs(5),
+            None,
+            engine
+        )]
     ));
 }
 
@@ -4860,7 +4865,7 @@ fn polled_between(
         members,
         vec![PollAnswer {
             received,
-            ..PollAnswer::new(asked, None, engine)
+            ..PollAnswer::new(asked, monitor.interval(), None, engine)
         }]
     ));
 }
@@ -4936,6 +4941,7 @@ fn versioned_poll(
 ) -> WorkerLoadResponse {
     let mut engine = [(Arc::clone(w), Some(answer))];
     monitor.merge_poll(
+        monitor.interval(),
         &mut monitor.pushed_reports.lock(),
         &mut engine,
         (asked, asked + Duration::from_millis(60)),

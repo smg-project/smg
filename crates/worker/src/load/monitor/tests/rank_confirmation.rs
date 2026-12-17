@@ -1420,7 +1420,13 @@ async fn rank_width_a_complete_legacy_listing_ends_required_fallback() {
     assert!(published_report(&monitor, w.url()).lists_every_rank());
     push_both(2200);
     assert_eq!(mode(2300), PollMode::Fallback);
-    polled_at(&monitor, &w, at(2300), legacy);
+    let mut cold = legacy.clone();
+    cold.loads[1].is_placeholder = true;
+    monitor.apply_pushed_load(&w, 1, &pushed(1), at(2330));
+    polled_between(&monitor, &w, (at(2300), at(2340)), cold);
+    push_both(2400);
+    assert_eq!(mode(2410), PollMode::Fallback);
+    polled_at(&monitor, &w, at(2450), legacy);
     let report = published_report(&monitor, w.url());
     assert!(report.lists_every_rank());
     assert_eq!(report.verified_dp_rank_count(), None);
@@ -1972,26 +1978,33 @@ async fn rank_width_a_group_cannot_defer_after_its_receipts_expire() {
 
 #[tokio::test(start_paused = true)]
 async fn rank_width_a_flushed_peer_can_complete_a_pending_window() {
-    let (monitor, w) = rank_monitor("grpc://early-flush:9000");
-    let t = Instant::now();
-    let at = |ms| t + Duration::from_millis(ms);
-    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
-    let partial = poll_response(&[(0, 0)], 2, true);
-    let mut initial = pushed(1);
-    initial.snapshot.max_running_requests = 0;
-    monitor.apply_pushed_load(&w, 0, &initial, at(1030));
-    polled_between(&monitor, &w, (at(1000), at(1040)), partial.clone());
-    let mut live = pushed(1);
-    live.snapshot.max_running_requests = 4;
-    monitor.apply_pushed_load(&w, 1, &live, at(1900));
-    monitor.flush_pushed();
-    monitor.apply_pushed_load(&w, 0, &live, at(1995));
-    assert_eq!(
-        monitor.poll_mode_for(&w, at(2000), Duration::from_secs(1)),
-        PollMode::Fallback
-    );
-    polled_between(&monitor, &w, (at(2000), at(2005)), partial);
-    assert_eq!(w.max_running_requests(), Some(8));
+    for width in [2, 1] {
+        let (monitor, w) = rank_monitor("grpc://early-flush:9000");
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+        let partial = poll_response(&[(0, 0)], 2, true);
+        let mut initial = pushed(1);
+        initial.snapshot.max_running_requests = 0;
+        monitor.apply_pushed_load(&w, 0, &initial, at(1030));
+        polled_between(&monitor, &w, (at(1000), at(1040)), partial.clone());
+        let mut live = pushed(1);
+        live.snapshot.max_running_requests = 4;
+        monitor.apply_pushed_load(&w, 1, &live, at(1900));
+        monitor.flush_pushed();
+        monitor.apply_pushed_load(&w, 0, &live, at(1995));
+        assert_eq!(
+            monitor.poll_mode_for(&w, at(2000), Duration::from_secs(1)),
+            PollMode::Fallback
+        );
+        polled_between(
+            &monitor,
+            &w,
+            (at(2000), at(2005)),
+            poll_response(&[(0, 0)], width, true),
+        );
+        assert_eq!(w.max_running_requests(), Some(8));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2024,4 +2037,31 @@ async fn rank_width_a_rejected_batch_cannot_shorten_the_next_progress_check() {
         poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
     );
     assert_eq!(mode(4200), PollMode::Fallback);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_an_expired_peer_cannot_supply_a_queued_limit() {
+    let (monitor, w) = rank_monitor("grpc://group-interval:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8),
+    );
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 1, &live, at(1900));
+    monitor.flush_pushed();
+    let before = w.max_running_requests();
+    monitor.apply_pushed_load(&w, 0, &live, at(3995));
+    let run = monitor.polls.lock().run;
+    let engine = vec![(Arc::clone(&w), Some(poll_response(&[(0, 0)], 2, true)))];
+    let answer = PollAnswer {
+        received: at(4005),
+        ..PollAnswer::new(at(4000), Duration::from_secs(1), None, engine)
+    };
+    assert!(monitor.publish_polled(run, w.model_id(), std::slice::from_ref(&w), vec![answer]));
+    assert_eq!(w.max_running_requests(), before);
 }

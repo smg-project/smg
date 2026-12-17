@@ -697,13 +697,17 @@ impl WidthAnchor {
         }
     }
 
+    /// The newest change that invalidated earlier readings of this rank.
+    fn cutoff(&self, rank: i32) -> Option<Instant> {
+        self.retired_before.max(
+            self.rank_cutoffs
+                .as_ref()
+                .and_then(|dates| *dates.get(rank as usize)?),
+        )
+    }
+
     fn retired(&self, rank: i32, at: Instant) -> bool {
-        self.retired_before.is_some_and(|r| at < r)
-            || self.rank_cutoffs.as_ref().is_some_and(|dates| {
-                dates
-                    .get(rank as usize)
-                    .is_some_and(|start| start.is_some_and(|t| at < t))
-            })
+        self.cutoff(rank).is_some_and(|start| at < start)
     }
 
     /// A poll started before a membership change cannot attest the new set.
@@ -1183,7 +1187,12 @@ impl PushedFile {
 
     /// Let agreeing pushes clear the freshness cutoff while the oldest
     /// sample advances. Share the decision across groups in the same beat.
-    fn defer_confirmation(&mut self, now: Instant, interval: Duration) -> bool {
+    fn defer_confirmation(
+        &mut self,
+        now: Instant,
+        interval: Duration,
+        version: Option<(u64, u64)>,
+    ) -> bool {
         let Some((asked, received)) = self.width.floor_at else {
             return false;
         };
@@ -1191,6 +1200,9 @@ impl PushedFile {
         let mut oldest = now;
         let mut latest_receipt = asked;
         for s in &self.samples {
+            if !s.belongs_to(version) {
+                return false;
+            }
             // A late batch can still be catching up to a polled row.
             // Only use it to measure progress, never to replace that row.
             let timing = s.delayed.or_else(|| {
@@ -1517,6 +1529,9 @@ struct RankSample {
     unpublished: bool,
     used: Option<CountTime>,
     total: Option<CountTime>,
+    /// Oldest boundary a delayed count must clear, even if the
+    /// current reading carries no corresponding measurement.
+    count_floor: Option<Instant>,
     verdict_excluded: bool,
     /// A retired or out-of-order push left the live reading intact.
     /// Keep unpinned capacity partial until a fresh push or poll confirms it.
@@ -1543,6 +1558,9 @@ impl RankSample {
         fields: LoadTelemetry,
         at: Instant,
     ) {
+        if row.is_placeholder || self.count_floor.is_some_and(|floor| at <= floor) {
+            return;
+        }
         // A poll can carry pushed pressure without accepting its
         // capacity. Count corrections follow that pressure's clock.
         let Some(current) = self
@@ -1662,6 +1680,7 @@ impl RankSample {
             unpublished: false,
             used: measured,
             total: measured,
+            count_floor: self.count_floor,
             verdict_excluded: false,
             rejected: false,
             timing_floor: self.timing_floor,
@@ -1696,9 +1715,16 @@ impl RankSample {
         entry.kept_used_tokens_age_ms = age_at(&mut self.used, used, at);
         entry.kept_total_tokens_age_ms = age_at(&mut self.total, total, at);
         if entry.is_placeholder {
-            // A cold record has no measured counters to transfer.
+            // Handshake capacity is real. The cold usage zero is not
+            // a measurement, and pre-restart counts must stay out.
+            self.count_floor = self.count_floor.max(Some(at));
             self.used = None;
-            self.total = None;
+            entry.kept.insert(LoadTelemetry::USED_TOKENS);
+            entry.kept_used_tokens_age_ms = None;
+            if total || entry.max_total_num_tokens <= 0 {
+                self.total = None;
+                entry.kept_total_tokens_age_ms = None;
+            }
         }
     }
 }
@@ -2406,7 +2432,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         || file.outside_polled_set()
                         || file.exceeds_conflict_width(observed.max(rows))
                         || file.invalidated_ranks(file.samples.len()) != 0)))
-                && !file.defer_confirmation(now, interval))
+                && !file.defer_confirmation(now, interval, classic.version()))
         {
             // Silence or contradictory evidence ends a deferral even
             // if the next RPC fails. Preserve the sample baseline.
@@ -2554,8 +2580,15 @@ impl<G: Generation> WorkerMonitor<G> {
             .filter(|file| worker.as_ref().is_none_or(|w| file.pushed_by(w)));
         match (file, &worker) {
             (Some(file), _) => {
-                self.lay_polled(file, &mut load, None, (polled_at, polled_at), None)
-                    .pushed
+                self.lay_polled(
+                    self.interval(),
+                    file,
+                    &mut load,
+                    None,
+                    (polled_at, polled_at),
+                    None,
+                )
+                .pushed
             }
             (None, Some(worker)) => {
                 self.note_polled_width(worker, &mut load, (polled_at, polled_at));
@@ -2572,6 +2605,7 @@ impl<G: Generation> WorkerMonitor<G> {
     /// confirmed membership change.
     fn lay_polled(
         &self,
+        interval: Duration,
         file: &mut PushedFile,
         load: &mut WorkerLoadResponse,
         host: Option<&HostRanks>,
@@ -2742,11 +2776,15 @@ impl<G: Generation> WorkerMonitor<G> {
         // a live peer. Without profiling it cannot establish a shrink.
         let unprofiled_omission =
             omitted != 0 && !load.has_absolute_token_data() && !can_remap && !width.retraction;
-        let interval = group_interval(std::slice::from_ref(&file.pusher), self.default_interval);
         // A partial poll can name the new total before its membership
         // is verified. Keep the floor checks on the outgoing report.
-        let matches_listing = width.mask != 0 && poll_target == file.samples.len();
+        let queued_width = file.samples.len();
+        let matches_listing = poll_target == queued_width
+            || (unprofiled_omission
+                && anchor.coverage.floor() == queued_width
+                && anchor.coverage.observed & !rank_mask(&file.report) == 0);
         let queued_window = (partial || unprofiled_omission)
+            && width.mask != 0
             && !stale
             && file.queued
             && (file.report.lists_every_rank() || matches_listing)
@@ -2874,6 +2912,9 @@ impl<G: Generation> WorkerMonitor<G> {
                     }
                     if keep_pressure {
                         next.push_clear_counted = sample.push_clear_counted;
+                        next.count_floor = next
+                            .count_floor
+                            .max(pressure_cutoff.checked_sub(PUSHED_ONE_WAY_MARGIN));
                         // The pressure and the two token counts can come
                         // from different records. Check each sample against
                         // the same cutoff before copying it across a swap.
@@ -2951,9 +2992,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     excluded |= !sample.verdict_excluded;
                     sample.verdict_excluded = true;
                 }
-                if !newer
-                    && (leaving || (!sample.unpublished && !(queued_window && matches_listing)))
-                {
+                if !newer && (leaving || (!sample.unpublished && !queued_window)) {
                     return !leaving;
                 }
             }
@@ -3007,6 +3046,17 @@ impl<G: Generation> WorkerMonitor<G> {
             } else {
                 file.width.date_ranks(dropped_floors, asked);
             }
+        }
+        if queued_window
+            && unprofiled_omission
+            && load.loads.len() == queued_width
+            && queued_width > poll_target
+            && matches_listing
+        {
+            // The partial reply consumed all the pending slots. Publish
+            // their count without treating it as a verified membership.
+            load.dp_rank_count = i32::try_from(queued_width).unwrap_or(i32::MAX);
+            load.dp_rank_count_unverified = true;
         }
         let same_members = load.loads.len() == listed;
         let ranks = if same_members {
@@ -3066,7 +3116,10 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut retired_voter = false;
         for (row, sample) in file.report.loads.iter().zip(&mut file.samples) {
             if sample.pushed_sample_at.is_some_and(|at| {
-                file.width.retired(row.dp_rank, at) && !anchor.retired(row.dp_rank, at)
+                // The transport allowance can leave pressure live after
+                // capacity expires. Only a newer cutoff can retire it.
+                file.width.cutoff(row.dp_rank) > anchor.cutoff(row.dp_rank)
+                    && file.width.retired(row.dp_rank, at)
             }) {
                 retired_voter |= sample.counts_for_verdict(version);
                 sample.verdict_excluded = true;
@@ -3228,8 +3281,14 @@ impl<G: Generation> WorkerMonitor<G> {
                 true
             });
             let times = (answer.asked, answer.received);
-            let capacity =
-                self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
+            let capacity = self.merge_poll(
+                answer.interval,
+                &mut reports,
+                &mut engine,
+                times,
+                answer.version,
+                &failures,
+            );
             for ((worker, response), carries_capacity) in engine.into_iter().zip(capacity) {
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
@@ -3303,7 +3362,14 @@ impl<G: Generation> WorkerMonitor<G> {
         self.tell_failure(engine, polled_at);
         let times = (polled_at, Instant::now());
         let mut reports = self.pushed_reports.lock();
-        self.merge_poll(&mut reports, engine, times, version, &FxHashMap::default())
+        self.merge_poll(
+            self.interval(),
+            &mut reports,
+            engine,
+            times,
+            version,
+            &FxHashMap::default(),
+        )
     }
 
     // A host can reenter here. The gateway applies failures under the reports lock.
@@ -3323,6 +3389,7 @@ impl<G: Generation> WorkerMonitor<G> {
 
     fn merge_poll(
         &self,
+        interval: Duration,
         reports: &mut FxHashMap<String, PushedFile>,
         engine: &mut [MemberAnswer],
         (asked, received): (Instant, Instant),
@@ -3376,11 +3443,13 @@ impl<G: Generation> WorkerMonitor<G> {
                 capacity.push(ranks && load.has_absolute_token_data());
                 load.sampled_at = Some(received);
                 if ranks {
-                    let listed_all = load.lists_every_rank();
+                    let listed_all =
+                        load.lists_every_rank() && !load.loads.iter().any(|row| row.is_placeholder);
                     let polled_rows = load.loads.len();
                     match file.as_deref_mut() {
                         Some(file) => {
                             merged = self.lay_polled(
+                                interval,
                                 file,
                                 load,
                                 host.as_ref(),
@@ -5227,6 +5296,8 @@ async fn group_monitor_loop<G: Generation>(
 
 struct PollAnswer {
     asked: Instant,
+    /// A worker can belong to groups with different polling cadences.
+    interval: Duration,
     received: Instant,
     version: Option<(u64, u64)>,
     engine: EngineAnswer,
@@ -5236,9 +5307,15 @@ struct PollAnswer {
 static NEXT_POLL_COMPLETION: AtomicU64 = AtomicU64::new(1);
 
 impl PollAnswer {
-    fn new(asked: Instant, version: Option<(u64, u64)>, engine: EngineAnswer) -> Self {
+    fn new(
+        asked: Instant,
+        interval: Duration,
+        version: Option<(u64, u64)>,
+        engine: EngineAnswer,
+    ) -> Self {
         Self {
             asked,
+            interval,
             received: tokio::time::Instant::now().into_std(),
             version,
             engine,
@@ -5445,7 +5522,7 @@ impl OpenFetches {
                     &counts,
                 )
                 .await;
-                PollAnswer::new(now, version, answer)
+                PollAnswer::new(now, interval, version, answer)
             }));
         }
     }
