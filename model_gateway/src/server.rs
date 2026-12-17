@@ -117,7 +117,11 @@ use crate::{
         runtime_metrics,
     },
     routers::{
-        common::{placement, realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
+        common::{
+            placement, realtime::ws::RealtimeQueryParams,
+            responses_compat::reject_unsupported_responses_effort,
+            worker_selection::WorkerSelector,
+        },
         error as route_error,
         gateway::Gateway,
         grpc::common::responses::spawn_unstored_sweeper,
@@ -389,6 +393,12 @@ fn v1_responses(
                     .await
                 {
                     return unavailable;
+                }
+                let canonical = state.context.worker_registry.resolve_model_alias(&model);
+                let resolved = canonical.as_deref().unwrap_or(&model);
+                if let Some(response) = reject_unsupported_responses_effort(resolved, &model, &body)
+                {
+                    return response;
                 }
                 responses_ws::prewarm_response(body)
             });

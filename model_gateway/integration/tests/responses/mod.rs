@@ -7,6 +7,7 @@ mod gpt_oss_prompt_test;
 mod grpc_responses_stream_contract_test;
 mod history_tenant_scope_test;
 mod mcp_test;
+mod model_binding_changed_test;
 mod output_item_ids_test;
 mod responses_history_test;
 mod stored_response_persist_test;

@@ -2926,7 +2926,7 @@ async fn route_responses_handles_live_deepseek_alias_vs_inactive_zai_slot_for_ul
 
     let slot = "grpc-live-ds-slot-test/slot";
     let ds = "grpc-live-ds-slot-test/deepseek-v4-pro";
-    ProviderProfile::register_model_aliases([("zai-org/GLM-5.3", slot), (slot, ds)]);
+    ProviderProfile::register_model_aliases([("grpc-live-ds-slot-test/glm-5.3", slot), (slot, ds)]);
 
     // Configuration A: only the DeepSeek worker is registered (serving `slot` as
     // an alias) -> `ultra` must succeed.
@@ -3030,7 +3030,7 @@ async fn route_responses_rejects_stale_provider_after_worker_alias_swap() {
     let stream_resp = responses_ctx
         .pipeline
         .execute_chat_with_provider(
-            chat_req,
+            Arc::clone(&chat_req),
             None,
             swapped_name.to_string(),
             responses_ctx.components.clone(),
@@ -3042,6 +3042,39 @@ async fn route_responses_rejects_stale_provider_after_worker_alias_swap() {
         )
         .await;
     assert_eq!(stream_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // First-turn streaming startup path: hands the 503 `model_binding_changed`
+    // response to the startup barrier and returns the placeholder error.
+    use axum::body::to_bytes;
+
+    use crate::routers::grpc::common::responses::stream_startup_channel;
+    let (startup_tx, startup_rx) = stream_startup_channel();
+    let placeholder_resp = responses_ctx
+        .pipeline
+        .execute_chat_with_provider(
+            chat_req,
+            None,
+            swapped_name.to_string(),
+            responses_ctx.components.clone(),
+            None,
+            None,
+            None,
+            Some(startup_tx),
+            Some(ProviderProfile::Minimax),
+        )
+        .await;
+    assert_eq!(placeholder_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let Err(startup_err) = startup_rx
+        .await
+        .expect("startup channel receives binding error")
+    else {
+        panic!("changed canonical binding must fail startup");
+    };
+    assert_eq!(startup_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let startup_body = to_bytes(startup_err.into_body(), 1 << 20).await.unwrap();
+    let startup_json: serde_json::Value = serde_json::from_slice(&startup_body).unwrap();
+    assert_eq!(startup_json["error"]["code"], "model_binding_changed");
+
     assert!(
         seen.lock().expect("seen").is_none(),
         "stale provider after worker swap must never dispatch to the new engine"

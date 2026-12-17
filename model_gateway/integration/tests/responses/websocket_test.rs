@@ -340,3 +340,109 @@ async fn prewarm_discovers_openai_models_before_the_first_generation() {
         }
     }
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synthetic CPU fixture: failed startup or protocol assertions must fail the test"
+)]
+#[tokio::test]
+async fn responses_websocket_prewarm_rejects_ultra_for_preserved_zai_slot() {
+    use openai_protocol::profile::ProviderProfile;
+    use smg_test_harness::test_app::create_test_app_context_with_config;
+
+    let slot = "ws-prewarm-ultra-test/slot";
+    let ds = "ws-prewarm-ultra-test/deepseek-v4-pro";
+    ProviderProfile::register_model_aliases([("ws-prewarm-ultra-test/glm-5.3", slot), (slot, ds)]);
+
+    let mut config = RouterConfig::builder()
+        .openai_mode(vec![])
+        .build_unchecked();
+    config.api_key = Some("fixture-key".into());
+    config.enable_responses_websocket = true;
+    config.health_check.disable_health_check = true;
+    let context = create_test_app_context_with_config(&config).await;
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("https://external-prewarm-zai.example")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new(slot))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .unwrap();
+    let router = RouterFactory::create_router(&context).await.unwrap();
+    let app = create_test_app_with_context(router.into(), context);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let _servers = Servers(vec![server.abort_handle()]);
+
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", "Bearer fixture-key".parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+
+    // Deferred body validation lets `slot` + `ultra` past ValidatedJson; the
+    // WebSocket prewarm path must reject it using the preserved Z.ai contract.
+    socket
+        .send(Message::Text(
+            json!({
+                "type": "response.create",
+                "generate": false,
+                "model": slot,
+                "input": "fixture",
+                "reasoning": { "effort": "ultra" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let refusal = timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let refusal: Value = serde_json::from_str(&refusal).unwrap();
+    assert_eq!(refusal["status"], 400, "{refusal}");
+    assert_eq!(refusal["error"]["code"], "reasoning_effort_not_allowed");
+    assert_eq!(refusal["error"]["param"], "reasoning.effort");
+
+    // Allowed effort still completes prewarm cleanly.
+    socket
+        .send(Message::Text(
+            json!({
+                "type": "response.create",
+                "generate": false,
+                "model": slot,
+                "input": "fixture",
+                "reasoning": { "effort": "high" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let completed = timeout(Duration::from_secs(3), async {
+        loop {
+            let event = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let value: Value = serde_json::from_str(&event).unwrap();
+            if value["type"] != "response.created" {
+                break value;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(completed["type"], "response.completed", "{completed}");
+    assert_eq!(completed["response"]["usage"]["total_tokens"], 0);
+}

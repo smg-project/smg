@@ -87,6 +87,7 @@ use crate::{
                 },
                 stages::{iteration_charge, RateLimitCell},
             },
+            pipeline::ModelBindingChanged,
             proto_wrapper::ClientGone,
             utils,
         },
@@ -969,6 +970,15 @@ async fn execute_tool_loop_streaming_internal(
             reservation.close_unsettled().await;
             if startup_pending {
                 return Ok(());
+            }
+            if response.extensions().get::<ModelBindingChanged>().is_some() {
+                break Turns::Failed(json!({
+                    "code": "model_binding_changed",
+                    "message": format!(
+                        "Model '{}' binding changed during request execution",
+                        params.model_id
+                    ),
+                }));
             }
             return Err(format!(
                 "Pipeline execution failed with status {}",

@@ -27,6 +27,7 @@ use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 use super::{
     common::{
         placement::{CountAtSend, Placed},
+        responses_compat::reject_unsupported_responses_effort,
         worker_selection::WorkerSelector,
     },
     grpc::utils::{error_reason_for_response, error_type_for_response, route_to_endpoint},
@@ -441,6 +442,20 @@ impl RouterTrait for ExternalRouterAdapter {
         body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return pool_unavailable(format!(
+                "External provider routers do not serve InferencePool {scope}"
+            ));
+        }
+        // Resolve the canonical id solely for provider-profile validation;
+        // external routers keep the caller's `model_id` and `body.model`
+        // intact (see `WorkerRegistry::resolve_model_alias`).
+        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        let resolved_model = canonical_model.as_deref().unwrap_or(model_id);
+        if let Some(response) = reject_unsupported_responses_effort(resolved_model, model_id, &body)
+        {
+            return response;
+        }
         self.route_reserved(tenant_meta, body, "/v1/responses", model_id, |body| {
             self.inner
                 .route_responses(headers, tenant_meta, body, model_id)

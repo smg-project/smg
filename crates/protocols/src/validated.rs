@@ -2540,19 +2540,22 @@ mod tests {
             (local_b, "zai-org/GLM-5.3"),
         ]);
 
+        // Names of this test's own: the alias table is process-wide, and a
+        // bare `zai-org/GLM-5.3` key would rebind the real model id for every
+        // test running beside this one. The `glm-5.3` segment reads as Z.ai.
         let live_ds_a = "validated-ultra-test/live-ds-order-a";
         ProviderProfile::register_model_aliases([
-            ("zai-org/GLM-5.3", live_ds_a),
+            ("validated-ultra-test/a/glm-5.3", live_ds_a),
             (live_ds_a, "validated-ultra-test/a/deepseek-v4-flash"),
         ]);
         let live_ds_b = "validated-ultra-test/live-ds-order-b";
         ProviderProfile::register_model_aliases([
             (live_ds_b, "validated-ultra-test/b/deepseek-v4-flash"),
-            ("zai-org/GLM-5.3", live_ds_b),
+            ("validated-ultra-test/b/glm-5.3", live_ds_b),
         ]);
         let both_refuse = "validated-ultra-test/both-refuse-slot";
         ProviderProfile::register_model_aliases([
-            ("zai-org/GLM-5.3", both_refuse),
+            ("validated-ultra-test/c/glm-5.3", both_refuse),
             (both_refuse, "gpt-5"),
         ]);
 

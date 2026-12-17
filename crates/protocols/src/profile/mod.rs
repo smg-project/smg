@@ -70,8 +70,8 @@ enum Registered {
 /// configured as an alias loses its `Contract` entry to that alias in
 /// `entries`; `canonical_contracts` keeps the contract for
 /// [`ProviderProfile::for_canonical_model`] and
-/// [`ProviderProfile::for_responses_validation`], which judge the canonical
-/// served model without letting an overlapping alias mask it.
+/// [`ProviderProfile::allows_responses_reasoning_effort_on_validation`], which
+/// judge the canonical served model without letting an overlapping alias mask it.
 #[derive(Default)]
 struct AliasRegistry {
     entries: HashMap<String, Registered>,
@@ -198,51 +198,32 @@ impl ProviderProfile {
     /// Whether `effort` is allowed for `model` during Responses body validation
     /// (before worker resolution).
     ///
-    /// Refuses at deserialization only when every profile `model` could resolve
-    /// to — its live alias/segment profile, any preserved canonical contract
-    /// for `model`, and for an alias any preserved canonical contract or live
-    /// entry of its served target — refuses `effort`. Conflicting overlapping
-    /// aliases are deferred to the router's authoritative worker-resolved
-    /// check so neither registration order nor worker topology triggers a
-    /// false 400 before routing.
-    pub fn allows_responses_reasoning_effort_on_validation(
+    /// Allowed when [`Self::for_resolved_model`] permits `effort` for `model`
+    /// itself (a worker serving that name directly) or for the served model its
+    /// configured alias names. Card-only aliases and conflicting overlapping
+    /// aliases are judged authoritatively by the router after worker-registry
+    /// resolution.
+    pub(crate) fn allows_responses_reasoning_effort_on_validation(
         model: &str,
         effort: ReasoningEffort,
     ) -> bool {
-        let reg = registry().read().unwrap_or_else(|e| e.into_inner());
-        let live = match reg.entries.get(model) {
-            Some(Registered::Alias { profile, .. } | Registered::Contract { profile, .. }) => {
-                *profile
-            }
-            None => Self::from_model_segments(model),
-        };
-        if live.allows_responses_reasoning_effort(effort) {
-            return true;
-        }
-        if reg
-            .canonical_contracts
+        let served = match registry()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
             .get(model)
-            .is_some_and(|p| p.allows_responses_reasoning_effort(effort))
         {
-            return true;
-        }
-        if let Some(Registered::Alias { served, .. }) = reg.entries.get(model) {
-            if reg
-                .canonical_contracts
-                .get(served.as_ref())
-                .is_some_and(|p| p.allows_responses_reasoning_effort(effort))
-            {
-                return true;
-            }
-            if let Some(Registered::Alias { profile, .. } | Registered::Contract { profile, .. }) =
-                reg.entries.get(served.as_ref())
-            {
-                if profile.allows_responses_reasoning_effort(effort) {
-                    return true;
-                }
-            }
-        }
-        false
+            Some(Registered::Alias { served, .. }) => Some(Arc::clone(served)),
+            _ => None,
+        };
+        // The canonical ids the configured aliases can resolve `model` to:
+        // `model` itself, when a worker serves that name, and the served model
+        // its alias names. Card aliases, which this table does not record, are
+        // judged by the router after resolution.
+        let allows = |canonical: &str| {
+            Self::for_resolved_model(canonical, model).allows_responses_reasoning_effort(effort)
+        };
+        allows(model) || served.as_deref().is_some_and(allows)
     }
 
     /// Provider profile for a canonical model id after worker-registry alias
@@ -1668,9 +1649,11 @@ mod tests {
         // Mirror image: preserved Z.ai contract shadowed by a live DeepSeek
         // alias (`glm-5.3=slot`, `slot=deepseek-v4-flash`) must allow ultra at
         // deserialization so a registered DeepSeek worker is not falsely 400'd.
+        // Namespaced alias keys avoid rebinding the shared `zai-org/GLM-5.3`
+        // model id in the process-wide alias table.
         let live_ds_slot = "resolved-model-test/live-ds-slot";
         ProviderProfile::register_model_aliases([
-            ("zai-org/GLM-5.3", live_ds_slot),
+            ("resolved-model-test/a/glm-5.3", live_ds_slot),
             (live_ds_slot, "resolved-model-test/deepseek-v4-flash"),
         ]);
         assert!(
@@ -1684,7 +1667,7 @@ mod tests {
         // body validation still rejects ultra up front.
         let both_refuse_slot = "resolved-model-test/both-refuse-slot";
         ProviderProfile::register_model_aliases([
-            ("zai-org/GLM-5.3", both_refuse_slot),
+            ("resolved-model-test/b/glm-5.3", both_refuse_slot),
             (both_refuse_slot, "gpt-5"),
         ]);
         assert!(
@@ -1693,6 +1676,29 @@ mod tests {
                 ReasoningEffort::Ultra
             ),
             "overlapping Z.ai and OpenAI aliases must still reject ultra at body validation"
+        );
+        // A DeepSeek name shadowed by a configured Z.ai alias must still pass
+        // body validation in case a real DeepSeek worker serves that name.
+        let shadow_ds = "resolved-model-test/shadow/deepseek-v4-pro";
+        ProviderProfile::register_model_aliases([(shadow_ds, "zai-org/GLM-5.3")]);
+        assert!(
+            ProviderProfile::allows_responses_reasoning_effort_on_validation(
+                shadow_ds,
+                ReasoningEffort::Ultra
+            ),
+            "DeepSeek model name shadowed by a Z.ai alias must pass body validation"
+        );
+        // Registration-order-independent deferral for chained aliases over an
+        // opaque slot (`slot2=zai-org/GLM-5.3`, `fast2=slot2`).
+        let slot2 = "resolved-model-test/slot2";
+        let fast2 = "resolved-model-test/fast2";
+        ProviderProfile::register_model_aliases([(slot2, "zai-org/GLM-5.3"), (fast2, slot2)]);
+        assert!(
+            ProviderProfile::allows_responses_reasoning_effort_on_validation(
+                fast2,
+                ReasoningEffort::Ultra
+            ),
+            "chained opaque alias targeting a slot must pass body validation regardless of order"
         );
 
         // A chained alias whose target is an opaque non-vendor model: the

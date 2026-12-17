@@ -250,6 +250,11 @@ enum RunOutcome {
 /// context reaches it in a box of its own.
 type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<RunOutcome, Response>> + Send + 'a>>;
 
+/// Marker attached to 503 responses produced when a worker-alias swap changes
+/// the canonical model binding between Responses turns.
+#[derive(Clone, Copy)]
+pub(crate) struct ModelBindingChanged;
+
 impl RequestPipeline {
     /// Build the pipeline for `endpoint` in the given disaggregation `mode`,
     /// mapping `mode` to the per-stage worker-selection, execution-plan, and
@@ -1110,10 +1115,12 @@ impl RequestPipeline {
     }
 
     fn binding_changed_response(expected_model: &str) -> Response {
-        error::service_unavailable(
+        let mut response = error::service_unavailable(
             "model_binding_changed",
             format!("Model '{expected_model}' binding changed during request execution"),
-        )
+        );
+        response.extensions_mut().insert(ModelBindingChanged);
+        response
     }
 
     #[expect(clippy::too_many_arguments)]

@@ -16,6 +16,7 @@ use crate::{
 #[derive(Debug, Default)]
 struct RecordingProvider {
     posted: Mutex<Option<Value>>,
+    responses_posted: Mutex<Option<(String, Value)>>,
 }
 
 #[async_trait]
@@ -37,6 +38,18 @@ impl ExternalRouter for RecordingProvider {
     ) -> Response {
         let posted = serde_json::to_value(&body).expect("a request serializes");
         *self.posted.lock().expect("the recorder") = Some(posted);
+        StatusCode::OK.into_response()
+    }
+
+    async fn route_responses(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        body: ResponsesRequest,
+        model_id: &str,
+    ) -> Response {
+        let posted = serde_json::to_value(&body).expect("a request serializes");
+        *self.responses_posted.lock().expect("the recorder") = Some((model_id.to_string(), posted));
         StatusCode::OK.into_response()
     }
 }
@@ -146,4 +159,106 @@ async fn external_router_fails_closed_when_inference_pool_scope_is_present() {
         extract_error_code_from_response(&health_resp),
         "inference_pool_unavailable"
     );
+}
+
+#[tokio::test]
+async fn external_router_rejects_ultra_for_preserved_zai_slot_and_preserves_external_model_id() {
+    use axum::body::to_bytes;
+    use openai_protocol::{model_card::ModelCard, profile::ProviderProfile};
+
+    let slot = "external-ultra-test/slot";
+    let ds = "external-ultra-test/deepseek-v4-pro";
+    let ds_alias = "external-ultra-test/ds-card-alias";
+    ProviderProfile::register_model_aliases([("external-ultra-test/glm-5.3", slot), (slot, ds)]);
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let zai_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://external-zai.example")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new(slot))
+            .build(),
+    );
+    registry
+        .register(zai_worker)
+        .expect("register zai slot worker");
+    let ds_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://external-ds.example")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new(ds).with_alias(ds_alias))
+            .build(),
+    );
+    registry
+        .register(ds_worker)
+        .expect("register ds external worker");
+
+    let provider = Arc::new(RecordingProvider::default());
+    let adapter = ExternalRouterAdapter {
+        spec: spec_for_provider(None).expect("the OpenAI-compatible spec"),
+        inner: provider.clone(),
+        rate_limit_manager: None,
+        worker_registry: registry,
+    };
+    let tenant_meta = RouteRequestMeta::new(TenantKey::from("test-tenant"));
+
+    // A registered external `slot` worker preserves the Z.ai contract and must
+    // refuse `ultra` even when `slot=deepseek-v4-pro` deferred body validation.
+    let ultra_slot: ResponsesRequest = serde_json::from_value(json!({
+        "model": slot,
+        "input": "hello",
+        "reasoning": { "effort": "ultra" }
+    }))
+    .expect("responses request");
+    let resp = adapter
+        .route_responses(None, &tenant_meta, ultra_slot, slot)
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body_bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let err: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(err["error"]["code"], "reasoning_effort_not_allowed");
+    assert_eq!(err["error"]["param"], "reasoning.effort");
+    assert!(
+        provider.responses_posted.lock().unwrap().is_none(),
+        "rejected ultra request must never reach external provider"
+    );
+
+    // Allowed effort on the external `slot` worker forwards without rewriting.
+    let high_slot: ResponsesRequest = serde_json::from_value(json!({
+        "model": slot,
+        "input": "hello",
+        "reasoning": { "effort": "high" }
+    }))
+    .expect("responses request");
+    let ok_slot = adapter
+        .route_responses(None, &tenant_meta, high_slot, slot)
+        .await;
+    assert_eq!(ok_slot.status(), StatusCode::OK);
+    let (forwarded_model, forwarded_body) = provider
+        .responses_posted
+        .lock()
+        .unwrap()
+        .take()
+        .expect("forwarded slot request");
+    assert_eq!(forwarded_model, slot);
+    assert_eq!(forwarded_body["model"], slot);
+
+    // A DeepSeek card alias on an external worker allows `ultra` and forwards
+    // the caller's model name verbatim without rewriting to canonical `ds`.
+    let ultra_ds: ResponsesRequest = serde_json::from_value(json!({
+        "model": ds_alias,
+        "input": "hello",
+        "reasoning": { "effort": "ultra" }
+    }))
+    .expect("responses request");
+    let ok_ds = adapter
+        .route_responses(None, &tenant_meta, ultra_ds, ds_alias)
+        .await;
+    assert_eq!(ok_ds.status(), StatusCode::OK);
+    let (forwarded_model, forwarded_body) = provider
+        .responses_posted
+        .lock()
+        .unwrap()
+        .take()
+        .expect("forwarded ds request");
+    assert_eq!(forwarded_model, ds_alias);
+    assert_eq!(forwarded_body["model"], ds_alias);
 }

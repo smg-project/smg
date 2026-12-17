@@ -94,7 +94,16 @@ impl ConversionError {
     }
 }
 
-/// Convert a ResponsesRequest to ChatCompletionRequest for processing through the chat pipeline
+#[cfg(test)]
+pub(crate) fn responses_to_chat(
+    req: &ResponsesRequest,
+) -> Result<ChatCompletionRequest, ConversionError> {
+    responses_to_chat_for(req, None)
+}
+
+/// Convert a ResponsesRequest to ChatCompletionRequest for processing through the chat pipeline,
+/// using a worker-resolved [`ProviderProfile`] when available (falling back to
+/// `ProviderProfile::for_model` when `None`).
 ///
 /// # Conversion Logic
 /// - `input` (text/items) → `messages` (chat messages)
@@ -108,15 +117,6 @@ impl ConversionError {
 ///   `top_k`, `min_p`, `repetition_penalty`) → their chat twins; the three the Responses
 ///   request keeps as plain values cross only when set
 /// - Response-specific fields (previous_response_id, conversation) are handled by router
-#[cfg(test)]
-pub(crate) fn responses_to_chat(
-    req: &ResponsesRequest,
-) -> Result<ChatCompletionRequest, ConversionError> {
-    responses_to_chat_for(req, None)
-}
-
-/// [`responses_to_chat`] using a worker-resolved [`ProviderProfile`] when
-/// available (falling back to `ProviderProfile::for_model` when `None`).
 pub(crate) fn responses_to_chat_for(
     req: &ResponsesRequest,
     provider: Option<ProviderProfile>,
@@ -156,7 +156,16 @@ impl FoldedInput {
     }
 }
 
-/// [`responses_to_chat`] for a turn of the MCP tool loop. The MCP tools the
+#[cfg(test)]
+pub(super) fn responses_to_chat_in_tool_loop(
+    req: &ResponsesRequest,
+    mcp_chat_tools: &[Tool],
+    folded: &mut FoldedInput,
+) -> Result<ChatCompletionRequest, ConversionError> {
+    responses_to_chat_in_tool_loop_for(req, mcp_chat_tools, folded, None)
+}
+
+/// [`responses_to_chat_for`] for a turn of the MCP tool loop. The MCP tools the
 /// loop offers join the request's function tools while that list is being
 /// built, so the request holds one list, wrapped once, and no iteration copies
 /// the schemas again; the list is present even when both are empty, as the
@@ -172,15 +181,6 @@ impl FoldedInput {
 /// them back behind the turn ([`FoldedInput::take_back`]); a turn whose
 /// request did not come back folds from the start, as the whole conversion
 /// does.
-#[cfg(test)]
-pub(super) fn responses_to_chat_in_tool_loop(
-    req: &ResponsesRequest,
-    mcp_chat_tools: &[Tool],
-    folded: &mut FoldedInput,
-) -> Result<ChatCompletionRequest, ConversionError> {
-    responses_to_chat_in_tool_loop_for(req, mcp_chat_tools, folded, None)
-}
-
 pub(crate) fn responses_to_chat_in_tool_loop_for(
     req: &ResponsesRequest,
     mcp_chat_tools: &[Tool],
