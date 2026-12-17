@@ -10,9 +10,9 @@ use crate::error::MediaConnectorError;
 /// Follows the servicer's rule: the scheme matches without regard to case, a URL with no comma has
 /// an empty payload, and a base64 payload is `len * 3 / 4` with padding counted (at most two bytes
 /// over the decoded size). Length is UTF-8 bytes, the unit of the cap; the servicer counts code
-/// points, which gives the same figure for base64 and percent-encoded payloads and a smaller one
-/// for plain non-ASCII text. An over-estimate at the cap is the safe side; an estimate that differs
-/// between the places that enforce the cap is not.
+/// points, which gives the same figure for the base64 and percent-encoded payloads media arrives
+/// in and a smaller one for plain non-ASCII text. An over-estimate at the cap is the safe side; an
+/// estimate that differs between the places that enforce the cap is not.
 pub fn data_url_payload_bytes(url: &str) -> Option<usize> {
     let rest = url
         .get(..5)

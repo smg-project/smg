@@ -103,9 +103,9 @@ pub(super) fn mel_basis(sample_rate: usize, n_fft: usize, n_mels: usize) -> Vec<
 /// the longest kernel among the common ones (575 coefficients) and 11.025 kHz the largest table
 /// (291 200); 5 512 Hz (703 coefficients, a 1.4 M table), the 48 kHz NTSC pull-down (2 997 : 1 000,
 /// 3 035 coefficients, a 3.0 M table) and DSD512 as the external decoder renders it (2 822 400 Hz,
-/// 3 022 coefficients) fit. Past either bound a rate is refused, deliberately: 44 056 Hz (5 541
-/// coefficients, an 11 M table), 23 994 Hz (to 24 kHz, a 16 M table) and 23 999 Hz (24 013
-/// coefficients, over half a billion) would each take seconds per clip.
+/// 3 022 coefficients) fit. Past either bound a rate is refused, deliberately: 44 056 Hz (to
+/// 16 kHz, 5 541 coefficients, an 11 M table), 23 994 Hz (to 24 kHz, a 16 M table) and 23 999 Hz
+/// (24 013 coefficients, over half a billion) would each take seconds per clip.
 ///
 /// The kernel bound also keeps the exact resampler's accumulator in range: `kernel_len` products of
 /// 2^40 by 2^62 stay under 2^114 in i128.
@@ -712,8 +712,8 @@ mod tests {
     }
 
     /// A resample whose output exceeds the decoded cap (`SMG_AUDIO_MAX_DECODED_BYTES`, 256 MiB by
-    /// default) is refused before any output is built, by both resamplers; a short clip at that
-    /// rate still resamples.
+    /// default) is refused before any output is built, by both resamplers: 4,200 samples at 1 Hz
+    /// pass it at 16 kHz. A short clip at that rate still resamples.
     #[test]
     fn a_resample_past_the_decoded_cap_is_refused_before_its_output() {
         let long = vec![0.0_f32; 4_200];
@@ -825,8 +825,8 @@ mod tests {
 
     /// A corrupt header rate sizes the single-precision kernel too: 2 147 491 648 Hz to 16 kHz
     /// reduces to 33 554 557 : 250 (35 M coefficients a phase). The bound refuses it before
-    /// anything is built, and refuses the odd rates for 24 kHz here as well (e.g. 15 999 Hz: 16 013
-    /// coefficients, a 256 M table).
+    /// anything is built, as it does 44 056 Hz (5 507 : 2 000, 5 541 coefficients), which is
+    /// refused for 24 kHz too, and 15 999 Hz (16 013 coefficients, a 256 M table).
     #[test]
     fn a_rate_with_an_impractical_single_precision_kernel_is_refused_before_it_is_built() {
         let started = std::time::Instant::now();
@@ -862,9 +862,9 @@ mod tests {
     #[test]
     fn a_rate_with_an_impractical_kernel_is_refused_before_it_is_built() {
         // 23 999 Hz shares no factor with 24 000 (24 013 coefficients, over half a billion in the
-        // table); 23 994 Hz reduces to 3 999 : 4 000 (a 16 M table); 44 056 Hz, the 44.1 kHz NTSC
-        // pull-down, to 5 507 : 3 000 (5 531 coefficients, a 16.6 M table). All three are refused
-        // before anything is built.
+        // table); 23 994 Hz reduces to 3 999 : 4 000 (4 013 coefficients, a 16 M table); 44 056 Hz,
+        // the 44.1 kHz NTSC pull-down, to 5 507 : 3 000 (5 531 coefficients, a 16.6 M table). All
+        // three are refused before anything is built.
         for rate in [23_999, 23_994, 44_056] {
             let error = bandlimited_resample_exact(&[0.25; 48], rate, 24_000).unwrap_err();
             assert!(

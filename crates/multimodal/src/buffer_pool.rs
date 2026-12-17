@@ -7,8 +7,8 @@
 //!
 //! - A producer takes a buffer of the length it needs and fills it; one that may leave a byte
 //!   unwritten uses `take_zeroed`.
-//! - It comes back when the request is done: `ImageFrame` drops its pixels, the wire is sent
-//!   ([`recycled_bytes`]), patches are written in another dtype (`EncoderInput::into_bytes_as`).
+//! - It comes back when the request is done: a dropped `ImageFrame` returns its pixels, as does a
+//!   sent wire ([`recycled_bytes`]) and patches written in another dtype (`into_bytes_as`).
 //! - A length from [`SMALLEST`] to [`LARGEST`] is served from the class of its next power of two,
 //!   so pages past the length stay untouched; other lengths are allocated directly.
 //! - Under [`SMALLEST`], `take_kept` (decoded JPEG, PNG and WebP frames, pooled resize output) and
@@ -21,8 +21,8 @@
 //! A buffer beyond the top class waits inside the bound for the next take it fits while another is
 //! out, until none is out or the next [`trim_if_quiet`] (a wire dropped on an error never returns).
 //!
-//! One pool per process, not per thread: a buffer is taken on the decoding thread and comes back
-//! from the thread that finishes the request. The lock is held for one push or pop per buffer.
+//! One pool per process, not per thread: a buffer is taken on the thread that decodes or
+//! preprocesses, returned by the one that finishes the request; the lock covers one push or pop.
 
 use std::{
     collections::TryReserveError,
@@ -42,7 +42,8 @@ pub const SMALLEST: usize = 256 << 10;
 /// `llama4` write one 88 MB bfloat16 wire, which sits in this top class.
 pub const LARGEST: usize = 128 << 20;
 /// The capacity the pool holds in the classes between the lowest and the top one: their idle
-/// buffers and a waiting buffer beyond the top class, together.
+/// buffers and a waiting buffer beyond the top class, together. A 1024x768 request writes 2.4 MB
+/// into a 4 MiB-class frame and 18.9 MB into a 32 MiB-class `float32` wire; this holds seven pairs.
 pub const BOUND: usize = 256 << 20;
 /// Fills a plain take in a debug build instead of a previous request's bytes, so an unwritten byte
 /// shows in tests that compare with a reference; a cleared take reads zero in every build.
@@ -77,7 +78,8 @@ struct Idle {
     /// the top one), the ones set aside among them.
     held: usize,
     /// The buffer above the top class kept inside [`BOUND`] for the next take it fits, after it
-    /// came back while another one was out; freed the moment none is out.
+    /// came back while another one was out, so a burst of long wires maps fewer of them; freed the
+    /// moment none is out.
     over: Option<Vec<u8>>,
     /// The buffers above the top class handed out by any take and not back
     /// yet; a trim starts it again.
@@ -136,8 +138,8 @@ fn class_capacity(len: usize) -> Option<usize> {
         .then(|| len.next_power_of_two())
 }
 
-/// The capacity a buffer of `len` bytes will retain: [`SMALLEST`] for a length under it that a kept
-/// take serves (see the module doc).
+/// The capacity a buffer of `len` bytes will retain. A kept take under [`SMALLEST`] (see the
+/// module doc) is the exception: it retains [`SMALLEST`], not the `len` this returns.
 pub fn allocation_capacity(len: usize) -> usize {
     class_capacity(len).unwrap_or(len)
 }
@@ -198,7 +200,8 @@ impl BufferPool {
 
     /// [`Self::take`] with the lowest class as the floor: a length under [`SMALLEST`] is served
     /// from that class too and kept between requests, for a producer that takes such a length in
-    /// every request. The buffer holds the class's capacity while out.
+    /// every request: a zeroed allocation handed the 192 KiB frame of a 256x256 image 48 fresh
+    /// pages each time. The buffer holds the class's capacity while out.
     pub(crate) fn take_kept(&self, len: usize) -> Vec<u8> {
         let class = class_capacity(len.max(SMALLEST));
         self.infallible(len, class, |capacity| vec![0u8; capacity])
@@ -333,8 +336,8 @@ impl BufferPool {
         let index = (capacity / SMALLEST).trailing_zeros() as usize;
         let in_bound = own_count(index).is_none();
         let mut idle = self.idle();
-        // Two arms, so a take whose class holds a buffer never reads the second list: it is read
-        // only where the class holds none.
+        // Two arms, so a take whose class holds a buffer pays nothing for the trim: the second
+        // list is read only where the class holds none.
         let mut kept = idle.classes[index].pop();
         if kept.is_some() {
             if in_bound {
@@ -522,8 +525,9 @@ pub fn recycle(buf: Vec<u8>) {
 /// take needed since (the top class's one too), and at once a waiting buffer beyond the top class:
 /// 0 at the first call unless one waits. Behind a burst the pool comes down to what the last period
 /// used; a process at rest gives back every idle buffer at the second call. A take of a pooled
-/// length reads no clock: it takes a set-aside buffer only where its class holds none. A host that
-/// never calls this keeps idle buffers for the life of the process.
+/// length reads no clock: it takes a set-aside buffer only where its class holds none. A buffer a
+/// later, higher peak needs again is allocated fresh once. A host that never calls this keeps idle
+/// buffers for the life of the process.
 ///
 /// Two calls in a row are read as a period apart whoever makes them, so call this from one place.
 /// The same call trims the shelf of float buffers beside the pool by the same rule; the bytes it

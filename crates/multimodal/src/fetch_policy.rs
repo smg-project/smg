@@ -361,7 +361,8 @@ async fn resolve(host: &str) -> Result<Vec<IpAddr>, MediaConnectorError> {
     Ok(addresses)
 }
 
-/// How many kept items [`each_once`] scans for the next one before it switches to a set.
+/// How many kept items [`each_once`] scans for the next one before it switches to a set: the
+/// answer of a name is seldom longer.
 const SCAN_LIMIT: usize = 32;
 
 /// The distinct items of `items`, each once, in the order first seen. Up to [`SCAN_LIMIT`] kept
