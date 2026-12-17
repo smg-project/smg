@@ -25,6 +25,11 @@ expect:
       headers:
         retry-after: { min: 5, max: 5, less_seconds_since: start }
   - answers:
+      of: short-over
+      status: 429
+      headers:
+        retry-after: { min: 1 }
+  - answers:
       of: minute
       status: 200
   - received: { a: 5 }

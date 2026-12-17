@@ -29,6 +29,11 @@ expect:
       code: policy_rate_limit_exceeded
       headers:
         retry-after: { min: 12, max: 12, less_seconds_since: start }
+  - answers:
+      of: over
+      status: 429
+      headers:
+        retry-after: { min: 1 }
   - received: { a: 2 }
   - metric:
       name: smg_policy_admission_rate_limit_requests_total

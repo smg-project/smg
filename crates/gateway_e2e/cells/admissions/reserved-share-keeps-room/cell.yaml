@@ -43,8 +43,9 @@ script:
       headers: { x-smg-priority: interactive }
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   # The room `high` left is the top queue's: `waits` stays held until `low` ends.
-  # A grant leaves `held` before its turn is counted, so both are read. `low`
-  # runs 10 s, so 3 s after a `high` that took its full 3 s is still inside it.
+  # A grant leaves `held` before its turn is counted, so both are read. `high` is
+  # answered in one 250 ms pass, so the wait and the two 500 ms reads fall inside
+  # `low`'s 10 s; a `high` held behind `low` fails `ended_before: low`.
   - wait: { ms: 3000 }
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }

@@ -28,7 +28,9 @@ script:
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
   - until:
       gateway_reads: { worker: a, running: 1 }
-  # Bulk, band -100: held behind `ahead`, which runs 4 seconds more at the least.
+      within_ms: 4000
+  # Bulk, band -100: held behind `ahead`, which runs 2 seconds more at the least,
+  # past the queue's 1 s timeout.
   - send:
       as: timed-out
       headers: { x-smg-priority: bulk }

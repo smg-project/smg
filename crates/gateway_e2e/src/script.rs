@@ -39,8 +39,30 @@ const POLL: Duration = Duration::from_millis(50);
 /// When each request of each open send ended, from the script's start.
 pub(super) type OpenEnded = Arc<Mutex<BTreeMap<String, Vec<Option<Duration>>>>>;
 
+fn ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn duration_ms<S: Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_u64(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+    serializer.serialize_u64(ms(*duration))
+}
+
+fn marks_ms<S: Serializer>(
+    marks: &BTreeMap<String, Duration>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(marks.iter().map(|(name, at)| (name, ms(*at))))
+}
+
+fn open_ended_ms<S: Serializer>(
+    open_ended: &BTreeMap<String, Vec<Option<Duration>>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let entries: BTreeMap<&str, Vec<Option<u64>>> = open_ended
+        .iter()
+        .map(|(name, ends)| (name.as_str(), ends.iter().map(|end| end.map(ms)).collect()))
+        .collect();
+    entries.serialize(serializer)
 }
 
 /// One answer to a request of the harness.
@@ -122,11 +144,19 @@ pub struct Seen {
     #[serde(skip)]
     pub gateways: Vec<String>,
     /// When each `mark` step ran, from the script's start.
-    #[serde(skip)]
+    #[serde(
+        rename = "marks_ms",
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "marks_ms"
+    )]
     pub marks: BTreeMap<String, Duration>,
     /// When each request of each open send ended, from the script's start, or
     /// `None` where it stood open until the script ended.
-    #[serde(skip)]
+    #[serde(
+        rename = "open_ended_ms",
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "open_ended_ms"
+    )]
     pub open_ended: BTreeMap<String, Vec<Option<Duration>>>,
 }
 

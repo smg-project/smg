@@ -83,6 +83,21 @@ fn less_seconds_since_lowers_min_by_whole_seconds_rounded_up() {
         Duration::from_millis(7200),
         Some(mark)
     ));
+    // 4100 ms elapsed -> 5 whole seconds -> min 5 lowers to 0.
+    let short: HeaderRule =
+        serde_yaml::from_str("{ min: 5, max: 5, less_seconds_since: start }").unwrap();
+    assert!(header_holds(
+        &short,
+        Some(&"0".to_string()),
+        Duration::from_millis(5100),
+        Some(mark)
+    ));
+    assert!(!header_holds(
+        &short,
+        Some(&"0".to_string()),
+        Duration::from_millis(5000),
+        Some(mark)
+    ));
 }
 
 /// The definition of `in_turn`, written out plainly: n is the number of

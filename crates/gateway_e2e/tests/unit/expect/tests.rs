@@ -541,4 +541,27 @@ fn header_less_seconds_since_reads_elapsed_time_from_a_mark() {
         "  - answers: { of: over, status: 429, headers: { retry-after: { min: 30, less_seconds_since: gone } } }",
     );
     assert_eq!(missing, ["`over`: the mark `gone` did not run"]);
+
+    // At 4.1 s after `start`, min 5 lowers to 0; pairing with a separate min 1
+    // entry rejects a zero Retry-After while accepting 1.
+    let at_boundary = |hint: &str| {
+        let mut answer = answer(429, None, 100);
+        answer.ended_at = Duration::from_millis(5100);
+        answer
+            .headers
+            .insert("retry-after".to_string(), hint.to_string());
+        Seen {
+            answers: BTreeMap::from([("over".to_string(), vec![answer])]),
+            marks: BTreeMap::from([("start".to_string(), Duration::from_millis(1000))]),
+            ..Seen::default()
+        }
+    };
+    let paired = "
+  - answers: { of: over, status: 429, headers: { retry-after: { min: 5, max: 5, less_seconds_since: start } } }
+  - answers: { of: over, status: 429, headers: { retry-after: { min: 1 } } }
+";
+    assert_eq!(findings_of(&at_boundary("1"), paired), Vec::<String>::new());
+    let zero = findings_of(&at_boundary("0"), paired);
+    assert_eq!(zero.len(), 1, "{zero:?}");
+    assert!(zero[0].contains("it is at least 1"), "{zero:?}");
 }

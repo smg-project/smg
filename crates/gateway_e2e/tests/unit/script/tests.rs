@@ -212,3 +212,28 @@ expect:
         reads.load(Ordering::SeqCst)
     );
 }
+
+#[test]
+fn seen_serializes_marks_and_open_ended_in_milliseconds() {
+    let empty = serde_json::to_value(Seen::default()).unwrap();
+    assert!(empty.get("marks_ms").is_none(), "{empty}");
+    assert!(empty.get("open_ended_ms").is_none(), "{empty}");
+
+    let seen = Seen {
+        marks: BTreeMap::from([("start".to_string(), Duration::from_millis(250))]),
+        open_ended: BTreeMap::from([
+            (
+                "ahead".to_string(),
+                vec![Some(Duration::from_millis(6000)), None],
+            ),
+            ("held".to_string(), vec![None]),
+        ]),
+        ..Seen::default()
+    };
+    let serialized = serde_json::to_value(&seen).unwrap();
+    assert_eq!(serialized["marks_ms"], json!({ "start": 250 }));
+    assert_eq!(
+        serialized["open_ended_ms"],
+        json!({ "ahead": [6000, null], "held": [null] })
+    );
+}

@@ -54,6 +54,11 @@ expect:
         retry-after: { min: 1, max: 5 }
       ended_before: { of: contenders, status: 200 }
   - answers:
+      of: contenders
+      only: 429
+      status: 429
+      ended_before: running
+  - answers:
       of: after-release
       status: 200
       worker: { a: 1 }
