@@ -11,18 +11,14 @@
 //! `tokenizers` decode materializes every token string and runs the chain.
 //! The streaming step keeps its algorithm and gets its window decodes here.
 
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
-};
+use std::sync::Arc;
 
 use anyhow::Result;
-use rustc_hash::FxHashMap;
 use tokenizers::Tokenizer as HfTokenizer;
 
 use crate::{
     byte_level::max_token_id,
-    traits::{IncrementalDecoder, TokenIdType, Tokenizer as TokenizerTrait},
+    traits::{TokenIdType, Tokenizer as TokenizerTrait},
     word_cache::{decode_entries, Listing},
 };
 
@@ -178,6 +174,10 @@ pub(crate) struct PieceTable {
     strips_leading_space: bool,
     /// Whether any special added token's decode spelling parses as `<0xHH>`.
     has_special_byte: bool,
+    /// Whether any non-special piece renders to the empty string `""`, where
+    /// an empty vs non-empty window prefix changes whether
+    /// `step_decode_lenient_into` advances past the empty piece.
+    has_empty_piece: bool,
 }
 
 const WORD_MARKER: char = '\u{2581}';
@@ -256,6 +256,7 @@ impl PieceTable {
         let mut text = String::with_capacity(ids * 4);
         let mut overflow = Vec::new();
         let mut has_special_byte = false;
+        let mut has_empty_piece = false;
         for entry in decode_entries(tokenizer, listing, max_id) {
             let packed = match entry {
                 None => Entry::ABSENT,
@@ -289,6 +290,7 @@ impl PieceTable {
                         let is_special_byte =
                             special && len == 6 && byte_token(&text[start..end]).is_some();
                         has_special_byte |= is_special_byte;
+                        has_empty_piece |= !special && len == 0;
                         if end <= max_end && len <= max_len {
                             let plain = !is_special_byte
                                 && len > 0
@@ -322,6 +324,7 @@ impl PieceTable {
             overflow: overflow.into_boxed_slice(),
             strips_leading_space,
             has_special_byte,
+            has_empty_piece,
         }))
     }
 
@@ -494,6 +497,15 @@ impl PieceTable {
     /// window in O(1).
     const MAX_SEED_SKIP: usize = 16;
 
+    /// Whether this vocabulary is eligible for [`ByteFallbackStream`].
+    /// Vocabularies with a non-special empty piece (`""`) or a special `<0xHH>`
+    /// byte token stay on `Sequence`'s generic window road whole (identical to
+    /// `main` by construction); none of the 16 real model vocabularies has one.
+    #[inline]
+    pub(crate) const fn supports_direct_stream(&self) -> bool {
+        !self.has_empty_piece && !self.has_special_byte
+    }
+
     /// Last non-skipped token in `ids` when it is a packed plain piece within
     /// [`Self::MAX_SEED_SKIP`] skipped tokens of the end; `None` for a byte,
     /// `*_ODD`, overflow, or deeper/all-skipped tail so `Sequence` keeps its
@@ -594,51 +606,8 @@ const fn active_plain_limit(skip_special_tokens: bool) -> u8 {
 
 const _: () = assert!(SPECIAL_PLAIN == TEXT_PLAIN + 1);
 
-/// Count of live [`ByteFallbackStream`] instances with a non-zero
-/// `prefix_mismatches` count; keeps [`stream_mismatches`] lock-free on the
-/// normal path where no recovery occurred.
-static LIVE_STREAM_MISMATCHES: AtomicUsize = AtomicUsize::new(0);
-static STREAM_MISMATCH_MAP: Mutex<Option<FxHashMap<usize, u32>>> = Mutex::new(None);
-
-#[cold]
-#[inline(never)]
-fn record_stream_mismatch(addr: usize, count: u32) {
-    let mut guard = STREAM_MISMATCH_MAP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let map = guard.get_or_insert_with(FxHashMap::default);
-    if map.insert(addr, count).is_none() {
-        LIVE_STREAM_MISMATCHES.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn clear_stream_mismatch(addr: usize) {
-    let mut guard = STREAM_MISMATCH_MAP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.as_mut().and_then(|map| map.remove(&addr)).is_some() {
-        LIVE_STREAM_MISMATCHES.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-/// Recovery count recorded for the [`ByteFallbackStream`] boxed at `addr`.
-#[inline]
-pub(crate) fn stream_mismatches(addr: usize) -> u32 {
-    if LIVE_STREAM_MISMATCHES.load(Ordering::Relaxed) == 0 {
-        return 0;
-    }
-    STREAM_MISMATCH_MAP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .and_then(|map| map.get(&addr).copied())
-        .unwrap_or(0)
-}
-
-/// Lazily allocated sliding-window buffers for slow tokens (seeds, byte runs,
-/// lost runs, U+FFFD pieces, overflow spans); kept allocated across
+/// Lazily allocated sliding-window buffers for slow tokens (byte runs, lost
+/// runs, U+FFFD pieces, empty pieces, overflow spans); kept allocated across
 /// `STREAM_WINDOW -> STREAM_FAST` transitions so steady-state alternating byte
 /// runs perform zero heap allocations.
 #[derive(Default)]
@@ -656,13 +625,13 @@ impl BfWindow {
     }
 }
 
-/// Per-stream [`IncrementalDecoder`] for [`PieceTable`]-backed byte-fallback
-/// tokenizers.
+/// Per-stream direct decoder for [`PieceTable`]-backed byte-fallback
+/// tokenizers without empty non-special pieces or special byte tokens
+/// ([`PieceTable::supports_direct_stream`]).
 ///
 /// Settled plain tokens stream straight from [`PieceTable::entries`] with zero
-/// per-token heap allocation and no window decode. Slow tokens (non-plain first
-/// tokens, byte runs, lost runs, U+FFFD pieces, overflow spans, and non-empty
-/// seeds) materialize a minimal non-byte anchor into `window` and delegate to
+/// per-token heap allocation and no window decode. Slow tokens materialize a
+/// non-empty non-byte anchor into `window` and delegate to
 /// `Decoder::decode_step_into` / `finish_decode` / `finish_unseeded_decode`,
 /// returning to `STREAM_FAST` once a packed plain token settles the window.
 pub(crate) struct ByteFallbackStream {
@@ -680,31 +649,18 @@ pub(crate) struct ByteFallbackStream {
 
 const _: () = assert!(size_of::<ByteFallbackStream>() == 48);
 
-impl Drop for ByteFallbackStream {
-    fn drop(&mut self) {
-        if self.mismatches != 0 {
-            clear_stream_mismatch(std::ptr::from_ref(self) as usize);
-        }
-    }
-}
-
 impl ByteFallbackStream {
     pub(crate) fn new(
         table: Arc<PieceTable>,
         tokenizer: Arc<dyn TokenizerTrait>,
-        skip_special_tokens: bool,
-        eager_stop_matching: bool,
+        skip: bool,
+        eager: bool,
         seeded_tail: Option<TokenIdType>,
     ) -> Self {
-        let (state, fast_limit, last_id, seeded) =
-            seeded_tail.map_or((STREAM_EMPTY, 0, 0, false), |id| {
-                (
-                    STREAM_FAST,
-                    active_plain_limit(skip_special_tokens),
-                    id,
-                    true,
-                )
-            });
+        let (state, fast_limit, last_id, seeded) = match seeded_tail {
+            Some(id) => (STREAM_FAST, active_plain_limit(skip), id, true),
+            None => (STREAM_EMPTY, 0, 0, false),
+        };
         Self {
             table,
             tokenizer,
@@ -713,10 +669,20 @@ impl ByteFallbackStream {
             mismatches: 0,
             state,
             fast_limit,
-            skip_special_tokens,
-            eager_stop_matching,
+            skip_special_tokens: skip,
+            eager_stop_matching: eager,
             seeded,
         }
+    }
+
+    #[inline]
+    pub(crate) fn prefix_mismatches(&self) -> u32 {
+        self.mismatches
+    }
+
+    #[inline]
+    pub(crate) fn window_len(&self) -> usize {
+        self.window.as_ref().map_or(0, |w| w.token_ids.len())
     }
 
     #[cold]
@@ -731,67 +697,52 @@ impl ByteFallbackStream {
                     let text = self.table.at_window_start(self.table.packed_text_of(entry));
                     if !text.is_empty() {
                         out.push_str(text);
-                        self.last_id = token_id;
-                        self.state = STREAM_FAST;
-                        self.fast_limit = limit;
+                        (self.last_id, self.state, self.fast_limit) =
+                            (token_id, STREAM_FAST, limit);
                         return Ok(true);
                     }
                     // Lone `" "` under `Strip(" ", 1, 0)` holds `[token_id]`
                     // with an empty prefix without a render.
-                    let w = self
-                        .window
-                        .get_or_insert_with(|| Box::new(BfWindow::default()));
+                    let w = self.window.get_or_insert_with(Box::default);
                     w.clear();
                     w.token_ids.push(token_id);
-                    self.state = STREAM_WINDOW;
-                    self.fast_limit = 0;
+                    (self.state, self.fast_limit) = (STREAM_WINDOW, 0);
                     return Ok(false);
                 }
                 if self.table.skips(token_id, skip) {
                     return Ok(false);
                 }
-                let w = self
-                    .window
-                    .get_or_insert_with(|| Box::new(BfWindow::default()));
-                w.clear();
-                self.state = STREAM_WINDOW;
-                self.fast_limit = 0;
+                self.window.get_or_insert_with(Box::default).clear();
+                (self.state, self.fast_limit) = (STREAM_WINDOW, 0);
             }
             STREAM_FAST => {
                 if self.table.skips(token_id, skip) {
                     return Ok(false);
                 }
-                let w = self
-                    .window
-                    .get_or_insert_with(|| Box::new(BfWindow::default()));
+                let w = self.window.get_or_insert_with(Box::default);
                 w.clear();
-                let last_entry = self.table.entry(self.last_id);
-                let last_text = self.table.packed_text_of(last_entry);
+                let last_text = self.table.packed_text_of(self.table.entry(self.last_id));
                 let first = self.table.at_window_start(last_text);
+                w.token_ids.push(self.last_id);
                 if first.is_empty() {
-                    // `last_id` is a lone `" "` under `Strip(" ", 1, 0)`: two
-                    // copies render `"  "` -> stripped to `" "`, giving a
-                    // non-empty non-byte anchor so the next token is not
-                    // leading-space stripped.
-                    w.token_ids.push(self.last_id);
+                    // Safe because `supports_direct_stream()` excludes vocabularies
+                    // with empty non-special pieces or special byte tokens: a
+                    // non-empty `" "` prefix avoids re-rendering `[last_id]` on
+                    // every held byte step while giving identical text and
+                    // lost-run recovery.
                     w.token_ids.push(self.last_id);
                     w.cached_prefix.push_str(last_text);
                     w.prefix_index = 2;
                 } else {
-                    w.token_ids.push(self.last_id);
                     w.cached_prefix.push_str(first);
                     w.prefix_index = 1;
                 }
-                self.state = STREAM_WINDOW;
-                self.fast_limit = 0;
+                (self.state, self.fast_limit) = (STREAM_WINDOW, 0);
             }
             _ => {}
         }
 
-        let addr = std::ptr::from_ref(self) as usize;
-        let w = self
-            .window
-            .get_or_insert_with(|| Box::new(BfWindow::default()));
+        let w = self.window.get_or_insert_with(Box::default);
         let step = self.tokenizer.decode_step_into(
             token_id,
             &mut w.token_ids,
@@ -801,43 +752,33 @@ impl ByteFallbackStream {
             self.eager_stop_matching,
             out,
         )?;
-        if step.prefix_mismatch {
-            self.mismatches += 1;
-            record_stream_mismatch(addr, self.mismatches);
-        }
+        self.mismatches += u32::from(step.prefix_mismatch);
         if w.prefix_index == w.token_ids.len()
             && !w.cached_prefix.is_empty()
             && !w.cached_prefix.ends_with('\u{FFFD}')
         {
-            if let Some(&last_id) = w.token_ids.last() {
-                let limit = active_plain_limit(skip);
-                if self.table.entry(last_id).flag().wrapping_sub(TEXT_PLAIN) < limit {
-                    self.last_id = last_id;
-                    self.state = STREAM_FAST;
-                    self.fast_limit = limit;
-                    w.clear();
-                }
+            let limit = active_plain_limit(skip);
+            if let Some(&id) = w
+                .token_ids
+                .last()
+                .filter(|&&id| self.table.entry(id).flag().wrapping_sub(TEXT_PLAIN) < limit)
+            {
+                (self.last_id, self.state, self.fast_limit) = (id, STREAM_FAST, limit);
+                w.clear();
             }
         }
         Ok(step.appended)
     }
-}
 
-impl IncrementalDecoder for ByteFallbackStream {
-    #[inline]
-    fn step(&mut self, token_id: TokenIdType) -> Result<String> {
-        let entry = self.table.entry(token_id);
-        if entry.flag().wrapping_sub(TEXT_PLAIN) < self.fast_limit {
-            self.last_id = token_id;
-            return Ok(self.table.packed_text_of(entry).to_owned());
-        }
+    #[inline(never)]
+    pub(crate) fn step(&mut self, token_id: TokenIdType) -> Result<String> {
         let mut out = String::new();
-        self.step_slow_into(token_id, &mut out)?;
+        self.step_into(token_id, &mut out)?;
         Ok(out)
     }
 
-    #[inline]
-    fn step_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
+    #[inline(never)]
+    pub(crate) fn step_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
         let entry = self.table.entry(token_id);
         if entry.flag().wrapping_sub(TEXT_PLAIN) < self.fast_limit {
             self.last_id = token_id;
@@ -847,62 +788,34 @@ impl IncrementalDecoder for ByteFallbackStream {
         self.step_slow_into(token_id, out)
     }
 
-    fn finish_into(&mut self, out: &mut String) -> Result<bool> {
-        if self.state != STREAM_WINDOW {
-            self.state = STREAM_EMPTY;
-            self.fast_limit = 0;
-            self.seeded = false;
-            return Ok(false);
-        }
-        let addr = std::ptr::from_ref(self) as usize;
-        let seeded = self.seeded;
-        self.state = STREAM_EMPTY;
-        self.fast_limit = 0;
-        self.seeded = false;
-        let Some(w) = self.window.as_mut() else {
+    pub(crate) fn finish_into(&mut self, out: &mut String) -> Result<bool> {
+        let (was_window, seeded) = (self.state == STREAM_WINDOW, self.seeded);
+        (self.state, self.fast_limit, self.seeded) = (STREAM_EMPTY, 0, false);
+        let Some(w) = self.window.as_mut().filter(|_| was_window) else {
             return Ok(false);
         };
+        let (ids, pfx, idx) = (&mut w.token_ids, &mut w.cached_prefix, &mut w.prefix_index);
+        let skip = self.skip_special_tokens;
         let step = if seeded {
-            self.tokenizer.finish_decode(
-                &mut w.token_ids,
-                &mut w.cached_prefix,
-                &mut w.prefix_index,
-                self.skip_special_tokens,
-            )?
+            self.tokenizer.finish_decode(ids, pfx, idx, skip)?
         } else {
-            self.tokenizer.finish_unseeded_decode(
-                &mut w.token_ids,
-                &mut w.cached_prefix,
-                &mut w.prefix_index,
-                self.skip_special_tokens,
-            )?
+            self.tokenizer.finish_unseeded_decode(ids, pfx, idx, skip)?
         };
-        if step.prefix_mismatch {
-            self.mismatches += 1;
-            record_stream_mismatch(addr, self.mismatches);
-        }
+        self.mismatches += u32::from(step.prefix_mismatch);
         let text = step.into_text();
-        if text.is_empty() {
-            return Ok(false);
-        }
         out.push_str(&text);
-        Ok(true)
+        Ok(!text.is_empty())
     }
 
-    fn reset(&mut self) {
-        self.state = STREAM_EMPTY;
-        self.fast_limit = 0;
-        self.seeded = false;
+    pub(crate) fn reset(&mut self) {
+        (self.state, self.fast_limit, self.seeded, self.mismatches) = (STREAM_EMPTY, 0, false, 0);
         if let Some(w) = self.window.as_mut() {
             w.clear();
         }
-        if self.mismatches != 0 {
-            self.mismatches = 0;
-            clear_stream_mismatch(std::ptr::from_ref(self) as usize);
-        }
     }
 
-    fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
         self.reset();
         if !ids.is_empty() {
             let Some(tail_id) = self.table.seeded_plain_tail(ids, self.skip_special_tokens) else {
@@ -1455,6 +1368,7 @@ pub(crate) mod tests {
             overflow: Box::new([(0, 0)]),
             strips_leading_space: false,
             has_special_byte: false,
+            has_empty_piece: false,
         };
         for (id, &flag) in all_flags.iter().enumerate() {
             let expected_special = matches!(flag, SPECIAL_PLAIN | SPECIAL_ODD | SPECIAL_OVERFLOW);
@@ -1779,7 +1693,7 @@ pub(crate) mod tests {
         ));
         let window = ForwardingTokenizer::window_only(Arc::clone(&base));
 
-        // 1-deep and 2-deep CachedTokenizer both take ByteFallbackFast (0 renders on plain/skipped).
+        // 1-deep and 2-deep CachedTokenizer both take ByteFallbackStream (0 renders on plain/skipped).
         for tok in [&cached1, &cached2] {
             let before = rendered_ids();
             let mut seq = Seq::new_with_options(Arc::clone(tok), true);

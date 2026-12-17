@@ -335,7 +335,7 @@ impl StopSequenceDecoder {
     /// emitted prefix's tokens and the pending ones); a test of its bound.
     #[doc(hidden)]
     pub fn sequence_window_len(&self) -> usize {
-        self.sequence.token_ids().len()
+        self.sequence.window_len()
     }
 
     fn with_sequence(sequence: Sequence, rules: StopRules) -> Self {
