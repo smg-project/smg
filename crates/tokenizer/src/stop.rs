@@ -566,8 +566,9 @@ impl StopSequenceDecoder {
 
         // Under string stops the token's text goes through the jail. With nothing held, text
         // that agrees with no stop sequence at any position (as far as the text goes) would leave
-        // the jail whole, so it is decoded straight into `out`: the automaton's entry and the
-        // jail's two copies cost more than the decode.
+        // the jail whole: it is decoded into `out` and stays there, and only text that may stop
+        // moves to the jail. The automaton's entry and the jail's two copies cost more than the
+        // decode.
         let held = !self.jail_buffer.is_empty();
         let buffer = if held {
             &mut self.jail_buffer

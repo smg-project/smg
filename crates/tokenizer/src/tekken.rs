@@ -39,8 +39,8 @@ pub(crate) const EOS: &str = "</s>";
 pub(crate) const UNK: &str = "<unk>";
 pub(crate) const PAD: &str = "<pad>";
 
-/// The split pattern of the real files. A test proves it against the encoder, so a load with
-/// it skips that check (see `SHIPPED_PATTERNS` in `tiktoken.rs`).
+/// The split pattern of the real files. A test proves it against the own encoder (`tiktoken_rs`),
+/// so a load with it skips that check (see `SHIPPED_PATTERNS` in `tiktoken.rs`).
 pub(crate) const PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// The most special ids a configuration may name: a bound of this reader, beyond the reference

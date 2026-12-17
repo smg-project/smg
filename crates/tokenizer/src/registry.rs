@@ -688,9 +688,9 @@ mod tests {
         assert!(registry.remove_if_id("model1", &id).is_none());
     }
 
-    /// `load` stores the entry, then publishes its name: a removal by ID between the writes
-    /// would leave the name mapping to nothing, so the removal takes nothing until the name
-    /// is published.
+    /// `load` stores the entry, then publishes its name: a removal that took the stored entry
+    /// between the writes would leave the name mapping to nothing, so the removal by name and ID
+    /// takes nothing until the name is published.
     #[tokio::test]
     async fn test_remove_if_id_leaves_an_entry_not_yet_published() {
         let registry = TokenizerRegistry::new();

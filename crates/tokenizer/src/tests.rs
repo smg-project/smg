@@ -3904,7 +3904,7 @@ fn a_rewritten_token_after_a_lost_run_streams_as_the_library_reads_it() {
 }
 
 /// The byte table at load: on a chain with a stage ahead of `ByteFallback` it is the probe by
-/// content alone; on the bare `ByteFallback` chain the entry is the token's spelling.
+/// content alone; on the bare `ByteFallback` chain the entry is read from the token's spelling.
 #[test]
 fn the_byte_table_reads_spellings_only_where_they_reach_byte_fallback() {
     // Ahead-stage chain: an added `<0XC3>` spelled `<0xc3>` has no entry; an added token whose
@@ -3947,8 +3947,9 @@ fn the_byte_table_reads_spellings_only_where_they_reach_byte_fallback() {
     }
 }
 
-/// Behind a stage ahead of `ByteFallback`, special-ness is read from the decode spelling: `<UP>`
-/// spelled `<up>` by `Lowercase` is kept, `[EOS]` dropped; both streams end with the whole decode.
+/// On a chain with a stage ahead of `ByteFallback`, special-ness is read from the decode spelling:
+/// `<UP>` spelled `<up>` by `Lowercase` is kept, `[EOS]` dropped; both streams end with the whole
+/// decode.
 #[test]
 fn special_is_read_from_the_spelling_on_a_chain_with_a_stage_ahead() {
     let mut native = byte_fallback_full_native(vec![], &[], &[]);
