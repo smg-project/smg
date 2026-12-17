@@ -97,6 +97,12 @@ impl RankCursor {
         self.fresh = true;
     }
 
+    /// Batches a pending replay was asked for (`received - expected`), or 0 when none is pending.
+    pub fn pending_gap(&self) -> u64 {
+        self.replay
+            .map_or(0, |(expected, received)| received - expected)
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
