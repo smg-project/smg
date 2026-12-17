@@ -1,0 +1,300 @@
+//! Allocation calls, bytes allocated, and instruction-count driver for
+//! publishing one worker's load report across fleet sizes while a reader holds
+//! the previous snapshot.
+
+#![cfg(feature = "test-util")]
+#![expect(
+    unsafe_code,
+    reason = "count allocation calls and bytes through the test allocator"
+)]
+#![expect(clippy::print_stderr, reason = "report the measured publish costs")]
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    hint::black_box,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use smg_worker::{
+    identity::basic::Worker,
+    load::port::{LoadSink, PollMode, PolledMember, PolledRanks},
+    test_support::{ready_worker, WorkerMonitor, WorkerRegistry},
+    worker::{LoadRecord, LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse},
+};
+
+thread_local! {
+    static CALLS: Cell<usize> = const { Cell::new(0) };
+    static BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        CALLS.with(|calls| calls.set(calls.get() + 1));
+        BYTES.with(|bytes| bytes.set(bytes.get() + layout.size()));
+        // SAFETY: the caller's layout is passed through to the system allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the system allocator returned this pointer for this layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        CALLS.with(|calls| calls.set(calls.get() + 1));
+        BYTES.with(|bytes| bytes.set(bytes.get() + size));
+        // SAFETY: the caller upholds the system allocator's reallocation contract.
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+const MODEL: &str = "served-model";
+const FLEET_SIZES: [usize; 3] = [8, 64, 512];
+
+struct NoopSink;
+
+impl LoadSink for NoopSink {
+    fn record(&self, _: &Arc<dyn Worker>, _: i32, _: &WorkerLoadResponse, _: Instant, _: Instant) {}
+
+    fn poll_mode(&self, _: &Arc<dyn Worker>, _: Instant, _: Duration) -> PollMode {
+        PollMode::Suppressed
+    }
+
+    fn report(&self, _: &[PolledMember<'_>], _: Instant) -> PolledRanks {
+        PolledRanks::default()
+    }
+
+    fn report_empty(&self, _: &[PolledMember<'_>], _: Instant) -> Vec<i32> {
+        Vec::new()
+    }
+
+    fn fetch_failed(&self, _: &[Arc<dyn Worker>], _: Instant) {}
+
+    fn forget(&self, _: &Arc<dyn Worker>) {}
+
+    fn reset(&self) {}
+}
+
+struct SampleRecord {
+    waiting_tokens: i32,
+}
+
+impl LoadRecord for SampleRecord {
+    fn age(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn telemetry(&self) -> LoadTelemetry {
+        LoadTelemetry::all()
+    }
+
+    fn fields(&self) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            num_waiting_uncached_tokens: self.waiting_tokens,
+            ..Default::default()
+        }
+    }
+
+    fn values_sent(&self) -> usize {
+        0
+    }
+
+    fn engine_silence(&self) -> Option<Duration> {
+        None
+    }
+
+    fn reports_every_step(&self) -> bool {
+        false
+    }
+
+    fn prefill_pending(&self) -> Option<u64> {
+        None
+    }
+}
+
+fn build_fleet(size: usize) -> (Arc<WorkerMonitor>, Vec<Arc<dyn Worker>>) {
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers = Vec::with_capacity(size);
+    for index in 0..size {
+        let worker = ready_worker(&format!("http://10.0.0.1:{}", 20_000 + index), MODEL);
+        assert!(registry.register(Arc::clone(&worker)).is_some());
+        workers.push(worker);
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(NoopSink),
+        60,
+        false,
+        false,
+    ));
+    let now = Instant::now();
+    let seed = SampleRecord { waiting_tokens: 1 };
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &seed, now);
+    }
+    monitor.flush_pushed_for_test();
+    (monitor, workers)
+}
+
+fn measure_single_publish(size: usize, rounds: usize) -> (f64, f64) {
+    let (monitor, workers) = build_fleet(size);
+    let now = Instant::now();
+    let mut held = monitor.load_snapshot();
+
+    // Warm up every worker's pushed file and load timeline before counting.
+    let warm = SampleRecord { waiting_tokens: 2 };
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &warm, now);
+        monitor.flush_pushed_for_test();
+        held = monitor.load_snapshot();
+    }
+
+    let mut total_calls = 0usize;
+    let mut total_bytes = 0usize;
+    for round in 0..rounds {
+        let worker = &workers[round % size];
+        let record = SampleRecord {
+            waiting_tokens: (round as i32) + 3,
+        };
+        monitor.apply_pushed_load(worker, 0, &record, now);
+
+        let before_calls = CALLS.with(Cell::get);
+        let before_bytes = BYTES.with(Cell::get);
+        monitor.flush_pushed_for_test();
+        let next = monitor.load_snapshot();
+        total_calls += CALLS.with(Cell::get) - before_calls;
+        total_bytes += BYTES.with(Cell::get) - before_bytes;
+
+        assert_eq!(
+            next.get(worker.url())
+                .map(WorkerLoadResponse::total_waiting_uncached_tokens),
+            Some(i64::from(record.waiting_tokens))
+        );
+        // The older snapshot kept its earlier view while the new one published.
+        let expected_old = if round < size {
+            2
+        } else {
+            (round - size) as i32 + 3
+        };
+        assert_eq!(
+            held.get(worker.url())
+                .map(WorkerLoadResponse::total_waiting_uncached_tokens),
+            Some(i64::from(expected_old))
+        );
+        drop(black_box(held));
+        held = next;
+    }
+    drop(held);
+
+    (
+        total_calls as f64 / rounds as f64,
+        total_bytes as f64 / rounds as f64,
+    )
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_single_worker_load_publish_does_not_copy_the_whole_fleet() {
+    let mut rows = Vec::new();
+    for size in FLEET_SIZES {
+        let (calls, bytes) = measure_single_publish(size, 512);
+        eprintln!("single-worker publish ({size} workers): {calls:.2} allocs, {bytes:.1} bytes");
+        rows.push((size, calls, bytes));
+    }
+
+    let (_, _, bytes_8) = rows[0];
+    let (_, _, bytes_64) = rows[1];
+    let (_, _, bytes_512) = rows[2];
+
+    assert!(
+        bytes_512 < bytes_8 * 3.0,
+        "512-worker publish allocated {bytes_512:.1} bytes vs {bytes_8:.1} at 8 workers (ratio {:.2}x)",
+        bytes_512 / bytes_8
+    );
+    assert!(
+        bytes_512 < bytes_64 * 2.0,
+        "512-worker publish allocated {bytes_512:.1} bytes vs {bytes_64:.1} at 64 workers (ratio {:.2}x)",
+        bytes_512 / bytes_64
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[ignore = "valgrind instruction-count driver"]
+async fn measure_publish_loop_for_valgrind() {
+    let size: usize = std::env::var("SMG_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
+    let rounds: usize = std::env::var("SMG_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
+    let (monitor, workers) = build_fleet(size);
+    let now = Instant::now();
+    let mut held = monitor.load_snapshot();
+
+    let warm = SampleRecord { waiting_tokens: 2 };
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &warm, now);
+        monitor.flush_pushed_for_test();
+        held = monitor.load_snapshot();
+    }
+
+    let mut total_calls = 0usize;
+    let mut total_bytes = 0usize;
+    for round in 0..rounds {
+        let worker = &workers[round % size];
+        let record = SampleRecord {
+            waiting_tokens: (round as i32) + 3,
+        };
+        monitor.apply_pushed_load(worker, 0, &record, now);
+        let before_calls = CALLS.with(Cell::get);
+        let before_bytes = BYTES.with(Cell::get);
+        monitor.flush_pushed_for_test();
+        let next = monitor.load_snapshot();
+        total_calls += CALLS.with(Cell::get) - before_calls;
+        total_bytes += BYTES.with(Cell::get) - before_bytes;
+        drop(black_box(held));
+        held = next;
+    }
+    black_box(held);
+    eprintln!(
+        "valgrind_publish workers={size} rounds={rounds} allocs_per_publish={:.2} bytes_per_publish={:.1}",
+        total_calls as f64 / rounds as f64,
+        total_bytes as f64 / rounds as f64
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[ignore = "valgrind instruction-count driver"]
+async fn measure_lookup_loop_for_valgrind() {
+    let size: usize = std::env::var("SMG_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
+    let rounds: usize = std::env::var("SMG_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000);
+    let (monitor, workers) = build_fleet(size);
+    let snapshot = monitor.load_snapshot();
+    let urls: Vec<&str> = workers.iter().map(|w| w.url()).collect();
+
+    let mut acc = 0i64;
+    for round in 0..rounds {
+        let idx = round % size;
+        if let Some((load, _)) = snapshot.report_or_kept(black_box(urls[idx])) {
+            acc = acc.wrapping_add(load.loads[0].num_waiting_uncached_tokens.into());
+        }
+    }
+    black_box(acc);
+    eprintln!("valgrind_lookup workers={size} rounds={rounds} acc={acc}");
+}

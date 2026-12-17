@@ -7,6 +7,7 @@
 pub mod capacity;
 pub mod counts;
 pub mod inflight;
+mod map;
 pub mod metrics_aggregator;
 pub mod monitor;
 pub mod port;

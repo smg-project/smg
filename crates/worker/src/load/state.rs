@@ -7,12 +7,10 @@
 //!
 //! - **Readers** clone one `Arc` and look up a worker by URL and identity.
 //!   The lookup holds no channel lock and copies no map per request.
-//! - **Publishers** rebuild by copy-on-write. The copy is shallow — `Arc`
-//!   pointer bumps for keys and values, never a deep `WorkerLoadResponse` or
-//!   `String` clone — so a full-fleet rebuild is O(fleet) pointer work at
-//!   polling cadence (seconds). That is why one global map is used instead of
-//!   per-group shards: the per-publish cost that sharding would save is
-//!   pointer-width, and a flat map keeps every reader trivial.
+//! - **Publishers** update a structurally sharing persistent map. A publish
+//!   copies only the trie path of each changed worker while sharing unchanged
+//!   subtrees with readers holding older snapshots, and edits unshared nodes
+//!   in place.
 //! - **Provenance fences staleness.** Every entry records the exact worker
 //!   incarnation that produced it, and a publish admits a report only while
 //!   the registry still holds that incarnation as Ready. A poll that raced a
@@ -36,8 +34,9 @@
 //!   it only for running or waiting work, until the worker answers or
 //!   leaves, a rebuild resets scoring or a tick finds it 30 seconds old.
 
+#[cfg(any(test, feature = "test-util"))]
+use std::collections::HashMap;
 use std::{
-    collections::HashMap,
     ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -49,7 +48,7 @@ use std::{
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 
-use super::monitor::KEPT_REPORT_LIFE;
+use super::{map::PersistentMap, monitor::KEPT_REPORT_LIFE};
 #[cfg(any(test, feature = "test-util"))]
 use crate::identity::basic::BasicWorker;
 use crate::{
@@ -137,11 +136,9 @@ impl Reading {
         matches!(self.state, SampleState::Live | SampleState::KeptForScoring)
     }
 
-    // Rebuilds stop scoring every report. A failed poll keeps recent busy
-    // reports eligible, but cannot bring back a report already set aside.
-    fn retain(&mut self, failed_at: Option<Instant>) -> bool {
+    fn retained_state(&self, failed_at: Option<Instant>) -> Option<SampleState> {
         if !self.scored() {
-            return false;
+            return None;
         }
         let recent = failed_at
             .is_some_and(|now| now.saturating_duration_since(self.sampled_at) < KEPT_REPORT_LIFE);
@@ -150,7 +147,17 @@ impl Reading {
         } else {
             SampleState::AdmissionOnly
         };
-        std::mem::replace(&mut self.state, next) != next
+        (next != self.state).then_some(next)
+    }
+
+    // Rebuilds stop scoring every report. A failed poll keeps recent busy
+    // reports eligible, but cannot bring back a report already set aside.
+    fn retain(&mut self, failed_at: Option<Instant>) -> bool {
+        let Some(next) = self.retained_state(failed_at) else {
+            return false;
+        };
+        self.state = next;
+        true
     }
 }
 
@@ -250,9 +257,9 @@ pub struct LoadSample<'a> {
 }
 
 /// An immutable point-in-time view of every published worker load.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LoadSnapshot {
-    entries: HashMap<Arc<str>, LoadEntry>,
+    entries: PersistentMap<LoadEntry>,
 }
 
 impl std::fmt::Debug for LoadSnapshot {
@@ -615,11 +622,20 @@ impl<G: Generation> LoadState<G> {
                     None
                 }
                 LoadOutcome::Failed => {
-                    let Some(old) = snapshot.entries.get_mut(url) else {
+                    let Some(old) = snapshot.entries.get(url) else {
                         continue;
                     };
                     if old.came_from(&worker) {
-                        changed |= old.sample.as_mut().is_some_and(|s| s.retain(Some(now)));
+                        if old
+                            .sample
+                            .as_ref()
+                            .is_some_and(|s| s.retained_state(Some(now)).is_some())
+                        {
+                            if let Some(slot) = snapshot.entries.get_mut(url) {
+                                changed |=
+                                    slot.sample.as_mut().is_some_and(|s| s.retain(Some(now)));
+                            }
+                        }
                     } else {
                         replaced.extend(old.engine_row());
                         snapshot.entries.remove(url);
@@ -634,10 +650,11 @@ impl<G: Generation> LoadState<G> {
                 publication,
                 sample,
             };
-            let old = snapshot.entries.insert(Arc::from(url), entry);
-            if let Some(old) = old.filter(|old| withdrawn || !old.came_from(&worker)) {
-                replaced.extend(old.engine_row());
-            }
+            snapshot.entries.upsert(url, entry, |old| {
+                if withdrawn || !old.came_from(&worker) {
+                    replaced.extend(old.engine_row());
+                }
+            });
             changed = true;
         }
         changed
@@ -767,17 +784,15 @@ impl<G: Generation> LoadState<G> {
 
     /// Let `mutate` edit the entries and publish only when something
     /// changed. A snapshot no reader holds is edited in place; one a reader
-    /// holds is copied (pointer bumps) and a fresh `Arc` is published, so
-    /// the reader's `Arc` reads as it did. Publishers serialize on the watch
-    /// channel's internal lock.
+    /// holds clones only the root handle and copies the paths of changed
+    /// entries, so the reader's `Arc` reads as it did. Publishers serialize on
+    /// the watch channel's internal lock.
     fn rebuild(&self, mutate: impl FnOnce(&mut LoadSnapshot) -> bool) {
         self.tx.send_if_modified(|snapshot| {
             let changed = if let Some(alone) = Arc::get_mut(snapshot) {
                 mutate(alone)
             } else {
-                let mut next = LoadSnapshot {
-                    entries: snapshot.entries.clone(),
-                };
+                let mut next = (**snapshot).clone();
                 let changed = mutate(&mut next);
                 if changed {
                     *snapshot = Arc::new(next);
