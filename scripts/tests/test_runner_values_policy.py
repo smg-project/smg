@@ -307,3 +307,5 @@ def test_the_health_monitor_watches_every_organization_set():
     assert set(ORGANIZATION_OVERLAYS) == set(monitor.ORGANIZATION_RUNNER_POOLS)
     gpu_sets = {name for name in ORGANIZATION_OVERLAYS if name.endswith("-h100")}
     assert gpu_sets == set(monitor.ORGANIZATION_H100_LABELS)
+    # The queue alerts filter jobs by H100_LABELS, not by the organization tuple.
+    assert gpu_sets == set(monitor.H100_LABELS).intersection(ORGANIZATION_OVERLAYS)
