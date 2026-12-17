@@ -13,7 +13,8 @@
 //! - Characters beyond ASCII come in runs. In a run the bit is found from the character's bytes
 //!   as they stand: the bitmap's word from the first two, the bit from the last, with no code
 //!   point put together (a decode and the bit read were twenty to thirty instructions a
-//!   character, a sixth of a warm encode of a text whose bytes are half beyond ASCII: counted).
+//!   character, and the walk a sixth of a warm encode of a text whose bytes are half beyond
+//!   ASCII: counted).
 //! - The run is one loop whose step is a constant of the character's length: a step whose length
 //!   is looked up chains two reads into every step (a table by lead byte took fewer instructions
 //!   and more time: measured).
@@ -561,9 +562,9 @@ mod tests {
                 alone,
                 "U+{code:04X}"
             );
-            // Alone, after a letter, before one, and between letters (the first is decoded, the
-            // second starts a run); inside a run after a two-byte and a three-byte letter, and
-            // in a run that mixes the two lengths.
+            // Alone, after a letter, before one, twice over, and twice over between letters (the
+            // first is decoded, the second starts a run); inside a run after a two-byte and a
+            // three-byte letter, and in a run that mixes the two lengths.
             for text in [
                 format!("{ch}"),
                 format!("a{ch}"),

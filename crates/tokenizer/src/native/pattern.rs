@@ -1680,8 +1680,9 @@ impl Role {
 ///
 /// with whatever classes stand in those places and whatever bound the digit
 /// rule has (Qwen 2 and 3 take one digit, Llama 3 and GLM 4.6 up to three,
-/// Qwen 3.5 counts marks among the letters). Leftmost-first alternation over
-/// greedy runs comes down to a decision per alternative that one scan settles:
+/// Qwen 3.5 counts marks among the letters). For this shape, leftmost-first
+/// alternation over greedy runs comes down to a decision per alternative that
+/// one scan settles:
 ///
 /// 1. a clitic: the first alternative whose characters follow in order;
 /// 2. a letter run, with the lead-in when a letter follows it;
@@ -3308,8 +3309,8 @@ impl Parser<'_> {
     /// - Group: `\d`, `\p{Nd}` (decimal digits) or `\p{N}` (numbers) under `{n}`, in a plain or
     ///   atomic group (over a body of fixed width nothing can back off) under `*` or `+`, or
     ///   bare under `+` ([`Pattern::repeats_bare_interval`]).
-    /// - What follows: `\z`; `(?:\P{X}|$)` or `(?!\p{X})` over the group's own class `X` (`\d`
-    ///   for the decimal digits); or, over the decimal digits only, `\b`.
+    /// - What follows: `\z`; `(?:\P{X}|$)` or `(?!\p{X})` over the group's own class `X` (also
+    ///   `(?!\d)` for the decimal digits); or, over the decimal digits only, `\b`.
     fn parse_groups_ahead(&mut self) -> Option<Node> {
         if self.case_insensitive {
             return None;
