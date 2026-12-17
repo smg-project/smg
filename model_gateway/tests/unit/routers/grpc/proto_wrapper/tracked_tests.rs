@@ -244,7 +244,7 @@ async fn a_decode_side_that_ends_with_nothing_on_it_earns_no_breaker_success() {
     );
     worker.record_outcome(504);
     let mut stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
-        .tracked_decode_side(Arc::clone(&worker));
+        .tracked_decode_side(Arc::clone(&worker), None);
     match &stream {
         ProtoStream::Tracked(tracked) => {
             assert!(tracked.samples_success, "the success waits for a response");
@@ -484,7 +484,7 @@ async fn a_first_item_pulled_ahead_is_replayed_once_and_booked_by_its_reader() {
             .build(),
     );
     worker.record_outcome(504);
-    let mut stream = stream.tracked_decode_side(Arc::clone(&worker));
+    let mut stream = stream.tracked_decode_side(Arc::clone(&worker), None);
     assert!(worker.output_silence().is_none(), "nothing booked unread");
     assert_eq!(which(stream.next().await.as_ref()), Some(1), "replayed");
     assert!(worker.output_silence().is_some(), "booked at the replay");
