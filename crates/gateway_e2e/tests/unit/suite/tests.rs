@@ -651,7 +651,13 @@ async fn run_until_stops_before_spawning_cells_when_stop_is_ready() {
     let stopped = run_until(vec![only], &[], stand_ins(out.clone()), ready("SIGINT"))
         .await
         .unwrap();
-    assert_eq!(stopped, Run::Stopped("SIGINT"));
+    assert_eq!(
+        stopped,
+        Run::Stopped {
+            signal: "SIGINT",
+            cleanup_errors: vec![],
+        }
+    );
     let made: Vec<_> = fs::read_dir(out.join("plans/only"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -716,7 +722,7 @@ async fn join_until_surfaces_a_task_panic_during_stop() {
 }
 
 #[tokio::test]
-async fn join_until_reports_cleanup_errors_instead_of_stopped() {
+async fn join_until_preserves_signal_alongside_cleanup_errors() {
     use tokio::sync::{mpsc, oneshot};
 
     struct RecordCleanupError(Arc<Mutex<Vec<String>>>);
@@ -743,10 +749,42 @@ async fn join_until_reports_cleanup_errors_instead_of_stopped() {
     let (stop_tx, stop_rx) = oneshot::channel();
     stop_tx.send("SIGINT").unwrap();
     let stop = pin!(async move { stop_rx.await.unwrap() });
-    let result = join_until(running, stop, cleanup_errors).await;
-    let error = format!("{:#}", result.unwrap_err());
-    assert!(
-        error.contains("worker-a (pid 42)"),
-        "expected reap failure in error, got: {error}"
+    let result = join_until(running, stop, cleanup_errors).await.unwrap();
+    assert_eq!(
+        result,
+        Run::Stopped {
+            signal: "SIGINT",
+            cleanup_errors: vec!["worker-a (pid 42) did not exit within 5 s".to_string()],
+        }
+    );
+}
+
+#[tokio::test]
+async fn join_until_preserves_outcomes_when_cleanup_fails() {
+    let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
+    let mut running = JoinSet::new();
+    let sink = Arc::clone(&cleanup_errors);
+    let expected = Outcome {
+        name: "plans/one".to_string(),
+        findings: vec![],
+        took: Duration::ZERO,
+        dir: PathBuf::from("/tmp/plans/one"),
+    };
+    let outcome = expected.clone();
+    running.spawn(async move {
+        sink.lock()
+            .unwrap()
+            .push("removing worker-a.pid: permission denied".to_string());
+        (0, outcome)
+    });
+
+    let stop = pin!(pending::<&str>());
+    let result = join_until(running, stop, cleanup_errors).await.unwrap();
+    assert_eq!(
+        result,
+        Run::Completed {
+            outcomes: vec![expected],
+            cleanup_errors: vec!["removing worker-a.pid: permission denied".to_string()],
+        }
     );
 }

@@ -336,10 +336,16 @@ pub fn known(cells: &[Loaded], names: &[String]) -> Result<()> {
 /// How a cancellable suite run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Run<S> {
-    /// Every named cell ran to its end.
-    Completed(Vec<Outcome>),
-    /// The run stopped before finishing; every running bed was ended first.
-    Stopped(S),
+    /// Every named cell ran to its end, alongside any bed teardown errors.
+    Completed {
+        outcomes: Vec<Outcome>,
+        cleanup_errors: Vec<String>,
+    },
+    /// The run stopped before finishing, alongside any bed teardown errors.
+    Stopped {
+        signal: S,
+        cleanup_errors: Vec<String>,
+    },
 }
 
 /// Runs the cells that `names` name, `settings.jobs` at once. The outcomes
@@ -352,14 +358,24 @@ pub enum Run<S> {
 /// names, a link stands on its path, or another named cell has that folder.
 pub async fn run(cells: Vec<Loaded>, names: &[String], settings: Settings) -> Result<Vec<Outcome>> {
     match run_until(cells, names, settings, pending::<Infallible>()).await? {
-        Run::Completed(outcomes) => Ok(outcomes),
-        Run::Stopped(never) => match never {},
+        Run::Completed {
+            outcomes,
+            cleanup_errors,
+        } => {
+            ensure!(
+                cleanup_errors.is_empty(),
+                "failed to clean up every bed program:\n{}",
+                cleanup_errors.join("\n")
+            );
+            Ok(outcomes)
+        }
+        Run::Stopped { signal, .. } => match signal {},
     }
 }
 
 /// Like [`run`], stopping early when `stop` resolves. Every running cell task
 /// is cancelled and joined so its bed kills and reaps its programs before this
-/// returns [`Run::Stopped`].
+/// returns [`Run::Stopped`], carrying any teardown errors alongside the result.
 pub async fn run_until<F, S>(
     mut cells: Vec<Loaded>,
     names: &[String],
@@ -399,7 +415,10 @@ where
     let mut stop = pin!(stop);
     tokio::select! {
         biased;
-        signal = &mut stop => return Ok(Run::Stopped(signal)),
+        signal = &mut stop => return Ok(Run::Stopped {
+            signal,
+            cleanup_errors: Vec::new(),
+        }),
         () = ready(()) => {}
     }
     let settings = Arc::new(settings);
@@ -466,19 +485,17 @@ where
             cleanup_errors.join("\n")
         ));
     }
-    if !cleanup_errors.is_empty() {
-        bail!(
-            "failed to clean up every bed program:\n{}",
-            cleanup_errors.join("\n")
-        );
-    }
     if let Some(signal) = stopped {
-        return Ok(Run::Stopped(signal));
+        return Ok(Run::Stopped {
+            signal,
+            cleanup_errors,
+        });
     }
     outcomes.sort_by_key(|(index, _)| *index);
-    Ok(Run::Completed(
-        outcomes.into_iter().map(|(_, outcome)| outcome).collect(),
-    ))
+    Ok(Run::Completed {
+        outcomes: outcomes.into_iter().map(|(_, outcome)| outcome).collect(),
+        cleanup_errors,
+    })
 }
 
 /// Runs one cell: its bed, its script, its checks. A cell that could not

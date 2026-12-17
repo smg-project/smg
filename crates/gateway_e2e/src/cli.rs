@@ -21,7 +21,7 @@ use gateway_e2e::{
     cell::{self, Loaded},
     coverage::Coverage,
     documents,
-    suite::{self, Outcome, Run, Settings},
+    suite::{self, Outcome, Run, RunFolder, Settings},
 };
 use tokio::{
     runtime::Builder,
@@ -228,27 +228,68 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         .enable_all()
         .build()
         .context("building the async runtime")?;
-    match runtime.block_on(run_until_signal(cells, &args.names, settings))? {
-        Run::Completed(outcomes) => {
-            let code = report(&outcomes);
-            // A folder that could not be removed leaves the cells' verdict as it is.
-            match suite::close_run_folder(&out, made, &outcomes) {
-                Ok(Some(line)) => println!("{line}"),
-                Ok(None) => {}
-                Err(error) => eprintln!("gateway-e2e: {error:#}"),
+    let result = runtime.block_on(run_until_signal(cells, &args.names, settings))?;
+    Ok(ExitCode::from(finish_run(
+        result,
+        &out,
+        made,
+        &mut io::stdout(),
+        &mut io::stderr(),
+    )))
+}
+
+fn finish_run(
+    result: Run<StopSignal>,
+    out: &Path,
+    made: Option<RunFolder>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    match result {
+        Run::Completed {
+            outcomes,
+            cleanup_errors,
+        } => {
+            let code = report_to(&outcomes, stdout);
+            if cleanup_errors.is_empty() {
+                // A folder that could not be removed leaves the cells' verdict as it is.
+                match suite::close_run_folder(out, made, &outcomes) {
+                    Ok(Some(line)) => {
+                        let _ = writeln!(stdout, "{line}");
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = writeln!(stderr, "gateway-e2e: {error:#}");
+                    }
+                }
+                code
+            } else {
+                // Keep the run folder so retained .pid files and logs remain for recovery.
+                let _ = writeln!(
+                    stderr,
+                    "gateway-e2e: failed to clean up every bed program:\n{}",
+                    cleanup_errors.join("\n")
+                );
+                let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
+                suite::A_CELL_FAILED
             }
-            Ok(code)
         }
-        Run::Stopped(signal) => {
+        Run::Stopped {
+            signal,
+            cleanup_errors,
+        } => {
             // Fallible writes keep a closed pipe (for example from a foreground `tee`
             // stopped by the same signal) from turning exit 130/143 into a panic.
-            let _ = writeln!(
-                io::stderr(),
-                "gateway-e2e: interrupted by {}",
-                signal.name()
-            );
-            let _ = writeln!(io::stdout(), "the run folder is kept: {}", out.display());
-            Ok(ExitCode::from(signal.exit_code()))
+            let _ = writeln!(stderr, "gateway-e2e: interrupted by {}", signal.name());
+            if !cleanup_errors.is_empty() {
+                let _ = writeln!(
+                    stderr,
+                    "gateway-e2e: failed to clean up every bed program:\n{}",
+                    cleanup_errors.join("\n")
+                );
+            }
+            let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
+            signal.exit_code()
         }
     }
 }
@@ -337,27 +378,37 @@ fn program(named: Option<&Path>, default: &str) -> Result<PathBuf> {
 /// Prints one line a cell and each finding, then the count, and gives the
 /// run's exit code.
 fn report(outcomes: &[Outcome]) -> ExitCode {
+    ExitCode::from(report_to(outcomes, &mut io::stdout()))
+}
+
+fn report_to(outcomes: &[Outcome], out: &mut impl Write) -> u8 {
     for outcome in outcomes {
         let word = if outcome.passed() { "ok  " } else { "FAIL" };
-        println!(
+        let _ = writeln!(
+            out,
             "{word} {} ({:.1} s)",
             outcome.name,
             outcome.took.as_secs_f64()
         );
         for finding in &outcome.findings {
-            println!("     - {finding}");
+            let _ = writeln!(out, "     - {finding}");
         }
         if !outcome.passed() {
-            println!("     its logs and what it saw: {}", outcome.dir.display());
+            let _ = writeln!(
+                out,
+                "     its logs and what it saw: {}",
+                outcome.dir.display()
+            );
         }
     }
     let failed = outcomes.iter().filter(|outcome| !outcome.passed()).count();
-    println!(
+    let _ = writeln!(
+        out,
         "{}: {} passed, {failed} failed",
         counted(outcomes.len()),
         outcomes.len() - failed
     );
-    ExitCode::from(suite::exit_code(outcomes))
+    suite::exit_code(outcomes)
 }
 
 /// A count of cells, in words.

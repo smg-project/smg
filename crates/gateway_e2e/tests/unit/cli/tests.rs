@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, time::Duration};
 
 use gateway_e2e::cell::{CELL_FILE, SPEC_FILE};
 
@@ -65,4 +65,87 @@ fn a_run_looks_for_the_controller_only_where_a_cell_it_runs_states_one() {
             }
         }
     }
+}
+
+#[test]
+fn finish_run_prints_report_keeps_folder_and_fails_on_cleanup_errors() {
+    let (out, folder) = suite::new_run_folder().unwrap();
+    let outcome = Outcome {
+        name: "plans/one".to_string(),
+        findings: vec![],
+        took: Duration::from_millis(200),
+        dir: out.join("plans/one"),
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = finish_run(
+        Run::Completed {
+            outcomes: vec![outcome],
+            cleanup_errors: vec!["removing worker-a.pid: permission denied".to_string()],
+        },
+        &out,
+        Some(folder),
+        &mut stdout,
+        &mut stderr,
+    );
+    let kept = out.exists();
+    let _ = fs::remove_dir_all(&out);
+
+    let stdout = String::from_utf8(stdout).unwrap();
+    let stderr = String::from_utf8(stderr).unwrap();
+    assert_eq!(code, suite::A_CELL_FAILED);
+    assert!(kept, "run folder was removed despite cleanup errors");
+    assert!(stdout.contains("ok   plans/one"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("1 cell: 1 passed, 0 failed"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("the run folder is kept:"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("failed to clean up every bed program"),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("removing worker-a.pid: permission denied"),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn finish_run_preserves_signal_and_reports_cleanup_errors() {
+    let (out, folder) = suite::new_run_folder().unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = finish_run(
+        Run::Stopped {
+            signal: StopSignal::Terminate,
+            cleanup_errors: vec!["worker-a (pid 42) did not exit within 5 s".to_string()],
+        },
+        &out,
+        Some(folder),
+        &mut stdout,
+        &mut stderr,
+    );
+    let kept = out.exists();
+    let _ = fs::remove_dir_all(&out);
+
+    let stdout = String::from_utf8(stdout).unwrap();
+    let stderr = String::from_utf8(stderr).unwrap();
+    assert_eq!(code, StopSignal::Terminate.exit_code());
+    assert!(kept, "run folder was removed on signal stop");
+    assert!(
+        stderr.contains("interrupted by SIGTERM"),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("worker-a (pid 42) did not exit within 5 s"),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("the run folder is kept:"),
+        "stdout:\n{stdout}"
+    );
 }

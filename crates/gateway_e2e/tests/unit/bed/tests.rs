@@ -1700,7 +1700,7 @@ async fn reusing_a_run_folder_refuses_live_pid_files() {
         "spawn removed or overwrote live pid file"
     );
 
-    // An unparseable pid file is also refused rather than treated as stale.
+    // An unparsable pid file is also refused rather than treated as stale.
     fs::write(&pid_file, "not-a-pid\n").unwrap();
     let corrupt_err = format!("{:#}", own_run_folder(&dir).unwrap_err());
     assert!(
