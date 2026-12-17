@@ -1051,7 +1051,53 @@ impl PolledWidth {
     }
 }
 
+/// A native observation is ordered by the shared cache clock. The only
+/// in-place change is zero_queue_counts on the last cancellation, which
+/// clears request and resident counts without advancing that clock.
+fn native_order(row: &SchedulerLoadSnapshot) -> (Option<Instant>, bool) {
+    let drained = row.num_running_reqs == 0
+        && row.num_waiting_reqs == 0
+        && row.num_waiting_uncached_tokens == 0
+        && row.num_resident_tokens.unwrap_or(0) == 0;
+    (row.sampled_at, drained)
+}
+
 impl PushedFile {
+    /// Keep native poll-only peers in later stream votes and publications.
+    /// They have no stream receipt until their own observation arrives.
+    fn seed_native_rows(&mut self, load: &WorkerLoadResponse, version: Option<(u64, u64)>) {
+        let width = load
+            .verified_dp_rank_count()
+            .map_or(RowWidth::Unverified(0), |n| RowWidth::Verified {
+                count: n as usize,
+                pushed_floor: 0,
+            });
+        for row in &load.loads {
+            let Some(at) = row.sampled_at else {
+                continue;
+            };
+            if !value_bounds::considers(self.pusher.dp_rank(), row.dp_rank) || row.is_placeholder {
+                continue;
+            }
+            if let Err(i) = self
+                .report
+                .loads
+                .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
+            {
+                let sample = RankSample::default().polled(
+                    (at, at),
+                    Duration::ZERO,
+                    row,
+                    version,
+                    width,
+                    false,
+                );
+                self.samples.insert(i, sample);
+                self.report.loads.insert(i, row.clone());
+            }
+        }
+    }
+
     /// A poll-laid row has no push time and blocks push-only confirmation.
     fn oldest_push(&self) -> Option<Instant> {
         self.samples
@@ -2056,7 +2102,15 @@ impl<G: Generation> WorkerMonitor<G> {
                 return;
             }
             let anchor = WidthAnchor::take(&mut self.polled_dp_ranks.lock(), worker);
-            let started = PushedFile::started_by(worker, anchor);
+            let mut started = PushedFile::started_by(worker, anchor);
+            if observed_at.is_some() && *worker.connection_mode() == ConnectionMode::Zmq {
+                if let Some((load, ..)) = self.load_snapshot().report_for_worker(worker) {
+                    started.seed_native_rows(load, version);
+                    started.report.sampled_at = load.sampled_at;
+                    started.report.dp_rank_count = load.dp_rank_count;
+                    started.report.dp_rank_count_unverified = load.dp_rank_count_unverified;
+                }
+            }
             if let Some(left) = reports.insert(url.to_string(), started) {
                 // The report replaced was a worker's whose eviction is still
                 // to come. The sink forgets it here, under this hold, so the
@@ -2088,44 +2142,36 @@ impl<G: Generation> WorkerMonitor<G> {
         if dropped != 0 {
             Metrics::record_engine_load_values_dropped(url, dropped);
         }
-        let retired = file.width.retired(dp_rank, sampled_at);
         let slot = report
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank);
-        // The native cache and stream share a clock. A cancellation can
-        // clear the cached counts without advancing that clock. The queued
-        // copy must neither restore them nor vote without poll-only ranks.
+        let mut retired = file.width.retired(dp_rank, sampled_at);
         if observed_at.is_some() && *worker.connection_mode() == ConnectionMode::Zmq {
-            let published = self.load_snapshot();
-            let cached = slot
-                .ok()
-                .filter(|&i| file.samples[i].belongs_to(version))
-                .map(|i| &report.loads[i])
-                .or_else(|| {
-                    published
-                        .get(url)?
-                        .loads
-                        .iter()
-                        .find(|row| row.dp_rank == dp_rank)
-                });
-            if cached.is_some_and(|row| row.sampled_at == observed_at) {
-                if slot.is_ok() {
+            if let Some(i) = slot.ok().filter(|&i| file.samples[i].belongs_to(version)) {
+                let current = &report.loads[i];
+                if native_order(&fresh) <= native_order(current) {
                     file.last_push_receipt = file.last_push_receipt.max(Some(received_at));
                     if let Some(classic) = &self.classic {
                         classic.record_receipt(url, dp_rank, received_at);
                     }
+                    liveness::on_load_report(
+                        worker,
+                        runtime.as_deref(),
+                        report.total_waiting_reqs(),
+                        record.engine_silence(),
+                        record.reports_every_step(),
+                        record.prefill_pending(),
+                    );
+                    return;
                 }
-                liveness::on_load_report(
-                    worker,
-                    runtime.as_deref(),
-                    published
-                        .get(url)
-                        .map_or_else(|| report.total_waiting_reqs(), |r| r.total_waiting_reqs()),
-                    record.engine_silence(),
-                    record.reports_every_step(),
-                    record.prefill_pending(),
-                );
-                return;
+                // Native cache times can precede the poll that confirms
+                // a shrink. The surviving rank has its own pressure clock.
+                if file.width.confirmed_mask & file.width.polled_mask & rank_bit(dp_rank) != 0
+                    && current.sampled_at.is_some()
+                    && !current.is_placeholder
+                {
+                    retired = false;
+                }
             }
         }
         // Out-of-order pushes prove liveness but cannot replace a newer
@@ -2710,6 +2756,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut pushed = 0;
         let mut copied_pressure = 0;
         let mut copied_ranks = 0;
+        let mut native_survivors = 0;
         let mut oldest_copied = received;
         let mut refreshed = false;
         let mut excluded = false;
@@ -2728,6 +2775,17 @@ impl<G: Generation> WorkerMonitor<G> {
             if slot.is_none() && confirming && obsolete_omission(*rank, sample) {
                 return false;
             }
+            // A queued stream copy can arrive after the cache read.
+            // Compare native times before the poll-start cutoff. A
+            // cancellation can advance the clear without changing time.
+            let cache =
+                slot.filter(|&i| native && host.is_none() && load.loads[i].sampled_at.is_some());
+            let newer = cache.map_or(newer, |i| native_order(row) > native_order(&load.loads[i]));
+            let current_native = cache.is_some()
+                && newer
+                && !row.is_placeholder
+                && sample.counts_for_verdict(version)
+                && sample.advertised_width() == poll_target;
             if newer && slot.is_some() && dated & rank_bit(*rank) != 0 {
                 sample.corroborate(poll_target, asked);
             }
@@ -2754,7 +2812,10 @@ impl<G: Generation> WorkerMonitor<G> {
                                         && dated & rank_bit(*rank) != 0)
                             })
                     });
-            if !sample.keeps_rank(version, newer && !obsolete) {
+            if current_native {
+                native_survivors |= rank_bit(*rank);
+            }
+            if !sample.keeps_rank(version, newer && (!obsolete || current_native)) {
                 if let Some(i) = slot {
                     let polled_row = &mut load.loads[i];
                     // Capture the cached row's time before splicing pressure.
@@ -3018,12 +3079,14 @@ impl<G: Generation> WorkerMonitor<G> {
                     .filter(|_| copied_ranks & rank_bit(row.dp_rank) == 0)
                     .and(row.sampled_at)
             });
-            if pressure.is_some_and(|at| {
-                // The transport allowance can leave pressure live after
-                // capacity expires. Only a newer cutoff can retire it.
-                file.width.cutoff(row.dp_rank) > anchor.cutoff(row.dp_rank)
-                    && file.width.retired(row.dp_rank, at)
-            }) {
+            if native_survivors & rank_bit(row.dp_rank) == 0
+                && pressure.is_some_and(|at| {
+                    // The transport allowance can leave pressure live after
+                    // capacity expires. Only a newer cutoff can retire it.
+                    file.width.cutoff(row.dp_rank) > anchor.cutoff(row.dp_rank)
+                        && file.width.retired(row.dp_rank, at)
+                })
+            {
                 retired_voter |= sample.counts_for_verdict(version);
                 sample.verdict_excluded = true;
             }
@@ -3038,6 +3101,9 @@ impl<G: Generation> WorkerMonitor<G> {
                         != classic_sink::overload_vote(thresholds, &file.for_verdict(load, version))
                 })
         };
+        if native && !stale && width.mask & !rank_mask(&file.report) != 0 {
+            file.seed_native_rows(load, version);
+        }
         file.refresh_rank_count();
         let report = &file.report;
         if departed {
