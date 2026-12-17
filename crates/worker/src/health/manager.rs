@@ -64,7 +64,7 @@ use crate::{
     metrics_labels,
     registry::{
         event::{WorkerConnected, WorkerEvent, WorkerSignal},
-        Generation, WorkerId, WorkerOrigin, WorkerRegistry,
+        Generation, ProbeSnapshot, WorkerId, WorkerOrigin, WorkerRegistry,
     },
     runtime::WorkerRuntime,
     settings::UnhealthyRemovalScope,
@@ -528,6 +528,27 @@ impl ProbeSlot {
             health.check_interval_secs,
             config,
             should_remove_failed(registry, worker_id, config.remove_unhealthy),
+        )
+    }
+
+    /// The slot decided solely from a locked [`ProbeSnapshot`], without
+    /// re-reading registry ownership or labels outside the mutation lock.
+    fn of_snapshot(
+        worker: &dyn Worker,
+        status: WorkerStatus,
+        origin: Option<WorkerOrigin>,
+        config: &WorkerManagerConfig,
+    ) -> Self {
+        let metadata = worker.metadata();
+        let health = &metadata.health_config;
+        Self::of(
+            status,
+            health.disable_health_check,
+            health.check_interval_secs,
+            config,
+            removable_on_failure(origin, config.remove_unhealthy, || {
+                metadata.spec.labels.contains_key(DISCOVERY_PROVIDER_LABEL)
+            }),
         )
     }
 }
@@ -1096,20 +1117,18 @@ fn queue_due_probes<G: Generation>(
 
     let mut removals = Vec::new();
     for worker_id in due_ids {
-        let Some((worker, launched_status, expected_revision)) =
-            registry.snapshot_for_probe(&worker_id)
+        let Some(ProbeSnapshot {
+            worker,
+            status: launched_status,
+            revision: expected_revision,
+            origin,
+        }) = registry.snapshot_for_probe(&worker_id)
         else {
             next_check.remove(&worker_id);
             continue;
         };
 
-        let slot = ProbeSlot::of_worker(
-            registry,
-            &worker_id,
-            worker.as_ref(),
-            launched_status,
-            config,
-        );
+        let slot = ProbeSlot::of_snapshot(worker.as_ref(), launched_status, origin, config);
         let interval = match slot {
             ProbeSlot::Probe(interval) => interval,
             ProbeSlot::Unprobed => {
@@ -1836,25 +1855,35 @@ fn compute_next_status(
 /// provider registered it (it carries the provider label): the provider
 /// registers it again once its engine returns, while nothing would re-add a
 /// static or API-added one.
-fn should_remove_failed<G: Generation>(
-    registry: &Arc<WorkerRegistry<G>>,
-    worker_id: &WorkerId,
+fn removable_on_failure(
+    origin: Option<WorkerOrigin>,
     scope: UnhealthyRemovalScope,
+    is_discovered: impl FnOnce() -> bool,
 ) -> bool {
-    if registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh) {
+    if origin == Some(WorkerOrigin::Mesh) {
         return false;
     }
     match scope {
         UnhealthyRemovalScope::Disabled => false,
         UnhealthyRemovalScope::AllLocal => true,
-        UnhealthyRemovalScope::DiscoveryOwned => registry.get(worker_id).is_some_and(|worker| {
+        UnhealthyRemovalScope::DiscoveryOwned => is_discovered(),
+    }
+}
+
+fn should_remove_failed<G: Generation>(
+    registry: &Arc<WorkerRegistry<G>>,
+    worker_id: &WorkerId,
+    scope: UnhealthyRemovalScope,
+) -> bool {
+    removable_on_failure(registry.origin_of(worker_id), scope, || {
+        registry.get(worker_id).is_some_and(|worker| {
             worker
                 .metadata()
                 .spec
                 .labels
                 .contains_key(DISCOVERY_PROVIDER_LABEL)
-        }),
-    }
+        })
+    })
 }
 
 async fn submit_removal_job<G: Generation>(

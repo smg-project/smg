@@ -231,6 +231,15 @@ struct TransitionTestHooks {
     between_fleet_reads: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
 }
 
+/// Atomic per-worker snapshot captured under `worker_mutation_locks` before
+/// deciding whether to queue a health probe or a failed-worker removal.
+pub(crate) struct ProbeSnapshot {
+    pub(crate) worker: Arc<dyn Worker>,
+    pub(crate) status: WorkerStatus,
+    pub(crate) revision: u64,
+    pub(crate) origin: Option<WorkerOrigin>,
+}
+
 /// Worker registry with model-based indexing
 #[derive(Debug)]
 pub struct WorkerRegistry<G> {
@@ -560,17 +569,13 @@ impl<G: Generation> WorkerRegistry<G> {
         self.workers.get(worker_id).map(|entry| entry.clone())
     }
 
-    /// Look up a worker together with its status and revision under its
-    /// mutation lock.
+    /// Look up a worker together with its status, revision, and origin under
+    /// its mutation lock.
     ///
-    /// A same-URL replacement bumps the revision and may reset the status on
-    /// the shared runtime while holding that lock, so reading the handle,
-    /// status, and revision together guarantees they describe the same
-    /// instance.
-    pub(crate) fn snapshot_for_probe(
-        &self,
-        worker_id: &WorkerId,
-    ) -> Option<(Arc<dyn Worker>, WorkerStatus, u64)> {
+    /// A same-URL replacement bumps the revision and may update status or
+    /// ownership while holding that lock, so reading all four together
+    /// guarantees they describe the same instance.
+    pub(crate) fn snapshot_for_probe(&self, worker_id: &WorkerId) -> Option<ProbeSnapshot> {
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -585,7 +590,13 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         let status = worker.status();
         let revision = worker.revision();
-        Some((worker, status, revision))
+        let origin = self.worker_origins.get(worker_id).map(|entry| *entry);
+        Some(ProbeSnapshot {
+            worker,
+            status,
+            revision,
+            origin,
+        })
     }
 
     /// Look up a worker by its URL.

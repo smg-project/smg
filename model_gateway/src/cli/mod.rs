@@ -1658,10 +1658,10 @@ struct ServingArgs {
     #[arg(long, default_value_t = 3, help_heading = "Health Checks")]
     health_failure_threshold: u32,
 
-    /// Consecutive probe successes before a worker returns to rotation (at
-    /// least 1): a pending worker's reads are an interval apart, a demoted
-    /// worker's a probe timeout apart (or an interval, if that is shorter)
-    /// once one passes
+    /// Consecutive probe successes before a taken-out or failed worker returns
+    /// to rotation (at least 1), its reads a probe timeout apart (or an
+    /// interval, if that is shorter) once one passes; a pending worker enters on
+    /// its first passing probe
     #[arg(long, default_value_t = 2, help_heading = "Health Checks")]
     health_success_threshold: u32,
 

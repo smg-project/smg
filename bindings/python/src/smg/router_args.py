@@ -2869,8 +2869,9 @@ class RouterArgs:
             type=int,
             default=RouterArgs.health_success_threshold,
             help=(
-                "Number of consecutive health check successes before marking worker healthy"
-                " (at least 1)"
+                "Number of consecutive health check successes before a taken-out or"
+                " failed worker returns to rotation (at least 1; a pending worker"
+                " enters on its first passing check)"
             ),
         )
         health_group.add_argument(

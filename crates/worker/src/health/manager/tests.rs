@@ -3300,6 +3300,9 @@ impl Worker for ReplacedDuringProbeQueue {
     fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
         self.inner.runtime_state()
     }
+    fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {
+        self.inner.inherit_shared_state_from(other)
+    }
     fn load(&self) -> usize {
         self.inner.load()
     }
@@ -3418,6 +3421,100 @@ async fn a_replacement_during_probe_queue_is_not_admitted_by_the_replaced_worker
         WorkerStatus::Pending,
         "a pending replacement must not become Ready on its predecessor's passing probe"
     );
+}
+
+/// A Failed mesh import claimed as local after `snapshot_for_probe` must not
+/// queue a stale removal carrying the pre-claim revision.
+#[tokio::test]
+async fn a_failed_mesh_import_claimed_during_probe_queue_is_not_queued_for_stale_removal() {
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
+        worker_id: "peer-w1".to_string(),
+        model_id: "m".to_string(),
+        url: "http://remote:1".to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let worker_id = registry.get_id_by_url("http://remote:1").unwrap();
+
+    let old = Arc::new(ReplacedDuringProbeQueue {
+        inner: BasicWorkerBuilder::new("http://remote:1")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+        on_metadata: parking_lot::Mutex::new(None),
+    });
+    assert!(
+        registry.replace(&worker_id, old.clone()),
+        "install test wrapper keeping Mesh origin"
+    );
+    assert_eq!(registry.origin_of(&worker_id), Some(WorkerOrigin::Mesh));
+    old.set_status(WorkerStatus::Failed);
+    let old_revision = old.revision();
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://remote:1")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+    );
+    let replace_registry = Arc::clone(&registry);
+    let replace_id = worker_id.clone();
+    let replace_worker = Arc::clone(&replacement);
+    *old.on_metadata.lock() = Some(Box::new(move || {
+        assert!(
+            replace_registry.replace_claiming_local(&replace_id, replace_worker, old_revision),
+            "claiming local ownership at old_revision succeeds"
+        );
+    }));
+
+    let config = config_removing(UnhealthyRemovalScope::AllLocal);
+    let now = tokio::time::Instant::now();
+    let mut next_check = HashMap::from([(worker_id.clone(), now)]);
+    let mut in_flight = HashSet::new();
+    let mut probes: ProbeFutures = FuturesUnordered::new();
+    let removals = queue_due_probes(
+        &registry,
+        &config,
+        &mut next_check,
+        &mut in_flight,
+        &mut probes,
+        now,
+    );
+
+    assert!(
+        removals.is_empty(),
+        "a pre-claim Mesh snapshot must not queue a stale removal with revisions {:?}",
+        removals
+            .iter()
+            .map(|r| r.expected_revision)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        next_check.contains_key(&worker_id),
+        "a pre-claim Mesh snapshot must keep its schedule entry"
+    );
+    assert_eq!(replacement.status(), WorkerStatus::Failed);
+    assert!(replacement.revision() > old_revision);
+
+    // Once the claim is visible in the snapshot, queuing removal carries the
+    // claimed worker's current revision.
+    in_flight.clear();
+    next_check.insert(worker_id.clone(), now);
+    let removals = queue_due_probes(
+        &registry,
+        &config,
+        &mut next_check,
+        &mut in_flight,
+        &mut probes,
+        now,
+    );
+    assert_eq!(removals.len(), 1);
+    assert_eq!(removals[0].expected_revision, replacement.revision());
+    assert!(!next_check.contains_key(&worker_id));
 }
 
 /// Spawn a loopback HTTP server stubbing the engine admin endpoints,
