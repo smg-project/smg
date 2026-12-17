@@ -612,7 +612,7 @@ impl F16Formula {
     #[inline(always)]
     pub(crate) fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
         debug_assert_eq!(dst.len(), src.len() * 2);
-        #[cfg(test)]
+        #[cfg(all(test, target_arch = "x86_64"))]
         f16_formula_probe::record();
         #[cfg(target_arch = "x86_64")]
         avx2::write_f16_affine(dst, src, self.slope[channel], self.intercept[channel]);
@@ -624,7 +624,7 @@ impl F16Formula {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) mod f16_formula_probe {
     use std::cell::Cell;
 
@@ -4929,5 +4929,225 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Verifies `F16Formula` matches table words across normalizations, FMA,
+    /// no-FMA, scalar, dirty guard buffers, unaligned offsets, and all lengths.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn f16_formula_matches_tables_across_normalizations_lengths_and_offsets() {
+        assert_eq!(size_of::<Option<Bf16Formula>>(), 32);
+        assert_eq!(size_of::<WireWriter>(), 48);
+        let norms = [
+            ("clip", three_channel_norm()),
+            (
+                "gemma4",
+                PixelNorm {
+                    scale: 1.0 / 255.0,
+                    offset: [0.0; 3],
+                    divisor: [1.0; 3],
+                    channel_block: 256,
+                },
+            ),
+            (
+                "sym_half",
+                PixelNorm {
+                    scale: 1.0 / 255.0,
+                    offset: [0.5; 3],
+                    divisor: [0.5; 3],
+                    channel_block: 196,
+                },
+            ),
+            (
+                "imagenet",
+                PixelNorm {
+                    scale: 1.0 / 255.0,
+                    offset: [0.485, 0.456, 0.406],
+                    divisor: [0.229, 0.224, 0.225],
+                    channel_block: 196,
+                },
+            ),
+        ];
+        let all_bytes: [u8; 256] = std::array::from_fn(|i| i as u8);
+        for (name, norm) in &norms {
+            let tables = norm.table_f32().map(|ch| ch.map(f32_to_f16_bits));
+            let formula = F16Formula::for_norm(norm);
+            if vector::detected_f16c() {
+                let formula = formula.expect("F16C host selects F16Formula");
+                for (ch, table) in tables.iter().enumerate() {
+                    let want: Vec<u8> = table.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let mut got = vec![0xA5u8; 512];
+                    formula.write_run(&mut got, &all_bytes, ch);
+                    assert_eq!(got, want, "{name} ch {ch} write_run");
+
+                    let recip = 1.0_f32 / norm.divisor[ch];
+                    let (slope, intercept) = (norm.scale * recip, -norm.offset[ch] * recip);
+                    let mut nofma = vec![0xA5u8; 512];
+                    vector::write_f16_affine_nofma_for_test(
+                        &mut nofma, &all_bytes, slope, intercept,
+                    );
+                    let mut scalar = vec![0xA5u8; 512];
+                    vector::write_f16_affine_scalar(&mut scalar, &all_bytes, slope, intercept);
+                    assert_eq!(nofma, scalar, "{name} ch {ch} nofma vs scalar");
+                    assert_eq!(nofma, want, "{name} ch {ch} nofma vs table");
+                }
+            } else {
+                assert!(formula.is_none());
+            }
+        }
+
+        if let Some(formula) = F16Formula::for_norm(&three_channel_norm()) {
+            let tables = three_channel_norm()
+                .table_f32()
+                .map(|ch| ch.map(f32_to_f16_bits));
+            for len in (0..=67usize).chain([196, 256, 512, 8192]) {
+                let src: Vec<u8> = (0..len).map(|i| ((i * 53 + 11) % 256) as u8).collect();
+                for (ch, table) in tables.iter().enumerate() {
+                    let want: Vec<u8> = src
+                        .iter()
+                        .flat_map(|&v| table[usize::from(v)].to_le_bytes())
+                        .collect();
+                    for off in 0..4usize {
+                        let mut guard = vec![0xA5u8; off + len * 2 + 16];
+                        formula.write_run(&mut guard[off..off + len * 2], &src, ch);
+                        assert!(guard[..off].iter().all(|&b| b == 0xA5));
+                        assert_eq!(&guard[off..off + len * 2], want.as_slice());
+                        assert!(guard[off + len * 2..].iter().all(|&b| b == 0xA5));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Verifies missing F16C, corrupted tables, non-reproducible norms, and NaN
+    /// scales decline `F16Formula`, and processors dispatch `F16Formula` on `f16`.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn f16_formula_fallbacks_and_processor_dispatch() {
+        use crate::{
+            vision::{
+                preprocessor_config::PreProcessorConfig,
+                processors::{Gemma4Processor, Glm53FlashProcessor, Qwen3VLProcessor},
+            },
+            VisionPreProcessor,
+        };
+
+        let clip = three_channel_norm();
+        let clip_tables = clip.table_f32().map(|ch| ch.map(f32_to_f16_bits));
+        assert!(
+            F16Formula::reproducing_with(&clip, &clip_tables, false).is_none(),
+            "missing F16C must decline F16Formula"
+        );
+        for ch in 0..3 {
+            let mut bad = clip_tables;
+            bad[ch][128] ^= 1;
+            assert!(
+                F16Formula::reproducing_with(&clip, &bad, true).is_none(),
+                "1-ULP mismatch on channel {ch} must decline"
+            );
+        }
+
+        // Finite norm whose affine rounding disagrees at byte 51 on both FMA and mul+add.
+        let mismatch_norm = PixelNorm {
+            scale: 1.0 / 255.0,
+            offset: [0.2; 3],
+            divisor: [0.003; 3],
+            channel_block: 256,
+        };
+        assert!(
+            F16Formula::for_norm(&mismatch_norm).is_none(),
+            "non-reproducible finite norm must decline F16Formula"
+        );
+
+        // Non-finite scale declines F16Formula and keeps main's bfloat16 bytes.
+        let nan_norm = PixelNorm {
+            scale: f32::NAN,
+            ..clip
+        };
+        assert!(F16Formula::for_norm(&nan_norm).is_none());
+        let nan_bf16 = WireWriter::new(&nan_norm, EncoderDtype::BFloat16).unwrap();
+        let nan_tables = nan_norm.table_f32().map(|ch| ch.map(f32_to_bf16_bits));
+        let all_bytes: [u8; 256] = std::array::from_fn(|i| i as u8);
+        let mut got_nan = vec![0u8; 512];
+        nan_bf16.write_run(&mut got_nan, &all_bytes, 0);
+        let want_nan: Vec<u8> = nan_tables[0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(got_nan, want_nan, "NaN scale keeps main's bfloat16 bytes");
+
+        // Processor dispatch: 28x28 runs inline on the calling thread in all three
+        // processors, so thread-local probe counts are race-free.
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(28, 28, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 9) as u8, ((x ^ y) * 5) as u8])
+        }));
+        let q3 = Qwen3VLProcessor::from_preprocessor_config(&PreProcessorConfig {
+            min_pixels: Some(1),
+            ..Default::default()
+        });
+        let g4 = Gemma4Processor::new();
+        let glm = Glm53FlashProcessor::from_config_for(
+            &PreProcessorConfig::default(),
+            crate::Modality::Image,
+        )
+        .unwrap();
+        for (name, proc) in [
+            ("qwen3_vl", &q3 as &dyn VisionPreProcessor),
+            ("gemma4", &g4),
+            ("glm53_flash", &glm),
+        ] {
+            let b0 = f16_formula_probe::count();
+            let got_f16 = proc
+                .preprocess_wire(&[&img], EncoderDtype::Float16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float16);
+            let hits_f16 = f16_formula_probe::count() - b0;
+            let want_f16 = proc
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float16);
+            assert_eq!(got_f16, want_f16, "{name} f16 bytes");
+            assert_eq!(
+                hits_f16 > 0,
+                vector::detected_f16c(),
+                "{name} f16 must dispatch F16Formula iff F16C is present"
+            );
+
+            let b1 = f16_formula_probe::count();
+            let got_bf16 = proc
+                .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::BFloat16);
+            let hits_bf16 = f16_formula_probe::count() - b1;
+            let want_bf16 = proc
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::BFloat16);
+            assert_eq!(got_bf16, want_bf16, "{name} bf16 bytes");
+            assert_eq!(hits_bf16, 0, "{name} bf16 must never call F16Formula");
+        }
+
+        // Non-reproducible finite norm takes WireWriter table fallback with exact bytes.
+        let mismatch_tables = mismatch_norm.table_f32().map(|ch| ch.map(f32_to_f16_bits));
+        let fallback_writer = WireWriter::new(&mismatch_norm, EncoderDtype::Float16).unwrap();
+        assert!(matches!(
+            fallback_writer,
+            WireWriter::Half { formula: None, .. }
+        ));
+        let b2 = f16_formula_probe::count();
+        for (ch, table) in mismatch_tables.iter().enumerate() {
+            let mut got = vec![0xA5u8; 512];
+            fallback_writer.write_run(&mut got, &all_bytes, ch);
+            let want: Vec<u8> = table.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(got, want, "non-reproducible norm fallback ch {ch}");
+        }
+        assert_eq!(
+            f16_formula_probe::count() - b2,
+            0,
+            "non-reproducible norm must take WireWriter table fallback"
+        );
     }
 }
