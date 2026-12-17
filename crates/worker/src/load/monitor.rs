@@ -2855,7 +2855,10 @@ impl<G: Generation> WorkerMonitor<G> {
             || anchor.dates_departure(&width, omitted != 0)
             || (omitted != 0
                 && file.report.loads.iter().zip(&file.samples).any(|(row, s)| {
-                    omitted & rank_bit(row.dp_rank) != 0 && s.advertised_width() > 0
+                    omitted & rank_bit(row.dp_rank) != 0
+                        && (s.advertised_width() > 0
+                            || s.explicit_width
+                                .is_some_and(|(_, at)| !anchor.retired(row.dp_rank, at)))
                 }))
         {
             width.mask
@@ -3124,6 +3127,23 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 native_covered += 1;
             }
+            // A full listing corroborates a matching live advertisement.
+            // An older count correction cannot keep the former width alive.
+            if confirming
+                && clear_floor
+                && slot.is_some()
+                && polled_verified == Some(poll_target)
+                && sample
+                    .explicit_width
+                    .is_some_and(|(n, at)| n == poll_target && at >= asked)
+                && matches!(sample.width, RowWidth::Verified { count, pushed_floor }
+                    if count == poll_target && pushed_floor > count)
+            {
+                sample.width = RowWidth::Verified {
+                    count: poll_target,
+                    pushed_floor: poll_target,
+                };
+            }
             if clear_floor
                 && slot.is_some()
                 && polled_verified.is_some()
@@ -3195,7 +3215,7 @@ impl<G: Generation> WorkerMonitor<G> {
             file.retain_rows(|row, _| width.mask & rank_bit(row.dp_rank) != 0);
         }
         let departed = file.report.loads.len() < on_file;
-        if departed && dated != 0 && dated == width.mask {
+        if confirming && departed && dated != 0 && dated == width.mask {
             // A push-only departure can predate the first poll anchor.
             file.width.retire_before(asked);
         }
@@ -3287,8 +3307,9 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         // A discarded push cannot date the surviving pressure rows.
         // Replaying the same gRPC pushes keeps their publication cutoff.
-        let replay = !native && pushed == on_file && pushed == load.loads.len();
-        if replay && pushed > 0 {
+        let retained = pushed + copied_pressure;
+        let replay = !native && retained > 0 && retained == on_file && retained == load.loads.len();
+        if replay {
             load.sampled_at = report.sampled_at;
         } else if pushed > 0 || copied_pressure > 0 {
             load.sampled_at = load.loads.iter().filter_map(|row| row.sampled_at).min();
@@ -3298,7 +3319,7 @@ impl<G: Generation> WorkerMonitor<G> {
         if !stale && (refreshed || pushed > 0) {
             // A replay of a mixed file must retain the oldest part of
             // the publication, even when a push arrived during the RPC.
-            file.report.sampled_at = if pushed == 0 && !native {
+            file.report.sampled_at = if pushed == 0 && !native && !replay {
                 Some(oldest_copied)
             } else {
                 load.sampled_at

@@ -2281,6 +2281,22 @@ async fn rank_width_a_failed_initial_poll_cannot_supply_an_idle_peer() {
     assert!(w.is_overloaded());
 }
 
+fn pinned_member(monitor: &WorkerMonitor) -> Arc<dyn Worker> {
+    let w: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("tcp://localhost:31006")
+            .connection_mode(ConnectionMode::Zmq)
+            .dp_config(1, 2)
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(8),
+                token_usage: Some(0.8),
+            })
+            .build(),
+    );
+    w.set_status(WorkerStatus::Ready);
+    monitor.worker_registry.register(w.clone()).unwrap();
+    w
+}
+
 #[tokio::test]
 async fn rank_width_an_unverified_pinned_poll_and_its_stream_copy_vote_once() {
     let clears = Arc::new(AtomicUsize::new(0));
@@ -2289,18 +2305,7 @@ async fn rank_width_an_unverified_pinned_poll_and_its_stream_copy_vote_once() {
         Arc::new(AtomicUsize::new(1)),
         ConnectionMode::Zmq,
     );
-    let w: Arc<dyn Worker> = Arc::new(
-        BasicWorkerBuilder::new("tcp://localhost:31006")
-            .connection_mode(ConnectionMode::Zmq)
-            .dp_config(1, 2)
-            .overload_defaults(OverloadThresholds {
-                waiting_requests: Some(8),
-                token_usage: None,
-            })
-            .build(),
-    );
-    w.set_status(WorkerStatus::Ready);
-    monitor.worker_registry.register(w.clone()).unwrap();
+    let w = pinned_member(&monitor);
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
     let mut poll = poll_response(&[(1, 0)], 1, true);
@@ -2318,4 +2323,74 @@ async fn rank_width_an_unverified_pinned_poll_and_its_stream_copy_vote_once() {
         }),
     );
     assert_eq!(clears.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn rank_width_a_partial_departure_cannot_retire_an_unlisted_busy_rank() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 2] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(3, 4).with_requests(0, 0), t);
+    }
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&w, 1, &pushed(0).with_requests(0, 8), at(1010));
+    assert!(w.is_overloaded());
+    let report = versioned_poll(
+        &monitor,
+        &w,
+        at(1000),
+        poll_response(&[(0, 1000)], 1, false),
+    );
+    assert!(report.verified_dp_rank_count().is_none());
+    assert!(!monitor.has_receipt(w.url(), 2));
+    assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_a_versioned_reconnect_rechecks_the_restored_kv_veto() {
+    let (monitor, _) = counting_monitor_for(
+        Arc::default(),
+        Arc::new(AtomicUsize::new(1)),
+        ConnectionMode::Zmq,
+    );
+    let w = pinned_member(&monitor);
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let idle = rank_push(2, 4).with_requests(0, 0);
+    monitor.apply_load_observation(
+        &w,
+        1,
+        &idle,
+        at(10),
+        Some(LoadObservation {
+            sampled_at: t,
+            revision: 0,
+        }),
+    );
+    monitor.flush_pushed();
+    publish_native(
+        &monitor,
+        &w,
+        at(400),
+        1,
+        Some(WorkerLoadResponse::default()),
+    );
+    monitor.apply_load_observation(
+        &w,
+        1,
+        &idle.token_usage(0.9),
+        at(440),
+        Some(LoadObservation {
+            sampled_at: at(399),
+            revision: 1,
+        }),
+    );
+    assert!(!w.is_overloaded());
+    let mut reply = poll_response(&[(1, 0)], 1, false);
+    reply.loads[0].num_waiting_reqs = 8;
+    reply.loads[0].sampled_at = Some(at(399));
+    publish_native(&monitor, &w, at(450), 1, Some(reply));
+    assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 0);
+    assert!(w.is_overloaded());
 }
