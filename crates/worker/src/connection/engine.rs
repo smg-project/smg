@@ -16,7 +16,7 @@ use std::{
     fmt,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
@@ -44,6 +44,12 @@ type ConnectionCell = OnceCell<Arc<dyn EngineConnection>>;
 /// Load records from a remote RPC or a native engine's cached reports.
 pub type LoadRecordStream =
     Pin<Box<dyn futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Send>>;
+
+/// A native stream can supply the cache's monotonic observation time.
+/// Remote records carry only their age relative to local delivery.
+pub type LoadObservationStream = Pin<
+    Box<dyn futures::Stream<Item = Result<(KvEventBatch, Option<Instant>), tonic::Status>> + Send>,
+>;
 
 /// A worker's connection generation. Compatible replacements adopt the slot
 /// itself so a probe from either worker can retire its observed generation.
@@ -219,6 +225,16 @@ pub trait EngineConnection: Any + Send + Sync {
         _dp_rank: Option<usize>,
     ) -> Result<LoadRecordStream, tonic::Status> {
         self.subscribe_load_records().await
+    }
+
+    /// Preserve a local sample time without changing the wire record.
+    async fn subscribe_load_observations_for(
+        &self,
+        dp_rank: Option<usize>,
+    ) -> Result<LoadObservationStream, tonic::Status> {
+        use futures::TryStreamExt;
+        let records = self.subscribe_load_records_for(dp_rank).await?;
+        Ok(Box::pin(records.map_ok(|batch| (batch, None))))
     }
 }
 

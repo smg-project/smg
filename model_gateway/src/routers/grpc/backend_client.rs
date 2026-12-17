@@ -41,7 +41,7 @@ use smg_grpc_client::{
 use smg_worker::{
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
-        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
+        HealthAnswer, LoadObservationStream, LoadRecordStream, LoadSource, ZmqLink,
     },
     identity::{
         basic::{RuntimeType, Worker},
@@ -544,6 +544,27 @@ impl EngineConnection for BackendClient {
                 .subscribe_load_records()
                 .await
                 .map(|stream| Box::pin(stream) as LoadRecordStream),
+            Self::Zmq(client) => {
+                use futures::TryStreamExt;
+                Ok(Box::pin(
+                    super::zmq_loads::records(client, dp_rank)?.map_ok(|(batch, _)| batch),
+                ))
+            }
+        }
+    }
+
+    async fn subscribe_load_observations_for(
+        &self,
+        dp_rank: Option<usize>,
+    ) -> Result<LoadObservationStream, tonic::Status> {
+        use futures::TryStreamExt;
+        match self {
+            Self::Grpc(client) => Ok(Box::pin(
+                client
+                    .subscribe_load_records()
+                    .await?
+                    .map_ok(|batch| (batch, None)),
+            )),
             Self::Zmq(client) => super::zmq_loads::records(client, dp_rank),
         }
     }
@@ -902,6 +923,13 @@ impl EngineConnection for Fronted {
         dp_rank: Option<usize>,
     ) -> Result<LoadRecordStream, tonic::Status> {
         self.front.subscribe_load_records_for(dp_rank).await
+    }
+
+    async fn subscribe_load_observations_for(
+        &self,
+        dp_rank: Option<usize>,
+    ) -> Result<LoadObservationStream, tonic::Status> {
+        self.front.subscribe_load_observations_for(dp_rank).await
     }
 }
 
