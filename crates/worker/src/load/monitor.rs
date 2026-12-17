@@ -944,11 +944,12 @@ fn rank_mask(load: &WorkerLoadResponse) -> u64 {
         .fold(0, |mask, row| mask | rank_bit(row.dp_rank))
 }
 
-/// Whether a poll carries per-rank telemetry (gRPC `GetLoads`, even when KV
-/// capacity is unprofiled, or HTTP with absolute token capacity) rather than an
-/// aggregated ratio-only `/metrics` scrape.
-fn carries_per_rank_telemetry(is_grpc: bool, load: &WorkerLoadResponse) -> bool {
-    is_grpc || load.has_absolute_token_data()
+/// Both native transports name ranks before KV profiling completes.
+fn carries_per_rank_telemetry(worker: &dyn Worker, load: &WorkerLoadResponse) -> bool {
+    matches!(
+        worker.connection_mode(),
+        ConnectionMode::Grpc | ConnectionMode::Zmq
+    ) || load.has_absolute_token_data()
 }
 
 /// Whether a poll establishes the complete set of managed DP ranks.
@@ -967,10 +968,9 @@ fn confirms_complete_ranks(load: &WorkerLoadResponse) -> bool {
 /// Floor a non-empty per-rank poll's `dp_rank_count` at the worker's static
 /// declared DP width while leaving aggregated ratio-only `/metrics` scrapes complete.
 fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResponse) {
-    let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
     if !load.loads.is_empty()
         && load.ranks_are_dp_ranks()
-        && carries_per_rank_telemetry(is_grpc, load)
+        && carries_per_rank_telemetry(worker.as_ref(), load)
     {
         let declared = declared_dp_ranks(worker).unwrap_or(1);
         if declared > 1 {
@@ -1015,7 +1015,10 @@ impl PolledWidth {
         } else {
             // gRPC servicers (e.g. Python vLLM `scheduler_loads.py`) advertise
             // managed width via `dp_rank_count`; HTTP `/v1/loads` uses row count.
-            let advertised = if *worker.connection_mode() == ConnectionMode::Grpc {
+            let advertised = if matches!(
+                worker.connection_mode(),
+                ConnectionMode::Grpc | ConnectionMode::Zmq
+            ) {
                 usize::try_from(load.dp_rank_count).unwrap_or(0)
             } else {
                 0
@@ -1033,10 +1036,7 @@ impl PolledWidth {
             declared: declared_dp_ranks(worker).unwrap_or(1),
             polled,
             complete: !self_contradicts && confirms_complete_ranks(load),
-            mask: if carries_per_rank_telemetry(
-                *worker.connection_mode() == ConnectionMode::Grpc,
-                load,
-            ) {
+            mask: if carries_per_rank_telemetry(worker.as_ref(), load) {
                 mask
             } else {
                 0
@@ -1575,11 +1575,9 @@ impl RankSample {
             pushed_sample_at: None,
             last_pushed_at: self.last_pushed_at,
             poll_receipt: Some(at).max(self.poll_receipt.filter(|_| self.belongs_to(version))),
-            // Measured pushes are backdated by a transport margin.
-            // Only a record predating the request even with that
-            // allowance is unambiguously older than the poll.
-            verdict_floor: asked
-                .min(at)
+            // A native cache records its exact observation time. Remote
+            // pushes allow for the transport margin before the request.
+            verdict_floor: (if margin.is_zero() { at } else { asked.min(at) })
                 .checked_sub(margin)
                 .max(self.verdict_floor.filter(|_| self.belongs_to(version))),
             explicit_width: None,
@@ -1998,6 +1996,17 @@ impl<G: Generation> WorkerMonitor<G> {
         record: &R,
         received_at: Instant,
     ) {
+        self.apply_load_observation(worker, dp_rank, record, received_at, None);
+    }
+
+    pub(crate) fn apply_load_observation<R: LoadRecord>(
+        self: &Arc<Self>,
+        worker: &Arc<dyn Worker>,
+        dp_rank: i32,
+        record: &R,
+        received_at: Instant,
+        observed_at: Option<Instant>,
+    ) {
         if dp_rank < 0
             || worker
                 .dp_rank()
@@ -2009,11 +2018,13 @@ impl<G: Generation> WorkerMonitor<G> {
         let version = self.classic.as_ref().and_then(|sink| sink.version());
         // Direct ZMQ measures age from receipt in this gateway.
         let margin = push_margin(worker.as_ref());
-        let sampled_at = record
-            .age()
-            .checked_add(margin)
-            .and_then(|age| received_at.checked_sub(age))
-            .unwrap_or(received_at);
+        let sampled_at = observed_at.unwrap_or_else(|| {
+            record
+                .age()
+                .checked_add(margin)
+                .and_then(|age| received_at.checked_sub(age))
+                .unwrap_or(received_at)
+        });
         let url = worker.url();
         // The stream pushes: silence from this worker is judged by the
         // stream's cadence from now on (`liveness`, the stale rule).
@@ -2409,7 +2420,6 @@ impl<G: Generation> WorkerMonitor<G> {
         load: &mut WorkerLoadResponse,
         polled_rows: usize,
     ) {
-        let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
         let mut min_count = if load.loads.len() > polled_rows {
             load.loads.len()
         } else {
@@ -2417,7 +2427,7 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         if worker.dp_rank().is_none()
             && load.ranks_are_dp_ranks()
-            && carries_per_rank_telemetry(is_grpc, load)
+            && carries_per_rank_telemetry(worker.as_ref(), load)
         {
             let learned = match file {
                 Some(f) => f.samples.iter().fold(
@@ -3013,10 +3023,14 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         // A rejected receipt can flush the file again. An omitted,
         // already published push does not date the new poll.
-        if !stale && refreshed && pushed == 0 {
-            // Only the rows this reply refreshed date its publication.
-            // Omitted ranks keep their own per-row sample times.
-            file.report.sampled_at = Some(oldest_copied);
+        if !stale && refreshed {
+            // A replay of a mixed file must retain the oldest part of
+            // the publication, even when a push arrived during the RPC.
+            file.report.sampled_at = if pushed == 0 {
+                Some(oldest_copied)
+            } else {
+                load.sampled_at
+            };
         }
         MergedPoll {
             pushed,
