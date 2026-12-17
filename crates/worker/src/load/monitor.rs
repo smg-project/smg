@@ -789,9 +789,6 @@ impl PushedFile {
 
     // A merged poll can omit, add or reorder ranks relative to the file.
     fn pushed_limit_index(&self, row: &SchedulerLoadSnapshot) -> Option<usize> {
-        if row.is_placeholder || row.max_running_requests <= 0 {
-            return None;
-        }
         self.report
             .loads
             .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
@@ -809,11 +806,11 @@ impl PushedFile {
         // A later replay must not commit an increase from that batch.
         if load.current_ranks().next().is_none() {
             for row in &load.loads {
-                if let Some(i) = self.pushed_limit_index(row) {
-                    if let Some(limit) = &mut self.samples[i].pushed_limit {
-                        limit.pending_width = None;
-                    }
-                }
+                let Some(i) = self.pushed_limit_index(row) else {
+                    continue;
+                };
+                let sample = &mut self.samples[i];
+                sample.pushed_limit = sample.pushed_limit.and_then(PushedLimit::rollback);
             }
             return;
         }
@@ -823,31 +820,39 @@ impl PushedFile {
         let mut differences = [0_i64; 2];
         for row in &load.loads {
             complete &= row.max_running_requests > 0;
+            if row.is_placeholder || row.max_running_requests <= 0 {
+                continue;
+            }
             let Some(i) = self.pushed_limit_index(row) else {
                 continue;
             };
             if let Some(limit) = self.samples[i].pushed_limit {
                 complete &= limit.value > 0;
-                let (newest, ceiling) = limit.bounds(present, partial, row);
+                let (newest, ceiling) =
+                    limit.bounds(present, self.samples[i].pushed_width, partial, row);
                 differences[usize::from(row.verdict_excluded)] +=
                     i64::from(newest) - i64::from(ceiling);
             }
         }
         for row in &mut load.loads {
+            if row.is_placeholder || row.max_running_requests <= 0 {
+                continue;
+            }
             let Some(i) = self.pushed_limit_index(row) else {
                 continue;
             };
+            let advertised = self.samples[i].pushed_width;
             let Some(limit) = &mut self.samples[i].pushed_limit else {
                 continue;
             };
-            let (newest, ceiling) = limit.bounds(present, partial, row);
+            let (newest, ceiling) = limit.bounds(present, advertised, partial, row);
             row.max_running_requests = if differences[usize::from(row.verdict_excluded)] <= 0 {
                 newest
             } else {
                 ceiling
             };
             if complete {
-                limit.accepted = Some(row.max_running_requests);
+                limit.accepted = Some((limit.sampled_at, row.max_running_requests));
                 if limit.pending_width.is_some_and(|needed| needed <= present) {
                     limit.pending_width = None;
                 }
@@ -977,16 +982,28 @@ impl PushedFile {
 struct PushedLimit {
     sampled_at: Instant,
     value: i32,
-    accepted: Option<i32>,
+    accepted: Option<(Instant, i32)>,
     /// Width advertised with a change that has yet to reach a complete report.
     pending_width: Option<usize>,
 }
 
 impl PushedLimit {
+    fn rollback(mut self) -> Option<Self> {
+        (self.sampled_at, self.value) = self.accepted?;
+        self.pending_width = None;
+        Some(self)
+    }
+
     /// Compare the newest samples with the last complete window adjusted
     /// only for fresh changes. Before a rank's first complete publication
     /// its incoming row bounds what a replay can contribute.
-    fn bounds(self, present: usize, partial: bool, row: &SchedulerLoadSnapshot) -> (i32, i32) {
+    fn bounds(
+        self,
+        present: usize,
+        advertised: usize,
+        partial: bool,
+        row: &SchedulerLoadSnapshot,
+    ) -> (i32, i32) {
         let incoming = row.max_running_requests;
         if self.value <= 0 {
             return (0, 0);
@@ -996,14 +1013,20 @@ impl PushedLimit {
             if partial && row.sampled_at == Some(self.sampled_at) && incoming == self.value {
                 return (incoming, incoming);
             }
-            // A replay defers the entire redistribution, including reductions.
-            let held = self.accepted.unwrap_or_else(|| incoming.min(self.value));
-            return (held, held);
+            // Even a deferred change participates in the comparison of
+            // whole totals: do not restore an old contribution in isolation.
+            return (
+                self.value,
+                self.accepted.map_or(incoming, |(_, value)| value),
+            );
         }
         let ceiling = match (self.accepted, self.pending_width) {
+            // A narrower replay no longer constrains the increase once
+            // the ranks missing from that replay have arrived.
+            (None, Some(needed)) if needed > advertised => self.value,
             (None, _) => incoming,
             (Some(_), Some(_)) => self.value,
-            (Some(accepted), None) => accepted,
+            (Some((_, accepted)), None) => accepted,
         };
         (self.value, ceiling)
     }
@@ -1551,7 +1574,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     sampled_at,
                     value,
                     accepted,
-                    pending_width: (accepted != Some(value)).then_some(stated.pushed_width),
+                    pending_width: (accepted.map(|(_, n)| n) != Some(value))
+                        .then_some(stated.pushed_width),
                 });
             }
         }
