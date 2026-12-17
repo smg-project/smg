@@ -1858,7 +1858,8 @@ impl AppContextBuilder {
     /// routing prices a worker by a record at the engine's cadence rather
     /// than by the last poll (`start_kv_stream` picks the kind per worker,
     /// for a registration and for an update that rebuilt the worker alike;
-    /// HTTP and ZMQ workers are never subscribed). The monitor itself
+    /// direct ZMQ workers stream their cached load records, HTTP workers are
+    /// never subscribed). The monitor itself
     /// is cheap (empty maps) and stays dormant until workers are added; a
     /// model without an events subscription has no index and no index
     /// gauges.

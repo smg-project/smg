@@ -8,7 +8,7 @@
 //! libjpeg-turbo with the same defaults makes SMG's pixel values match vLLM's.
 //!
 //! We load libturbojpeg at RUNTIME via `dlopen` rather than linking it, so the
-//! crate (and every consumer — including the Go/Python bindings and CI builds
+//! crate (and every consumer — including the Python bindings and CI builds
 //! that don't ship libturbojpeg) compiles on any platform with no build script
 //! and no link-time dependency. Where the shared library is present (the serving
 //! image), decode goes through it for PIL parity; where it's absent,
