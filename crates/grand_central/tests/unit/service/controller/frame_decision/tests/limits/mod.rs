@@ -18,6 +18,7 @@ use crate::{
     },
     service::controller::{
         decision_slots::tests::encode::{frame_of, member_of, ENCODED, PUSHING},
+        replication::election::taken,
         Controller,
     },
 };

@@ -107,9 +107,11 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
 )
 from smg_grpc_servicer.sglang import GRAMMAR_ATTRIBUTION_ENV, METRICS_HOST_ENV, METRICS_PORT_ENV
 from smg_grpc_servicer.sglang.compat import (
+    declare_server_args,
     kv_events_supports_bind,
     parse_kv_bind,
     redact_engine_secrets,
+    resolve_server_args,
     resolved_server_args,
 )
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
@@ -125,6 +127,7 @@ from smg_grpc_servicer.sglang.scheduler_metrics import (
     sidecar_port,
 )
 from smg_grpc_servicer.sglang.warmup import (
+    DEFAULT_PREFILL_STEP,
     PREFILL_STEP_ENV,
     WARMUP_ENV,
     media_warmup,
@@ -622,7 +625,7 @@ def resolve_multinode_plan(
     )
 
 
-def read_prefill_step_setting(environ: Mapping[str, str] | None = None) -> bool:
+def read_prefill_step_setting(environ: Mapping[str, str] | None = None) -> str:
     """The prefill-step warm-up knob's setting from ``environ[PREFILL_STEP_ENV]``
     (:func:`~smg_grpc_servicer.sglang.warmup.parse_prefill_step`; the process
     environment by default). A value the knob does not take is a
@@ -804,6 +807,11 @@ def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str,
         args_dict["attn_dp_size"] = resolved_args.attn_dp_size
     if resolved_args.enable_dp_attention != raw_args.enable_dp_attention:
         args_dict["enable_dp_attention"] = resolved_args.enable_dp_attention
+    if (
+        resolved_args.kv_events_config != raw_args.kv_events_config
+        and resolved_args.kv_events_config is not None
+    ):
+        args_dict["kv_events_config"] = _json_safe(resolved_args.kv_events_config)
     kv_events_endpoint, kv_events_replay_endpoint, kv_events_topic = kv_events_publisher(
         server_args
     )
@@ -830,7 +838,7 @@ def kv_events_publisher(server_args: Any) -> tuple[str, str, str]:
     replay endpoint when SGLang runs no replay socket. The Rust servicer relays
     this publisher on ``SubscribeKvEvents`` and asks the replay socket for gaps
     and for the batches published before its subscription joined."""
-    raw = EngineConfigView(server_args).server_args.kv_events_config
+    raw = EngineConfigView(resolved_server_args(server_args)).server_args.kv_events_config
     if not raw:
         return "", "", ""
     try:
@@ -844,6 +852,16 @@ def kv_events_publisher(server_args: Any) -> tuple[str, str, str]:
         str(config.get("replay_endpoint") or ""),
         str(config.get("topic") or ""),
     )
+
+
+def _set_kv_events_config(server_args: Any, config: str) -> bool:
+    try:
+        server_args.kv_events_config = config
+        return True
+    except AttributeError:
+        if not getattr(server_args, "_resolution_finished", False):
+            return False
+    return declare_server_args(server_args, "smg_grpc_servicer.sglang", kv_events_config=config)
 
 
 def default_kv_events_config(
@@ -860,9 +878,13 @@ def default_kv_events_config(
     scheduler (each publishes at the port after its predecessor's), clear of
     the gRPC port and of ``exclude``, applied to the server args before the
     facts and the schedulers are built from them. When ``skip_multinode`` is
-    set (the Rust servicer path), multi-node DP launches leave automatic
-    publishing off unless ``--kv-events-config`` is passed explicitly because
-    remote nodes cannot see a port probed on the leader."""
+    set, multi-node DP launches leave automatic publishing off unless
+    ``--kv-events-config`` is passed explicitly because remote nodes cannot
+    see a port probed on the leader."""
+    resolved = resolved_server_args(server_args)
+    given = getattr(resolved, "kv_events_config", None)
+    if given is not None and given != "":
+        return None
     unless = (
         (lambda: "multi-node data-parallel scheduler ranks run on separate hosts")
         if (skip_multinode and _is_multinode_dp_args(server_args))
@@ -873,9 +895,10 @@ def default_kv_events_config(
         default_kv_events_json,
         env_name=KV_EVENTS_ENV,
         environ=environ,
-        ranks=EngineConfigView(resolved_server_args(server_args)).server_args.scheduler_count,
+        ranks=EngineConfigView(resolved).server_args.scheduler_count,
         unless=unless,
         exclude=exclude,
+        assign=_set_kv_events_config,
     )
 
 
@@ -1288,7 +1311,7 @@ class SglangLauncher(RustLauncher):
 
     # The prefill-step warm-up knob's setting (:func:`read_prefill_step_setting`),
     # read in ``prepare`` with the launcher's other knobs.
-    _prefill_step: bool = False
+    _prefill_step: str = DEFAULT_PREFILL_STEP
 
     def __init__(self) -> None:
         self.multinode_handshake_address: str | None = None
@@ -1358,6 +1381,9 @@ class SglangLauncher(RustLauncher):
 
     def facts(self, args: Any) -> dict[str, Any]:
         """Share the resolved model config between model facts and the wire dtype label."""
+        # Resolve after kv_events_default mutated args (if unsealed) so both
+        # advertised facts and warmup_inputs see SGLang's resolved values.
+        resolve_server_args(args)
         model_config = _model_config(args)
         return {**model_facts(args, model_config), **server_facts(args, model_config)}
 

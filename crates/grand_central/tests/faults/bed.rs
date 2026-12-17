@@ -442,6 +442,21 @@ impl Fleet {
         self.urls.iter().map(String::as_str).collect()
     }
 
+    /// The worker the fleet's `slot`th request reached, by its place in
+    /// `urls`, and when it arrived: waits until that many have arrived.
+    #[cfg_attr(
+        not(feature = "discovery"),
+        expect(dead_code, reason = "only the discovery case reads arrivals")
+    )]
+    pub async fn arrival(&self, slot: usize) -> (usize, Instant) {
+        let receipt = self
+            .requests
+            .next(slot, false)
+            .await
+            .expect("a wait for a request that has not arrived ends on its receipt");
+        (receipt.worker, receipt.entered)
+    }
+
     /// Capture picks through drain before the shared decision history evicts them.
     pub async fn observe<T>(
         &self,
@@ -1114,6 +1129,15 @@ const LOAD_POLL_MS: &str = "100";
 impl Controllers {
     /// Plaintext replication needs both replicas to accept stated identities.
     pub async fn start(spec: &Path, replication: Replication) -> Result<Self, String> {
+        Self::start_with(spec, replication, &[]).await
+    }
+
+    /// As `start`, with `extra` flags on both replicas.
+    pub async fn start_with(
+        spec: &Path,
+        replication: Replication,
+        extra: &[&OsStr],
+    ) -> Result<Self, String> {
         let lease = lease_dir();
         let file = lease.path().join("lease");
         let election = ElectionSettings::default();
@@ -1130,7 +1154,7 @@ impl Controllers {
                     (LEADER, port),
                     Lease::File(&file),
                     election,
-                    &flags(spec, leader_told),
+                    &flags(spec, leader_told, extra),
                 )
             },
             |port| pair::free(STANDBY, port),
@@ -1154,7 +1178,7 @@ impl Controllers {
             (STANDBY, port),
             Lease::File(&file),
             election,
-            &flags(spec, standby_told),
+            &flags(spec, standby_told, extra),
         )?);
         let mut record = Record::default();
         let (leads, term) = record.agreed(replicas).await?;
@@ -1361,15 +1385,17 @@ fn promotion_after(log: &str, term: u64, killed: SystemTime) -> Option<(Duration
     Some((led.duration_since(killed).ok()?, unsynced))
 }
 
-fn flags<'a>(spec: &'a Path, told: &'a str) -> [&'a OsStr; 6] {
-    [
+fn flags<'a>(spec: &'a Path, told: &'a str, extra: &[&'a OsStr]) -> Vec<&'a OsStr> {
+    let mut flags = vec![
         OsStr::new("--spec-file"),
         spec.as_os_str(),
         OsStr::new("--identity-as-told"),
         OsStr::new(told),
         OsStr::new("--load-monitor-interval-ms"),
         OsStr::new(LOAD_POLL_MS),
-    ]
+    ];
+    flags.extend_from_slice(extra);
+    flags
 }
 
 fn stating<T>(message: T) -> Request<T> {

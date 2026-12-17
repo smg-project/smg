@@ -204,8 +204,8 @@ jobs:
       servicer_impl: ${{ matrix.engine == 'tokenspeed' && 'rust' || '' }}
       gpu_tier: "4"
       runner: ${{ matrix.vendor == 'amd' && (vars.SMG_RUNNER_AMD_GPU || vars.SMG_RUNNER_AMD_GPU_8 || 'mi300x') || (vars.SMG_RUNNER_GPU_4 || '4-gpu-h100') }}
-      # The AMD rows run in vLLM's ROCm image of the CI's vLLM pin
-      # (scripts/ci_install_vllm.sh), which ships NIXL, UCX and MoRI. The
+      # The AMD rows run in vLLM's ROCm image, held at v0.31.0 while the CUDA
+      # lanes run the pin in scripts/ci_install_vllm.sh. It ships NIXL, UCX and MoRI. The
       # container gets the GPUs, the runner's model cache and its HF_TOKEN, but
       # no RDMA devices, so MoRI-IO moves KV over XGMI.
       gpu_vendor: ${{ matrix.vendor || 'nvidia' }}

@@ -150,10 +150,11 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           amd_runner = os.environ["AMD_RUNNER"]
-          # vLLM's ROCm image of the CI pin (scripts/ci_install_vllm.sh).
+          # vLLM's ROCm image, held at v0.31.0 while the CUDA lanes run the pin in
+          # scripts/ci_install_vllm.sh.
           amd_image = "vllm/vllm-openai-rocm:v0.31.0@sha256:749f6f3f944f12af49966ac523c1f8573e4b229594b541954bd5f879b4496b1f"
           # Newer vLLM ROCm images, for the AMD legs whose models need ROCm fixes newer
-          # than the pin. The AMD legs cannot take a per-commit wheel (vllm_commit) —
+          # than v0.31.0. The AMD legs cannot take a per-commit wheel (vllm_commit) —
           # those are CUDA builds. 0.35.0 (ROCm 10.1) is the release the Blackwell
           # DeepSeek-V4.1 legs install; the nightly is main at
           # vllm-project/vllm@3f1bcfd8 (2026-10-15).
@@ -196,7 +197,7 @@ jobs:
               # of a TP=4 half-node, so it runs SEQUENTIAL on the whole node. SMG uses
               # the deepseek_v4.1 table + native renderer (#2524/#2525/#2527). vLLM:
               # V4.1 landed in 0.30.0 (vllm-project/vllm#56208 + #56228 + #56214,
-              # 2026-09-10/11), but the CI pin (0.31.0) predates the encoder fixes
+              # 2026-09-10/11), but the 0.31.0 release predates the encoder fixes
               # 1214 needs: #62199 (1017's reference encoding, 2026-10-19) and
               # #68468 (special-token spellings in user text and tool results
               # encode as plain text, 2026-11-28). Hence the 0.35.0 wheel below.
@@ -211,7 +212,7 @@ jobs:
                "vllm_extra": "--tokenizer-mode deepseek_v41 --trust-remote-code",
                # vLLM 0.35.0 from its commit's index (wheels.vllm.ai/<commit>): the
                # first release carrying #68468. Both arms get the same wheel, so the
-               # A/B stays engine-identical. Drop once the CI pin reaches 0.35.0.
+               # A/B stays engine-identical. Drop once this leg has run on the 0.35.0 pin.
                "vllm_commit": "4cc0dd4cb95e7cbe783e2532778520cfda95b914",
                "vllm_version": "0.35.0",
                # 510GB load + first-run JIT kernels on a new arch: generous ceiling.
@@ -223,8 +224,8 @@ jobs:
               # MiniMax-M3 (427B/26B-active VLM MoE, MSA sparse attention). The official
               # MXFP8 checkpoint (~444GB) fits a TP=4 half-node; nvidia/MiniMax-M3-NVFP4
               # (~224GB, ModelOpt 4-bit, small drops vs FP8) is the fallback if headroom
-              # ever bites. Served by the stock CI vLLM pin (0.31.0 has M3, mxfp8 and the
-              # minimax_m3 parsers) — no per-commit wheel. Flags per the vLLM recipe
+              # ever bites. Served by the stock CI vLLM pin (M3, mxfp8 and the
+              # minimax_m3 parsers landed by 0.31.0) — no per-commit wheel. Flags per the vLLM recipe
               # (models/MiniMaxAI/MiniMax-M3.yaml): --block-size 128 is mandatory (MSA
               # sparse_block_size) and the mxfp8 variant sets indexer_kv_dtype fp8.
               {"name": "minimax-m3", "runner": "blackwell", "tp": 4,
@@ -261,7 +262,7 @@ jobs:
                "run_timeout": "7200",
                "model_cache": "/raid/models", "arm_mode": "concurrent", "max_model_len": "auto"},
               # AMD legs (MI300X, 192 GB per GPU): the H100 legs' models and parsers,
-              # both arms concurrent, in vLLM's ROCm image of the same CI pin.
+              # both arms concurrent, in vLLM's ROCm image (v0.31.0).
               # gpt-oss-120b runs each arm on one GPU (TP=1: GPU 0 + GPU 1).
               # Qwen3.8-27B runs each arm on half the node (TP=4: GPUs 0-3 + 4-7):
               # at TP=1 its arms had generated 94% of the 17 categories when the

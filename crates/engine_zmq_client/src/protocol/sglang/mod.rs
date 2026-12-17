@@ -133,6 +133,8 @@ impl EngineProtocol for SglangProtocol {
         }
     }
 
+    // Keep the default immutable wire id. SGLang aborts by prefix and
+    // managed cancellation and external encoders also address the original id.
     fn request_id(request: &Self::Request) -> &str {
         request.rid()
     }
@@ -152,6 +154,12 @@ impl EngineProtocol for SglangProtocol {
 
     fn validate(_request: &Self::Request) -> Result<()> {
         Ok(())
+    }
+
+    fn load_stats_cache_window() -> std::time::Duration {
+        // Covers SGLang's 50 ms `LOAD_TAIL_REFRESH_S` cached load tail so a
+        // cached snapshot cannot prematurely reconcile a fresh local abort.
+        std::time::Duration::from_millis(60)
     }
 
     fn check_layouts(ready: &EngineCoreReadyResponse) -> Result<()> {

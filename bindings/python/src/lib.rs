@@ -556,7 +556,6 @@ struct Router {
     cb_success_threshold: u32,
     cb_timeout_duration_secs: u64,
     cb_window_duration_secs: u64,
-    chat_renderer: String,
     chat_template: Option<String>,
     check_policy_spec: bool,
     client_cert_path: Option<String>,
@@ -916,10 +915,13 @@ impl Router {
     /// keys as one entry per line (blank and `#` lines skipped), through the
     /// gateway's readers and entry parsers. A value and a file for one key
     /// are refused as given twice: ranking them would honour a stale secret
-    /// in silence. A refusal names the keywords, or the file's setting and
-    /// its path, never a value. The control-plane entries join the auth
-    /// config the launcher built, or one with its defaults when it built
-    /// none.
+    /// in silence. The shared key alone may come beside its file when the
+    /// file holds it: a launcher that checked the key it read starts the
+    /// gateway with that key, and the file stays the reload's source; a file
+    /// that changed since is refused by its path. A refusal names the
+    /// keywords, or the file's setting and its path, never a value. The
+    /// control-plane entries join the auth config the launcher built, or one
+    /// with its defaults when it built none.
     fn read_key_files(
         api_key: Option<String>,
         api_key_file: Option<&str>,
@@ -935,12 +937,18 @@ impl Router {
         let given_twice =
             |value: &str, file: &str| format!("{value} and {file} are both given; give one source");
         let api_key = match (api_key, api_key_file) {
-            (Some(_), Some(_)) => return Err(given_twice("api_key", "api_key_file")),
-            (None, Some(path)) => Some(
-                API_KEY_FILE
+            (value, Some(path)) => {
+                let read = API_KEY_FILE
                     .value(std::path::Path::new(path))
-                    .map_err(|error| error.to_string())?,
-            ),
+                    .map_err(|error| error.to_string())?;
+                if value.is_some_and(|value| value != read) {
+                    return Err(format!(
+                        "api_key_file {path} no longer holds the api_key read from it; \
+                         check the file and start again"
+                    ));
+                }
+                Some(read)
+            }
             (value, None) => value,
         };
         let tenant_api_keys = match (tenant_api_keys.is_empty(), tenant_api_keys_file) {
@@ -1591,13 +1599,6 @@ impl Router {
             .maybe_model_path(self.model_path.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())
-            .chat_renderer(self.chat_renderer.parse().map_err(|reason| {
-                config::ConfigError::InvalidValue {
-                    field: "chat_renderer".to_string(),
-                    value: self.chat_renderer.clone(),
-                    reason,
-                }
-            })?)
             .trust_remote_code(self.trust_remote_code)
             .model_aliases(self.model_aliases.clone())
             .maybe_oracle(oracle)
@@ -1707,7 +1708,6 @@ impl Router {
         cb_success_threshold = 3,
         cb_timeout_duration_secs = 60,
         cb_window_duration_secs = 120,
-        chat_renderer = String::from("auto"),
         chat_template = None,
         check_policy_spec = false,
         client_cert_path = None,
@@ -1961,7 +1961,6 @@ impl Router {
         cb_success_threshold: u32,
         cb_timeout_duration_secs: u64,
         cb_window_duration_secs: u64,
-        chat_renderer: String,
         chat_template: Option<String>,
         check_policy_spec: bool,
         client_cert_path: Option<String>,
@@ -2280,7 +2279,6 @@ impl Router {
             cb_success_threshold,
             cb_timeout_duration_secs,
             cb_window_duration_secs,
-            chat_renderer,
             chat_template,
             check_policy_spec,
             client_cert_path,
@@ -3081,9 +3079,27 @@ mod tests {
         assert!(read.control_plane_auth.is_none());
     }
 
-    /// A value and a file for one key are refused as given twice; a file
-    /// the reader refuses, or a bad entry, is refused under the file's
-    /// setting and path; no refusal carries a key.
+    /// The shared key beside its file is taken when the file holds it.
+    #[test]
+    fn a_shared_key_beside_its_file_is_taken_when_the_file_holds_it() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let api_key = key_file(&dir, "api-key", "file-shared-key\n");
+        let read = Router::read_key_files(
+            Some("file-shared-key".to_string()),
+            Some(api_key.as_str()),
+            vec![],
+            None,
+            None,
+            None,
+        )
+        .expect("the file holds the key");
+        assert_eq!(read.api_key.as_deref(), Some("file-shared-key"));
+    }
+
+    /// A value and a file for one key are refused as given twice (the
+    /// shared key, by its file's path, when they differ); a file the reader
+    /// refuses, or a bad entry, is refused under the file's setting and
+    /// path; no refusal carries a key.
     #[test]
     fn a_key_given_twice_or_a_bad_key_file_is_refused() {
         let dir = tempfile::tempdir().expect("a directory");
@@ -3096,10 +3112,13 @@ mod tests {
             None,
             None,
         )
-        .expect_err("given twice");
+        .expect_err("the file holds another key");
         assert_eq!(
             err,
-            "api_key and api_key_file are both given; give one source"
+            format!(
+                "api_key_file {api_key} no longer holds the api_key read from it; \
+                 check the file and start again"
+            )
         );
         let err = Router::read_key_files(
             None,

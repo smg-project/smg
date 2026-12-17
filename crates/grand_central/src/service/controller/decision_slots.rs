@@ -53,7 +53,11 @@ use tokio::sync::{
 use tracing::{error, info, warn};
 
 use super::{
-    frame_decision::{self, DecodeUnissued, FrameBuffers},
+    frame_decision::{
+        self,
+        filing::{self, DecodeUnissued},
+        FrameBuffers,
+    },
     frame_loads::FrameLoads,
     lifecycle,
     replication::election::Leadership,
@@ -999,10 +1003,10 @@ impl Deciding {
     /// Counts a decision that panicked, the decider's own catch and the engine's alike, and
     /// writes one line for a streak of them. The frame's filing may not have run, so the word of
     /// a charge the decision left with this thread ends here, untrued
-    /// ([`frame_decision::faulted`]): no filing of a later frame finds it.
+    /// ([`filing::faulted`]): no filing of a later frame finds it.
     fn fault_said(&self) {
         self.reads.counts.record_fault();
-        frame_decision::faulted();
+        filing::faulted();
         if !self.faulted {
             error!(
                 decider = thread::current().name().unwrap_or_default(),
@@ -1140,8 +1144,7 @@ impl Deciding {
                     let decided =
                         frame_decision::decide(store, world, objects, &taken, frames, loads, own);
                     made(decided, caught).map(|(decision, booked)| {
-                        let filed =
-                            frame_decision::issue(store, world, &taken, term, &decision, booked);
+                        let filed = filing::issue(store, world, &taken, term, &decision, booked);
                         (decision, filed, FiledBeside::Alone)
                     })
                 }
@@ -1438,20 +1441,19 @@ fn prefill(
         frame_decision::decide_pair(store, world, objects, taken, frames, loads, own)
     };
     let (decision, booked) = made(decided, caught)?;
-    let (filed, beside) =
-        match frame_decision::issue_pair(store, world, taken, term, &decision, booked) {
-            Ok(Some((prefill, Some(decode)))) => (Ok(Some(prefill)), FiledBeside::Decode(decode)),
-            Ok(Some((prefill, None))) => (Ok(Some(prefill)), FiledBeside::Alone),
-            Ok(None) => (Ok(None), FiledBeside::Alone),
-            Err(refused) => (Err(refused), FiledBeside::Alone),
-        };
+    let (filed, beside) = match filing::issue_pair(store, world, taken, term, &decision, booked) {
+        Ok(Some((prefill, Some(decode)))) => (Ok(Some(prefill)), FiledBeside::Decode(decode)),
+        Ok(Some((prefill, None))) => (Ok(Some(prefill)), FiledBeside::Alone),
+        Ok(None) => (Ok(None), FiledBeside::Alone),
+        Err(refused) => (Err(refused), FiledBeside::Alone),
+    };
     Ok((decision, filed, beside))
 }
 
 /// The decision and lease of a frame that stands alone at a side's phase (a prefill frame, or a
 /// decode frame that names no lease, under a plan that pairs no side of its phase): decided by
 /// its own phase's binding over that phase's list ([`frame_decision::decide_alone`]) and filed
-/// one lease, as a single request is ([`frame_decision::issue`]).
+/// one lease, as a single request is ([`filing::issue`]).
 fn stands_alone(
     store: &MemoryStore,
     world: &StoreSnapshot,
@@ -1463,7 +1465,7 @@ fn stands_alone(
 ) -> Result<(Decision, Filed, FiledBeside), Reason> {
     let decided = frame_decision::decide_alone(store, world, objects, taken, frames, loads, own);
     let (decision, booked) = made(decided, caught)?;
-    let filed = frame_decision::issue(store, world, taken, term, &decision, booked);
+    let filed = filing::issue(store, world, taken, term, &decision, booked);
     Ok((decision, filed, FiledBeside::Alone))
 }
 
@@ -1528,7 +1530,7 @@ fn decode_call(
     let decided =
         frame_decision::decide_decode(store, world, objects, taken, held, frames, loads, own);
     let (decision, booked) = made(decided, caught)?;
-    let issued = frame_decision::issue_decode(store, world, taken, lease, &decision, booked);
+    let issued = filing::issue_decode(store, world, taken, lease, &decision, booked);
     Ok(match issued {
         Ok(Some((side, issue))) => (decision, Ok(Some(side)), FiledBeside::Issue(issue)),
         Ok(None) => (decision, Ok(None), FiledBeside::Alone),

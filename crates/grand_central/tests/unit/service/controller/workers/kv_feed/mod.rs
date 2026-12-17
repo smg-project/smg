@@ -373,9 +373,12 @@ mod tests {
                 let mut events = f.objects.registry().subscribe_events();
                 assert!(f.remove(row));
                 row = f.lay(facts(joined, WireModes::GRPC, true));
+                // Pause only the synchronous flood so it does not eat `WAIT` while awaits stay on real time.
+                tokio::time::pause();
                 for _ in 0..=1_024 {
                     f.lay(facts(FLOOD, WireModes::HTTP, true));
                 }
+                tokio::time::resume();
                 assert!(matches!(events.try_recv(), Err(TryRecvError::Lagged(_))));
                 f.lay(facts(LAST, WireModes::GRPC, true));
                 let slot = f.new_slot(LAST, last).await;

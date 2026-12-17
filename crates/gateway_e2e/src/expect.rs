@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use self::{answers::answers, received::received};
 use crate::{
     cell::{Entry, Expectation},
-    metrics,
+    metrics::{self, Metric, Sample},
     script::{Answer, Seen},
 };
 
@@ -48,13 +48,52 @@ pub fn check(expected: &[Entry], seen: &Seen, fill: &dyn Fn(&str) -> String) -> 
                 None => findings.push(format!("`{}`: the send did not run", want.of)),
             },
             Expectation::Received(counts) => received(&counts.counts, seen, &mut findings),
-            Expectation::Metric(want) => {
-                findings.extend(metrics::series(want, &seen.metrics, fill));
-            }
+            Expectation::Metric(want) => check_metric(want, seen, fill, &mut findings),
             Expectation::Peak(_) => findings.push("`peak` is not supported yet".to_string()),
         }
     }
     findings
+}
+
+/// Checks one `metric` entry against the page it names, or every gateway's page
+/// alone under `of: each`.
+fn check_metric(
+    want: &Metric,
+    seen: &Seen,
+    fill: &dyn Fn(&str) -> String,
+    findings: &mut Vec<String>,
+) {
+    match &want.of {
+        None => findings.extend(metrics::series(want, &seen.metrics, fill)),
+        Some(None) => findings.push(metrics::null_of()),
+        Some(Some(of)) if of == metrics::EACH_GATEWAY => {
+            if seen.gateways.is_empty() {
+                findings.extend(metrics::series(want, &seen.metrics, fill));
+            } else {
+                for name in &seen.gateways {
+                    check_page(want, name, seen.page(name), fill, findings);
+                }
+            }
+        }
+        Some(Some(name)) => check_page(want, name, seen.page(name), fill, findings),
+    }
+}
+
+fn check_page(
+    want: &Metric,
+    name: &str,
+    page: Option<&[Sample]>,
+    fill: &dyn Fn(&str) -> String,
+    findings: &mut Vec<String>,
+) {
+    match page {
+        Some(page) => {
+            if let Some(finding) = metrics::series(want, page, fill) {
+                findings.push(format!("`{name}`: {finding}"));
+            }
+        }
+        None => findings.push(format!("`{name}`: no metrics page was read")),
+    }
 }
 
 /// One finding for a rule that some answers of a send break: how many break

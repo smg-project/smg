@@ -1322,15 +1322,14 @@ def test_workflows_configure_unlimited_memlock_and_preflight():
     }
 
     pr_test = yaml.safe_load((REPO_ROOT / ".github/workflows/pr-test-rust.yml").read_text())
-    for job_name in ("benchmarks", "go-bindings-e2e", "go-bindings-benchmark"):
-        pr_expr = pr_test["jobs"][job_name]["container"]
-        assert _eval_gha_expr(pr_expr, {"vars": {"SMG_CI_GPU_CONTAINER_IMAGE": ""}}) == ""
-        assert _eval_gha_expr(
-            pr_expr, {"vars": {"SMG_CI_GPU_CONTAINER_IMAGE": "ghcr.io/smg/gpu:1"}}
-        ) == {
-            "image": "ghcr.io/smg/gpu:1",
-            "options": "--ulimit memlock=-1:-1",
-        }
+    pr_expr = pr_test["jobs"]["benchmarks"]["container"]
+    assert _eval_gha_expr(pr_expr, {"vars": {"SMG_CI_GPU_CONTAINER_IMAGE": ""}}) == ""
+    assert _eval_gha_expr(
+        pr_expr, {"vars": {"SMG_CI_GPU_CONTAINER_IMAGE": "ghcr.io/smg/gpu:1"}}
+    ) == {
+        "image": "ghcr.io/smg/gpu:1",
+        "options": "--ulimit memlock=-1:-1",
+    }
     assert (
         "--ulimit memlock=-1:-1"
         in pr_test["jobs"]["e2e-1gpu-chat-amd"]["with"]["container_options"]

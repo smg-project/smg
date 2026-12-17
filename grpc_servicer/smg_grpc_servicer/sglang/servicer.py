@@ -47,6 +47,7 @@ from smg_grpc_servicer.sglang.compat import (
     get_multimodal_types,
     get_tokenizer,
     redact_engine_secrets,
+    resolved_server_args,
 )
 from smg_grpc_servicer.sglang.config_view import EngineConfigView, v41_vision
 from smg_grpc_servicer.sglang.health_servicer import SGLangHealthServicer
@@ -332,9 +333,10 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         # Parse KV events config for SubscribeKvEvents support
         self._kv_events_config: KVEventsConfig | None = None
-        if server_args.kv_events_config:
+        kv_events_config = getattr(resolved_server_args(server_args), "kv_events_config", None)
+        if kv_events_config:
             try:
-                self._kv_events_config = KVEventsConfig.from_cli(server_args.kv_events_config)
+                self._kv_events_config = KVEventsConfig.from_cli(kv_events_config)
                 if self._kv_events_config.publisher != "zmq":
                     logger.info(
                         "KV events publisher is '%s', SubscribeKvEvents disabled",
@@ -719,6 +721,14 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         # extras and none of the fields the gateway reads. msgspec's own
         # asdict is the conversion upstream uses on this type.
         server_args_dict = msgspec.structs.asdict(self.server_args)
+        resolved_kv_events = getattr(
+            resolved_server_args(self.server_args), "kv_events_config", None
+        )
+        if (
+            resolved_kv_events is not None
+            and server_args_dict.get("kv_events_config") != resolved_kv_events
+        ):
+            server_args_dict["kv_events_config"] = resolved_kv_events
         server_args_struct = Struct()
 
         def make_serializable(obj):
@@ -826,7 +836,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
     def _rank_count(self) -> int:
         """How many schedulers publish a load snapshot, on either engine
         release (see `ServerArgsSection.scheduler_count`)."""
-        return EngineConfigView(self.server_args).server_args.scheduler_count
+        return EngineConfigView(resolved_server_args(self.server_args)).server_args.scheduler_count
 
     def _running_window(self) -> int:
         """The running window the schedulers enforce, in the flag's units: the
@@ -895,13 +905,16 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         loads = [convert_loads_to_protobuf(r) for r in results]
 
-        return sglang_scheduler_pb2.GetLoadsResponse(
+        response = sglang_scheduler_pb2.GetLoadsResponse(
             timestamp=datetime.now(timezone.utc).isoformat(),
             version=sglang.__version__,
-            dp_rank_count=len(loads),
+            dp_rank_count=1 if dp_rank is not None else self._rank_count(),
             loads=loads,
             aggregate=_compute_aggregate_protobuf(loads),
         )
+        if "dp_rank_count_verified" in response.DESCRIPTOR.fields_by_name:
+            response.dp_rank_count_verified = True
+        return response
 
     async def FlushCache(
         self,
@@ -1069,7 +1082,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         async for batch in subscribe_kv_events(
             self._kv_events_config,
-            self.server_args,
+            resolved_server_args(self.server_args),
             request.start_sequence_number,
             context,
             load_source=self._load_record,
@@ -1081,7 +1094,10 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         scheduler's published snapshot as ``GetLoads`` reports it, read for
         every batch and heartbeat; ``None`` while none is published. A read
         that raises is the recorder's to report."""
-        return load_record(self.request_manager.load_snapshot_reader.read_all(), dp_rank)
+        record = load_record(self.request_manager.load_snapshot_reader.read_all(), dp_rank)
+        if record is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
+            record.dp_rank_count = max(1, self._rank_count())
+        return record
 
     def _handle_epd_disaggregation_encode_request(
         self,
