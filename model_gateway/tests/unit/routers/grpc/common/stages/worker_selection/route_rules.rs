@@ -21,6 +21,9 @@ fn refusals(page: &str, name: &str) -> u64 {
     )
 }
 
+/// Repeats `ask` until the controller refuses with `expected` under `name` and
+/// no local decision runs. Each `ask` must count its placement's send
+/// ([`count_sent`]) so a late local placement moves the local counter.
 pub(super) async fn refused_once<
     T,
     E: std::fmt::Debug + PartialEq,
@@ -320,11 +323,8 @@ async fn the_controller_refuses_each_route_rule_once_with_the_same_code_as_the_g
             });
             let answer = stage.reselect(&mut ctx, &plan).await;
             if answer.is_ok() {
-                if let Some(mut guard) = ctx.pd_prefill_guard.take() {
-                    guard.take_count().count();
-                } else if let Some(workers) = ctx.workers.as_ref() {
-                    workers.take_count().count();
-                }
+                let workers = ctx.workers.as_ref().expect("the stage placed it");
+                count_sent(workers, ctx.pd_prefill_guard.take());
             }
             answer.map_err(|refusal| {
                 let code = error::extract_error_code_from_response(&refusal);
@@ -552,6 +552,8 @@ async fn a_pair_window_only_the_controller_holds_is_refused_as_too_long() {
 }
 
 /// The workers' cards state no window; the controller's rows state 3 tokens.
+/// Holds the controller on the first ask so a late local placement runs and
+/// counts under `late` before the controller's refusal lands.
 async fn window_refused_only_by_the_controller(
     served: Served,
     app: &AppContext,
@@ -571,8 +573,25 @@ async fn window_refused_only_by_the_controller(
         StatusCode::BAD_REQUEST,
         "context_length_exceeded".to_owned(),
     );
-    let ask = || turned(stage, request(4));
+    let late_before = placed_without_controller(app, &["reason=\"late\""]);
+    let delayed = AtomicBool::new(true);
+    let ask = || async {
+        let held = if delayed.swap(false, Ordering::Relaxed) {
+            Some(hold_controller(&served.its_thread).await)
+        } else {
+            None
+        };
+        let answer = turned(stage, request(4)).await;
+        if let Some(let_go) = held {
+            let_go.send(()).expect("the controller's thread waits");
+        }
+        answer
+    };
     refused_once(&served, app, "context-window", &expected, ask).await;
+    assert!(
+        placed_without_controller(app, &["reason=\"late\""]) > late_before,
+        "counted the late local placement before the controller refused"
+    );
     served.stopped().await;
 }
 
@@ -603,75 +622,4 @@ async fn a_registration_with_no_demand_facts_takes_references_by_its_labels() {
     let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 1, mode).await;
     placed_by_controller(&stage, || reference_request(&app, 4)).await;
     served.stopped().await;
-}
-
-#[tokio::test]
-async fn a_late_local_placement_without_a_window_is_retried_until_the_controller_refuses() {
-    for pair in [false, true] {
-        let spec = if pair {
-            PolicySpec::pair_presets("round_robin", "round_robin")
-        } else {
-            PolicySpec::preset("round_robin")
-        }
-        .expect("a stock preset");
-        let pushed = spec.digest().expect("the spec's digest");
-        let served = served_under(spec).await;
-        let (mode, told) = if pair {
-            for (url, role) in [
-                ("grpc://127.0.0.1:8515", WorkerType::Prefill),
-                ("grpc://127.0.0.1:8516", WorkerType::Decode),
-            ] {
-                let worker =
-                    windowed_worker_on(url, MODEL, role, &[], Some("NixlConnector"), Some(3));
-                served.tell(worker.as_ref());
-            }
-            (WorkerSelectionMode::PrefillDecode, 2)
-        } else {
-            let worker = windowed_worker_on(
-                "grpc://127.0.0.1:8514",
-                MODEL,
-                WorkerType::Regular,
-                &[],
-                None,
-                Some(3),
-            );
-            served.tell(worker.as_ref());
-            (WorkerSelectionMode::Regular, 1)
-        };
-        let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, told, mode).await;
-        let request = |tokens| {
-            let mut ctx = reference_request(&app, 1);
-            ctx.state.multimodal_refs = None;
-            ctx.state.preparation = Some(PreparationOutput::Generate {
-                original_text: None,
-                token_ids: vec![1; tokens],
-            });
-            ctx
-        };
-        placed_by_controller(&stage, || request(2)).await;
-        let expected = (
-            StatusCode::BAD_REQUEST,
-            "context_length_exceeded".to_owned(),
-        );
-        let late_before = placed_without_controller(&app, &["reason=\"late\""]);
-        let delayed = AtomicBool::new(true);
-        let ask = || async {
-            let held = if delayed.swap(false, Ordering::Relaxed) {
-                Some(hold_controller(&served.its_thread).await)
-            } else {
-                None
-            };
-            let answer = turned(&stage, request(4)).await;
-            if let Some(let_go) = held {
-                let_go.send(()).expect("the controller's thread waits");
-            }
-            answer
-        };
-        refused_once(&served, &app, "context-window", &expected, ask).await;
-        assert!(
-            placed_without_controller(&app, &["reason=\"late\""]) > late_before,
-            "mode {mode:?} counted its late local placement"
-        );
-        served.stopped().await;
-    }
 }
