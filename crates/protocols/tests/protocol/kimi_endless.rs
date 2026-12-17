@@ -247,6 +247,32 @@ fn a_strict_k3_tool_the_check_does_not_prove_endless_is_served() {
                 "additionalProperties": false
             })),
         ),
+        (
+            "served by design: an id in examples",
+            strict(with_defs(
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"$ref": "#/$defs/node"},
+                        "sample": {"type": "object", "examples": [{"id": "demo"}]}
+                    },
+                    "required": ["name"]
+                }),
+                json!({"node": self_loop("#/$defs/node")}),
+            )),
+        ),
+        (
+            "served by design: a nullable root",
+            strict(with_defs(
+                json!({
+                    "type": "object",
+                    "nullable": true,
+                    "properties": {"name": {"$ref": "#/$defs/node"}},
+                    "required": ["name"]
+                }),
+                json!({"node": self_loop("#/$defs/node")}),
+            )),
+        ),
     ];
     for (case, request) in served {
         let result = parsed(request).validate();
@@ -277,9 +303,14 @@ fn a_chain_of_ten_thousand_definitions_is_judged_in_well_under_a_second() {
             Value::Object(defs),
         )));
         let started = Instant::now();
-        let refused = refusal(&req);
+        let result = req.validate();
         let elapsed = started.elapsed();
-        assert_eq!(refused.is_some(), endless, "{refused:?}");
         assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        if endless {
+            let (field, _) = refusal(&req).unwrap_or_default();
+            assert_eq!(field, "tools[0].function.parameters", "{result:?}");
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+        }
     }
 }
