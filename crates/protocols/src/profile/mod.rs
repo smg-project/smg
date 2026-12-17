@@ -221,7 +221,14 @@ impl ProviderProfile {
                         }
                         _ => None,
                     });
-                registered.unwrap_or_else(|| Self::from_model_segments(client_model_id))
+                registered.unwrap_or_else(|| {
+                    let inferred = Self::from_model_segments(client_model_id);
+                    if inferred.is_vendor_contract() {
+                        inferred
+                    } else {
+                        Self::Generic
+                    }
+                })
             }
             profile => profile,
         }
@@ -1529,6 +1536,15 @@ mod tests {
             ProviderProfile::for_resolved_model("local", handed_off),
             ProviderProfile::Generic,
             "alias handed off to a generic worker must not inherit the stale configured alias profile"
+        );
+
+        // An OpenAI-style compatibility alias handed off between generic workers
+        // must stay Generic rather than inferring OpenAi (which rejects `ultra`).
+        ProviderProfile::register_model_aliases([("gpt-4o", "resolved-model-test/old-generic")]);
+        assert_eq!(
+            ProviderProfile::for_resolved_model("local", "gpt-4o"),
+            ProviderProfile::Generic,
+            "compatibility alias handed off to a generic worker must stay Generic"
         );
     }
 }
