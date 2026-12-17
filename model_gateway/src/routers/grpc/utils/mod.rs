@@ -48,9 +48,8 @@ pub(crate) use metrics::{
 pub(crate) use parsers::messages_reasoning_starts_in_prefill;
 /// The format names of the worker cards and the configured gateway.
 pub(crate) use parsers::ParserResolver;
-// `pub` (not `pub(crate)`) so the Go bindings can reuse the gateway's arming
-// predicates instead of duplicating them: the rendered one where they render,
-// the request-based guess where they do not.
+// `pub` for crates that depend on `smg`; the gateway itself calls
+// `chat_reasoning_starts_in_rendered_prefill_for`.
 pub use parsers::{chat_reasoning_starts_in_prefill, chat_reasoning_starts_in_rendered_prefill};
 pub(crate) use parsers::{
     chat_reasoning_starts_in_rendered_prefill_for, messages_reasoning_starts_in_prefill_for,
