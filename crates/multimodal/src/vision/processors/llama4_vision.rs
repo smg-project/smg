@@ -32,7 +32,7 @@ use ndarray::Array4;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::{Bf16Steps, PatchGrid, StepsF32PatchWriter, StepsPatchWriter, StepsWriter},
+    pixel_convert::{Bf16Steps, PatchGrid, StepsWriter},
     vision::{
         execution,
         preprocessor_config::PreProcessorConfig,
@@ -390,17 +390,16 @@ impl Llama4VisionProcessor {
     }
 
     /// Writes one image's canvas tiles (and global view behind more than one tile) from
-    /// interleaved RGB into `wire` through `writer`, a reproducing stepped `bfloat16` patch writer
-    /// from [`StepsWriter::patch_writer`]. `wire` must be exactly `plan.tiles() * 3 * block_bytes`
-    /// bytes long.
+    /// interleaved RGB into `wire` through `write`. `wire` must be exactly
+    /// `plan.tiles() * 3 * block_bytes` bytes long.
     #[inline(never)]
     fn write_image_patches(
         &self,
         image: &DynamicImage,
         plan: &Plan,
-        writer: StepsPatchWriter<'_>,
         block_bytes: usize,
         wire: &mut [u8],
+        mut write: impl FnMut(&mut [u8], &[u8], &PatchGrid),
     ) {
         let tile = self.tile_size as usize;
         let (width, height) = plan.resized;
@@ -413,7 +412,7 @@ impl Llama4VisionProcessor {
             grid: (plan.grid.1, plan.grid.0),
             patch: tile,
         };
-        writer.write_patches(main_dst, &resized, &main_layout);
+        write(main_dst, &resized, &main_layout);
         if let Cow::Owned(resized) = resized {
             buffer_pool::recycle(resized);
         }
@@ -423,46 +422,34 @@ impl Llama4VisionProcessor {
                 grid: (1, 1),
                 patch: tile,
             };
-            writer.write_patches(global_dst, &view, &global_layout);
+            write(global_dst, &view, &global_layout);
             buffer_pool::recycle(view);
         }
     }
 
-    /// Resizes `image` and gathers its tiles and optional global view directly
-    /// into `wire` as `float32` planes without splitting through a tile buffer.
-    #[inline(never)]
-    fn write_image_f32_patches(
+    /// Writes every planned image's tiles into `wire` via [`Self::write_image_patches`].
+    #[inline]
+    fn write_batch_patches(
         &self,
-        image: &DynamicImage,
-        plan: &Plan,
-        writer: StepsF32PatchWriter<'_>,
+        images: &[&DynamicImage],
+        plans: &[Plan],
         block_bytes: usize,
         wire: &mut [u8],
-    ) {
-        let tile = self.tile_size as usize;
-        let (width, height) = plan.resized;
-        let size = (width as usize, height as usize);
-        let (resized, view) = self.resized_views(image, plan);
-        let main_bytes = plan.grid.0 * plan.grid.1 * 3 * block_bytes;
-        let (main_dst, global_dst) = wire.split_at_mut(main_bytes);
-        let main_layout = PatchGrid {
-            image: size,
-            grid: (plan.grid.1, plan.grid.0),
-            patch: tile,
-        };
-        writer.write_patches(main_dst, &resized, &main_layout);
-        if let Cow::Owned(resized) = resized {
-            buffer_pool::recycle(resized);
+        mut write: impl FnMut(&mut [u8], &[u8], &PatchGrid),
+    ) -> usize {
+        let mut written = 0;
+        for (image, plan) in images.iter().zip(plans) {
+            let image_bytes = plan.tiles() * 3 * block_bytes;
+            self.write_image_patches(
+                image,
+                plan,
+                block_bytes,
+                &mut wire[written..written + image_bytes],
+                &mut write,
+            );
+            written += image_bytes;
         }
-        if let Some(view) = view {
-            let global_layout = PatchGrid {
-                image: (tile, tile),
-                grid: (1, 1),
-                patch: tile,
-            };
-            writer.write_patches(global_dst, &view, &global_layout);
-            buffer_pool::recycle(view);
-        }
+        written
     }
 
     /// The batch's outputs around its tiles, the same for both forms of the
@@ -709,39 +696,36 @@ impl VisionPreProcessor for Llama4VisionProcessor {
             Ok(reserved) => reserved,
             Err(error) => return Some(Err(error)),
         };
-        let mut written = 0;
-        if let Some(patch_writer) = writer.patch_writer() {
-            for (image, plan) in images.iter().zip(&plans) {
-                let image_bytes = plan.tiles() * 3 * block_bytes;
-                self.write_image_patches(
-                    image,
-                    plan,
-                    patch_writer,
-                    block_bytes,
-                    &mut wire[written..written + image_bytes],
-                );
-                written += image_bytes;
-            }
+        let written = if let Some(patch_writer) = writer.patch_writer() {
+            self.write_batch_patches(
+                images,
+                &plans,
+                block_bytes,
+                &mut wire,
+                |dst, rgb, layout| {
+                    patch_writer.write_patches(dst, rgb, layout);
+                },
+            )
         } else if let Some(patch_writer) = writer.f32_patch_writer() {
-            for (image, plan) in images.iter().zip(&plans) {
-                let image_bytes = plan.tiles() * 3 * block_bytes;
-                self.write_image_f32_patches(
-                    image,
-                    plan,
-                    patch_writer,
-                    block_bytes,
-                    &mut wire[written..written + image_bytes],
-                );
-                written += image_bytes;
-            }
+            self.write_batch_patches(
+                images,
+                &plans,
+                block_bytes,
+                &mut wire,
+                |dst, rgb, layout| {
+                    patch_writer.write_patches(dst, rgb, layout);
+                },
+            )
         } else {
+            let mut written = 0;
             for (image, plan) in images.iter().zip(&plans) {
                 self.write_image(image, plan, |channel, bytes| {
                     writer.write_run(&mut wire[written..written + block_bytes], bytes, channel);
                     written += block_bytes;
                 });
             }
-        }
+            written
+        };
         debug_assert_eq!(written, wire.len(), "the tiles cover the wire");
 
         Some(
