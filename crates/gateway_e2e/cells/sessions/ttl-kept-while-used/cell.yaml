@@ -1,4 +1,4 @@
-shows: A key used every 500 ms stays pinned for three seconds, past its one-second TTL, where a key placed afresh would go to the other worker.
+shows: A key used every 500 ms stays pinned for six seconds, past its three-second TTL, where a key placed afresh would go to the other worker.
 
 workers:
   # One decode pass every 100 ms: a request of N output tokens runs N passes.
@@ -56,6 +56,26 @@ script:
       as: use-6
       headers: { x-session-id: talk-1 }
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-7
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-8
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-9
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 500 }
+  - send:
+      as: use-10
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
 
 expect:
   - answers: { of: first, status: 200, worker: { b: 1 } }
@@ -66,3 +86,7 @@ expect:
   - answers: { of: use-4, status: 200, worker: { b: 1 } }
   - answers: { of: use-5, status: 200, worker: { b: 1 } }
   - answers: { of: use-6, status: 200, worker: { b: 1 } }
+  - answers: { of: use-7, status: 200, worker: { b: 1 } }
+  - answers: { of: use-8, status: 200, worker: { b: 1 } }
+  - answers: { of: use-9, status: 200, worker: { b: 1 } }
+  - answers: { of: use-10, status: 200, worker: { b: 1 } }

@@ -1,0 +1,17 @@
+# The least-loaded worker under the overload thresholds, with a sessions
+# rule over it.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    score: [least-load]
+    pick: best
+sessions:
+  sticky:
+    sticky_header: x-session-id
+bindings:
+  - match: { model: "*" }
+    profile: default
+    sessions: sticky

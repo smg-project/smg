@@ -1,56 +1,15 @@
-//! Tokio runtime self-observability: event-loop canary + RuntimeMetrics sampler.
+//! Tokio runtime starvation signals on `/metrics`. Adapted from ai-dynamo/dynamo
+//! `lib/runtime/src/metrics/tokio_perf.rs` (Apache-2.0).
 //!
-//! Adapted from ai-dynamo/dynamo `lib/runtime/src/metrics/tokio_perf.rs`
-//! (Apache-2.0); see "Ported vs dropped" below for how this differs.
+//! Canary wake delay helps distinguish runtime starvation from backend latency. Alert on rising
+//! `smg_tokio_event_loop_stalls_total` and check for blocking I/O, CPU work or lock contention.
+//! Busy ratios near 1 across workers suggest saturation. Check for rising global queue depth.
+//! A near-zero park rate with a high busy ratio suggests sustained overload.
+//! Compare `smg_tokio_workers` with the intended `TOKIO_WORKER_THREADS`.
 //!
-//! A single background task (`spawn_observer`) gives the runtime two cheap,
-//! always-on probes so starvation is visible on the `/metrics` endpoint:
-//!
-//! - **Event-loop canary**: sleeps 10ms in a loop and measures wake drift.
-//!   Drift is recorded into `EVENT_LOOP_DELAY_SECONDS`; drift above 5ms
-//!   increments `smg_tokio_event_loop_stalls_total`. Any stall means every
-//!   task on the runtime (accept loops, health checks, streaming responses)
-//!   was delayed by at least that long — it distinguishes "runtime starved"
-//!   from "backend slow".
-//! - **Runtime sampler**: every 1s reads `Handle::current().metrics()` and
-//!   exports queue depth, alive tasks, worker count, and per-worker busy
-//!   ratio / park counts.
-//!
-//! `spawn_observer` must be called from within the runtime being measured.
-//!
-//! # Ported vs dropped (donor: dynamo `tokio_perf.rs`)
-//!
-//! SMG builds tokio 1.52 without `--cfg tokio_unstable`, so donor metrics
-//! backed by unstable `RuntimeMetrics` APIs are dropped:
-//!
-//! - ported: `global_queue_depth`, `num_alive_tasks` (gauges),
-//!   `worker_park_count` (counter, delta-tracked), event-loop delay histogram
-//!   and stall counter;
-//! - ported with a better source: `worker_busy_ratio` — the donor proxied it
-//!   from `worker_mean_poll_time` (unstable); SMG computes the real ratio from
-//!   `worker_total_busy_duration` deltas (stable on 64-bit targets);
-//! - added: `smg_tokio_workers` (actual worker-thread count, since
-//!   misconfigured `TOKIO_WORKER_THREADS` has caused real incidents);
-//! - dropped (all `tokio_unstable`-gated on 1.52): `num_blocking_threads`,
-//!   `num_idle_blocking_threads`, `blocking_queue_depth`,
-//!   `budget_forced_yield_count`, `worker_mean_poll_time`,
-//!   `worker_local_queue_depth`, `worker_steal_count`, `worker_overflow_count`;
-//! - dropped: the donor's opt-in poll-time histogram
-//!   (`DYN_ENABLE_POLL_HISTOGRAM`). On tokio 1.52
-//!   `Builder::enable_metrics_poll_time_histogram()` is itself
-//!   `tokio_unstable`-only and would require changing the runtime builder in
-//!   `cli/mod.rs`. Revisit behind an `SMG_ENABLE_POLL_HISTOGRAM` env var once
-//!   tokio stabilizes the API (it costs ~2x `Instant::now()` per task poll,
-//!   so it must stay opt-in).
-//!
-//! # How to read the metrics
-//!
-//! - `smg_tokio_event_loop_stalls_total` increasing → something is blocking
-//!   worker threads (sync I/O, CPU-bound work, lock contention) — alert on it.
-//! - `smg_tokio_worker_busy_ratio` near 1.0 across workers → runtime
-//!   saturated; correlate with `smg_tokio_global_queue_depth` growth.
-//! - `rate(smg_tokio_worker_parks_total)` near zero while busy ratio is high →
-//!   workers never go idle (sustained overload rather than bursts).
+//! SMG builds without `tokio_unstable`. Busy duration is stable on 64-bit targets. Tokio's
+//! builder requires `tokio_unstable` for poll-time histograms. Enabling one would cost about
+//! two `Instant::now()` calls per task poll, so it must be opt-in.
 
 use std::{
     sync::Arc,
@@ -61,18 +20,12 @@ use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gau
 use smg_worker::metrics::writers::intern_string;
 use tokio::runtime::{Handle, RuntimeMetrics};
 
-/// Canary sleep interval. Wake drift is measured against this.
 const CANARY_INTERVAL: Duration = Duration::from_millis(10);
-/// Canary drift above this counts as an event-loop stall.
 const STALL_THRESHOLD: Duration = Duration::from_millis(5);
-/// How often the runtime sampler reads `RuntimeMetrics`.
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Event-loop delay canary histogram (drift from a 10ms sleep, in seconds).
-///
-/// `pub(crate)` so `observability::metrics::start_prometheus` can attach
-/// [`EVENT_LOOP_DELAY_BUCKETS`]; without explicit buckets the recorder would
-/// render this as a summary.
+/// `start_prometheus` must attach [`EVENT_LOOP_DELAY_BUCKETS`] to wake drift in seconds.
+/// Without explicit buckets the recorder emits a summary.
 pub(crate) const EVENT_LOOP_DELAY_SECONDS: &str = "smg_tokio_event_loop_delay_seconds";
 const EVENT_LOOP_STALLS_TOTAL: &str = "smg_tokio_event_loop_stalls_total";
 const GLOBAL_QUEUE_DEPTH: &str = "smg_tokio_global_queue_depth";
@@ -81,9 +34,7 @@ const WORKERS: &str = "smg_tokio_workers";
 const WORKER_BUSY_RATIO: &str = "smg_tokio_worker_busy_ratio";
 const WORKER_PARKS_TOTAL: &str = "smg_tokio_worker_parks_total";
 
-/// Histogram buckets for [`EVENT_LOOP_DELAY_SECONDS`] (donor values). Drift is
-/// expected in the 0-50ms range when healthy; the 1s bucket captures severe
-/// stalls.
+/// Healthy drift is expected around 0–50 ms. The 1 s bucket covers severe stalls.
 pub(crate) const EVENT_LOOP_DELAY_BUCKETS: &[f64] =
     &[0.0, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0];
 
@@ -113,11 +64,8 @@ pub(crate) fn describe() {
     );
 }
 
-/// Spawn the combined event-loop canary + runtime sampler.
-///
-/// Must be called from within the runtime to be observed — the canary
-/// measures the wake latency of whichever runtime polls it. The task runs for
-/// the lifetime of the process and exits with the runtime.
+/// Call from inside the runtime being measured. The canary measures wake latency where
+/// it is polled and runs with the sampler until that runtime exits.
 pub(crate) fn spawn_observer() {
     #[expect(
         clippy::disallowed_methods,
@@ -136,8 +84,6 @@ pub(crate) fn spawn_observer() {
     });
 }
 
-/// One canary tick: sleep [`CANARY_INTERVAL`], measure wake drift, record it.
-/// Returns the measured drift.
 async fn canary_tick() -> Duration {
     let start = Instant::now();
     tokio::time::sleep(CANARY_INTERVAL).await;
@@ -149,13 +95,11 @@ async fn canary_tick() -> Duration {
     drift
 }
 
-/// Per-worker previous samples for the monotonic counters and busy durations.
-/// Owned by the single observer task — no locks needed.
+/// The sole observer owns the previous per-worker samples, so deltas need no locks.
 struct RuntimeSampler {
     last_sample: Instant,
     prev_busy: Vec<Duration>,
     prev_parks: Vec<u64>,
-    /// Interned `"0"`, `"1"`, ... worker labels, built once.
     worker_labels: Vec<Arc<str>>,
 }
 
@@ -194,9 +138,8 @@ impl RuntimeSampler {
         for worker in 0..num_workers {
             let label = Arc::clone(&self.worker_labels[worker]);
 
-            // True busy ratio over the elapsed interval. The first sample
-            // covers "since runtime start" and is clamped, like the donor's
-            // first park delta.
+            // The first busy delta starts at runtime startup, potentially before the sampling
+            // interval. Cap the ratio at 1.
             let busy = runtime.worker_total_busy_duration(worker);
             let busy_delta = busy.saturating_sub(self.prev_busy[worker]);
             self.prev_busy[worker] = busy;
@@ -207,8 +150,7 @@ impl RuntimeSampler {
             };
             gauge!(WORKER_BUSY_RATIO, "worker" => Arc::clone(&label)).set(ratio);
 
-            // Monotonically increasing total: track deltas so we can use a
-            // Counter (tokio reports the absolute count since runtime start).
+            // Tokio counts parks since startup. Increment by the delta to avoid double counting.
             let parks = runtime.worker_park_count(worker);
             counter!(WORKER_PARKS_TOTAL, "worker" => label)
                 .increment(parks.saturating_sub(self.prev_parks[worker]));

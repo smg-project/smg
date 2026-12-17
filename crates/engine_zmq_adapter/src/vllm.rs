@@ -3,9 +3,10 @@
 //! response mapping.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     num::NonZeroUsize,
     ops::Range,
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -26,6 +27,7 @@ use engine_zmq_client::{
     },
 };
 use futures::Stream;
+use regex::Regex;
 use smg_grpc_client::vllm_proto as vllm;
 
 use crate::{
@@ -189,6 +191,55 @@ impl finish::Parts for VllmGenerateStream {
     }
 }
 
+/// How vLLM's scheduler words a grammar it failed to compile (`RequestError` "validation_error").
+const COMPILE_FAILURE_PREFIX: &str = "Invalid structured outputs: ";
+
+/// A failed compile's `validation_error` is a refused constraint; any other is `InvalidArgument`.
+/// The prefix with nothing after it is a failed compile too, its trailing space trimmed or not
+/// (defensive: vLLM's wire keeps the space; only its HTTP frontend's `sanitize_message` trims it).
+/// vLLM words every exception of the compile so, a worker-local one too: that is refused as the
+/// request's, not replayed elsewhere, as the prefix cannot tell the two apart.
+fn validation_error_status(message: &str) -> tonic::Status {
+    let refused = message.starts_with(COMPILE_FAILURE_PREFIX)
+        || message.trim_end() == COMPILE_FAILURE_PREFIX.trim_end();
+    let message = sanitize_message(message);
+    if refused {
+        let head = COMPILE_FAILURE_PREFIX.trim_end();
+        let reason = message.strip_prefix(head).unwrap_or(&message).trim_start();
+        // In words saying the grammar failed to compile, not only that the outputs were invalid.
+        let words = format!("{head} the grammar failed to compile: {reason}");
+        smg_grpc_client::constraint_refused_status(words.trim_end())
+    } else {
+        tonic::Status::invalid_argument(message)
+    }
+}
+
+/// vLLM's `sanitize_message`: memory addresses, tracebacks and file paths stripped.
+#[expect(
+    clippy::expect_used,
+    reason = "static patterns; an invalid one is a developer bug"
+)]
+fn sanitize_message(message: &str) -> String {
+    static PATTERNS: OnceLock<[(Regex, &str); 4]> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            (r" at 0x[0-9a-fA-F]+>", ">"),
+            (r#"\n?\s*File "[^"]+", line \d+, in \S+(\n\s+.*)?"#, ""),
+            (
+                r"/(?:home|usr|opt|var|tmp|root|lib|mnt|srv)(?:/[\w.\-]+)+",
+                "<path>",
+            ),
+            (r"(?:/[\w\-]+)+/[\w\-]+\.\w+", "<path>"),
+        ]
+        .map(|(pattern, replacement)| (Regex::new(pattern).expect("a valid pattern"), replacement))
+    });
+    let mut message = message.to_string();
+    for (pattern, replacement) in patterns {
+        message = pattern.replace_all(&message, *replacement).into_owned();
+    }
+    message.trim().to_string()
+}
+
 impl MappedGenerateStream for VllmGenerateStream {
     type Output = EngineCoreOutput;
     type Inner = EngineCoreStream;
@@ -328,15 +379,17 @@ impl MappedGenerateStream for VllmGenerateStream {
         // validation refusing the request (a grammar that does not compile, a
         // backend that is not the one it runs, or another check of that
         // validation), which every worker would refuse alike, so it ends as
-        // the caller's error with the engine's words. Any other cause keeps
-        // the engine's own report.
+        // the caller's error with the engine's words, cleaned as vLLM cleans
+        // them; a failed compile is a refused constraint (see
+        // `validation_error_status`). Any other cause keeps the engine's own
+        // report.
         if matches!(output.finish_reason, Some(EngineCoreFinishReason::Error)) {
             if let Some(cause) = output
                 .error
                 .as_deref()
                 .filter(|cause| cause.code() == VALIDATION_ERROR_CODE)
             {
-                return Err(tonic::Status::invalid_argument(cause.message()));
+                return Err(validation_error_status(cause.message()));
             }
             return Err(tonic::Status::internal(
                 "engine finished the request with an error (see engine logs)",
@@ -1219,6 +1272,149 @@ pub(crate) fn validate_sampling(sp: &vllm::SamplingParams, max_tokens: u32) -> R
                 return Err(format!("{name} must be non-negative or -1, got {value}"));
             }
         }
+    }
+    Ok(())
+}
+
+/// The most distinct `stop_token_ids` a vLLM engine takes from 0.35 on by
+/// default: the default of its `VLLM_MAX_STOP_TOKEN_IDS`
+/// (vllm-project/vllm#54721). A connection is held to it unless the servicer
+/// sets the engine's own value
+/// ([`ZmqEngineClient::set_max_stop_token_ids`](crate::ZmqEngineClient::set_max_stop_token_ids)).
+/// The engine reports none, and the gateway may front engines it did not
+/// launch, so the gateway never reads its own environment for it, and
+/// `smg serve` launches it no engine that reads another.
+pub(crate) const MAX_STOP_TOKEN_IDS: usize = 128;
+
+/// The last vLLM release without the cap on distinct stop ids: the cap
+/// merged after 0.34.0 was cut, so a build after it (`0.34.1rc0`) may have it.
+const LAST_RELEASE_WITHOUT_STOP_ID_CAP: (u32, u32, u32) = (0, 34, 0);
+
+/// The caps on distinct stop ids of a connection's vLLM ranks, read once
+/// from the releases they reported at their handshakes. A rank is held
+/// unless its release is no later than 0.34.0, one that names none (`dev`)
+/// too: holding a rank without the cap refuses only what is over it, while
+/// missing one with it ends its input thread.
+#[derive(Default)]
+pub(crate) struct StopIdCaps {
+    /// The highest held rank, `u32::MAX` for an engine whose identity names
+    /// none; `None` where no rank is held.
+    highest_held_rank: Option<u32>,
+    ranks_before_the_cap: HashSet<u32>,
+    /// The caps the servicer set ([`Self::set_max`]); unset, vLLM's default.
+    set: OnceLock<ServicerCaps>,
+}
+
+/// The servicer's cap, `max`, on the ranks it launched, which inherit its
+/// environment. Any other rank reports none and is held to at most vLLM's
+/// default: one set lower on its host is not seen, by vLLM's frontend either.
+struct ServicerCaps {
+    max: usize,
+    /// The ranks below it were launched by the servicer; `None`, every rank.
+    local_ranks: Option<u32>,
+    /// The strictest cap of the held ranks, for a request whose rank is
+    /// picked only as it is sent.
+    unpinned: usize,
+}
+
+impl ServicerCaps {
+    fn cap_for(&self, rank: Option<u32>) -> usize {
+        match rank {
+            None => self.unpinned,
+            Some(rank) if self.local_ranks.is_none_or(|local| rank < local) => self.max,
+            Some(_) => self.max.min(MAX_STOP_TOKEN_IDS),
+        }
+    }
+}
+
+impl StopIdCaps {
+    /// The caps of engines given as their rank, where their identity names
+    /// one, and the version each reported.
+    pub(crate) fn declared<'a>(engines: impl Iterator<Item = (Option<u32>, &'a str)>) -> Self {
+        let mut caps = Self::default();
+        for (rank, version) in engines {
+            if release_of(version)
+                .is_some_and(|release| release <= LAST_RELEASE_WITHOUT_STOP_ID_CAP)
+            {
+                caps.ranks_before_the_cap.extend(rank);
+            } else {
+                caps.highest_held_rank = caps.highest_held_rank.max(rank.or(Some(u32::MAX)));
+            }
+        }
+        caps
+    }
+
+    pub(crate) fn some_rank_held(&self) -> bool {
+        self.highest_held_rank.is_some()
+    }
+
+    /// Hold the ranks below `local_ranks` (every rank where `None`) to the
+    /// servicer's cap, the others to at most vLLM's default
+    /// ([`ZmqEngineClient::set_max_stop_token_ids`](crate::ZmqEngineClient::set_max_stop_token_ids)).
+    pub(crate) fn set_max(&self, max: usize, local_ranks: Option<u32>) {
+        let every_held_rank_local = local_ranks
+            .zip(self.highest_held_rank)
+            .is_none_or(|(local, highest)| highest < local);
+        let unpinned = if every_held_rank_local {
+            max
+        } else {
+            max.min(MAX_STOP_TOKEN_IDS)
+        };
+        if unpinned < max {
+            tracing::warn!(
+                configured = max,
+                held_to = unpinned,
+                "VLLM_MAX_STOP_TOKEN_IDS is above vLLM's default, but ranks not launched \
+                 here are presumed at the default: a request that may reach one is held to it"
+            );
+        }
+        let _ = self.set.set(ServicerCaps {
+            max,
+            local_ranks,
+            unpinned,
+        });
+    }
+
+    /// The cap of a request pinned to `rank`, or of one whose rank is picked
+    /// only as it is sent; `None` where no rank it may reach is held.
+    pub(crate) fn cap_for(&self, rank: Option<u32>) -> Option<usize> {
+        let before_the_cap = rank.is_some_and(|rank| self.ranks_before_the_cap.contains(&rank));
+        (self.some_rank_held() && !before_the_cap).then(|| {
+            self.set
+                .get()
+                .map_or(MAX_STOP_TOKEN_IDS, |set| set.cap_for(rank))
+        })
+    }
+}
+
+/// The release `version` names by its first three parts, of the third only
+/// its leading digits (`0.34.1rc0` names 0.34.1).
+fn release_of(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version.splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some((major, minor, patch.parse().ok()?))
+}
+
+/// vLLM's cap on a request's distinct stop ids (`SamplingParams` from 0.35),
+/// `max`, on the `stop_token_ids` the engine is sent. The engine applies it as it
+/// decodes the add-request, outside the handler that answers a refusal, so a
+/// request over it ends the engine's input thread and the engine takes no
+/// later request. The refusal is vLLM's message and then what was counted:
+/// a caller's own ids can be under the cap and the ids sent over it.
+pub(crate) fn refuse_too_many_stop_token_ids(ids: &[u32], max: usize) -> Result<(), String> {
+    // Never more distinct ids than ids: the common request is settled here.
+    if ids.len() <= max {
+        return Ok(());
+    }
+    let distinct = ids.iter().collect::<HashSet<_>>().len();
+    if distinct > max {
+        return Err(format!(
+            "Too many stop_token_ids: {distinct}. The max number is {max}. \
+             The count includes the model's EOS token ids and single-token stop strings, \
+             which are sent as stop_token_ids."
+        ));
     }
     Ok(())
 }

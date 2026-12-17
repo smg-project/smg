@@ -41,6 +41,7 @@ fn ctx(return_logprob: bool) -> GenerateStreamContext {
         model: MODEL.to_string(),
         expected_choices: 1,
         dispatch_wait: None,
+        selection: None,
     }
 }
 

@@ -1,0 +1,11 @@
+# The bucket scorer at its defaults beside least-load. It orders prefill
+# decisions alone, so a single worker's request is placed by load.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score: [bucket, least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

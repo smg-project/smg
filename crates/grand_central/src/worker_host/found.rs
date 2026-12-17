@@ -187,6 +187,9 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         kv_block_size: spec
             .kv_block_size
             .map(|size| u32::try_from(size).unwrap_or(u32::MAX)),
+        // Keep `WorkerFacts.bootstrap_port` strictly operator-configured so
+        // `RowRemainder::row` does not promote a label-derived port into
+        // `spec.bootstrap_port` and shadow later label patches.
         bootstrap_port: spec.bootstrap_port,
         priority: standing.priority,
         reachable_from: standing.reachable_from,

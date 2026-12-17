@@ -47,7 +47,7 @@ use super::{
     },
     regular::{
         stages::decisions::scoring::{DecisionPrompt, DecisionScoring},
-        symphony::{PromptReplay, Reading},
+        symphony::{PromptReplay, Reading, StopRest},
     },
     spec::{MessagesTools, ResponseSpec},
     utils::{Names, ParserResolver, WorkerDecoding},
@@ -55,7 +55,7 @@ use super::{
 use crate::{
     middleware::{RequestStarted, TenantRequestMeta},
     observability::{cache_trace, metrics::Metrics},
-    policies::CacheNamespace,
+    policies::{selection_tag::PickClass, CacheNamespace},
     routers::{
         common::{
             attempt_ledger::AttemptLedger,
@@ -1085,6 +1085,9 @@ pub(crate) struct DispatchMetadata {
     pub model: String,
     pub created: u64,
     pub weight_version: Option<String>,
+    /// The class of the cache-aware pick that chose this attempt's worker,
+    /// for `smg_selection_time_to_first_token_seconds`.
+    pub selection: Option<PickClass>,
 }
 
 /// Load guards for worker load tracking
@@ -1314,10 +1317,10 @@ pub(crate) struct ResponseState {
     /// Stop sequence decoder
     pub stop_decoder: Option<StopSequenceDecoder>,
 
-    /// String stops the engine will never match, reported by
-    /// `BackendClient::finalize_generate_request` during request building.
-    /// Response processing must trim these from output text; empty when the
-    /// engine matches stops server-side.
+    /// When set, the gateway matches string stops only outside thoughts.
+    pub stop_rest: Option<Arc<StopRest>>,
+
+    /// Stops removed by `BackendClient::finalize_generate_request`. Decoders read the request.
     pub router_stop_obligations: Vec<String>,
 
     /// Derived skip_special_tokens for streaming (set in preparation, read in response_processing).

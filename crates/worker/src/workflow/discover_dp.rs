@@ -31,41 +31,12 @@ use crate::{
 /// normalized them: none where they name no DP size, an error where they
 /// name one that cannot be used (not a number, zero, a product past `usize`).
 pub fn dp_info_from_labels(labels: &HashMap<String, String>) -> Result<Option<DpInfo>, String> {
-    let width = |name: &str| {
-        labels
-            .get(name)
-            .map(|value| {
-                value
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid {name} in discovered metadata: {value}"))
-            })
-            .transpose()
-    };
-    let dp_size = routing_dp_size(width("dp_size")?, width("attn_dp_size")?)?;
+    let dp_size = crate::labels::routing_dp_width_from_labels(labels)?;
 
     Ok(dp_size.map(|dp_size| DpInfo {
         dp_size,
         model_id: model_id_from_labels(labels),
     }))
-}
-
-/// The routing width of an engine that names `dp_size`, `attn_dp_size` or
-/// both: none where it names neither.
-fn routing_dp_size(
-    dp_size: Option<usize>,
-    attn_dp_size: Option<usize>,
-) -> Result<Option<usize>, String> {
-    if dp_size.is_none() && attn_dp_size.is_none() {
-        return Ok(None);
-    }
-    // A newer engine reports model replicas apart from attention-DP groups;
-    // an older one reports its routing width in dp_size alone.
-    dp_size
-        .unwrap_or(1)
-        .checked_mul(attn_dp_size.unwrap_or(1))
-        .filter(|&width| width > 0)
-        .map(Some)
-        .ok_or_else(|| "DP sizes must be positive and their product must fit usize".to_string())
 }
 
 /// Best-effort model identity from discovered metadata labels.
