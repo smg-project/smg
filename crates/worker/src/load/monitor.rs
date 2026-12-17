@@ -557,9 +557,6 @@ struct PushedFile {
     coverage: RankCoverage,
     /// The term, generation and token count times travel with each rank.
     samples: Vec<RankSample>,
-    /// Limits can arrive before a rank's first push. Keep them apart from
-    /// push receipts, indexed by bounded rank ID (slot zero when pinned).
-    windows: Vec<RankWindow>,
     /// Hold a non-Ready worker's series until its first publication.
     series_held: bool,
     /// One queue entry per pusher, even across multiple ranks.
@@ -745,74 +742,17 @@ impl PushedFile {
             pusher: Arc::clone(pusher),
             next_completion: 0,
             samples: Vec::new(),
-            windows: Vec::new(),
             series_held: false,
             queued: false,
         }
     }
 
-    /// After concurrent pushes have replaced their rows, record the limits
-    /// supplied by the poll, including ranks that have never pushed. No
-    /// receipt or routing row is created for such a rank.
-    fn polled_windows(
-        &mut self,
-        load: &WorkerLoadResponse,
-        asked: Instant,
-        complete: bool,
-        remapped: bool,
-    ) {
-        let pinned = self.pusher.dp_rank();
-        if pinned.is_none() && (complete || remapped) {
-            let ranks = rank_mask(load);
-            for (rank, window) in self.windows.iter_mut().enumerate() {
-                if ranks & (1_u64 << rank) == 0 {
-                    *window = RankWindow::default();
-                }
-            }
-        }
-        for row in &load.loads {
-            if row.is_placeholder || !value_bounds::considers(pinned, row.dp_rank) {
-                continue;
-            }
-            if let Ok(i) = self
-                .report
-                .loads
-                .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
-            {
-                let sample = &mut self.samples[i];
-                if sample.received.is_some() {
-                    continue;
-                }
-                if complete {
-                    sample.pushed_width = 0;
-                }
-            }
-            let window = RankWindow::for_rank(&mut self.windows, row.dp_rank, pinned.is_some());
-            if window.limit.is_none_or(|(latest, _)| asked >= latest) {
-                window.limit = Some((asked, row.max_running_requests));
-            }
-            if complete {
-                window.width_at = window.width_at.max(Some(asked));
-            }
-        }
-    }
-
-    /// The widest positive `dp_rank_count` on file, in sample order for
-    /// gRPC. A confirmed complete poll clears the widths of rows it replaces.
+    /// The widest positive `dp_rank_count` a rank on file last pushed (`0`
+    /// when none has been advertised or after a confirmed complete poll).
     fn advertised_pushed_dp_ranks(&self) -> usize {
         self.samples
             .iter()
             .map(|sample| sample.pushed_width)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// A replay can widen its published report, but cannot hide a missing
-    /// peer or contribute evidence to a later frontend remap.
-    fn reported_width(&self) -> usize {
-        self.samples
-            .iter()
-            .map(|s| s.pushed_width.max(s.replay_width))
             .max()
             .unwrap_or(0)
     }
@@ -832,13 +772,13 @@ impl PushedFile {
     }
 
     /// The rank count a report of `rows` rows publishes at least, from the
-    /// pushes on file: the widest count from `reported_width` and,
-    /// while an unpinned rank still has a placeholder
+    /// pushes on file: the widest positive `dp_rank_count` a rank on file
+    /// last pushed and, while an unpinned rank still has a placeholder
     /// row, one more than `rows` so the report reads as partial. That
     /// count is no width: a single-rank worker whose engine has not reported
     /// yet publishes `1/2`.
     fn pushed_dp_ranks(&self, rows: usize) -> usize {
-        let advertised = self.reported_width();
+        let advertised = self.advertised_pushed_dp_ranks();
         if self.pusher.dp_rank().is_none() && self.report.loads.iter().any(|row| row.is_placeholder)
         {
             advertised.max(rows.saturating_add(1))
@@ -961,52 +901,6 @@ impl PushedFile {
     }
 }
 
-/// The latest gRPC limit and the time of the latest positive width or
-/// confirmed listing. Legacy records state the limit alone.
-#[derive(Clone, Copy, Default)]
-struct RankWindow {
-    limit: Option<(Instant, i32)>,
-    width_at: Option<Instant>,
-}
-
-impl RankWindow {
-    /// The caller has bounded the rank with `value_bounds::considers`.
-    fn for_rank(windows: &mut Vec<Self>, rank: i32, pinned: bool) -> &mut Self {
-        let index = if pinned { 0 } else { rank as usize };
-        if windows.len() <= index {
-            windows.resize(index + 1, Self::default());
-        }
-        &mut windows[index]
-    }
-
-    /// Compare each field with the last sample that stated it. A placeholder
-    /// states neither. A real sample with a zero limit makes it unknown.
-    fn push(
-        &mut self,
-        row: &mut SchedulerLoadSnapshot,
-        sample: &mut RankSample,
-        at: Instant,
-        width: Option<u32>,
-    ) {
-        sample.replay_width = 0;
-        if row.is_placeholder {
-            return;
-        }
-        match self.limit {
-            Some((latest, limit)) if at <= latest => row.max_running_requests = limit,
-            _ => self.limit = Some((at, row.max_running_requests)),
-        }
-        if let Some(width) = width {
-            if self.width_at.is_some_and(|latest| at <= latest) {
-                sample.replay_width = width as usize;
-            } else {
-                self.width_at = Some(at);
-                sample.pushed_width = width as usize;
-            }
-        }
-    }
-}
-
 /// A push can omit either fixed token count. Its age then dates back to
 /// the push or poll that supplied it, measured from this rank's sample
 /// instant regardless of when another rank reported.
@@ -1020,10 +914,10 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     verdict_excluded: bool,
-    /// A wider replay keeps its own report partial without changing the
-    /// rank set used for reconciliation.
-    replay_width: usize,
-    /// Latest ordered positive `dp_rank_count` advertised by this rank's push on an
+    /// Newest gRPC sample time and the positive ceiling for older pushes.
+    /// A poll replacing the row starts a new sequence.
+    pushed_limit: Option<(Instant, i32)>,
+    /// Latest positive `dp_rank_count` advertised by this rank's push on an
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
 }
@@ -1051,9 +945,25 @@ impl RankSample {
             used: Some(at),
             total: Some(at),
             verdict_excluded: false,
-            replay_width: 0,
+            pushed_limit: None,
             pushed_width,
         }
+    }
+
+    /// An older push can still report a reduction. Never raise its limit
+    /// to a cached value, or let it raise the latest pushed limit.
+    fn cap_replay(&mut self, row: &mut SchedulerLoadSnapshot, at: Instant) {
+        if row.is_placeholder || row.max_running_requests <= 0 {
+            return;
+        }
+        if let Some((latest, limit)) = &mut self.pushed_limit {
+            if at <= *latest {
+                *limit = (*limit).min(row.max_running_requests);
+                row.max_running_requests = *limit;
+                return;
+            }
+        }
+        self.pushed_limit = Some((at, row.max_running_requests));
     }
 
     fn date(
@@ -1438,8 +1348,8 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             PUSHED_ONE_WAY_MARGIN
         };
-        let age = record.age();
-        let sampled_at = age
+        let sampled_at = record
+            .age()
             .checked_add(margin)
             .and_then(|age| received_at.checked_sub(age))
             .unwrap_or(received_at);
@@ -1529,25 +1439,17 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         if let Some(stated) = file.samples.get_mut(at) {
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
-            let width = if file.pusher.dp_rank().is_none() {
+            if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
-                let width = record.dp_rank_count();
-                if let Some(width) = width {
+                if let Some(width) = record.dp_rank_count() {
                     report.loads[at].is_placeholder = width == 0;
+                    if width > 0 {
+                        stated.pushed_width = width as usize;
+                    }
                 }
-                width.filter(|&width| width > 0)
-            } else {
-                None
-            };
+            }
             if *worker.connection_mode() == ConnectionMode::Grpc {
-                // The one-way margin is for dispatch credit. Compare limits
-                // with poll requests on the unadjusted clock.
-                let at_sample = received_at.checked_sub(age).unwrap_or(received_at);
-                let window =
-                    RankWindow::for_rank(&mut file.windows, dp_rank, worker.dp_rank().is_some());
-                window.push(&mut report.loads[at], stated, at_sample, width);
-            } else if let Some(width) = width {
-                stated.pushed_width = width as usize;
+                stated.cap_replay(&mut report.loads[at], sampled_at);
             }
         }
         let pushed_floor = file.pushed_dp_ranks(file.report.loads.len());
@@ -1727,7 +1629,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 Some(file) => file
                     .coverage
                     .floor()
-                    .max(file.reported_width())
+                    .max(file.advertised_pushed_dp_ranks())
                     .max(file.report.loads.len()),
                 None => self
                     .polled_dp_ranks
@@ -1805,8 +1707,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         let width = PolledWidth::of(&file.pusher, load);
         let stale_version = file.samples.iter().any(|sample| sample.version > version);
-        let grpc = *file.pusher.connection_mode() == ConnectionMode::Grpc;
-        let clear_pushed_width = !stale_version && width.complete && !grpc;
+        let clear_pushed_width = !stale_version && width.complete;
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
@@ -1884,11 +1785,6 @@ impl<G: Generation> WorkerMonitor<G> {
             // ranks from the previous frontend alongside the new ones.
             file.retain_rows(|row, _| width.ranks & rank_bit(row.dp_rank) != 0);
         }
-        // A concurrent real push may have filled the poll's placeholder.
-        let unresolved = grpc && load.loads.iter().any(|row| row.is_placeholder);
-        if grpc && !stale_version {
-            file.polled_windows(load, asked, width.complete && !unresolved, remapped);
-        }
         let retained = file.report.loads.len();
         let departed = retained < on_file;
         if file.pusher.dp_rank().is_none() {
@@ -1897,7 +1793,7 @@ impl<G: Generation> WorkerMonitor<G> {
             } else {
                 rank_mask(load)
             };
-            let reset_width = !stale_version && !unresolved && (width.complete || departed);
+            let reset_width = !stale_version && (width.complete || departed);
             file.coverage.observe(&width, ranks, reset_width, remapped);
         }
         let pushed_floor = file.pushed_dp_ranks(retained);
