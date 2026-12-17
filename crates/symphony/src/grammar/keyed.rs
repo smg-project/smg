@@ -1,12 +1,14 @@
 //! Keyed arguments written from the table's own tags, for the spellings the engines' `glm_xml`
-//! style does not write: Ling's, with the template's newline after the call's name, after each
-//! `</arg_key>` and before `</tool_call>`; GLM 4.5 and 4.6's, with it after the name, after each
-//! `</arg_key>` and after each `</arg_value>`; K2-Horizon's, the same under `ifm|`-prefixed tags
-//! with the block's newline before each call and before its close; LongCat's, the same under
-//! `longcat_`-prefixed tags with no block; Hy4's, every tag suffixed `:opensource` and the calls
-//! in a block; and Hy V3's, K2-Horizon's newlines under the plain tags with `<tool_sep>` after
-//! the name. GLM 4.7's and IQuest's compact spelling keeps the `glm_xml` style, the shape the
-//! gateway writes for it today.
+//! style does not write. The template's newline falls:
+//! - Ling: after the call's name, after each `</arg_key>` and before `</tool_call>`;
+//! - GLM 4.5 and 4.6: after the name, after each `</arg_key>` and after each `</arg_value>`;
+//! - K2-Horizon: the same under `ifm|`-prefixed tags, with the block's newline before each call
+//!   and before its close;
+//! - LongCat: the same under `longcat_`-prefixed tags, with no block;
+//! - Hy4: every tag suffixed `:opensource`, the calls in a block;
+//! - Hy V3: K2-Horizon's newlines under the plain tags, with `<tool_sep>` after the name.
+//!
+//! GLM 4.7's and IQuest's compact spelling keeps the `glm_xml` style.
 //!
 //! A call is the call's opener and the tool's name, then one `<arg_key>` and `<arg_value>` pair per
 //! property of the tool's schema, in the schema's order, each optional unless the schema requires
@@ -68,11 +70,10 @@ pub(super) fn calls(
 /// opener and the tool's name, the schema written in the engines' `glm_xml` style (`<arg_key>`
 /// and `<arg_value>` pairs with nothing between them), and the call's close; the shape
 /// xgrammar's built-in GLM tag has and the gateway's older parser writes. The style ends a value
-/// at `</arg_value>` alone, so the schema excludes what else ends one ([`Ends`]): the terminals
-/// the table has a row for out of the arguments state, which the engine takes inside a value too.
-/// Without them a value the tag let hold `</tool_call>` was read as a call cut there, and a quoted
-/// `<tool_call>` after it as a call the tag never allowed. Ling's and Hy4's spellings are not this
-/// one, and are written from their own tags instead ([`calls()`]).
+/// at `</arg_value>` alone, so the schema excludes what else ends one ([`Ends`]). Without that, a
+/// value the tag let hold `</tool_call>` was read as a call cut there, and a quoted `<tool_call>`
+/// after it as a call the tag never allowed. Ling's and Hy4's spellings are written from their
+/// own tags instead ([`calls()`]).
 pub(super) fn compact_calls(
     markers: &CallMarkers<'_>,
     tools: &[&Tool],
@@ -150,8 +151,8 @@ fn arguments(tags: &Tags, ends: &Ends<'_>, parameters: &Value) -> Grammar {
     )
 }
 
-/// One pair: the key between its tags, the newline the spelling writes after the key, the value
-/// between its tags, and the newline the spelling writes after the value.
+/// One pair: the key and the value, each between its tags, each followed by the newline the
+/// spelling writes there.
 fn argument(tags: &Tags, key: Grammar, value: Grammar) -> Grammar {
     let newlines = &tags.newlines;
     Grammar::Sequence(vec![
@@ -166,7 +167,6 @@ fn argument(tags: &Tags, key: Grammar, value: Grammar) -> Grammar {
     ])
 }
 
-/// A pair with any key and any value.
 fn any_argument(tags: &Tags, ends: &Ends<'_>) -> Grammar {
     let key = Grammar::AnyText {
         excludes: vec![tags.key_close.to_string()],
@@ -357,7 +357,7 @@ mod tests {
             .expect("a grammar")
             .payload();
         // Its layout says the text between two calls, so a required turn takes the blocks alone,
-        // back to back: the tag has no trigger, and no words stand after a block.
+        // back to back: no trigger, no free text after a block.
         assert_eq!(payload["format"]["type"], "tags_with_separator");
         assert_eq!(payload["format"]["separator"], "");
         let block = &payload["format"]["tags"][0];
@@ -425,8 +425,8 @@ mod tests {
                 "value": "</ifm|think>",
             }})
         );
-        // The layout says the text between two calls, so behind the close too the blocks stand
-        // back to back, with no trigger and no free text between them.
+        // The layout says the text between two calls: behind the close too, the blocks stand back
+        // to back, with no trigger and no free text.
         assert_eq!(parts[2]["type"], "tags_with_separator");
         assert_eq!(parts[2]["separator"], "");
         assert_eq!(parts[2]["tags"][0]["begin"], "<ifm|tool_calls>");
@@ -434,13 +434,12 @@ mod tests {
 
     #[test]
     fn hy4_with_the_reasoning_open_takes_the_prefix_and_its_one_way_in() {
-        // Hy4's prompt opens the thought, so this is the path it takes most: the prefix is free
-        // text that can write none of the four call terminals nor the four suffixed tags, the
-        // thought's opener allowed, and nothing owed at its end; the call being owed, the
-        // thought's close leaves the text and follows it once or not at all, so the model may
-        // close it where the engine runs the grammar from the first token and the block follows
-        // that close at once; the block has its one way in, from content, with no close of its
-        // own before the opener.
+        // Hy4's prompt opens the thought, so this is its main path: the prefix is free text that
+        // can write none of the four call terminals nor the four suffixed tags (the thought's
+        // opener allowed), with nothing owed at its end. The call being owed, the thought's close
+        // leaves the text and follows it once or not at all, so the model may close it where the
+        // engine runs the grammar from the first token; the block follows that close at once and
+        // has one way in, from content, with no close of its own before the opener.
         let payload = formats::hy4()
             .grammar(&weather_tools(), true, true)
             .expect("a grammar")
@@ -473,8 +472,8 @@ mod tests {
                 "value": "</think:opensource>",
             }})
         );
-        // The layout says the text between two calls, so the blocks stand back to back with no
-        // trigger and no free text between them.
+        // The layout says the text between two calls: the blocks stand back to back, with no
+        // trigger and no free text.
         let block = &payload["format"]["elements"][2];
         assert_eq!(block["type"], "tags_with_separator");
         assert_eq!(block["separator"], "");
@@ -565,9 +564,9 @@ mod tests {
     #[test]
     fn hy4_writes_its_block_and_its_suffixed_tags_with_nothing_between() {
         // Hy4's template writes the block, each call and each pair back to back, every tag
-        // suffixed; the block is entered from content alone, so it has one way in. Its layout
-        // says the text between two calls, so a required turn takes the blocks alone, back to
-        // back: the tag has no trigger, and no words stand after a block.
+        // suffixed; the block is entered from content alone, so it has one way in. The layout says
+        // the text between two calls: a required turn takes the blocks alone, back to back, with no
+        // trigger and no free text.
         let payload = formats::hy4()
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
@@ -628,9 +627,8 @@ mod tests {
     fn a_compact_value_holds_nothing_that_ends_the_call() {
         // The engine ends a call at the table's call terminals wherever they stand, a value
         // included (`docs/engine.md`), so every value's text excludes them, as the tags written
-        // from the table's own tags exclude them (`Ends`): the call's close, and its opener, which
-        // ends the call open and starts the next. A value the tag let hold `</tool_call>` was read
-        // as the call cut there, and a quoted `<tool_call>` after it as a second call.
+        // from the table's own tags do (`Ends`): the call's close, and its opener, which ends the
+        // call open and starts the next.
         let tools = weather_tools();
         for (format, exits) in [
             (formats::glm(), ["</tool_call>", "<tool_call>"]),
