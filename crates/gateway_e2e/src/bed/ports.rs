@@ -93,11 +93,12 @@ pub(super) fn preset(numbers: impl IntoIterator<Item = u16>) -> Source {
     Source::Fixed(Arc::new(Mutex::new(numbers.into_iter().collect())))
 }
 
-/// The ports handed to one bed. They go back when the bed is gone.
+/// The ports handed to one bed. Handed ports go back when the bed is gone.
 #[derive(Debug)]
 pub(crate) struct Ports {
     numbers: Vec<u16>,
-    /// Where they were handed, and where they go back.
+    /// Where they were handed, and where they go back. A preset source takes
+    /// none back: the test whose listeners hold them keeps them.
     from: Source,
 }
 

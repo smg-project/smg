@@ -164,6 +164,8 @@ impl Bed {
         Self::start_from(cell, programs, dir, client, &Source::Handed(&HANDED)).await
     }
 
+    /// As `start`, with the bed's ports drawn from `source`: unit tests hand
+    /// it ports they have already bound.
     async fn start_from(
         cell: &Loaded,
         programs: &Programs,
@@ -181,8 +183,8 @@ impl Bed {
         Self::start_checked_from(cell, programs, dir, client, source).await
     }
 
-    /// What `start` does once the cell has passed its check; unit tests call
-    /// it directly to exercise shapes `check` refuses.
+    /// As `start_checked_from`, on ports from `HANDED`; unit tests call it
+    /// directly to exercise shapes `check` refuses.
     #[cfg(test)]
     async fn start_checked(
         cell: &Loaded,
@@ -193,6 +195,8 @@ impl Bed {
         Self::start_checked_from(cell, programs, dir, client, &Source::Handed(&HANDED)).await
     }
 
+    /// What `start_from` does once the cell has passed its check, drawing ports
+    /// from `source`.
     async fn start_checked_from(
         cell: &Loaded,
         programs: &Programs,

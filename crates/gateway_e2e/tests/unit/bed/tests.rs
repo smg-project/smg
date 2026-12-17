@@ -883,7 +883,7 @@ async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_sec
         wa2,
     ]);
     // Each program sends its words to a pipe and lives on: the test checks the
-    // ports those words name and opens the matching server once it has.
+    // ports those words name, then lets the matching pre-bound server answer.
     let started = root.path().join("started");
     let made = std::process::Command::new("mkfifo").arg(&started).status();
     assert!(made.unwrap().success());
@@ -1414,18 +1414,26 @@ fn listing(port: u16) -> String {
     ok(&format!(r#"{{"workers":[{{"worker":"http:{port}"}}]}}"#))
 }
 
+/// A test server's port that answers `answer` once `marker` exists, and hangs
+/// up before.
+fn answering_once(marker: PathBuf, answer: String) -> u16 {
+    port_of(&writing(move |_| {
+        if marker.exists() {
+            answer.clone()
+        } else {
+            String::new()
+        }
+    }))
+}
+
 /// A bed in `root` whose worker `c` starts later as a stand-in that does
 /// `does`, and the ports kept for it. A test server on each answers as the
 /// worker and its admin API once the stand-in has written `stand-in.up`,
 /// and hangs up before.
 fn bed_with_a_later_worker(root: &Path, does: &str) -> (Bed, (u16, u16)) {
-    let server = |answer: String| {
-        let up = root.join("stand-in.up");
-        let answer = move |_| up.exists().then(|| answer.clone());
-        port_of(&writing(move |number| answer(number).unwrap_or_default()))
-    };
-    let worker = server(ok(""));
-    let ports = (worker, server(listing(worker)));
+    let up = root.join("stand-in.up");
+    let worker = answering_once(up.clone(), ok(""));
+    let ports = (worker, answering_once(up, listing(worker)));
     let mut bed = bed_of(&[]);
     bed.gateways.clear();
     bed.dir = root.to_path_buf();
@@ -1522,21 +1530,11 @@ async fn a_later_worker_whose_start_failed_starts_when_told_again() {
 #[tokio::test]
 async fn a_later_worker_that_found_a_port_taken_comes_up_on_new_ports() {
     let root = tempfile::tempdir().unwrap();
-    let up = root.path().join("stand-in.up");
-    let server = |answer: String| {
-        let up = up.clone();
-        port_of(&writing(move |_| {
-            if up.exists() {
-                answer.clone()
-            } else {
-                String::new()
-            }
-        }))
-    };
-    let next_worker = server(ok(""));
-    let next_admin = server(listing(next_worker));
+    let retry_up = root.path().join("stand-in.retry-up");
+    let next_worker = answering_once(retry_up.clone(), ok(""));
+    let next_admin = answering_once(retry_up, listing(next_worker));
     let does =
-        "[ -e \"$0.again\" ] && { echo \"$4 $8\" > \"$0.ports\"; : > \"$0.up\"; exec sleep 60; }\n\
+        "[ -e \"$0.again\" ] && { echo \"$4 $8\" > \"$0.ports\"; : > \"$0.retry-up\"; exec sleep 60; }\n\
                 : > \"$0.again\"; echo 'bind failed: Address already in use'; exec sleep 60";
     let (mut bed, kept) = bed_with_a_later_worker(root.path(), does);
     bed.ports = ports::preset([next_worker, next_admin]).pick(0).unwrap();
