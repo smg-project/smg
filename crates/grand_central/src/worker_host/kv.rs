@@ -1113,9 +1113,14 @@ impl KvEventSink for KvAdapter {
             }
         }
         if let Some(feed) = feed {
-            // A snapshot carries the state a pending replay would have; match the gateway's sink,
-            // which drops any pending replay uncounted on Snapshot.
-            if missed > 0 && reason != ResyncReason::Snapshot {
+            // A snapshot carries the state a pending replay would have, and an abandoned snapshot
+            // has the next subscription ask from zero; the gateway's sink counts neither as missed.
+            if missed > 0
+                && !matches!(
+                    reason,
+                    ResyncReason::Snapshot | ResyncReason::SnapshotAbandoned
+                )
+            {
                 Metrics::record_kv_event_missed_batches(&feed.url, missed);
                 if let Some(runtime) = &feed.runtime {
                     runtime.record_kv_event_missed_batches(missed);

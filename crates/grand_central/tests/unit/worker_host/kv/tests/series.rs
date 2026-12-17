@@ -577,6 +577,25 @@ fn a_refused_replay_and_restart_count_pending_gap_as_missed_once() {
             Some(8.0)
         );
         assert_eq!(rt.kv_event_totals().expect("stats").missed_batches, 8);
+
+        // An abandoned snapshot resets the cursor to start from zero: missed count stays 8.
+        assert_eq!(
+            sink.admit(f.row, 0, facts(1), &wide(18, 32)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sink.admit(f.row, 0, facts(5), &wide(19, 32)),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 5
+            }
+        );
+        sink.resync(f.row, None, ResyncReason::SnapshotAbandoned);
+        assert_eq!(
+            series.read("smg_kv_event_missed_batches_total", &[]),
+            Some(8.0)
+        );
+        assert_eq!(rt.kv_event_totals().expect("stats").missed_batches, 8);
     });
 }
 
