@@ -27,8 +27,8 @@ use super::{
 };
 use crate::{
     builders::ResponsesResponseBuilder,
-    common::{deserialize_null_as_empty_map, invalid, invalid_at},
-    profile::{is_openai_vendor_model, ProviderProfile},
+    common::{deserialize_null_as_empty_map, invalid},
+    profile::is_openai_vendor_model,
     validated::Normalizable,
 };
 
@@ -5051,19 +5051,6 @@ fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(),
         validate_openai_structured_output_rules(request)?;
     }
 
-    // `ultra` is a provider extension (DeepSeek aliases it to `max`), not an
-    // OpenAI or Z.ai Responses tier.
-    if let Some(effort) = request.reasoning.as_ref().and_then(|r| r.effort) {
-        if !ProviderProfile::allows_responses_reasoning_effort_on_validation(&request.model, effort)
-        {
-            return Err(invalid_at(
-                "reasoning.effort",
-                "reasoning_effort_not_allowed",
-                "reasoning.effort 'ultra' is not supported for this model",
-            ));
-        }
-    }
-
     // 5. `background: true` with `store: false` is a valid pair, as in the
     //    public API: the gateway keeps such a response for its polling
     //    window, then retains nothing of it.
@@ -7109,11 +7096,21 @@ mod tests {
     }
 
     #[test]
-    fn ultra_reasoning_effort_is_allowed_for_deepseek_and_rejected_for_openai_and_zai() {
+    fn ultra_reasoning_effort_validates_and_gates_by_resolved_provider_profile() {
+        use crate::profile::ProviderProfile;
+
+        // Deserialization and body validation accept `ultra` regardless of
+        // the raw client model name so workers advertising vendor names as
+        // model-card aliases are judged authoritatively after routing-time
+        // worker/alias resolution.
         for model in [
             "deepseek-ai/DeepSeek-V4.1-Flash-1214",
             "deepseek-ai/DeepSeek-V4",
             "self-hosted/model",
+            "gpt-4o",
+            "o3-mini",
+            "zai-org/GLM-5.3",
+            "zai-org/GLM-5.2",
         ] {
             let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
                 "model": model,
@@ -7121,25 +7118,27 @@ mod tests {
                 "reasoning": { "effort": "ultra" }
             }))
             .unwrap();
-            assert!(req.validate().is_ok(), "{model} should allow ultra");
+            assert!(
+                req.validate().is_ok(),
+                "{model} should pass body validation so routing judges the resolved worker"
+            );
+        }
+        for model in [
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "deepseek-ai/DeepSeek-V4",
+            "self-hosted/model",
+        ] {
+            assert!(
+                ProviderProfile::for_model(model)
+                    .allows_responses_reasoning_effort(ReasoningEffort::Ultra),
+                "{model} should allow ultra"
+            );
         }
         for model in ["gpt-4o", "o3-mini", "zai-org/GLM-5.3", "zai-org/GLM-5.2"] {
-            let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
-                "model": model,
-                "input": "hello",
-                "reasoning": { "effort": "ultra" }
-            }))
-            .unwrap();
-            let err = req
-                .validate()
-                .expect_err(&format!("{model} should reject ultra"));
-            let errs = err.field_errors();
-            let schema_errs = errs.get("__all__").expect("schema-level error");
-            assert_eq!(schema_errs[0].code, "reasoning_effort_not_allowed");
-            assert_eq!(
-                schema_errs[0].params.get("field").and_then(|v| v.as_str()),
-                Some("reasoning.effort"),
-                "{model} should report reasoning.effort as error.param"
+            assert!(
+                !ProviderProfile::for_model(model)
+                    .allows_responses_reasoning_effort(ReasoningEffort::Ultra),
+                "{model} should reject ultra under its resolved provider profile"
             );
         }
 

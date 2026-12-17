@@ -26,7 +26,7 @@ use super::{
     handle_non_streaming_response, handle_streaming_response,
 };
 use crate::{
-    error, known,
+    error,
     metrics::{bool_to_static_str, error_reason_for_refused_selection, metrics_labels, Metrics},
     tenant::{storage_tenant, TenantRequestMeta},
     worker::{SelectWorkerRequest, WorkerSource},
@@ -62,12 +62,7 @@ pub(in crate::openai) async fn route_responses(
 
     let worker = match deps
         .workers
-        .select(&SelectWorkerRequest {
-            model_id: model,
-            headers,
-            router: Some(known::OPENAI),
-            ..Default::default()
-        })
+        .select(&SelectWorkerRequest::for_external_openai(model, headers))
         .await
     {
         Ok(w) => w,

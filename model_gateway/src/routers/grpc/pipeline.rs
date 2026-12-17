@@ -250,10 +250,10 @@ enum RunOutcome {
 /// context reaches it in a box of its own.
 type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<RunOutcome, Response>> + Send + 'a>>;
 
+use crate::routers::common::responses_compat::model_binding_changed_response;
 /// Marker attached to 503 responses produced when a worker-alias swap changes
-/// the canonical model binding between Responses turns.
-#[derive(Clone, Copy)]
-pub(crate) struct ModelBindingChanged;
+/// the canonical model binding during Responses execution or retry.
+pub(crate) use crate::routers::common::responses_compat::ModelBindingChanged;
 
 impl RequestPipeline {
     /// Build the pipeline for `endpoint` in the given disaggregation `mode`,
@@ -471,11 +471,37 @@ impl RequestPipeline {
             stages.preparation.execute(ctx).await
         )?;
         step!("RateLimitReserve", stages.rate_limit.execute(ctx).await)?;
+        if ctx.state.provider.is_some()
+            && self
+                .worker_registry
+                .has_binding_redirected(&ctx.input.model_id)
+        {
+            return Err(model_binding_changed_response(&ctx.input.model_id));
+        }
         step!(
             "WorkerSelection",
             stages.worker_selection.execute(ctx).await
         )?;
         let workers = stage_output(ctx.state.workers.as_ref(), "run_ingress")?;
+        if ctx.state.provider.is_some() {
+            let canonical_ok = match workers {
+                WorkerSelection::Single { worker } => self
+                    .worker_registry
+                    .is_canonical_member(&ctx.input.model_id, worker.worker()),
+                WorkerSelection::Disaggregated {
+                    prefill, decode, ..
+                } => {
+                    self.worker_registry
+                        .is_canonical_member(&ctx.input.model_id, prefill)
+                        && self
+                            .worker_registry
+                            .is_canonical_member(&ctx.input.model_id, decode.worker())
+                }
+            };
+            if !canonical_ok {
+                return Err(model_binding_changed_response(&ctx.input.model_id));
+            }
+        }
         // Keep the post-selection guard for paths without pre-filtering
         // (EPD and direct ZMQ), and for a model card updated during selection.
         // No rejected request acquires a client or reaches an engine (#2380).
@@ -1115,12 +1141,7 @@ impl RequestPipeline {
     }
 
     fn binding_changed_response(expected_model: &str) -> Response {
-        let mut response = error::service_unavailable(
-            "model_binding_changed",
-            format!("Model '{expected_model}' binding changed during request execution"),
-        );
-        response.extensions_mut().insert(ModelBindingChanged);
-        response
+        model_binding_changed_response(expected_model)
     }
 
     #[expect(clippy::too_many_arguments)]

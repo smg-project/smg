@@ -243,12 +243,7 @@ impl<'a> WorkerSelector<'a> {
             route,
             PrewarmEffortRoute::ExternalOpenAi | PrewarmEffortRoute::IgwUnindexed
         ) {
-            let req = SelectWorkerRequest {
-                model_id,
-                router: Some(smg_external_router::known::OPENAI),
-                runtime_type: Some(RuntimeType::External),
-                ..Default::default()
-            };
+            let req = SelectWorkerRequest::for_external_openai(model_id, None);
             let mut candidates = self.candidate_pool(&req, true);
             if candidates.is_empty() {
                 candidates = self.candidate_pool(&req, false);

@@ -728,6 +728,40 @@ impl<G: Generation> WorkerRegistry<G> {
             .unwrap_or_else(|| Arc::clone(&self.empty_generation))
     }
 
+    /// Whether `canonical_model_id` is no longer present in `model_index` and
+    /// now redirects via `model_alias_index` to a different canonical model.
+    pub fn has_binding_redirected(&self, canonical_model_id: &str) -> bool {
+        canonical_model_id != UNKNOWN_MODEL_ID
+            && !self.model_index.contains_key(canonical_model_id)
+            && self
+                .resolve_model_alias(canonical_model_id)
+                .as_deref()
+                .is_some_and(|resolved| resolved != canonical_model_id)
+    }
+
+    /// Whether `worker` is indexed canonically under `canonical_model_id` in
+    /// `model_index` (not reached only via an alias redirect in
+    /// `model_alias_index`). Wildcard workers (no explicit model cards) remain
+    /// accepted unless `canonical_model_id` now redirects through an alias to a
+    /// different model.
+    pub fn is_canonical_member(&self, canonical_model_id: &str, worker: &Arc<dyn Worker>) -> bool {
+        if canonical_model_id == UNKNOWN_MODEL_ID {
+            return true;
+        }
+        if self.model_index.get(canonical_model_id).is_some_and(|gen| {
+            gen.members()
+                .iter()
+                .any(|member| Arc::ptr_eq(member, worker))
+        }) {
+            return true;
+        }
+        worker.models().is_empty()
+            && self
+                .resolve_model_alias(canonical_model_id)
+                .as_deref()
+                .is_none_or(|resolved| resolved == canonical_model_id)
+    }
+
     /// Whether an all-overloaded candidate pool is refused (`true`) or
     /// steered to its least-loaded worker (the default).
     pub fn overload_shed_enabled(&self) -> bool {
@@ -2238,14 +2272,19 @@ impl<G: Generation> WorkerRegistry<G> {
     /// value of a generation keeps from its workers' cards is read again by
     /// the next request.
     /// The model index stays as the registration wrote it, so the worker is
-    /// found by its handle, not by its cards.
+    /// found by its handle, not by its cards. The alias index gains nothing
+    /// from the new cards, but an alias or standalone card ID the old cards
+    /// advertised and the new ones drop is released the way a removal releases
+    /// it: kept while a worker of its model still declares it (in its
+    /// registration cards or its current ones, including as a standalone card
+    /// ID), handed to another model that declares it, and deleted otherwise.
     ///
     /// Returns whether the cards changed. Emits no events.
     pub fn refresh_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
         if worker.models() == models {
             return false;
         }
-        let (empty, dropped_aliases) = {
+        let (empty, dropped_aliases, dropped_ids) = {
             let mut edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {
                 return false;
@@ -2253,18 +2292,27 @@ impl<G: Generation> WorkerRegistry<G> {
             // A fleet build reads the cards twice, for its count and its
             // value, under the publication lock: they change under it too.
             let publication = self.global_routing_update.lock();
-            let previous_aliases = aliases_from_cards(&worker.models());
+            let previous_cards = worker.models();
+            let previous_aliases = aliases_from_cards(&previous_cards);
+            let previous_ids: Vec<String> = previous_cards.iter().map(|m| m.id.clone()).collect();
             let next_aliases = aliases_from_cards(&models);
+            let next_ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
             worker.set_models(models);
             drop(publication);
             let dropped: Vec<(String, String)> = previous_aliases
                 .into_iter()
                 .filter(|pair| !next_aliases.contains(pair))
                 .collect();
+            let dropped_ids: Vec<String> = previous_ids
+                .into_iter()
+                .filter(|id| {
+                    !next_ids.contains(id) && !next_aliases.iter().any(|(alias, _)| alias == id)
+                })
+                .collect();
             let empty = worker
                 .is_overloaded()
                 .then(|| self.update_overload_counts(&mut edge, worker, true));
-            (empty, dropped)
+            (empty, dropped, dropped_ids)
         };
         self.forget_emptied_overload_counts(empty);
         let holding = self.indexed_under(worker);
@@ -2278,11 +2326,19 @@ impl<G: Generation> WorkerRegistry<G> {
         }
         drop(previous);
         self.publish_global(self.global_routing_update.lock());
-        // Reconcile any live-only alias that disappeared from this worker's
-        // refreshed cards (outside all registry locks so lock order is
+        // Reconcile any live-only alias (or standalone card ID holding an
+        // acquired alias claim) that disappeared from this worker's refreshed
+        // cards (outside all registry locks so lock order is
         // `model_alias_index` -> `model_index` -> `registered_aliases`).
         for (alias, canonical_id) in dropped_aliases {
             self.remove_model_alias_if_unused(&alias, &canonical_id);
+        }
+        for dropped_id in dropped_ids {
+            for canonical_id in &holding {
+                if canonical_id != &dropped_id {
+                    self.remove_model_alias_if_unused(&dropped_id, canonical_id);
+                }
+            }
         }
         true
     }
@@ -2368,8 +2424,9 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// The aliases a removal or a replacement asks after: the aliases of any
     /// model the write `emptied`, the declarations captured when `worker`
-    /// entered the registry (removing that entry), and any aliases on
-    /// `worker`'s current refreshed cards.
+    /// entered the registry (removing that entry), and any aliases (or
+    /// standalone card IDs holding an acquired alias claim) on `worker`'s
+    /// current refreshed cards.
     fn aliases_left_by(
         &self,
         worker: &Arc<dyn Worker>,
@@ -2379,6 +2436,7 @@ impl<G: Generation> WorkerRegistry<G> {
         if let Some((_, registered)) = self.registered_aliases.remove(&worker_handle_key(worker)) {
             aliases.extend(registered);
         }
+        let mut live_ids = Vec::new();
         worker.any_model(&mut |model| {
             aliases.extend(
                 model
@@ -2386,8 +2444,20 @@ impl<G: Generation> WorkerRegistry<G> {
                     .iter()
                     .map(|alias| (alias.clone(), model.id.clone())),
             );
+            live_ids.push(model.id.clone());
             false
         });
+        for id in live_ids {
+            if let Some(canonical) = self
+                .model_alias_index
+                .get(&id)
+                .map(|entry| entry.value().to_string())
+            {
+                if canonical != id {
+                    aliases.push((id, canonical));
+                }
+            }
+        }
         aliases
     }
 
@@ -3202,7 +3272,8 @@ impl<G: Generation> WorkerRegistry<G> {
             return true;
         }
         worker.any_model(&mut |model| {
-            model.id == canonical_id && model.aliases.iter().any(|candidate| candidate == alias)
+            (model.id == canonical_id && model.aliases.iter().any(|candidate| candidate == alias))
+                || (canonical_id != alias && model.id == alias)
         })
     }
 

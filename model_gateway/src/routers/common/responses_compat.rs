@@ -24,7 +24,7 @@ use openai_protocol::{
     },
 };
 
-use crate::routers::error;
+use crate::routers::{common::retry::mark_non_retryable, error};
 
 /// Codex Responses Lite groups top-level functions and custom tools here in `additional_tools`.
 const DEFAULT_FUNCTION_NAMESPACE: &str = "functions";
@@ -109,6 +109,23 @@ pub(crate) fn format_agent_message_text(
     }
     out.push_str(&body);
     Ok(out)
+}
+
+/// Marker attached to 503 responses produced when a worker-alias swap changes
+/// the canonical model binding during Responses execution or retry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ModelBindingChanged;
+
+/// Build a non-retryable `503 model_binding_changed` response carrying
+/// [`ModelBindingChanged`].
+pub(crate) fn model_binding_changed_response(expected_model: &str) -> Response {
+    let mut response = error::service_unavailable(
+        "model_binding_changed",
+        format!("Model '{expected_model}' binding changed during request execution"),
+    );
+    response.extensions_mut().insert(ModelBindingChanged);
+    mark_non_retryable(&mut response);
+    response
 }
 
 /// Reject Responses `reasoning.effort` values that the resolved model's

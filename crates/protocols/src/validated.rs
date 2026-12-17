@@ -2499,87 +2499,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_ultra_effort_refusal_reports_reasoning_effort_param() {
-        for model in ["gpt-4o", "zai-org/GLM-5.3"] {
-            let body = serde_json::json!({
-                "model": model,
-                "input": "hello",
-                "reasoning": { "effort": "ultra" }
-            })
-            .to_string();
-            let (status, json) = rejected::<ResponsesRequest>(&body).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{model}: {json}");
-            assert_eq!(
-                json["error"]["code"], "reasoning_effort_not_allowed",
-                "{model}: {json}"
-            );
-            assert_eq!(
-                json["error"]["param"], "reasoning.effort",
-                "{model}: {json}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn responses_ultra_effort_accepts_overlapping_deepseek_aliases_in_both_orders() {
-        use crate::profile::ProviderProfile;
-
-        let local_a = "validated-ultra-test/order-a-local";
-        let fast_a = "validated-ultra-test/order-a-fast";
-        ProviderProfile::register_model_aliases([
-            (local_a, "zai-org/GLM-5.3"),
-            ("validated-ultra-test/a/deepseek-v4-pro", local_a),
-            (fast_a, local_a),
-        ]);
-
-        let local_b = "validated-ultra-test/order-b-local";
-        let fast_b = "validated-ultra-test/order-b-fast";
-        ProviderProfile::register_model_aliases([
-            ("validated-ultra-test/b/deepseek-v4-pro", local_b),
-            (fast_b, local_b),
-            (local_b, "zai-org/GLM-5.3"),
-        ]);
-
-        // Names of this test's own: the alias table is process-wide, and a
-        // bare `zai-org/GLM-5.3` key would rebind the real model id for every
-        // test running beside this one. The `glm-5.3` segment reads as Z.ai.
-        let live_ds_a = "validated-ultra-test/live-ds-order-a";
-        ProviderProfile::register_model_aliases([
-            ("validated-ultra-test/a/glm-5.3", live_ds_a),
-            (live_ds_a, "validated-ultra-test/a/deepseek-v4-flash"),
-        ]);
-        let live_ds_b = "validated-ultra-test/live-ds-order-b";
-        ProviderProfile::register_model_aliases([
-            (live_ds_b, "validated-ultra-test/b/deepseek-v4-flash"),
-            ("validated-ultra-test/b/glm-5.3", live_ds_b),
-        ]);
-        let both_refuse = "validated-ultra-test/both-refuse-slot";
-        ProviderProfile::register_model_aliases([
-            ("validated-ultra-test/c/glm-5.3", both_refuse),
-            (both_refuse, "gpt-5"),
-        ]);
-        let chain_oai_a = "validated-ultra-test/chain-a/gpt-4o";
-        let chain_zai_a = "validated-ultra-test/chain-a/glm-5.3";
-        ProviderProfile::register_model_aliases([
-            (chain_oai_a, chain_zai_a),
-            (chain_zai_a, "validated-ultra-test/chain-a/deepseek-v4-pro"),
-        ]);
-        let chain_oai_b = "validated-ultra-test/chain-b/gpt-4o";
-        let chain_zai_b = "validated-ultra-test/chain-b/glm-5.3";
-        ProviderProfile::register_model_aliases([
-            (chain_zai_b, "validated-ultra-test/chain-b/deepseek-v4-pro"),
-            (chain_oai_b, chain_zai_b),
-        ]);
-
+    async fn responses_ultra_effort_defers_provider_check_through_validated_json() {
+        // `ValidatedJson<ResponsesRequest>` accepts `ultra` for all model names
+        // — including vendor names like `gpt-4o` or `zai-org/GLM-5.3` that a
+        // DeepSeek worker may advertise purely as a model-card alias — so the
+        // router's resolved-model guard makes the authoritative decision after
+        // worker selection.
         for model in [
-            fast_a,
-            local_a,
-            fast_b,
-            local_b,
-            live_ds_a,
-            live_ds_b,
-            chain_oai_a,
-            chain_oai_b,
+            "deepseek-v4-pro",
+            "gpt-4o",
+            "o3-mini",
+            "zai-org/GLM-5.3",
+            "self-hosted/model",
         ] {
             let body = serde_json::json!({
                 "model": model,
@@ -2596,27 +2527,9 @@ mod tests {
             let extracted = ValidatedJson::<ResponsesRequest>::from_request(req, &()).await;
             assert!(
                 extracted.is_ok(),
-                "{model} with ultra effort must pass ValidatedJson in both alias orders"
+                "{model} with ultra effort must pass ValidatedJson for routing-time resolution"
             );
         }
-
-        let refused_body = serde_json::json!({
-            "model": both_refuse,
-            "input": "hello",
-            "reasoning": { "effort": "ultra" }
-        })
-        .to_string();
-        let req = Request::builder()
-            .method("POST")
-            .uri("/")
-            .header("content-type", "application/json")
-            .body(Body::from(refused_body))
-            .unwrap();
-        let extracted = ValidatedJson::<ResponsesRequest>::from_request(req, &()).await;
-        assert!(
-            extracted.is_err(),
-            "overlapping Z.ai and OpenAI aliases must still fail ValidatedJson for ultra"
-        );
     }
 
     /// A rule checked across fields names its field, which the envelope

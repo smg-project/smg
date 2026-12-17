@@ -91,7 +91,8 @@ use crate::{
             },
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
             responses_compat::{
-                lower_responses_request_for_local_backend, reject_unsupported_responses_effort,
+                lower_responses_request_for_local_backend, model_binding_changed_response,
+                reject_unsupported_responses_effort,
             },
             retry::{
                 is_request_timeout, is_retryable_response, request_timeout_response, RetryExecutor,
@@ -1164,6 +1165,10 @@ impl PDRouter {
             if attempt == 0 { None } else { Some(&admits) };
         // The dispatch takes the context; the settle reads the model after it.
         let model_id = context.model_id;
+        if context.route == "/v1/responses" && self.worker_registry.has_binding_redirected(model_id)
+        {
+            return model_binding_changed_response(model_id);
+        }
         let (policies, caller) = (&self.policy_registry, context.caller);
         // Copied out: the selection may wait for admission. The ask behind a
         // prefill's answer states the same list again.
@@ -1220,6 +1225,12 @@ impl PDRouter {
                 );
             }
         };
+        if context.route == "/v1/responses"
+            && (!self.worker_registry.is_canonical_member(model_id, &prefill)
+                || !self.worker_registry.is_canonical_member(model_id, &decode))
+        {
+            return model_binding_changed_response(model_id);
+        }
         // The session id the pair was issued, where the spec issues one. The
         // decode's answer says it, and the attempt's answer bears it: read
         // here, since the answer goes with the guards into the dispatch.

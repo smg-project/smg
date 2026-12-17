@@ -4203,6 +4203,101 @@ fn a_live_only_alias_is_removed_when_refresh_drops_it_from_the_last_claimant() {
     assert!(registry.resolve_model_alias("slot-2025-01-01").is_none());
 }
 
+/// When a worker indexed under `slot` acquires `slot-2025-01-01` via a grouped
+/// refresh, survives the original registrant's removal, and then refreshes to
+/// advertise only the standalone dated card `slot-2025-01-01`, the registry
+/// must retain `slot-2025-01-01 -> slot` while that standalone card is live
+/// (since `refresh_models` does not reindex `model_index`) and release it once
+/// the dated ID disappears on a subsequent refresh or removal.
+#[test]
+fn a_refreshed_standalone_card_retains_its_acquired_alias_until_dropped_or_removed() {
+    let grouped = || ModelCard::new("slot").with_alias("slot-2025-01-01");
+
+    // Sequence 1: A leaves, B narrows to standalone `slot-2025-01-01` (kept),
+    // then B refreshes back to plain `slot` while C remains (released).
+    {
+        let registry = WorkerRegistry::new();
+        let worker_a: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://standalone-a:8080")
+                .model(grouped())
+                .build(),
+        );
+        let worker_b: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://standalone-b:8080")
+                .model(ModelCard::new("slot"))
+                .build(),
+        );
+        let worker_c: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://standalone-c:8080")
+                .model(ModelCard::new("slot"))
+                .build(),
+        );
+        let id_a = registry.register(Arc::clone(&worker_a)).unwrap();
+        let _id_b = registry.register(Arc::clone(&worker_b)).unwrap();
+        let _id_c = registry.register(Arc::clone(&worker_c)).unwrap();
+
+        assert!(registry.refresh_models(&worker_b, vec![grouped()]));
+        assert!(registry.remove(&id_a).is_some());
+        assert_eq!(
+            registry.resolve_model_alias("slot-2025-01-01").as_deref(),
+            Some("slot")
+        );
+
+        // Narrow B to standalone `slot-2025-01-01`: must stay routable via `slot`.
+        assert!(registry.refresh_models(&worker_b, vec![ModelCard::new("slot-2025-01-01")]));
+        assert_eq!(
+            registry.resolve_model_alias("slot-2025-01-01").as_deref(),
+            Some("slot"),
+            "standalone refreshed card must keep its acquired alias mapping alive"
+        );
+
+        // Once B stops advertising `slot-2025-01-01`, the alias must not linger onto C.
+        assert!(registry.refresh_models(&worker_b, vec![ModelCard::new("slot")]));
+        assert!(
+            registry.resolve_model_alias("slot-2025-01-01").is_none(),
+            "dropping the standalone card on refresh must release the acquired alias"
+        );
+    }
+
+    // Sequence 2: removing B while it holds only standalone `slot-2025-01-01`
+    // also releases the alias so it does not linger onto C.
+    {
+        let registry = WorkerRegistry::new();
+        let worker_a: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://standalone-rm-a:8080")
+                .model(grouped())
+                .build(),
+        );
+        let worker_b: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://standalone-rm-b:8080")
+                .model(ModelCard::new("slot"))
+                .build(),
+        );
+        let worker_c: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://standalone-rm-c:8080")
+                .model(ModelCard::new("slot"))
+                .build(),
+        );
+        let id_a = registry.register(Arc::clone(&worker_a)).unwrap();
+        let id_b = registry.register(Arc::clone(&worker_b)).unwrap();
+        let _id_c = registry.register(Arc::clone(&worker_c)).unwrap();
+
+        assert!(registry.refresh_models(&worker_b, vec![grouped()]));
+        assert!(registry.remove(&id_a).is_some());
+        assert!(registry.refresh_models(&worker_b, vec![ModelCard::new("slot-2025-01-01")]));
+        assert_eq!(
+            registry.resolve_model_alias("slot-2025-01-01").as_deref(),
+            Some("slot")
+        );
+
+        assert!(registry.remove(&id_b).is_some());
+        assert!(
+            registry.resolve_model_alias("slot-2025-01-01").is_none(),
+            "removing the last standalone holder must release the acquired alias"
+        );
+    }
+}
+
 /// A removal frees its URL ahead of its walk of the index, so a
 /// registration of the same URL can stand in a model's slice already.
 /// The eviction takes the handle it is given, and the newcomer keeps its

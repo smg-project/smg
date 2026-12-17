@@ -32,6 +32,7 @@ use crate::{
                 collect_user_function_names, ensure_mcp_connection, load_history,
                 persist_response_if_needed, NotStored, ResponsesContext,
             },
+            pipeline::ModelBindingChanged,
             utils,
         },
     },
@@ -157,7 +158,11 @@ pub(super) async fn execute_tool_loop(
         .clone()
         .unwrap_or_else(|| format!("resp_{}", uuid::Uuid::now_v7()));
 
-    let mut session = McpToolSession::new(&ctx.mcp_orchestrator, mcp_servers, session_request_id);
+    let mut session = McpToolSession::new(
+        &ctx.mcp_orchestrator,
+        mcp_servers,
+        session_request_id.clone(),
+    );
     if let Some(tools) = current_request.tools.as_deref() {
         openai_bridge::configure_response_tools_approval(&mut session, tools);
     }
@@ -170,6 +175,8 @@ pub(super) async fn execute_tool_loop(
     );
 
     let mut turn_entered: Option<RequestStarted> = None;
+    let mut last_issued: Option<IssuedHeader> = None;
+    let mut last_model: Option<String> = None;
 
     let mut folded = conversions::FoldedInput::default();
 
@@ -203,10 +210,48 @@ pub(super) async fn execute_tool_loop(
             Some(params.tenant_request_meta.clone()),
             ctx.resolved_provider,
         );
-        let (chat_response, issued) = match turn_entered {
+        let generation_result = match turn_entered {
             Some(entered) => entered.scope(generation).await,
             None => generation.await,
-        }?;
+        };
+        let (chat_response, issued) = match generation_result {
+            Ok(ok) => ok,
+            Err(err)
+                if state.iteration > 0
+                    && err.extensions().get::<ModelBindingChanged>().is_some() =>
+            {
+                let response_id = params
+                    .response_id
+                    .clone()
+                    .unwrap_or_else(|| session_request_id.clone());
+                let model = last_model.unwrap_or_else(|| original_request.model.clone());
+                let mut output = Vec::new();
+                openai_bridge::inject_client_visible_mcp_output_items(
+                    &session,
+                    &mut output,
+                    state.mcp_call_items,
+                    &user_function_names,
+                );
+                let responses_response = ResponsesResponse::builder(&response_id, &model)
+                    .copy_from_request(original_request)
+                    .status(ResponseStatus::Failed)
+                    .output(output)
+                    .maybe_text(original_request.text.clone())
+                    .maybe_usage(state.usage.map(ResponsesUsage::Modern))
+                    .error(json!({
+                        "code": "model_binding_changed",
+                        "message": format!(
+                            "Model '{}' binding changed during request execution",
+                            params.model_id
+                        ),
+                    }))
+                    .build();
+                return Ok((responses_response, last_issued));
+            }
+            Err(err) => return Err(err),
+        };
+        last_issued = issued.clone();
+        last_model = Some(chat_response.model.clone());
         folded.take_back(chat_request);
 
         state.record_usage(chat_response.usage.as_ref());

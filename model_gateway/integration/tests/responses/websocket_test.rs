@@ -902,6 +902,7 @@ async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
     let lazy_dated = "igw-ws-prewarm-test/lazy-slot-2025-01-01";
     let default_slot = "igw-ws-prewarm-test/default-slot";
     let default_dated = "igw-ws-prewarm-test/default-slot-2025-01-01";
+    let mixed_fast = "igw-ws-prewarm-test/mixed-fast";
     let native_ds = "igw-ws-prewarm-test/deepseek-v4-pro";
     let ext_glm = "igw-ws-prewarm-test/glm-5.3";
     ProviderProfile::register_model_aliases([
@@ -1056,11 +1057,11 @@ async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
 
     // 4. External worker registered with Generic `default_slot` only, then
     //    refreshed to return `[default_slot, default_slot-2025-01-01]`, while
-    //    `default_dated` is aliased to both Z.ai (preserved contract) and
-    //    DeepSeek (deferred validation). Because the routing snapshot for
-    //    `default_dated` is empty, IGW generation falls back to the default
-    //    HTTP router, which rejects `ultra` under `default_dated`'s preserved
-    //    Z.ai contract — so prewarm must reject it too.
+    //    `default_dated` is aliased to both Z.ai (preserved contract) and a
+    //    Generic target. Because the routing snapshot for `default_dated` is
+    //    empty, IGW generation falls back to the default HTTP router, which
+    //    rejects `ultra` under `default_dated`'s preserved Z.ai contract — so
+    //    prewarm must reject it too.
     let default_worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://igw-ext-default-generic:8084")
             .worker_type(WorkerType::Regular)
@@ -1082,10 +1083,51 @@ async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
         vec![ModelCard::new(default_slot).with_alias(default_dated)],
     ));
 
+    // 5. Mixed fleet for `mixed_fast`: external GLM worker owns `mixed_fast`
+    //    (registered first, with higher load) while a less-loaded native HTTP
+    //    DeepSeek worker also advertises `mixed_fast`. Both IGW generation and
+    //    prewarm share the `RuntimeType::External` filter so neither leaks to
+    //    the native DeepSeek worker and both reject `ultra`.
+    let mixed_ext_glm: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://igw-mixed-ext-glm:8085")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("igw-ws-prewarm-test/glm-5.3-mixed").with_alias(mixed_fast))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    mixed_ext_glm.increment_load();
+    mixed_ext_glm.increment_load();
+    context.worker_registry.register(mixed_ext_glm).unwrap();
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://igw-mixed-native-ds:8086")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Sglang)
+                .model(
+                    ModelCard::new("igw-ws-prewarm-test/deepseek-v4-pro-mixed")
+                        .with_alias(mixed_fast),
+                )
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .unwrap();
+
     let router = RouterFactory::create_router(&context).await.unwrap();
     let app = create_test_app_with_context(router.into(), context);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let addr = listener.local_addr().unwrap();
+    let url = format!("ws://{addr}/v1/responses");
+    let http_url = format!("http://{addr}/v1/responses");
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let _servers = Servers(vec![server.abort_handle()]);
 
@@ -1129,9 +1171,10 @@ async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
         );
     }
 
-    // External GLM-owned `ext_fast`, lazy-discovered Z.ai `lazy_dated`, and
-    // unindexed default-router Z.ai `default_dated` all reject `ultra` with 400.
-    for rejected_model in [ext_fast, lazy_dated, default_dated] {
+    // External GLM-owned `ext_fast`, lazy-discovered Z.ai `lazy_dated`,
+    // unindexed default-router Z.ai `default_dated`, and mixed-fleet external
+    // GLM-owned `mixed_fast` all reject `ultra` with 400 on prewarm.
+    for rejected_model in [ext_fast, lazy_dated, default_dated, mixed_fast] {
         socket
             .send(Message::Text(
                 json!({
@@ -1158,4 +1201,24 @@ async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
         assert_eq!(refusal["error"]["code"], "reasoning_effort_not_allowed");
         assert_eq!(refusal["error"]["param"], "reasoning.effort");
     }
+
+    // Generation on `mixed_fast` also uses the shared `RuntimeType::External`
+    // filter (never selecting the less-loaded native HTTP DeepSeek worker) and
+    // rejects `ultra` with the same 400.
+    let gen_resp = reqwest::Client::new()
+        .post(&http_url)
+        .header("authorization", "Bearer fixture-key")
+        .json(&json!({
+            "model": mixed_fast,
+            "input": "fixture",
+            "stream": false,
+            "reasoning": { "effort": "ultra" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gen_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let gen_err: Value = gen_resp.json().await.unwrap();
+    assert_eq!(gen_err["error"]["code"], "reasoning_effort_not_allowed");
+    assert_eq!(gen_err["error"]["param"], "reasoning.effort");
 }

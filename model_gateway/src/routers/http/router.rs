@@ -99,7 +99,8 @@ use crate::{
             },
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
             responses_compat::{
-                lower_responses_request_for_local_backend, reject_unsupported_responses_effort,
+                lower_responses_request_for_local_backend, model_binding_changed_response,
+                reject_unsupported_responses_effort,
             },
             retry::{
                 is_request_timeout, is_retryable_response, is_retryable_status, mark_non_retryable,
@@ -1143,6 +1144,10 @@ impl Router {
         let own = placement::OwnPlacer(self.policy_registry.engine());
         // The model the placement is asked under: the route's own id.
         let route_id = attempt.model_id;
+        if attempt.route == "/v1/responses" && self.worker_registry.has_binding_redirected(route_id)
+        {
+            return model_binding_changed_response(route_id);
+        }
         let mut served = route_id;
         let named_by;
         let selected = if own.0.is_none() {
@@ -1193,6 +1198,11 @@ impl Router {
             Err(refusal) => return refusal,
         };
         let worker = placed.worker();
+        if attempt.route == "/v1/responses"
+            && !self.worker_registry.is_canonical_member(route_id, worker)
+        {
+            return model_binding_changed_response(route_id);
+        }
 
         // Dispatch-time re-check of the one chosen worker: O(1), and the only
         // thing that closes the window between selection and dispatch in which
@@ -11976,6 +11986,14 @@ mod tests {
             .status(smg_worker::worker::WorkerStatus::Ready)
             .model(ModelCard::new(shadowed_ds).with_alias("shadowed-ds-fast"))
             .build();
+        // A DeepSeek worker advertising `gpt-4o` solely as a model-card alias
+        // (with no `--model-alias` entry) must pass `ValidatedJson` and route
+        // `ultra` to DeepSeek normalized as `max`.
+        let card_only_oai_worker = BasicWorkerBuilder::new(format!("{url}/card-oai"))
+            .worker_type(WorkerType::Regular)
+            .status(smg_worker::worker::WorkerStatus::Ready)
+            .model(ModelCard::new("deepseek-v4-flash").with_alias("gpt-4o"))
+            .build();
         let zai_worker = BasicWorkerBuilder::new(format!("{url}/zai"))
             .worker_type(WorkerType::Regular)
             .status(smg_worker::worker::WorkerStatus::Ready)
@@ -11984,7 +12002,13 @@ mod tests {
         let router = streaming_router(
             least_load_policy(),
             1024 * 1024,
-            vec![ds_worker, local_ds_worker, shadowed_ds_worker, zai_worker],
+            vec![
+                ds_worker,
+                local_ds_worker,
+                shadowed_ds_worker,
+                card_only_oai_worker,
+                zai_worker,
+            ],
         );
         let tenant = TenantRequestMeta::new(TenantKey::new("test-ultra"));
 
@@ -11996,13 +12020,24 @@ mod tests {
             ),
             ("deepseek-v4-pro", "/local/v1/responses", "local"),
             ("shadowed-ds-fast", "/shadowed/v1/responses", shadowed_ds),
+            ("gpt-4o", "/card-oai/v1/responses", "deepseek-v4-flash"),
         ] {
-            let ds_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            let raw_body = serde_json::json!({
                 "model": alias,
                 "input": "hello",
                 "reasoning": { "effort": "ultra" }
-            }))
-            .unwrap();
+            })
+            .to_string();
+            let http_req = http::Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(raw_body))
+                .unwrap();
+            let openai_protocol::validated::ValidatedJson(ds_req) =
+                <openai_protocol::validated::ValidatedJson<ResponsesRequest> as axum::extract::FromRequest<()>>::from_request(http_req, &())
+                    .await
+                    .unwrap_or_else(|e| panic!("{alias} must pass ValidatedJson: {e:?}"));
             let response = router.route_responses(None, &tenant, ds_req, alias).await;
             assert_eq!(response.status(), StatusCode::OK, "{alias}");
             let (path, forwarded) = captured
@@ -12061,6 +12096,99 @@ mod tests {
         assert!(
             captured.lock().is_none(),
             "refused alias must not reach upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_responses_retry_aborts_when_canonical_slot_becomes_replacement_alias() {
+        use std::sync::atomic::Ordering;
+
+        const SLOT: &str = "http-retry-swap-test/slot";
+        ProviderProfile::register_model_aliases([("http-retry-swap-test/deepseek-v4-pro", SLOT)]);
+
+        let slot_hits = Arc::new(AtomicUsize::new(0));
+        let glm_hits = Arc::new(AtomicUsize::new(0));
+        let swap_slot_hits = Arc::clone(&slot_hits);
+        let swap_glm_hits = Arc::clone(&glm_hits);
+        type OnFirstRequest = Arc<parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+        let swap_hook: OnFirstRequest = Arc::new(parking_lot::Mutex::new(None));
+        let swap_hook_srv = Arc::clone(&swap_hook);
+
+        let app = axum::Router::new().fallback(axum::routing::post(move |uri: http::Uri| {
+            let slot_hits = Arc::clone(&swap_slot_hits);
+            let glm_hits = Arc::clone(&swap_glm_hits);
+            let hook = Arc::clone(&swap_hook_srv);
+            async move {
+                if uri.path().starts_with("/glm") {
+                    glm_hits.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::OK, "unexpected glm dispatch");
+                }
+                slot_hits.fetch_add(1, Ordering::SeqCst);
+                if let Some(swap) = hook.lock().take() {
+                    swap();
+                }
+                (StatusCode::SERVICE_UNAVAILABLE, "transient failure")
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let slot_url = format!("http://{addr}/slot");
+        let glm_url = format!("http://{addr}/glm");
+        let slot_worker = BasicWorkerBuilder::new(slot_url.clone())
+            .worker_type(WorkerType::Regular)
+            .status(smg_worker::worker::WorkerStatus::Ready)
+            .model(ModelCard::new(SLOT))
+            .build();
+        let glm_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(glm_url)
+                .worker_type(WorkerType::Regular)
+                .status(smg_worker::worker::WorkerStatus::Ready)
+                .model(ModelCard::new("zai-org/GLM-5.3").with_alias(SLOT))
+                .build(),
+        );
+        let mut router = streaming_router(least_load_policy(), 1024 * 1024, vec![slot_worker]);
+        router.retry_config.max_retries = 2;
+        router.retry_config.initial_backoff_ms = 5;
+        router.retry_config.max_backoff_ms = 5;
+
+        let registry_for_swap = Arc::clone(&router.worker_registry);
+        *swap_hook.lock() = Some(Box::new(move || {
+            let _ = registry_for_swap.remove_by_url(&slot_url);
+            registry_for_swap.register_or_replace(glm_worker);
+        }));
+
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-retry-swap"));
+        let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": SLOT,
+            "input": "hello",
+            "reasoning": { "effort": "ultra" }
+        }))
+        .unwrap();
+        let response = router.route_responses(None, &tenant, req, SLOT).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            !is_retryable_response(&response),
+            "model_binding_changed must stop retries immediately"
+        );
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let err: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err["error"]["code"], "model_binding_changed", "{err}");
+        assert_eq!(slot_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            glm_hits.load(Ordering::SeqCst),
+            0,
+            "normalized DeepSeek Responses retry must never dispatch to replacement GLM alias"
         );
     }
 }

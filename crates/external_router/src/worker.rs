@@ -73,6 +73,21 @@ pub struct SelectWorkerRequest<'a> {
     pub require_realtime_capable: bool,
 }
 
+impl<'a> SelectWorkerRequest<'a> {
+    /// Selection filter shared by external OpenAI Responses routing and
+    /// WebSocket prewarm so both judge the exact same `RuntimeType::External`
+    /// worker pool on mixed fleets.
+    pub fn for_external_openai(model_id: &'a str, headers: Option<&'a HeaderMap>) -> Self {
+        Self {
+            model_id,
+            headers,
+            router: Some(crate::known::OPENAI),
+            runtime_type: Some(RuntimeType::External),
+            ..Default::default()
+        }
+    }
+}
+
 /// A snapshot of the worker population.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WorkerStats {
