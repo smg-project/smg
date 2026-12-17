@@ -4344,6 +4344,7 @@ impl RouterTrait for Router {
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
+        let body = super::responses_for_upstream(body);
         self.route_typed_request(headers, Some(tenant_meta), body, "/v1/responses", model_id)
             .await
     }
@@ -11877,6 +11878,62 @@ mod tests {
             captured.lock().is_none(),
             "encrypted agent_message must not be forwarded upstream"
         );
+    }
+
+    #[tokio::test]
+    async fn route_responses_aliases_deepseek_effort_before_forwarding() {
+        let captured = Arc::new(parking_lot::Mutex::new(None::<Value>));
+        let seen = Arc::clone(&captured);
+        let app = axum::Router::new().route(
+            "/v1/responses",
+            axum::routing::post(move |Json(payload): Json<Value>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    *seen.lock() = Some(payload);
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "application/json")],
+                        serde_json::json!({
+                            "id": "resp_effort",
+                            "object": "response",
+                            "status": "completed",
+                            "output": []
+                        })
+                        .to_string(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let url = format!("http://{addr}");
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![plain_worker(&url)]);
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-effort"));
+        for (model, expected) in [
+            ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "max"),
+            ("gpt-5.4", "ultra"),
+        ] {
+            let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+                "model": model,
+                "input": "hello",
+                "reasoning": { "effort": "ultra" }
+            }))
+            .unwrap();
+            let resp = router
+                .route_responses(None, &tenant, req, UNKNOWN_MODEL_ID)
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{model}");
+            let forwarded = captured.lock().take().expect("forwarded body");
+            assert_eq!(forwarded["reasoning"]["effort"], expected, "{model}");
+        }
     }
 }
 

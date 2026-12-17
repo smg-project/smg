@@ -10,6 +10,7 @@ use axum::{http::HeaderMap, response::Response};
 use openai_protocol::{
     common::to_value_exact,
     model_type::Endpoint,
+    profile::ProviderProfile,
     responses::{ResponseInput, ResponseInputOutputItem, ResponsesRequest},
 };
 
@@ -104,6 +105,8 @@ pub(in crate::openai) async fn route_responses(
     let mut request_body = body.clone();
     request_body.model = model_id.to_string();
     request_body.conversation = None;
+    ProviderProfile::for_model(&request_body.model)
+        .normalize_responses_for_upstream(&mut request_body);
 
     // The stored state as the caller's tenant may see it.
     let tenant = storage_tenant(tenant_meta);

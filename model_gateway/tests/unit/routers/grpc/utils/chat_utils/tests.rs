@@ -1698,7 +1698,7 @@ fn reasoning_effort_is_forwarded_verbatim() {
     // that knows three tiers alone), the chat template owns level->value
     // mapping, defaulting, and validation; the router forwards the string and
     // omits it when absent so the template applies its own default.
-    for effort in ["none", "minimal", "high", "xhigh", "max", "deep"] {
+    for effort in ["none", "minimal", "high", "xhigh", "max", "ultra", "deep"] {
         let kwargs = kwargs_for(&effort_request(Some(effort)));
         assert_eq!(kwargs.get(REASONING_EFFORT_KEY), Some(&json!(effort)));
     }
@@ -1729,6 +1729,7 @@ fn a_template_of_three_tiers_is_asked_for_an_outer_word_alone() {
         ("minimal", "low"),
         ("xhigh", "high"),
         ("max", "high"),
+        ("ultra", "high"),
         ("deep", "medium"),
     ] {
         assert_eq!(

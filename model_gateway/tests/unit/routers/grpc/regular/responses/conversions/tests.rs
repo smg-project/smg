@@ -438,6 +438,7 @@ fn test_reasoning_effort_outer_tiers_flow_through() {
         ReasoningEffort::None,
         ReasoningEffort::Xhigh,
         ReasoningEffort::Max,
+        ReasoningEffort::Ultra,
     ] {
         let req = ResponsesRequest {
             input: ResponseInput::Text("hi".to_string()),

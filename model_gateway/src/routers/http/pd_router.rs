@@ -4435,6 +4435,7 @@ impl RouterTrait for PDRouter {
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
+        let body = super::responses_for_upstream(body);
         self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
             .await
     }

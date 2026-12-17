@@ -41,6 +41,7 @@ use serde_json::Value;
 use crate::{
     chat::{ChatCompletionRequest, ThinkingType},
     common::{invalid, FunctionCall, Tool, ToolChoice, ToolChoiceValue},
+    responses::{ReasoningEffort, ResponsesRequest},
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -172,6 +173,17 @@ pub(super) fn alias_effort_for_upstream(req: &mut ChatCompletionRequest) {
     for effort in super::effort_fields(req) {
         if let Some(level) = vendor_alias(effort) {
             *effort = level.into();
+        }
+    }
+}
+
+/// The Responses counterpart to [`alias_effort_for_upstream`]: rewrites
+/// `reasoning.effort` through [`vendor_alias`] so an HTTP upstream receives
+/// the canonical DeepSeek level (`low`, `high`, or `max`).
+pub(super) fn alias_responses_effort_for_upstream(req: &mut ResponsesRequest) {
+    if let Some(effort) = req.reasoning.as_mut().and_then(|r| r.effort.as_mut()) {
+        if let Some(level) = vendor_alias(effort.as_str()).and_then(ReasoningEffort::parse) {
+            *effort = level;
         }
     }
 }

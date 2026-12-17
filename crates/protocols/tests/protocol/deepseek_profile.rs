@@ -1,6 +1,9 @@
 //! DeepSeek V4 rules calibrated against the official Chat API.
 use openai_protocol::{
-    chat::ChatCompletionRequest, profile::ProviderProfile, validated::Normalizable,
+    chat::ChatCompletionRequest,
+    profile::ProviderProfile,
+    responses::{ReasoningEffort, ResponsesRequest},
+    validated::Normalizable,
 };
 use serde_json::{json, Value};
 use validator::Validate;
@@ -846,4 +849,44 @@ fn deepseek_prompt_lists_only_the_tools_the_choice_lets_the_model_call() {
             "{other:?}"
         );
     }
+}
+
+#[test]
+fn responses_for_upstream_aliases_deepseek_efforts_only() {
+    for (input, expected) in [
+        ("none", ReasoningEffort::None),
+        ("minimal", ReasoningEffort::Low),
+        ("low", ReasoningEffort::Low),
+        ("medium", ReasoningEffort::High),
+        ("high", ReasoningEffort::High),
+        ("xhigh", ReasoningEffort::High),
+        ("max", ReasoningEffort::Max),
+        ("ultra", ReasoningEffort::Max),
+    ] {
+        let mut req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "input": "hello",
+            "reasoning": { "effort": input },
+        }))
+        .expect("responses request");
+        ProviderProfile::for_model(&req.model).normalize_responses_for_upstream(&mut req);
+        assert_eq!(
+            req.reasoning.as_ref().and_then(|r| r.effort),
+            Some(expected),
+            "deepseek {input}"
+        );
+    }
+
+    let mut non_deepseek: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "hello",
+        "reasoning": { "effort": "ultra" },
+    }))
+    .expect("responses request");
+    ProviderProfile::for_model(&non_deepseek.model)
+        .normalize_responses_for_upstream(&mut non_deepseek);
+    assert_eq!(
+        non_deepseek.reasoning.as_ref().and_then(|r| r.effort),
+        Some(ReasoningEffort::Ultra)
+    );
 }

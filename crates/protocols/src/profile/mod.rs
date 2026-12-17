@@ -29,6 +29,7 @@ use crate::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage},
     common::{invalid, Tool, ToolChoice},
     ext::retain_if,
+    responses::ResponsesRequest,
 };
 
 /// What the configured model aliases record for a name. An alias is resolved
@@ -522,6 +523,22 @@ impl ProviderProfile {
     pub fn normalize_chat_for_upstream(self, req: &mut ChatCompletionRequest) {
         match self {
             ProviderProfile::DeepSeek => deepseek::alias_effort_for_upstream(req),
+            ProviderProfile::Kimi
+            | ProviderProfile::Minimax
+            | ProviderProfile::Zai
+            | ProviderProfile::OpenAi
+            | ProviderProfile::Generic => {}
+        }
+    }
+
+    /// Shape a Responses request for an upstream server that renders the prompt
+    /// itself, mirroring [`Self::normalize_chat_for_upstream`]: DeepSeek's
+    /// effort aliases (`minimal`, `medium`, `xhigh`, `ultra`) go out as `low`,
+    /// `high`, `high`, and `max`; every other profile forwards the request as
+    /// sent.
+    pub fn normalize_responses_for_upstream(self, req: &mut ResponsesRequest) {
+        match self {
+            ProviderProfile::DeepSeek => deepseek::alias_responses_effort_for_upstream(req),
             ProviderProfile::Kimi
             | ProviderProfile::Minimax
             | ProviderProfile::Zai

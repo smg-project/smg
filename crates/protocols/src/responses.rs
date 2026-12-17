@@ -1771,8 +1771,10 @@ fn default_reasoning_effort() -> Option<ReasoningEffort> {
     Some(ReasoningEffort::Medium)
 }
 
-/// OpenAI `reasoning.effort` tiers, lowest to highest. `none` turns reasoning
-/// off; it is distinct from an absent field, which defaults to `medium`.
+/// `reasoning.effort` tiers accepted on `/v1/responses`, lowest to highest:
+/// OpenAI's seven tiers plus `ultra` (DeepSeek's alias for `max`). `none` turns
+/// reasoning off; it is distinct from an absent field, which defaults to
+/// `medium`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
@@ -1783,6 +1785,7 @@ pub enum ReasoningEffort {
     High,
     Xhigh,
     Max,
+    Ultra,
 }
 
 impl ReasoningEffort {
@@ -1796,10 +1799,11 @@ impl ReasoningEffort {
             Self::High => "high",
             Self::Xhigh => "xhigh",
             Self::Max => "max",
+            Self::Ultra => "ultra",
         }
     }
 
-    /// Parse a wire value; `None` for anything outside the OpenAI tiers.
+    /// Parse a wire value; `None` for anything outside the known tiers.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "none" => Some(Self::None),
@@ -1809,6 +1813,7 @@ impl ReasoningEffort {
             "high" => Some(Self::High),
             "xhigh" => Some(Self::Xhigh),
             "max" => Some(Self::Max),
+            "ultra" => Some(Self::Ultra),
             _ => None,
         }
     }
@@ -7048,7 +7053,7 @@ mod tests {
         }
     }
 
-    const REASONING_EFFORT_TIERS: [ReasoningEffort; 7] = [
+    const REASONING_EFFORT_TIERS: [ReasoningEffort; 8] = [
         ReasoningEffort::None,
         ReasoningEffort::Minimal,
         ReasoningEffort::Low,
@@ -7056,6 +7061,7 @@ mod tests {
         ReasoningEffort::High,
         ReasoningEffort::Xhigh,
         ReasoningEffort::Max,
+        ReasoningEffort::Ultra,
     ];
 
     /// `as_str`/`parse` must agree with the serde tag: the Chat pipeline
@@ -7078,7 +7084,9 @@ mod tests {
     /// still defaults to medium.
     #[test]
     fn reasoning_param_accepts_every_openai_tier() {
-        for tier in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        for tier in [
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        ] {
             let param: ResponseReasoningParam =
                 serde_json::from_value(serde_json::json!({ "effort": tier })).unwrap();
             assert_eq!(param.effort.map(ReasoningEffort::as_str), Some(tier));
