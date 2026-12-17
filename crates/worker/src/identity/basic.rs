@@ -2484,6 +2484,7 @@ pub fn worker_to_info(worker: &Arc<dyn Worker>) -> WorkerInfo {
             .map(|reason| reason.as_str().to_string()),
         engine_load: None,
         job_status: None,
+        operator_bootstrap_port: metadata.operator_bootstrap_port(),
     }
 }
 
