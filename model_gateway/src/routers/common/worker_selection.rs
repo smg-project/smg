@@ -33,7 +33,7 @@ use crate::routers::{
     common::{
         header_utils::{apply_provider_headers, ApiProvider},
         overload,
-        snapshot::{ModelWorkerSnapshot, WorkerRegistry},
+        snapshot::WorkerRegistry,
     },
     error,
 };
@@ -49,6 +49,13 @@ pub struct WorkerSelector<'a> {
 pub use smg_external_router::worker::SelectWorkerRequest;
 
 const MODEL_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONFIRM_RECHECKS: usize = 8;
+
+enum ConfirmOutcome {
+    Confirmed,
+    Missed { workers: Vec<Arc<dyn Worker>> },
+    Inconclusive,
+}
 
 /// Share a prewarm refresh for the same set of worker handles. Callers hold
 /// it for the duration of the refresh, so results do not outlive requests and
@@ -129,16 +136,29 @@ impl<'a> WorkerSelector<'a> {
 
     /// Whether `select.model_id` is confirmed in `fleet` by a healthy worker: indexed in the
     /// registry, served by an explicit card passing `select`'s router/filters, or a wildcard in
-    /// `fleet` that reported `select.model_id` in `confirmed`.
+    /// `fleet` that reported `select.model_id` in `confirmed`. Captures one readiness view of
+    /// `router`'s external workers so confirmation and the post-miss comparison read the same
+    /// health.
     fn confirms_in_fleet(
         &self,
         fleet: &RoutingSnapshot,
         select: &SelectWorkerRequest<'_>,
+        router: &ExternalRouterSpec,
         confirmed: Option<(&InventoryRead, &ModelsRead)>,
-    ) -> bool {
+    ) -> (bool, Vec<Arc<dyn Worker>>) {
         if self.registry.contains_model(select.model_id) {
-            return true;
+            return (true, Vec::new());
         }
+        let mut workers = Vec::new();
+        let mut external_health = FxHashMap::default();
+        for worker in fleet.external_reaching(|provider| router.takes(provider)) {
+            let healthy = worker.is_healthy();
+            external_health.insert(worker_key(worker), healthy);
+            if healthy {
+                workers.push(Arc::clone(worker));
+            }
+        }
+        workers.sort_unstable_by_key(worker_key);
         let reporters: FxHashMap<*const (), usize> = confirmed
             .and_then(|(refresh, read)| {
                 read.reporters.get(select.model_id).map(|positions| {
@@ -154,8 +174,12 @@ impl<'a> WorkerSelector<'a> {
                 })
             })
             .unwrap_or_default();
-        Self::model_workers_as(fleet, select).any(|(worker, served_as)| {
-            worker.is_healthy()
+        let is_confirmed = Self::model_workers_as(fleet, select).any(|(worker, served_as)| {
+            let healthy = external_health
+                .get(&worker_key(worker))
+                .copied()
+                .unwrap_or_else(|| worker.is_healthy());
+            healthy
                 && (served_as.is_carded()
                     || confirmed.is_some_and(|(refresh, _)| {
                         reporters
@@ -163,27 +187,33 @@ impl<'a> WorkerSelector<'a> {
                             .and_then(|&at| refresh.workers.get(at))
                             .is_some_and(|reporter| Arc::ptr_eq(reporter, worker))
                     }))
-        })
+        });
+        (is_confirmed, workers)
     }
 
-    /// Evaluate [`Self::confirms_in_fleet`] against the current fleet snapshot, rechecking if a
-    /// newer fleet generation is published while the check runs.
+    /// Evaluate [`Self::confirms_in_fleet`] against a settled fleet and readiness view, bounding
+    /// rechecks when fleet publications or status transitions keep churning.
     fn confirms_latest(
         &self,
         select: &SelectWorkerRequest<'_>,
+        router: &ExternalRouterSpec,
         confirmed: Option<(&InventoryRead, &ModelsRead)>,
-    ) -> (bool, Arc<ModelWorkerSnapshot>) {
+    ) -> ConfirmOutcome {
         let mut fleet = self.registry.global_generation();
-        loop {
-            if self.confirms_in_fleet(fleet.routing(), select, confirmed) {
-                return (true, fleet);
+        for _ in 0..MAX_CONFIRM_RECHECKS {
+            let status_before = self.registry.status_revision_before();
+            let (is_confirmed, workers) =
+                self.confirms_in_fleet(fleet.routing(), select, router, confirmed);
+            if is_confirmed {
+                return ConfirmOutcome::Confirmed;
             }
             let latest = self.registry.global_generation();
-            if Arc::ptr_eq(&latest, &fleet) {
-                return (false, fleet);
+            if Arc::ptr_eq(&latest, &fleet) && self.registry.status_unchanged_since(status_before) {
+                return ConfirmOutcome::Missed { workers };
             }
             fleet = latest;
         }
+        ConfirmOutcome::Inconclusive
     }
 
     /// Check the inventory before prewarm. An OpenAI-compatible worker can
@@ -199,19 +229,18 @@ impl<'a> WorkerSelector<'a> {
             router: Some(router),
             ..Default::default()
         };
-        let (confirmed, fleet) = self.confirms_latest(&select, None);
-        if confirmed {
-            return Ok(());
-        }
-        let mut workers = Self::external_model_workers_of(fleet.routing(), Some(&router));
-        workers.sort_unstable_by_key(worker_key);
-
         let unavailable = || {
             error::service_unavailable(
                 "model_inventory_unavailable",
                 "Model discovery was incomplete. Retry the request.",
             )
         };
+        let mut workers = match self.confirms_latest(&select, &router, None) {
+            ConfirmOutcome::Confirmed => return Ok(()),
+            ConfirmOutcome::Missed { workers } => workers,
+            ConfirmOutcome::Inconclusive => return Err(unavailable()),
+        };
+
         let deadline = Instant::now() + MODEL_REFRESH_TIMEOUT;
         let result = timeout_at(deadline, async {
             // Allow one retry on membership/health changes within the same
@@ -227,21 +256,23 @@ impl<'a> WorkerSelector<'a> {
                         )
                     })
                     .await;
-                // Evaluate both wildcard confirmation and carded provider eligibility against
-                // the same fleet snapshot, rechecking if a newer fleet publishes before accepting
-                // a miss.
-                let (confirmed, fleet) = self.confirms_latest(&select, Some((&refresh, read)));
-                if confirmed {
-                    return Ok(());
-                }
-                workers = Self::external_model_workers_of(fleet.routing(), Some(&router));
-                workers.sort_unstable_by_key(worker_key);
-                if same_workers(&refresh.workers, &workers) {
-                    return if read.complete {
-                        Err(error::model_not_found(model_id))
-                    } else {
-                        Err(unavailable())
-                    };
+                // Evaluate wildcard confirmation, carded provider eligibility, and healthy
+                // external membership against one settled fleet and readiness view.
+                match self.confirms_latest(&select, &router, Some((&refresh, read))) {
+                    ConfirmOutcome::Confirmed => return Ok(()),
+                    ConfirmOutcome::Inconclusive => return Err(unavailable()),
+                    ConfirmOutcome::Missed {
+                        workers: current_workers,
+                    } => {
+                        workers = current_workers;
+                        if same_workers(&refresh.workers, &workers) {
+                            return if read.complete {
+                                Err(error::model_not_found(model_id))
+                            } else {
+                                Err(unavailable())
+                            };
+                        }
+                    }
                 }
             }
             Err(unavailable())
@@ -251,7 +282,14 @@ impl<'a> WorkerSelector<'a> {
         match result {
             Ok(result) => result,
             // Workers can publish their cards before all reads finish.
-            Err(_) if self.confirms_latest(&select, None).0 => Ok(()),
+            Err(_)
+                if matches!(
+                    self.confirms_latest(&select, &router, None),
+                    ConfirmOutcome::Confirmed
+                ) =>
+            {
+                Ok(())
+            }
             Err(_) => Err(unavailable()),
         }
     }
@@ -1619,11 +1657,14 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                WorkerSelector::new(&registry).confirms_in_fleet(
-                    fleet.routing(),
-                    &select,
-                    Some((&refresh, &read))
-                ),
+                WorkerSelector::new(&registry)
+                    .confirms_in_fleet(
+                        fleet.routing(),
+                        &select,
+                        &known::OPENAI,
+                        Some((&refresh, &read))
+                    )
+                    .0,
                 counts,
                 "{case}"
             );
@@ -2105,5 +2146,411 @@ mod tests {
             "Failed to parse models response from http://127.0.0.1:{port}/v1/models: "
         )));
         assert!(!logs.contain("s3cret"));
+    }
+
+    /// Unrelated fleet churn during confirmation must stop after the bounded recheck budget and
+    /// return 503 (`model_inventory_unavailable`) rather than spinning without bound.
+    #[tokio::test]
+    async fn prewarm_bounds_fleet_recheck_churn_and_returns_unavailable() {
+        use std::{
+            any::Any,
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Mutex as StdMutex,
+            },
+        };
+
+        use async_trait::async_trait;
+        use smg_worker::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{
+                basic::{BasicWorker, ConnectionMode, WorkerMetadata},
+                error::WorkerResult,
+            },
+        };
+
+        struct ChurningWorker {
+            inner: BasicWorker,
+            registry: Arc<WorkerRegistry>,
+            checks: Arc<AtomicUsize>,
+            limit: usize,
+            active: Arc<StdMutex<bool>>,
+        }
+
+        impl std::fmt::Debug for ChurningWorker {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("ChurningWorker")
+                    .field("inner", &self.inner)
+                    .finish()
+            }
+        }
+
+        #[async_trait]
+        impl Worker for ChurningWorker {
+            fn metadata(&self) -> &WorkerMetadata {
+                self.inner.metadata()
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.inner.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.inner.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.inner.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.inner.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                let status = self.inner.status();
+                if *self.active.lock().expect("active lock") {
+                    let count = self.checks.fetch_add(1, Ordering::SeqCst);
+                    if count < self.limit {
+                        self.registry.register_or_replace(provider_worker(
+                            "http://churn.invalid:8000",
+                            "anthropic",
+                            "claude-churn",
+                        ));
+                    }
+                }
+                status
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.inner.set_status(status);
+            }
+            fn load(&self) -> usize {
+                self.inner.load()
+            }
+            fn increment_load(&self) {
+                self.inner.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.inner.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.inner.routing_key_load()
+            }
+            fn routing_key_inflight(&self, key: &str) -> usize {
+                self.inner.routing_key_inflight(key)
+            }
+            fn increment_routing_key_load(&self, key: &str) {
+                self.inner.increment_routing_key_load(key);
+            }
+            fn decrement_routing_key_load(&self, key: &str) {
+                self.inner.decrement_routing_key_load(key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.inner.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.inner.increment_processed();
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.inner.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.inner.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.inner.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.inner.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.inner.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.inner.http_client_handle_if_initialized()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.inner.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.inner.engine_connection().await
+            }
+        }
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let checks = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(StdMutex::new(false));
+        let worker: Arc<dyn Worker> = Arc::new(ChurningWorker {
+            inner: BasicWorkerBuilder::new("http://127.0.0.1:1")
+                .runtime_type(RuntimeType::External)
+                .health_config(no_health_check())
+                .build(),
+            registry: Arc::clone(&registry),
+            checks: Arc::clone(&checks),
+            limit: 32,
+            active: Arc::clone(&active),
+        });
+        registry.register_or_replace(worker);
+        *active.lock().expect("active lock") = true;
+
+        let selector = WorkerSelector::new(&registry);
+        let inventory = OpenAiInventoryRefresh::default();
+        let err = selector
+            .discover_openai_model("missing-model", &inventory)
+            .await
+            .expect_err("churning fleet must return unavailable");
+        assert_eq!(
+            err.status(),
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "exhausting confirmation rechecks must return 503"
+        );
+        let seen = checks.load(Ordering::SeqCst);
+        assert!(
+            seen <= 16,
+            "confirmation rechecks must be bounded instead of spinning all 32 churns (saw {seen})"
+        );
+    }
+
+    /// When two carded workers holding an unindexed model swap readiness via `transition_status`
+    /// between visits inside `confirms_in_fleet`, prewarm must not return 404.
+    #[tokio::test]
+    async fn prewarm_recovers_from_health_only_handoff_between_carded_workers() {
+        use std::{
+            any::Any,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                Mutex as StdMutex,
+            },
+        };
+
+        use async_trait::async_trait;
+        use axum::{routing::get, Json, Router};
+        use smg_worker::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{
+                basic::{BasicWorker, ConnectionMode, WorkerMetadata},
+                error::WorkerResult,
+            },
+        };
+
+        type StatusHook = Arc<StdMutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+        struct HookedStatusWorker {
+            inner: BasicWorker,
+            on_status: StatusHook,
+        }
+
+        impl std::fmt::Debug for HookedStatusWorker {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("HookedStatusWorker")
+                    .field("inner", &self.inner)
+                    .finish()
+            }
+        }
+
+        #[async_trait]
+        impl Worker for HookedStatusWorker {
+            fn metadata(&self) -> &WorkerMetadata {
+                self.inner.metadata()
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.inner.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.inner.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.inner.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.inner.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                let status = self.inner.status();
+                let hook = self.on_status.lock().expect("status hook lock").take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                status
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.inner.set_status(status);
+            }
+            fn load(&self) -> usize {
+                self.inner.load()
+            }
+            fn increment_load(&self) {
+                self.inner.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.inner.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.inner.routing_key_load()
+            }
+            fn routing_key_inflight(&self, key: &str) -> usize {
+                self.inner.routing_key_inflight(key)
+            }
+            fn increment_routing_key_load(&self, key: &str) {
+                self.inner.increment_routing_key_load(key);
+            }
+            fn decrement_routing_key_load(&self, key: &str) {
+                self.inner.decrement_routing_key_load(key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.inner.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.inner.increment_processed();
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.inner.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.inner.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.inner.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.inner.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.inner.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.inner.http_client_handle_if_initialized()
+            }
+            fn models(&self) -> Vec<ModelCard> {
+                self.inner.models()
+            }
+            fn models_generation(&self) -> u64 {
+                self.inner.models_generation()
+            }
+            fn any_model(&self, pick: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+                self.inner.any_model(pick)
+            }
+            fn set_models(&self, models: Vec<ModelCard>) {
+                self.inner.set_models(models);
+            }
+            fn default_provider(&self) -> Option<&ProviderType> {
+                self.inner.default_provider()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.inner.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.inner.engine_connection().await
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let url_0 = format!("http://{addr}/w0");
+        let url_1 = format!("http://{addr}/w1");
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let hook_0: StatusHook = Arc::new(StdMutex::new(None));
+        let hook_1: StatusHook = Arc::new(StdMutex::new(None));
+        let make = |url: &str, card: &str, hook: StatusHook| -> Arc<dyn Worker> {
+            Arc::new(HookedStatusWorker {
+                inner: BasicWorkerBuilder::new(url)
+                    .runtime_type(RuntimeType::External)
+                    .models(vec![ModelCard::new(card)])
+                    .health_config(no_health_check())
+                    .build(),
+                on_status: hook,
+            })
+        };
+        let w0 = make(&url_0, "seed-0", Arc::clone(&hook_0));
+        let w1 = make(&url_1, "seed-1", Arc::clone(&hook_1));
+        registry.register_or_replace(Arc::clone(&w0));
+        registry.register_or_replace(Arc::clone(&w1));
+
+        // Determine deterministic fleet member order so the hook always fires on the first visited.
+        let members: Vec<String> = {
+            use smg_worker::registry::Generation;
+            registry
+                .global_generation()
+                .routing()
+                .members()
+                .iter()
+                .map(|w| w.url().to_owned())
+                .collect()
+        };
+        let (first_url, second_url, first_w, second_w, first_hook) = if members[0] == url_0 {
+            (url_0, url_1, w0, w1, hook_0)
+        } else {
+            (url_1, url_0, w1, w0, hook_1)
+        };
+        let first_id = registry.get_id_by_url(&first_url).expect("first id");
+        let second_id = registry.get_id_by_url(&second_url).expect("second id");
+
+        // Second worker already holds unindexed `x`, but starts NotReady so only `first` is
+        // refreshed (`refresh.workers = [first]`).
+        assert!(registry.refresh_models(&second_w, vec![ModelCard::new("x")]));
+        registry.transition_status(&second_id, WorkerStatus::NotReady);
+
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let first_path = first_url
+            .strip_prefix(&format!("http://{addr}"))
+            .expect("path");
+        let route_path = format!("{first_path}/v1/models");
+        let app = Router::new().route(
+            &route_path,
+            get({
+                let registry = Arc::clone(&registry);
+                let first_id = first_id.clone();
+                let second_id = second_id.clone();
+                let first_hook = Arc::clone(&first_hook);
+                let hook_fired = Arc::clone(&hook_fired);
+                move || {
+                    let registry = Arc::clone(&registry);
+                    let first_id = first_id.clone();
+                    let second_id = second_id.clone();
+                    let first_hook = Arc::clone(&first_hook);
+                    let hook_fired = Arc::clone(&hook_fired);
+                    async move {
+                        // Before `refresh_worker_models` completes, swap health so only `second`
+                        // is Ready when `confirms_in_fleet` starts, and arm `first` to swap back
+                        // after `first` is read as NotReady and before `second` is checked.
+                        registry.transition_status(&second_id, WorkerStatus::Ready);
+                        registry.transition_status(&first_id, WorkerStatus::NotReady);
+                        *first_hook.lock().expect("hook lock") = Some(Box::new(move || {
+                            registry.transition_status(&first_id, WorkerStatus::Ready);
+                            registry.transition_status(&second_id, WorkerStatus::NotReady);
+                            hook_fired.store(true, Ordering::SeqCst);
+                        }));
+                        Json(serde_json::json!({
+                            "data": [{"id": "x"}],
+                            "has_more": false,
+                        }))
+                    }
+                }
+            }),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only server for health-only handoff; handle is aborted at test end"
+        )]
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+
+        let _keep = (&first_w, &second_w);
+        let selector = WorkerSelector::new(&registry);
+        let inventory = OpenAiInventoryRefresh::default();
+        let found = selector.discover_openai_model("x", &inventory).await;
+        server.abort();
+
+        assert!(hook_fired.load(Ordering::SeqCst), "status hook must fire");
+        assert!(
+            found.is_ok(),
+            "health-only handoff between carded workers must not return 404: {:?}",
+            found.err().map(|r| r.status())
+        );
     }
 }

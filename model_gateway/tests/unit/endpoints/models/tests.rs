@@ -2520,3 +2520,127 @@ async fn a_contested_alias_handoff_recovers_before_returning_a_canonical_miss() 
         }
     }
 }
+
+/// Between fleet publication and indexing a promoted alias as a canonical model, both retrieval
+/// and listing from an earlier fleet must honor the newly published canonical card rather than
+/// inheriting the former target's context limit through a surviving replica.
+#[tokio::test]
+async fn a_promoted_alias_honors_its_published_canonical_card_before_indexing() {
+    let registry = WorkerRegistry::new();
+    for url in ["http://p-0.invalid:8000", "http://p-1.invalid:8000"] {
+        register_worker(&registry, url, vec![ModelCard::new("q")]);
+    }
+    let fleet_urls: Vec<String> = registry
+        .global_generation()
+        .routing()
+        .members()
+        .iter()
+        .map(|w| w.url().to_owned())
+        .collect();
+    let (url_first, url_surviving) = (&fleet_urls[0], &fleet_urls[1]);
+
+    let replace = |url: &str, cards: Vec<ModelCard>| -> Arc<dyn Worker> {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(cards)
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry.register_or_replace(Arc::clone(&worker));
+        worker
+    };
+    let first = replace(
+        url_first,
+        vec![ModelCard::new("m")
+            .with_alias("x")
+            .with_context_length(4_096)],
+    );
+    let _surviving = replace(
+        url_surviving,
+        vec![ModelCard::new("m").with_context_length(32_768)],
+    );
+
+    let captured = registry.global_generation();
+    assert_eq!(
+        captured
+            .routing()
+            .served_cards()
+            .card("m")
+            .and_then(|c| c.context_length),
+        Some(4_096)
+    );
+
+    // Publish canonical x@4_096 and m@32_768 into the global fleet while `model_alias_index`
+    // still maps `x -> m` and `model_index` has not yet indexed `x` (same state as between
+    // `replace_as`'s fleet publication and its index update).
+    assert!(registry.refresh_models(
+        &first,
+        vec![
+            ModelCard::new("x").with_context_length(4_096),
+            ModelCard::new("m").with_context_length(32_768),
+        ],
+    ));
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("m"));
+
+    let mut messages = HeaderMap::new();
+    messages.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    let retrieved = json_of(retrieve_model_with(&registry, &messages, "x", rid()).await).await;
+    assert_eq!(
+        retrieved["id"], "x",
+        "retrieval must honor published canonical x before indexing"
+    );
+    assert_eq!(retrieved["max_input_tokens"], 4_096);
+
+    let listed = listed_cards(&registry, captured.routing());
+    let listed_x = listed
+        .iter()
+        .find(|card| card.id == "x")
+        .expect("x must stay listed");
+    assert_eq!(
+        listed_x.context_length,
+        Some(4_096),
+        "listing must honor published canonical x@4_096 instead of former target m@32_768"
+    );
+
+    // Conversely, when canonical x is removed in a batch before fleet publish and an alias x -> m
+    // is active, answer() must not return the stale pre-batch canonical card.
+    let demote = Arc::new(WorkerRegistry::new());
+    register_worker(
+        &demote,
+        "http://canon.invalid:8000",
+        vec![ModelCard::new("x").with_context_length(4_096)],
+    );
+    let demoted = demote.batch_membership(2, || {
+        assert!(demote.remove_by_url("http://canon.invalid:8000").is_some());
+        // Register the alias worker off the batch thread so `x -> m` publishes while the
+        // pre-batch fleet still carries removed `canon.invalid`'s canonical `x@4_096`.
+        let stale_fleet = demote.global_generation();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                register_worker(
+                    &demote,
+                    "http://alias.invalid:8000",
+                    vec![ModelCard::new("m")
+                        .with_alias("x")
+                        .with_context_length(8_192)],
+                );
+            });
+        });
+        assert_eq!(demote.resolve_model_alias("x").as_deref(), Some("m"));
+        let response = retrieve_model_with(&demote, &messages, "x", rid())
+            .now_or_never()
+            .expect("retrieve without waiting");
+        let cards = listed_cards(&demote, stale_fleet.routing());
+        (response, cards)
+    });
+    let found = json_of(demoted.0).await;
+    assert_eq!(found["id"], "m");
+    assert_eq!(found["max_input_tokens"], 8_192);
+    let listed_demoted_x = demoted
+        .1
+        .iter()
+        .find(|card| card.id == "x")
+        .expect("demoted alias x must stay listed");
+    assert_eq!(listed_demoted_x.context_length, Some(8_192));
+}

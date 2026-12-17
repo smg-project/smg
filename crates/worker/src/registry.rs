@@ -204,6 +204,15 @@ impl FleetUpdate {
 
 struct MembershipBatch<'a, G: Generation>(&'a WorkerRegistry<G>);
 
+struct StatusWriteGuard<'a, G: Generation>(&'a WorkerRegistry<G>);
+
+impl<G: Generation> Drop for StatusWriteGuard<'_, G> {
+    fn drop(&mut self) {
+        self.0.status_revision.fetch_add(1, Ordering::SeqCst);
+        self.0.status_writers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl<G: Generation> Drop for MembershipBatch<'_, G> {
     fn drop(&mut self) {
         let mut update = self.0.global_routing_update.lock();
@@ -263,6 +272,11 @@ pub struct WorkerRegistry<G> {
     /// Set while a batch holds back a worker that edits the HTTP body
     /// ([`Self::fleet_and_held_back_body_edit`]).
     unpublished_body_edit: AtomicBool,
+
+    /// Monotonic counter and in-flight count for registry status transitions so
+    /// prewarm can detect health-only handoffs without republishing the fleet.
+    status_revision: AtomicU64,
+    status_writers: AtomicUsize,
 
     /// The worker map and its published list advance in one writer order.
     /// Readers take the last complete generation without the writer lock.
@@ -411,6 +425,8 @@ impl<G: Generation> WorkerRegistry<G> {
             indexed_models: AtomicUsize::new(0),
             fleet_models: AtomicUsize::new(0),
             unpublished_body_edit: AtomicBool::new(false),
+            status_revision: AtomicU64::new(0),
+            status_writers: AtomicUsize::new(0),
             global_routing_update: parking_lot::Mutex::default(),
             global_routing_snapshot: ArcSwap::from(Arc::clone(&empty_generation)),
             empty_generation,
@@ -581,6 +597,35 @@ impl<G: Generation> WorkerRegistry<G> {
     /// `http://`/`grpc://` form — see `Self::resolve_url_to_id`.
     pub fn get_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
         self.resolve_url_to_id(url).and_then(|id| self.get(&id))
+    }
+
+    /// Whether `worker` is still the live registered handle at its exact URL.
+    pub fn contains_handle(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.url_to_id
+            .get(worker.url())
+            .and_then(|id| self.workers.get(id.value()))
+            .is_some_and(|current| Arc::ptr_eq(current.value(), worker))
+    }
+
+    /// Snapshot the status-transition sequence before reading worker readiness.
+    /// Returns `None` while a registry status transition is in flight.
+    pub fn status_revision_before(&self) -> Option<u64> {
+        let rev = self.status_revision.load(Ordering::SeqCst);
+        (self.status_writers.load(Ordering::SeqCst) == 0).then_some(rev)
+    }
+
+    /// Whether no registry status transition overlapped reads since `before`.
+    pub fn status_unchanged_since(&self, before: Option<u64>) -> bool {
+        let Some(before) = before else {
+            return false;
+        };
+        self.status_writers.load(Ordering::SeqCst) == 0
+            && self.status_revision.load(Ordering::SeqCst) == before
+    }
+
+    fn begin_status_write(&self) -> StatusWriteGuard<'_, G> {
+        self.status_writers.fetch_add(1, Ordering::SeqCst);
+        StatusWriteGuard(self)
     }
 
     /// Look up a worker's ID by its URL.
@@ -1740,6 +1785,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     state.total_pending_probes_reset();
                 }
                 if new_worker.status() != WorkerStatus::Draining {
+                    let _status = self.begin_status_write();
                     new_worker.set_status(WorkerStatus::Pending);
                 }
             }
@@ -1748,6 +1794,7 @@ impl<G: Generation> WorkerRegistry<G> {
             // the health manager schedules the replacement by the status it
             // reads then.
             if clear_drain && new_worker.status() == WorkerStatus::Draining {
+                let _status = self.begin_status_write();
                 new_worker.set_status(WorkerStatus::Pending);
             }
         });
@@ -2017,7 +2064,10 @@ impl<G: Generation> WorkerRegistry<G> {
         let (result, candidate_status) = f(&worker);
         let transition = match candidate_status {
             Some(new_status) if new_status != old_status => {
-                worker.set_status(new_status);
+                {
+                    let _status = self.begin_status_write();
+                    worker.set_status(new_status);
+                }
                 Self::on_status_changed(&worker, new_status);
                 self.announce(WorkerEvent::StatusChanged {
                     worker_id: worker_id.clone(),
@@ -2039,8 +2089,9 @@ impl<G: Generation> WorkerRegistry<G> {
     /// by the time the removal becomes visible. No event: the `Removed`
     /// event that follows is the one subscribers act on, and a
     /// `StatusChanged` beside it would be a second notice of the same exit.
-    fn demote_before_removal(worker: &Arc<dyn Worker>) {
+    fn demote_before_removal(&self, worker: &Arc<dyn Worker>) {
         if worker.status() == WorkerStatus::Ready {
+            let _status = self.begin_status_write();
             worker.set_status(WorkerStatus::NotReady);
         }
     }
@@ -2509,7 +2560,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .map(|entry| Arc::clone(entry.value()));
         let removed = self.leave_with_flag_lowered(worker_id, leaving.as_ref(), None, || {
             if let Some(worker) = &leaving {
-                Self::demote_before_removal(worker);
+                self.demote_before_removal(worker);
             }
         });
         if let Some(worker) = removed {

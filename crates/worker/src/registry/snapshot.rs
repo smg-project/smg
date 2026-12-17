@@ -1,8 +1,13 @@
 //! Static routing pools and adapter counts for one membership generation.
 
-use std::{fmt, sync::Arc};
+use std::{
+    collections::hash_map::Entry,
+    fmt,
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
@@ -44,23 +49,174 @@ impl HolderKey {
     }
 }
 
-/// Identities and card generations of the self-hosted workers that supplied an
-/// equivalent copy of a published card, tied to the [`ServedCards`] it was read
-/// from so those workers' handles stay live while this token is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardOwner {
+    member_at: usize,
+    key: HolderKey,
+}
+
+impl CardOwner {
+    const STALE: Self = Self {
+        member_at: usize::MAX,
+        key: HolderKey::STALE,
+    };
+}
+
+/// Published card metadata and owner identity, tied to the [`ServedCards`] it
+/// was read from so that owner's handle stays live while this token is held.
 #[derive(Clone, Copy, Debug)]
 pub struct CardHolder<'a> {
-    card_index: usize,
-    keys: &'a [HolderKey],
-    by_worker: &'a FxHashMap<(usize, usize), u64>,
+    card: &'a ModelCard,
+    hash: u64,
+    owner: HolderKey,
 }
 
 impl PartialEq for CardHolder<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.keys == other.keys
+        self.hash == other.hash
+            && self.owner == other.owner
+            && same_card_metadata(self.card, other.card)
     }
 }
 
 impl Eq for CardHolder<'_> {}
+
+#[derive(Debug)]
+struct CardRepresentative {
+    card: ModelCard,
+    member_at: usize,
+    generation: u64,
+}
+
+#[derive(Debug)]
+enum CardRepresentativeSlot {
+    One(Box<CardRepresentative>),
+    Many(Vec<CardRepresentative>),
+}
+
+impl CardRepresentativeSlot {
+    fn find(&self, card: &ModelCard) -> Option<&CardRepresentative> {
+        match self {
+            Self::One(rep) => same_card_metadata(&rep.card, card).then_some(rep),
+            Self::Many(reps) => reps.iter().find(|rep| same_card_metadata(&rep.card, card)),
+        }
+    }
+
+    fn contains(&self, card: &ModelCard) -> bool {
+        self.find(card).is_some()
+    }
+
+    fn insert(&mut self, rep: CardRepresentative) {
+        if self.contains(&rep.card) {
+            return;
+        }
+        match self {
+            Self::One(_) => {
+                let first = std::mem::replace(self, Self::Many(Vec::new()));
+                if let Self::One(first) = first {
+                    *self = Self::Many(vec![*first, rep]);
+                }
+            }
+            Self::Many(reps) => reps.push(rep),
+        }
+    }
+}
+
+fn hash_json_value(value: &serde_json::Value, hasher: &mut impl Hasher) {
+    match value {
+        serde_json::Value::Null => 0u8.hash(hasher),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(hasher);
+            if let Some(u) = n.as_u64() {
+                0u8.hash(hasher);
+                u.hash(hasher);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(hasher);
+                i.hash(hasher);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(hasher);
+                let normalized = if f == 0.0 { 0.0f64 } else { f };
+                normalized.to_bits().hash(hasher);
+            }
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(hasher);
+            s.hash(hasher);
+        }
+        serde_json::Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                hash_json_value(item, hasher);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            let mut combined = 0u64;
+            for (k, v) in map {
+                let mut entry = FxHasher::default();
+                k.hash(&mut entry);
+                hash_json_value(v, &mut entry);
+                combined ^= entry.finish();
+            }
+            combined.hash(hasher);
+        }
+    }
+}
+
+fn card_metadata_hash(card: &ModelCard) -> u64 {
+    let ModelCard {
+        id,
+        display_name,
+        aliases: _,
+        model_type,
+        hf_model_type,
+        architectures,
+        provider,
+        context_length,
+        tokenizer_path,
+        chat_template,
+        reasoning_parser,
+        tool_parser,
+        metadata,
+        id2label,
+        num_labels,
+    } = card;
+    let mut hasher = FxHasher::default();
+    id.hash(&mut hasher);
+    display_name.hash(&mut hasher);
+    model_type.hash(&mut hasher);
+    hf_model_type.hash(&mut hasher);
+    architectures.hash(&mut hasher);
+    provider.hash(&mut hasher);
+    context_length.hash(&mut hasher);
+    tokenizer_path.hash(&mut hasher);
+    chat_template.hash(&mut hasher);
+    reasoning_parser.hash(&mut hasher);
+    tool_parser.hash(&mut hasher);
+    if let Some(meta) = metadata {
+        1u8.hash(&mut hasher);
+        hash_json_value(meta, &mut hasher);
+    } else {
+        0u8.hash(&mut hasher);
+    }
+    id2label.len().hash(&mut hasher);
+    let mut labels_hash = 0u64;
+    for (k, v) in id2label {
+        let mut entry = FxHasher::default();
+        k.hash(&mut entry);
+        v.hash(&mut entry);
+        labels_hash ^= entry.finish();
+    }
+    labels_hash.hash(&mut hasher);
+    num_labels.hash(&mut hasher);
+    hasher.finish()
+}
 
 fn clone_without_aliases(card: &ModelCard) -> ModelCard {
     let ModelCard {
@@ -260,6 +416,9 @@ pub struct RoutingSnapshot {
     carded_self_hosted: Box<[usize]>,
     /// The position of each self-hosted member, keyed by handle identity.
     self_hosted_at: FxHashMap<usize, usize>,
+    /// One live self-hosted representative per distinct card metadata hash in
+    /// per-model generations, enabling O(1) validation in [`Self::holds_self_hosted`].
+    card_representatives: FxHashMap<u64, CardRepresentativeSlot>,
     fleet: FleetLookups,
 }
 
@@ -279,12 +438,12 @@ impl fmt::Debug for RoutingSnapshot {
 
 impl Generation for RoutingSnapshot {
     fn of(members: Workers) -> Self {
-        Self::over(members, FleetLookups::default())
+        Self::over(members, FleetLookups::default(), true)
     }
 
     fn of_fleet(members: Workers) -> Self {
         let fleet = FleetLookups::of(&members);
-        Self::over(members, fleet)
+        Self::over(members, fleet, false)
     }
 
     fn members(&self) -> &Workers {
@@ -293,7 +452,7 @@ impl Generation for RoutingSnapshot {
 }
 
 impl RoutingSnapshot {
-    fn over(members: Workers, fleet: FleetLookups) -> Self {
+    fn over(members: Workers, fleet: FleetLookups, index_card_representatives: bool) -> Self {
         let mut pools: [Vec<_>; RoutingPool::COUNT] = Default::default();
         let mut parts = FxHashMap::<(RoutingPool, Wire), Vec<_>>::default();
         let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
@@ -301,6 +460,7 @@ impl RoutingSnapshot {
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
         let mut carded_self_hosted = Vec::new();
         let mut self_hosted_at = FxHashMap::default();
+        let mut card_representatives = FxHashMap::<u64, CardRepresentativeSlot>::default();
         for (at, worker) in members.iter().enumerate() {
             let spec = &worker.metadata().spec;
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
@@ -309,7 +469,47 @@ impl RoutingSnapshot {
             let external = spec.runtime_type == RuntimeType::External;
             if !external {
                 self_hosted_at.insert(worker_key(worker), at);
-                if worker.any_model(&mut |_| true) {
+                if index_card_representatives {
+                    let before = worker.models_generation();
+                    let mut has_any = false;
+                    let mut pending = Vec::new();
+                    worker.any_model(&mut |card| {
+                        has_any = true;
+                        if before & 1 == 0 {
+                            let hash = card_metadata_hash(card);
+                            if !card_representatives
+                                .get(&hash)
+                                .is_some_and(|slot| slot.contains(card))
+                            {
+                                pending.push((hash, clone_without_aliases(card)));
+                            }
+                        }
+                        false
+                    });
+                    if has_any {
+                        carded_self_hosted.push(at);
+                    }
+                    if before & 1 == 0
+                        && !pending.is_empty()
+                        && worker.models_generation() == before
+                    {
+                        for (hash, card) in pending {
+                            let rep = CardRepresentative {
+                                card,
+                                member_at: at,
+                                generation: before,
+                            };
+                            match card_representatives.entry(hash) {
+                                Entry::Vacant(slot) => {
+                                    slot.insert(CardRepresentativeSlot::One(Box::new(rep)));
+                                }
+                                Entry::Occupied(mut slot) => {
+                                    slot.get_mut().insert(rep);
+                                }
+                            }
+                        }
+                    }
+                } else if worker.any_model(&mut |_| true) {
                     carded_self_hosted.push(at);
                 }
             }
@@ -379,6 +579,7 @@ impl RoutingSnapshot {
             several_models,
             carded_self_hosted: carded_self_hosted.into_boxed_slice(),
             self_hosted_at,
+            card_representatives,
             fleet,
         }
     }
@@ -456,35 +657,87 @@ impl RoutingSnapshot {
         card
     }
 
-    /// Whether any self-hosted worker that supplied an equivalent copy of
-    /// `holder` is still a member of this generation at the same card
-    /// generation. Probes the smaller of `holder` and the live self-hosted set.
+    /// Whether any unchanged self-hosted member of this generation serves a
+    /// card with the same metadata as `holder` (O(1) via pre-indexed
+    /// per-card representatives, with a single owner-identity fallback for the
+    /// brief `refresh_models` publish window).
     pub fn holds_self_hosted(&self, holder: CardHolder<'_>) -> bool {
-        if holder.keys.is_empty() || self.self_hosted_at.is_empty() {
-            return false;
+        #[cfg(test)]
+        {
+            self.holds_self_hosted_with_probes(holder).0
         }
-        if self.self_hosted_at.len() < holder.keys.len() {
-            return self.self_hosted_at.iter().any(|(&worker_id, &at)| {
-                holder
-                    .by_worker
-                    .get(&(holder.card_index, worker_id))
-                    .is_some_and(|&generation| {
-                        generation & 1 == 0
-                            && self
-                                .members
-                                .get(at)
-                                .is_some_and(|worker| worker.models_generation() == generation)
-                    })
-            });
-        }
-        holder.keys.iter().any(|key| {
-            key.generation & 1 == 0
+        #[cfg(not(test))]
+        {
+            if self.self_hosted_at.is_empty() {
+                return false;
+            }
+            if let Some(rep) = self
+                .card_representatives
+                .get(&holder.hash)
+                .and_then(|slot| slot.find(holder.card))
+            {
+                if rep.generation & 1 == 0
+                    && self
+                        .members
+                        .get(rep.member_at)
+                        .is_some_and(|worker| worker.models_generation() == rep.generation)
+                {
+                    return true;
+                }
+            }
+            holder.owner.generation & 1 == 0
                 && self
                     .self_hosted_at
-                    .get(&key.worker)
+                    .get(&holder.owner.worker)
                     .and_then(|&at| self.members.get(at))
-                    .is_some_and(|worker| worker.models_generation() == key.generation)
-        })
+                    .is_some_and(|worker| worker.models_generation() == holder.owner.generation)
+        }
+    }
+
+    #[cfg(test)]
+    fn holds_self_hosted_with_probes(&self, holder: CardHolder<'_>) -> (bool, usize) {
+        if self.self_hosted_at.is_empty() {
+            return (false, 0);
+        }
+        let mut probes = 1;
+        if let Some(rep) = self
+            .card_representatives
+            .get(&holder.hash)
+            .and_then(|slot| slot.find(holder.card))
+        {
+            if rep.generation & 1 == 0
+                && self
+                    .members
+                    .get(rep.member_at)
+                    .is_some_and(|worker| worker.models_generation() == rep.generation)
+            {
+                return (true, probes);
+            }
+        }
+        if holder.owner.generation & 1 == 0 {
+            probes += 1;
+            let hit = self
+                .self_hosted_at
+                .get(&holder.owner.worker)
+                .and_then(|&at| self.members.get(at))
+                .is_some_and(|worker| worker.models_generation() == holder.owner.generation);
+            return (hit, probes);
+        }
+        (false, probes)
+    }
+
+    /// The published card of `id` together with its fleet owner and card
+    /// generation when that owner was read cleanly at publication time.
+    pub fn served_card_owner(&self, id: &str) -> Option<(&ModelCard, &Arc<dyn Worker>, u64)> {
+        let served = &self.fleet.served_cards;
+        let &at = served.by_id.get(id)?;
+        let owner = served.card_owners.get(at)?;
+        if owner.key.generation & 1 != 0 {
+            return None;
+        }
+        let card = served.cards.get(at)?;
+        let worker = self.members.get(owner.member_at)?;
+        Some((card, worker, owner.key.generation))
     }
 
     /// The members that serve `model_id`, in member order: those with a card
@@ -704,14 +957,11 @@ struct Server {
 pub struct ServedCards {
     /// Sorted by id.
     cards: Box<[ModelCard]>,
-    /// Non-stale self-hosted holders of equivalent cards across `cards`,
-    /// packed contiguously per card (slices bounded by `holder_ends`).
-    holders: Box<[HolderKey]>,
-    /// Exclusive end offset in `holders` for each card in `cards`.
-    holder_ends: Box<[usize]>,
-    /// Equivalent holder generations keyed by `(card_index, worker_key)` for
-    /// cards with multiple holders, enabling O(min(|holders|, |live|)) probes.
-    holder_generations: FxHashMap<(usize, usize), u64>,
+    /// Precomputed metadata hash for each card in `cards` (matching
+    /// [`same_card_metadata`]).
+    card_hashes: Box<[u64]>,
+    /// First non-stale self-hosted fleet owner of each card in `cards`.
+    card_owners: Box<[CardOwner]>,
     /// Each id's position in `cards`.
     by_id: FxHashMap<String, usize>,
     /// Each alias as a card of its own, with the id of the card that
@@ -727,7 +977,7 @@ impl ServedCards {
     fn of(members: &Workers) -> Self {
         let mut raw_cards = Vec::new();
         let mut external = Vec::new();
-        for worker in members.iter() {
+        for (member_at, worker) in members.iter().enumerate() {
             let spec = &worker.metadata().spec;
             if spec.runtime_type == RuntimeType::External {
                 let reached = reached_provider(spec);
@@ -741,29 +991,27 @@ impl ServedCards {
             } else {
                 let start = raw_cards.len();
                 let before = worker.models_generation();
-                let holder = HolderKey::of(worker, before);
+                let owner = CardOwner {
+                    member_at,
+                    key: HolderKey::of(worker, before),
+                };
                 worker.any_model(&mut |card| {
-                    let spec_indexed = before == 0
-                        || spec
-                            .models
-                            .iter()
-                            .any(|registered| registered.id == card.id);
-                    raw_cards.push((card.clone(), holder, spec_indexed));
+                    raw_cards.push((card.clone(), owner));
                     false
                 });
                 if before & 1 != 0 || worker.models_generation() != before {
-                    for (_, entry_holder, _) in &mut raw_cards[start..] {
-                        *entry_holder = HolderKey::STALE;
+                    for (_, entry_owner) in &mut raw_cards[start..] {
+                        *entry_owner = CardOwner::STALE;
                     }
                 }
             }
         }
-        raw_cards.sort_by(|(a, _, _), (b, _, _)| a.id.cmp(&b.id));
+        raw_cards.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
         // Every card's aliases, before the duplicates of an id go: two
         // members may give one id different aliases.
         let mut declared: Vec<(String, String)> = raw_cards
             .iter()
-            .flat_map(|(card, _, _)| {
+            .flat_map(|(card, _)| {
                 card.aliases
                     .iter()
                     .map(|alias| (card.id.clone(), alias.clone()))
@@ -772,45 +1020,21 @@ impl ServedCards {
         declared.sort_unstable();
         declared.dedup();
         let mut cards = Vec::new();
-        let mut holders = Vec::new();
-        let mut holder_ends = Vec::new();
-        let mut holder_generations = FxHashMap::default();
+        let mut card_hashes = Vec::new();
+        let mut card_owners = Vec::new();
         let mut entries = raw_cards.into_iter().peekable();
-        while let Some((winner, first_holder, first_indexed)) = entries.next() {
-            let mut indexed_holders = Vec::new();
-            let mut other_holders = Vec::new();
-            let mut record = |key: HolderKey, indexed: bool| {
-                if key == HolderKey::STALE {
-                    return;
-                }
-                let target = if indexed {
-                    &mut indexed_holders
-                } else {
-                    &mut other_holders
-                };
-                if target.last() != Some(&key) {
-                    target.push(key);
-                }
-            };
-            record(first_holder, first_indexed);
-            while let Some((card, key, indexed)) =
-                entries.next_if(|(card, _, _)| card.id == winner.id)
+        while let Some((winner, mut owner)) = entries.next() {
+            while let Some((card, other_owner)) = entries.next_if(|(card, _)| card.id == winner.id)
             {
-                if same_card_metadata(&winner, &card) {
-                    record(key, indexed);
+                if owner == CardOwner::STALE
+                    && other_owner != CardOwner::STALE
+                    && same_card_metadata(&winner, &card)
+                {
+                    owner = other_owner;
                 }
             }
-            let card_index = cards.len();
-            let start = holders.len();
-            holders.extend(indexed_holders);
-            holders.extend(other_holders);
-            let end = holders.len();
-            if end - start > 1 {
-                for key in &holders[start..end] {
-                    holder_generations.insert((card_index, key.worker), key.generation);
-                }
-            }
-            holder_ends.push(end);
+            card_hashes.push(card_metadata_hash(&winner));
+            card_owners.push(owner);
             cards.push(winner);
         }
         // An alias's card is the one its id answers with.
@@ -839,9 +1063,8 @@ impl ServedCards {
             .collect();
         Self {
             cards: cards.into_boxed_slice(),
-            holders: holders.into_boxed_slice(),
-            holder_ends: holder_ends.into_boxed_slice(),
-            holder_generations,
+            card_hashes: card_hashes.into_boxed_slice(),
+            card_owners: card_owners.into_boxed_slice(),
             by_id,
             aliases: aliases.into_boxed_slice(),
             external: external.into_boxed_slice(),
@@ -863,18 +1086,16 @@ impl ServedCards {
         self.by_id.get(id).and_then(|&at| self.cards.get(at))
     }
 
-    /// The card of `id` and the identities of the self-hosted workers that
-    /// supplied an equivalent copy of it.
+    /// The card of `id` and its validation token for [`RoutingSnapshot::holds_self_hosted`].
     pub fn card_with_holder(&self, id: &str) -> Option<(&ModelCard, CardHolder<'_>)> {
         let &at = self.by_id.get(id)?;
-        let start = at.checked_sub(1).map_or(0, |prev| self.holder_ends[prev]);
-        let end = *self.holder_ends.get(at)?;
+        let card = self.cards.get(at)?;
         Some((
-            self.cards.get(at)?,
+            card,
             CardHolder {
-                card_index: at,
-                keys: self.holders.get(start..end)?,
-                by_worker: &self.holder_generations,
+                card,
+                hash: *self.card_hashes.get(at)?,
+                owner: self.card_owners.get(at)?.key,
             },
         ))
     }
@@ -1329,7 +1550,7 @@ mod tests {
 
         let replacement: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("http://a:1")
-                .model(ModelCard::new("m").with_context_length(4_096))
+                .model(ModelCard::new("m").with_context_length(8_192))
                 .build(),
         );
         registry.register_or_replace(replacement);
@@ -1426,7 +1647,6 @@ mod tests {
         }
         let fleet = registry.global_generation();
         let (_, holder) = fleet.served_cards().card_with_holder("m").expect("card");
-        assert_eq!(holder.keys.len(), 16);
 
         let fleet_urls: Vec<String> = fleet.members().iter().map(|w| w.url().to_owned()).collect();
         let survivor_url = fleet_urls.last().expect("survivor").clone();
@@ -1438,11 +1658,96 @@ mod tests {
             }
             let live = registry.model_generation("m").expect("survivor generation");
             assert_eq!(live.members().len(), 1);
-            assert!(live.holds_self_hosted(holder));
+            let (hit, probes) = live.holds_self_hosted_with_probes(holder);
+            assert!(hit);
+            assert_eq!(probes, 1);
 
             // Once the sole survivor's cards change in place, the older holder must fail.
             survivor.set_models(vec![ModelCard::new("m").with_context_length(8_192)]);
             assert!(!live.holds_self_hosted(holder));
+        });
+    }
+
+    #[test]
+    fn holds_self_hosted_stays_constant_probes_with_many_equivalent_and_distinct_replicas() {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        for i in 0..101 {
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(format!("http://eq-{i}:8000"))
+                        .model(ModelCard::new("m").with_context_length(4_096))
+                        .build(),
+                ))
+                .expect("register equivalent");
+        }
+        for i in 0..99 {
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(format!("http://diff-{i}:8000"))
+                        .model(ModelCard::new("m").with_context_length(10_000 + i))
+                        .build(),
+                ))
+                .expect("register distinct");
+        }
+        let fleet = registry.global_generation();
+        // Force a 4_096 card to win `ServedCards` by finding the first fleet member and checking
+        // which card won; if a distinct worker won, replace it with 4_096 so we have 101+
+        // equivalent 4_096 holders and 99 distinct workers.
+        let fleet_urls: Vec<String> = fleet.members().iter().map(|w| w.url().to_owned()).collect();
+        let first_url = fleet_urls[0].clone();
+        if first_url.starts_with("http://diff-") {
+            registry.register_or_replace(Arc::new(
+                BasicWorkerBuilder::new(&first_url)
+                    .model(ModelCard::new("m").with_context_length(4_096))
+                    .build(),
+            ));
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new("http://diff-extra:8000")
+                        .model(ModelCard::new("m").with_context_length(99_999))
+                        .build(),
+                ))
+                .expect("register replacement distinct");
+        }
+        let fleet = registry.global_generation();
+        let (card, holder) = fleet.served_cards().card_with_holder("m").expect("card");
+        assert_eq!(card.context_length, Some(4_096));
+
+        let eq_urls: Vec<String> = fleet
+            .members()
+            .iter()
+            .filter(|w| w.models().first().and_then(|c| c.context_length) == Some(4_096))
+            .map(|w| w.url().to_owned())
+            .collect();
+        assert!(eq_urls.len() >= 101);
+
+        // Leave only the first equivalent holder alongside 99 distinct replicas during a batch.
+        registry.batch_membership(eq_urls.len() + 1, || {
+            for url in &eq_urls[1..] {
+                assert!(registry.remove_by_url(url).is_some());
+            }
+            let live = registry.model_generation("m").expect("live generation");
+            assert_eq!(live.members().len(), 100);
+            let (hit, probes) = live.holds_self_hosted_with_probes(holder);
+            assert!(hit, "surviving first equivalent holder must validate");
+            assert!(
+                probes <= 2,
+                "holds_self_hosted must stay O(1) during batch removal, got {probes} probes"
+            );
+
+            // Removing the last equivalent holder must also miss in O(1), not scan 99 replicas.
+            assert!(registry.remove_by_url(&eq_urls[0]).is_some());
+            let live = registry.model_generation("m").expect("distinct generation");
+            assert_eq!(live.members().len(), 99);
+            let (hit, probes) = live.holds_self_hosted_with_probes(holder);
+            assert!(
+                !hit,
+                "distinct-only generation must not validate 4_096 card"
+            );
+            assert!(
+                probes <= 2,
+                "holds_self_hosted miss must stay O(1) across 99 replicas, got {probes} probes"
+            );
         });
     }
 }

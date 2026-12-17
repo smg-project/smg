@@ -379,6 +379,23 @@ fn answer<'a>(registry: &WorkerRegistry, served: &'a ServedCards, name: &str) ->
                 // an older captured fleet cannot validate a card the current fleet has superseded.
                 let latest = registry.global_generation();
                 let current_served = latest.routing().served_cards();
+                // Honor a live canonical card published for `name` (e.g. between `replace_as`'s
+                // fleet publish and its index update) before consulting the former alias target.
+                if let Some((published, owner, generation)) =
+                    latest.routing().served_card_owner(name)
+                {
+                    if owner.models_generation() == generation && registry.contains_handle(owner) {
+                        let card = if std::ptr::eq(current_served, served) {
+                            served.card(name).map(Cow::Borrowed)
+                        } else {
+                            Some(Cow::Owned(relabel_alias(
+                                Cow::Borrowed(published),
+                                published.id.clone(),
+                            )))
+                        };
+                        return Answer::Model(card);
+                    }
+                }
                 let generation = registry.model_generation(&model);
                 let live = generation.as_ref().map(|generation| generation.routing());
                 // The model's published card in the current fleet while an equivalent self-hosted
