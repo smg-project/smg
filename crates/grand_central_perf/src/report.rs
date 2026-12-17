@@ -174,6 +174,11 @@ fn entry(
 /// The Numbers tables of a run's results. `order` is the cells' order in a table: a
 /// cell it does not name stands behind the ones it names.
 pub fn numbers(results: &Results, order: &[&str]) -> String {
+    let paired = paired_for_gate(results);
+    numbers_of(&paired, order)
+}
+
+fn numbers_of(results: &Results, order: &[&str]) -> String {
     let sides = per_side(results);
     let empty = BTreeMap::new();
     let base = sides.get("base").unwrap_or(&empty);
@@ -287,10 +292,45 @@ pub fn gates_of(path: Option<&Path>) -> Result<Gates> {
     Ok(gates)
 }
 
+/// Keep only repeats present on both sides for each id measured in at least one shared
+/// repeat, so head-only growth confirmation repeats cannot bias base-vs-head comparisons.
+fn paired_for_gate(results: &Results) -> Results {
+    let shared = results.base.runs.len().min(results.pr.runs.len());
+    let mut paired_ids: BTreeSet<&str> = BTreeSet::new();
+    for i in 0..shared {
+        for id in results.base.runs[i].keys() {
+            if results.pr.runs[i].contains_key(id) {
+                paired_ids.insert(id.as_str());
+            }
+        }
+    }
+    if paired_ids.is_empty() {
+        return results.clone();
+    }
+    let mut out = results.clone();
+    for (i, run) in out.base.runs.iter_mut().enumerate() {
+        let other = results.pr.runs.get(i);
+        run.retain(|id, _| {
+            !paired_ids.contains(id.as_str()) || other.is_some_and(|map| map.contains_key(id))
+        });
+    }
+    for (i, run) in out.pr.runs.iter_mut().enumerate() {
+        let other = results.base.runs.get(i);
+        run.retain(|id, _| {
+            !paired_ids.contains(id.as_str()) || other.is_some_and(|map| map.contains_key(id))
+        });
+    }
+    out
+}
+
+pub(crate) fn compare_paired(results: &Results, gates: &Gates) -> Result<Vec<Row>> {
+    gate::compare(&paired_for_gate(results), gates)
+}
+
 /// The gate's verdicts over a run's results, by the gates of a file or the harness's
 /// own.
 pub fn verdicts(results: &Results, gates: Option<&Path>) -> Result<Vec<Row>> {
-    gate::compare(results, &gates_of(gates)?)
+    compare_paired(results, &gates_of(gates)?)
 }
 
 /// The gate's verdict table over a run's results, by the gates of a file or the
@@ -544,25 +584,62 @@ pub fn summary(order: &[&str], rows: &[Row]) -> String {
     page.join("\n") + "\n"
 }
 
-/// The metrics whose rows hold fewer runs a side than the run's repeats, in a sentence:
-/// the gate's page says its medians are of every repeat.
-fn fewer_runs(results: &Results, rows: &[Row]) -> String {
-    let mut fewer: BTreeMap<&str, usize> = BTreeMap::new();
-    for row in rows {
-        let runs = row.base.len().max(row.pr.len());
-        let short = 0 < runs && runs < results.repeats;
-        if let Some((_, _, metric)) = parts(&row.bench_id).filter(|_| short) {
-            let most = fewer.entry(metric).or_default();
-            *most = (*most).max(runs);
-        }
+#[derive(Default)]
+struct SideCounts {
+    base: Option<(usize, usize)>,
+    pr: Option<(usize, usize)>,
+}
+
+fn range_text((min, max): (usize, usize)) -> String {
+    if min == max {
+        min.to_string()
+    } else {
+        format!("{min}-{max}")
     }
-    if fewer.is_empty() {
+}
+
+/// The metrics whose rows hold fewer runs on either side than the run's repeats, in a
+/// sentence: the gate's page says its medians are of every repeat.
+fn fewer_runs(results: &Results, rows: &[Row]) -> String {
+    let mut counts: BTreeMap<&str, SideCounts> = BTreeMap::new();
+    let add = |slot: &mut Option<(usize, usize)>, len: usize| {
+        if len == 0 {
+            return;
+        }
+        *slot = Some(match *slot {
+            Some((lo, hi)) => (lo.min(len), hi.max(len)),
+            None => (len, len),
+        });
+    };
+    for row in rows {
+        let Some((_, _, metric)) = parts(&row.bench_id) else {
+            continue;
+        };
+        let entry = counts.entry(metric).or_default();
+        add(&mut entry.base, row.base.len());
+        add(&mut entry.pr, row.pr.len());
+    }
+    let named: Vec<String> = counts
+        .into_iter()
+        .filter_map(|(metric, sides)| {
+            let short =
+                |range: Option<(usize, usize)>| range.is_some_and(|(lo, _)| lo < results.repeats);
+            if !short(sides.base) && !short(sides.pr) {
+                return None;
+            }
+            let text = match (sides.base, sides.pr) {
+                (Some(b), Some(p)) if b != p => {
+                    format!("{metric} (base {}, head {})", range_text(b), range_text(p))
+                }
+                (Some(r), _) | (None, Some(r)) => format!("{metric} {}", range_text(r)),
+                (None, None) => return None,
+            };
+            Some(text)
+        })
+        .collect();
+    if named.is_empty() {
         return String::new();
     }
-    let named: Vec<String> = fewer
-        .iter()
-        .map(|(metric, runs)| format!("{metric} {runs}"))
-        .collect();
     format!(
         "\nFewer runs a side than the {} repeats: {}. Their medians and spreads are of those runs, and one run has no spread.\n",
         results.repeats,
@@ -665,10 +742,11 @@ pub fn pages_with(
     growth: &Growth,
     failing: &FailingMetrics,
 ) -> Result<Pages> {
-    let rows = gate::compare(results, gates)?;
+    let paired = paired_for_gate(results);
+    let rows = gate::compare(&paired, gates)?;
     failing.each_judged_in(&rows)?;
     let gate_code = i32::from(rows.iter().any(|row| failing.fails_the_run(row)));
-    let gate = gate::markdown(results, &rows);
+    let gate = gate::markdown(&paired, &rows);
     let (bars, bars_code) = bars::report(results, bars);
     let turned = if differing.is_empty() {
         String::new()
@@ -693,11 +771,11 @@ pub fn pages_with(
     };
     Ok(Pages {
         summary: summary(order, &rows) + &setup + &turned,
-        numbers: numbers(results, order) + &turned,
+        numbers: numbers_of(&paired, order) + &turned,
         scaling: scaling_page,
         gate: format!(
             "{gate}{}{turned}\n{}\n",
-            fewer_runs(results, &rows),
+            fewer_runs(&paired, &rows),
             failing.sentence()
         ),
         bars,

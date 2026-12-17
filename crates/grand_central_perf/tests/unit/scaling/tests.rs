@@ -418,6 +418,24 @@ fn exact_two_percent_growth_is_within_and_one_instruction_over_fails() {
             "all-overloaded/512/valgrind_instructions_per_decision",
             &[24_567.312_025, 24_567.312_025],
         ),
+        // 125,000,000,000 -> 1,020,000,000,001 over 1,000,000 extra decisions is ratio
+        // 1.020000000001 (one instruction over exact 1.02 after 6-decimal rounding).
+        (
+            "plugins-1/64/valgrind_instructions_per_decision",
+            &[125_000.0, 125_000.0],
+        ),
+        (
+            "plugins-1/512/valgrind_instructions_per_decision",
+            &[1_020_000.0, 1_020_000.0],
+        ),
+        (
+            "plugins-4/64/valgrind_instructions_per_decision",
+            &[125_000.0, 125_000.0],
+        ),
+        (
+            "plugins-4/512/valgrind_instructions_per_decision",
+            &[1_020_000.000_001, 1_020_000.000_001],
+        ),
     ];
     let rows = Scaling::of(&results(&[], head)).judge(&growth);
     let verdict = |cell: &str| rows.iter().find(|row| row.cell == cell).unwrap().verdict;
@@ -425,4 +443,6 @@ fn exact_two_percent_growth_is_within_and_one_instruction_over_fails() {
     assert_eq!(verdict("admitted"), GrowthVerdict::Over);
     assert_eq!(verdict("pick-best"), GrowthVerdict::Within);
     assert_eq!(verdict("all-overloaded"), GrowthVerdict::Over);
+    assert_eq!(verdict("plugins-1"), GrowthVerdict::Within);
+    assert_eq!(verdict("plugins-4"), GrowthVerdict::Over);
 }

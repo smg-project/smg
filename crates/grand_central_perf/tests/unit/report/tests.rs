@@ -891,3 +891,75 @@ fn growth_only_failure_counts_in_failures_header_and_names_pool_sizes() {
         out.failures
     );
 }
+
+#[test]
+fn fewer_runs_reports_each_side_separately_when_counts_are_asymmetric() {
+    let make_row = |id: &str, base: &[f64], pr: &[f64]| Row {
+        bench_id: id.to_string(),
+        base: base.to_vec(),
+        pr: pr.to_vec(),
+        gate: None,
+        verdict: "report only".to_string(),
+    };
+    let mut two = results(&[], &[]);
+    two.repeats = 2;
+    let asym_two = fewer_runs(
+        &two,
+        &[make_row(
+            "plain/64/valgrind_instructions_per_decision",
+            &[1_000.0],
+            &[1_005.0, 1_020.0],
+        )],
+    );
+    assert!(
+        asym_two.contains(
+            "Fewer runs a side than the 2 repeats: valgrind_instructions_per_decision (base 1, head 2)."
+        ),
+        "{asym_two:?}"
+    );
+
+    let three = results(&[], &[]);
+    let asym_three = fewer_runs(
+        &three,
+        &[
+            make_row(
+                "plain/8/valgrind_instructions_per_decision",
+                &[1_000.0],
+                &[1_000.0],
+            ),
+            make_row(
+                "plain/64/valgrind_instructions_per_decision",
+                &[1_000.0],
+                &[1_005.0, 1_020.0],
+            ),
+        ],
+    );
+    assert!(
+        asym_three.contains(
+            "Fewer runs a side than the 3 repeats: valgrind_instructions_per_decision (base 1, head 1-2)."
+        ),
+        "{asym_three:?}"
+    );
+
+    let mixed_sym = fewer_runs(
+        &three,
+        &[
+            make_row(
+                "plain/8/valgrind_instructions_per_decision",
+                &[1_000.0],
+                &[1_000.0],
+            ),
+            make_row(
+                "plain/64/valgrind_instructions_per_decision",
+                &[1_000.0, 1_001.0],
+                &[1_000.0, 1_001.0],
+            ),
+        ],
+    );
+    assert!(
+        mixed_sym.contains(
+            "Fewer runs a side than the 3 repeats: valgrind_instructions_per_decision 1-2."
+        ),
+        "{mixed_sym:?}"
+    );
+}

@@ -230,8 +230,8 @@ impl GrowthRow {
     }
 }
 
-// Tolerates IEEE-754 roundoff on exact decimal bounds without masking one extra instruction.
-const BOUND_EPS: f64 = 1e-12;
+// Tolerates a few ULPs of IEEE-754 roundoff on exact decimal bounds without masking one extra instruction.
+const BOUND_EPS: f64 = 8.0 * f64::EPSILON;
 
 fn within_bound(ratio: f64, under: f64) -> bool {
     ratio <= under * (1.0 + BOUND_EPS)

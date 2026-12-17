@@ -1,5 +1,7 @@
 use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
+use gateway_perf::gate;
+
 use super::*;
 
 fn memory(anon_kb: u64, samples: u32) -> Memory {
@@ -1376,7 +1378,18 @@ fn confirm_counted_growth_recounts_head_only_and_preserves_pass_one_on_error() {
     assert!(out_err.join(CELLS_FILE).exists());
     assert!(out_err.join(RESULTS_FILE).exists());
     let (pass1, warned) = finished(&out_err, None, Some(&no_bars), None, &failing).unwrap();
-    assert_eq!((pass1.code, warned), (1, 0));
+    assert_eq!((pass1.code, warned), (1, 2));
+    let err_records: Vec<CellRecord> =
+        serde_json::from_str(&fs::read_to_string(out_err.join(CELLS_FILE)).unwrap()).unwrap();
+    let pending_warned: Vec<(String, u32, usize)> = err_records
+        .iter()
+        .filter(|r| !r.warnings.is_empty())
+        .map(|r| (r.side.clone(), r.workers, r.repeat))
+        .collect();
+    assert_eq!(
+        pending_warned,
+        [("pr".to_string(), 64, 2), ("pr".to_string(), 512, 2)]
+    );
 
     // A pass-1 warning skips confirmation even when a gate fails, and returns exit 2.
     let out_warn = dir.path().join("out-warn");
@@ -1398,4 +1411,69 @@ fn confirm_counted_growth_recounts_head_only_and_preserves_pass_one_on_error() {
     };
     let code = run_cells_with(&asked_warn, &gates, &bars, &growth, &counting_warn).unwrap();
     assert_eq!(code, 2);
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn head_only_growth_confirm_keeps_relative_instruction_gate_paired() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let growth = Growth::builtin().unwrap();
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let failing = FailingMetrics::new(vec!["valgrind_instructions_per_decision".to_string()]);
+    let out = dir.path().join("out");
+    let asked = Settings {
+        sizes: vec![64, 512],
+        repeats: 2,
+        counters: Some(Counter::Valgrind),
+        counted_repeats: Some(1),
+        confirm_counted: true,
+        counted_jobs: Some(2),
+        failing: failing.clone(),
+        ..settings(&out, base, head)
+    };
+    // Pass 1: base (1000, 1040) vs head (1005, 1040) passes instruction gates (+0.5%, 0%)
+    // and fails growth (1040/1005 = 1.0348 > 1.02). Head repeat 2 (1020, 1040) clears growth
+    // (1040/1020 = 1.0196 <= 1.02) and must not create a +1.25% instruction regression against
+    // the lone base repeat of 1000.
+    let seen = Mutex::new(Vec::new());
+    let counting = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
+        seen.lock().unwrap().push(count.name.clone());
+        let rate = match count.name.as_str() {
+            "base/plain/64/r1" => 1_000.0,
+            "pr/plain/64/r1" => 1_005.0,
+            "base/plain/512/r1" | "pr/plain/512/r1" | "pr/plain/512/r2" => 1_040.0,
+            "pr/plain/64/r2" => 1_020.0,
+            other => bail!("unexpected count {other}"),
+        };
+        Ok((executed_per_decision(count, rate), 0.01))
+    };
+    let code = run_cells_with(&asked, &gates, &bars, &growth, &counting).unwrap();
+    assert_eq!(code, 0);
+    let mut confirmed: Vec<String> = seen
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .filter(|name| name.ends_with("/r2"))
+        .collect();
+    confirmed.sort();
+    assert_eq!(confirmed, ["pr/plain/512/r2", "pr/plain/64/r2"]);
+    let gate_md = fs::read_to_string(out.join("gate.md")).unwrap();
+    assert!(
+        gate_md.contains(
+            "Fewer runs a side than the 2 repeats: valgrind_instructions_per_decision 1."
+        ),
+        "{gate_md}"
+    );
+    let (reprinted, warned) = finished(&out, None, Some(&no_bars), None, &failing).unwrap();
+    assert_eq!((reprinted.code, warned), (0, 0));
 }

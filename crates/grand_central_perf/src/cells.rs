@@ -16,7 +16,7 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use gateway_perf::{
     cells::{Results, SideResults},
-    gate::{self, Gates},
+    gate::Gates,
     hms, loadavg,
     paths::interleaved_order,
     report::thousands,
@@ -699,7 +699,7 @@ fn confirm_targets(
     plan: &Plan<'_>,
 ) -> Result<BTreeSet<(String, String, u32)>> {
     let mut targets = BTreeSet::new();
-    for row in gate::compare(results, gates)? {
+    for row in report::compare_paired(results, gates)? {
         if !failing.fails_the_run(&row) || row.verdict != "regression" {
             continue;
         }
@@ -771,6 +771,8 @@ fn pending_confirms(
     }
     pending
 }
+
+const CONFIRM_PENDING: &str = "confirmation count did not finish";
 
 fn write_raw(out: &Path, records: &[CellRecord], results: &Results) -> Result<()> {
     fs::write(
@@ -946,6 +948,11 @@ fn run_cells_with(
             let targets = confirm_targets(&results, gates, growth, &settings.failing, &plan)?;
             let pending = pending_confirms(settings, &records, &targets, counter, first + 1);
             if !pending.is_empty() {
+                // Mark pending records on disk before confirming so `report` exits 2 if confirmation fails.
+                for &(index, _) in &pending {
+                    records[index].warnings.push(CONFIRM_PENDING.to_string());
+                }
+                write_raw(out, &records, &results)?;
                 println!(
                     "confirming {} counted runs at repeat {}",
                     pending.len(),
@@ -959,6 +966,9 @@ fn run_cells_with(
                     Ok(())
                 })?;
                 for (index, executed, seconds) in more {
+                    records[index]
+                        .warnings
+                        .retain(|warning| warning != CONFIRM_PENDING);
                     records[index].take(executed, seconds);
                 }
                 beside(&mut records, &plan);
