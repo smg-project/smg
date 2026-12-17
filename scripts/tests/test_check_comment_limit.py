@@ -1,0 +1,464 @@
+"""Tests for scripts/check_comment_limit.py.
+
+Every case runs against a throwaway repository built here: a base commit, and a head commit per
+case. Nothing here touches the real repository.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+SCRIPT = SCRIPTS / "check_comment_limit.py"
+REPOSITORY = SCRIPTS.parent
+WORKFLOW = REPOSITORY / ".github" / "workflows" / "pr-test-rust.yml"
+sys.path.insert(0, str(SCRIPTS))
+
+import check_comment_limit as limit  # noqa: E402
+
+LONG_DOC = "".join(f"/// Line {i}.\n" for i in range(30)) + "pub fn long() {}\n"
+BASE = {"src/lib.rs": "pub fn one() {}\n", "src/long.rs": LONG_DOC, "README.md": "# x\n"}
+
+
+class Tree:
+    """A repository with the base files committed; ``head`` commits an edit and names it."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.git("init", "--quiet", "-b", "main")
+        self.write(BASE)
+        self.base = self.commit("the base")
+
+    def git(self, *args: str) -> str:
+        env = {
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.invalid",
+            "HOME": str(self.root),
+            "PATH": "/usr/bin:/bin",
+        }
+        done = subprocess.run(
+            ["git", *args], cwd=self.root, env=env, check=True, capture_output=True, text=True
+        )
+        return done.stdout.strip()
+
+    def write(self, files: dict[str, str | None]) -> None:
+        for path, content in files.items():
+            file = self.root / path
+            if content is None:
+                file.unlink()
+                continue
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(content)
+
+    def commit(self, subject: str) -> str:
+        self.git("add", "-A")
+        self.git("commit", "--quiet", "--allow-empty", "-m", subject)
+        return self.git("rev-parse", "HEAD")
+
+    def head(self, files: dict[str, str | None]) -> str:
+        self.git("checkout", "--quiet", self.base)
+        self.write(files)
+        return self.commit("the head")
+
+    def measure(self, files: dict[str, str | None]) -> limit.Result:
+        return limit.measure(self.root, self.base, self.head(files))
+
+
+@pytest.fixture
+def tree(tmp_path: Path) -> Tree:
+    return Tree(tmp_path)
+
+
+def functions(count: int, comments: int = 0) -> str:
+    """``count`` code lines, the first ``comments`` of them after a one-line comment."""
+    return "".join(
+        ("// a note\n" if i < comments else "") + f"fn f{i}() {{}}\n" for i in range(count)
+    )
+
+
+def notes(count: int, start: int = 0) -> str:
+    """``count`` comment lines in blocks of one, each before a code line."""
+    return "".join(f"// note {i}\nconst C{i}: u8 = 0;\n" for i in range(start, start + count))
+
+
+def block(prefix: str, count: int) -> str:
+    return "".join(f"{prefix} Line {i}.\n" for i in range(count))
+
+
+def run(tree: Tree, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+    environment = {"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1", **env}
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "-C", str(tree.root), *args],
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+
+
+# --- the amount ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("comments,over", [(20, False), (21, True)])
+def test_a_change_of_comments_alone_may_add_twenty_lines(tree, comments, over) -> None:
+    tree.write({"src/lib.rs": functions(25)})
+    tree.base = tree.commit("code")
+    result = tree.measure({"src/lib.rs": functions(25, comments)})
+    assert (result.comments_added, result.net_code) == (comments, 0)
+    assert result.over_amount is over
+    assert not result.blocks
+
+
+@pytest.mark.parametrize("comments,over", [(30, False), (31, True)])
+def test_a_hundred_code_lines_allow_ten_more(tree, comments, over) -> None:
+    result = tree.measure({"src/new.rs": notes(comments) + functions(100 - comments)})
+    assert (result.comments_added, result.net_code, result.allowance) == (comments, 100, 30)
+    assert result.over_amount is over
+
+
+def test_code_removed_allows_nothing_more(tree) -> None:
+    tree.write({"src/lib.rs": functions(100)})
+    tree.base = tree.commit("code")
+    result = tree.measure({"src/lib.rs": notes(21)})
+    assert result.net_code < 0
+    assert result.allowance == limit.COMMENT_ALLOWANCE
+    assert result.over_amount
+
+
+def test_a_change_of_comments_alone_that_removes_lines_passes(tree) -> None:
+    removed = tree.measure({"src/long.rs": "pub fn long() {}\n"})
+    assert (removed.comments_added, removed.comments_removed) == (0, 30)
+    assert not removed.over
+
+
+def test_blank_lines_and_trailing_comments_are_not_comment_lines(tree) -> None:
+    result = tree.measure({"src/new.rs": "\n\n" + "fn a() {} // trailing\n" * 3 + "\n"})
+    assert (result.comments_added, result.files[0].code_added) == (0, 3)
+
+
+def test_slashes_inside_strings_and_raw_strings_are_code(tree) -> None:
+    raw = 'const RAW: &str = r#"\n' + "// not a comment\n" * 25 + '"#;\n'
+    plain = 'const URL: &str = "https://example.invalid//path"; \n'
+    result = tree.measure({"src/new.rs": raw + plain})
+    assert result.comments_added == 0
+    assert result.files[0].code_added == 28
+    assert not result.over
+
+
+def test_block_comments_count_by_their_lines_and_nest(tree) -> None:
+    nested = "/* one\n   /* nested */\n   three\n   four\n   five\n   six */\nfn a() {}\n"
+    result = tree.measure({"src/new.rs": nested})
+    assert result.comments_added == 6
+    assert [(b.style, b.length) for b in result.blocks] == [("//", 6)]
+    header = "/*!\n" + "".join(f" * {i}\n" for i in range(23)) + " */\n"
+    assert not tree.measure({"src/new.rs": header + "fn a() {}\n"}).blocks
+
+
+# --- the length of a block -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("prefix", ["//!", "///", "//"])
+def test_a_block_may_be_as_long_as_its_cap_and_no_longer(tree, prefix) -> None:
+    cap = limit.BLOCK_CAPS[prefix]
+    at_cap = tree.measure({"src/new.rs": block(prefix, cap) + "fn a() {}\n"})
+    assert at_cap.blocks == []
+    over = tree.measure({"src/new.rs": block(prefix, cap + 1) + "fn a() {}\n"})
+    assert over.blocks == [limit.Block("src/new.rs", 1, prefix, cap + 1)]
+
+
+def test_blank_lines_do_not_end_a_block_and_another_kind_does(tree) -> None:
+    text = block("//", 3) + "\n" + block("//", 3) + block("///", 3) + "fn a() {}\n"
+    result = tree.measure({"src/new.rs": text})
+    assert [(b.line, b.style, b.length) for b in result.blocks] == [(1, "//", 6)]
+
+
+def test_a_long_block_left_alone_shortened_or_reworded_is_not_reported(tree) -> None:
+    assert tree.measure({"src/long.rs": LONG_DOC + "fn more() {}\n"}).blocks == []
+    shorter = LONG_DOC.replace("/// Line 3.\n", "").replace("/// Line 4.\n", "")
+    assert tree.measure({"src/long.rs": shorter}).blocks == []
+    reworded = LONG_DOC.replace("/// Line", "/// Row")
+    result = tree.measure({"src/long.rs": reworded})
+    assert result.blocks == []
+    assert (result.comments_added, result.comments_removed) == (30, 30)
+
+
+def test_a_long_block_made_longer_is_reported(tree) -> None:
+    longer = LONG_DOC.replace("/// Line 3.\n", "/// Line 3.\n/// And more.\n")
+    (grown,) = tree.measure({"src/long.rs": longer}).blocks
+    assert grown == limit.Block("src/long.rs", 1, "///", 31, 30)
+    assert grown.describe() == "a /// block, was 30, now 31, cap 12: do not make it longer"
+
+
+def test_a_block_that_crosses_its_cap_is_told_to_be_cut_to_it(tree) -> None:
+    tree.write({"src/lib.rs": block("///", 12) + "pub fn one() {}\n"})
+    tree.base = tree.commit("a block at its cap")
+    (crossed,) = tree.measure({"src/lib.rs": block("///", 13) + "pub fn one() {}\n"}).blocks
+    assert crossed == limit.Block("src/lib.rs", 1, "///", 13, 12)
+    assert crossed.describe() == "a /// block, 13 lines, cap 12"
+
+
+def test_fenced_doc_lines_are_tests_and_count_for_neither_rule(tree) -> None:
+    fence = "/// ```\n" + "/// let x = 1; // inside\n" * 20 + "/// ```\n"
+    text = block("///", 12) + fence + "/// ```rust\n/// x\n/// ```\npub fn a() {}\n"
+    result = tree.measure({"src/new.rs": text})
+    assert result.comments_added == 12
+    assert result.blocks == []
+    assert not result.over
+
+
+def test_safety_comments_and_the_errors_section_do_not_lengthen_a_block(tree) -> None:
+    safety = "// SAFETY: the pointer is valid\n" + block("//", 8) + "unsafe { a() };\n"
+    errors = block("///", 12) + "/// # Errors\n" + block("///", 6)
+    panics = "/// # Panics\n" + block("///", 3) + "/// # Examples\n"
+    assert tree.measure({"src/new.rs": safety + errors + "pub fn a() {}\n"}).blocks == []
+    result = tree.measure({"src/new.rs": safety + errors + panics + "pub fn a() {}\n"})
+    assert result.blocks == [limit.Block("src/new.rs", 11, "///", 13)]
+    plain = block("//", 3) + "// SAFETY: still valid\n" + block("//", 9) + "fn a() {}\n"
+    assert tree.measure({"src/new.rs": plain}).blocks == []
+
+
+# --- files ---------------------------------------------------------------------------------
+
+
+def test_a_moved_file_counts_only_what_changed_in_it(tree) -> None:
+    moved = tree.measure({"src/long.rs": None, "src/moved/long.rs": LONG_DOC})
+    assert (moved.comments_added, moved.comments_removed, moved.blocks) == (0, 0, [])
+    edited = LONG_DOC.replace("pub fn long() {}\n", "// why\npub fn long() {}\n")
+    changed = tree.measure({"src/long.rs": None, "src/moved/long.rs": edited})
+    assert [(f.path, f.comments_added) for f in changed.files] == [("src/moved/long.rs", 1)]
+
+
+def test_a_generated_file_is_left_out(tree) -> None:
+    text = "// @generated by a tool\n" + block("///", 40) + "pub fn a() {}\n"
+    result = tree.measure({"src/gen.rs": text, "src/lib.rs": notes(1)})
+    assert result.generated == ["src/gen.rs"]
+    assert (result.comments_added, result.blocks) == (1, [])
+
+
+def test_files_that_are_not_rust_are_left_out(tree) -> None:
+    assert tree.measure({"README.md": "// x\n" * 50}).files == []
+
+
+# --- the command line ----------------------------------------------------------------------
+
+
+def test_the_command_line_exits_0_within_1_over_and_0_over_under_warn(tree) -> None:
+    within = tree.head({"src/lib.rs": notes(2)})
+    done = run(tree, tree.base, within)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith("comment limit within the limits. Comment lines +2 -0 = +2")
+    over = tree.head({"src/new.rs": block("///", 13) + notes(15) + "pub fn a() {}\n"})
+    done = run(tree, tree.base, over)
+    assert done.returncode == 1
+    lines = done.stdout.splitlines()
+    assert lines[0].startswith("comment limit over: the amount, 1 block(s) over their cap.")
+    assert "allowance 20 + 10 per 100 code lines = 21." in lines[0]
+    assert lines[1:4] == [
+        "Files that add the most comment lines:",
+        "  src/new.rs: +28 -0",
+        "Blocks over their cap:",
+    ]
+    assert lines[4] == "  src/new.rs:1: a /// block, 13 lines, cap 12"
+    warned = run(tree, "--warn", tree.base, over)
+    assert warned.returncode == 0
+    assert "(a warning for now)" in warned.stdout
+    # the head defaults to HEAD, which is the last commit made
+    assert run(tree, tree.base).returncode == 1
+
+
+def test_an_unreadable_commit_exits_2_under_warn_too(tree) -> None:
+    for args in ([], ["--warn"]):
+        done = run(tree, *args, "0" * 39 + "1")
+        assert done.returncode == 2
+        assert done.stdout == ""
+        assert done.stderr.startswith("check_comment_limit: ")
+
+
+def test_a_file_the_lexer_cannot_read_exits_2(tree) -> None:
+    done = run(tree, "--warn", tree.base, tree.head({"src/lib.rs": "/* never closed\n"}))
+    assert done.returncode == 2
+    assert "src/lib.rs: an unterminated block comment" in done.stderr
+
+
+def test_under_actions_it_annotates_and_writes_the_summary(tree, tmp_path: Path) -> None:
+    over = tree.head({"src/new.rs": block("//", 6) + "fn b() {}\n" + notes(20) + "fn a() {}\n"})
+    summary = tmp_path / "summary.md"
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": str(summary)}
+    warned = run(tree, "--warn", tree.base, over, **env)
+    assert warned.returncode == 0
+    assert "::warning file=src/new.rs,line=1::A // block, 6 lines, cap 5." in warned.stdout
+    assert "::warning file=src/new.rs,line=1::This file adds 26 comment lines" in warned.stdout
+    assert "| `src/new.rs:1` | a // block, 6 lines, cap 5 |" in summary.read_text()
+    blocked = run(tree, tree.base, over, **env)
+    assert blocked.returncode == 1
+    assert "::error file=src/new.rs,line=1::" in blocked.stdout
+    within = run(tree, tree.base, tree.head({"src/lib.rs": notes(1)}), GITHUB_ACTIONS="true")
+    assert "::" not in within.stdout
+
+
+def test_at_most_ten_annotations(tree) -> None:
+    files = {f"src/f{i}.rs": block("//", 6) + "fn a() {}\n" for i in range(12)}
+    done = run(tree, "--warn", tree.base, tree.head(files), GITHUB_ACTIONS="true")
+    assert done.stdout.count("::warning ") == limit.MOST_ANNOTATIONS
+
+
+# --- the workflow step and the hook --------------------------------------------------------
+
+STEP = "Check the amount of Rust comments"
+HEAD_SHA = "c" * 40
+BASE_SHA = "b" * 40
+
+
+@pytest.fixture(scope="module")
+def job():
+    return yaml.safe_load(WORKFLOW.read_text())["jobs"]
+
+
+def step(job) -> dict:
+    (found,) = [s for s in job["pre-commit"]["steps"] if s.get("name") == STEP]
+    return found
+
+
+def test_the_step_warns_in_a_job_that_finish_holds_and_no_lane_needs(job) -> None:
+    check = step(job)
+    assert check["if"] == "github.event_name == 'pull_request'"
+    assert check["env"]["COMMENT_LIMIT"] == "warn"
+    assert "pre-commit" in job["finish"]["needs"]
+    assert all("pre-commit" not in j.get("needs", []) for n, j in job.items() if n != "finish")
+    assert job["pre-commit"]["permissions"] == {"contents": "read", "pull-requests": "read"}
+    (checkout,) = [s for s in job["pre-commit"]["steps"] if "checkout" in s.get("uses", "")]
+    assert checkout["with"]["fetch-depth"] == 2
+    for value in check["env"].values():
+        assert "title" not in value and "body" not in value and "head.ref" not in value
+
+
+def run_step(
+    tmp_path: Path, mode: str, python3: str, gh: str = "exit 99", head: str = HEAD_SHA
+) -> subprocess.CompletedProcess[str]:
+    """The step's shell in ``mode`` with git, gh and python3 replaced by stubs. The merge commit
+    the git stub prints has HEAD_SHA as its second parent, so another ``head`` leaves no base."""
+    script = step(yaml.safe_load(WORKFLOW.read_text())["jobs"])["run"]
+    bin_dir = tmp_path / "stubs"
+    bin_dir.mkdir(exist_ok=True)
+    git = f'printf "tree t\\nparent {BASE_SHA}\\nparent {HEAD_SHA}\\n\\nmerge\\n"'
+    for name, body in {"git": git, "gh": gh, "python3": python3}.items():
+        stub = bin_dir / name
+        stub.write_text(f'#!/usr/bin/env bash\necho "{name} $*" >&2\n{body}\n')
+        stub.chmod(0o755)
+    (tmp_path / "summary").write_text("")
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=REPOSITORY,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+            "GITHUB_REPOSITORY": "example/repo",
+            "COMMENT_LIMIT": mode,
+            "PR_NUMBER": "7",
+            "HEAD_SHA": head,
+        },
+    )
+
+
+UNREADABLE = 'echo "check_comment_limit: fatal: bad object" >&2\nexit 2'
+BLOCK_CASES = [
+    # (id, the checker's stub, the gh stub, the step's exit, gh is called)
+    ("within the limits", "exit 0", "exit 99", 0, False),
+    ("over, no label", "exit 1", 'echo "bug"', 1, True),
+    ("over, labelled", "exit 1", 'printf "bug\\ncomments-ok\\n"', 0, True),
+    ("over, a label like it", "exit 1", 'echo "comments-ok-not"', 1, True),
+    ("over, the label read fails", "exit 1", 'echo "comments-ok"\nexit 1', 1, True),
+    ("cannot run", UNREADABLE, 'echo "comments-ok"', 2, False),
+]
+
+
+@pytest.mark.parametrize(
+    "python3,gh,exit_code,asked",
+    [case[1:] for case in BLOCK_CASES],
+    ids=[case[0] for case in BLOCK_CASES],
+)
+def test_in_block_mode_only_the_label_lets_a_result_over_the_limits_through(
+    tmp_path, python3, gh, exit_code, asked
+) -> None:
+    done = run_step(tmp_path, "block", python3, gh)
+    assert done.returncode == exit_code, done.stdout + done.stderr
+    assert f"check_comment_limit.py {BASE_SHA} HEAD" in done.stderr
+    assert ("gh api repos/example/repo/pulls/7" in done.stderr) is asked
+    if exit_code == 0 and asked:
+        assert "comments-ok" in (tmp_path / "summary").read_text()
+
+
+def test_in_block_mode_no_base_fails(tmp_path) -> None:
+    done = run_step(tmp_path, "block", "exit 0", head="d" * 40)
+    assert done.returncode == 2
+    assert "python3 " not in done.stderr
+
+
+@pytest.mark.parametrize("python3", ["exit 0", "exit 1", UNREADABLE, "exit 127"])
+def test_in_warn_mode_the_step_passes_and_reads_no_label(tmp_path, python3) -> None:
+    done = run_step(tmp_path, "warn", python3)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"check_comment_limit.py --warn {BASE_SHA} HEAD" in done.stderr
+    assert "gh " not in done.stderr
+    warned = "::warning::the comment check could not run" in done.stdout
+    assert warned is (python3 != "exit 0")
+    if python3 == UNREADABLE:
+        assert "(exit 2): check_comment_limit: fatal: bad object" in done.stdout
+
+
+def test_in_warn_mode_no_base_passes_with_a_warning(tmp_path) -> None:
+    done = run_step(tmp_path, "warn", "exit 1", head="d" * 40)
+    assert done.returncode == 0
+    assert "python3 " not in done.stderr
+    assert done.stdout.strip() == (
+        "::warning::the comment check could not run (exit 2): no commit to compare with"
+    )
+
+
+# --- the pre-push hook ---------------------------------------------------------------------
+
+
+def test_the_pre_push_hook_runs_the_wrapper() -> None:
+    config = yaml.safe_load((REPOSITORY / ".pre-commit-config.yaml").read_text())
+    hooks = {h["id"]: h for repo in config["repos"] for h in repo["hooks"]}
+    hook = hooks["comment-limit"]
+    assert hook["stages"] == ["pre-push"]
+    assert hook["entry"] == "scripts/comment_limit_hook.sh"
+    assert hook["verbose"] is True
+
+
+def hook(tree: Tree) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(SCRIPTS / "comment_limit_hook.sh")],
+        cwd=tree.root,
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+
+
+def test_the_hook_passes_with_one_line_when_there_is_no_origin_main(tree) -> None:
+    done = hook(tree)
+    assert done.returncode == 0
+    (line,) = done.stdout.splitlines()
+    assert line.startswith("comment-limit: the check could not run: check_comment_limit: ")
+    assert done.stderr == ""
+
+
+def test_the_hook_reports_and_passes_a_push_over_the_limits(tree) -> None:
+    tree.git("update-ref", "refs/remotes/origin/main", tree.base)
+    tree.head({"src/new.rs": block("//", 30) + "fn a() {}\n"})
+    done = hook(tree)
+    assert done.returncode == 0
+    assert done.stdout.startswith(
+        "comment limit over: the amount, 1 block(s) over their cap (a warning for now)."
+    )
