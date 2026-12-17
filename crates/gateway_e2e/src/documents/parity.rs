@@ -295,7 +295,7 @@ impl Runner<'_> {
         cmd.args(flags);
         cmd.arg("--worker-urls")
             .args(self.workers.iter().map(|worker| worker.url.as_str()));
-        let mut proc = Program::spawn(label.to_owned(), cmd, self.dir)?;
+        let mut proc = Program::spawn(label.to_owned(), cmd, self.dir).await?;
         let gw_url = format!("http://{HOST}:{port}");
         if let Err(error) = self
             .wait_loads_ready(&gw_url, &self.workers, &mut proc, worker_procs, deadline)
@@ -555,7 +555,7 @@ async fn start_workers_once(
                 "--admin-port",
                 &admin_port.to_string(),
             ]);
-            procs.push(Program::spawn(format!("worker-{}", spec.name), cmd, dir)?);
+            procs.push(Program::spawn(format!("worker-{}", spec.name), cmd, dir).await?);
             workers.push(RunningWorker {
                 name: spec.name.clone(),
                 url: format!("http://{HOST}:{port}"),

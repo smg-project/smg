@@ -781,3 +781,181 @@ fn a_snapshot_of_a_large_state_is_one_brief_pass() {
         "collecting under the lock took {collected:?}; building the state took {built:?}"
     );
 }
+
+/// A snapshot's entries per rank as `(tier, lane, hash, copies)`.
+type SnapshotView = BTreeMap<Option<i32>, Vec<(i32, u32, i64, u32)>>;
+
+/// [`SnapshotView`] of `snapshot`, sorted, with its block count.
+fn snapshot_view(snapshot: Snapshot) -> (SnapshotView, u64) {
+    let ranks = snapshot
+        .ranks
+        .into_iter()
+        .map(|(rank, entries)| {
+            let mut view: Vec<_> = entries
+                .iter()
+                .map(|entry| {
+                    let block = &entry.block;
+                    (block.tier, block.lane, block.hash, entry.copies)
+                })
+                .collect();
+            view.sort_unstable();
+            (rank, view)
+        })
+        .collect();
+    (ranks, snapshot.blocks)
+}
+
+/// A snapshot copied in steps while batches keep landing (removals of
+/// slots copied and not yet copied, freed slots reused, extra copies, a
+/// whole rank cleared mid-copy, another tier) is the state at its cut, and
+/// the state keeps nothing for it once it completes.
+#[test]
+fn a_stepped_snapshot_is_the_state_at_its_cut_whatever_lands_meanwhile() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let chain: Vec<i64> = (1..=300).collect();
+    for rank in [Some(0), Some(1), Some(2)] {
+        state.apply(&batch(1, rank, vec![stored(None, &chain, device)]));
+        state.apply(&batch(2, rank, vec![stored(Some(4), &[5, 6, 7], device)]));
+    }
+    state.apply(&batch(
+        3,
+        Some(0),
+        vec![stored(None, &[900, 901], KvCacheTier::External)],
+    ));
+    let at_cut = snapshot_view(state.snapshot());
+    let mut copy = state.begin_snapshot();
+    let mut step = 0i64;
+    loop {
+        let events = match step {
+            0 => vec![removed(&(250..270).collect::<Vec<_>>(), device)],
+            1 => vec![stored(None, &(1_000..1_030).collect::<Vec<_>>(), device)],
+            2 => vec![removed(&[1, 2, 3, 5], device), stored(None, &[6], device)],
+            3 => vec![stored(None, &[902], KvCacheTier::External)],
+            _ => vec![
+                removed(&[step + 20], device),
+                stored(None, &[2_000 + step], device),
+            ],
+        };
+        state.apply(&batch(10 + step as u64, Some(0), events));
+        if step == 4 {
+            state.apply(&batch(10, Some(1), vec![cleared()]));
+            state.apply(&batch(11, Some(1), vec![stored(None, &[77], device)]));
+        }
+        if step == 6 {
+            state.apply(&batch(10, Some(2), vec![removed(&chain[100..], device)]));
+        }
+        if state.copy_snapshot(&mut copy, 37).0 {
+            break;
+        }
+        step += 1;
+    }
+    assert!(step > 10, "the copy took {step} steps");
+    assert_eq!(snapshot_view(copy.finish()), at_cut);
+    assert_eq!(state.copies_in_flight(), 0);
+    assert!(state.detached.is_empty());
+    assert_eq!(
+        state.copies(Some(1), device, 77),
+        1,
+        "rank 1 after its clear"
+    );
+    assert_eq!(state.copies(Some(0), device, 260), 0);
+}
+
+/// A stepped snapshot dropped before it completes leaves the state as
+/// if it never began: no slot kept for it, no cleared rank held for it.
+#[test]
+fn an_abandoned_stepped_snapshot_releases_what_the_state_kept_for_it() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let chain: Vec<i64> = (1..=100).collect();
+    for rank in [Some(0), Some(1)] {
+        state.apply(&batch(1, rank, vec![stored(None, &chain, device)]));
+    }
+    let mut copy = state.begin_snapshot();
+    assert!(!state.copy_snapshot(&mut copy, 10).0);
+    state.apply(&batch(2, Some(0), vec![removed(&chain[50..], device)]));
+    state.apply(&batch(2, Some(1), vec![cleared()]));
+    assert_eq!(state.copies_in_flight(), 2);
+    drop(state.abandon_snapshot(&copy));
+    assert_eq!(state.copies_in_flight(), 0);
+    assert!(state.detached.is_empty());
+    assert_eq!(state.entries(), 50);
+}
+
+/// A slot freed before the cut and reused before the copy reaches it is
+/// copied as it stood at the cut: empty, not the block stored since.
+#[test]
+fn a_slot_freed_before_the_cut_and_reused_mid_copy_is_copied_as_at_the_cut() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let chain: Vec<i64> = (1..=100).collect();
+    state.apply(&batch(1, Some(0), vec![stored(None, &chain, device)]));
+    state.apply(&batch(2, Some(0), vec![removed(&[90], device)]));
+    let at_cut = snapshot_view(state.snapshot());
+    let mut copy = state.begin_snapshot();
+    assert!(!state.copy_snapshot(&mut copy, 10).0);
+    state.apply(&batch(3, Some(0), vec![stored(None, &[1_000], device)]));
+    assert!(state.copy_snapshot(&mut copy, 1_000).0);
+    assert_eq!(snapshot_view(copy.finish()), at_cut);
+    assert_eq!(state.copies(Some(0), device, 1_000), 1);
+}
+
+/// Two stepped snapshots in flight at once (a rank restarted, so the
+/// second could not join the first) are each the state at their own cut
+/// whatever lands meanwhile, a rank cleared mid-copy included, and one
+/// abandoned beside them takes nothing of theirs.
+#[test]
+fn two_stepped_snapshots_in_flight_are_each_the_state_at_their_own_cut() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let chain: Vec<i64> = (1..=200).collect();
+    for rank in [Some(0), Some(1)] {
+        state.apply(&batch(1, rank, vec![stored(None, &chain, device)]));
+    }
+    let first_cut = snapshot_view(state.snapshot());
+    let mut first = state.begin_snapshot();
+    assert!(!state.copy_snapshot(&mut first, 30).0);
+    state.apply(&batch(
+        2,
+        Some(0),
+        vec![
+            removed(&chain[..40], device),
+            stored(None, &[1_000, 1_001], device),
+        ],
+    ));
+    state.apply(&batch(2, Some(1), vec![removed(&chain[150..], device)]));
+    let second_cut = snapshot_view(state.snapshot());
+    let mut second = state.begin_snapshot();
+    let abandoned = state.begin_snapshot();
+    let (mut first_done, mut second_done) = (false, false);
+    let mut step = 0i64;
+    while !(first_done && second_done) {
+        let rank = if step % 2 == 0 { Some(0) } else { Some(1) };
+        state.apply(&batch(
+            3 + step as u64,
+            Some(0),
+            vec![removed(&[50 + step], device)],
+        ));
+        state.apply(&batch(
+            3 + step as u64,
+            rank,
+            vec![stored(None, &[2_000 + step], device)],
+        ));
+        if step == 2 {
+            drop(state.abandon_snapshot(&abandoned));
+        }
+        if step == 3 {
+            state.apply(&batch(20, Some(1), vec![cleared()]));
+            state.apply(&batch(21, Some(1), vec![stored(None, &[77], device)]));
+        }
+        first_done = first_done || state.copy_snapshot(&mut first, 23).0;
+        second_done = second_done || state.copy_snapshot(&mut second, 31).0;
+        step += 1;
+    }
+    assert!(step > 5, "the copies took {step} steps");
+    assert_eq!(snapshot_view(first.finish()), first_cut);
+    assert_eq!(snapshot_view(second.finish()), second_cut);
+    assert_eq!(state.copies_in_flight(), 0);
+    assert!(state.detached.is_empty());
+}

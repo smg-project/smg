@@ -969,11 +969,8 @@ async fn wait_worker_ready_requires_own_listener_and_live_process() -> Result<()
         listener: format!("http:{worker_port}"),
         load: None,
     };
-    let mut live_procs = vec![bed::Program::spawn(
-        "worker-a".to_owned(),
-        Command::new(&sleeper),
-        out.path(),
-    )?];
+    let mut live_procs =
+        vec![bed::Program::spawn("worker-a".to_owned(), Command::new(&sleeper), out.path()).await?];
     let err = parity::wait_worker_ready(
         &client,
         &worker,
@@ -993,11 +990,8 @@ async fn wait_worker_ready_requires_own_listener_and_live_process() -> Result<()
         admin: format!("http://127.0.0.1:{right_admin}"),
         ..worker
     };
-    let mut dead_procs = vec![bed::Program::spawn(
-        "worker-dead".to_owned(),
-        Command::new(&dead),
-        out.path(),
-    )?];
+    let mut dead_procs =
+        vec![bed::Program::spawn("worker-dead".to_owned(), Command::new(&dead), out.path()).await?];
     timeout(Duration::from_secs(5), async {
         while bed::standing(&mut dead_procs).is_ok() {
             sleep(Duration::from_millis(10)).await;
@@ -1391,4 +1385,31 @@ fn workers_ready_accepts_single_rank_load_override() {
         parity::workers_ready(&list, &[worker]),
         "single-rank `ranks` load override must match reported rank-0 row"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_invocation_retries_while_the_gateway_file_is_open_for_writing() -> Result<()> {
+    let out = tempfile::tempdir()?;
+    let gateway = stand_in(out.path(), "smg", "echo 'bad field' >&2\nexit 1")?;
+    let writer = fs::OpenOptions::new().write(true).open(&gateway)?;
+    // On one runtime thread, this task cannot drop the writer until the busy retry yields.
+    let mut releaser = JoinSet::new();
+    releaser.spawn(async move {
+        drop(writer);
+    });
+    let case = Case::Refused {
+        target: RefusalTarget::GatewayCheck {
+            input: "input.yaml",
+            bytes: b"unknown: field".to_vec(),
+        },
+        exit: 1,
+        contains: vec!["bad field".to_owned()],
+    };
+    case.check(&resolved(gateway), &out.path().join("run"))
+        .await?;
+    releaser
+        .join_next()
+        .await
+        .context("writer releaser task missing")??;
+    Ok(())
 }
