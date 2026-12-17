@@ -1460,6 +1460,34 @@ impl PushedFile {
     }
 }
 
+/// The age exposed to readers cannot start later than the pressure
+/// reading. Ordering corrections still requires the actual poll receipt.
+#[derive(Clone, Copy)]
+struct CountTime {
+    published: Instant,
+    poll: Option<Instant>,
+}
+
+impl CountTime {
+    fn pushed(at: Instant) -> Self {
+        Self {
+            published: at,
+            poll: None,
+        }
+    }
+
+    fn polled(received: Instant, pressure: Instant) -> Self {
+        Self {
+            published: received.min(pressure),
+            poll: Some(received),
+        }
+    }
+
+    fn measured(self) -> Instant {
+        self.poll.unwrap_or(self.published)
+    }
+}
+
 /// A push can omit either fixed token count. Its age then dates back to
 /// the push or poll that supplied it, measured from this rank's sample
 /// instant regardless of when another rank reported.
@@ -1487,8 +1515,8 @@ struct RankSample {
     advertised: Option<(usize, Instant)>,
     /// The rank's last push is in no publication yet.
     unpublished: bool,
-    used: Option<Instant>,
-    total: Option<Instant>,
+    used: Option<CountTime>,
+    total: Option<CountTime>,
     verdict_excluded: bool,
     /// A retired or out-of-order push left the live reading intact.
     /// Keep unpinned capacity partial until a fresh push or poll confirms it.
@@ -1515,23 +1543,28 @@ impl RankSample {
         fields: LoadTelemetry,
         at: Instant,
     ) {
-        let Some(current) = self.pushed_sample_at else {
+        // A poll can carry pushed pressure without accepting its
+        // capacity. Count corrections follow that pressure's clock.
+        let Some(current) = self
+            .pushed_sample_at
+            .or_else(|| self.push_clear_counted.and(row.sampled_at))
+        else {
             return;
         };
         if fields.contains(LoadTelemetry::USED_TOKENS)
             && row.kept.contains(LoadTelemetry::USED_TOKENS)
-            && self.used.is_none_or(|old| old < at)
+            && self.used.is_none_or(|old| old.measured() < at)
         {
             row.num_used_tokens = fresh.num_used_tokens;
-            self.used = Some(at);
+            self.used = Some(CountTime::pushed(at));
             row.kept_used_tokens_age_ms = age_at(&mut self.used, true, current);
         }
         if fields.contains(LoadTelemetry::TOTAL_TOKENS)
             && row.kept.contains(LoadTelemetry::TOTAL_TOKENS)
-            && self.total.is_none_or(|old| old < at)
+            && self.total.is_none_or(|old| old.measured() < at)
         {
             row.max_total_num_tokens = fresh.max_total_num_tokens;
-            self.total = Some(at);
+            self.total = Some(CountTime::pushed(at));
             row.kept_total_tokens_age_ms = age_at(&mut self.total, true, current);
         }
     }
@@ -1550,14 +1583,14 @@ impl RankSample {
         let at = row.sampled_at.unwrap_or(received);
         // An age cannot encode a time later than this row. Keep the
         // same absolute time the first publication could represent.
-        let measured = (polled.max_total_num_tokens > 0).then_some(received.min(at));
-        if self.used.is_none_or(|t| t < asked) {
+        let measured = (polled.max_total_num_tokens > 0).then_some(CountTime::polled(received, at));
+        if self.used.is_none_or(|t| t.measured() < asked) {
             row.num_used_tokens = polled.num_used_tokens;
             self.used = measured;
             row.kept.insert(LoadTelemetry::USED_TOKENS);
             row.kept_used_tokens_age_ms = age_at(&mut self.used, true, at);
         }
-        if self.total.is_none_or(|t| t < asked) {
+        if self.total.is_none_or(|t| t.measured() < asked) {
             row.max_total_num_tokens = polled.max_total_num_tokens;
             self.total = measured;
             row.kept.insert(LoadTelemetry::TOTAL_TOKENS);
@@ -1604,10 +1637,13 @@ impl RankSample {
     fn polled(
         self,
         (asked, at): (Instant, Instant),
+        row: &SchedulerLoadSnapshot,
         version: Option<(u64, u64)>,
         width: RowWidth,
         clear_floor: bool,
     ) -> Self {
+        let measured = (row.max_total_num_tokens > 0 && !row.is_placeholder)
+            .then_some(CountTime::polled(at, row.sampled_at.unwrap_or(at)));
         Self {
             version,
             received: None,
@@ -1624,8 +1660,8 @@ impl RankSample {
             explicit_width: None,
             advertised: if clear_floor { None } else { self.advertised },
             unpublished: false,
-            used: Some(at),
-            total: Some(at),
+            used: measured,
+            total: measured,
             verdict_excluded: false,
             rejected: false,
             timing_floor: self.timing_floor,
@@ -1659,6 +1695,11 @@ impl RankSample {
         let total = kept.contains(LoadTelemetry::TOTAL_TOKENS);
         entry.kept_used_tokens_age_ms = age_at(&mut self.used, used, at);
         entry.kept_total_tokens_age_ms = age_at(&mut self.total, total, at);
+        if entry.is_placeholder {
+            // A cold record has no measured counters to transfer.
+            self.used = None;
+            self.total = None;
+        }
     }
 }
 
@@ -1670,12 +1711,12 @@ impl RankSample {
 /// never read younger than it is. The time is taken whole at each record
 /// and never summed, so no rounding adds up over the records between two
 /// statements. `None` where no statement is on file.
-fn age_at(stated: &mut Option<Instant>, kept: bool, at: Instant) -> Option<u32> {
+fn age_at(stated: &mut Option<CountTime>, kept: bool, at: Instant) -> Option<u32> {
     if !kept {
-        *stated = Some(at);
+        *stated = Some(CountTime::pushed(at));
         return None;
     }
-    let since = at.saturating_duration_since((*stated)?);
+    let since = at.saturating_duration_since((*stated)?.published);
     Some(u32::try_from(since.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX))
 }
 
@@ -2353,9 +2394,9 @@ impl<G: Generation> WorkerMonitor<G> {
             .map(RankSample::advertised_width)
             .max()
             .unwrap_or(0);
+        let rows = file.report.loads.len();
         let observed = file.width.coverage.observed.count_ones() as usize;
-        let excess_ids =
-            advertised > 0 && file.report.loads.len() >= advertised && observed > advertised;
+        let excess_ids = advertised > 0 && rows >= advertised && observed.max(rows) > advertised;
         // Widthless streams can grow too. Do not suppress the only poll
         // that can reconcile ranks outside the last complete listing.
         if mode == PollMode::Fallback
@@ -2363,7 +2404,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 || (file.report.dp_rank_count_unverified
                     && (excess_ids
                         || file.outside_polled_set()
-                        || file.exceeds_conflict_width(observed.max(file.report.loads.len()))
+                        || file.exceeds_conflict_width(observed.max(rows))
                         || file.invalidated_ranks(file.samples.len()) != 0)))
                 && !file.defer_confirmation(now, interval))
         {
@@ -2729,6 +2770,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut replaced_push = false;
         let mut copied_pressure = 0;
         let mut oldest_copied = received;
+        let mut refreshed = false;
         let mut excluded = false;
         // A versioned writer must not count the same pushes twice. Keep
         // the previous decision across pruning so we can detect a change.
@@ -2817,8 +2859,10 @@ impl<G: Generation> WorkerMonitor<G> {
                     let racing = sample
                         .explicit_width
                         .filter(|&(n, at)| !width.pinned && at >= asked && n != poll_target);
+                    refreshed = true;
                     let mut next = sample.polled(
                         (asked, received),
+                        polled_row,
                         version,
                         row_width(sample.width),
                         clear_floor,
@@ -2833,11 +2877,16 @@ impl<G: Generation> WorkerMonitor<G> {
                         // The pressure and the two token counts can come
                         // from different records. Check each sample against
                         // the same cutoff before copying it across a swap.
-                        let current = |date: Option<Instant>| {
-                            date.and_then(|at| at.checked_add(PUSHED_ONE_WAY_MARGIN))
-                                .is_some_and(|end| end > pressure_cutoff)
+                        let current = |date: Option<CountTime>| {
+                            date.is_some_and(|time| match time.poll {
+                                Some(receipt) => receipt > pressure_cutoff,
+                                None => time
+                                    .published
+                                    .checked_add(PUSHED_ONE_WAY_MARGIN)
+                                    .is_some_and(|end| end > pressure_cutoff),
+                            })
                         };
-                        let at = polled_row.sampled_at.unwrap_or(received).min(received);
+                        let at = polled_row.sampled_at.unwrap_or(received);
                         if current(sample.used) {
                             polled_row.num_used_tokens = row.num_used_tokens;
                             polled_row.kept.set(
@@ -2846,8 +2895,9 @@ impl<G: Generation> WorkerMonitor<G> {
                             );
                             polled_row.kept_used_tokens_age_ms = row.kept_used_tokens_age_ms;
                             next.used = sample.used;
-                        } else {
-                            next.used = Some(at);
+                        } else if next.used.is_none() || at > received {
+                            polled_row.kept.insert(LoadTelemetry::USED_TOKENS);
+                            polled_row.kept_used_tokens_age_ms = age_at(&mut next.used, true, at);
                         }
                         if current(sample.total) {
                             polled_row.max_total_num_tokens = row.max_total_num_tokens;
@@ -2857,8 +2907,9 @@ impl<G: Generation> WorkerMonitor<G> {
                             );
                             polled_row.kept_total_tokens_age_ms = row.kept_total_tokens_age_ms;
                             next.total = sample.total;
-                        } else {
-                            next.total = Some(at);
+                        } else if next.total.is_none() || at > received {
+                            polled_row.kept.insert(LoadTelemetry::TOTAL_TOKENS);
+                            polled_row.kept_total_tokens_age_ms = age_at(&mut next.total, true, at);
                         }
                     }
                     let slots = row.max_running_requests;
@@ -3014,10 +3065,9 @@ impl<G: Generation> WorkerMonitor<G> {
         // writer. A poll retiring a push that just voted changes its verdict.
         let mut retired_voter = false;
         for (row, sample) in file.report.loads.iter().zip(&mut file.samples) {
-            if sample
-                .pushed_sample_at
-                .is_some_and(|at| file.width.retired(row.dp_rank, at))
-            {
+            if sample.pushed_sample_at.is_some_and(|at| {
+                file.width.retired(row.dp_rank, at) && !anchor.retired(row.dp_rank, at)
+            }) {
                 retired_voter |= sample.counts_for_verdict(version);
                 sample.verdict_excluded = true;
             }
@@ -3053,13 +3103,10 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         // A rejected receipt can flush the file again. Preserve the
         // poll time when it replaced every push on the file.
-        if !stale && file.samples.iter().all(|s| s.pushed_sample_at.is_none()) {
-            file.report.sampled_at = file
-                .report
-                .loads
-                .iter()
-                .filter_map(|row| row.sampled_at)
-                .min();
+        if !stale && refreshed && file.samples.iter().all(|s| s.pushed_sample_at.is_none()) {
+            // Only the rows this reply refreshed date its publication.
+            // Omitted ranks keep their own per-row sample times.
+            file.report.sampled_at = Some(oldest_copied);
         }
         MergedPoll {
             stale,

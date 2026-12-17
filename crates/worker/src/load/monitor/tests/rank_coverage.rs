@@ -1880,3 +1880,137 @@ async fn rank_width_a_retired_push_cannot_hide_a_busy_survivor() {
     polled_between(&monitor, &w, (at(2000), at(2030)), busy);
     assert!(w.is_overloaded());
 }
+
+#[tokio::test]
+async fn rank_width_an_unprofiled_listing_dates_a_survivor_before_splicing() {
+    let (monitor, w) = rank_monitor("grpc://unprofiled-remap:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+    polled_at(&monitor, &w, at(500), poll_with_slots(&[(1, 1000)], 2, 4));
+    monitor.apply_pushed_load(&w, 2, &rank_push(3, 4), at(900));
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(1010));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1060)),
+        poll_with_slots(&[(0, 0), (2, 0)], 2, 4),
+    );
+    monitor.apply_pushed_load(&w, 2, &rank_push(2, 4), at(1200));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_delayed_count_must_postdate_the_poll_that_measured_it() {
+    let (monitor, w) = rank_monitor("grpc://token-order:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 8));
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), at(1080));
+    let mut poll = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    poll.loads[1].num_used_tokens = 100;
+    polled_between(&monitor, &w, (at(1000), at(1300)), poll);
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), at(1350));
+    let mut late = rank_push(2, 4).used_tokens(900);
+    late.age = Duration::from_millis(280);
+    monitor.apply_pushed_load(&w, 1, &late, at(1400));
+    monitor.flush_pushed();
+    let report = published_report(&monitor, w.url());
+    assert_eq!(report.loads[0].num_used_tokens, 100);
+    assert_eq!(report.loads[0].kept_used_tokens_age_ms, Some(270));
+}
+
+#[tokio::test]
+async fn rank_width_a_retired_id_cannot_suppress_remap_recovery() {
+    let (monitor, w) = rank_monitor("grpc://retired-recovery:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 8));
+    monitor.apply_pushed_load(&w, 1, &rank_push(1, 4), at(1100));
+    let mut old = rank_push(1, 4);
+    old.age = Duration::from_millis(500);
+    monitor.apply_pushed_load(&w, 0, &old, at(1200));
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(1300), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
+}
+
+#[tokio::test]
+async fn rank_width_a_retired_first_receipt_cannot_replace_a_busy_poll() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://first-retired:9000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 3, 4),
+    );
+    let mut one = poll_with_slots(&[(0, 1000)], 1, 4);
+    polled_at(&monitor, &w, at(1000), one.clone());
+    let mut old = rank_push(1, 4).with_requests(1, 8);
+    old.age = Duration::from_millis(1500);
+    monitor.apply_pushed_load(&w, 0, &old, at(2010));
+    one.loads[0].num_waiting_reqs = 8;
+    polled_between(&monitor, &w, (at(2000), at(2060)), one);
+    assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_copied_pressure_dates_counts_at_first_publication() {
+    let (monitor, w) = rank_monitor("grpc://dated-pressure:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 3, 4),
+    );
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1010));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1300)),
+        poll_with_slots(&[(0, 1000)], 1, 4),
+    );
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1420));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w.url()).loads[0].kept_used_tokens_age_ms,
+        Some(410)
+    );
+}
+
+#[tokio::test]
+async fn rank_width_a_replay_keeps_the_partial_poll_timestamp() {
+    let (monitor, w) = rank_monitor("grpc://partial-replay:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(100));
+    }
+    polled_at(
+        &monitor,
+        &w,
+        at(1200),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    let mut partial = poll_with_slots(&[(0, 1000)], 2, 4);
+    partial.loads[0].num_running_reqs = 1;
+    polled_at(&monitor, &w, at(2200), partial);
+    let mut old = rank_push(2, 4);
+    old.age = Duration::from_millis(2200);
+    monitor.apply_pushed_load(&w, 0, &old, at(2300));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w.url()).sampled_at,
+        Some(at(2200))
+    );
+}

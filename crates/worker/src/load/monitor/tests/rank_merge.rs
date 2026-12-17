@@ -1521,6 +1521,158 @@ async fn rank_width_pruning_an_old_omission_preserves_fresh_pressure() {
 }
 
 #[tokio::test]
+async fn rank_width_an_empty_poll_cannot_retire_a_new_members_live_vote() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    versioned_poll(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+    monitor.merge_poll(
+        &mut monitor.pushed_reports.lock(),
+        &mut [(
+            Arc::clone(&w),
+            Some(poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4)),
+        )],
+        (at(1000), at(1005)),
+        Some((1, 1)),
+        &FxHashMap::default(),
+    );
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4).with_requests(1, 8), at(1010));
+    monitor.flush_pushed();
+    assert!(w.is_overloaded());
+    versioned_poll(&monitor, &w, at(1100), poll_response(&[], 2, true));
+    for ms in [1200, 1300] {
+        monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(ms));
+    }
+    assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_a_poll_count_has_no_push_transport_margin() {
+    let (monitor, w) = rank_monitor("grpc://poll-token-clock:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(500));
+    let mut early = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    early.loads[0].num_used_tokens = 100;
+    polled_at(&monitor, &w, at(985), early);
+    monitor.apply_pushed_load(&w, 0, &rank_push(1, 4), at(1010));
+    let mut shrink = poll_with_slots(&[(0, 1000)], 1, 4);
+    shrink.loads[0].num_used_tokens = 900;
+    polled_between(&monitor, &w, (at(1000), at(1060)), shrink);
+    assert_eq!(
+        published_report(&monitor, w.url()).loads[0].num_used_tokens,
+        900
+    );
+}
+
+#[tokio::test]
+async fn rank_width_a_cold_joiner_cannot_supply_token_usage() {
+    let (monitor, w) = rank_monitor("grpc://cold-token-clock:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+    monitor.apply_pushed_load(&w, 1, &pushed(0).dp_rank_count(0).used_tokens(0), at(1005));
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), at(1010));
+    let mut full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    full.loads[1].num_used_tokens = 900;
+    polled_between(&monitor, &w, (at(1000), at(1060)), full);
+    assert_eq!(
+        published_report(&monitor, w.url()).loads[1].num_used_tokens,
+        900
+    );
+}
+
+#[tokio::test]
+async fn rank_width_a_swap_keeps_missing_and_corrected_usage_distinct() {
+    for measured in [true, false] {
+        let (monitor, w) = rank_monitor("grpc://swap-correction:9000");
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        polled_at(
+            &monitor,
+            &w,
+            t,
+            poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+        );
+        let mut first = rank_push(2, 4).total_tokens(1000);
+        if measured {
+            first = first.used_tokens(100);
+        }
+        monitor.apply_pushed_load(&w, 0, &first, at(1062));
+        monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(1068));
+        polled_between(
+            &monitor,
+            &w,
+            (at(1000), at(1060)),
+            poll_response(&[(0, 0), (2, 0)], 2, false),
+        );
+        let report = published_report(&monitor, w.url());
+        let row = &report.loads[0];
+        assert!(row.kept.contains(LoadTelemetry::USED_TOKENS));
+        assert_eq!(row.kept_used_tokens_age_ms, measured.then_some(6));
+        let mut late = rank_push(2, 16).used_tokens(900);
+        late.age = Duration::from_millis(9);
+        monitor.apply_pushed_load(&w, 0, &late, at(1075));
+        monitor.flush_pushed();
+        let report = published_report(&monitor, w.url());
+        let row = &report.loads[0];
+        assert_eq!(row.num_used_tokens, 900);
+        assert_eq!(row.kept_used_tokens_age_ms, Some(2));
+        assert_eq!(row.sampled_at, Some(at(1048)));
+        assert_ne!(row.max_running_requests, 16);
+    }
+}
+
+#[tokio::test]
+async fn rank_width_two_join_readings_inside_the_margin_still_have_an_order() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://join-order:8000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1005)),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    monitor.apply_pushed_load(&w, 1, &pushed(1).with_requests(1, 8), at(1012));
+    assert!(w.is_overloaded());
+    let mut old = pushed(0).with_requests(0, 0);
+    old.age = Duration::from_millis(2);
+    monitor.apply_pushed_load(&w, 1, &old, at(1013));
+    assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_a_late_poll_cannot_redate_counts_to_newer_pressure() {
+    let (monitor, w) = rank_monitor("grpc://late-swap:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1520));
+    let mut old = pushed(0);
+    old.age = Duration::from_millis(100);
+    monitor.apply_pushed_load(&w, 0, &old, at(1530));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1060)),
+        poll_with_slots(&[(0, 2000), (2, 2000)], 2, 4),
+    );
+    let report = published_report(&monitor, w.url());
+    let row = &report.loads[0];
+    assert_eq!(row.sampled_at, Some(at(1500)));
+    assert_eq!(row.kept_total_tokens_age_ms, Some(440));
+}
+
+#[tokio::test]
 async fn rank_width_a_legacy_reply_must_match_the_live_generation() {
     let generation = Arc::new(AtomicUsize::new(1));
     let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
