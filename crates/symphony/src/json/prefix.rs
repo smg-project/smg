@@ -1,48 +1,37 @@
-//! Whether argument bytes are still a prefix of JSON a strict reader accepts, judged as they
-//! arrive.
+//! Whether argument bytes are still a prefix of JSON a strict reader accepts, as they arrive.
 //!
 //! [`Prefix`] takes the bytes of one JSON value in pieces and says where, if anywhere, they stop
 //! being a prefix of a value a strict reader (`serde_json`, a client's JSON library, the engine's
-//! own) accepts. It stops where [`PartialJson`](super::PartialJson) stops, and earlier, at the
-//! first byte of what that parser tolerates and JSON lacks, so the promise `ToolCallArguments`
-//! makes, that the fragments so far are a prefix of JSON a strict reader accepts, holds at every
-//! byte and not only at a call's end; a test runs the judge, the parser and a strict reader over
-//! every cut of a corpus of sound and broken values. It keeps its place between pieces and reads
-//! each byte once, where the parser read the whole text again on every piece, which made a long
-//! arguments string cost the square of its length.
+//! own) accepts. It keeps its place between pieces and reads each byte once. It stops where
+//! [`PartialJson`](super::PartialJson) stops, and earlier, at the first byte of what that parser
+//! tolerates and JSON lacks, so the fragments of `ToolCallArguments` are a prefix of JSON a strict
+//! reader accepts at every byte, not only at a call's end.
 //!
-//! What it takes is what a strict reader takes, cut anywhere: a literal's prefix at the end
-//! (`nu`), a number cut anywhere (`-`, `1.`, `1e+`), a string cut anywhere, and the one thing JSON
-//! lacks that it lets through, a raw control character inside a string, which the fragment that
-//! carries it writes as its escape ([`Prefix::escaped`]), so that what a client assembles is JSON
-//! again. One place it is wider than `serde_json`: it reads a number's grammar, not its size, so a
-//! number out of the reader's range (`1e400`, an integer past `f64`'s range) passes, and a call
-//! that carries one closes whole while a client's reader may refuse the number; the templates' own
-//! readers differ there too (Python's reads it as infinity), so the judge leaves it to the client.
-//! What it refuses, at the first byte a strict reader refuses: a value left out before a
-//! comma or a close (`[,,]`, `{"a": }`), a trailing comma before a close (`[1, ]`), a bracket
-//! closed by the wrong kind (`{"a": [1}`), whitespace JSON lacks between tokens (a no-break
-//! space), a number or a word cut short before a delimiter (`1.}`, `nu}`), a container nested
-//! past the depth limit, and anything after the value; and from the first byte of what the
-//! readers hold until it is decided, which the strict reader refuses a byte or more later: a word
-//! that is no literal, from its first letter (as the parser rolls back to it), and an escape JSON
-//! lacks (`\q`), a `\u` escape with fewer than four hex digits and a surrogate escape without its
-//! other half, from the escape's backslash. The partial parser tolerates most of these, as the old
-//! crate did (it refuses the depth, the bytes after the value, the word that is no literal and
-//! the surrogate), which is right for a prefix that is still arriving and wrong at a call's close,
-//! where the fragments are handed over as the model's whole arguments and no strict reader takes
-//! them; where the judge refuses, the readers say so once, by a `Malformed { InvalidArguments }`
-//! event of no bytes, and send the bytes from there as the model wrote them, nothing twice.
+//! - It takes what a strict reader takes, cut anywhere (`nu`, `-`, `1.`, `1e+`, a string), and a
+//!   raw control character in a string, which JSON lacks: its fragment is written with the escape
+//!   ([`Prefix::escaped`]).
+//! - It reads a number's grammar, not its size: one out of range (`1e400`) passes, wider than
+//!   `serde_json`; readers differ there (Python's reads infinity).
+//! - It refuses, at the first byte a strict reader refuses: a value left out (`[,,]`, `{"a": }`),
+//!   a trailing comma (`[1, ]`), a bracket of the wrong kind (`{"a": [1}`), whitespace JSON lacks
+//!   (a no-break space), a number or word cut short before a delimiter (`1.}`, `nu}`), nesting
+//!   past the depth limit, and anything after the value.
+//! - It refuses from the first byte of what the readers hold until it is decided, a byte or more
+//!   before a strict reader: a word that is no literal, from its first letter; an escape JSON
+//!   lacks (`\q`), a `\u` escape short of four hex digits and a surrogate escape without its other
+//!   half, from the escape's backslash.
+//!
+//! The partial parser tolerates most of these: right for a prefix still arriving, wrong at a
+//! call's close. Where the judge refuses, the readers say so once, by an event of no bytes,
+//! `Malformed { InvalidArguments }`, and send the bytes from there as the model wrote them.
 
 use std::{borrow::Cow, cmp::Ordering};
 
-/// The nesting the prefix parser allows, which is [`PartialJson::DEFAULT_MAX_DEPTH`].
-///
-/// [`PartialJson::DEFAULT_MAX_DEPTH`]: crate::json::PartialJson::DEFAULT_MAX_DEPTH
+/// The nesting the prefix parser allows, which is
+/// [`PartialJson::DEFAULT_MAX_DEPTH`](crate::json::PartialJson::DEFAULT_MAX_DEPTH).
 const DEEPEST: usize = 32;
 
-/// The whitespace JSON allows between tokens and around a value: these four characters and no
-/// other, where the old crate took any Unicode whitespace.
+/// The whitespace JSON allows between tokens and around a value: these four characters only.
 pub(crate) fn json_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
@@ -62,9 +51,8 @@ pub struct Prefix {
     invalid: Option<usize>,
     /// Where the top-level value ended, once something ended it.
     ended: Option<usize>,
-    /// The raw control characters met inside strings, in order: JSON forbids them there, and an
-    /// assembler writes the fragment that carries one with its escape ([`Self::escaped`]).
-    /// Empty for all but the rare output that has one.
+    /// The raw control characters met inside strings, in order: JSON forbids them, so the fragment
+    /// that carries one is written with its escape ([`Self::escaped`]). Usually empty.
     controls: Vec<Control>,
 }
 
@@ -163,8 +151,7 @@ enum Num {
 }
 
 impl Num {
-    /// Whether the number is whole as it stands: a strict reader takes it, and would take more
-    /// digits.
+    /// Whether a strict reader takes the number as it stands (it would take more digits too).
     fn whole(self) -> bool {
         matches!(
             self,
@@ -193,9 +180,9 @@ impl Prefix {
     /// what has been fed, but anywhere at or after the start, bytes judged sound before included,
     /// since the parser rolls back to a word's first letter when the word is no literal, to the
     /// backslash of an escape it refuses (one JSON lacks, a `\u` escape short of its digits, a
-    /// surrogate without its other half), and to the value's start when a top-level string
-    /// breaks. A caller that has already passed on the sound bytes clamps the
-    /// answer to what it passed on, as the assembler does.
+    /// surrogate without its other half), and to the value's start when a top-level string breaks.
+    /// A caller that has already passed on the sound bytes clamps the answer to what it passed on,
+    /// as the assembler does.
     pub fn feed(&mut self, bytes: &str) -> Option<usize> {
         let mut offset = 0;
         while let Some(c) = bytes[offset..].chars().next() {
@@ -206,8 +193,8 @@ impl Prefix {
                 state: Str::Text, ..
             } = self.token
             {
-                // Plain text inside a string changes nothing the judge holds: pass over it in
-                // one scan, up to the next quote, backslash or control character.
+                // Plain text inside a string changes nothing the judge holds: pass over it in one
+                // scan, up to the next quote, backslash or control character.
                 let plain = bytes.as_bytes()[offset..]
                     .iter()
                     .position(|&b| matches!(b, b'"' | b'\\') || b < b' ')
@@ -259,10 +246,9 @@ impl Prefix {
         }
     }
 
-    /// Where the word under way starts, while one is: a literal being spelled (`nu`), which is a
-    /// prefix of `null` so far, and which the judge refuses from its first letter if it turns out
-    /// to be no literal; at the top, from the value's start, as the parser refuses the whole
-    /// value then.
+    /// Where the word under way starts, while one is: a literal being spelled (`nu`), which the
+    /// judge refuses from its first letter if it turns out to be no literal; at the top, the
+    /// value's start, as the parser refuses the whole value then.
     pub fn word_start(&self) -> Option<usize> {
         match self.token {
             Token::Lit { start, .. } if self.invalid.is_none() => {
@@ -272,13 +258,13 @@ impl Prefix {
         }
     }
 
-    /// Where the escape under way starts, while one is: the backslash of an escape whose letter
-    /// has not come, of a `\u` escape whose four hex digits are not all in, and of the `\u` escape
-    /// after a high surrogate until it is the low half. The judge refuses at that backslash when
-    /// the escape turns out to be one JSON lacks (`\q`), a `\u` escape short of its four hex
-    /// digits, or a surrogate without its other half, so an assembler holds from there, and no
-    /// fragment ends inside an escape; a letter JSON knows, four digits that are a character, and
-    /// a high surrogate's four digits release the hold.
+    /// Where the escape under way starts, while one is: the backslash of an escape whose letter has
+    /// not come, of a `\u` escape whose four hex digits are not all in, and of the `\u` escape
+    /// after a high surrogate until it is the low half. The judge refuses at that backslash if the
+    /// escape turns out to be one JSON lacks (`\q`), a `\u` escape short of its digits, or a
+    /// surrogate without its other half, so an assembler holds from there and no fragment ends
+    /// inside an escape. A letter JSON knows, four digits that are a character, and a high
+    /// surrogate's four digits release the hold.
     pub fn escape_start(&self) -> Option<usize> {
         if self.invalid.is_some() {
             return None;
@@ -299,16 +285,16 @@ impl Prefix {
         }
     }
 
-    /// Where the judge may still go back to, if anywhere: the earliest of the word's start
-    /// ([`Self::word_start`]) and the escape's ([`Self::escape_start`]), and the value's start
-    /// while nothing but whitespace has come at the top, since a word may yet come and have the
-    /// whole value refused, whitespace included. An assembler that passes bytes on as fragments
-    /// holds from there, since a fragment passed on cannot be taken back.
+    /// Where the judge may still go back to, if anywhere: the earliest of [`Self::word_start`],
+    /// [`Self::escape_start`], and the value's start while nothing but whitespace has come at the
+    /// top, since a word may yet come and have the whole value refused, whitespace included. An
+    /// assembler that passes bytes on as fragments holds from there, since a fragment passed on
+    /// cannot be taken back.
     ///
-    /// A top-level string is not held, though the parser refuses it whole when a surrogate
-    /// escape breaks inside it: a string-valued arguments (a stringified call object) streams
-    /// as written, and a surrogate that breaks inside one is said once at the break, after the
-    /// string's bytes before it, whole and in pieces alike.
+    /// A top-level string is not held, though the parser refuses it whole when a surrogate escape
+    /// breaks inside it: a string-valued arguments (a stringified call object) streams as written,
+    /// and a surrogate that breaks inside one is said once at the break, after the string's bytes
+    /// before it, whole and in pieces alike.
     pub fn held_from(&self) -> Option<usize> {
         let before_the_value = self.open.is_empty()
             && self.expect == Expect::Value
@@ -325,12 +311,11 @@ impl Prefix {
     }
 
     /// `fragment`, the judged bytes from offset `from` on, with every raw control character the
-    /// judge met inside a string there written as its JSON escape: `\n`, `\t`, `\r`, `\b`, `\f`
-    /// or `\u00XX`, and after a backslash the escape without its own backslash, which already
-    /// stands (`\` and a newline read as a newline, and are written `\n`). The bytes themselves,
-    /// borrowed, where it met none, which is nearly every fragment. An assembler sends the result
-    /// as the fragment's `json` and keeps the model's bytes as its `source`: what a client
-    /// assembles is then JSON a strict reader accepts, which a raw control character is not.
+    /// judge met inside a string written as its JSON escape: `\n`, `\t`, `\r`, `\b`, `\f` or
+    /// `\u00XX`; after a backslash, the escape without its own backslash, which already stands (`\`
+    /// and a newline read as a newline, and are written `\n`). Borrowed where it met none, which is
+    /// nearly every fragment. An assembler sends the result as the fragment's `json` and keeps the
+    /// model's bytes as its `source`, so what a client assembles is JSON a strict reader accepts.
     pub fn escaped<'a>(&self, from: usize, fragment: &'a str) -> Cow<'a, str> {
         let end = from + fragment.len();
         let first = self.controls.partition_point(|control| control.at < from);
@@ -370,32 +355,29 @@ impl Prefix {
         Cow::Owned(out)
     }
 
-    /// `text`, judged from its start, closed into the whole value its complete members make:
-    /// the bytes up to where they stop being a prefix (or all of them), cut back to the end of
-    /// the last member complete at every level, so that a string, a number or a word cut at the
-    /// end is left out with the key or the comma it was to follow, and the containers still open
-    /// closed. A whole value comes back as it stands, the whitespace before it included and the
-    /// whitespace after it, which the judge refuses, left off; `None` when nothing complete stands
-    /// in `text`: whitespace alone, or a scalar cut short at the top (`"ab`, `nul`, `1.`). What
-    /// comes back is one whole value a strict reader accepts (a number out of the reader's range
-    /// excepted, as at [`Self::feed`]).
+    /// `text`, judged from its start, closed into the whole value its complete members make: the
+    /// bytes up to where they stop being a prefix (or all of them), cut back to the end of the last
+    /// member complete at every level, so that a string, a number or a word cut at the end is left
+    /// out with the key or the comma it was to follow, and the containers still open closed. A
+    /// whole value comes back as it stands, the whitespace before it included and the whitespace
+    /// after it, which the judge refuses, left off; `None` when nothing complete stands in `text`:
+    /// whitespace alone, or a scalar cut short at the top (`"ab`, `nul`, `1.`). What comes back is
+    /// one whole value a strict reader accepts (a number out of the reader's range excepted, as at
+    /// [`Self::feed`]).
     ///
-    /// This is the value a client's partial JSON reader ends with from the fragments an assembler
-    /// sent: the prefix the judge accepted, complete members only. The Messages adapter reads a
-    /// call's `input` from it where the fragments are no whole JSON (the output cut, or the model
-    /// wrote something else after the prefix), so that the whole message carries what the stream
-    /// gave; a rare path, run once per such call over its arguments.
+    /// Used where the fragments are no whole JSON (the output cut, or the model wrote something
+    /// else after the prefix): a rare path, run once per such call over its arguments.
     pub fn closed(text: &str) -> Option<String> {
         let mut judge = Prefix::default();
-        // Up to where each level's content is complete members: the top first, then one entry
-        // per open container, each starting right after its opening bracket.
+        // Up to where each level's content is complete members: the top first, then one entry per
+        // open container, each starting right after its opening bracket.
         let mut done = vec![0usize];
         for (at, c) in text.char_indices() {
             let depth = judge.open.len();
             let token = judge.token;
             judge.step(at, c);
-            // A number or a word that `c` ended, or a string that `c` closed, is a complete
-            // member of the innermost container, whatever the judge then said of `c`.
+            // A number or a word that `c` ended, or a string that `c` closed, is a complete member
+            // of the innermost container, whatever the judge then said of `c`.
             let end = match (token, judge.token) {
                 (Token::Num(_) | Token::Lit { .. }, Token::None) => Some(at),
                 (Token::Str { key: false, .. }, Token::None) => Some(at + c.len_utf8()),
@@ -454,11 +436,9 @@ impl Prefix {
         }
     }
 
-    /// A character where no token is under way.
     fn between(&mut self, at: usize, c: char) {
         // Between tokens JSON allows four whitespace characters and no other: a no-break space or
-        // an ideographic space, which the partial parser skipped, is refused as a strict reader
-        // refuses it.
+        // an ideographic space, which the partial parser skipped, is refused.
         if self.expect != Expect::End && json_space(c) {
             return;
         }
@@ -489,16 +469,14 @@ impl Prefix {
                 (Some(Container::Object), '}') => self.close(Container::Object),
                 (Some(Container::Array), ']') => self.close(Container::Array),
                 // A bracket of the wrong kind, or anything else the container cannot take. The
-                // partial parser returned the container to its parent as it stood and let the
-                // parent judge the character, which made `{"a": [1}` a whole object; a strict
-                // reader refuses the character, and so does the judge.
+                // partial parser let the parent judge the character, which made `{"a": [1}` a whole
+                // object; a strict reader refuses it, and so does the judge.
                 _ => self.refuse(at),
             },
             Expect::End => self.refuse(at),
         }
     }
 
-    /// A character where a value may start.
     fn value(&mut self, at: usize, c: char) {
         match c {
             '{' => self.open(at, Container::Object),
@@ -526,8 +504,8 @@ impl Prefix {
             '1'..='9' => self.token = Token::Num(Num::Integer),
             ']' if self.expect == Expect::ValueOrClose => self.close(Container::Array),
             // No value starts here. A comma or a close where a value must stand (`[,`, `[1,]`,
-            // `{"a": }`) is a value left out: the partial parser read `null` for it and left the
-            // character to the container, and JSON has no such thing.
+            // `{"a": }`) is a value left out, which the partial parser read as `null` and JSON
+            // lacks.
             _ => self.refuse(at),
         }
     }
@@ -575,7 +553,7 @@ impl Prefix {
                     return;
                 }
                 // JSON forbids a raw control character here; the parser reads it as the string's
-                // text, as the old crate did, and the fragment that carries it is written escaped.
+                // text, and the fragment that carries it is written escaped.
                 c if c < ' ' => {
                     self.controls.push(Control { at, escaped: false });
                     Str::Text
@@ -594,9 +572,9 @@ impl Prefix {
                     self.controls.push(Control { at, escaped: true });
                     Str::Text
                 }
-                // An escape JSON lacks (`\q`): the partial parser read the character itself; a
-                // strict reader refuses it, and the judge refuses the escape from its backslash,
-                // which the readers hold ([`Self::escape_start`]).
+                // An escape JSON lacks (`\q`): the partial parser read the character itself; the
+                // judge refuses the escape from its backslash, which the readers hold
+                // ([`Self::escape_start`]).
                 _ => {
                     self.refuse(at - 1);
                     return;
@@ -614,17 +592,17 @@ impl Prefix {
                         Str::AfterHigh
                     } else if (0xDC00..0xE000).contains(&value) {
                         // A low surrogate alone is no character: refused at its backslash, which
-                        // the readers hold ([`Self::escape_start`]); the parser stopped after
-                        // its digits.
+                        // the readers hold ([`Self::escape_start`]); the parser stopped after its
+                        // digits.
                         self.string_broken(at - 2 - usize::from(digits));
                         return;
                     } else {
                         Str::Text
                     }
                 }
-                // Fewer than four hex digits (`\u12G`): the partial parser took the escape as
-                // unfinished and read this character as the string's text; a strict reader
-                // refuses it, and the judge refuses the escape from its backslash, held likewise.
+                // Fewer than four hex digits (`\u12G`): the partial parser read this character as
+                // the string's text; the judge refuses the escape from its backslash, held
+                // likewise.
                 None => {
                     self.refuse(at - 2 - usize::from(digits));
                     return;
@@ -688,8 +666,7 @@ impl Prefix {
             return;
         }
         // The word ends before this character. Whole, it is the literal; cut short (`nu}`), it is
-        // no JSON, and is refused from its first letter like a word that is no literal, which the
-        // readers hold it as until it is decided.
+        // no JSON and is refused from its first letter, like a word that is no literal.
         if len < expected.len() {
             self.refuse_word(start);
             return;
@@ -724,18 +701,17 @@ impl Prefix {
         }
     }
 
-    /// The bytes stop being a prefix at `at`.
+    /// Records where the bytes stop being a prefix; the first refusal stands.
     fn refuse(&mut self, at: usize) {
         if self.invalid.is_none() {
             self.invalid = Some(at);
         }
     }
 
-    /// A string broken at `at` (a surrogate escape without its other half: the backslash of the
-    /// escape that is not the half the other needs, or the character after a high surrogate that
-    /// is no backslash): the bytes stop being a prefix there. At the top the error is the value's
-    /// own, and nothing of the value counts; the assemblers say so where they choose it
-    /// ([`Self::held_from`]).
+    /// A string broken at `at` (the backslash of an escape that is not the half the other needs, or
+    /// the character after a high surrogate that is no backslash): the bytes stop being a prefix
+    /// there. At the top the error is the value's own, and nothing of the value counts; the
+    /// assemblers say so where they choose it ([`Self::held_from`]).
     fn string_broken(&mut self, at: usize) {
         self.refuse(if self.open.is_empty() { 0 } else { at });
     }
@@ -766,9 +742,8 @@ mod tests {
         Prefix::default().feed(text).unwrap_or(text.len())
     }
 
-    /// The corpus the judge and the partial parser agree on: sound values, the broken ones both
-    /// refuse at the same byte (or from a word's first letter), and the shapes the assembler's
-    /// tests feed.
+    /// Sound values, broken ones the judge and the partial parser refuse at the same byte (or from
+    /// a word's first letter), and the shapes the assembler's tests feed.
     const CORPUS: &[&str] = &[
         r#"{"city": "Paris", "days": [1, 2]}"#,
         r#"{"name": "test", "value": 42, "flags": [true, false, null], "ratio": -1.5e2}"#,
@@ -806,9 +781,7 @@ mod tests {
     ];
 
     /// What the partial parser tolerates and a strict reader refuses, with the byte the judge
-    /// refuses it at: the first byte the strict reader refuses, or the first letter of a word or
-    /// the backslash of an escape, which the readers hold. One of each kind, in the shapes the
-    /// fuzzer found at a call's close.
+    /// refuses it at: the reader's first refused byte, or a held word's or escape's start.
     const TOLERATED: &[(&str, usize)] = &[
         // A value left out before a comma or a close.
         (r#"{"a": }"#, 6),
@@ -910,11 +883,8 @@ mod tests {
         assert!(cuts > 700, "{cuts} cuts");
     }
 
-    /// What the partial parser tolerates and JSON lacks is refused at the first byte a strict
-    /// reader refuses, or from the first letter of a word or the backslash of an escape, which
-    /// the readers hold and which come before it: the bytes before that byte are a prefix the
-    /// strict reader takes, the whole text is not, the parser read further, and every cut of the
-    /// text gives the same byte.
+    /// Each `TOLERATED` text is refused at its byte from every cut: before the parser, no later
+    /// than a strict reader, and the bytes before it are a strict prefix.
     #[test]
     fn it_refuses_what_the_partial_parser_tolerates_where_a_strict_reader_does() {
         for &(text, at) in TOLERATED {
@@ -1049,10 +1019,8 @@ mod tests {
         }
     }
 
-    /// Plain text inside a string is passed over in one scan up to the next quote, backslash or
-    /// control character: fed whole, character by character or split anywhere, a text with
-    /// those, escapes and characters of several bytes, in keys and values, leaves the judge in
-    /// the state that stepping through every character leaves.
+    /// Passing over plain text in one scan leaves the state that stepping each character leaves,
+    /// fed whole, by character or split anywhere, with escapes and multibyte text.
     #[test]
     fn plain_text_passed_over_leaves_the_state_every_step_leaves() {
         let state = |judge: &Prefix| {
@@ -1091,10 +1059,8 @@ mod tests {
         }
     }
 
-    /// A raw control character inside a string is written as its escape, in a key or a value,
-    /// after a backslash as the escape's own letter; between tokens a newline is whitespace and
-    /// stays; a fragment with none is the bytes themselves, borrowed; and the pieces, each
-    /// written from its own offset, join to what the whole gives.
+    /// A raw control character in a string is written as its escape, in pieces as whole; a
+    /// newline between tokens stays, and a fragment with no control character is borrowed.
     #[test]
     fn a_raw_control_character_inside_a_string_is_written_as_its_escape() {
         let text = "{\"a\nb\": \"x\ty\u{12}\u{7f}\", \"c\": [1,\n2], \"d\": \"\\\n\"}";
@@ -1134,18 +1100,13 @@ mod tests {
         assert_eq!(prefix.feed(": 2}"), Some(8));
     }
 
-    /// The closure of a text: the prefix a strict reader accepts, cut back to its complete
-    /// members and closed. A string, a number or a word cut at the end leaves with the key or the
-    /// comma before it; a number or a word whole at the end stays, as does an empty container; the
-    /// bytes from the first refused byte on are not read, so arguments that stop being JSON close
-    /// where the readers stopped sending them; a whole value is itself, and nothing complete is
-    /// `None`.
+    /// The closure of a text: the prefix a strict reader accepts, cut back to its complete members
+    /// and closed. Bytes from the first refused byte on are not read; nothing complete is `None`.
     #[test]
     fn closed_is_the_prefixs_complete_members_in_their_containers() {
         for (text, expected) in [
-            // A call whose arguments stop being JSON: the whole arguments as the model wrote them
-            // close where the judge refused (the number ends before the space it refused after),
-            // as the prefix the readers sent closes.
+            // A call whose arguments stop being JSON closes where the judge refused (the number
+            // ends before the space it refused after), as the prefix the readers sent closes.
             (
                 r#"{"start_range": 0, "end_range": 2.0 * Math.PI, "frequency": 5}"#,
                 Some(r#"{"start_range": 0, "end_range": 2.0}"#),
@@ -1254,10 +1215,8 @@ mod tests {
         }
     }
 
-    /// At every cut of every text of the corpus the closure is one whole value a strict reader
-    /// takes, made of the cut's bytes and closing brackets alone, and closed again it is itself;
-    /// a text that is one whole value comes back as it stands (the whitespace after the value,
-    /// which the judge refuses, left off).
+    /// At every cut the closure is one whole value a strict reader takes, made of the cut's bytes
+    /// and closing brackets alone, and closing it again changes nothing.
     #[test]
     fn closed_at_every_cut_is_one_whole_value_made_of_the_cuts_bytes() {
         let mut cuts = 0;

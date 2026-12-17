@@ -43,6 +43,7 @@ pub(crate) use self::run_folder::RUN_MARKER;
 use self::{
     controller::Controller,
     gateway::Gateway,
+    ports::Source,
     topology::{Topology, WorkerPlace},
 };
 pub use self::{gateway::Load, worker::Worker};
@@ -171,7 +172,20 @@ impl Bed {
         dir: &Path,
         client: &Client,
     ) -> Result<Self> {
-        Self::start_with_cleanup(cell, programs, dir, client, None).await
+        Self::start_from(cell, programs, dir, client, &Source::Handed(&HANDED)).await
+    }
+
+    /// As `start`, with the bed's ports drawn from `source`: unit tests hand
+    /// it ports they have already bound.
+    #[cfg(test)]
+    async fn start_from(
+        cell: &Loaded,
+        programs: &Programs,
+        dir: &Path,
+        client: &Client,
+        source: &Source,
+    ) -> Result<Self> {
+        Self::start_with_cleanup(cell, programs, dir, client, source, None).await
     }
 
     /// Like [`Self::start`], recording any teardown reaping or pid-file removal
@@ -183,7 +197,15 @@ impl Bed {
         client: &Client,
         cleanup_errors: Arc<Mutex<Vec<String>>>,
     ) -> Result<Self> {
-        Self::start_with_cleanup(cell, programs, dir, client, Some(cleanup_errors)).await
+        Self::start_with_cleanup(
+            cell,
+            programs,
+            dir,
+            client,
+            &Source::Handed(&HANDED),
+            Some(cleanup_errors),
+        )
+        .await
     }
 
     async fn start_with_cleanup(
@@ -191,6 +213,7 @@ impl Bed {
         programs: &Programs,
         dir: &Path,
         client: &Client,
+        source: &Source,
         cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
     ) -> Result<Self> {
         ensure!(
@@ -200,11 +223,11 @@ impl Bed {
             cell.name
         );
         cell.check()?;
-        Self::start_checked_with_cleanup(cell, programs, dir, client, cleanup_errors).await
+        Self::start_checked_from(cell, programs, dir, client, source, cleanup_errors).await
     }
 
-    /// What `start` does once the cell has passed its check; unit tests call
-    /// it directly to exercise shapes `check` refuses.
+    /// As `start_checked_from`, on ports from `HANDED`; unit tests call it
+    /// directly to exercise shapes `check` refuses.
     #[cfg(test)]
     async fn start_checked(
         cell: &Loaded,
@@ -212,14 +235,17 @@ impl Bed {
         dir: &Path,
         client: &Client,
     ) -> Result<Self> {
-        Self::start_checked_with_cleanup(cell, programs, dir, client, None).await
+        Self::start_checked_from(cell, programs, dir, client, &Source::Handed(&HANDED), None).await
     }
 
-    async fn start_checked_with_cleanup(
+    /// What `start_from` does once the cell has passed its check, drawing ports
+    /// from `source`.
+    async fn start_checked_from(
         cell: &Loaded,
         programs: &Programs,
         dir: &Path,
         client: &Client,
+        source: &Source,
         cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
     ) -> Result<Self> {
         // The cell's files were read at load (see `Loaded`). A start that
@@ -239,6 +265,7 @@ impl Bed {
                 dir,
                 client,
                 deadline,
+                source,
                 cleanup_errors.clone(),
             )
             .await
@@ -261,9 +288,10 @@ impl Bed {
         dir: &Path,
         client: &Client,
         deadline: Instant,
+        source: &Source,
         cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
     ) -> Result<Self> {
-        let ports = HANDED.pick(Topology::ports(cell))?;
+        let ports = source.pick(Topology::ports(cell))?;
         let topology = Topology::of(cell, ports.numbers())?;
         let mut bed = Self::empty(programs, dir, client, ports, cleanup_errors);
         bed.start_topology(topology, cell, deadline).await?;
