@@ -18,9 +18,8 @@ use smg_worker::{
 use super::types::RouterConfig;
 
 impl RouterConfig {
-    /// Gateway-level thresholds: the `--worker-overload-*` values, which
-    /// default to [`DEFAULT_WAITING_REQUESTS`] and
-    /// [`DEFAULT_TOKEN_USAGE_CEILING`]. The overload switch in force
+    /// Gateway-level thresholds use [`DEFAULT_TOKEN_USAGE_CEILING`] by default.
+    /// Waiting requests count only when configured. The overload switch in force
     /// (`RouterConfig::overload_words_in_force`) switches both off whatever
     /// the thresholds say: `--disable-worker-overload-protection`
     /// (`worker_overload_protection: false`), or, where Grand
@@ -28,7 +27,6 @@ impl RouterConfig {
     /// `overload.enabled: false`. Per-worker `overload` blocks still apply
     /// on top.
     ///
-    /// [`DEFAULT_WAITING_REQUESTS`]: smg_worker::health::overload::DEFAULT_WAITING_REQUESTS
     /// [`DEFAULT_TOKEN_USAGE_CEILING`]: smg_worker::health::overload::DEFAULT_TOKEN_USAGE_CEILING
     pub fn worker_overload_thresholds(&self) -> OverloadThresholds {
         if !self.overload_words_in_force().protection {

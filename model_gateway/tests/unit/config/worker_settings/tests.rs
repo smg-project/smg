@@ -4,7 +4,8 @@ use openai_protocol::worker::HttpPoolConfig;
 use smg_grand_central::document::{OverloadSpec, PolicySpec};
 use smg_worker::{
     connection::http_client::WorkerHttpClientCache,
-    health::overload::{DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS},
+    health::overload::DEFAULT_TOKEN_USAGE_CEILING,
+    worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 
 use super::*;
@@ -93,18 +94,26 @@ fn gateway_config(protection: bool, waiting: Option<usize>, token: Option<f64>) 
     }
 }
 
-/// The gateway defaults enable protection on both signals.
 #[test]
-fn protection_is_on_by_default_on_both_signals() {
+fn default_overload_protection_ignores_queue_depth_and_enforces_kv_ceiling() {
     let thresholds = RouterConfig::default().worker_overload_thresholds();
     assert_eq!(
         thresholds,
         OverloadThresholds {
-            waiting_requests: Some(DEFAULT_WAITING_REQUESTS),
+            waiting_requests: None,
             token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
         }
     );
-    assert!(thresholds.is_enabled());
+    let report = |token_usage| WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            num_waiting_reqs: 10_000,
+            token_usage,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(!thresholds.is_overloaded(&report(0.79)));
+    assert!(thresholds.is_overloaded(&report(DEFAULT_TOKEN_USAGE_CEILING)));
     assert!(!RouterConfig::default().worker_overload_shed);
 }
 
