@@ -2497,7 +2497,7 @@ pub(crate) mod tests {
         // WordLevel mapping both a byte spelling and "x" to id 1 while "x" wins
         // reverse lookup: `byte_fallback_values[1]` classifies id 1 as a byte
         // while `PieceTable` sees plain "x". Exercise every character class the
-        // `has_byte_alias` scan walks (decimal digits, upper-case hex,
+        // `byte_fallback_values` probe walks (decimal digits, upper-case hex,
         // lower-case hex, and the `+` sign, which `from_str_radix` accepts in
         // the first place only).
         for (byte_spelling, ascii_strip_world) in [

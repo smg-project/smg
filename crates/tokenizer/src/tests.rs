@@ -3861,16 +3861,31 @@ fn tokens_the_load_re_adds_stream_by_their_decode_spelling() {
                 {
                     assert_eq!(stream, reference, "{case} {ids:?} skip={skip} {path}");
                 }
-                for ((path, stream), win_ref) in ["stop decoder", "DecodeStream"]
-                    .into_iter()
-                    .zip(steps_of_both_streams(&tokenizer, &ids, skip))
-                    .zip(steps_of_both_streams(&window, &ids, skip))
-                {
-                    assert_eq!(
-                        stream, win_ref,
-                        "{case} {ids:?} skip={skip} {path} vs window"
-                    );
-                }
+                // `DecodeStream` reaches the tokenizer through `decode` and
+                // `finish_decode`, which `window_only` forwards unchanged, so
+                // only the stop decoder and an eager `Sequence` are compared
+                // with the window road here.
+                let [stop, _] = steps_of_both_streams(&tokenizer, &ids, skip);
+                let [stop_window, _] = steps_of_both_streams(&window, &ids, skip);
+                assert_eq!(
+                    stop, stop_window,
+                    "{case} {ids:?} skip={skip} stop decoder vs window"
+                );
+                let eager = |tok: &Arc<dyn crate::TokenizerTrait>, direct: bool| {
+                    let mut seq = Seq::for_stop_matching(Arc::clone(tok), skip);
+                    assert_eq!(seq.has_direct_stream(), direct, "{case} skip={skip}");
+                    let mut steps: Vec<String> = ids
+                        .iter()
+                        .map(|&id| seq.append_token(id).unwrap())
+                        .collect();
+                    steps.push(seq.finish().unwrap());
+                    steps
+                };
+                assert_eq!(
+                    eager(&tokenizer, true),
+                    eager(&window, false),
+                    "{case} {ids:?} skip={skip} eager Sequence vs window"
+                );
             }
         }
         // Seeded parity holding the re-added token: plain seed `[1]` enters
