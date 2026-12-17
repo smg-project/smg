@@ -242,9 +242,10 @@ static ASKED_VARIANTS: LazyLock<RwLock<AskedVariants>> =
 /// hashed with Fx as the gateway's other address-keyed maps are.
 type AskedVariants = FxHashMap<(usize, Ask), AskedVariant>;
 
-/// How many variants are kept before the map starts over: a few hundred tables, each with up to
-/// three asks, one more for a parse route and four for a forced call, stay under it, and tables
-/// built per worker cannot grow the map without bound.
+/// How many variants are kept before the map starts over: tables come to a few hundred, each
+/// with up to three asks, one more for a parse route and four for a forced call; a gateway
+/// serving the tables of the models it runs stays under it, and tables built per worker cannot
+/// grow the map without bound.
 const ASKED_VARIANTS_KEPT: usize = 1024;
 
 /// One kept variant and the shared table it was made of, held so the address the entry is keyed

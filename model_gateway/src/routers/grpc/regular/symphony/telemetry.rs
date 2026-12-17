@@ -1,5 +1,5 @@
 //! What the reader records about an output: counters per table; one sampled line per output
-//! with a malformed run, an undeclared call or no content; and, for every outcome that is not
+//! with a malformed run, an undeclared call or nothing shown; and, for every outcome that is not
 //! clean, the `symphony.*` fields of the request's span ([`Mark`]).
 //!
 //! - Lines are written inside the request span once the output ended, so each carries the span's
