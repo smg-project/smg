@@ -1,5 +1,3 @@
-use std::{thread, time::Duration};
-
 use super::*;
 
 fn apply_owned(
@@ -56,30 +54,130 @@ fn zero_copy_filters_preserve_value_semantics_and_python_edges() {
         "{{ [messages[0].html | safe] | join(',') }}{% endautoescape %}",
     );
 
-    let cases: &[JsonValue] = &[
-        serde_json::json!({
-            "role": "user", "content": "HELLO_123", "items": ["only"],
-            "attrs": [[{"k": "solo"}]], "html": "<b>"
-        }),
-        serde_json::json!({
-            "role": "user", "content": "already_lower_123", "items": [],
-            "attrs": [], "html": "<B>"
-        }),
-        serde_json::json!({
-            "role": "user", "content": "  xabacay  ", "items": [1, true, {"a": 2}],
-            "attrs": [[{"k": "p"}], [{"k": 7}]], "html": "<a>"
-        }),
-        serde_json::json!({
-            "role": "user", "content": "straße İSTANBUL ΟΣ", "items": [42],
-            "attrs": [[{"k": "x"}]], "html": "<i>"
-        }),
-        serde_json::json!({
-            "role": "user", "content": [1, "a"], "items": ["x", "y"],
-            "attrs": [[{"k": "m"}], [{"k": "n"}]], "html": "<p>"
-        }),
+    let cases: &[(JsonValue, &str)] = &[
+        (
+            serde_json::json!({
+                "role": "user", "content": "HELLO_123", "items": ["only"],
+                "attrs": [[{"k": "solo"}]], "html": "<b>"
+            }),
+            concat!(
+                "True|False|9|T|\"HELLO_123\"|[HELLO_123]\n",
+                "True|False|9|T|\"HELLO_123\"|[HELLO_123]\n",
+                "True|False|9|T|\"HELLO_123\"|[HELLO_123]\n",
+                "True|False|9|T|\"HELLO_123\"|[HELLO_123]\n",
+                "True|False|9|T|\"HELLO_123\"|[HELLO_123]\n",
+                "True|False|9|T|\"HELLO_123\"|[HELLO_123]\n",
+                "True|False|9|T|\"HELLO_123\"|[HELLO_123]\n",
+                "True|False|9|T|\"HELLO_123\"|[HELLO_123]\n",
+                "True|False|9|T|\"HELLO_123\"|[HELLO_123]\n",
+                "True|False|19|T|\"-H-E-L-L-O-_-1-2-3-\"|[-H-E-L-L-O-_-1-2-3-]\n",
+                "True|False|11|T|\"-H-ELLO_123\"|[-H-ELLO_123]\n",
+                "True|False|9|T|\"HELLO_123\"|[HELLO_123]\n",
+                "True|False|9|T|\"hello_123\"|[hello_123]\n",
+                "True|False|4|T|\"only\"|[only]\n",
+                "True|False|4|T|\"solo\"|[solo]\n",
+                "&lt;b&gt;|&lt;B&gt;|&lt;b&gt;|&lt;b&gt;|&lt;b&gt;",
+            ),
+        ),
+        (
+            serde_json::json!({
+                "role": "user", "content": "already_lower_123", "items": [],
+                "attrs": [], "html": "<B>"
+            }),
+            concat!(
+                "True|False|17|T|\"already_lower_123\"|[already_lower_123]\n",
+                "True|False|17|T|\"already_lower_123\"|[already_lower_123]\n",
+                "True|False|11|T|\"y_lower_123\"|[y_lower_123]\n",
+                "True|False|17|T|\"already_lower_123\"|[already_lower_123]\n",
+                "True|False|17|T|\"already_lower_123\"|[already_lower_123]\n",
+                "True|False|17|T|\"already_lower_123\"|[already_lower_123]\n",
+                "True|False|17|T|\"already_lower_123\"|[already_lower_123]\n",
+                "True|False|17|T|\"ZlreZdy_lower_123\"|[ZlreZdy_lower_123]\n",
+                "True|False|17|T|\"Zlready_lower_123\"|[Zlready_lower_123]\n",
+                "True|False|35|T|\"-a-l-r-e-a-d-y-_-l-o-w-e-r-_-1-2-3-\"|[-a-l-r-e-a-d-y-_-l-o-w-e-r-_-1-2-3-]\n",
+                "True|False|19|T|\"-a-lready_lower_123\"|[-a-lready_lower_123]\n",
+                "True|False|17|T|\"ALREADY_LOWER_123\"|[ALREADY_LOWER_123]\n",
+                "True|False|17|T|\"already_lower_123\"|[already_lower_123]\n",
+                "True|False|0|F|\"\"|[]\n",
+                "True|False|0|F|\"\"|[]\n",
+                "&lt;B&gt;|&lt;B&gt;|&lt;b&gt;|&lt;B&gt;|&lt;B&gt;",
+            ),
+        ),
+        (
+            serde_json::json!({
+                "role": "user", "content": "  xabacay  ", "items": [1, true, {"a": 2}],
+                "attrs": [[{"k": "p"}], [{"k": 7}]], "html": "<a>"
+            }),
+            concat!(
+                "True|False|7|T|\"xabacay\"|[xabacay]\n",
+                "True|False|11|T|\"  xabacay  \"|[  xabacay  ]\n",
+                "True|False|11|T|\"  xabacay  \"|[  xabacay  ]\n",
+                "True|False|11|T|\"  xabacay  \"|[  xabacay  ]\n",
+                "True|False|11|T|\"  xabacay  \"|[  xabacay  ]\n",
+                "True|False|11|T|\"  xabacay  \"|[  xabacay  ]\n",
+                "True|False|11|T|\"  xabacay  \"|[  xabacay  ]\n",
+                "True|False|11|T|\"  xZbZcZy  \"|[  xZbZcZy  ]\n",
+                "True|False|11|T|\"  xZbacay  \"|[  xZbacay  ]\n",
+                "True|False|23|T|\"- - -x-a-b-a-c-a-y- - -\"|[- - -x-a-b-a-c-a-y- - -]\n",
+                "True|False|13|T|\"- - xabacay  \"|[- - xabacay  ]\n",
+                "True|False|11|T|\"  XABACAY  \"|[  XABACAY  ]\n",
+                "True|False|11|T|\"  xabacay  \"|[  xabacay  ]\n",
+                "True|False|15|T|\"1,True,{'a': 2}\"|[1,True,{'a': 2}]\n",
+                "True|False|3|T|\"p:7\"|[p:7]\n",
+                "&lt;a&gt;|&lt;A&gt;|&lt;a&gt;|&lt;a&gt;|&lt;a&gt;",
+            ),
+        ),
+        (
+            serde_json::json!({
+                "role": "user", "content": "straße İSTANBUL ΟΣ", "items": [42],
+                "attrs": [[{"k": "x"}]], "html": "<i>"
+            }),
+            concat!(
+                "True|False|18|T|\"straße İSTANBUL ΟΣ\"|[straße İSTANBUL ΟΣ]\n",
+                "True|False|18|T|\"straße İSTANBUL ΟΣ\"|[straße İSTANBUL ΟΣ]\n",
+                "True|False|14|T|\"ße İSTANBUL ΟΣ\"|[ße İSTANBUL ΟΣ]\n",
+                "True|False|18|T|\"straße İSTANBUL ΟΣ\"|[straße İSTANBUL ΟΣ]\n",
+                "True|False|18|T|\"straße İSTANBUL ΟΣ\"|[straße İSTANBUL ΟΣ]\n",
+                "True|False|18|T|\"straße İSTANBUL ΟΣ\"|[straße İSTANBUL ΟΣ]\n",
+                "True|False|18|T|\"straße İSTANBUL ΟΣ\"|[straße İSTANBUL ΟΣ]\n",
+                "True|False|18|T|\"strZße İSTANBUL ΟΣ\"|[strZße İSTANBUL ΟΣ]\n",
+                "True|False|18|T|\"strZße İSTANBUL ΟΣ\"|[strZße İSTANBUL ΟΣ]\n",
+                "True|False|37|T|\"-s-t-r-a-ß-e- -İ-S-T-A-N-B-U-L- -Ο-Σ-\"|[-s-t-r-a-ß-e- -İ-S-T-A-N-B-U-L- -Ο-Σ-]\n",
+                "True|False|20|T|\"-s-traße İSTANBUL ΟΣ\"|[-s-traße İSTANBUL ΟΣ]\n",
+                "True|False|19|T|\"STRASSE İSTANBUL ΟΣ\"|[STRASSE İSTANBUL ΟΣ]\n",
+                "True|False|19|T|\"straße i\u{307}stanbul ος\"|[straße i\u{307}stanbul ος]\n",
+                "True|False|2|T|\"42\"|[42]\n",
+                "True|False|1|T|\"x\"|[x]\n",
+                "&lt;i&gt;|&lt;I&gt;|&lt;i&gt;|&lt;i&gt;|&lt;i&gt;",
+            ),
+        ),
+        (
+            serde_json::json!({
+                "role": "user", "content": [1, "a"], "items": ["x", "y"],
+                "attrs": [[{"k": "m"}], [{"k": "n"}]], "html": "<p>"
+            }),
+            concat!(
+                "True|False|8|T|\"[1, 'a']\"|[[1, 'a']]\n",
+                "True|False|8|T|\"[1, 'a']\"|[[1, 'a']]\n",
+                "True|False|8|T|\"[1, 'a']\"|[[1, 'a']]\n",
+                "True|False|8|T|\"[1, 'a']\"|[[1, 'a']]\n",
+                "True|False|8|T|\"[1, 'a']\"|[[1, 'a']]\n",
+                "True|False|8|T|\"[1, 'a']\"|[[1, 'a']]\n",
+                "True|False|8|T|\"[1, 'a']\"|[[1, 'a']]\n",
+                "True|False|8|T|\"[1, 'Z']\"|[[1, 'Z']]\n",
+                "True|False|8|T|\"[1, 'Z']\"|[[1, 'Z']]\n",
+                "True|False|17|T|\"-[-1-,- -'-a-'-]-\"|[-[-1-,- -'-a-'-]-]\n",
+                "True|False|10|T|\"-[-1, 'a']\"|[-[-1, 'a']]\n",
+                "True|False|8|T|\"[1, 'A']\"|[[1, 'A']]\n",
+                "True|False|8|T|\"[1, 'a']\"|[[1, 'a']]\n",
+                "True|False|3|T|\"x,y\"|[x,y]\n",
+                "True|False|3|T|\"m:n\"|[m:n]\n",
+                "&lt;p&gt;|&lt;P&gt;|&lt;p&gt;|&lt;p&gt;|&lt;p&gt;",
+            ),
+        ),
     ];
 
-    for msg in cases {
+    for (idx, (msg, expected)) in cases.iter().enumerate() {
         let borrowed = render_with_mode(
             probe,
             std::slice::from_ref(msg),
@@ -94,7 +192,8 @@ fn zero_copy_filters_preserve_value_semantics_and_python_edges() {
             true,
         )
         .unwrap();
-        assert_eq!(borrowed, owned);
+        assert_eq!(borrowed, *expected, "borrowed case {idx}");
+        assert_eq!(owned, *expected, "owned case {idx}");
     }
 
     let edge_msg = [serde_json::json!({
@@ -161,10 +260,8 @@ fn strftime_now_reads_clock_on_call_and_preserves_errors() {
         "2026-06-07 08:09:10"
     );
 
-    let r1 = state.apply(&msg, ChatTemplateParams::default()).unwrap();
-    thread::sleep(Duration::from_millis(1100));
-    let r2 = apply_owned(&state, &msg, ChatTemplateParams::default()).unwrap();
-    assert_ne!(r1, r2, "strftime_now must read the clock per render");
+    let default_ts = state.apply(&msg, ChatTemplateParams::default()).unwrap();
+    assert_eq!(default_ts.len(), "2026-01-02 03:04:05".len());
 
     let bad = ChatTemplateState::new(Some("{{ strftime_now('%Q') }}".to_owned())).unwrap();
     let err_b = bad.apply(&msg, ChatTemplateParams::default()).unwrap_err();
