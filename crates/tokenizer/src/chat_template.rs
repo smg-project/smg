@@ -25,7 +25,8 @@ use minijinja::{
             BinOpKind, Call, CallArg, CallType, Expr, ForLoop, IfCond, Macro, Set, Stmt,
             UnaryOpKind,
         },
-        get_compiled_template, parse, tokenize, Instruction, Token, WhitespaceConfig,
+        get_compiled_template, make_string_output, parse, tokenize, Instruction, Token, Vm,
+        WhitespaceConfig,
     },
     syntax::SyntaxConfig,
     value::{DynObject, Enumerator, Kwargs, Object, ObjectExt, ObjectRepr, ValueKind},
@@ -3181,16 +3182,65 @@ fn python_string_filter(value: Value) -> Value {
     }
 }
 
+fn is_plain_string(value: &Value) -> bool {
+    value.kind() == ValueKind::String && !value.is_safe()
+}
+
+fn trim_with_chars<'a>(text: &'a str, chars: &str) -> &'a str {
+    if chars.is_empty() {
+        return text;
+    }
+    let mut stack = ['\0'; 16];
+    let mut count = 0usize;
+    for ch in chars.chars() {
+        if count == stack.len() {
+            let owned: Vec<char> = chars.chars().collect();
+            return text.trim_matches(&owned[..]);
+        }
+        stack[count] = ch;
+        count += 1;
+    }
+    text.trim_matches(&stack[..count])
+}
+
 /// Jinja2's `trim` filter, `str(value).strip(chars)`: the same `str` as the
 /// `string` filter, then minijinja's trim.
-fn python_trim_filter(value: Value, chars: Option<Cow<'_, str>>) -> String {
+fn python_trim_filter(value: Value, chars: Option<Cow<'_, str>>) -> Value {
+    if is_plain_string(&value) {
+        let text = value.as_str().unwrap_or_default();
+        let trimmed = match chars.as_deref() {
+            Some(chars) => trim_with_chars(text, chars),
+            None => text.trim(),
+        };
+        return if trimmed.len() == text.len() {
+            value
+        } else {
+            Value::from(trimmed)
+        };
+    }
     let text = python_str(&value);
-    match chars {
-        Some(chars) => {
-            let chars: Vec<char> = chars.chars().collect();
-            text.trim_matches(&chars[..]).to_string()
+    let trimmed = match chars.as_deref() {
+        Some(chars) => trim_with_chars(&text, chars),
+        None => text.trim(),
+    };
+    Value::from(trimmed)
+}
+
+fn resolve_join_attr(
+    item: Value,
+    attribute: Option<&str>,
+) -> std::result::Result<Value, MinijinjaError> {
+    match attribute {
+        // Dotted attribute path: numeric segment indexes, otherwise gets attribute.
+        Some(attribute) => {
+            attribute
+                .split('.')
+                .try_fold(item, |value, segment| match segment.parse::<usize>() {
+                    Ok(index) => value.get_item(&Value::from(index)),
+                    Err(_) => value.get_attr(segment),
+                })
         }
-        None => text.trim().to_string(),
+        None => Ok(item),
     }
 }
 
@@ -3201,7 +3251,7 @@ fn python_join_filter(
     value: Value,
     joiner: Option<Cow<'_, str>>,
     kwargs: Kwargs,
-) -> std::result::Result<String, MinijinjaError> {
+) -> std::result::Result<Value, MinijinjaError> {
     // As in `tojson_filter`: no keyword, no recorded read.
     let attribute: Option<Cow<'_, str>> = if passed_no_keyword(&kwargs) {
         None
@@ -3210,27 +3260,33 @@ fn python_join_filter(
         kwargs.assert_all_used()?;
         attribute
     };
+    let attr = attribute.as_deref();
     let joiner = joiner.as_deref().unwrap_or_default();
-    let mut text = String::new();
-    for (index, item) in value.try_iter()?.enumerate() {
-        if index > 0 {
-            text.push_str(joiner);
-        }
-        let item =
-            match &attribute {
-                // Jinja2's attribute getter: a dotted path, each segment an index
-                // when it is a number and an attribute otherwise.
-                Some(attribute) => attribute.split('.').try_fold(item, |value, segment| {
-                    match segment.parse::<usize>() {
-                        Ok(index) => value.get_item(&Value::from(index)),
-                        Err(_) => value.get_attr(segment),
-                    }
-                })?,
-                None => item,
-            };
+    let mut iter = value.try_iter()?;
+    let Some(first) = iter.next() else {
+        return Ok(Value::from(""));
+    };
+    let first = resolve_join_attr(first, attr)?;
+    let Some(second) = iter.next() else {
+        return if is_plain_string(&first) {
+            Ok(first)
+        } else {
+            Ok(Value::from(python_str(&first).into_owned()))
+        };
+    };
+    let second = resolve_join_attr(second, attr)?;
+    let first_str = python_str(&first);
+    let second_str = python_str(&second);
+    let mut text = String::with_capacity(first_str.len() + joiner.len() + second_str.len());
+    text.push_str(&first_str);
+    text.push_str(joiner);
+    text.push_str(&second_str);
+    for item in iter {
+        text.push_str(joiner);
+        let item = resolve_join_attr(item, attr)?;
         text.push_str(&python_str(&item));
     }
-    Ok(text)
+    Ok(Value::from(text))
 }
 
 /// Jinja2's `replace` filter, `str(value).replace(old, new, count)`: a
@@ -3240,22 +3296,53 @@ fn python_replace_filter(
     old: Cow<'_, str>,
     new: Cow<'_, str>,
     count: Option<i64>,
-) -> String {
+) -> Value {
+    let limit = count.and_then(|count| usize::try_from(count).ok());
+    if is_plain_string(&value) {
+        let text = value.as_str().unwrap_or_default();
+        if limit == Some(0) || old == new || (!old.is_empty() && !text.contains(&*old)) {
+            return value;
+        }
+        return match limit {
+            Some(count) => Value::from(text.replacen(&*old, &new, count)),
+            None => Value::from(text.replace(&*old, &new)),
+        };
+    }
     let text = python_str(&value);
-    match count.and_then(|count| usize::try_from(count).ok()) {
-        Some(count) => text.replacen(&*old, &new, count),
-        None => text.replace(&*old, &new),
+    match limit {
+        Some(count) => Value::from(text.replacen(&*old, &new, count)),
+        None => Value::from(text.replace(&*old, &new)),
     }
 }
 
 /// Jinja2's `upper` filter, `str(value).upper()`.
-fn python_upper_filter(value: Value) -> String {
-    python_str(&value).to_uppercase()
+fn python_upper_filter(value: Value) -> Value {
+    if is_plain_string(&value) {
+        let text = value.as_str().unwrap_or_default();
+        if text
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_lowercase())
+        {
+            return value;
+        }
+        return Value::from(text.to_uppercase());
+    }
+    Value::from(python_str(&value).to_uppercase())
 }
 
 /// Jinja2's `lower` filter, `str(value).lower()`.
-fn python_lower_filter(value: Value) -> String {
-    python_str(&value).to_lowercase()
+fn python_lower_filter(value: Value) -> Value {
+    if is_plain_string(&value) {
+        let text = value.as_str().unwrap_or_default();
+        if text
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+        {
+            return value;
+        }
+        return Value::from(text.to_lowercase());
+    }
+    Value::from(python_str(&value).to_lowercase())
 }
 
 /// Jinja2's `capitalize` filter, `str(value).capitalize()`: the first
@@ -4036,13 +4123,36 @@ fn render_chat_template(
     }
     match messages {
         Cow::Borrowed(messages) => render_messages(env, messages.iter(), params, output_len),
-        Cow::Owned(messages) => render_values(
-            env,
-            messages.into_iter().map(OwnedMessage::value).collect(),
-            params,
-            output_len,
-        ),
+        Cow::Owned(messages) => {
+            let input_bytes = estimate_messages_bytes(&messages);
+            render_values_sized(
+                env,
+                messages.into_iter().map(OwnedMessage::value).collect(),
+                params,
+                output_len,
+                input_bytes,
+            )
+        }
     }
+}
+
+fn estimate_json_text_bytes(value: &JsonValue) -> usize {
+    match value {
+        JsonValue::String(s) => s.len(),
+        JsonValue::Array(items) => items.iter().fold(0usize, |acc, v| {
+            acc.saturating_add(estimate_json_text_bytes(v))
+        }),
+        JsonValue::Object(map) => map.values().fold(0usize, |acc, v| {
+            acc.saturating_add(estimate_json_text_bytes(v))
+        }),
+        _ => 0,
+    }
+}
+
+fn estimate_messages_bytes(messages: &[JsonValue]) -> usize {
+    messages.iter().fold(0usize, |acc, m| {
+        acc.saturating_add(estimate_json_text_bytes(m))
+    })
 }
 
 /// Render `messages` through the template with the generation prompt the
@@ -4053,13 +4163,92 @@ fn render_messages<'a>(
     params: ChatTemplateParams,
     output_len: &RenderedLength,
 ) -> Result<(String, bool)> {
-    // Convert messages to minijinja::Value (messages already processed by router)
-    render_values(
-        env,
-        messages.map(Value::from_serialize).collect(),
-        params,
-        output_len,
-    )
+    let mut input_bytes = 0usize;
+    let mut values = Vec::with_capacity(messages.size_hint().0);
+    for m in messages {
+        input_bytes = input_bytes.saturating_add(estimate_json_text_bytes(m));
+        values.push(json_to_value(m));
+    }
+    render_values_sized(env, values, params, output_len, input_bytes)
+}
+
+/// Maximum key count stored inline in [`OwnedMap`] before falling back to a hashed map.
+const OWNED_MAP_LINEAR_MAX: usize = 16;
+
+/// Compact JSON object preserving insertion order without hashing.
+struct OwnedMap(Box<[(Value, Value)]>);
+
+impl OwnedMap {
+    fn from_map(map: &serde_json::Map<String, JsonValue>) -> Value {
+        if map.len() > OWNED_MAP_LINEAR_MAX {
+            return Value::from_serialize(map);
+        }
+        let mut entries = Vec::with_capacity(map.len());
+        for (k, v) in map {
+            entries.push((Value::from(k.as_str()), json_to_value(v)));
+        }
+        Value::from_object(Self(entries.into_boxed_slice()))
+    }
+}
+
+impl std::fmt::Debug for OwnedMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (k, v) in &self.0 {
+            map.entry(k, v);
+        }
+        map.finish()
+    }
+}
+
+impl Object for OwnedMap {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Map
+    }
+
+    fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<Value> {
+        self.0
+            .iter()
+            .find_map(|(k, v)| (k.as_str() == Some(key)).then(|| v.clone()))
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        self.get_value_by_str(key.as_str()?)
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        self.mapped_rev_key_value_enumerator(|this| {
+            Box::new(this.0.iter().map(|(k, v)| (k.clone(), v.clone())))
+        })
+    }
+
+    fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
+        Some(self.0.len())
+    }
+}
+
+#[inline]
+fn json_number_to_value(n: &serde_json::Number) -> Value {
+    if let Some(u) = n.as_u64() {
+        Value::from(u)
+    } else if let Some(i) = n.as_i64() {
+        Value::from(i)
+    } else {
+        Value::from(n.as_f64().unwrap_or(0.0))
+    }
+}
+
+fn json_to_value(json: &JsonValue) -> Value {
+    match json {
+        JsonValue::Null => Value::from(()),
+        JsonValue::Bool(b) => Value::from(*b),
+        JsonValue::Number(n) => json_number_to_value(n),
+        JsonValue::String(text) => Value::from(text.as_str()),
+        JsonValue::Array(items) => {
+            Value::from_object(items.iter().map(json_to_value).collect::<Vec<Value>>())
+        }
+        JsonValue::Object(map) => OwnedMap::from_map(map),
+    }
 }
 
 /// One chat message handed to the template as a map that owns its JSON and
@@ -4081,19 +4270,12 @@ impl OwnedMessage {
                     .collect();
                 Value::from_object(Self { fields, values })
             }
-            other => Value::from_serialize(&other),
+            other => json_to_value(&other),
         }
     }
 
-    /// The value of an entry at its first read, the value
-    /// `Value::from_serialize` makes: a string is built by the call the
-    /// serializer's string step makes, without the thread-local guard and
-    /// the dispatch of the serializer around it.
     fn convert(json: &JsonValue) -> Value {
-        match json {
-            JsonValue::String(text) => Value::from(text.as_str()),
-            other => Value::from_serialize(other),
-        }
+        json_to_value(json)
     }
 
     fn field(&self, key: &str) -> Option<Value> {
@@ -4155,25 +4337,26 @@ impl Object for OwnedMessage {
 }
 
 /// [`render_messages`] over messages already converted.
+#[cfg(test)]
 fn render_values(
     env: &Environment<'_>,
     minijinja_messages: Vec<Value>,
     params: ChatTemplateParams,
     output_len: &RenderedLength,
 ) -> Result<(String, bool)> {
+    render_values_sized(env, minijinja_messages, params, output_len, 0)
+}
+
+fn render_values_sized(
+    env: &Environment<'_>,
+    minijinja_messages: Vec<Value>,
+    params: ChatTemplateParams,
+    output_len: &RenderedLength,
+    input_bytes: usize,
+) -> Result<(String, bool)> {
     let tmpl = env
         .get_template("chat")
         .map_err(|e| TemplateFailure(format!("Failed to get template: {e}")))?;
-
-    // transformers adds `strftime_now` to the template environment; here it is
-    // a callable of the render context, bound to the render's instant. The
-    // instant is read when the template first writes it: a template that never
-    // calls `strftime_now` costs its render no wall-clock read, and one that
-    // calls it twice writes one instant.
-    let instant = params.now.map_or_else(OnceLock::new, OnceLock::from);
-    let strftime_now = Value::from_function(move |format: String| {
-        strftime(instant.get_or_init(render_instant), &format)
-    });
 
     // transformers renders with `tools=None` and `documents=None` when the
     // request carries none: the names are defined and hold none. A template
@@ -4210,7 +4393,8 @@ fn render_values(
     let ctx = Value::from_object(RenderContext {
         messages: Value::from_object(minijinja_messages),
         add_generation_prompt: Value::from(params.add_generation_prompt),
-        strftime_now,
+        now: params.now,
+        strftime_now: OnceLock::new(),
         tools: tools_value,
         documents: documents_value,
         bos_token: bos_value,
@@ -4220,33 +4404,33 @@ fn render_values(
         kwargs: params.template_kwargs.map(Value::from_serialize),
     });
 
-    // Render into a buffer sized by the last render through this template:
-    // the text grows past no capacity on the way.
-    let mut rendered = Vec::with_capacity(output_len.hint());
-    tmpl.render_captured_to(&ctx, &mut rendered).map_err(|e| {
-        let message = format!("Failed to render template: {e}");
-        // The template's own refusal keeps its type, at any depth of the
-        // error's sources (a macro or an include wraps it), and so does a
-        // failure that is the template's own whatever the caller handed it.
-        // Any other stays the plain failure it was.
-        let raised = iter::successors(std::error::Error::source(&e), |cause| cause.source())
-            .any(|cause| cause.is::<RaisedByTemplate>());
-        if raised {
-            anyhow::Error::new(TemplateRefusal(message))
-        } else if is_the_templates_own(&e, &tmpl) {
-            anyhow::Error::new(TemplateFailure(message))
-        } else {
-            anyhow!(message)
-        }
-    })?;
-    // The engine writes its output a `str` at a time (the template's text,
-    // and each value formatted to text), so no caller's value makes the
-    // whole anything but UTF-8: a failure here is the render's own.
-    let mut rendered = String::from_utf8(rendered).map_err(|e| {
-        TemplateFailure(format!(
-            "Failed to render template: the output is not UTF-8: {e}"
-        ))
-    })?;
+    let hint = rendered_buffer_hint(output_len.hint(), input_bytes);
+    let compiled = get_compiled_template(&tmpl);
+    let mut rendered = String::with_capacity(hint);
+    Vm::new(env)
+        .eval(
+            &compiled.instructions,
+            ctx,
+            &compiled.blocks,
+            &mut make_string_output(&mut rendered),
+            compiled.initial_auto_escape,
+        )
+        .map_err(|e| {
+            let message = format!("Failed to render template: {e}");
+            // The template's own refusal keeps its type, at any depth of the
+            // error's sources (a macro or an include wraps it), and so does a
+            // failure that is the template's own whatever the caller handed it.
+            // Any other stays the plain failure it was.
+            let raised = iter::successors(std::error::Error::source(&e), |cause| cause.source())
+                .any(|cause| cause.is::<RaisedByTemplate>());
+            if raised {
+                anyhow::Error::new(TemplateRefusal(message))
+            } else if is_the_templates_own(&e, &tmpl) {
+                anyhow::Error::new(TemplateFailure(message))
+            } else {
+                anyhow!(message)
+            }
+        })?;
     output_len.record(rendered.len());
     // The text travels with the request: a render much shorter than the hint
     // gives the slack back, or a short prompt after a long one would carry the
@@ -4261,7 +4445,7 @@ fn render_values(
 /// The names a template reads, as the render's root context: the nine the
 /// render sets, read first, then the caller's `template_kwargs` for a name
 /// the render leaves undefined (an unset special token) or does not set, as
-/// the merge of the two context maps read them (the render's map first, so a
+/// the merge of two context maps read them (the render's map first, so a
 /// kwarg never replaces the request's own fields). One object per render
 /// instead of a map of pairs grown and hashed per render; a lookup is a match
 /// on the name.
@@ -4269,7 +4453,10 @@ fn render_values(
 struct RenderContext {
     messages: Value,
     add_generation_prompt: Value,
-    strftime_now: Value,
+    /// Optional fixed clock for `strftime_now`; `None` reads the wall clock on call.
+    now: Option<DateTime<FixedOffset>>,
+    /// Built only when the template reads `strftime_now`.
+    strftime_now: OnceLock<Value>,
     tools: Value,
     documents: Value,
     bos_token: Value,
@@ -4298,7 +4485,12 @@ impl RenderContext {
         Some(match name {
             "messages" => &self.messages,
             "add_generation_prompt" => &self.add_generation_prompt,
-            "strftime_now" => &self.strftime_now,
+            "strftime_now" => self.strftime_now.get_or_init(|| {
+                let instant = self.now.map_or_else(OnceLock::new, OnceLock::from);
+                Value::from_function(move |format: String| {
+                    strftime(instant.get_or_init(render_instant), &format)
+                })
+            }),
             "tools" => &self.tools,
             "documents" => &self.documents,
             "bos_token" => &self.bos_token,
@@ -4360,9 +4552,25 @@ pub(crate) struct RenderedLength(AtomicUsize);
 /// The most a render pre-allocates from the hint, whatever the last length.
 const RENDERED_LENGTH_CAP: usize = 64 * 1024;
 
+/// Extra framing slack added when raw input bytes exceed `RENDERED_LENGTH_CAP`.
+const LARGE_INPUT_SLACK: usize = 4 * 1024;
+
+/// Upper bound on input-driven initial output capacity.
+const RENDERED_INPUT_CAP: usize = 4 * 1024 * 1024;
+
 /// The capacity a rendered text keeps beyond twice its length; more than that
 /// is given back before the text leaves the render.
 const RENDERED_SLACK: usize = 4 * 1024;
+
+fn rendered_buffer_hint(recorded_hint: usize, input_bytes: usize) -> usize {
+    if input_bytes > RENDERED_LENGTH_CAP {
+        input_bytes
+            .saturating_add(LARGE_INPUT_SLACK)
+            .min(RENDERED_INPUT_CAP)
+    } else {
+        recorded_hint.max(input_bytes)
+    }
+}
 
 impl RenderedLength {
     /// The capacity the next render starts from.
