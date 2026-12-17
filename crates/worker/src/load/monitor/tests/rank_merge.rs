@@ -1848,6 +1848,11 @@ async fn rank_width_a_missing_zmq_sample_is_not_a_pinned_retraction() {
                 BasicWorkerBuilder::new("tcp://localhost:31004")
                     .connection_mode(ConnectionMode::Zmq)
                     .dp_config(rank, 2)
+                    .engine_connection(ScriptedAnswers::answering_loads(poll_response(
+                        &[],
+                        2,
+                        true,
+                    )))
                     .overload_defaults(OverloadThresholds {
                         waiting_requests: Some(8),
                         token_usage: None,
@@ -1860,9 +1865,14 @@ async fn rank_width_a_missing_zmq_sample_is_not_a_pinned_retraction() {
         })
         .collect();
     let t = Instant::now();
-    let mut reports = Vec::new();
-    WorkerMonitor::scope_to_members(&mut reports, &members, poll_response(&[], 2, true));
-    for (w, poll) in members.iter().zip(reports) {
+    let answers = WorkerMonitor::fetch_engine_loads(
+        members,
+        ConnectionMode::Zmq,
+        &DashMap::new(),
+        &PollCounts::default(),
+    )
+    .await;
+    for (w, poll) in answers {
         let poll = poll.unwrap();
         assert!(poll.loads.is_empty());
         assert_eq!(poll.dp_rank_count, 1);
@@ -1870,15 +1880,31 @@ async fn rank_width_a_missing_zmq_sample_is_not_a_pinned_retraction() {
         let mut busy = rank_push(2, 4).with_requests(1, 8);
         busy.age = Duration::from_millis(1);
         monitor.apply_pushed_load(
-            w,
+            &w,
             w.dp_rank().unwrap() as i32,
             &busy,
             t + Duration::from_micros(300),
         );
         assert!(w.is_overloaded());
-        polled_between(&monitor, w, (t, t + Duration::from_millis(2)), poll);
+        polled_between(&monitor, &w, (t, t + Duration::from_millis(2)), poll);
         assert!(w.is_overloaded());
     }
+}
+
+#[test]
+fn rank_width_a_zmq_rank_outside_the_reconnected_group_is_retracted() {
+    let w: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("tcp://localhost:31007")
+            .connection_mode(ConnectionMode::Zmq)
+            .dp_config(2, 3)
+            .build(),
+    );
+    // This connection now names only ranks zero and one.
+    let mut reports = Vec::new();
+    WorkerMonitor::scope_to_members(&mut reports, &[w], poll_response(&[(0, 0)], 2, true));
+    let report = reports.pop().flatten().unwrap();
+    assert!(report.loads.is_empty());
+    assert_eq!(report.dp_rank_count, 0);
 }
 
 #[tokio::test]
