@@ -2136,3 +2136,51 @@ async fn rank_width_an_empty_partial_listing_still_needs_confirmation() {
         PollMode::Fallback
     );
 }
+
+#[tokio::test]
+async fn rank_width_widthless_pushes_alone_cannot_expand_a_fallback() {
+    let (monitor, w) = rank_monitor("grpc://unconfirmed-peer:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, at(1000), poll_with_slots(&[(0, 1000)], 1, 4));
+    let mut row = pushed(1);
+    row.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &row, at(1995));
+    row.snapshot.max_running_requests = 16;
+    row.age = Duration::from_millis(1100);
+    monitor.apply_pushed_load(&w, 1, &row, at(1995));
+    polled_between(
+        &monitor,
+        &w,
+        (at(2000), at(2010)),
+        poll_response(&[(0, 0)], 1, true),
+    );
+    assert_eq!(w.max_running_requests(), Some(4));
+}
+
+#[tokio::test]
+async fn rank_width_a_placeholder_poll_preserves_a_complete_queued_window() {
+    let (monitor, w) = rank_monitor("grpc://queued-placeholder:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8);
+    full.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, t, full);
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &live, at(1030));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1040)),
+        poll_response(&[(0, 0)], 2, true),
+    );
+    for ms in [2000, 3000] {
+        monitor.apply_pushed_load(&w, 0, &live, at(ms - 5));
+        monitor.apply_pushed_load(&w, 1, &live, at(ms + 5));
+        let mut reply = poll_response(&[(0, 0), (1, 0)], 2, true);
+        reply.loads[1].is_placeholder = true;
+        polled_between(&monitor, &w, (at(ms), at(ms + 10)), reply);
+        assert_eq!(w.max_running_requests(), Some(8));
+    }
+}

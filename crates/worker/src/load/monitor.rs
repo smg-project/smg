@@ -1197,6 +1197,9 @@ impl PushedFile {
         interval: Duration,
         version: Option<(u64, u64)>,
     ) -> bool {
+        // Keep the request even when this generation cannot use the
+        // prior samples to decide whether it can wait another tick.
+        self.confirmation.required = true;
         let Some((asked, received)) = self.width.floor_at else {
             return false;
         };
@@ -1271,9 +1274,6 @@ impl PushedFile {
             }
             oldest = oldest.max(previous);
         }
-        // A deferral moves the check to a later tick. A changed
-        // advertisement alone cannot discharge it.
-        self.confirmation.required = true;
         self.confirmation.progress = Some(SampleProgress {
             version,
             checked_at: now,
@@ -2801,7 +2801,7 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             anchor.additions(width.mask)
         };
-        let partial = !load.lists_every_rank();
+        let partial = !load.lists_every_rank() || load.loads.iter().any(|row| row.is_placeholder);
         // The poll consumes the pending flush. Let a complete push
         // batch supply the outgoing window when a partial reply has
         // none. Do not turn the pushed slots into a new poll reading.
@@ -2814,7 +2814,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let queued_width = file.samples.len();
         let matches_listing = poll_target == queued_width
             || (unprofiled_omission
-                && anchor.coverage.floor() == queued_width
+                // The pushed IDs themselves contribute to observed.
+                // Only a separately declared width can corroborate them.
+                && anchor.coverage.expected == queued_width
                 && anchor.coverage.observed & !rank_mask(&file.report) == 0);
         let queued_window = (partial || unprofiled_omission)
             && width.mask != 0
@@ -3517,7 +3519,7 @@ impl<G: Generation> WorkerMonitor<G> {
                                 if load.verified_dp_rank_count().is_some() {
                                     file.confirmation.progress = None;
                                 }
-                            } else if !complete && (merged.pushed > 0 || merged.replaced_push) {
+                            } else if !merged.stale && (merged.pushed > 0 || merged.replaced_push) {
                                 file.confirmation.required = true;
                             }
                         }

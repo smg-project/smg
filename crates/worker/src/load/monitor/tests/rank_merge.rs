@@ -1409,6 +1409,9 @@ async fn rank_width_an_old_generation_cannot_end_a_pending_confirmation() {
         assert_eq!(mode(1210), expected);
         let full = poll_response(&[(0, 1000), (1, 1000)], 2, false);
         let mut engine = [(Arc::clone(&w), Some(full.clone()))];
+        if !pending {
+            engine[0].1.as_mut().unwrap().loads[1].is_placeholder = true;
+        }
         monitor.merge_poll(
             monitor.interval(),
             &mut monitor.pushed_reports.lock(),
@@ -1868,4 +1871,34 @@ async fn rank_width_progress_credit_expires_with_the_policy() {
             generation.store(2, Ordering::Relaxed);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_changing_generation_keeps_the_confirmation_request() {
+    let generation = Arc::new(AtomicUsize::new(1));
+    let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
+    let t = tokio::time::Instant::now().into_std();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    versioned_poll(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8),
+    );
+    monitor.apply_pushed_load(&w, 0, &rank_push(1, 4), at(30));
+    monitor.flush_pushed();
+    generation.store(2, Ordering::Relaxed);
+    assert_eq!(mode(1000), PollMode::Fallback);
+    monitor.merge_poll(
+        monitor.interval(),
+        &mut monitor.pushed_reports.lock(),
+        &mut [(Arc::clone(&w), Some(poll_response(&[(0, 0)], 2, true)))],
+        (at(1000), at(1060)),
+        Some((1, 2)),
+        &FxHashMap::default(),
+    );
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(1900));
+    monitor.flush_pushed();
+    assert_eq!(mode(2000), PollMode::Fallback);
 }
