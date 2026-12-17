@@ -37,7 +37,8 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{VideoClipOptions, VisionPreProcessor},
-        transforms::{resize_lanczos_torch_aa_rgb_bytes, rgb_bytes, TransformError},
+        rgb_runs::{self, RgbSplitter},
+        transforms::{resize_lanczos_torch_aa_rgb_bytes, rgb_bytes, ClipBicubic, TransformError},
     },
 };
 
@@ -354,6 +355,7 @@ fn patchify_group(
         .iter()
         .all(|frame| frame.len() == plan.width * plan.height * CHANNELS));
     let width = plan.width;
+    let splitter = RgbSplitter::detect();
     for (row_index, row) in out.chunks_exact_mut(features).enumerate() {
         let patch_row = row_index / plan.grid_w;
         let patch_col = row_index % plan.grid_w;
@@ -365,41 +367,23 @@ fn patchify_group(
                 Some(frame) => {
                     let (red, rest) = slot.split_at_mut(channel_block);
                     let (green, blue) = rest.split_at_mut(channel_block);
-                    for (y, ((r, g), b)) in red
-                        .chunks_exact_mut(patch)
-                        .zip(green.chunks_exact_mut(patch))
-                        .zip(blue.chunks_exact_mut(patch))
-                        .enumerate()
-                    {
-                        let start = ((top + y) * width + left) * CHANNELS;
-                        let pixels = frame[start..start + patch * CHANNELS]
-                            .as_chunks::<CHANNELS>()
-                            .0;
-                        // The released patch size is known here, so its line
-                        // is split over fixed arrays, in a loop of constant
-                        // length; the other sizes go over slices.
-                        if let (Ok(pixels), Ok(r), Ok(g), Ok(b)) = (
-                            <&[[u8; CHANNELS]; DEFAULT_PATCH_SIZE]>::try_from(pixels),
-                            <&mut [u8; DEFAULT_PATCH_SIZE]>::try_from(&mut *r),
-                            <&mut [u8; DEFAULT_PATCH_SIZE]>::try_from(&mut *g),
-                            <&mut [u8; DEFAULT_PATCH_SIZE]>::try_from(&mut *b),
-                        ) {
-                            for x in 0..DEFAULT_PATCH_SIZE {
-                                r[x] = pixels[x][0];
-                                g[x] = pixels[x][1];
-                                b[x] = pixels[x][2];
-                            }
-                        } else {
-                            for (((pixel, r), g), b) in pixels
-                                .iter()
-                                .zip(r.iter_mut())
-                                .zip(g.iter_mut())
-                                .zip(b.iter_mut())
-                            {
-                                *r = pixel[0];
-                                *g = pixel[1];
-                                *b = pixel[2];
-                            }
+                    let first = (top * width + left) * CHANNELS;
+                    if (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch) {
+                        // Pass the rest of the frame so 14-pixel rows with 48 bytes
+                        // remaining run a single 16-pixel vector step per row.
+                        splitter.split_rows_short(&frame[first..], width, red, green, blue, patch);
+                    } else if patch >= rgb_runs::WHOLE_RUN {
+                        let end = ((top + patch - 1) * width + left + patch) * CHANNELS;
+                        splitter.split_rows(&frame[first..end], width, red, green, blue, patch);
+                    } else {
+                        for (y, ((r, g), b)) in red
+                            .chunks_exact_mut(patch)
+                            .zip(green.chunks_exact_mut(patch))
+                            .zip(blue.chunks_exact_mut(patch))
+                            .enumerate()
+                        {
+                            let start = ((top + y) * width + left) * CHANNELS;
+                            splitter.split(&frame[start..start + patch * CHANNELS], r, g, b);
                         }
                     }
                 }
@@ -415,6 +399,14 @@ fn patchify_group(
             }
         }
     }
+}
+
+/// Byte length of one resized RGB frame for `plan`.
+fn frame_byte_len(plan: ResizePlan) -> Result<usize, TransformError> {
+    plan.width
+        .checked_mul(plan.height)
+        .and_then(|pixels| pixels.checked_mul(CHANNELS))
+        .ok_or_else(|| TransformError::ShapeError("Muse Spark resized frame size overflow".into()))
 }
 
 /// The request's error for a patch output that cannot be reserved.
@@ -483,10 +475,13 @@ impl MuseSparkVisionProcessor {
         let temporal = settings.temporal_patch_size;
         let groups = count.div_ceil(temporal);
         let mut plan: Option<ResizePlan> = None;
+        let mut shared: Option<ClipBicubic> = None;
+        let mut slot_bufs: Vec<Vec<u8>> = Vec::new();
+        let mut slot_count = 0usize;
         let mut original = (0u32, 0u32);
         let mut rows_per_group = 0;
         let mut out: Vec<u8> = Vec::new();
-        let mut group: Vec<std::borrow::Cow<'a, [u8]>> = Vec::with_capacity(temporal.min(count));
+        let mut group: Vec<std::borrow::Cow<'a, [u8]>> = Vec::new();
         let mut written = 0;
         for (index, (width, height, data)) in frames.enumerate() {
             let plan = match plan {
@@ -501,6 +496,16 @@ impl MuseSparkVisionProcessor {
                             .saturating_mul(features),
                     )
                     .map_err(refused)?;
+                    if do_resize && (width, height) != (first.width, first.height) {
+                        shared = ClipBicubic::torch_aa_lanczos(
+                            count,
+                            original,
+                            (first.width as u32, first.height as u32),
+                        );
+                        if shared.is_some() {
+                            slot_bufs = Vec::with_capacity(temporal.min(count));
+                        }
+                    }
                     plan = Some(first);
                     first
                 }
@@ -508,16 +513,46 @@ impl MuseSparkVisionProcessor {
             if (width as u32, height as u32) != original {
                 return Err(TransformError::InconsistentShapes);
             }
-            let frame = resized_frame(data, width, height, plan, do_resize)?;
-            group.push(frame.data);
-            let last_of_group = group.len() == temporal || index + 1 == count;
-            if last_of_group {
-                let refs: Vec<&[u8]> = group.iter().map(|data| data.as_ref()).collect();
-                let slice =
-                    &mut out[written * rows_per_group * features..][..rows_per_group * features];
-                patchify_group(&refs, plan, settings, slice);
-                written += 1;
-                group.clear();
+            if let Some(kernels) = shared.as_ref() {
+                let frame_bytes = frame_byte_len(plan)?;
+                if slot_count == slot_bufs.len() {
+                    let mut buf = Vec::new();
+                    buf.try_reserve_exact(frame_bytes).map_err(refused)?;
+                    buf.resize(frame_bytes, 0);
+                    slot_bufs.push(buf);
+                }
+                let resized = kernels.resize_into(
+                    width as u32,
+                    height as u32,
+                    &data,
+                    &mut slot_bufs[slot_count],
+                );
+                if !resized {
+                    let fallback = resized_frame(data, width, height, plan, do_resize)?;
+                    slot_bufs[slot_count].copy_from_slice(&fallback.data);
+                }
+                slot_count += 1;
+                if slot_count == temporal || index + 1 == count {
+                    let refs: Vec<&[u8]> =
+                        slot_bufs[..slot_count].iter().map(Vec::as_slice).collect();
+                    let slice = &mut out[written * rows_per_group * features..]
+                        [..rows_per_group * features];
+                    patchify_group(&refs, plan, settings, slice);
+                    written += 1;
+                    slot_count = 0;
+                }
+            } else {
+                let frame = resized_frame(data, width, height, plan, do_resize)?;
+                group.push(frame.data);
+                let last_of_group = group.len() == temporal || index + 1 == count;
+                if last_of_group {
+                    let refs: Vec<&[u8]> = group.iter().map(|data| data.as_ref()).collect();
+                    let slice = &mut out[written * rows_per_group * features..]
+                        [..rows_per_group * features];
+                    patchify_group(&refs, plan, settings, slice);
+                    written += 1;
+                    group.clear();
+                }
             }
         }
         let plan = plan.ok_or(TransformError::EmptyBatch)?;
@@ -628,16 +663,45 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
         let mut grids = Vec::with_capacity(images.len() * 3);
         let mut rows = Vec::with_capacity(images.len());
         let mut written = 0;
+        let shared = if do_resize && images.len() > 1 {
+            let (w0, h0) = (images[0].width(), images[0].height());
+            let same_size = images
+                .iter()
+                .filter(|img| img.width() == w0 && img.height() == h0)
+                .count();
+            ClipBicubic::torch_aa_lanczos(
+                same_size,
+                (w0, h0),
+                (plans[0].width as u32, plans[0].height as u32),
+            )
+        } else {
+            None
+        };
+        let mut reuse_buf: Vec<u8> = Vec::new();
         for (image, plan) in images.iter().zip(&plans) {
             let (width, height, data) = pil_rgb_bytes(image);
-            let frame = resized_frame(data, width, height, *plan, do_resize)?;
             let item_rows = plan.grid_h * plan.grid_w;
-            patchify_group(
-                &[&frame.data],
-                *plan,
-                settings,
-                &mut out[written * features..][..item_rows * features],
-            );
+            let dst = &mut out[written * features..][..item_rows * features];
+            if let Some(kernels) = shared
+                .as_ref()
+                .filter(|k| k.takes(width as u32, height as u32))
+            {
+                let frame_bytes = frame_byte_len(*plan)?;
+                if reuse_buf.len() != frame_bytes {
+                    reuse_buf.clear();
+                    reuse_buf.try_reserve_exact(frame_bytes).map_err(refused)?;
+                    reuse_buf.resize(frame_bytes, 0);
+                }
+                if kernels.resize_into(width as u32, height as u32, &data, &mut reuse_buf) {
+                    patchify_group(&[&reuse_buf], *plan, settings, dst);
+                } else {
+                    let frame = resized_frame(data, width, height, *plan, do_resize)?;
+                    patchify_group(&[&frame.data], *plan, settings, dst);
+                }
+            } else {
+                let frame = resized_frame(data, width, height, *plan, do_resize)?;
+                patchify_group(&[&frame.data], *plan, settings, dst);
+            }
             written += item_rows;
             tokens.push(plan.tokens);
             sizes.push((width as u32, height as u32));
@@ -1355,5 +1419,241 @@ mod tests {
                 "{result:?}"
             );
         }
+    }
+
+    fn reference_patchify(
+        frames: &[&[u8]],
+        plan: ResizePlan,
+        settings: MuseSparkVisionSettings,
+    ) -> Vec<u8> {
+        let patch = settings.patch_size;
+        let channel_block = patch * patch;
+        let slot_block = CHANNELS * channel_block;
+        let features = settings.patch_features();
+        let mut out = vec![0u8; plan.grid_h * plan.grid_w * features];
+        for (row_index, row) in out.chunks_exact_mut(features).enumerate() {
+            let top = (row_index / plan.grid_w) * patch;
+            let left = (row_index % plan.grid_w) * patch;
+            for temporal in 0..settings.temporal_patch_size {
+                let frame = frames[temporal.min(frames.len() - 1)];
+                let slot = &mut row[temporal * slot_block..(temporal + 1) * slot_block];
+                for y in 0..patch {
+                    for x in 0..patch {
+                        let base = ((top + y) * plan.width + left + x) * CHANNELS;
+                        let offset = y * patch + x;
+                        slot[offset] = frame[base];
+                        slot[channel_block + offset] = frame[base + 1];
+                        slot[2 * channel_block + offset] = frame[base + 2];
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn pattern_rgb(width: usize, height: usize, seed: u8) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(width * height * CHANNELS);
+        for y in 0..height {
+            for x in 0..width {
+                bytes.push(((x * 7 + y * 3 + seed as usize * 19) & 0xff) as u8);
+                bytes.push(((x * 5 + y * 11 + seed as usize * 31) & 0xff) as u8);
+                bytes.push(((x * 13 + y * 2 + seed as usize * 43) & 0xff) as u8);
+            }
+        }
+        bytes
+    }
+
+    /// Vectorized patch layout matches a scalar reference across patch widths
+    /// and temporal groups, overwriting every byte of a poisoned output buffer.
+    #[test]
+    fn patchify_group_matches_scalar_reference_across_patch_sizes() {
+        for patch in [1, 7, 8, 14, 15, 16, 20] {
+            let grid_h = 2;
+            let grid_w = 3;
+            let plan = ResizePlan {
+                width: grid_w * patch,
+                height: grid_h * patch,
+                grid_h,
+                grid_w,
+                tokens: grid_h * grid_w,
+            };
+            let f0 = pattern_rgb(plan.width, plan.height, 1);
+            let f1 = pattern_rgb(plan.width, plan.height, 2);
+            for temporal in [1, 2, 3] {
+                let settings = MuseSparkVisionSettings {
+                    patch_size: patch,
+                    merge_size: 1,
+                    temporal_patch_size: temporal,
+                    max_tokens: 1024,
+                };
+                for frames in [&[f0.as_slice()][..], &[f0.as_slice(), f1.as_slice()][..]] {
+                    let expected = reference_patchify(frames, plan, settings);
+                    let mut actual = vec![0xA5u8; expected.len()];
+                    patchify_group(frames, plan, settings, &mut actual);
+                    assert_eq!(
+                        actual,
+                        expected,
+                        "patch={patch} temporal={temporal} frames={}",
+                        frames.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Shared clip kernels and reused frame buffers produce the same bytes as
+    /// resizing each frame independently across odd and even frame counts.
+    #[test]
+    fn video_clip_shared_lanczos_and_reused_slots_match_per_frame_reference() {
+        let processor = MuseSparkVisionProcessor::from_preprocessor_config(&video_config());
+        let clip = VideoClipOptions::sampled_at(2.0);
+        for (width, height) in [(640usize, 360usize), (317, 211)] {
+            let plan = processor.video.plan(height, width).unwrap();
+            for count in [1usize, 2, 3, 5, 6] {
+                let raw: Vec<Vec<u8>> = (0..count)
+                    .map(|i| pattern_rgb(width, height, i as u8 + 1))
+                    .collect();
+                let frames: Vec<RgbFrameRef<'_>> = raw
+                    .iter()
+                    .map(|data| RgbFrameRef {
+                        width: width as u32,
+                        height: height as u32,
+                        data,
+                    })
+                    .collect();
+                let actual = processor
+                    .preprocess_video_rgb(&frames, &clip)
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Uint8)
+                    .unwrap();
+                let resized: Vec<Vec<u8>> = raw
+                    .iter()
+                    .map(|data| {
+                        resize_lanczos_torch_aa_rgb_bytes(
+                            data,
+                            width as u32,
+                            height as u32,
+                            plan.width as u32,
+                            plan.height as u32,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                let mut expected = Vec::with_capacity(actual.len());
+                for chunk in resized.chunks(processor.video.temporal_patch_size) {
+                    let refs: Vec<&[u8]> = chunk.iter().map(Vec::as_slice).collect();
+                    expected.extend_from_slice(&reference_patchify(&refs, plan, processor.video));
+                }
+                assert_eq!(actual, expected, "{width}x{height} count={count}");
+            }
+        }
+    }
+
+    /// Same-size, mixed-size and identity-size image batches match calling
+    /// `preprocess` on each image alone, byte for byte.
+    #[test]
+    fn still_image_batch_same_and_mixed_sizes_match_single_image() {
+        let processor = MuseSparkVisionProcessor::from_preprocessor_config(&image_config());
+        let make = |w: u32, h: u32, seed: u8| {
+            let bytes = pattern_rgb(w as usize, h as usize, seed);
+            DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, bytes).unwrap())
+        };
+        let same = [make(640, 360, 1), make(640, 360, 2), make(640, 360, 3)];
+        let mixed = [make(640, 360, 4), make(320, 240, 5), make(640, 360, 6)];
+        let identity = [make(448, 448, 7), make(448, 448, 8)];
+        for batch in [&same[..], &mixed[..], &identity[..]] {
+            let refs: Vec<&DynamicImage> = batch.iter().collect();
+            let got = processor
+                .preprocess(&refs)
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Uint8)
+                .unwrap();
+            let mut expected = Vec::new();
+            for img in batch {
+                let one = processor
+                    .preprocess(&[img])
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Uint8)
+                    .unwrap();
+                expected.extend_from_slice(&one);
+            }
+            assert_eq!(got, expected);
+        }
+    }
+
+    /// `ClipBicubic::torch_aa_lanczos` overwrites poisoned buffers completely
+    /// and rejects mismatched frame sizes or slice lengths.
+    #[test]
+    fn clip_lanczos_resize_into_overwrites_poisoned_output_and_rejects_mismatches() {
+        assert!(ClipBicubic::torch_aa_lanczos(1, (64, 48), (28, 28)).is_none());
+        assert!(ClipBicubic::torch_aa_lanczos(3, (0, 48), (28, 28)).is_none());
+        assert!(ClipBicubic::torch_aa_lanczos(3, (28, 28), (28, 28)).is_none());
+
+        let kernels = ClipBicubic::torch_aa_lanczos(3, (64, 48), (28, 28));
+        assert_eq!(kernels.is_some(), cfg!(target_arch = "x86_64"));
+        let Some(kernels) = kernels else {
+            return;
+        };
+        let src = pattern_rgb(64, 48, 9);
+        let expected = resize_lanczos_torch_aa_rgb_bytes(&src, 64, 48, 28, 28).unwrap();
+        let mut out = vec![0xA5u8; expected.len()];
+        assert!(kernels.resize_into(64, 48, &src, &mut out));
+        assert_eq!(out, expected);
+
+        let mut untouched = vec![0x5Au8; expected.len()];
+        assert!(!kernels.resize_into(32, 48, &src, &mut untouched));
+        assert!(!kernels.resize_into(64, 48, &src[..src.len() - 3], &mut untouched));
+        assert!(!kernels.resize_into(64, 48, &src, &mut untouched[..expected.len() - 1]));
+        assert!(untouched.iter().all(|&b| b == 0x5A));
+    }
+
+    /// Ragged frame sizes and malformed byte slices still return errors when
+    /// shared clip kernels are active.
+    #[test]
+    fn mixed_size_and_short_video_frames_fail_with_shared_kernels() {
+        let processor = MuseSparkVisionProcessor::from_preprocessor_config(&video_config());
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let a = pattern_rgb(640, 360, 1);
+        let b = pattern_rgb(320, 240, 2);
+        let ragged = [
+            RgbFrameRef {
+                width: 640,
+                height: 360,
+                data: &a,
+            },
+            RgbFrameRef {
+                width: 640,
+                height: 360,
+                data: &a,
+            },
+            RgbFrameRef {
+                width: 320,
+                height: 240,
+                data: &b,
+            },
+        ];
+        assert!(matches!(
+            processor.preprocess_video_rgb(&ragged, &clip),
+            Err(TransformError::InconsistentShapes)
+        ));
+        let short = [
+            RgbFrameRef {
+                width: 640,
+                height: 360,
+                data: &a,
+            },
+            RgbFrameRef {
+                width: 640,
+                height: 360,
+                data: &a[..a.len() - 3],
+            },
+        ];
+        assert!(matches!(
+            processor.preprocess_video_rgb(&short, &clip),
+            Err(TransformError::ShapeError(_))
+        ));
     }
 }
