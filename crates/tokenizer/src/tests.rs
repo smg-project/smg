@@ -3771,7 +3771,12 @@ fn normalized_special_bytes_stream_as_bytes_without_a_table() {
 /// `xok\u{FFFD}`).
 #[test]
 fn tokens_the_load_re_adds_stream_by_their_decode_spelling() {
-    use crate::byte_fallback::PieceTable;
+    use crate::{
+        byte_fallback::PieceTable,
+        sequence::Sequence as Seq,
+        stop::{StopSequenceConfig, StopSequenceDecoder},
+        token_text::tests::ForwardingTokenizer,
+    };
     let dir = tempfile::TempDir::new().unwrap();
     for (case, from, to, added, ids_of) in [
         (
@@ -3797,11 +3802,37 @@ fn tokens_the_load_re_adds_stream_by_their_decode_spelling() {
         let path = dir.path().join(format!("{}.json", case.replace(' ', "-")));
         native.save(&path, false).unwrap();
         let native = tokenizers::Tokenizer::from_file(&path).unwrap();
-        assert!(PieceTable::build(&native).is_some(), "{case}");
+        let raw_table = PieceTable::build(&native).expect(case);
+        assert!(
+            !raw_table.supports_direct_stream(),
+            "{case}: PieceTable built without byte table must fail closed"
+        );
         let tokenizer: Arc<dyn crate::TokenizerTrait> =
             Arc::new(crate::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
         let plain: Arc<dyn crate::TokenizerTrait> =
             Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+        let window = ForwardingTokenizer::window_only(Arc::clone(&tokenizer));
+        for skip in [false, true] {
+            for (label, tok) in [("from_file", &tokenizer), ("from_tokenizer", &plain)] {
+                let seq = Seq::new_with_options(Arc::clone(tok), skip);
+                assert!(
+                    seq.has_direct_stream(),
+                    "{case} {label} new skip={skip} must select ByteFallbackStream"
+                );
+                let stop_seq = Seq::for_stop_matching(Arc::clone(tok), skip);
+                assert!(
+                    stop_seq.has_direct_stream(),
+                    "{case} {label} for_stop_matching skip={skip} must select ByteFallbackStream"
+                );
+                let stop =
+                    StopSequenceDecoder::new(Arc::clone(tok), StopSequenceConfig::default(), skip);
+                assert!(
+                    stop.has_direct_stream(),
+                    "{case} {label} StopSequenceDecoder skip={skip} must select ByteFallbackStream"
+                );
+            }
+            assert!(!Seq::new_with_options(Arc::clone(&window), skip).has_direct_stream());
+        }
         if case == "demoted byte token" {
             let ids = [1, native.token_to_id(ids_of).unwrap()];
             for (path, (_, all)) in ["stop decoder", "DecodeStream"]
@@ -3830,6 +3861,45 @@ fn tokens_the_load_re_adds_stream_by_their_decode_spelling() {
                 {
                     assert_eq!(stream, reference, "{case} {ids:?} skip={skip} {path}");
                 }
+                for ((path, stream), win_ref) in ["stop decoder", "DecodeStream"]
+                    .into_iter()
+                    .zip(steps_of_both_streams(&tokenizer, &ids, skip))
+                    .zip(steps_of_both_streams(&window, &ids, skip))
+                {
+                    assert_eq!(
+                        stream, win_ref,
+                        "{case} {ids:?} skip={skip} {path} vs window"
+                    );
+                }
+            }
+        }
+        // Seeded parity holding the re-added token: plain seed `[1]` enters
+        // `ByteFallbackStream` directly; seed `[1, id]` ends on `TEXT_ODD`
+        // (`ok\u{FFFD}`) or `BYTE` (`<0xC3>`) so `seeded_plain_tail` declines it.
+        for (seed, tail, expect_direct) in [
+            (vec![1u32], vec![id, 0xA9 + 2, 1], true),
+            (vec![1u32, id], vec![0xA9 + 2, 1], false),
+        ] {
+            for skip in [false, true] {
+                let mut sd =
+                    Seq::with_tokens_and_options(Arc::clone(&tokenizer), seed.clone(), skip);
+                let mut sw = Seq::with_tokens_and_options(Arc::clone(&window), seed.clone(), skip);
+                assert_eq!(
+                    sd.has_direct_stream(),
+                    expect_direct,
+                    "{case} seed={seed:?} skip={skip}"
+                );
+                assert!(!sw.has_direct_stream());
+                for &tok_id in &tail {
+                    assert_eq!(
+                        sd.append_token(tok_id).unwrap(),
+                        sw.append_token(tok_id).unwrap(),
+                        "{case} seed={seed:?} tok_id={tok_id} skip={skip}"
+                    );
+                    assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                }
+                assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+                assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
             }
         }
     }

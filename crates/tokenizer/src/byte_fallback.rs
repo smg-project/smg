@@ -2634,4 +2634,109 @@ pub(crate) mod tests {
             }
         }
     }
+
+    #[test]
+    fn piece_table_without_byte_values_fails_closed_on_direct_stream() {
+        use crate::huggingface::HuggingFaceTokenizer;
+
+        let native = synthetic(true);
+        for table in [
+            PieceTable::build(&native).expect("build"),
+            PieceTable::build_with_max_id(&native, None, None).expect("build_with_max_id"),
+            PieceTable::build_with_limits(&native, u32::MAX as usize, MAX_ENTRY_LEN)
+                .expect("build_with_limits"),
+        ] {
+            assert!(table.has_byte_alias);
+            assert!(!table.supports_direct_stream());
+        }
+
+        // Calling `with_bytes` on a shared `Arc` cannot mutate and stays closed.
+        let shared = PieceTable::build(&native).expect("shared");
+        let _keep_shared = Arc::clone(&shared);
+        let after = shared.with_bytes(&[]);
+        assert!(after.has_byte_alias);
+        assert!(!after.supports_direct_stream());
+
+        let tok = HuggingFaceTokenizer::from_tokenizer(native);
+        let checked = tok.byte_fallback_pieces().expect("checked");
+        assert!(!checked.has_byte_alias);
+        assert!(checked.supports_direct_stream());
+    }
+
+    #[test]
+    fn wordlevel_dual_byte_id_checks_byte_value_equality_against_finalized_table() {
+        use crate::{
+            huggingface::HuggingFaceTokenizer, sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer, traits::Tokenizer as TokenizerTrait,
+        };
+
+        // WordLevel mapping both "<0x41>" and "<0xFF>" to id 1: `byte_fallback_values`
+        // scans `0..9, a..f, A..F, +` so `<0xFF>` (`0xFF`) wins `byte_fallback_values[1]`.
+        let raw = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Replace", "pattern": {"String": "\u2581"}, "content": " "},
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+                ]
+            },
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0,
+                    "<0x41>": 1,
+                    "<0xFF>": 1,
+                    "\u2581world": 2
+                },
+                "unk_token": "<unk>"
+            }
+        }"#;
+        let parse_with_winner = |want: &str| -> HfTokenizer {
+            for _ in 0..256 {
+                let hf: HfTokenizer = raw.parse().expect("wordlevel tokenizer");
+                if hf.id_to_token(1).as_deref() == Some(want) {
+                    return hf;
+                }
+            }
+            panic!("WordLevel reverse lookup did not select {want:?} within 256 parses");
+        };
+
+        // When "<0x41>" wins reverse lookup, `PieceTable` holds `BYTE(0x41)` while
+        // `byte_fallback_values[1]` holds `Some(0xFF)`: values disagree -> decline.
+        let tok_mismatch = HuggingFaceTokenizer::from_tokenizer(parse_with_winner("<0x41>"));
+        let table_mismatch = tok_mismatch.byte_fallback_pieces().expect("piece table");
+        assert!(table_mismatch.has_byte_alias);
+        assert!(!table_mismatch.supports_direct_stream());
+
+        // When "<0xFF>" wins reverse lookup, both tables agree on `0xFF` -> direct.
+        let tok_match = HuggingFaceTokenizer::from_tokenizer(parse_with_winner("<0xFF>"));
+        let table_match = tok_match.byte_fallback_pieces().expect("piece table");
+        assert!(!table_match.has_byte_alias);
+        assert!(table_match.supports_direct_stream());
+
+        for (tok, expect_direct) in [(tok_mismatch, false), (tok_match, true)] {
+            let direct: Arc<dyn TokenizerTrait> = Arc::new(tok);
+            let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+            for skip in [false, true] {
+                let mut sd = Seq::new_with_options(Arc::clone(&direct), skip);
+                let mut sw = Seq::new_with_options(Arc::clone(&window), skip);
+                assert_eq!(sd.has_direct_stream(), expect_direct);
+                assert!(!sw.has_direct_stream());
+                for id in [2u32, 1, 1, 1, 1, 2] {
+                    assert_eq!(sd.append_token(id).unwrap(), sw.append_token(id).unwrap());
+                    assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                }
+                assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+            }
+        }
+    }
 }
