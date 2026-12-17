@@ -1422,7 +1422,9 @@ async fn rank_width_a_swap_keeps_post_reply_counts_with_pressure() {
         t,
         poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
     );
-    let busy = rank_push(2, 4).used_tokens(900).total_tokens(1000);
+    let mut busy = rank_push(2, 4).used_tokens(900).total_tokens(1000);
+    busy.snapshot.estimated_running_prefill_tokens = Some(32_000.);
+    busy.snapshot.estimated_prefill_token_rate = Some(8_000.);
     monitor.apply_pushed_load(&w, 0, &busy, at(1065));
     polled_between(
         &monitor,
@@ -1438,6 +1440,12 @@ async fn rank_width_a_swap_keeps_post_reply_counts_with_pressure() {
         assert_eq!(row.kept_total_tokens_age_ms, age);
     };
     counts(None);
+    let report = published_report(&monitor, w.url());
+    assert_eq!(
+        report.loads[0].estimated_running_prefill_tokens,
+        Some(32_000.)
+    );
+    assert_eq!(report.loads[0].estimated_prefill_token_rate, Some(8_000.));
     monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(1165));
     monitor.flush_pushed();
     counts(Some(100));
@@ -1745,6 +1753,7 @@ async fn rank_width_restart_rejects_counts_from_an_old_poll() {
     let report = published_report(&monitor, w.url());
     let row = &report.loads[0];
     assert_eq!(row.max_total_num_tokens, 1000);
+    assert_eq!(row.num_used_tokens, 0);
     assert_eq!(row.kept_used_tokens_age_ms, None);
     assert!(row.kept.contains(LoadTelemetry::USED_TOKENS));
 }
@@ -1828,4 +1837,139 @@ async fn rank_width_an_unprofiled_poll_keeps_the_restart_floor() {
         published_report(&monitor, w.url()).loads[0].num_used_tokens,
         900
     );
+}
+
+#[tokio::test]
+async fn rank_width_a_missing_zmq_sample_is_not_a_pinned_retraction() {
+    let (registry, monitor) = build_monitor();
+    let members: Vec<Arc<dyn Worker>> = (0..2)
+        .map(|rank| {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("tcp://localhost:31004")
+                    .connection_mode(ConnectionMode::Zmq)
+                    .dp_config(rank, 2)
+                    .overload_defaults(OverloadThresholds {
+                        waiting_requests: Some(8),
+                        token_usage: None,
+                    })
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&w)).unwrap();
+            w
+        })
+        .collect();
+    let t = Instant::now();
+    let mut reports = Vec::new();
+    WorkerMonitor::scope_to_members(&mut reports, &members, poll_response(&[], 2, true));
+    for (w, poll) in members.iter().zip(reports) {
+        let poll = poll.unwrap();
+        assert!(poll.loads.is_empty());
+        assert_eq!(poll.dp_rank_count, 1);
+        assert!(poll.dp_rank_count_unverified);
+        let mut busy = rank_push(2, 4).with_requests(1, 8);
+        busy.age = Duration::from_millis(1);
+        monitor.apply_pushed_load(
+            w,
+            w.dp_rank().unwrap() as i32,
+            &busy,
+            t + Duration::from_micros(300),
+        );
+        assert!(w.is_overloaded());
+        polled_between(&monitor, w, (t, t + Duration::from_millis(2)), poll);
+        assert!(w.is_overloaded());
+    }
+}
+
+#[tokio::test]
+async fn rank_width_a_cached_row_read_after_a_restart_keeps_its_usage() {
+    let (registry, monitor) = build_monitor();
+    let w: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("tcp://localhost:31002")
+            .connection_mode(ConnectionMode::Zmq)
+            .model(ModelCard::new("m"))
+            .health_config(crate::test_support::no_health_check())
+            .build(),
+    );
+    w.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(50));
+    }
+    // Rank 0 restarts cold at 100 ms. Direct ZMQ adds no transport margin.
+    let cold = pushed(0).dp_rank_count(0).used_tokens(0).total_tokens(1000);
+    monitor.apply_pushed_load(&w, 0, &cold, at(100));
+    // A cached reply: rank 0 was read after the restart, rank 1 before it.
+    let mut cached = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    cached.loads[0].num_used_tokens = 600;
+    cached.loads[0].sampled_at = Some(at(150));
+    cached.loads[1].sampled_at = Some(at(60));
+    cached.sampled_at = Some(at(60));
+    polled_between(&monitor, &w, (at(200), at(210)), cached);
+    let report = published_report(&monitor, w.url());
+    assert_eq!(report.loads[0].num_used_tokens, 600);
+    assert_eq!(report.loads[0].max_total_num_tokens, 1000);
+}
+
+#[tokio::test]
+async fn rank_width_a_restart_after_the_reply_rejects_its_usage_on_a_kept_push() {
+    let (monitor, w) = rank_monitor("grpc://late-restart:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+    // Rank 1 restarts after the reply below was produced (sampled at 1060 ms).
+    let cold = pushed(0).dp_rank_count(0).used_tokens(0).total_tokens(1000);
+    monitor.apply_pushed_load(&w, 1, &cold, at(1080));
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), at(1090));
+    let mut full = poll_with_slots(&[(0, 2000), (1, 2000)], 2, 4);
+    full.loads[1].num_used_tokens = 1800;
+    polled_between(&monitor, &w, (at(1000), at(1060)), full);
+    let report = published_report(&monitor, w.url());
+    let row = &report.loads[1];
+    assert_eq!(row.max_total_num_tokens, 1000);
+    assert_eq!(row.kept_used_tokens_age_ms, None);
+    assert_eq!(row.num_used_tokens, 0);
+}
+
+#[tokio::test]
+async fn rank_width_a_cached_row_orders_a_placeholder_after_a_kept_push() {
+    let (registry, monitor) = build_monitor();
+    let w: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("tcp://localhost:31003")
+            .connection_mode(ConnectionMode::Zmq)
+            .model(ModelCard::new("m"))
+            .health_config(crate::test_support::no_health_check())
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(8),
+                token_usage: None,
+            })
+            .build(),
+    );
+    w.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(50));
+    }
+    // Rank 0 is busy. Its push is received during the poll below.
+    let mut busy = rank_push(2, 4).with_requests(1, 8);
+    busy.age = Duration::from_millis(30);
+    monitor.apply_pushed_load(&w, 0, &busy, at(220));
+    assert!(w.is_overloaded());
+    // The cached reply read rank 0 live at 195 ms and rank 1 at 100 ms.
+    let mut cached = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    cached.loads[0].num_waiting_reqs = 8;
+    cached.loads[0].sampled_at = Some(at(195));
+    cached.loads[1].sampled_at = Some(at(100));
+    cached.sampled_at = Some(at(100));
+    polled_between(&monitor, &w, (at(200), at(210)), cached);
+    assert!(w.is_overloaded());
+    // A cold record sampled at 192 ms predates the live 195 ms read.
+    let mut cold = PushedRecord::default().dp_rank_count(0);
+    cold.age = Duration::from_millis(38);
+    monitor.apply_pushed_load(&w, 0, &cold, at(230));
+    assert!(w.is_overloaded());
 }

@@ -2753,6 +2753,9 @@ impl<G: Generation> WorkerMonitor<G> {
                         oldest_copied =
                             oldest_copied.min(polled_row.sampled_at.unwrap_or(received));
                         polled_row.num_resident_tokens = row.num_resident_tokens;
+                        polled_row.estimated_running_prefill_tokens =
+                            row.estimated_running_prefill_tokens;
+                        polled_row.estimated_prefill_token_rate = row.estimated_prefill_token_rate;
                         polled_row.num_running_reqs = row.num_running_reqs;
                         polled_row.num_waiting_reqs = row.num_waiting_reqs;
                         polled_row.num_waiting_uncached_tokens = row.num_waiting_uncached_tokens;
@@ -4204,12 +4207,32 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some((last, ahead)) = members.split_last() else {
             return;
         };
+        let managed = answer.dp_rank_count;
+        let missing = |member: &Arc<dyn Worker>| {
+            let mut empty = WorkerLoadResponse::default();
+            // A connected ZMQ rank can still be waiting for its first
+            // cache update. Its absence is not a membership retraction.
+            if *member.connection_mode() == ConnectionMode::Zmq
+                && member
+                    .dp_rank()
+                    .is_some_and(|rank| i32::try_from(rank).is_ok_and(|r| r < managed))
+            {
+                empty.dp_rank_count = 1;
+                empty.dp_rank_count_unverified = true;
+            }
+            empty
+        };
         for member in ahead {
             reports.push(Some(
-                Self::copy_for_dp_rank(&answer, member.dp_rank()).unwrap_or_default(),
+                Self::copy_for_dp_rank(&answer, member.dp_rank())
+                    .unwrap_or_else(|| missing(member)),
             ));
         }
-        reports.push(Some(answer.for_dp_rank(last.dp_rank()).unwrap_or_default()));
+        reports.push(Some(
+            answer
+                .for_dp_rank(last.dp_rank())
+                .unwrap_or_else(|| missing(last)),
+        ));
     }
 
     /// [`WorkerLoadResponse::for_dp_rank`] of a copy, for a member that
@@ -4718,7 +4741,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 if member.dp_rank().is_some() {
                     // `for_dp_rank` counted the scoped rows, a repeated one
                     // among them: a pinned member's count is its rows kept.
-                    answer.dp_rank_count = i32::try_from(answer.loads.len()).unwrap_or(i32::MAX);
+                    if before != 0 || *member.connection_mode() != ConnectionMode::Zmq {
+                        answer.dp_rank_count =
+                            i32::try_from(answer.loads.len()).unwrap_or(i32::MAX);
+                    }
                 } else if one_engine && answer.loads.len() != before {
                     answer.dp_rank_count_unverified = true;
                 }
