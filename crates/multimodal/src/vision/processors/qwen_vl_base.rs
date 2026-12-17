@@ -4283,4 +4283,31 @@ mod layout_tests {
             assert_eq!(got_mixed, want_mixed, "{name} mixed batch");
         }
     }
+
+    /// Pins `QwenRunWriter::write_run_twin`'s default implementation so it writes
+    /// the first copy and repeats it into every remaining copy over dirty bytes.
+    #[test]
+    fn default_write_run_twin_fills_every_copy_over_dirty_bytes() {
+        struct CopyWriter;
+        impl StripWriter for CopyWriter {
+            fn element_size(&self) -> usize {
+                2
+            }
+            fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+                for (out, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                    *out = [v, channel as u8];
+                }
+            }
+        }
+        impl QwenRunWriter for CopyWriter {}
+
+        let src = [10u8, 20, 30, 40];
+        let mut first = [0xA5u8; 8];
+        let mut copies = [0xA5u8; 16];
+        CopyWriter.write_run_twin(&mut first, &mut copies, &src, 2);
+        let want = [10, 2, 20, 2, 30, 2, 40, 2];
+        assert_eq!(first, want);
+        assert_eq!(&copies[..8], &want);
+        assert_eq!(&copies[8..], &want);
+    }
 }

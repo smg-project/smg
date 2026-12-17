@@ -4956,8 +4956,6 @@ mod tests {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn f16_formula_matches_tables_across_normalizations_lengths_and_offsets() {
-        assert_eq!(size_of::<Option<Bf16Formula>>(), 32);
-        assert_eq!(size_of::<WireWriter>(), 48);
         let norms = [
             ("clip", three_channel_norm()),
             (
@@ -5099,81 +5097,147 @@ mod tests {
         let want_nan: Vec<u8> = nan_tables[0].iter().flat_map(|w| w.to_le_bytes()).collect();
         assert_eq!(got_nan, want_nan, "NaN scale keeps main's bfloat16 bytes");
 
-        // Processor dispatch: 28x28 runs inline on the calling thread in all three
-        // processors, so thread-local probe counts are race-free.
+        // Every constructor across all three families decides the verdict at
+        // construction (zero validation on any request, including first and
+        // fallback requests) and Clone copies it.
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(28, 28, |x, y| {
-            image::Rgb([(x * 7) as u8, (y * 9) as u8, ((x ^ y) * 5) as u8])
+            if x == 0 && y == 0 {
+                image::Rgb([112, 112, 112])
+            } else {
+                image::Rgb([(x * 7) as u8, (y * 9) as u8, ((x ^ y) * 5) as u8])
+            }
         }));
-        let q3 = Qwen3VLProcessor::from_preprocessor_config(&PreProcessorConfig {
+        let min_cfg = PreProcessorConfig {
             min_pixels: Some(1),
             ..Default::default()
+        };
+        let fb_cfg = PreProcessorConfig {
+            min_pixels: Some(1),
+            image_mean: Some(vec![0.5, 0.5, 0.5]),
+            image_std: Some(vec![0.41, 0.41, 0.41]),
+            ..Default::default()
+        };
+        use crate::vision::processors::Qwen2VLProcessor;
+        let fn_ctor = f16_formula_probe::for_norm_count();
+        let q2_new = Qwen2VLProcessor::new();
+        let q2_def = Qwen2VLProcessor::default();
+        let q2_cfg = Qwen2VLProcessor::from_preprocessor_config(&min_cfg);
+        let q3_new = Qwen3VLProcessor::new();
+        let q3_def = Qwen3VLProcessor::default();
+        let q3_cfg = Qwen3VLProcessor::from_preprocessor_config(&min_cfg);
+        let q3_img = Qwen3VLProcessor::from_preprocessor_config(&PreProcessorConfig {
+            min_pixels: Some(1),
+            image_mean: Some(vec![0.485, 0.456, 0.406]),
+            image_std: Some(vec![0.229, 0.224, 0.225]),
+            ..Default::default()
         });
-        let g4 = Gemma4Processor::new();
-        let glm = Glm53FlashProcessor::from_config_for(
+        let q3_fb = Qwen3VLProcessor::from_preprocessor_config(&fb_cfg);
+        let g4_new = Gemma4Processor::new();
+        let g4_def = Gemma4Processor::default();
+        let g4_cfg = Gemma4Processor::from_config_for(
             &PreProcessorConfig::default(),
             crate::Modality::Image,
         )
         .unwrap();
+        let glm_new = Glm53FlashProcessor::new();
+        let glm_def = Glm53FlashProcessor::default();
+        let glm_cfg = Glm53FlashProcessor::from_config_for(
+            &PreProcessorConfig::default(),
+            crate::Modality::Image,
+        )
+        .unwrap();
+        let glm_fb = Glm53FlashProcessor::from_config_for(&fb_cfg, crate::Modality::Image).unwrap();
+        assert!(
+            f16_formula_probe::for_norm_count() - fn_ctor >= 15,
+            "every constructor must validate F16Formula eagerly"
+        );
+        // Cloning copies the plain bool verdict without re-validating.
+        let fn_clone = f16_formula_probe::for_norm_count();
+        let q3_clone = q3_cfg.clone();
+        let g4_clone = g4_new.clone();
+        let glm_clone = glm_cfg.clone();
+        assert_eq!(f16_formula_probe::for_norm_count() - fn_clone, 0);
+
+        let expect_f16 = vector::detected_f16c();
+        let fn_req = f16_formula_probe::for_norm_count();
         for (name, proc) in [
-            ("qwen3_vl", &q3 as &dyn VisionPreProcessor),
-            ("gemma4", &g4),
-            ("glm53_flash", &glm),
+            ("q3_new", &q3_new as &dyn VisionPreProcessor),
+            ("q3_def", &q3_def),
         ] {
-            let b0 = f16_formula_probe::count();
-            let got_f16 = proc
+            let want = proc
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float16);
+            let got = proc
                 .preprocess_wire(&[&img], EncoderDtype::Float16)
                 .unwrap()
                 .unwrap()
                 .encoder_input
                 .write_as(EncoderDtype::Float16);
-            let hits_f16 = f16_formula_probe::count() - b0;
-            let want_f16 = proc
-                .preprocess(&[&img])
-                .unwrap()
-                .encoder_input
-                .write_as(EncoderDtype::Float16);
-            assert_eq!(got_f16, want_f16, "{name} f16 bytes");
-            assert_eq!(
-                hits_f16 > 0,
-                vector::detected_f16c(),
-                "{name} f16 must dispatch F16Formula iff F16C is present"
-            );
+            assert_eq!(got, want, "{name} f16 bytes");
+        }
+        let procs: [(&str, &dyn VisionPreProcessor, bool); 16] = [
+            ("q2_new", &q2_new, expect_f16),
+            ("q2_def", &q2_def, expect_f16),
+            ("q2_cfg", &q2_cfg, expect_f16),
+            ("q3_cfg", &q3_cfg, expect_f16),
+            ("q3_clone", &q3_clone, expect_f16),
+            ("q3_img", &q3_img, expect_f16),
+            ("q3_fb", &q3_fb, false),
+            ("g4_new", &g4_new, expect_f16),
+            ("g4_def", &g4_def, expect_f16),
+            ("g4_cfg", &g4_cfg, expect_f16),
+            ("g4_clone", &g4_clone, expect_f16),
+            ("glm_new", &glm_new, expect_f16),
+            ("glm_def", &glm_def, expect_f16),
+            ("glm_cfg", &glm_cfg, expect_f16),
+            ("glm_clone", &glm_clone, expect_f16),
+            ("glm_fb", &glm_fb, false),
+        ];
 
-            let b1 = f16_formula_probe::count();
+        // No request (bfloat16, first float16, repeat float16, or fallback) validates again.
+        for (name, proc, expect_formula) in procs {
+            let b_bf16 = f16_formula_probe::count();
             let got_bf16 = proc
                 .preprocess_wire(&[&img], EncoderDtype::BFloat16)
                 .unwrap()
                 .unwrap()
                 .encoder_input
                 .write_as(EncoderDtype::BFloat16);
-            let hits_bf16 = f16_formula_probe::count() - b1;
             let want_bf16 = proc
                 .preprocess(&[&img])
                 .unwrap()
                 .encoder_input
                 .write_as(EncoderDtype::BFloat16);
             assert_eq!(got_bf16, want_bf16, "{name} bf16 bytes");
-            assert_eq!(hits_bf16, 0, "{name} bf16 must never call F16Formula");
-        }
+            assert_eq!(f16_formula_probe::count() - b_bf16, 0, "{name} bf16 hits");
 
-        // Non-reproducible finite norm takes WireWriter table fallback with exact bytes.
-        let mismatch_tables = mismatch_norm.table_f32().map(|ch| ch.map(f32_to_f16_bits));
-        let fallback_writer = WireWriter::new(&mismatch_norm, EncoderDtype::Float16).unwrap();
-        assert!(matches!(
-            fallback_writer,
-            WireWriter::Half { formula: None, .. }
-        ));
-        let b2 = f16_formula_probe::count();
-        for (ch, table) in mismatch_tables.iter().enumerate() {
-            let mut got = vec![0xA5u8; 512];
-            fallback_writer.write_run(&mut got, &all_bytes, ch);
-            let want: Vec<u8> = table.iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert_eq!(got, want, "non-reproducible norm fallback ch {ch}");
+            let want_f16 = proc
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float16);
+            for rep in 0..2 {
+                let b0 = f16_formula_probe::count();
+                let got = proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::Float16);
+                assert_eq!(got, want_f16, "{name} f16 rep={rep}");
+                assert_eq!(
+                    f16_formula_probe::count() - b0 > 0,
+                    expect_formula,
+                    "{name} f16 hits rep={rep}"
+                );
+            }
         }
         assert_eq!(
-            f16_formula_probe::count() - b2,
+            f16_formula_probe::for_norm_count() - fn_req,
             0,
-            "non-reproducible norm must take WireWriter table fallback"
+            "requests must never re-run F16Formula::for_norm"
         );
     }
 
