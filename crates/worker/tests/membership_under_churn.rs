@@ -352,7 +352,7 @@ fn removed(shared: &Shared, round: usize, gone: Option<Arc<dyn Worker>>) -> bool
         return false;
     };
     shared.count(Occurrence::Removal, round);
-    if gone.is_available() {
+    if shared.timed(|| gone.is_available()) {
         shared.broke(3, format!("{} is routable after its removal", gone.url()));
     }
     true
@@ -1396,6 +1396,22 @@ fn a_write_counts_and_meets_only_where_it_calls_a_registry_write() {
     }
 }
 
+/// Writes meet only where another is on their URL: two in turn at an idle one
+/// meet no one, and each leaves the URL idle.
+#[test]
+fn writes_in_turn_at_an_idle_url_meet_no_one() {
+    let shared = Shared::new(1);
+    shared.round.store(1, Ordering::SeqCst);
+    write_as(&shared, 0, 3, 3, Form::Register);
+    write_as(&shared, 0, 3, 3, Form::RemoveByUrl);
+    let round = shared.counts_of(1);
+    assert_eq!(
+        (round.of(Occurrence::Write), round.of(Occurrence::Meeting)),
+        (2, 0)
+    );
+    assert_eq!(shared.on_url[3].load(Ordering::SeqCst), 0);
+}
+
 /// A worker its URL still holds after a read stood through the read.
 #[test]
 fn a_read_missing_a_worker_breaks_promise_1_only_where_its_url_still_holds_it() {
@@ -1411,7 +1427,8 @@ fn a_read_missing_a_worker_breaks_promise_1_only_where_its_url_still_holds_it() 
         assert!(shared.registry.register(shared.worker(3, 3)).is_some());
         let view = view_of(&shared, &shared.registry.get_all_with_ids(), 1);
         shared.round.store(1, Ordering::SeqCst);
-        write_as(&shared, 0, 3, 3, form);
+        // The write moves the URL to model 4, so an empty model 3 is valid.
+        write_as(&shared, 0, 3, 4, form);
         check_members(&shared, &view, &[], Some(3));
         assert_eq!(shared.failures()[1] > 0, breaks, "{form:?}");
     }
