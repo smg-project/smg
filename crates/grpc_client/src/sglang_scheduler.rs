@@ -675,6 +675,8 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             token_usage: load.token_usage,
             active_token_usage: None,
             num_resident_tokens: None,
+            estimated_running_prefill_tokens: None,
+            estimated_prefill_token_rate: None,
             gen_throughput: load.gen_throughput,
             prefill_throughput: load.prefill_throughput,
             cache_hit_rate: load.cache_hit_rate,
@@ -701,6 +703,7 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             kept_used_tokens_age_ms: None,
             kept_total_tokens_age_ms: None,
             sampled_at: None,
+            verdict_excluded: false,
         }
     }
 }

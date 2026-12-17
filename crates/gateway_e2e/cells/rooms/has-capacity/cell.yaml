@@ -1,12 +1,12 @@
-shows: A bare has-capacity passes over the worker whose queue reached the overload threshold, so the other serves every request.
+shows: A bare has-capacity passes over the worker whose queue reached the load limit, so the other serves every request.
 
 workers:
   - name: a
   - name: b
 
 script:
-  # Eight waiting requests reach the gateway's default threshold of
-  # --worker-overload-waiting-requests; seven stay under it.
+  # Eight waiting requests reach the spec's load limit;
+  # seven stay under it.
   - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 8 } }
   - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 7 } }
   - until:

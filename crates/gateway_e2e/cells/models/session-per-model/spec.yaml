@@ -1,10 +1,15 @@
 # Each request goes to the worker that reports the least queued work, among
-# those under the host's overload thresholds, with a sessions rule: the first
-# request of a key is placed by the profile, and the key is pinned to that
-# worker.
+# those under the load limit of 8 waiting requests, with a sessions rule:
+# the first request of a key is placed by the profile, and the key is pinned
+# to that worker.
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   least:
     filter: [healthy, not-overloaded]
@@ -17,3 +22,4 @@ bindings:
   - match: { model: "*" }
     profile: least
     sessions: sticky
+    admission: worker_load

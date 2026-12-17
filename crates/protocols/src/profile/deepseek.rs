@@ -32,12 +32,15 @@
 //! every level keeps thinking on (see `normalize_chat` and
 //! `alias_effort_for_upstream`;
 //! <https://api-docs.deepseek.com/api/create-chat-completion/>).
+//!
+//! The prompt lists only the tools a `tool_choice` lets the model call, as the
+//! vendor's API renders it (see `prompt_tools`).
 
 use serde_json::Value;
 
 use crate::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent, ThinkingType},
-    common::invalid,
+    common::{invalid, Tool, ToolChoice, ToolChoiceValue},
 };
 
 /// The V4 names, as a segment of a model id carries them (`deepseek-v4-pro`,
@@ -132,6 +135,23 @@ pub(super) fn alias_effort_for_upstream(req: &mut ChatCompletionRequest) {
         if let Some(level) = vendor_alias(effort) {
             *effort = level.into();
         }
+    }
+}
+
+/// The tools the vendor's prompt lists under `choice`: none under `none` and
+/// the named tool alone under a named choice; an `allowed_tools` choice keeps
+/// its subset, as the gateway narrows it for every model; `None` (every
+/// declared tool) under `auto` and `required`. Measured
+/// on both versions, on `/chat/completions` (2026-12-15) and on the Anthropic
+/// endpoint's `/v1/messages` (2026-12-16): a request with two tools under
+/// `none` counts the prompt tokens of the same request without tools, and one
+/// naming either tool counts those of the request that declares that tool
+/// alone. With thinking off the API also opens the named call in the prompt;
+/// here the output constraint forces the call instead.
+pub(super) fn prompt_tools(declared: &[Tool], choice: &ToolChoice) -> Option<Vec<Tool>> {
+    match choice {
+        ToolChoice::Value(ToolChoiceValue::None) => Some(Vec::new()),
+        choice => choice.narrow_tools(declared),
     }
 }
 
