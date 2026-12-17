@@ -125,7 +125,11 @@ async fn every_document_case_reads_and_runs_when_binaries_are_built() -> Result<
         cases.retain(|_, case| !case.needs_controller());
     }
     if mock_worker.is_none() {
-        cases.retain(|_, case| !case.needs_mock_worker());
+        for case in cases.values_mut() {
+            if let Case::Printed { decisions, .. } = case {
+                *decisions = None;
+            }
+        }
     }
     let programs = Programs {
         gateway,
@@ -342,6 +346,7 @@ async fn refusals_require_the_exact_status_and_every_phrase_on_stderr() -> Resul
 #[tokio::test]
 async fn controller_refusal_checks_stdout_and_fails_fast_when_spec_is_applied() -> Result<()> {
     let out = tempfile::tempdir()?;
+    let gw_ok = stand_in(out.path(), "smg", "exit 0")?;
     let refuser = stand_in(
         out.path(),
         "ctl-refuse",
@@ -361,7 +366,7 @@ async fn controller_refusal_checks_stdout_and_fails_fast_when_spec_is_applied() 
         contains: vec![phrase.to_owned()],
     };
     let with_ctl = |ctl| Programs {
-        gateway: PathBuf::from("/unused"),
+        gateway: gw_ok.clone(),
         controller: Some(ctl),
         mock_worker: None,
     };
@@ -528,6 +533,12 @@ fn decision_parity_rejects_invalid_definitions() -> Result<()> {
         "workers: [{name: BadName}]\nrequests: [{}]",
         "workers: [{name: a}]\nrequests: [{worker: missing}]",
         "workers: [{name: a, load: 5}]\nrequests: [{}]",
+        "workers: [{name: a, load: {ranks: 5}}]\nrequests: [{}]",
+        "workers: [{name: a, load: {ranks: []}}]\nrequests: [{}]",
+        "workers: [{name: a, load: {ranks: [{}, {}]}}]\nrequests: [{}]",
+        "workers: [{name: a, load: {ranks: [1]}}]\nrequests: [{}]",
+        "workers: [{name: a}]\nrequests: [{loads: {missing: {num_running_reqs: 1}}}]",
+        "workers: [{name: a}]\nrequests: [{error_code: ' '}]",
     ] {
         let parsed: Decisions = serde_yaml::from_str(bad)?;
         assert!(parsed.validate().is_err(), "{bad}");
@@ -544,10 +555,12 @@ fn decision_parity_detects_mismatched_decisions_and_writes_report() -> Result<()
     let a = parity::Answer {
         status: 200,
         worker: Some("a".to_owned()),
+        error_code: None,
     };
     let b = parity::Answer {
         status: 200,
         worker: Some("b".to_owned()),
+        error_code: None,
     };
     parity::compare(
         out.path(),
@@ -565,6 +578,86 @@ fn decision_parity_detects_mismatched_decisions_and_writes_report() -> Result<()
     .expect_err("different workers must fail");
     assert!(err.to_string().contains("request 1"), "{err:#}");
     assert!(out.path().join("decisions.json").is_file());
+    Ok(())
+}
+
+#[test]
+fn decision_parity_rejects_agreed_but_wrong_expectations() -> Result<()> {
+    let out = tempfile::tempdir()?;
+    let a = parity::Answer {
+        status: 200,
+        worker: Some("a".to_owned()),
+        error_code: None,
+    };
+    let b = parity::Answer {
+        status: 200,
+        worker: Some("b".to_owned()),
+        error_code: None,
+    };
+
+    let want_503 =
+        serde_yaml::from_str::<Decisions>("workers: [{name: a}]\nrequests: [{status: 503}]")?
+            .validate()?;
+    let err = parity::compare(
+        out.path(),
+        &want_503,
+        std::slice::from_ref(&a),
+        std::slice::from_ref(&a),
+    )
+    .expect_err("agreed wrong status must fail");
+    assert!(err.to_string().contains("expected status 503"), "{err:#}");
+
+    let want_a = serde_yaml::from_str::<Decisions>(
+        "workers: [{name: a}, {name: b}]\nrequests: [{worker: a}]",
+    )?
+    .validate()?;
+    let err = parity::compare(
+        out.path(),
+        &want_a,
+        std::slice::from_ref(&b),
+        std::slice::from_ref(&b),
+    )
+    .expect_err("agreed wrong worker must fail");
+    assert!(err.to_string().contains("expected worker `a`"), "{err:#}");
+
+    let want_shed = serde_yaml::from_str::<Decisions>(
+        "workers: [{name: a}]\nrequests: [{status: 503, error_code: worker_overload_protection_shed}]",
+    )?
+    .validate()?;
+    let wrong_code = parity::Answer {
+        status: 503,
+        worker: None,
+        error_code: Some("no_available_workers".to_owned()),
+    };
+    let err = parity::compare(
+        out.path(),
+        &want_shed,
+        std::slice::from_ref(&wrong_code),
+        std::slice::from_ref(&wrong_code),
+    )
+    .expect_err("agreed wrong error_code must fail");
+    assert!(
+        err.to_string()
+            .contains("expected error_code `worker_overload_protection_shed`"),
+        "{err:#}"
+    );
+
+    let routed_503 = parity::Answer {
+        status: 503,
+        worker: Some("a".to_owned()),
+        error_code: Some("worker_overload_protection_shed".to_owned()),
+    };
+    let err = parity::compare(
+        out.path(),
+        &want_shed,
+        std::slice::from_ref(&routed_503),
+        std::slice::from_ref(&routed_503),
+    )
+    .expect_err("503 refusal with routed worker must fail");
+    assert!(
+        err.to_string().contains("expected no routed worker"),
+        "{err:#}"
+    );
     Ok(())
 }
 
@@ -617,6 +710,7 @@ fn decision_parity_rejects_missing_or_unknown_worker_on_2xx() -> Result<()> {
     let missing = parity::Answer {
         status: 200,
         worker: None,
+        error_code: None,
     };
     let err = parity::compare(
         out.path(),
@@ -630,6 +724,7 @@ fn decision_parity_rejects_missing_or_unknown_worker_on_2xx() -> Result<()> {
     let unknown = parity::Answer {
         status: 200,
         worker: Some("http://127.0.0.1:9999".to_owned()),
+        error_code: None,
     };
     let err = parity::compare(
         out.path(),
@@ -646,6 +741,7 @@ fn decision_parity_rejects_missing_or_unknown_worker_on_2xx() -> Result<()> {
 async fn controller_refusal_bounds_runtime_threads_and_reports_stderr_on_exit_mismatch(
 ) -> Result<()> {
     let out = tempfile::tempdir()?;
+    let gw_ok = stand_in(out.path(), "smg", "exit 0")?;
     let checked_threads = stand_in(
         out.path(),
         "ctl-threads",
@@ -665,7 +761,7 @@ async fn controller_refusal_bounds_runtime_threads_and_reports_stderr_on_exit_mi
         contains: vec!["bad field".to_owned()],
     };
     let with_ctl = |ctl| Programs {
-        gateway: PathBuf::from("/unused"),
+        gateway: gw_ok.clone(),
         controller: Some(ctl),
         mock_worker: None,
     };
@@ -902,7 +998,13 @@ async fn wait_worker_ready_requires_own_listener_and_live_process() -> Result<()
         Command::new(&dead),
         out.path(),
     )?];
-    sleep(Duration::from_millis(100)).await;
+    timeout(Duration::from_secs(5), async {
+        while bed::standing(&mut dead_procs).is_ok() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("dead stand-in process did not exit")?;
     let err = parity::wait_worker_ready(
         &client,
         &worker,
@@ -913,4 +1015,380 @@ async fn wait_worker_ready_requires_own_listener_and_live_process() -> Result<()
     .expect_err("exited worker process must fail post-probe liveness check");
     assert!(err.to_string().contains("worker-dead ended"), "{err:#}");
     Ok(())
+}
+
+#[tokio::test]
+async fn controller_refusal_rejects_spec_applied_before_immediate_exit() -> Result<()> {
+    let out = tempfile::tempdir()?;
+    let gw_ok = stand_in(out.path(), "smg", "exit 0")?;
+    let apply_then_exit = stand_in(
+        out.path(),
+        "ctl-apply-exit",
+        "echo 'policy spec applied generation=1'\necho 'later error'\nexit 1",
+    )?;
+    let case = Case::Refused {
+        target: RefusalTarget::ControllerStart {
+            input: "input.yaml",
+            bytes: b"apiVersion: smg.policy/v1\n".to_vec(),
+        },
+        exit: 1,
+        contains: vec!["later error".to_owned()],
+    };
+    let programs = Programs {
+        gateway: gw_ok,
+        controller: Some(apply_then_exit),
+        mock_worker: None,
+    };
+    let err = case
+        .check(&programs, &out.path().join("apply-exit"))
+        .await
+        .expect_err("controller that applied the spec before exiting must fail");
+    assert!(err.to_string().contains("applied the spec"), "{err:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn controller_refusal_fails_if_gateway_also_refuses_spec() -> Result<()> {
+    let out = tempfile::tempdir()?;
+    let gw_refuse = stand_in(out.path(), "smg", "echo 'gateway refused' >&2\nexit 1")?;
+    let ctl_refuse = stand_in(out.path(), "ctl", "echo 'controller refused'\nexit 1")?;
+    let case = Case::Refused {
+        target: RefusalTarget::ControllerStart {
+            input: "input.yaml",
+            bytes: b"apiVersion: smg.policy/v1\n".to_vec(),
+        },
+        exit: 1,
+        contains: vec!["controller refused".to_owned()],
+    };
+    let programs = Programs {
+        gateway: gw_refuse,
+        controller: Some(ctl_refuse),
+        mock_worker: None,
+    };
+    let err = case
+        .check(&programs, &out.path().join("gw-refused"))
+        .await
+        .expect_err("gateway refusal must fail a controller-only refusal case");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains(CHECK) && text.contains("gateway refused"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn parity_check_waits_for_next_load_poll_and_pins_single_runtime_thread() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    let out = tempfile::tempdir()?;
+    let run_dir = out.path().join("run");
+    files::own_folders().create(&run_dir)?;
+    let worker_pipe = out.path().join("worker.ready");
+    let gw_pipe = out.path().join("gateway.ready");
+    for pipe in [&worker_pipe, &gw_pipe] {
+        assert!(std::process::Command::new("mkfifo")
+            .arg(pipe)
+            .status()?
+            .success());
+    }
+    let http_loads = Arc::new(AtomicUsize::new(1));
+    let worker_pipe_bg = worker_pipe.clone();
+    let loads_for_admin = Arc::clone(&http_loads);
+    thread::spawn(move || {
+        let line = fs::read_to_string(worker_pipe_bg).unwrap();
+        let mut parts = line.split_whitespace().map(|p| p.parse::<u16>().unwrap());
+        let (port, admin) = (parts.next().unwrap(), parts.next().unwrap());
+        let health = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        thread::spawn(move || {
+            let response = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            for mut stream in health.incoming().flatten() {
+                let _ = stream.read(&mut [0_u8; 4096]);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let admin_listener = TcpListener::bind(("127.0.0.1", admin)).unwrap();
+        let ops_calls = AtomicUsize::new(0);
+        thread::spawn(move || {
+            for mut stream in admin_listener.incoming().flatten() {
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /admin/load/") {
+                    "{}".to_owned()
+                } else {
+                    // Advance http_load every few admin polls so each gateway must wait for it.
+                    let seen = ops_calls.fetch_add(1, Ordering::SeqCst);
+                    let count = 1 + (seen / 3);
+                    loads_for_admin.store(count, Ordering::SeqCst);
+                    format!(
+                        r#"{{"workers":[{{"worker":"http:{port}","calls":{{"http_load":{count}}}}}]}}"#
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+    });
+
+    let gw_pipe_bg = gw_pipe.clone();
+    let loads_for_gw = Arc::clone(&http_loads);
+    thread::spawn(move || {
+        for _ in 0..2 {
+            let file = fs::File::open(&gw_pipe_bg).unwrap();
+            let mut line = String::new();
+            BufReader::new(file).read_line(&mut line).unwrap();
+            let mut parts = line.split_whitespace();
+            let port: u16 = parts.next().unwrap().parse().unwrap();
+            let worker_url = parts.next().unwrap().to_owned();
+            let baseline = loads_for_gw.load(Ordering::SeqCst);
+            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let loads_for_req = Arc::clone(&loads_for_gw);
+            thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let mut buf = [0_u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let response = if req.starts_with("GET /workers") {
+                        let body = format!(
+                            r#"{{"workers":[{{"url":"{worker_url}","is_healthy":true,"engine_load":{{"loads":[{{"num_running_reqs":1}}]}}}}]}}"#
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if loads_for_req.load(Ordering::SeqCst) <= baseline {
+                        let body = r#"{"error":{"code":"stale_load"}}"#;
+                        format!(
+                            "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let body = "{}";
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-smg-routed-worker-id: {worker_url}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+        }
+    });
+
+    let mock_worker = stand_in(
+        out.path(),
+        "mock-worker",
+        &format!(
+            r#"port=""
+admin=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --http-base-port) port="$2"; shift 2 ;;
+    --admin-port) admin="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo "$port $admin" > "{}"
+exec sleep 60"#,
+            worker_pipe.display()
+        ),
+    )?;
+    let gateway = stand_in(
+        out.path(),
+        "smg",
+        &format!(
+            r#"port=""
+worker=""
+threads=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --port) port="$2"; shift 2 ;;
+    --worker-urls) worker="$2"; shift 2 ;;
+    --runtime-worker-threads) threads="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$threads" != "1" ]; then
+  echo "expected --runtime-worker-threads 1, got '$threads'" >&2
+  exit 1
+fi
+echo "$port $worker" > "{}"
+exec sleep 60"#,
+            gw_pipe.display()
+        ),
+    )?;
+    let spec = out.path().join("printed.yaml");
+    files::publish(&spec, b"apiVersion: smg.policy/v1\n")?;
+    let decisions = serde_yaml::from_str::<Decisions>(
+        "workers: [{name: a, load: {num_running_reqs: 1}}]\nrequests: [{worker: a}]",
+    )?
+    .validate()?;
+
+    parity::check(&gateway, &mock_worker, &run_dir, &[], &spec, &decisions).await
+}
+
+#[tokio::test]
+async fn parity_check_distinguishes_503_error_codes_from_body() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+    };
+
+    let out = tempfile::tempdir()?;
+    let run_dir = out.path().join("run");
+    files::own_folders().create(&run_dir)?;
+    let worker_pipe = out.path().join("worker.ready");
+    let gw_pipe = out.path().join("gateway.ready");
+    for pipe in [&worker_pipe, &gw_pipe] {
+        assert!(std::process::Command::new("mkfifo")
+            .arg(pipe)
+            .status()?
+            .success());
+    }
+    let worker_pipe_bg = worker_pipe.clone();
+    thread::spawn(move || {
+        let line = fs::read_to_string(worker_pipe_bg).unwrap();
+        let mut parts = line.split_whitespace().map(|p| p.parse::<u16>().unwrap());
+        let (port, admin) = (parts.next().unwrap(), parts.next().unwrap());
+        let ops = format!(r#"{{"workers":[{{"worker":"http:{port}"}}]}}"#);
+        for (listen_port, body) in [(port, "ok".to_owned()), (admin, ops)] {
+            let listener = TcpListener::bind(("127.0.0.1", listen_port)).unwrap();
+            thread::spawn(move || {
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.read(&mut [0_u8; 4096]);
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+        }
+    });
+
+    let gw_pipe_bg = gw_pipe.clone();
+    thread::spawn(move || {
+        for code in ["worker_overload_protection_shed", "no_available_workers"] {
+            let file = fs::File::open(&gw_pipe_bg).unwrap();
+            let mut line = String::new();
+            BufReader::new(file).read_line(&mut line).unwrap();
+            let mut parts = line.split_whitespace();
+            let port: u16 = parts.next().unwrap().parse().unwrap();
+            let worker_url = parts.next().unwrap().to_owned();
+            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let mut buf = [0_u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let response = if req.starts_with("GET /workers") {
+                        let body = format!(
+                            r#"{{"workers":[{{"url":"{worker_url}","is_healthy":true}}]}}"#
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#);
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+        }
+    });
+
+    let mock_worker = stand_in(
+        out.path(),
+        "mock-worker",
+        &format!(
+            r#"port=""
+admin=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --http-base-port) port="$2"; shift 2 ;;
+    --admin-port) admin="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo "$port $admin" > "{}"
+exec sleep 60"#,
+            worker_pipe.display()
+        ),
+    )?;
+    let gateway = stand_in(
+        out.path(),
+        "smg",
+        &format!(
+            r#"port=""
+worker=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --port) port="$2"; shift 2 ;;
+    --worker-urls) worker="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo "$port $worker" > "{}"
+exec sleep 60"#,
+            gw_pipe.display()
+        ),
+    )?;
+    let spec = out.path().join("printed.yaml");
+    files::publish(&spec, b"apiVersion: smg.policy/v1\n")?;
+    let decisions =
+        serde_yaml::from_str::<Decisions>("workers: [{name: a}]\nrequests: [{status: 503}]")?
+            .validate()?;
+
+    let err = parity::check(&gateway, &mock_worker, &run_dir, &[], &spec, &decisions)
+        .await
+        .expect_err("different 503 error codes must diverge");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("worker_overload_protection_shed") && text.contains("no_available_workers"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn workers_ready_accepts_single_rank_load_override() {
+    let worker = parity::RunningWorker {
+        name: "a".to_owned(),
+        url: "http://127.0.0.1:9001".to_owned(),
+        admin: "http://127.0.0.1:9002".to_owned(),
+        listener: "http:9001".to_owned(),
+        load: Some(serde_json::json!({
+            "token_usage": 0.25,
+            "ranks": [{ "num_running_reqs": 2 }]
+        })),
+    };
+    let list = serde_json::json!({
+        "workers": [{
+            "url": "http://127.0.0.1:9001",
+            "is_healthy": true,
+            "engine_load": {
+                "loads": [{ "num_running_reqs": 2, "token_usage": 0.25 }]
+            }
+        }]
+    });
+    assert!(
+        parity::workers_ready(&list, &[worker]),
+        "single-rank `ranks` load override must match reported rank-0 row"
+    );
 }

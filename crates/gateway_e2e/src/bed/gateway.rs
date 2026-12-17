@@ -17,7 +17,7 @@ use crate::{
 /// How often the gateway, or the controller above it, reads the workers'
 /// load reports, in milliseconds: a cell waits for a report to be read, so
 /// the read is frequent.
-pub(super) const LOAD_READ_MS: &str = "100";
+pub(crate) const LOAD_READ_MS: &str = "100";
 
 /// One gateway of a bed.
 #[derive(Debug, Clone, PartialEq, Eq)]

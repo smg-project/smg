@@ -366,6 +366,8 @@ impl Case {
                     .as_deref()
                     .context("no controller binary is configured")?;
                 files::publish(&dir.join(input), bytes)?;
+                // A controller-only refusal is one the gateway accepts.
+                check_gateway_spec(&programs.gateway, dir, input, 0, &[]).await?;
                 check_controller_spec(controller, dir, input, *exit, contains).await
             }
             Self::Refused {
@@ -444,8 +446,8 @@ async fn check_controller_spec(
     exit: u8,
     contains: &[String],
 ) -> Result<()> {
-    let stdout = dir.join("check.stdout");
-    let stderr = dir.join("check.stderr");
+    let stdout = dir.join("controller.stdout");
+    let stderr = dir.join("controller.stderr");
     let mut command = Command::new(controller);
     command
         .current_dir(dir)
@@ -469,7 +471,8 @@ async fn check_controller_spec(
         .kill_on_drop(true)
         .stdout(files::create_own_file(&stdout)?)
         .stderr(files::create_own_file(&stderr)?);
-    let mut child = command.spawn().context("starting smg-grand-central")?;
+    let mut child =
+        bed::spawn_past_busy_file(&mut command).context("starting smg-grand-central")?;
     let status = timeout(Duration::from_secs(30), async {
         let accepted = async {
             loop {
@@ -493,6 +496,10 @@ async fn check_controller_spec(
     let Some(status) = status else {
         bail!("smg-grand-central accepted the spec, expected exit {exit}");
     };
+    ensure!(
+        !files::log_holds(&stdout, APPLIED_LOG),
+        "smg-grand-central applied the spec before it exited with {status}"
+    );
     ensure!(
         status.code() == Some(i32::from(exit)),
         "expected exit {exit}, got {status}: stdout={} stderr={}",
@@ -540,7 +547,8 @@ async fn invoke(command: &mut Command, stdout: &Path, stderr: &Path, exit: u8) -
         .kill_on_drop(true)
         .stdout(files::create_own_file(stdout)?)
         .stderr(files::create_own_file(stderr)?);
-    let status = timeout(Duration::from_secs(30), command.status())
+    let mut child = bed::spawn_past_busy_file(command)?;
+    let status = timeout(Duration::from_secs(30), child.wait())
         .await
         .context("smg did not exit within 30 s")??;
     ensure!(

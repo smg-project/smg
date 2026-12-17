@@ -19,16 +19,15 @@ use tokio::{
 };
 
 use crate::{
-    bed::{self, Ports, Program, HANDED, HOST},
+    bed::{self, name_of_url, post_load, Ports, Program, HANDED, HOST, LOAD_READ_MS},
     cell::is_plain_name,
     files, http,
+    script::{self, CHAT, MODEL, ROUTED_WORKER},
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(50);
-const LOAD_READ_MS: &str = "100";
-const ROUTED_WORKER_HEADER: &str = "x-smg-routed-worker-id";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +50,8 @@ struct RequestSpec {
     #[serde(default = "one")]
     count: NonZeroUsize,
     #[serde(default)]
+    loads: BTreeMap<String, Value>,
+    #[serde(default)]
     headers: BTreeMap<String, String>,
     #[serde(default = "default_prompt")]
     prompt: String,
@@ -58,6 +59,8 @@ struct RequestSpec {
     status: u16,
     #[serde(default)]
     worker: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
 }
 
 fn one() -> NonZeroUsize {
@@ -70,6 +73,33 @@ fn default_prompt() -> String {
 
 const fn ok_status() -> u16 {
     200
+}
+
+fn normalize_rank0_load(load: &Value) -> Result<serde_json::Map<String, Value>> {
+    let object = load.as_object().context("load must be a JSON object")?;
+    let mut merged = serde_json::Map::new();
+    for (key, value) in object {
+        if key != "ranks" {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(ranks) = object.get("ranks") {
+        let ranks = ranks
+            .as_array()
+            .context("`load.ranks` must be a JSON array")?;
+        ensure!(
+            ranks.len() == 1,
+            "`load.ranks` must have one entry for single-rank parity workers, got {}",
+            ranks.len()
+        );
+        let rank0 = ranks[0]
+            .as_object()
+            .context("`load.ranks[0]` must be a JSON object")?;
+        for (key, value) in rank0 {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(merged)
 }
 
 impl Decisions {
@@ -94,17 +124,29 @@ impl Decisions {
                 "duplicate worker name `{}`",
                 worker.name
             );
-            ensure!(
-                worker.load.as_ref().is_none_or(Value::is_object),
-                "worker `{}` load must be a JSON object",
-                worker.name
-            );
+            if let Some(load) = &worker.load {
+                normalize_rank0_load(load).with_context(|| format!("worker `{}`", worker.name))?;
+            }
         }
         for request in &self.requests {
+            for (worker, load) in &request.loads {
+                ensure!(
+                    names.contains(worker.as_str()),
+                    "request sets load for unknown worker `{worker}`"
+                );
+                normalize_rank0_load(load)
+                    .with_context(|| format!("request load for worker `{worker}`"))?;
+            }
             if let Some(worker) = &request.worker {
                 ensure!(
                     names.contains(worker.as_str()),
                     "request expects unknown worker `{worker}`"
+                );
+            }
+            if let Some(code) = &request.error_code {
+                ensure!(
+                    !code.trim().is_empty(),
+                    "request `error_code` must not be blank"
                 );
             }
             for header in request.headers.keys() {
@@ -132,6 +174,7 @@ pub(super) struct RunningWorker {
 pub(super) struct Answer {
     pub(super) status: u16,
     pub(super) worker: Option<String>,
+    pub(super) error_code: Option<String>,
 }
 
 struct WorkerBed {
@@ -162,10 +205,13 @@ impl Runner<'_> {
         requests: &[RequestSpec],
         worker_procs: &mut [Program],
     ) -> Result<Vec<Answer>> {
+        if requests.iter().any(|req| !req.loads.is_empty()) {
+            self.reset_loads().await?;
+        }
         let deadline = Instant::now() + START_TIMEOUT;
         let mut tries = 1;
         let mut failed_ports = Vec::new();
-        let (proc, gw_url, _ports) = loop {
+        let (mut proc, gw_url, _ports) = loop {
             let ports = HANDED.pick(2)?;
             match self
                 .start_gateway_once(label, &ports, flags, spec, worker_procs, deadline)
@@ -180,9 +226,33 @@ impl Runner<'_> {
             }
         };
         drop(failed_ports);
-        let result = self.send_requests(&gw_url, requests).await;
+        let result = self
+            .send_requests(&gw_url, requests, &mut proc, worker_procs)
+            .await;
         proc.stop().await;
         result
+    }
+
+    async fn reset_loads(&self) -> Result<()> {
+        for worker in &self.workers {
+            if let Some(load) = &worker.load {
+                post_load(&self.client, &worker.admin, &worker.listener, load).await?;
+            } else {
+                let url = format!("{}/admin/load/{}", worker.admin, worker.listener);
+                let resp = self
+                    .client
+                    .delete(&url)
+                    .timeout(http::CONTROL_TIMEOUT)
+                    .send()
+                    .await?;
+                ensure!(
+                    resp.status().is_success(),
+                    "DELETE {url} returned {}",
+                    resp.status()
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn start_gateway_once(
@@ -214,6 +284,11 @@ impl Runner<'_> {
             "--load-monitor-interval-ms",
             LOAD_READ_MS,
         ]);
+        if !flags.iter().any(|arg| {
+            arg == "--runtime-worker-threads" || arg.starts_with("--runtime-worker-threads=")
+        }) {
+            cmd.args(["--runtime-worker-threads", "1"]);
+        }
         if let Some(spec) = spec {
             cmd.arg("--policy-spec").arg(spec);
         }
@@ -223,7 +298,7 @@ impl Runner<'_> {
         let mut proc = Program::spawn(label.to_owned(), cmd, self.dir)?;
         let gw_url = format!("http://{HOST}:{port}");
         if let Err(error) = self
-            .wait_ready(&gw_url, &mut proc, worker_procs, deadline)
+            .wait_loads_ready(&gw_url, &self.workers, &mut proc, worker_procs, deadline)
             .await
         {
             proc.stop().await;
@@ -232,9 +307,10 @@ impl Runner<'_> {
         Ok((proc, gw_url))
     }
 
-    async fn wait_ready(
+    async fn wait_loads_ready(
         &self,
         gw_url: &str,
+        workers: &[RunningWorker],
         proc: &mut Program,
         worker_procs: &mut [Program],
         deadline: Instant,
@@ -243,7 +319,7 @@ impl Runner<'_> {
         timeout_at(deadline.into(), async {
             loop {
                 if let Ok(list) = http::get_json(&self.client, &url).await {
-                    if workers_ready(&list, &self.workers) {
+                    if workers_ready(&list, workers) {
                         return Ok::<(), anyhow::Error>(());
                     }
                 }
@@ -260,16 +336,86 @@ impl Runner<'_> {
                 proc.tail()
             )
         })??;
+
+        // `/workers` exposes the monitor snapshot before `WorkerMonitor::end_tick`
+        // updates overload flags and before Grand Central's task stores `newest`.
+        // On `--runtime-worker-threads 1`, waiting for the next `/get_load` poll
+        // on every load-bearing worker proves the previous poll finished `end_tick`
+        // and yielded to its timer, draining Grand Central's task first.
+        let stated: Vec<&RunningWorker> = workers.iter().filter(|w| w.load.is_some()).collect();
+        if !stated.is_empty() {
+            let mut before = Vec::with_capacity(stated.len());
+            for worker in &stated {
+                before.push(http_load_count(&self.client, worker).await?);
+            }
+            timeout_at(deadline.into(), async {
+                loop {
+                    let mut all_advanced = true;
+                    for (worker, &prev) in stated.iter().zip(&before) {
+                        match http_load_count(&self.client, worker).await {
+                            Ok(now) if now > prev => {}
+                            _ => {
+                                all_advanced = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_advanced {
+                        if let Ok(list) = http::get_json(&self.client, &url).await {
+                            if workers_ready(&list, workers) {
+                                return Ok::<(), anyhow::Error>(());
+                            }
+                        }
+                    }
+                    bed::standing(slice::from_mut(proc))?;
+                    bed::standing(worker_procs)?;
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "{} gateway did not complete a follow-up load poll\n{}",
+                    proc.name,
+                    proc.tail()
+                )
+            })??;
+        }
         bed::standing(slice::from_mut(proc))?;
         bed::standing(worker_procs)
     }
 
-    async fn send_requests(&self, gw_url: &str, requests: &[RequestSpec]) -> Result<Vec<Answer>> {
-        let endpoint = format!("{gw_url}/v1/chat/completions");
+    async fn send_requests(
+        &self,
+        gw_url: &str,
+        requests: &[RequestSpec],
+        proc: &mut Program,
+        worker_procs: &mut [Program],
+    ) -> Result<Vec<Answer>> {
+        let endpoint = format!("{gw_url}{CHAT}");
+        let mut active = self.workers.clone();
         let mut answers = Vec::new();
         for request in requests {
+            if !request.loads.is_empty() {
+                for (name, load) in &request.loads {
+                    let worker = active
+                        .iter_mut()
+                        .find(|w| w.name == *name)
+                        .with_context(|| format!("unknown worker `{name}`"))?;
+                    post_load(&self.client, &worker.admin, &worker.listener, load).await?;
+                    worker.load = Some(load.clone());
+                }
+                self.wait_loads_ready(
+                    gw_url,
+                    &active,
+                    proc,
+                    worker_procs,
+                    Instant::now() + START_TIMEOUT,
+                )
+                .await?;
+            }
             let body = json!({
-                "model": "mock-model",
+                "model": MODEL,
                 "messages": [{ "role": "user", "content": request.prompt }],
             });
             for _ in 0..request.count.get() {
@@ -285,24 +431,38 @@ impl Runner<'_> {
                 let status = response.status().as_u16();
                 let routed = response
                     .headers()
-                    .get(ROUTED_WORKER_HEADER)
+                    .get(ROUTED_WORKER)
                     .and_then(|val| val.to_str().ok())
                     .map(|raw| {
-                        let trimmed = raw.trim_end_matches('/');
-                        self.workers
-                            .iter()
-                            .find(|worker| worker.url == trimmed)
-                            .map_or_else(|| raw.to_owned(), |worker| worker.name.clone())
+                        name_of_url(
+                            self.workers
+                                .iter()
+                                .map(|worker| (worker.name.as_str(), worker.url.as_str())),
+                            raw,
+                        )
+                        .unwrap_or(raw)
+                        .to_owned()
                     });
-                let _ = response.bytes().await?;
+                let text = response.text().await?;
+                let error_code = script::error_code(&text);
                 answers.push(Answer {
                     status,
                     worker: routed,
+                    error_code,
                 });
             }
         }
         Ok(answers)
     }
+}
+
+async fn http_load_count(client: &Client, worker: &RunningWorker) -> Result<u64> {
+    let url = format!("{}/admin/ops/all", worker.admin);
+    let ops = http::get_json(client, &url).await?;
+    let count = bed::rows(&ops)
+        .find(|row| row["worker"] == worker.listener.as_str())
+        .and_then(|row| row["calls"]["http_load"].as_u64());
+    count.with_context(|| format!("{url} states no http_load count for {}", worker.listener))
 }
 
 pub(super) async fn check(
@@ -410,8 +570,7 @@ async fn start_workers_once(
         bed::standing(&mut procs)?;
         for worker in &workers {
             if let Some(load) = &worker.load {
-                let url = format!("{}/admin/load/{}", worker.admin, worker.listener);
-                http::post_json(client, &url, load).await?;
+                post_load(client, &worker.admin, &worker.listener, load).await?;
             }
         }
         Ok(())
@@ -462,23 +621,18 @@ pub(super) async fn wait_worker_ready(
     bed::standing(procs)
 }
 
-fn workers_ready(list: &Value, workers: &[RunningWorker]) -> bool {
-    let Some(rows) = list
-        .get("workers")
-        .and_then(Value::as_array)
-        .or_else(|| list.as_array())
-    else {
-        return false;
-    };
+pub(super) fn workers_ready(list: &Value, workers: &[RunningWorker]) -> bool {
     workers.iter().all(|worker| {
-        let Some(row) = rows
-            .iter()
+        let Some(row) = bed::rows(list)
             .find(|row| row["url"] == worker.url.as_str() && row["is_healthy"] == true)
         else {
             return false;
         };
-        let Some(expected) = worker.load.as_ref().and_then(Value::as_object) else {
+        let Some(load) = &worker.load else {
             return true;
+        };
+        let Ok(expected) = normalize_rank0_load(load) else {
+            return false;
         };
         let Some(first) = row["engine_load"]["loads"]
             .as_array()
@@ -519,19 +673,22 @@ pub(super) fn compare(
             if flag != spec {
                 write_decisions(dir, from_flags, from_spec)?;
                 bail!(
-                    "request {index}: flags decided (status {}, worker {:?}), printed spec decided (status {}, worker {:?})",
+                    "request {index}: flags decided (status {}, worker {:?}, error_code {:?}), printed spec decided (status {}, worker {:?}, error_code {:?})",
                     flag.status,
                     flag.worker,
+                    flag.error_code,
                     spec.status,
-                    spec.worker
+                    spec.worker,
+                    spec.error_code
                 );
             }
             ensure!(
                 flag.status == request.status,
-                "request {index}: expected status {}, got {} (worker {:?})",
+                "request {index}: expected status {}, got {} (worker {:?}, error_code {:?})",
                 request.status,
                 flag.status,
-                flag.worker
+                flag.worker,
+                flag.error_code
             );
             if let Some(expected) = &request.worker {
                 ensure!(
@@ -548,6 +705,20 @@ pub(super) fn compare(
                     flag.status,
                     flag.worker
                 );
+            } else if request.status >= 400 {
+                ensure!(
+                    flag.worker.is_none(),
+                    "request {index}: expected no routed worker on status {}, got {:?}",
+                    flag.status,
+                    flag.worker
+                );
+            }
+            if let Some(expected) = &request.error_code {
+                ensure!(
+                    flag.error_code.as_deref() == Some(expected.as_str()),
+                    "request {index}: expected error_code `{expected}`, got {:?}",
+                    flag.error_code
+                );
             }
             index += 1;
         }
@@ -559,7 +730,13 @@ fn write_decisions(dir: &Path, from_flags: &[Answer], from_spec: &[Answer]) -> R
     let format = |answers: &[Answer]| -> Vec<Value> {
         answers
             .iter()
-            .map(|ans| json!({ "status": ans.status, "worker": ans.worker }))
+            .map(|ans| {
+                json!({
+                    "status": ans.status,
+                    "worker": ans.worker,
+                    "error_code": ans.error_code,
+                })
+            })
             .collect()
     };
     let report = json!({

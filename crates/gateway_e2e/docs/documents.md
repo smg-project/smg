@@ -25,7 +25,9 @@ itself, and resolves the controller or mock worker only when a selected case
 needs it. Use `--gateway-bin`, `--controller-bin` or `--mock-worker-bin` to
 check other builds. `--jobs` limits how many cases run at once. It defaults to
 half the available cores, rounded down and limited to 1–8.
-Each command has 30 seconds to exit.
+Each refusal or print command has 30 seconds to exit. Under `decisions`, each
+worker or gateway start has 30 seconds to become ready and each request has
+15 seconds.
 
 `cargo test -p gateway-e2e --lib documents::tests` always reads every case.
 It also tests the runner with short shell programs. A wrong status, an
@@ -37,7 +39,8 @@ to exercise the real-binary tests. One runs every case and keeps the run
 directory on failure. Another verifies that every controller refusal passes
 `smg --check-policy-spec` and fails fast when `smg-grand-central` accepts a
 valid spec. A third checks five refusals twice, failing when the last required
-phrase is replaced with the case name.
+phrase is replaced with the case name. A fourth verifies that real flag-versus-
+spec decision divergence fails and writes `decisions.json`.
 
 ## Add a case
 
@@ -69,10 +72,13 @@ Three commands are supported for `kind: refused`:
 - `smg --check-policy-spec`: takes `spec`. Copies the input byte for byte and
   runs `smg --check-policy-spec --grand-central on --policy-spec FILE`. Checks
   `contains` against stderr.
-- `smg-grand-central --spec-file`: takes `spec`. Runs `smg-grand-central` on
-  ephemeral loopback ports (`127.0.0.1:0`) with `--spec-file FILE`, no workers
-  and no traffic. Fails immediately if the controller logs that it applied the
-  spec. Checks `contains` against stdout, where controller startup logs write.
+- `smg-grand-central --spec-file`: takes `spec`. First checks that
+  `smg --check-policy-spec` exits 0 so the refusal stays controller-only, then
+  runs `smg-grand-central` on ephemeral loopback ports (`127.0.0.1:0`) with
+  `--spec-file FILE`, no workers and no traffic. Fails immediately if the
+  controller logs that it applied the spec (including if it exits after
+  applying). Checks `contains` against stdout, where controller startup logs
+  write.
 - `smg --print-policy-spec`: takes `flags` (one or more arguments) instead of
   `spec`. Runs `smg --print-policy-spec` and checks `contains` against stderr.
 
@@ -125,11 +131,12 @@ stdout to the policy check without the routing flags. Both commands must exit 0.
 
 A printed case may also declare `decisions` with `workers` (each with a plain
 `name` and optional stated `load`) and `requests` (each with optional `count`,
-`headers`, `prompt`, expected `status` and expected `worker`). The harness
-starts mock workers, posts any stated loads, and runs the same requests through
-`smg launch --grand-central on <flags>` and through
-`smg launch --grand-central on --policy-spec printed.yaml`. Every request must
-produce the exact same status and routed worker on both gateways.
+per-request `loads`, `headers`, `prompt`, expected `status`, expected `worker`,
+and expected `error_code`). The harness starts mock workers, posts any stated
+loads, and runs the same requests through `smg launch --grand-central on <flags>`
+and through `smg launch --grand-central on --policy-spec printed.yaml`. Every
+request must produce the exact same status, routed worker, and error code on
+both gateways.
 
 ## Read the results
 
@@ -143,8 +150,10 @@ its location. `--out DIR` names the run directory instead. The run keeps it,
 and it must be new or empty.
 
 Look under `<group>/<case>/` for `input.yaml` or `input.json`
-on a refusal, or for `printed.yaml` and `print.stderr` on a print.
-Each check writes `check.stdout` and `check.stderr`.
+on a file refusal, or for `printed.yaml` and `print.stderr` on a print.
+Each gateway file check writes `check.stdout` and `check.stderr`. A controller
+refusal also writes `controller.stdout` and `controller.stderr`. A refused
+print writes `print.stdout` and `print.stderr` instead, and no input file.
 If the YAML values differ, the harness also saves the parsed expectation as
 `expected.yaml` beside `printed.yaml`.
 When `decisions` runs, worker and gateway logs live in `worker-<name>.log`,

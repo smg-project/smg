@@ -13,3 +13,4 @@ decisions:
   requests:
     - count: 3
       status: 503
+      error_code: worker_overload_protection_shed

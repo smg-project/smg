@@ -72,18 +72,18 @@ impl Bed {
     /// The cell's name of the worker the gateway names in an answer's
     /// routed-worker header.
     pub fn name_of(&self, routed: &str) -> Option<&str> {
-        let routed = routed.trim_end_matches('/');
-        self.workers
-            .iter()
-            .find(|worker| worker.url == routed)
-            .map(|worker| worker.name.as_str())
+        name_of_url(
+            self.workers
+                .iter()
+                .map(|worker| (worker.name.as_str(), worker.url.as_str())),
+            routed,
+        )
     }
 
     /// Makes a worker state `load` in its reports from now on. The worker
     /// refuses a field it does not take.
     pub async fn state_load(&self, client: &Client, worker: &Worker, load: &Value) -> Result<()> {
-        let url = format!("{}/admin/load/{}", worker.admin, worker.listener);
-        http::post_json(client, &url, load).await.map(drop)
+        post_load(client, &worker.admin, &worker.listener, load).await
     }
 
     /// How many generation requests a worker says it received, whoever sent
@@ -96,6 +96,28 @@ impl Bed {
             .and_then(|row| row["requests"].as_u64());
         count.ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))
     }
+}
+
+/// The cell's name of the worker at `routed`.
+pub(crate) fn name_of_url<'a>(
+    mut workers: impl Iterator<Item = (&'a str, &'a str)>,
+    routed: &str,
+) -> Option<&'a str> {
+    let routed = routed.trim_end_matches('/');
+    workers
+        .find(|(_, url)| *url == routed)
+        .map(|(name, _)| name)
+}
+
+/// Posts `load` to a mock worker's admin load endpoint for `listener`.
+pub(crate) async fn post_load(
+    client: &Client,
+    admin: &str,
+    listener: &str,
+    load: &Value,
+) -> Result<()> {
+    let url = format!("{admin}/admin/load/{listener}");
+    http::post_json(client, &url, load).await.map(drop)
 }
 
 /// Whether a mock worker's admin API lists the listener called `listener`.

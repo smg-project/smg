@@ -43,9 +43,10 @@ use self::{
 };
 pub use self::{gateway::Load, worker::Worker};
 pub(crate) use self::{
+    gateway::LOAD_READ_MS,
     ports::{Ports, HANDED},
     run_folder::own_run_folder,
-    worker::lists as worker_lists,
+    worker::{lists as worker_lists, name_of_url, post_load},
 };
 use crate::{
     cell::{self, Loaded, SPEC_FILE},
@@ -447,7 +448,7 @@ pub(crate) fn try_again(error: &anyhow::Error, tries: u32, deadline: Instant) ->
 
 /// The rows of a `{"workers": [...]}` answer, which the gateway's worker
 /// list and the mock worker's admin API both give.
-fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
     answer["workers"].as_array().into_iter().flatten()
 }
 
@@ -455,7 +456,7 @@ fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
 /// be held open for writing by a child that another thread forked and that
 /// has not yet become its own program: the start then fails with "text file
 /// busy" until that child has gone on, which takes no more than a moment.
-fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
+pub(crate) fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
     let mut tries = 0;
     loop {
         match command.spawn() {
