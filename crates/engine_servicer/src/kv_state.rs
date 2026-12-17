@@ -124,33 +124,56 @@ impl StoredTail {
     }
 }
 
+/// Rare per-block metadata boxed out of [`LiveBlock`] so ordinary text blocks
+/// do not pay 32 bytes for absent LoRA IDs and multimodal extra keys.
+#[derive(Debug)]
+struct LiveBlockExtras {
+    lora_id: Option<i64>,
+    extra_keys: Box<[common::KvBlockExtraKey]>,
+}
+
+const FLAG_HAS_PARENT: u8 = 1 << 0;
+const FLAG_HAS_CACHE_LEVEL: u8 = 1 << 1;
+
 /// One live block, as the relay can emit it again.
 #[derive(Debug)]
 pub(crate) struct LiveBlock {
     pub hash: i64,
-    /// The hash the block chains from: the previous block of its store, or
-    /// the store's `parent_block_hash` for the first.
-    pub parent: Option<i64>,
+    /// The hash the block chains from when `FLAG_HAS_PARENT` is set.
+    parent: i64,
+    /// Store order across the relay's lifetime; a snapshot keeps it.
+    pub order: u64,
+    pub tokens: Box<[u32]>,
+    pub tail: Arc<StoredTail>,
+    extras: Option<Box<LiveBlockExtras>>,
     /// The tier it is live on (a `KvCacheTier` value).
     pub tier: i32,
     /// The cache-group lane it is live on: 0 for the main-attention group
     /// and for a publisher without groups, `group_idx + 1` for a group of
     /// another kind (see [`LiveState`]).
     pub lane: u32,
-    pub tokens: Box<[u32]>,
     pub block_size: i32,
-    pub lora_id: Option<i64>,
-    pub cache_level: Option<i32>,
-    pub extra_keys: Box<[common::KvBlockExtraKey]>,
-    pub tail: Arc<StoredTail>,
-    /// Store order across the relay's lifetime; a snapshot keeps it.
-    pub order: u64,
     /// The block's encoded size on the wire, the same when the relay emits
     /// it again.
     pub wire_len: u32,
+    /// Cache level when `FLAG_HAS_CACHE_LEVEL` is set.
+    cache_level: i32,
+    flags: u8,
 }
 
+const _: () = assert!(size_of::<LiveBlock>() <= 80);
+
 impl LiveBlock {
+    #[inline]
+    fn parent(&self) -> Option<i64> {
+        (self.flags & FLAG_HAS_PARENT != 0).then_some(self.parent)
+    }
+
+    #[inline]
+    fn cache_level(&self) -> Option<i32> {
+        (self.flags & FLAG_HAS_CACHE_LEVEL != 0).then_some(self.cache_level)
+    }
+
     /// The bytes the block takes in a `KvBlocksStored`: its message behind
     /// the field's tag and length.
     fn entry_len(&self) -> usize {
@@ -360,22 +383,37 @@ impl LiveState {
                 }
             } else {
                 self.order += 1;
+                let mut flags = 0u8;
+                if parent.is_some() {
+                    flags |= FLAG_HAS_PARENT;
+                }
+                if block.cache_level.is_some() {
+                    flags |= FLAG_HAS_CACHE_LEVEL;
+                }
+                let extras = if block.lora_id.is_some() || !block.extra_keys.is_empty() {
+                    Some(Box::new(LiveBlockExtras {
+                        lora_id: block.lora_id,
+                        extra_keys: block.extra_keys.clone().into_boxed_slice(),
+                    }))
+                } else {
+                    None
+                };
                 blocks.insert(
                     key,
                     Entry {
                         block: Arc::new(LiveBlock {
                             hash: block.block_hash,
-                            parent,
+                            parent: parent.unwrap_or(0),
+                            order: self.order,
+                            tokens: block.token_ids.clone().into_boxed_slice(),
+                            tail: Arc::clone(&tail),
+                            extras,
                             tier,
                             lane,
-                            tokens: block.token_ids.clone().into_boxed_slice(),
                             block_size: block.block_size,
-                            lora_id: block.lora_id,
-                            cache_level: block.cache_level,
-                            extra_keys: block.extra_keys.clone().into_boxed_slice(),
-                            tail: Arc::clone(&tail),
-                            order: self.order,
                             wire_len: u32::try_from(block.encoded_len()).unwrap_or(u32::MAX),
+                            cache_level: block.cache_level.unwrap_or(0),
+                            flags,
                         }),
                         copies: 1,
                     },
@@ -747,14 +785,23 @@ fn cut_chunks(
 /// its own. Left among the main lane they would hoist a main block ahead of
 /// its own parent; all ahead of it, a whole lane would wait.
 fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
+    const NO_NEXT: u32 = u32::MAX;
     let (mut entries, mut grouped): (Vec<SnapshotEntry>, Vec<SnapshotEntry>) = entries
         .into_iter()
         .partition(|entry| entry.block.lane == MAIN_LANE);
     entries.sort_unstable_by_key(|entry| entry.block.order);
     grouped.sort_unstable_by_key(|entry| entry.block.order);
-    let mut by_hash: HashMap<i64, Vec<usize>> = HashMap::with_capacity(entries.len());
-    for (index, entry) in entries.iter().enumerate() {
-        by_hash.entry(entry.block.hash).or_default().push(index);
+    // Flat intrusive lists of same-hash entries (across tiers): prepending in
+    // reverse preserves ascending `entries` order without allocating a `Vec`
+    // per block.
+    assert!(entries.len() < NO_NEXT as usize);
+    let mut head: HashMap<i64, u32> = HashMap::with_capacity(entries.len());
+    let mut next: Vec<u32> = vec![NO_NEXT; entries.len()];
+    for index in (0..entries.len()).rev() {
+        let idx = index as u32;
+        if let Some(prev) = head.insert(entries[index].block.hash, idx) {
+            next[index] = prev;
+        }
     }
     let units: usize = entries
         .iter()
@@ -768,7 +815,8 @@ fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
         out.push(Arc::clone(&entry.block));
     }
     let mut done = vec![false; entries.len()];
-    let mut path: Vec<i64> = Vec::new();
+    // Stores head indices of ancestor chains so emission avoids a second hash lookup.
+    let mut path: Vec<u32> = Vec::new();
     let push_units = |index: usize, out: &mut Vec<Arc<LiveBlock>>| {
         let entry = &entries[index];
         for _ in 0..entry.copies {
@@ -780,33 +828,40 @@ fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
             continue;
         }
         path.clear();
-        let mut cursor = entries[index].block.parent;
+        let mut cursor = entries[index].block.parent();
         while let Some(hash) = cursor {
-            let Some(indices) = by_hash.get(&hash) else {
+            let Some(&first) = head.get(&hash) else {
                 // Not live: the gateway starts a chain there, as it did
                 // when the parent left the engine before its child.
                 break;
             };
-            if done[indices[0]] {
+            if done[first as usize] {
                 break;
             }
             // Every tier's entry of a hash is marked and emitted together.
-            for &sibling in indices {
-                done[sibling] = true;
+            let mut sibling = first;
+            while sibling != NO_NEXT {
+                done[sibling as usize] = true;
+                sibling = next[sibling as usize];
             }
-            path.push(hash);
-            cursor = entries[indices[0]].block.parent;
+            path.push(first);
+            cursor = entries[first as usize].block.parent();
         }
-        for hash in path.iter().rev() {
-            for &ancestor in &by_hash[hash] {
-                push_units(ancestor, &mut out);
+        for &first in path.iter().rev() {
+            let mut ancestor = first;
+            while ancestor != NO_NEXT {
+                push_units(ancestor as usize, &mut out);
+                ancestor = next[ancestor as usize];
             }
         }
-        for &sibling in &by_hash[&entries[index].block.hash] {
-            if !done[sibling] {
-                done[sibling] = true;
-                push_units(sibling, &mut out);
+        let mut sibling = head[&entries[index].block.hash];
+        while sibling != NO_NEXT {
+            let s = sibling as usize;
+            if !done[s] {
+                done[s] = true;
+                push_units(s, &mut out);
             }
+            sibling = next[s];
         }
     }
     if let Some(entry) = &leading {
@@ -840,7 +895,7 @@ fn stored_events(units: &[Arc<LiveBlock>], events: &mut Vec<common::KvCacheEvent
         if !is_copy(units, start) {
             while end < units.len()
                 && !is_copy(units, end)
-                && units[end].parent == Some(units[end - 1].hash)
+                && units[end].parent() == Some(units[end - 1].hash)
                 && units[end].tier == units[end - 1].tier
                 && Arc::ptr_eq(&units[end].tail, &units[end - 1].tail)
             {
@@ -863,12 +918,16 @@ fn stored_event(run: &[Arc<LiveBlock>]) -> common::KvCacheEvent {
                     block_hash: block.hash,
                     token_ids: block.tokens.to_vec(),
                     block_size: block.block_size,
-                    lora_id: block.lora_id,
-                    cache_level: block.cache_level,
-                    extra_keys: block.extra_keys.to_vec(),
+                    lora_id: block.extras.as_ref().and_then(|e| e.lora_id),
+                    cache_level: block.cache_level(),
+                    extra_keys: block
+                        .extras
+                        .as_ref()
+                        .map(|e| e.extra_keys.to_vec())
+                        .unwrap_or_default(),
                 })
                 .collect(),
-            parent_block_hash: run[0].parent,
+            parent_block_hash: run[0].parent(),
             tier: tail.tier,
             medium: tail.medium.clone(),
             group_idx: tail.group_idx,
