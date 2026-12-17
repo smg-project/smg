@@ -111,23 +111,25 @@ pub(crate) fn format_agent_message_text(
     Ok(out)
 }
 
-/// Reject Responses `reasoning.effort` values that the resolved canonical model's
+/// Reject Responses `reasoning.effort` values that the resolved model's
 /// provider profile does not accept (for example, `ultra` on OpenAI or Z.ai
 /// models reached through a worker-card alias that bypassed request-time
 /// validation).
 pub(crate) fn reject_unsupported_responses_effort(
     canonical_model_id: &str,
+    client_model_id: &str,
     request: &ResponsesRequest,
 ) -> Option<Response> {
     let effort = request.reasoning.as_ref().and_then(|r| r.effort)?;
-    (!ProviderProfile::for_model(canonical_model_id).allows_responses_reasoning_effort(effort))
-        .then(|| {
-            error::bad_request_param(
-                "reasoning_effort_not_allowed",
-                "reasoning.effort",
-                "reasoning.effort 'ultra' is not supported for this model",
-            )
-        })
+    (!ProviderProfile::for_resolved_model(canonical_model_id, client_model_id)
+        .allows_responses_reasoning_effort(effort))
+    .then(|| {
+        error::bad_request_param(
+            "reasoning_effort_not_allowed",
+            "reasoning.effort",
+            "reasoning.effort 'ultra' is not supported for this model",
+        )
+    })
 }
 
 /// Requests that need no lowering return without allocating.

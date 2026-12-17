@@ -180,6 +180,34 @@ impl ProviderProfile {
         registered.unwrap_or_else(|| Self::from_model_segments(model))
     }
 
+    /// Provider profile for a canonical model id after worker-registry alias
+    /// resolution: preserves registered model contracts and name-based
+    /// detection without following `--model-alias` entries that a registered
+    /// worker model shadows.
+    pub fn for_canonical_model(model: &str) -> Self {
+        let contract = registry()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model)
+            .and_then(|registered| match registered {
+                Registered::Contract { profile, .. } => Some(*profile),
+                Registered::Alias { .. } => None,
+            });
+        contract.unwrap_or_else(|| Self::from_model_segments(model))
+    }
+
+    /// Provider profile for a request whose client model name resolved to
+    /// `canonical_model_id` in the worker registry. Checks the canonical id
+    /// first without following shadowed `--model-alias` entries, falling back
+    /// to `client_model_id` when the canonical id carries no vendor profile
+    /// (for example, a vendor-named worker-card alias over a generic id).
+    pub fn for_resolved_model(canonical_model_id: &str, client_model_id: &str) -> Self {
+        match Self::for_canonical_model(canonical_model_id) {
+            Self::Generic => Self::for_model(client_model_id),
+            profile => profile,
+        }
+    }
+
     /// Whether a model id selects the GLM-5.3-Flash Chat Completions
     /// tool-reference syntax. Opaque model names can inherit the Flash contract
     /// through the registered aliases.
@@ -1439,6 +1467,30 @@ mod tests {
             profile.unanswerable_tool_result(&short_turn_between.messages),
             Some("call_00000"),
             "a later turn of one call issued another id"
+        );
+    }
+
+    #[test]
+    fn for_resolved_model_skips_shadowed_aliases_and_falls_back_to_client_name() {
+        let shadowed = "resolved-model-test/deepseek-v4-pro";
+        ProviderProfile::register_model_aliases([(shadowed, "zai-org/GLM-5.3")]);
+        assert_eq!(
+            ProviderProfile::for_canonical_model(shadowed),
+            ProviderProfile::DeepSeek,
+            "canonical lookup ignores shadowed --model-alias entries"
+        );
+        assert_eq!(
+            ProviderProfile::for_resolved_model(shadowed, "fast"),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(
+            ProviderProfile::for_resolved_model("local", "deepseek-v4-pro"),
+            ProviderProfile::DeepSeek,
+            "generic canonical id falls back to client-supplied vendor alias"
+        );
+        assert_eq!(
+            ProviderProfile::for_resolved_model("zai-org/GLM-5.3", "opaque-glm"),
+            ProviderProfile::Zai
         );
     }
 }

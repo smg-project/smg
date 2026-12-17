@@ -649,6 +649,7 @@ async fn a_gpt_oss_model_hands_its_template_the_effort_in_three_tiers() {
         ("high", "high"),
         ("xhigh", "high"),
         ("max", "high"),
+        ("ultra", "high"),
         ("deep", "medium"),
     ] {
         let chat = request(json!({"model": "m", "messages": [user()], "reasoning_effort": sent}));

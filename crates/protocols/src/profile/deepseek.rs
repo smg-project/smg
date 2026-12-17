@@ -118,14 +118,9 @@ pub(super) fn alias_effort_for_upstream(req: &mut ChatCompletionRequest) {
 /// before forwarding a typed Responses request to an HTTP upstream that renders
 /// the prompt itself.
 pub(super) fn alias_responses_effort_for_upstream(req: &mut ResponsesRequest) {
-    if let Some(reasoning) = req.reasoning.as_mut() {
-        if let Some(effort) = reasoning.effort {
-            reasoning.effort = Some(match effort {
-                ReasoningEffort::Minimal => ReasoningEffort::Low,
-                ReasoningEffort::Medium | ReasoningEffort::Xhigh => ReasoningEffort::High,
-                ReasoningEffort::Ultra => ReasoningEffort::Max,
-                other => other,
-            });
+    if let Some(effort) = req.reasoning.as_mut().and_then(|r| r.effort.as_mut()) {
+        if let Some(level) = vendor_alias(effort.as_str()).and_then(ReasoningEffort::parse) {
+            *effort = level;
         }
     }
 }

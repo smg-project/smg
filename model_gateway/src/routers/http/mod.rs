@@ -36,10 +36,16 @@ pub(crate) fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompleti
 }
 
 /// Normalize a typed Responses request for an HTTP upstream that renders the
-/// prompt itself (mirroring [`chat_for_upstream`], using the resolved canonical
-/// model ID so worker-card aliases select the same provider profile).
-pub(crate) fn responses_for_upstream(body: &mut ResponsesRequest, canonical_model_id: &str) {
-    ProviderProfile::for_model(canonical_model_id).normalize_responses_for_upstream(body);
+/// prompt itself (mirroring [`chat_for_upstream`], resolving the provider
+/// profile from the worker-resolved canonical model ID with fallback to the
+/// client model ID when the canonical ID carries no vendor profile).
+pub(crate) fn responses_for_upstream(
+    body: &mut ResponsesRequest,
+    canonical_model_id: &str,
+    client_model_id: &str,
+) {
+    ProviderProfile::for_resolved_model(canonical_model_id, client_model_id)
+        .normalize_responses_for_upstream(body);
 }
 
 /// Rewrite the `model` field of an outbound request body.

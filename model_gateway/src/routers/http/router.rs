@@ -838,15 +838,43 @@ impl Router {
     where
         T: TenantCharge + serde::Serialize + Send + 'a,
     {
-        let start = Instant::now();
-        let is_stream = typed_req.is_stream();
-        let samples = typed_req.samples_per_prompt();
-        let routing = self.routing_derivatives(headers, &typed_req);
         // Resolve once, here, so every registry, policy and metrics lookup
         // below is keyed by the canonical model ID. Only `get_by_model`
         // understands aliases; retry configs, hash rings and policies do not,
         // and an alias would silently fall back to router defaults.
         let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        self.route_typed_request_resolved(
+            headers,
+            tenant_meta,
+            caller,
+            typed_req,
+            route,
+            model_id,
+            canonical_model,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper sharing a pre-resolved canonical model ID with route_typed_request_of"
+    )]
+    fn route_typed_request_resolved<'a, T>(
+        &'a self,
+        headers: Option<&'a HeaderMap>,
+        tenant_meta: Option<&'a TenantRequestMeta>,
+        caller: Option<&'a TenantRequestMeta>,
+        typed_req: T,
+        route: &'static str,
+        model_id: &'a str,
+        canonical_model: Option<Arc<str>>,
+    ) -> impl Future<Output = Response> + Send + 'a
+    where
+        T: TenantCharge + serde::Serialize + Send + 'a,
+    {
+        let start = Instant::now();
+        let is_stream = typed_req.is_stream();
+        let samples = typed_req.samples_per_prompt();
+        let routing = self.routing_derivatives(headers, &typed_req);
         let estimate = tenant_rate_limit::estimate(
             self.rate_limit_manager.as_deref(),
             tenant_meta,
@@ -4345,15 +4373,25 @@ impl RouterTrait for Router {
     ) -> Response {
         let resolved_model = self.worker_registry.resolve_model_alias(model_id);
         let canonical_model = resolved_model.as_deref().unwrap_or(model_id);
-        if let Some(response) = reject_unsupported_responses_effort(canonical_model, &body) {
+        if let Some(response) =
+            reject_unsupported_responses_effort(canonical_model, model_id, &body)
+        {
             return response;
         }
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
-        super::responses_for_upstream(&mut body, canonical_model);
-        self.route_typed_request(headers, Some(tenant_meta), body, "/v1/responses", model_id)
-            .await
+        super::responses_for_upstream(&mut body, canonical_model, model_id);
+        self.route_typed_request_resolved(
+            headers,
+            Some(tenant_meta),
+            Some(tenant_meta),
+            body,
+            "/v1/responses",
+            model_id,
+            resolved_model,
+        )
+        .await
     }
 
     async fn cancel_response(
@@ -11891,9 +11929,8 @@ mod tests {
     async fn route_responses_normalizes_deepseek_ultra_effort_to_max_and_rejects_aliased_zai() {
         let captured = Arc::new(parking_lot::Mutex::new(None::<Value>));
         let seen = Arc::clone(&captured);
-        let app = axum::Router::new().route(
-            "/v1/responses",
-            axum::routing::post(move |Json(payload): Json<Value>| {
+        let app =
+            axum::Router::new().fallback(axum::routing::post(move |Json(payload): Json<Value>| {
                 let seen = Arc::clone(&seen);
                 async move {
                     *seen.lock() = Some(payload);
@@ -11909,8 +11946,7 @@ mod tests {
                         .to_string(),
                     )
                 }
-            }),
-        );
+            }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         #[expect(
@@ -11922,10 +11958,22 @@ mod tests {
         });
 
         let url = format!("http://{addr}");
+        let shadowed_ds = "shadowed-http-test/deepseek-v4-pro";
+        ProviderProfile::register_model_aliases([(shadowed_ds, "zai-org/GLM-5.3")]);
         let ds_worker = BasicWorkerBuilder::new(url.clone())
             .worker_type(WorkerType::Regular)
             .status(smg_worker::worker::WorkerStatus::Ready)
             .model(ModelCard::new("deepseek-ai/DeepSeek-V4.1-Flash-1214").with_alias("ds-alias"))
+            .build();
+        let local_ds_worker = BasicWorkerBuilder::new(format!("{url}/local"))
+            .worker_type(WorkerType::Regular)
+            .status(smg_worker::worker::WorkerStatus::Ready)
+            .model(ModelCard::new("local").with_alias("deepseek-v4-pro"))
+            .build();
+        let shadowed_ds_worker = BasicWorkerBuilder::new(format!("{url}/shadowed"))
+            .worker_type(WorkerType::Regular)
+            .status(smg_worker::worker::WorkerStatus::Ready)
+            .model(ModelCard::new(shadowed_ds).with_alias("shadowed-ds-fast"))
             .build();
         let zai_worker = BasicWorkerBuilder::new(format!("{url}/zai"))
             .worker_type(WorkerType::Regular)
@@ -11935,25 +11983,47 @@ mod tests {
         let router = streaming_router(
             least_load_policy(),
             1024 * 1024,
-            vec![ds_worker, zai_worker],
+            vec![ds_worker, local_ds_worker, shadowed_ds_worker, zai_worker],
         );
         let tenant = TenantRequestMeta::new(TenantKey::new("test-ultra"));
 
-        let ds_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
-            "model": "ds-alias",
+        for alias in ["ds-alias", "deepseek-v4-pro", "shadowed-ds-fast"] {
+            let ds_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+                "model": alias,
+                "input": "hello",
+                "reasoning": { "effort": "ultra" }
+            }))
+            .unwrap();
+            let response = router.route_responses(None, &tenant, ds_req, alias).await;
+            assert_eq!(response.status(), StatusCode::OK, "{alias}");
+            let forwarded = captured
+                .lock()
+                .take()
+                .unwrap_or_else(|| panic!("{alias} must reach upstream"));
+            assert_eq!(
+                forwarded["reasoning"]["effort"], "max",
+                "{alias}: {forwarded}"
+            );
+        }
+
+        let zai_allowed: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "opaque-glm",
             "input": "hello",
-            "reasoning": { "effort": "ultra" }
+            "reasoning": { "effort": "high" }
         }))
         .unwrap();
-        let response = router
-            .route_responses(None, &tenant, ds_req, "ds-alias")
+        let ok_zai = router
+            .route_responses(None, &tenant, zai_allowed, "opaque-glm")
             .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let forwarded = captured
+        assert_eq!(ok_zai.status(), StatusCode::OK);
+        let forwarded_zai = captured
             .lock()
             .take()
-            .expect("upstream /v1/responses must receive normalized DeepSeek request");
-        assert_eq!(forwarded["reasoning"]["effort"], "max", "{forwarded}");
+            .expect("allowed Z.ai request must reach upstream recorder");
+        assert_eq!(
+            forwarded_zai["reasoning"]["effort"], "high",
+            "{forwarded_zai}"
+        );
 
         let zai_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
             "model": "opaque-glm",

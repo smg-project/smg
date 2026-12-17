@@ -6,6 +6,12 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Changed
 
+- `ReasoningEffort` gains `Ultra` (`"ultra"`), matching the reasoning-effort levels accepted on
+  Chat Completions. A Responses request carrying `reasoning.effort: "ultra"` for an OpenAI or Z.ai
+  model is refused with `reasoning_effort_not_allowed` (`param: "reasoning.effort"`), DeepSeek
+  Responses requests forwarded to HTTP upstreams normalize effort aliases (`minimal` → `low`,
+  `medium`/`xhigh` → `high`, `ultra` → `max`) to match Chat and gRPC, and GPT-OSS chat-template
+  clamping maps `ultra` to `high`. Breaking: `ReasoningEffort` gains `Ultra`.
 - A GLM-5.3-Flash chat request's `max_tokens` or `max_completion_tokens` above 131,072 is no
   longer refused under `max_tokens_out_of_range`: 131,072 is z.ai's hosted API maximum, a limit
   of that service rather than of the model, whose window is 1,048,576 tokens. A self-hosted

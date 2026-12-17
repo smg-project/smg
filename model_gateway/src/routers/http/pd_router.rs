@@ -869,6 +869,27 @@ impl PDRouter {
         body: R,
         model_id: &str,
     ) -> Response {
+        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        self.route_pd_resolved(
+            headers,
+            tenant_meta,
+            caller,
+            body,
+            model_id,
+            canonical_model,
+        )
+        .await
+    }
+
+    async fn route_pd_resolved<R: PdRoute + TenantCharge + Serialize>(
+        &self,
+        headers: Option<&HeaderMap>,
+        tenant_meta: Option<&TenantRequestMeta>,
+        caller: &TenantRequestMeta,
+        body: R,
+        model_id: &str,
+        canonical_model: Option<Arc<str>>,
+    ) -> Response {
         // InferencePool discovery yields Regular workers only, so PD cannot form a pool-scoped pair (TLS is moot).
         if let Some(scope) = scope_of_meta(Some(caller)) {
             return pool_unsupported_mode(format!(
@@ -900,8 +921,36 @@ impl PDRouter {
             samples: body.samples_per_prompt(),
             keeps_frame: false,
         };
-        self.execute_dual_dispatch(headers, tenant_meta, body, routing, context)
-            .await
+        self.execute_dual_dispatch_resolved(
+            headers,
+            tenant_meta,
+            body,
+            routing,
+            context,
+            canonical_model,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn execute_dual_dispatch<T: TenantCharge + Serialize + GenerationRequest>(
+        &self,
+        headers: Option<&HeaderMap>,
+        tenant_meta: Option<&TenantRequestMeta>,
+        original_request: T,
+        routing: RoutingDerivatives,
+        context: PDRequestContext<'_>,
+    ) -> Response {
+        let canonical_model = self.worker_registry.resolve_model_alias(context.model_id);
+        self.execute_dual_dispatch_resolved(
+            headers,
+            tenant_meta,
+            original_request,
+            routing,
+            context,
+            canonical_model,
+        )
+        .await
     }
 
     /// The dual dispatch of one request, retried as the model's retry config
@@ -909,22 +958,19 @@ impl PDRouter {
     /// reserves its estimate once, before any dispatch, and the one answer
     /// the dispatch paths converge on resolves the reservation once
     /// (`tenant_rate_limit`), as the regular HTTP router's typed route does.
-    async fn execute_dual_dispatch<T: TenantCharge + Serialize + GenerationRequest>(
+    async fn execute_dual_dispatch_resolved<T: TenantCharge + Serialize + GenerationRequest>(
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: Option<&TenantRequestMeta>,
         original_request: T,
         routing: RoutingDerivatives,
         mut context: PDRequestContext<'_>,
+        canonical_model: Option<Arc<str>>,
     ) -> Response {
         let start_time = Instant::now();
 
         let route = context.route;
         let is_stream = context.is_stream;
-        // Resolve once, here, so every registry, policy and metrics lookup
-        // below is keyed by the canonical model ID. Only `get_by_model`
-        // understands aliases; retry configs, hash rings and policies do not.
-        let canonical_model = self.worker_registry.resolve_model_alias(context.model_id);
         let model = canonical_model.as_deref().unwrap_or(context.model_id);
         context.model_id = model;
         let model_label = self.worker_registry.metric_model_label(model);
@@ -4436,15 +4482,24 @@ impl RouterTrait for PDRouter {
     ) -> Response {
         let resolved_model = self.worker_registry.resolve_model_alias(model_id);
         let canonical_model = resolved_model.as_deref().unwrap_or(model_id);
-        if let Some(response) = reject_unsupported_responses_effort(canonical_model, &body) {
+        if let Some(response) =
+            reject_unsupported_responses_effort(canonical_model, model_id, &body)
+        {
             return response;
         }
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
-        super::responses_for_upstream(&mut body, canonical_model);
-        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
-            .await
+        super::responses_for_upstream(&mut body, canonical_model, model_id);
+        self.route_pd_resolved(
+            headers,
+            Some(tenant_meta),
+            tenant_meta,
+            body,
+            model_id,
+            resolved_model,
+        )
+        .await
     }
 
     async fn route_completion(
@@ -13922,9 +13977,8 @@ mod tests {
         let prefill_seen = Arc::new(parking_lot::Mutex::new(None::<Value>));
         let decode_seen = Arc::new(parking_lot::Mutex::new(None::<Value>));
         let spawn_stub = |slot: Arc<parking_lot::Mutex<Option<Value>>>| async move {
-            let app = axum::Router::new().route(
-                "/v1/responses",
-                axum::routing::post(move |axum::Json(payload): axum::Json<Value>| {
+            let app = axum::Router::new().fallback(axum::routing::post(
+                move |axum::Json(payload): axum::Json<Value>| {
                     let slot = Arc::clone(&slot);
                     async move {
                         *slot.lock() = Some(payload);
@@ -13940,8 +13994,8 @@ mod tests {
                             .to_string(),
                         )
                     }
-                }),
-            );
+                },
+            ));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             #[expect(
@@ -13959,6 +14013,7 @@ mod tests {
         let router = single_attempt_router();
         let ds_card =
             ModelCard::new("deepseek-ai/DeepSeek-V4.1-Flash-1214").with_alias("ds-pd-alias");
+        let local_ds_card = ModelCard::new("local-pd").with_alias("deepseek-v4-pro");
         let zai_card = ModelCard::new("zai-org/GLM-5.3").with_alias("opaque-glm-pd");
         router.worker_registry.register_or_replace(Arc::new(
             BasicWorkerBuilder::new(prefill_url.clone())
@@ -13972,6 +14027,20 @@ mod tests {
                 .worker_type(WorkerType::Decode)
                 .status(smg_worker::worker::WorkerStatus::Ready)
                 .model(ds_card)
+                .build(),
+        ));
+        router.worker_registry.register_or_replace(Arc::new(
+            BasicWorkerBuilder::new(format!("{prefill_url}/local"))
+                .worker_type(WorkerType::Prefill)
+                .status(smg_worker::worker::WorkerStatus::Ready)
+                .model(local_ds_card.clone())
+                .build(),
+        ));
+        router.worker_registry.register_or_replace(Arc::new(
+            BasicWorkerBuilder::new(format!("{decode_url}/local"))
+                .worker_type(WorkerType::Decode)
+                .status(smg_worker::worker::WorkerStatus::Ready)
+                .model(local_ds_card)
                 .build(),
         ));
         router.worker_registry.register_or_replace(Arc::new(
@@ -13990,22 +14059,40 @@ mod tests {
         ));
 
         let tenant = TenantRequestMeta::new(TenantKey::new("test-pd-ultra"));
-        let ds_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
-            "model": "ds-pd-alias",
+        for alias in ["ds-pd-alias", "deepseek-v4-pro"] {
+            let ds_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+                "model": alias,
+                "input": "hello",
+                "reasoning": { "effort": "ultra" }
+            }))
+            .unwrap();
+            let response = router.route_responses(None, &tenant, ds_req, alias).await;
+            assert_eq!(response.status(), StatusCode::OK, "{alias}");
+            for (side, slot) in [("prefill", &prefill_seen), ("decode", &decode_seen)] {
+                let body = slot
+                    .lock()
+                    .take()
+                    .unwrap_or_else(|| panic!("{alias} {side} must receive normalized request"));
+                assert_eq!(body["reasoning"]["effort"], "max", "{alias} {side}: {body}");
+            }
+        }
+
+        let zai_allowed: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "opaque-glm-pd",
             "input": "hello",
-            "reasoning": { "effort": "ultra" }
+            "reasoning": { "effort": "high" }
         }))
         .unwrap();
-        let response = router
-            .route_responses(None, &tenant, ds_req, "ds-pd-alias")
+        let ok_zai = router
+            .route_responses(None, &tenant, zai_allowed, "opaque-glm-pd")
             .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(ok_zai.status(), StatusCode::OK);
         for (side, slot) in [("prefill", &prefill_seen), ("decode", &decode_seen)] {
             let body = slot
                 .lock()
                 .take()
-                .unwrap_or_else(|| panic!("{side} must receive normalized request"));
-            assert_eq!(body["reasoning"]["effort"], "max", "{side}: {body}");
+                .unwrap_or_else(|| panic!("allowed Z.ai request must reach {side} recorder"));
+            assert_eq!(body["reasoning"]["effort"], "high", "{side}: {body}");
         }
 
         let zai_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
