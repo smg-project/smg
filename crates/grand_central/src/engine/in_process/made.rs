@@ -298,6 +298,37 @@ impl<'r, 'a> Made<'r, 'a> {
         self.lent.get()
     }
 
+    #[inline]
+    pub(super) fn states_key_at(
+        &self,
+        spec: &AppliedSpec,
+        at: u32,
+        sole: Option<u8>,
+        absent: u64,
+        by_client: bool,
+    ) -> bool {
+        let Some(sources) = (!self.of_call.is_some_and(|c| c.unkeyed))
+            .then(|| spec.key_sources_at(at))
+            .flatten()
+        else {
+            return false;
+        };
+        let headers = ByKeptName::of(self.request);
+        let session = if sole.is_some_and(|idx| idx < 64 && (absent & (1_u64 << idx)) != 0) {
+            None
+        } else {
+            sources.session(&headers, self.request.request_id)
+        };
+        self.said.set(session);
+        self.said_under.set(Some(spec.generation()));
+        if session.is_some() || !by_client {
+            return session.is_some();
+        }
+        let client = sources.client(&headers);
+        self.said_client.set(Some(client));
+        client.is_some()
+    }
+
     /// For a request the crate's own rotation held ahead of its call's first ask, what it states
     /// and the places it was held to: the workers its route's rule takes (`hold_ahead`), or those
     /// that meet its hard demand, where a copy stating none is asked (`held_to_demand`). `Some`

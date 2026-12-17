@@ -19,11 +19,14 @@
 
 use std::fmt;
 
-#[cfg(feature = "in-process")]
-use super::NumberHolds;
 use super::{profile_index, Binding, Engine, Marks, PairSide, Plan, Profile};
 #[cfg(feature = "in-process")]
-use crate::engine::view::{Session, WorkerId};
+use super::{NumberHolds, RequestMatch};
+#[cfg(feature = "in-process")]
+use crate::{
+    document::spec::routing_key::{KeptName, SourceRead},
+    engine::view::{Identity, Session, WorkerId},
+};
 use crate::{
     document::spec::{Assignment, Needs},
     engine::view::Phase,
@@ -99,6 +102,47 @@ impl ModelTakers {
     #[cfg(test)]
     pub(crate) fn places(&self) -> Vec<u32> {
         self.takers.iter().map(|taker| taker.at).collect()
+    }
+}
+
+/// `(binding_index, profile, short_path_word, sole_session_view_header)`.
+#[cfg(feature = "in-process")]
+pub(crate) type MatchedTaker = (
+    u32,
+    Option<AloneProfile>,
+    Option<(AloneProfile, AloneAsks)>,
+    Option<u8>,
+);
+
+/// Single-phase bindings for one model evaluated directly against request facts and headers.
+#[cfg(feature = "in-process")]
+#[derive(Debug)]
+pub(crate) struct SingleTakers {
+    takers: Box<[(RequestMatch, MatchedTaker)]>,
+    past: usize,
+}
+
+#[cfg(feature = "in-process")]
+impl SingleTakers {
+    #[inline]
+    pub(crate) const fn past(&self) -> usize {
+        self.past
+    }
+
+    #[inline]
+    pub(crate) fn find<'s, 'r>(
+        &self,
+        prompt_size: impl Fn() -> u32,
+        band: impl Fn() -> i32,
+        tenant: impl Fn() -> Identity<'r>,
+        header_at: impl Fn(u8) -> Option<(&'s str, &'s KeptName)>,
+        read: &impl SourceRead<'r>,
+        absent: &mut u64,
+    ) -> Option<MatchedTaker> {
+        self.takers.iter().find_map(|(asks, matched)| {
+            asks.matches_direct(&prompt_size, &band, &tenant, &header_at, read, absent)
+                .then_some(*matched)
+        })
     }
 }
 
@@ -766,6 +810,53 @@ impl Engine {
             takers: takers.into(),
             past,
         })
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn single_takers_of(
+        &self,
+        model: &str,
+        key_info: impl Fn(u32) -> (bool, Option<u8>),
+    ) -> Option<SingleTakers> {
+        let (takers, past) = self.request_takers_at(model, Phase::Single, |at, entry, asks| {
+            let (keyed, sole) = key_info(at);
+            let profile = self.drawn_under(Some(entry), Phase::Single);
+            let word = self.alone_for_matched(at, entry, keyed);
+            (asks.clone(), (at, profile, word, sole))
+        })?;
+        Some(SingleTakers {
+            takers: takers.into(),
+            past,
+        })
+    }
+
+    #[cfg(feature = "in-process")]
+    fn alone_for_matched(
+        &self,
+        at: u32,
+        entry: &super::Entry,
+        keyed: bool,
+    ) -> Option<(AloneProfile, AloneAsks)> {
+        let index = profile_index(&entry.binding, Phase::Single)?;
+        let profile = self.profiles.get(usize::from(index))?;
+        let place = Named {
+            at,
+            binding: &entry.binding,
+            phase: Phase::Single,
+            index,
+            profile,
+        };
+        let asks = match self.one_pick(place) {
+            OnePick::Every | OnePick::No(InTheWay::RequestMatch) if keyed => {
+                AloneAsks::SessionKeyByPicker
+            }
+            OnePick::Every | OnePick::No(InTheWay::RequestMatch) => AloneAsks::Nothing,
+            OnePick::NoKey(_) => AloneAsks::SessionKey,
+            OnePick::NoKeyByPicker(_) => AloneAsks::SessionKeyByPicker,
+            OnePick::NoRingKey(_) => AloneAsks::RingKey,
+            _ => return None,
+        };
+        Some((AloneProfile(index), asks))
     }
 
     /// Binding index whose target header every single-phase request of any model must read.

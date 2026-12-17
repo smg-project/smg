@@ -202,6 +202,55 @@ pub(super) fn alone_by(
     })
 }
 
+/// Short path for a plain single request when bindings match on request facts.
+/// Matches the binding directly from `made` without constructing `ShownHeaders`.
+#[inline(never)]
+pub(super) fn alone_by_request(
+    own: Loaded<'_, '_>,
+    made: &Made<'_, '_>,
+    plain: Plain,
+    members: &PoolMembers,
+) -> (Ahead, Option<usize>) {
+    if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
+        return (Ahead::Made, None);
+    }
+    let spec = &own.document.spec;
+    let Some(takers) = members.single_takers(spec, made.model()) else {
+        return (Ahead::Made, None);
+    };
+    let mut absent = 0_u64;
+    let Some((at, _, word, sole)) = made.request.match_single(spec, takers, &mut absent) else {
+        return (Ahead::Made, Some(takers.past()));
+    };
+    let lent = Some(at as usize);
+    let Some((profile, asks)) = word else {
+        return (Ahead::Made, lent);
+    };
+    let eligible = |state: RoutingState| state.eligible();
+    let pos = match asks {
+        AloneAsks::Nothing => own.pick_ahead(profile, members, eligible),
+        AloneAsks::SessionKeyByPicker if !made.states_key_at(spec, at, sole, absent, false) => {
+            own.pick_ahead(profile, members, eligible)
+        }
+        AloneAsks::SessionKey | AloneAsks::RingKey
+            if !made.states_key_at(spec, at, sole, absent, asks == AloneAsks::RingKey) =>
+        {
+            own.pick_assigned(members, eligible)
+        }
+        _ => None,
+    };
+    let ahead = pos
+        .and_then(|p| u32::try_from(p).ok())
+        .map_or(Ahead::Made, |place| {
+            Ahead::Place(AlonePick {
+                place,
+                profile: profile.0,
+                generation: spec.generation(),
+            })
+        });
+    (ahead, lent)
+}
+
 impl PoolMembers {
     /// One pick for a retry that is plain but for its attempt, the workers it tried, what it demands
     /// and its route's rule ([`Made::retried`]), at a place of `model` that one pick decides and that

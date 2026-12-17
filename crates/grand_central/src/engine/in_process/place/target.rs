@@ -287,9 +287,7 @@ pub(super) fn single<'a>(
     let named = if let Some(at) = engine.document.first_ask.every_single_target {
         carried(spec, at, request)
     } else {
-        number(engine, request)
-            .map_err(Unplaced::Refused)?
-            .map(|(named, _)| named)
+        number_on(engine, request, list).map_err(Unplaced::Refused)?
     };
     let Some(named) = named else {
         return super::single(engine, request, Some(list), &mut call);
@@ -352,6 +350,31 @@ pub(super) fn number(
         taken_ahead(engine, request, canary)
     })?;
     Ok(named.map(|number| (number, taken)))
+}
+
+fn number_on(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+) -> Result<Option<Option<u32>>, DecisionRefused> {
+    let spec = &engine.document.spec;
+    let bindings = spec.engine();
+    if let Some(at) = bindings.binding_position(request.model, Phase::Single) {
+        return named_under(spec, at, request, |c| taken_ahead(engine, request, c));
+    }
+    if !bindings.matches_requests() {
+        return Ok(None);
+    }
+    if let Some(takers) = engine.members_of(list).single_takers(spec, request.model) {
+        let mut absent = 0_u64;
+        let Some((at, ..)) =
+            engine.caught(|| Ok(request.match_single(spec, takers, &mut absent)))?
+        else {
+            return Ok(None);
+        };
+        return named_under(spec, at, request, |c| taken_ahead(engine, request, c));
+    }
+    Ok(number(engine, request)?.map(|(named, _)| named))
 }
 
 /// Whether `canary`, the canary of the binding that takes `request`, takes it

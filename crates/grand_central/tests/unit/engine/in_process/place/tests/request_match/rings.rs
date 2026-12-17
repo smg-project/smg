@@ -513,3 +513,344 @@ fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
         .every_single_target
         .is_none());
 }
+
+/// Unkeyed ring requests behind a header-match binding stay on the short path (`AlonePick`).
+#[test]
+fn an_unkeyed_ring_request_behind_a_header_match_takes_the_short_path() {
+    use crate::document::MANUAL_SESSION_HEADER;
+
+    struct Counted<'a> {
+        carried: &'a [(&'a str, &'a [u8])],
+        session_reads: Cell<u32>,
+        target_reads: Cell<u32>,
+    }
+
+    impl HeaderRead for Counted<'_> {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            if name == MANUAL_SESSION_HEADER {
+                self.session_reads.set(self.session_reads.get() + 1);
+            } else if name == "x-smg-target-worker" {
+                self.target_reads.set(self.target_reads.get() + 1);
+            }
+            let (_, value) = self.carried.iter().find(|(held, _)| *held == name)?;
+            Some(value)
+        }
+    }
+
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    document.generation = 1;
+    document.view.headers.push(MANUAL_SESSION_HEADER.to_owned());
+    let ring = document.profiles["consistent_hashing"].clone();
+    document.profiles.insert("session".to_owned(), ring);
+    let mut keyed = document.bindings[0].clone();
+    keyed.profile = Some("session".into());
+    keyed.matcher.header =
+        serde_json::from_str(&format!(r#"{{"name":"{MANUAL_SESSION_HEADER}"}}"#))
+            .expect("a header match");
+    document.bindings.insert(0, keyed);
+    let engine = hosted(engine_of(&document));
+
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let alone_pick = |headers: &dyn HeaderRead| {
+        let request = PlaceRequest {
+            headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let call = Call::default();
+        let made = Made::asked(engine.loaded(), &request, &call);
+        let mut whole = None;
+        let (pick, dated) =
+            decide(engine.loaded(), &made, made.plain(), &mut whole).expect("decided");
+        (
+            pick.map(|p| engine.loaded().label_at(p.profile)),
+            dated,
+            whole.is_some(),
+        )
+    };
+
+    assert_eq!(alone_pick(&()), (Some("consistent_hashing"), None, false));
+
+    let counted = Counted {
+        carried: &[],
+        session_reads: Cell::new(0),
+        target_reads: Cell::new(0),
+    };
+    let mut picked = [0_u32; 8];
+    for _ in 0..8 * 256 {
+        let request = PlaceRequest {
+            headers: &counted,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        assert_eq!(placement.profile, "consistent_hashing");
+        assert!(placement.routing_key.is_none());
+        let at = list
+            .iter()
+            .position(|worker| Arc::ptr_eq(worker, &placement.worker))
+            .expect("a worker of the list");
+        picked[at] += 1;
+    }
+    assert_eq!(counted.session_reads.get(), 8 * 256);
+    assert_eq!(counted.target_reads.get(), 8 * 256);
+    let band = (64 * 256 * 7 / 8_u32).isqrt();
+    for (place, count) in picked.into_iter().enumerate() {
+        assert!(
+            count.abs_diff(256) <= band,
+            "place {place} got {count} of 2048"
+        );
+    }
+
+    let bad = Counted {
+        carried: &[(MANUAL_SESSION_HEADER, b"\xff")],
+        session_reads: Cell::new(0),
+        target_reads: Cell::new(0),
+    };
+    assert_eq!(alone_pick(&bad), (Some("consistent_hashing"), None, false));
+    assert_eq!(bad.session_reads.get(), 1);
+
+    let empty = [(MANUAL_SESSION_HEADER, "")];
+    assert_eq!(alone_pick(&empty), (Some("session"), None, false));
+
+    let session = [(MANUAL_SESSION_HEADER, "conv-1")];
+    let first = engine
+        .place(&PlaceRequest {
+            headers: &session,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("a placement");
+    assert_eq!(
+        (first.profile, first.routing_key),
+        ("session", Some("conv-1"))
+    );
+    for _ in 0..8 {
+        let again = engine
+            .place(&PlaceRequest {
+                headers: &session,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("a placement");
+        assert_eq!((again.profile, again.id()), ("session", first.id()));
+    }
+
+    let client = [("x-forwarded-for", "10.0.0.1")];
+    let client_first = engine
+        .place(&PlaceRequest {
+            headers: &client,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("a placement");
+    assert_eq!(client_first.profile, "consistent_hashing");
+    assert!(client_first.routing_key.is_none());
+    for _ in 0..8 {
+        let again = engine
+            .place(&PlaceRequest {
+                headers: &client,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("a placement");
+        assert_eq!(
+            (again.profile, again.id()),
+            ("consistent_hashing", client_first.id())
+        );
+    }
+
+    for number in ["2", "0", "7"] {
+        let target = [("x-smg-target-worker", number)];
+        let placed = engine
+            .place(&PlaceRequest {
+                headers: &target,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("a placement");
+        let at = list
+            .iter()
+            .position(|worker| Arc::ptr_eq(worker, &placed.worker))
+            .expect("a worker of the list");
+        assert_eq!(at.to_string(), number);
+        assert_eq!(placed.profile, "consistent_hashing");
+    }
+}
+
+/// Even when the header-matched binding omits `not-overloaded` (no short path), unkeyed
+/// requests falling through to the second binding still take its short path.
+#[test]
+fn an_unkeyed_request_takes_the_short_path_behind_an_unfiltered_header_binding() {
+    use crate::document::MANUAL_SESSION_HEADER;
+
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    document.generation = 1;
+    document.view.headers.push(MANUAL_SESSION_HEADER.to_owned());
+    let mut unfiltered = document.profiles["consistent_hashing"].clone();
+    unfiltered
+        .filter
+        .retain(|name| name.name() != "not-overloaded");
+    document.profiles.insert("session".to_owned(), unfiltered);
+    let mut keyed = document.bindings[0].clone();
+    keyed.profile = Some("session".into());
+    keyed.matcher.header =
+        serde_json::from_str(&format!(r#"{{"name":"{MANUAL_SESSION_HEADER}"}}"#))
+            .expect("a header match");
+    document.bindings.insert(0, keyed);
+    let engine = hosted(engine_of(&document));
+
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let decide_headers = |headers: &dyn HeaderRead| {
+        let request = PlaceRequest {
+            headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let call = Call::default();
+        let made = Made::asked(engine.loaded(), &request, &call);
+        let mut whole = None;
+        let (pick, _) = decide(engine.loaded(), &made, made.plain(), &mut whole).expect("decided");
+        (
+            pick.map(|p| engine.loaded().label_at(p.profile)),
+            whole.is_some(),
+        )
+    };
+    assert_eq!(decide_headers(&()), (Some("consistent_hashing"), false));
+    let empty = [(MANUAL_SESSION_HEADER, "")];
+    assert_eq!(decide_headers(&empty), (None, true));
+}
+
+/// Sampled short-path picks record the matched binding index, header-matched sessions
+/// keep `SingleFirst::Key`, and mixed target bindings only read target headers when needed.
+#[test]
+fn header_matched_sampled_sessions_and_mixed_target_specs_use_direct_takers() {
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let gold = [("x-tier", "gold")];
+
+    let sampled_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "explain":{"sample":1},
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
+          "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold"},
+          {"match":{"model":"*"},"profile":"base"}]}"#;
+    let sampled_doc: PolicySpec = serde_json::from_str(sampled_spec).expect("valid spec");
+    let sampled_engine = hosted(engine_of(&sampled_doc));
+    let req0 = PlaceRequest {
+        headers: &gold,
+        request_id: Some("hdr-gold"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    assert_eq!(sampled_engine.place(&req0).expect("gold").profile, "gold");
+    assert_eq!(
+        sampled_engine
+            .explained(b"hdr-gold")
+            .expect("sampled")
+            .binding,
+        Some(0)
+    );
+    let req1 = PlaceRequest {
+        request_id: Some("hdr-base"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    assert_eq!(sampled_engine.place(&req1).expect("base").profile, "base");
+    assert_eq!(
+        sampled_engine
+            .explained(b"hdr-base")
+            .expect("sampled")
+            .binding,
+        Some(1)
+    );
+
+    let sessions_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier","x-talk"]},
+        "profiles":{
+          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
+          "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold","sessions":"sticky"},
+          {"match":{"model":"*"},"profile":"base","sessions":"sticky"}]}"#;
+    let sessions_doc: PolicySpec = serde_json::from_str(sessions_spec).expect("valid spec");
+    let sessions_engine = hosted(engine_of(&sessions_doc));
+    assert_eq!(sessions_engine.in_force().single_first, SingleFirst::Key);
+    let unkeyed_base = sessions_engine
+        .place(&PlaceRequest::of(
+            MODEL,
+            WorkerLists::Single(members.lent()),
+        ))
+        .expect("unkeyed base");
+    assert_eq!(unkeyed_base.profile, "base");
+    let unkeyed_gold = sessions_engine
+        .place(&PlaceRequest {
+            headers: &gold,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("unkeyed gold");
+    assert_eq!(unkeyed_gold.profile, "gold");
+    let keyed_gold = [("x-tier", "gold"), ("x-talk", "sess-1")];
+    let pinned = sessions_engine
+        .place(&PlaceRequest {
+            headers: &keyed_gold,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("pinned");
+    assert_eq!(
+        (pinned.profile, pinned.routing_key),
+        ("gold", Some("sess-1"))
+    );
+    for _ in 0..4 {
+        let again = sessions_engine
+            .place(&PlaceRequest {
+                headers: &keyed_gold,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("pinned again");
+        assert_eq!(again.id(), pinned.id());
+    }
+
+    let mixed_target = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"],
+          "routing_key":{"sources":[{"header":"x-smg-routing-key"},
+            {"header":"x-smg-target-worker","target":true}]}},
+        "profiles":{
+          "turns":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
+          "ring":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"turns"},
+          {"match":{"model":"*"},"profile":"ring"}]}"#;
+    let mixed_doc: PolicySpec = serde_json::from_str(mixed_target).expect("valid spec");
+    let mixed_engine = hosted(engine_of(&mixed_doc));
+    let target_reads = Cell::new(0_u32);
+    struct TargetCounted<'a>(&'a [(&'a str, &'a str)], &'a Cell<u32>);
+    impl HeaderRead for TargetCounted<'_> {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            if name == "x-smg-target-worker" {
+                self.1.set(self.1.get() + 1);
+            }
+            self.0
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.as_bytes())
+        }
+    }
+    let gold_with_target = [("x-tier", "gold"), ("x-smg-target-worker", "3")];
+    let gold_headers = TargetCounted(&gold_with_target, &target_reads);
+    let p = mixed_engine
+        .place(&PlaceRequest {
+            headers: &gold_headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("turns");
+    assert_eq!(p.profile, "turns");
+    assert_eq!(target_reads.get(), 0);
+    let ring_with_target = [("x-smg-target-worker", "3")];
+    let ring_headers = TargetCounted(&ring_with_target, &target_reads);
+    let p = mixed_engine
+        .place(&PlaceRequest {
+            headers: &ring_headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("ring target");
+    assert_eq!(p.profile, "ring");
+    assert!(Arc::ptr_eq(&p.worker, &list[3]));
+    assert_eq!(target_reads.get(), 1);
+}

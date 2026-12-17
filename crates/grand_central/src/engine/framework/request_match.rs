@@ -259,6 +259,52 @@ impl RequestMatch {
         Some((sizes, bands))
     }
 
+    /// Evaluates non-estimate fields directly without building `ShownHeaders`,
+    /// recording absent or non-UTF-8 headers as bits in `absent`.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(super) fn matches_direct<'s, 'r>(
+        &self,
+        prompt_size: &impl Fn() -> u32,
+        band: &impl Fn() -> i32,
+        tenant: &impl Fn() -> Identity<'r>,
+        header_at: &impl Fn(u8) -> Option<(&'s str, &'s KeptName)>,
+        read: &impl SourceRead<'r>,
+        absent: &mut u64,
+    ) -> bool {
+        debug_assert!(self.uncached.is_none(), "direct match excludes estimates");
+        if self
+            .prompt_size
+            .is_some_and(|(lo, hi)| !(lo..=hi).contains(&prompt_size()))
+            || self
+                .priority
+                .is_some_and(|(lo, hi)| !(lo..=hi).contains(&band()))
+            || self.tenant.as_ref().is_some_and(|t| !t.is(tenant()))
+        {
+            return false;
+        }
+        let Some(header) = &self.header else {
+            return true;
+        };
+        let Some((name, kept)) = header_at(header.at) else {
+            return false;
+        };
+        let Some(value) = kept
+            .read(name, read)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        else {
+            if header.at < 64 {
+                *absent |= 1_u64 << header.at;
+            }
+            return false;
+        };
+        header.values.is_empty()
+            || header
+                .values
+                .binary_search_by(|candidate| (**candidate).cmp(value))
+                .is_ok()
+    }
+
     /// What a host feeds a request so that the fields can be asked of it:
     /// the prompt's size and the headers of the view. A request states its
     /// tenant and its priority band whatever the document reads. The
@@ -737,6 +783,31 @@ impl Engine {
             }
             let (sizes, bands) = asks.sizes_and_bands()?;
             takers.push(kept(at, entry, sizes, bands));
+        }
+        Some((takers, self.place_of_no_binding()))
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(super) fn request_takers_at<T>(
+        &self,
+        model: &str,
+        phase: Phase,
+        mut kept: impl FnMut(u32, &Entry, &RequestMatch) -> T,
+    ) -> Option<(Vec<T>, usize)> {
+        let table = self.by_model.as_deref().filter(|t| t.asks_requests())?;
+        let mut takers = Vec::new();
+        for ((at, entry), asks) in (0_u32..).zip(&self.bindings).zip(&*table.asked) {
+            if !entry.takes(model, phase) {
+                continue;
+            }
+            if asks.uncached.is_some() {
+                return None;
+            }
+            let done = asks.asks_nothing();
+            takers.push(kept(at, entry, asks));
+            if done {
+                break;
+            }
         }
         Some((takers, self.place_of_no_binding()))
     }

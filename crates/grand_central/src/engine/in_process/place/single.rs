@@ -365,16 +365,32 @@ fn found_by_request(
     facts: &RequestFacts<'_>,
 ) -> (Option<super::super::AloneProfile>, Option<usize>) {
     debug_assert_eq!(facts.phase, Phase::Single, "a list keeps its singles' own");
-    let Some(takers) = kept.and_then(|kept| kept.4.as_ref()) else {
+    let found = if let Some(takers) = kept.and_then(|kept| kept.4.as_ref()) {
+        takers.found(facts)
+    } else if let Some(direct) = kept.and_then(|kept| kept.5.as_ref()) {
+        found_direct(spec, request, direct)
+    } else {
         return drawn_profile_with_headers(spec, request, facts);
     };
-    let found = takers.found(facts);
     debug_assert_eq!(
         found,
         drawn_profile_with_headers(spec, request, facts),
         "a list's bindings answer as the lookup of every binding does"
     );
     found
+}
+
+#[inline(never)]
+fn found_direct(
+    spec: &AppliedSpec,
+    request: &PlaceRequest<'_>,
+    direct: &super::super::SingleTakers,
+) -> (Option<super::super::AloneProfile>, Option<usize>) {
+    let mut absent = 0_u64;
+    match request.match_single(spec, direct, &mut absent) {
+        Some((at, profile, ..)) => (profile, Some(at as usize)),
+        None => (None, Some(direct.past())),
+    }
 }
 
 #[inline(never)]
@@ -407,7 +423,7 @@ fn profile_ahead_of_draw(
     facts: &RequestFacts<'_>,
 ) -> Option<super::super::AloneProfile> {
     let Some(takers) = kept.and_then(|kept| kept.4.as_ref()) else {
-        return drawn_profile_with_headers(spec, request, facts).0;
+        return found_by_request(spec, kept, request, facts).0;
     };
     let profile = profile_among(takers, facts);
     debug_assert_eq!(
@@ -972,6 +988,9 @@ fn behind_key<'a>(
         began,
         ..Call::default()
     };
+    if said.is_none() && engine.document.matches_requests {
+        return ask::<false, false>(engine, request, Some(list), &mut call);
+    }
     let generation = engine.document.spec.generation();
     let seed = |made: &Made<'_, 'a>| {
         if let Some(session) = said {

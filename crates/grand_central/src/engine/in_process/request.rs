@@ -19,9 +19,11 @@ use crate::{
         decision::{LiftedVeto, LimitAmount},
         decision_engine::{Plain, TextKey, TokenKey},
         demands::Demands,
-        framework::EncodeItems,
+        framework::{EncodeItems, MatchedTaker, SingleTakers},
         prompt_hashes::{prompt_bytes_of, prompt_tokens_of, HashSeeds},
-        view::{Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId},
+        view::{
+            tokens_or_text, Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId,
+        },
     },
     policies::consistent_hashing::LentRing,
 };
@@ -597,6 +599,28 @@ impl PlaceRequest<'_> {
         let tenant = tenant_of(self);
         spec.engine()
             .asked_and_cut_band(tenant, self.priority, &self.headers)
+    }
+
+    #[inline]
+    pub(super) fn match_single(
+        &self,
+        spec: &AppliedSpec,
+        takers: &SingleTakers,
+        absent: &mut u64,
+    ) -> Option<MatchedTaker> {
+        takers.find(
+            || {
+                tokens_or_text(
+                    prompt_tokens_of(self.prompt.tokens),
+                    prompt_bytes_of(self.prompt.tokens, self.prompt.text),
+                )
+            },
+            || self.stated_band(spec),
+            || tenant_of(self),
+            |at| spec.view_header_at(at),
+            &self.headers,
+            absent,
+        )
     }
 }
 
