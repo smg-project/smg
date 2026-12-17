@@ -23,7 +23,13 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
-    audio::{transforms::bandlimited_resample_exact, AudioPreProcessor, DecodedAudio},
+    audio::{
+        reserve_refused,
+        transforms::{
+            bandlimited_resample_exact_into, ensure_resampled_within_cap, peak_abs_if_finite,
+        },
+        AudioPreProcessor, DecodedAudio,
+    },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
@@ -213,10 +219,8 @@ impl MuseSparkAudioProcessor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(clips)?;
         let samples_per_token = self.params.samples_per_token;
-        let mut samples: Vec<f32> = Vec::new();
-        let mut token_counts = Vec::with_capacity(clips.len());
-        let mut item_sizes = Vec::with_capacity(clips.len());
-        let mut row_counts = Vec::with_capacity(clips.len());
+        // Validate every clip and compute exact padded total before reserving output storage.
+        let mut total_padded = 0_usize;
         for (clip_index, clip) in clips.iter().enumerate() {
             let clip = clip.borrow();
             if clip.sample_rate == 0 {
@@ -229,27 +233,63 @@ impl MuseSparkAudioProcessor {
                     "audio clip at batch index {clip_index} contains no samples"
                 )));
             }
-            if clip.samples.iter().any(|sample| !sample.is_finite()) {
+            if peak_abs_if_finite(&clip.samples).is_none() {
                 return Err(TransformError::ShapeError(format!(
                     "audio clip at batch index {clip_index} contains a non-finite sample"
                 )));
             }
-            let start = samples.len();
-            if clip.sample_rate == self.params.sample_rate {
-                samples.extend_from_slice(&clip.samples);
+            let resampled = if clip.sample_rate == self.params.sample_rate {
+                clip.samples.len()
             } else {
-                samples.extend(bandlimited_resample_exact(
-                    &clip.samples,
+                ensure_resampled_within_cap(
+                    clip.samples.len(),
                     clip.sample_rate,
                     self.params.sample_rate,
-                )?);
-            }
-            let resampled = samples.len() - start;
+                )?
+            };
             if resampled == 0 {
                 return Err(TransformError::ShapeError(format!(
                     "audio clip at batch index {clip_index} is empty after resampling"
                 )));
             }
+            let padded = self
+                .token_count(resampled)
+                .checked_mul(samples_per_token)
+                .ok_or_else(|| {
+                    TransformError::ShapeError(format!(
+                        "audio clip at batch index {clip_index} padded length overflows"
+                    ))
+                })?;
+            u32::try_from(padded).map_err(|_| {
+                TransformError::ShapeError(format!(
+                    "audio clip at batch index {clip_index} has too many samples ({padded})"
+                ))
+            })?;
+            total_padded = total_padded.checked_add(padded).ok_or_else(|| {
+                TransformError::ShapeError("total padded audio length overflows".to_string())
+            })?;
+        }
+        let mut samples: Vec<f32> = Vec::new();
+        samples
+            .try_reserve_exact(total_padded)
+            .map_err(|error| reserve_refused("failed to allocate padded audio batch", error))?;
+        let mut token_counts = Vec::with_capacity(clips.len());
+        let mut item_sizes = Vec::with_capacity(clips.len());
+        let mut row_counts = Vec::with_capacity(clips.len());
+        for (clip_index, clip) in clips.iter().enumerate() {
+            let clip = clip.borrow();
+            let start = samples.len();
+            if clip.sample_rate == self.params.sample_rate {
+                samples.extend_from_slice(&clip.samples);
+            } else {
+                bandlimited_resample_exact_into(
+                    &clip.samples,
+                    clip.sample_rate,
+                    self.params.sample_rate,
+                    &mut samples,
+                )?;
+            }
+            let resampled = samples.len() - start;
             let tokens = self.token_count(resampled);
             let padded = tokens * samples_per_token;
             samples.resize(start + padded, self.params.padding_value);
