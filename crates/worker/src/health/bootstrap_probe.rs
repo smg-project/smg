@@ -1,17 +1,15 @@
 //! A bounded TCP probe of the rendezvous port a disaggregated worker advertises.
 //!
-//! A worker registered with a `bootstrap_port` hands that port to every partner
-//! it is paired with: the partner's engine connects there to rendezvous
-//! before the KV handoff. A worker registered without one (the CLI's
-//! `--prefill <url>` with no port, a `POST /workers` without the field, a
-//! discovered pod without the bootstrap annotation) is handed the default
-//! port on the request path instead, so that is the port probed for it. The
-//! gateway itself never connects to the port on the request path, so a port
-//! nothing listens on used to be found only by the engines, one request at a
-//! time, after their own bootstrap deadline. This probe connects once, after
-//! the worker has been registered, off the registration path: the worker serves
-//! either way, and a port that does not accept the connection is named in one
-//! WARN and counted.
+//! A worker registered with a `bootstrap_port` hands that port to every partner it is paired
+//! with: the partner's engine connects there to rendezvous before the KV handoff. A worker
+//! registered without one (the CLI's `--prefill <url>` with no port, a `POST /workers` without the
+//! field, a discovered pod without the bootstrap annotation) is handed the default port on the
+//! request path, so that is the port probed for it.
+//!
+//! The probe connects once, after registration and off the registration path, so a port nothing
+//! listens on is named at registration, not only found by the engines, one request at a time,
+//! after their own bootstrap deadline. The worker serves either way; a port that does not accept
+//! the connection is named in one WARN and counted.
 
 use std::time::Duration;
 
@@ -36,14 +34,12 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// `smg_pd_rendezvous_failures_total`.
 pub(crate) const PROBE_PHASE: &str = "probe";
 
-/// The `phase` label the same probe counts under when the request path runs
-/// it: a decode side's engine failed the request without a reason, and the
-/// port that side had to reach, its prefill partner's, did not accept a
-/// connection (see the gateway's `routers::grpc::utils::pd_bootstrap`).
+/// The `phase` label when the request path runs the probe, after a decode engine failed a request
+/// without a reason and its prefill partner's port did not accept a connection.
 pub const REQUEST_PHASE: &str = "request";
 
-/// A bootstrap port that did not accept the probe's connection: the port,
-/// where it came from, and why, for the line and the message that name it.
+/// A bootstrap port that did not accept the probe's connection: the port, where it came from,
+/// and why, for the line and the message that name it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeadBootstrapPort {
     pub host: String,
@@ -55,12 +51,11 @@ pub struct DeadBootstrapPort {
 /// Where the port a probe connects to came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootstrapPortSource {
-    /// The port the worker was registered with: the worker API's
-    /// `bootstrap_port`, the CLI's `--prefill <url> <port>`, or the
-    /// discovery annotation.
+    /// The port the worker was registered with: the worker API's `bootstrap_port`, the CLI's
+    /// `--prefill <url> <port>`, or the discovery annotation.
     Registered,
-    /// The worker was registered without a port, so the request path hands its
-    /// partners [`DEFAULT_BOOTSTRAP_PORT`].
+    /// The worker was registered without a port, so the request path hands its partners
+    /// [`DEFAULT_BOOTSTRAP_PORT`].
     Default,
 }
 
@@ -74,9 +69,8 @@ impl BootstrapPortSource {
     }
 }
 
-/// A prefill worker whose connector writes to a shared store: its partners read
-/// its blocks back from the store and are handed no port, whatever port the
-/// worker was registered with.
+/// A prefill worker whose connector writes to a shared store: its partners read its blocks back
+/// from the store and are handed no port, whatever port the worker was registered with.
 fn is_store_prefill_worker(worker: &dyn Worker) -> bool {
     matches!(worker.worker_type(), WorkerType::Prefill)
         && worker.pd_pairing().profile() == Some(KvTransferProfile::Store)
@@ -85,17 +79,13 @@ fn is_store_prefill_worker(worker: &dyn Worker) -> bool {
 /// The bootstrap port the gateway hands a partner of `worker`, and where it
 /// comes from; `None` when no partner is handed one.
 ///
-/// A registered port is the one, for any worker but a prefill worker on a KV
-/// store (see [`is_store_prefill_worker`]). Without one, the request path
-/// applies [`DEFAULT_BOOTSTRAP_PORT`] to the workers whose partners rendezvous
-/// on a bootstrap server: an encode worker, and a prefill worker of every runtime
-/// whose rendezvous travels in the request (the bootstrap metadata
-/// and the KV bootstrap room), or of the runtime that names a KV
-/// connector, on the Mooncake connector, whose decode-side
-/// `remote_bootstrap_addr` is minted with it. That runtime's prefill
-/// worker on another connector (NIXL, MoRI-IO, a store, none) carries its own
-/// side channel or meets its partners in the store and is never handed a
-/// bootstrap port, and neither is a decode or a regular worker.
+/// A registered port is the one, except on a prefill worker on a KV store (see
+/// [`is_store_prefill_worker`]). Without one, the request path applies [`DEFAULT_BOOTSTRAP_PORT`]
+/// to an encode worker and to a prefill worker whose partners rendezvous on a bootstrap server: a
+/// runtime whose rendezvous travels in the request (bootstrap metadata and KV bootstrap room), or
+/// vLLM on the Mooncake connector (its decode-side `remote_bootstrap_addr` is minted with the
+/// port). vLLM prefill on another connector (NIXL, MoRI-IO, a store, none) has its own side
+/// channel or meets its partners in the store; it, a decode worker and a regular worker get none.
 fn effective_bootstrap_port(worker: &dyn Worker) -> Option<(u16, BootstrapPortSource)> {
     if is_store_prefill_worker(worker) {
         return None;
@@ -108,8 +98,8 @@ fn effective_bootstrap_port(worker: &dyn Worker) -> Option<(u16, BootstrapPortSo
         WorkerType::Encode => true,
         WorkerType::Prefill => match spec.runtime_type {
             RuntimeType::Vllm => spec.kv_connector.as_deref() == Some(MOONCAKE_CONNECTOR),
-            // Listed, as the PD protocol table lists them, so that a runtime
-            // added later decides its probe here instead of inheriting one.
+            // Listed as the PD protocol table lists them, so that a runtime added later decides
+            // its probe here instead of inheriting one.
             RuntimeType::Sglang
             | RuntimeType::TokenSpeed
             | RuntimeType::Trtllm
@@ -123,8 +113,8 @@ fn effective_bootstrap_port(worker: &dyn Worker) -> Option<(u16, BootstrapPortSo
     default_applies.then_some((DEFAULT_BOOTSTRAP_PORT, BootstrapPortSource::Default))
 }
 
-/// `effective_bootstrap_port` for a host's tests: the decision beside the
-/// connector mode the host's request path mints.
+/// `effective_bootstrap_port` for a host's tests: the decision beside the connector mode the
+/// host's request path mints.
 #[cfg(any(test, feature = "test-util"))]
 pub fn effective_bootstrap_port_for_test(
     worker: &dyn Worker,
@@ -132,26 +122,20 @@ pub fn effective_bootstrap_port_for_test(
     effective_bootstrap_port(worker)
 }
 
-/// The address the probes check for `worker`: the host the side was
-/// registered under and the port of `effective_bootstrap_port` (the one it
-/// was registered with, or the default its partners are handed), with where
-/// the port came from. `None` for a worker no partner is handed a port for,
-/// or whose transport carries no host.
+/// The address the probes check for `worker`: the host it was registered under and the port of
+/// `effective_bootstrap_port`, with where the port came from. `None` for a worker no partner is
+/// handed a port for, or whose transport carries no host.
 fn partners_bootstrap_address(worker: &dyn Worker) -> Option<(String, u16, BootstrapPortSource)> {
     let (port, source) = effective_bootstrap_port(worker)?;
     let host = worker.bootstrap_host();
     (!host.is_empty()).then(|| (host.to_string(), port, source))
 }
 
-/// Whether the port of `effective_bootstrap_port` is one the request path
-/// hands the decode partner of `worker`. Where the runtime
-/// names a KV connector, a prefill side's is on the
-/// Mooncake connector alone, whose decode-side `remote_bootstrap_addr` is
-/// minted with it: a port registered on a side whose connector carries its own
-/// side channel (NIXL, MoRI-IO) or meets its partners in a store plays no
-/// part in the handoff, so it is the registration probe's concern alone and
-/// never turns a request's failure into a rendezvous failure. Every other
-/// side's port is handed whenever one is.
+/// Whether the port of `effective_bootstrap_port` is one the request path hands the decode
+/// partner of `worker`. A vLLM prefill side's is, on the Mooncake connector alone: a port
+/// registered on a side with its own side channel (NIXL, MoRI-IO) or a store plays no part in the
+/// handoff, so it is the registration probe's concern alone and never turns a request's failure
+/// into a rendezvous failure. Every other side's port is handed whenever one is.
 fn handed_on_the_request_path(worker: &dyn Worker) -> bool {
     let spec = &worker.metadata().spec;
     !(matches!(worker.worker_type(), WorkerType::Prefill)
@@ -159,13 +143,11 @@ fn handed_on_the_request_path(worker: &dyn Worker) -> bool {
         && spec.kv_connector.as_deref() != Some(MOONCAKE_CONNECTOR))
 }
 
-/// Probe, now, the bootstrap port the partners of `worker` are handed: the
-/// registration probe's connection and bound, run by the request path once a
-/// side has failed, on a port the request path really hands the decode
-/// partner. `None` for a worker that is not probed (see
-/// `partners_bootstrap_address`) or whose port is not handed on the request
-/// path (see `handed_on_the_request_path`); otherwise whether the port
-/// accepted the connection, with the port and the error when it did not.
+/// Probe, now, the bootstrap port the partners of `worker` are handed, with the registration
+/// probe's connection and bound. The request path runs it once a side has failed. `None` for a
+/// worker that is not probed (see `partners_bootstrap_address`) or whose port is not handed on
+/// the request path (see `handed_on_the_request_path`); otherwise whether the port accepted the
+/// connection, with the port and the error when it did not.
 pub async fn probe_partners_bootstrap_port(
     worker: &dyn Worker,
 ) -> Option<Result<(), DeadBootstrapPort>> {
@@ -182,8 +164,8 @@ pub async fn probe_partners_bootstrap_port(
     }))
 }
 
-/// Connect to `host:port` once, within `timeout`. `Ok` when the port accepted
-/// the connection; otherwise why it did not, in words for a log line.
+/// Connect to `host:port` once, within `timeout`. `Ok` when the port accepted the connection;
+/// otherwise why it did not, in words for a log line.
 async fn probe_bootstrap_port(host: &str, port: u16, timeout: Duration) -> Result<(), String> {
     let address = format!("{host}:{port}");
     match tokio::time::timeout(timeout, TcpStream::connect(address.as_str())).await {
@@ -193,11 +175,10 @@ async fn probe_bootstrap_port(host: &str, port: u16, timeout: Duration) -> Resul
     }
 }
 
-/// Probe the bootstrap port the partners of `worker` are handed (see
-/// `effective_bootstrap_port`), off the registration path. Nothing happens
-/// for a worker no partner is handed one for, or for a transport that
-/// carries no host; a port registered on a prefill worker whose partners meet
-/// it in a KV store is said to be unused instead of probed.
+/// Probe the bootstrap port the partners of `worker` are handed (see `effective_bootstrap_port`),
+/// off the registration path. Nothing happens for a worker no partner is handed one for, or a
+/// transport with no host; a port registered on a prefill worker whose partners meet it in a KV
+/// store is logged as unused instead of probed.
 pub fn spawn_bootstrap_port_probe(worker: &dyn Worker) {
     if is_store_prefill_worker(worker) {
         if let Some(port) = worker.bootstrap_port() {
@@ -226,12 +207,11 @@ pub fn spawn_bootstrap_port_probe(worker: &dyn Worker) {
     });
 }
 
-/// Run the probe and report its verdict: a port that did not accept the
-/// connection is one WARN naming the worker, the port, where the port came
-/// from (`bootstrap_port_source`: `registered`, or `default` for a worker
+/// Run the probe and report its verdict: a port that did not accept the connection is one WARN
+/// naming the worker, the port, `bootstrap_port_source` (`registered`, or `default` for a worker
 /// registered without one) and the error, and one count under
-/// `smg_pd_rendezvous_failures_total{leg, phase="probe"}`; a port that did is
-/// a DEBUG line. Returns whether the port accepted.
+/// `smg_pd_rendezvous_failures_total{leg, phase="probe"}`; a port that did is a DEBUG line.
+/// Returns whether the port accepted.
 async fn report_bootstrap_port_probe(
     url: &str,
     worker_type: &'static str,
@@ -319,10 +299,8 @@ mod tests {
         }
     }
 
-    /// A worker registered without a port whose partners are handed the default
-    /// on the request path is probed on that default: a prefill worker of a
-    /// runtime whose rendezvous travels in the request, a prefill worker that
-    /// names the Mooncake connector, an encode worker.
+    /// Registered without a port, probed on the default: an encode worker, a prefill worker of a
+    /// runtime whose rendezvous travels in the request, a vLLM prefill worker on Mooncake.
     #[test]
     fn a_worker_without_a_bootstrap_port_is_probed_on_the_default_its_partners_are_handed() {
         for (worker_type, runtime, connector) in [
@@ -347,9 +325,8 @@ mod tests {
         }
     }
 
-    /// A worker no partner is handed a bootstrap port for is not probed: a
-    /// decode or regular worker, and a prefill worker whose connector
-    /// carries its own side channel.
+    /// Not probed: a decode or regular worker, and a prefill worker whose connector carries its
+    /// own side channel.
     #[test]
     fn a_worker_no_partner_is_handed_a_bootstrap_port_for_is_not_probed() {
         for (worker_type, runtime, connector) in [
@@ -386,10 +363,8 @@ mod tests {
         }
     }
 
-    /// A prefill worker whose connector writes to a shared store hands no
-    /// partner a port, whatever port it was registered with: its decode
-    /// partners read the blocks back from the store. The rendezvous variant
-    /// of the same family keeps its probe.
+    /// A store prefill worker hands no partner a port, whatever it was registered with: its
+    /// decode partners read from the store. The rendezvous variant keeps its probe.
     #[test]
     fn a_store_prefill_worker_is_not_probed_whatever_port_it_was_registered_with() {
         for connector in [
@@ -452,8 +427,7 @@ mod tests {
         );
     }
 
-    /// A discovered pod's URL carries an IPv6 literal in brackets, and that
-    /// is how the bootstrap host is kept; the probe reaches it as such.
+    /// The bootstrap host keeps a discovered pod's bracketed IPv6 literal; the probe reaches it.
     #[tokio::test]
     async fn a_bootstrap_port_probe_reaches_an_ipv6_host_as_a_worker_url_spells_it() {
         // No IPv6 loopback on this host: nothing to probe.
@@ -476,8 +450,7 @@ mod tests {
             .build()
     }
 
-    /// A loopback prefill side of one runtime and connector, registered with a
-    /// bootstrap port.
+    /// A loopback prefill side of one runtime and connector, registered with a bootstrap port.
     fn loopback_prefill_side(
         runtime: RuntimeType,
         kv_connector: Option<&str>,
@@ -493,13 +466,8 @@ mod tests {
         builder.build()
     }
 
-    /// A port the request path does not hand the decode partner is not
-    /// probed for a request, whatever port the side was registered with: a
-    /// prefill side of the runtime that names a KV connector,
-    /// on a connector with its own side channel or on none.
-    /// The registration probe keeps the operator's port for it. The Mooncake
-    /// side's port, and a runtime's whose rendezvous travels in the request,
-    /// are probed.
+    /// A vLLM prefill side on a connector with its own side channel, or none, is not probed for a
+    /// request, whatever its port; a Mooncake side and a request-rendezvous runtime are.
     #[tokio::test]
     async fn a_port_the_request_path_does_not_hand_is_not_probed_for_a_request() {
         let refused = RefusedAddress::reserve();
@@ -535,9 +503,8 @@ mod tests {
         }
     }
 
-    /// The request path's probe of a side's port: a port nothing listens on
-    /// is the dead port, with its address and the error; a listening one
-    /// accepted; a side no partner is handed a port for is not probed.
+    /// A port nothing listens on is the dead port, with its address and the error; a listening
+    /// one passes; a side no partner is handed a port for is not probed.
     #[tokio::test]
     async fn the_partners_port_probe_names_a_dead_port_and_passes_a_live_one() {
         let refused = RefusedAddress::reserve();
@@ -565,9 +532,8 @@ mod tests {
         assert_eq!(probe_partners_bootstrap_port(&decode).await, None);
     }
 
-    /// The registration probe dials the bootstrap host a client dials, and
-    /// its line names that host: for a worker with no rank whose address is
-    /// a token before a host of digits, the host and never the token.
+    /// The registration probe dials, and its line names, the host a client dials: for a worker
+    /// with no rank whose address is a token before a host of digits, the host and never the token.
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn the_registration_probe_dials_the_host_a_client_dials() {
