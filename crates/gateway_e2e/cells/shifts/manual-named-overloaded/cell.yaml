@@ -9,17 +9,24 @@ script:
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
       report_read: { worker: b, running: 1, waiting: 8 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: pinned, count: 4, headers: { x-session-id: talk-1 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  # Nine waiting, so the use ratio tells this phase from the last: 9 of 16.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 9 } }
   - until:
       report_read: { worker: b, running: 0, waiting: 0 }
   - until:
-      report_read: { worker: a, running: 1, waiting: 8 }
+      report_read: { worker: a, running: 1, waiting: 9 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0.5625 }
   - send: { as: pin-over, count: 4, headers: { x-session-id: talk-1 } }
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   - until:
       report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0 }
   - send: { as: cleared, count: 4, headers: { x-session-id: talk-1 } }
 
 expect:
