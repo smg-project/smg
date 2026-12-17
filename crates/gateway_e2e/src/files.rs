@@ -179,6 +179,9 @@ pub(crate) fn publish(path: &Path, text: &[u8]) -> Result<()> {
 #[derive(Debug)]
 pub(crate) struct PublishedFile {
     dir: File,
+    // Holds the published inode open until cleanup so an in-place unlink and
+    // recreate cannot reuse `(dev, ino)` before `remove` checks it.
+    _file: File,
     name: CString,
     path: PathBuf,
     dev: libc::dev_t,
@@ -226,6 +229,7 @@ impl PublishedFile {
         match published {
             Ok(stat) => Ok(Self {
                 dir: dir_file,
+                _file: file,
                 name: target,
                 path: dir.join(name),
                 dev: stat.st_dev,
