@@ -583,7 +583,7 @@ fn reference_or_annotation(key: &str) -> bool {
 fn negated_twice(negation: &Value, dialect: Dialect) -> Option<&Value> {
     let negation = negation
         .as_object()
-        .filter(|map| !map.contains_key(dialect.identifier_keyword()))?;
+        .filter(|map| dialect.resource_id(map).is_none())?;
     let mut asserted = negation.iter().filter(|(key, _)| !annotation(key));
     match (asserted.next(), asserted.next()) {
         (Some((key, negated)), None) if key == "not" => Some(negated),
@@ -613,9 +613,7 @@ fn twice_negated(negation: &Value, dialect: Dialect) -> Option<&Value> {
         Value::Bool(_) => Some(inner),
         _ => inner
             .as_object()
-            .filter(|schema| {
-                !schema.contains_key(dialect.identifier_keyword()) && !applies_a_subschema(schema)
-            })
+            .filter(|schema| dialect.resource_id(schema).is_none() && !applies_a_subschema(schema))
             .map(|_| inner),
     }
 }
@@ -970,6 +968,10 @@ struct ObjectFields<'a> {
     /// The dependent schema of a trigger the object holds, or its size may
     /// force, asks what the walk does not read.
     unread_dependent: bool,
+    /// The names every literal `propertyNames` list admits.
+    listed: Option<IndexSet<&'a str>>,
+    /// A `propertyNames` the walk cannot list may forbid any name.
+    unlisted: bool,
     minimum: u64,
     maximum: u64,
     counted: bool,
@@ -2591,8 +2593,15 @@ impl<'a> SchemaGraph<'a> {
             let field = Property::Named(self.property_id(name));
             object.fields.entry(field).or_default().push(&NEVER);
         }
+        self.read_name_rules(&mut object)?;
         let (fields, rules) = (&mut object.fields, &object.rules);
-        if object.maximum < object.minimum.max(object.required.len() as u64) {
+        let names = &self.property_names;
+        let forbidden_name = |&id: &usize| {
+            (object.listed.as_ref()).is_some_and(|listed| !listed.contains(names[id]))
+        };
+        if object.maximum < object.minimum.max(object.required.len() as u64)
+            || object.required.iter().any(forbidden_name)
+        {
             self.nodes[owner].impossible = true;
             return Ok(());
         }
@@ -2604,9 +2613,10 @@ impl<'a> SchemaGraph<'a> {
             (count, id)
         });
         let has_patterns = rules.iter().any(|rule| patterns(rule).is_some());
-        // A name the default schema holds stands for every other undeclared
-        // name only where no `propertyNames` may leave none.
-        let names_limited = rules.iter().any(|rule| limits_names(rule, self.dialect));
+        // Required names no rule declares read the same schemas, once. Such a
+        // name stands for every other undeclared name only where no
+        // `propertyNames` may leave none.
+        let names_limited = object.listed.is_some() || object.unlisted;
         let mut read_default = false;
         let required = &object.required;
         for &id in required {
@@ -2616,7 +2626,6 @@ impl<'a> SchemaGraph<'a> {
             if schemas.is_empty()
                 && excluded.is_empty()
                 && !has_patterns
-                && !names_limited
                 && std::mem::replace(&mut read_default, true)
             {
                 continue;
@@ -2624,7 +2633,7 @@ impl<'a> SchemaGraph<'a> {
             let mut unsettled_value = false;
             let mut unread = Vec::new();
             if !self.read_rules(&name, &mut schemas, rules, &mut unread)? {
-                let effect = self.unread_rule(id, rules, &unread)?;
+                let effect = self.unread_rule(object.unlisted, &unread)?;
                 let possible = matches!(effect, UnreadRule::MayNarrowValue)
                     && excluded.is_empty()
                     && self.stays_possible(&schemas, &unread)?;
@@ -2645,7 +2654,7 @@ impl<'a> SchemaGraph<'a> {
             }
         }
         let mut extra = object.minimum.saturating_sub(required.len() as u64);
-        if read_default || rules.is_empty() {
+        if (read_default && !names_limited) || rules.is_empty() {
             extra = 0;
         } else if !has_patterns && extra > fields.len() as u64 {
             let defaults: Vec<_> = rules
@@ -2673,6 +2682,28 @@ impl<'a> SchemaGraph<'a> {
 
     /// The names a local `propertyNames` of only a `const` or an `enum`
     /// admits, read once per rule.
+    /// Reads the object's `propertyNames` rules once: a literal one admits
+    /// only the names every list holds.
+    fn read_name_rules(&mut self, object: &mut ObjectFields<'a>) -> WalkResult {
+        let mut lists = Vec::new();
+        for &rule in &object.rules {
+            match self.listed_names(rule)? {
+                Some(names) => lists.push(names),
+                None => object.unlisted |= limits_names(rule, self.dialect),
+            }
+        }
+        self.spend(lists.len())?;
+        let shortest = (0..lists.len()).min_by_key(|&at| lists[at].len());
+        if let Some(at) = shortest {
+            let first = lists.swap_remove(at);
+            self.spend(first.len() * (lists.len() + 1))?;
+            let names = first.iter().copied();
+            let names = names.filter(|name| lists.iter().all(|list| list.contains(name)));
+            object.listed = Some(names.collect());
+        }
+        Ok(())
+    }
+
     fn listed_names(&mut self, part: &'a Keywords) -> WalkResult<Option<Rc<IndexSet<&'a str>>>> {
         let defined = self.dialect.defines("propertyNames");
         let Some(rule) = part.get("propertyNames").filter(|_| defined) else {
@@ -2712,26 +2743,7 @@ impl<'a> SchemaGraph<'a> {
         let closed: Vec<_> = (object.rules.iter().copied())
             .filter(|rule| matches!(additional(rule, self.dialect), Some(Value::Bool(false))))
             .collect();
-        // A literal `propertyNames` admits only the names every list holds.
-        let mut lists = Vec::new();
-        for &rule in &object.rules {
-            lists.extend(self.listed_names(rule)?);
-        }
-        self.spend(lists.len())?;
-        let shortest = (0..lists.len()).min_by_key(|&at| lists[at].len());
-        let listed: Option<IndexSet<&'a str>> = match shortest {
-            Some(at) => {
-                let first = lists.swap_remove(at);
-                self.spend(first.len() * (lists.len() + 1))?;
-                let names = first.iter().copied();
-                Some(
-                    names
-                        .filter(|name| lists.iter().all(|list| list.contains(name)))
-                        .collect(),
-                )
-            }
-            None => None,
-        };
+        let listed = object.listed.take();
         let mut choices = Vec::with_capacity(object.fields.len() + 1);
         for (name, schemas) in &object.fields {
             let admitted = match (name, &listed) {
@@ -2746,9 +2758,9 @@ impl<'a> SchemaGraph<'a> {
                 choices.push((child, 1));
             }
         }
-        if let Some(listed) = listed {
+        if let Some(names) = &listed {
             // A listed name the object does not declare takes the rules' schemas.
-            for name in listed {
+            for &name in names {
                 let id = self.property_id(name);
                 let field = Property::Named(id);
                 if object.required.contains(&id) || object.fields.contains_key(&field) {
@@ -2769,6 +2781,7 @@ impl<'a> SchemaGraph<'a> {
                 choices.push((self.id(&defaults, ANY, &[])?, object.minimum));
             }
         }
+        object.listed = listed;
         self.nodes[owner].counts.push((object.minimum, choices));
         Ok(())
     }
@@ -3089,24 +3102,12 @@ impl<'a> SchemaGraph<'a> {
     }
 
     /// Whether a rule the walk cannot read may forbid a required name: a
-    /// `propertyNames` that lists no such name, or a pattern or fallback that
+    /// `propertyNames` the walk cannot list, or a pattern or fallback that
     /// may apply and accepts nothing; or else rule out a child of its value,
     /// where such a schema narrows.
-    fn unread_rule(
-        &mut self,
-        id: usize,
-        rules: &[&'a Keywords],
-        unread: &[&'a Value],
-    ) -> WalkResult<UnreadRule> {
-        let name = self.property_names[id];
-        for &rule in rules {
-            if limits_names(rule, self.dialect)
-                && !self
-                    .listed_names(rule)?
-                    .is_some_and(|names| names.contains(name))
-            {
-                return Ok(UnreadRule::MayForbidName);
-            }
+    fn unread_rule(&mut self, unlisted: bool, unread: &[&'a Value]) -> WalkResult<UnreadRule> {
+        if unlisted {
+            return Ok(UnreadRule::MayForbidName);
         }
         let mut found = UnreadRule::Harmless;
         for &schema in unread {
@@ -3717,7 +3718,8 @@ impl<'a> SchemaGraph<'a> {
                     let schema = self.resources.schema_objects.contains(&address);
                     let mut fields = Vec::with_capacity(map.len());
                     for (name, child) in map {
-                        if schema && annotation(name) {
+                        // A keyword the dialect predates asserts nothing.
+                        if schema && (annotation(name) || !self.dialect.defines(name)) {
                             continue;
                         }
                         let literal = match child {

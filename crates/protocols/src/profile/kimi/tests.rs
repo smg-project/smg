@@ -1783,6 +1783,30 @@ fn only_what_the_walk_cannot_read_unsettles_a_declaration() {
             Verdict::Finite,
         ),
         (
+            "a required name twice negated under a draft-04 fragment identifier",
+            json!({"$schema": "http://json-schema.org/draft-04/schema#", "type": "object",
+                   "properties": {"next": {"$ref": "#"}},
+                   "not": {"not": {"id": "#must", "required": ["next"]}}}),
+            Verdict::Endless,
+        ),
+        (
+            "two equal branches beside a draft-06 conditional it ignores",
+            json!({"$schema": "http://json-schema.org/draft-06/schema#", "required": ["next"],
+                   "properties": {"next": {"$ref": "#"}},
+                   "oneOf": [{"type": "object"},
+                             {"type": "string", "minLength": 1, "if": {}},
+                             {"type": "string", "minLength": 1, "if": {"title": "t"}}]}),
+            Verdict::Endless,
+        ),
+        (
+            "an optional object requiring a name its literal propertyNames leaves out",
+            json!({"type": "object", "properties": {"box": {
+                "type": "object", "required": ["a"], "minProperties": 2,
+                "propertyNames": {"const": "next"},
+                "properties": {"next": {"$ref": "#/properties/box"}}}}}),
+            Verdict::Finite,
+        ),
+        (
             "an unevaluated reader a pointer outside the definitions reaches",
             json!({"type": "object", "properties": {"n": {"$ref": "#/components/schemas/Node"}},
                    "components": {"schemas": {"Node": node}}, "$defs": {"Loop": lists}}),
@@ -2460,6 +2484,18 @@ fn a_chain_of_names_each_needing_the_last_settles_on_the_budget() {
     }
     let schema = json!({"type": "object", "additionalProperties": false,
                         "minProperties": FIELDS, "properties": properties});
+    let verdict = judge(&schema, &mut WORK_PER_REQUEST.clone());
+    assert_eq!(verdict, Verdict::Finite);
+}
+
+/// Required names no rule declares share one read of the rules, also
+/// beside a `propertyNames` rule.
+#[test]
+fn required_names_without_a_schema_read_the_rules_once() {
+    let required: Vec<String> = (0..512).map(|at| format!("p{at}")).collect();
+    let schema = json!({"type": "object", "required": required,
+                        "properties": {"next": {"$ref": "#"}},
+                        "allOf": vec![json!({"propertyNames": {"minLength": 1}}); 512]});
     let verdict = judge(&schema, &mut WORK_PER_REQUEST.clone());
     assert_eq!(verdict, Verdict::Finite);
 }
