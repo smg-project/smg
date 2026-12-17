@@ -3945,3 +3945,85 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
         "batch frame OOM must name resized frame, got {batch_err:?}"
     );
 }
+
+/// Muse Spark preflight refuses over-cap, non-finite, and impractical-kernel
+/// batches before reserving output storage or resampling a valid prefix.
+#[test]
+fn muse_spark_invalid_batches_refuse_without_large_allocations() {
+    use llm_multimodal::audio::{DecodedAudio, MuseSparkAudioProcessor};
+
+    let _window = window();
+    let processor = MuseSparkAudioProcessor::default();
+    // 65,536 native samples pad to 67,200 f32s (268,800 B >= LARGE = 256 KiB).
+    let prefix = DecodedAudio {
+        samples: vec![0.1_f32; 65_536],
+        sample_rate: 24_000,
+    };
+    let cases: [(&str, Vec<DecodedAudio>, &str); 4] = [
+        (
+            "prefix + over_cap",
+            vec![
+                prefix.clone(),
+                DecodedAudio {
+                    samples: vec![0.0_f32; 16_000],
+                    sample_rate: 1,
+                },
+            ],
+            "decoded",
+        ),
+        (
+            "prefix + nan",
+            vec![
+                prefix.clone(),
+                DecodedAudio {
+                    samples: vec![0.0_f32, f32::NAN, 0.25],
+                    sample_rate: 16_000,
+                },
+            ],
+            "non-finite",
+        ),
+        (
+            "prefix + impractical_161hz",
+            vec![
+                prefix,
+                DecodedAudio {
+                    samples: vec![0.0_f32; 402_500],
+                    sample_rate: 161,
+                },
+            ],
+            "practical size",
+        ),
+        (
+            "solo impractical_161hz (240 MB if reserved)",
+            vec![DecodedAudio {
+                samples: vec![0.0_f32; 402_500],
+                sample_rate: 161,
+            }],
+            "practical size",
+        ),
+    ];
+
+    for (label, batch, want_needle) in cases {
+        let (result, count) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| counted(|| processor.preprocess_decoded(&batch)))
+                .join()
+                .expect("muse_spark refusal thread")
+        });
+        let err = result.expect_err("invalid batch must refuse");
+        match want_needle {
+            "decoded" => assert!(
+                matches!(err, TransformError::DecodedTooLarge { .. }),
+                "{label}: expected DecodedTooLarge, got {err}"
+            ),
+            needle => assert!(
+                matches!(&err, TransformError::ShapeError(msg) if msg.contains(needle)),
+                "{label}: expected ShapeError containing {needle:?}, got {err}"
+            ),
+        }
+        assert_eq!(
+            count.large, 0,
+            "{label}: expected 0 large allocations before refusal, got {count:?}"
+        );
+    }
+}

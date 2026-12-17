@@ -511,49 +511,85 @@ mod tests {
         );
     }
 
-    /// Over-cap and non-finite clips in a batch refuse before reserving output storage.
+    /// Pins per-clip refusal order across every pair of invalid clips in both orders
+    /// so clip 0's first refusal always wins before any batch work runs.
     #[test]
-    fn over_cap_and_non_finite_batches_refuse_before_reserving() {
+    fn invalid_batches_return_first_clips_refusal_in_order() {
         let processor = MuseSparkAudioProcessor::default();
-        let over_cap = DecodedAudio {
-            samples: vec![0.0_f32; 16_000],
-            sample_rate: 1,
+        let zero_rate = DecodedAudio {
+            samples: vec![0.1_f32; 8],
+            sample_rate: 0,
         };
-        #[cfg(target_os = "linux")]
-        let vm_peak = || -> usize {
-            std::fs::read_to_string("/proc/self/status")
-                .ok()
-                .and_then(|s| {
-                    s.lines().find_map(|l| {
-                        l.strip_prefix("VmPeak:")?
-                            .split_whitespace()
-                            .next()?
-                            .parse()
-                            .ok()
-                    })
-                })
-                .unwrap_or(0)
+        let empty = DecodedAudio {
+            samples: Vec::new(),
+            sample_rate: 16_000,
         };
-        #[cfg(target_os = "linux")]
-        let before_kb = vm_peak();
-        let err = processor
-            .preprocess_decoded(&[decoded(16, 24_000), over_cap])
-            .unwrap_err();
-        #[cfg(target_os = "linux")]
-        assert!(
-            vm_peak().saturating_sub(before_kb) < 512 * 1024,
-            "reserved output before cap refusal"
-        );
-        assert!(
-            matches!(err, TransformError::DecodedTooLarge { .. }),
-            "{err}"
-        );
-
         let nan_clip = DecodedAudio {
             samples: vec![0.0_f32, f32::NAN, 0.25],
             sample_rate: 16_000,
         };
-        assert!(processor.preprocess_decoded(&[nan_clip]).is_err());
+        let over_cap = DecodedAudio {
+            samples: vec![0.0_f32; 16_000],
+            sample_rate: 1,
+        };
+        let impractical_161 = DecodedAudio {
+            samples: vec![0.0_f32; 402_500],
+            sample_rate: 161,
+        };
+        let impractical_23999 = DecodedAudio {
+            samples: vec![0.0_f32; 16_000],
+            sample_rate: 23_999,
+        };
+        let cases: &[(&str, &DecodedAudio)] = &[
+            ("zero_rate", &zero_rate),
+            ("empty", &empty),
+            ("nan", &nan_clip),
+            ("over_cap", &over_cap),
+            ("impractical_161", &impractical_161),
+            ("impractical_23999", &impractical_23999),
+        ];
+        let single_errs: Vec<String> = cases
+            .iter()
+            .map(|(_, clip)| {
+                processor
+                    .preprocess_decoded(&[(*clip).clone()])
+                    .unwrap_err()
+                    .to_string()
+            })
+            .collect();
+        assert!(matches!(
+            processor
+                .preprocess_decoded(std::slice::from_ref(&over_cap))
+                .unwrap_err(),
+            TransformError::DecodedTooLarge { .. }
+        ));
+        assert!(
+            single_errs[4].contains("practical size"),
+            "{}",
+            single_errs[4]
+        );
+        assert!(
+            single_errs[5].contains("practical size"),
+            "{}",
+            single_errs[5]
+        );
+
+        // Every ordered pair (clip 0 invalid, clip 1 invalid) must return clip 0's error.
+        for (i, (na, ca)) in cases.iter().enumerate() {
+            for (j, (nb, cb)) in cases.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let err = processor
+                    .preprocess_decoded(&[(*ca).clone(), (*cb).clone()])
+                    .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    single_errs[i],
+                    "pair ({na}, {nb}) returned wrong clip's refusal"
+                );
+            }
+        }
     }
 
     /// Pins exact output buffer capacity for single and multi-clip resampled batches.
