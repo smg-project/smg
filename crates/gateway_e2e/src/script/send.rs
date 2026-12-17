@@ -9,13 +9,11 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder};
 use serde_json::{json, Value};
-use tokio::{
-    task::JoinSet,
-    time::{sleep, timeout},
-};
+use tokio::{task::JoinSet, time::sleep};
 
 use super::{
-    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, Failure, Seen, CHAT, POLL,
+    beside_open, fill, held_so_far, merge_failure, observe, open::held_open, page_beside, Answer,
+    Failure, Seen, CHAT, POLL,
 };
 use crate::{bed::Bed, cell::SendStep, http};
 
@@ -94,6 +92,20 @@ pub(super) async fn run<'a>(
         } else {
             in_turn(requests).await
         };
+        if let Some(worker) = to {
+            if let Some((index, failed)) = answers
+                .iter()
+                .enumerate()
+                .find(|(_, answer)| !answer.came())
+            {
+                return Err(Failure::Harness(anyhow!(
+                    "`{}`: request {} to `{worker}` got {}",
+                    send.name,
+                    index + 1,
+                    failed.in_short()
+                )));
+            }
+        }
         for answer in &mut answers {
             answer.worker = served_by(answer, send, bed);
         }
@@ -149,40 +161,41 @@ async fn until_counted(
     sent: u64,
 ) -> Result<(), Failure> {
     let deadline = Instant::now() + COUNT_TIMEOUT;
-    let mut observed = false;
-    let arrived = async {
-        loop {
-            // A failure read with the count fails the step, though the count was reached.
-            let count = beside_open(open, counted(bed, client, to))
-                .await?
-                .map_err(Failure::Harness)?;
-            observed = true;
-            while let Some(ended) = open.try_join_next() {
-                ended.map_err(|error| Failure::Harness(error.into()))??;
-            }
-            // A count read after the step's time does not end the wait.
-            if count >= at_least && Instant::now() < deadline {
-                return Ok::<(), Failure>(());
-            }
-            bed.all_alive().map_err(Failure::Harness)?;
-            beside_open(open, sleep(POLL)).await?;
+    loop {
+        // A failure read with the count fails the step, though the count was reached.
+        let count = observe(open, "reading worker counts", counted(bed, client, to)).await?;
+        let mut failed = Ok(());
+        while let Some(ended) = open.try_join_next() {
+            let ended = ended
+                .map_err(|error| Failure::Harness(error.into()))
+                .and_then(|ended| ended);
+            merge_failure(&mut failed, ended);
         }
-    };
-    match timeout(COUNT_TIMEOUT, arrived).await {
-        Ok(arrived) => arrived,
-        Err(_) => {
-            let error = anyhow!(
-                "within {} s {} did not count the {sent} open requests of the step: a worker counts \
-                 generation requests alone, and one that the gateway holds back reaches none",
-                COUNT_TIMEOUT.as_secs(),
-                to.map_or_else(|| "the workers".to_string(), |name| format!("`{name}`"))
-            );
-            if to.is_none() && observed {
-                Err(Failure::Behavior(error))
-            } else {
-                Err(Failure::Harness(error))
-            }
+        failed?;
+        // A count read after the step's time does not end the wait.
+        if count >= at_least && Instant::now() < deadline {
+            return Ok(());
         }
+        bed.all_alive().map_err(Failure::Harness)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        beside_open(open, sleep(POLL.min(remaining))).await?;
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    let error = anyhow!(
+        "within {} s {} did not count the {sent} open requests of the step: a worker counts \
+         generation requests alone, and one that the gateway holds back reaches none",
+        COUNT_TIMEOUT.as_secs(),
+        to.map_or_else(|| "the workers".to_string(), |name| format!("`{name}`"))
+    );
+    if to.is_none() {
+        Err(Failure::Behavior(error))
+    } else {
+        Err(Failure::Harness(error))
     }
 }
 

@@ -338,3 +338,80 @@ async fn a_wait_for_a_metric_reads_the_named_program_or_each_gateway() {
         "within 200 ms `g2`: smg_hosts{} reads 2, where the cell expects 9"
     );
 }
+
+#[tokio::test]
+async fn a_stalled_report_or_metric_read_after_an_initial_poll_is_a_harness_error() {
+    let client = http::client().unwrap();
+
+    // 1. `until_reads`: first poll succeeds with waiting=0, second poll stalls.
+    let gateway = writing(|read| {
+        if read == 0 {
+            let body = json!({ "workers": [{
+                "url": "http://127.0.0.1:7002",
+                "engine_load": { "loads": [{ "num_running_reqs": 1, "num_waiting_reqs": 0 }] },
+            }] })
+            .to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            std::thread::sleep(Duration::from_secs(5));
+            String::new()
+        }
+    });
+    let mut load_bed = bed();
+    *gateway_of(&mut load_bed) = gateway;
+    let want_load: LoadRead = serde_yaml::from_str("{ worker: busy, waiting: 5 }").unwrap();
+    let err = until_reads(
+        &want_load,
+        2500,
+        &mut load_bed,
+        &client,
+        &mut JoinSet::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "stalled load read after initial poll must be Harness, got: {err:?}"
+    );
+
+    // 2. `until_metric`: first poll succeeds with 0, second poll stalls (both above and below read timeout).
+    for within_ms in [2500, 200] {
+        let mut metric_bed = bed();
+        *metrics_of(&mut metric_bed) = format!(
+            "{}/metrics",
+            writing(|read| {
+                if read == 0 {
+                    let body = "smg_held{admission=\"gate\"} 0\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                         connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    std::thread::sleep(Duration::from_secs(5));
+                    String::new()
+                }
+            })
+        );
+        let want_metric: Metric =
+            serde_yaml::from_str("{ name: smg_held, labels: { admission: gate }, is: 8 }").unwrap();
+        let err = until_metric(
+            &want_metric,
+            within_ms,
+            None,
+            &mut metric_bed,
+            &client,
+            &mut JoinSet::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Failure::Harness(_)),
+            "stalled metric read (within_ms={within_ms}) after initial poll must be Harness, got: {err:?}"
+        );
+    }
+}

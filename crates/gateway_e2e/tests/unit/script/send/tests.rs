@@ -1,6 +1,8 @@
+use tokio::time::timeout;
+
 use super::*;
 use crate::{
-    bed::tests::{add_gateway, hanging_up, serving, with_admin},
+    bed::tests::{add_gateway, bed_of, hanging_up, serving, with_admin, writing},
     script::tests::bed,
 };
 
@@ -249,5 +251,65 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
     assert_eq!(
         format!("{refused:#}"),
         "`backlog`: open request 1 ended with status 500 Internal Server Error"
+    );
+}
+
+#[tokio::test]
+async fn direct_worker_transport_failures_are_harness_errors_not_recorded_answers() {
+    for mode in ["", ", at_once: true"] {
+        let worker = hanging_up("");
+        let admin = serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] }));
+        let mut bed = bed_of(&[("only", &worker)]);
+        with_admin(&mut bed, "only", &admin, "http:7001");
+        let client = http::client().unwrap();
+        let step: SendStep =
+            serde_yaml::from_str(&format!("{{ as: direct, to: only, count: 2{mode} }}")).unwrap();
+        let mut open = JoinSet::new();
+        let mut own = BTreeMap::new();
+        let mut held = None;
+        let mut seen = Seen::default();
+        let err = run(
+            &step, &mut bed, &client, &mut open, &mut own, &mut held, &mut seen,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Failure::Harness(_)),
+            "expected Harness failure for mode `{mode}`, got: {err:?}"
+        );
+        assert!(seen.answers.is_empty(), "{:?}", seen.answers);
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_worker_count_read_after_an_initial_poll_is_a_harness_error() {
+    let admin = writing(|read| {
+        if read == 0 {
+            let body = json!({ "workers": [{ "worker": "http:7002", "requests": 0 }] }).to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            std::thread::sleep(Duration::from_secs(12));
+            String::new()
+        }
+    });
+    let mut bed = bed();
+    with_admin(&mut bed, "busy", &admin, "http:7002");
+    with_admin(
+        &mut bed,
+        "idle",
+        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
+        "http:7001",
+    );
+    let client = http::client().unwrap();
+    let err = until_counted(&mut bed, &client, &mut JoinSet::new(), None, 1, 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "stalled worker count read after initial poll must be Harness, got: {err:?}"
     );
 }

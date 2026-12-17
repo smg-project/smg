@@ -535,3 +535,51 @@ async fn an_open_request_that_asks_for_a_stream_fails_the_run_unless_answered_as
         assert_eq!(ended, ends.map_err(String::from), "{asks} {kind:?}");
     }
 }
+
+#[tokio::test]
+async fn end_open_prioritizes_harness_failures_over_behavior_failures_in_both_orders() {
+    use std::future::pending;
+
+    // 1. Both orders during `END_GRACE`: Behavior first then Harness, and Harness first then Behavior.
+    for behavior_first in [true, false] {
+        let mut open = JoinSet::new();
+        let (b_delay, h_delay) = if behavior_first {
+            (Duration::ZERO, Duration::from_millis(20))
+        } else {
+            (Duration::from_millis(20), Duration::ZERO)
+        };
+        open.spawn(async move {
+            sleep(b_delay).await;
+            Err(Failure::Behavior(anyhow!("gateway refused")))
+        });
+        open.spawn(async move {
+            sleep(h_delay).await;
+            Err(Failure::Harness(anyhow!("direct worker failed")))
+        });
+        let err = end_open(&mut open).await.unwrap_err();
+        assert!(
+            matches!(err, Failure::Harness(_)),
+            "END_GRACE loop (behavior_first={behavior_first}) must return Harness, got: {err:?}"
+        );
+    }
+
+    // 2. Final drain after `abort_all()`: Behavior joined during `END_GRACE`, Harness panic joined on abort.
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("abort harness panic");
+        }
+    }
+    let mut open = JoinSet::new();
+    open.spawn(async { Err(Failure::Behavior(anyhow!("gateway refused"))) });
+    open.spawn(async {
+        let _guard = PanicOnDrop;
+        pending::<()>().await;
+        Ok(())
+    });
+    let err = end_open(&mut open).await.unwrap_err();
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "final drain loop must upgrade Behavior to Harness when a task panics on abort, got: {err:?}"
+    );
+}

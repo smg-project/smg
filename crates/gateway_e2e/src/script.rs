@@ -8,7 +8,11 @@ use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::{select, task::JoinSet, time::sleep};
+use tokio::{
+    select,
+    task::JoinSet,
+    time::{sleep, timeout},
+};
 
 use crate::{
     bed::Bed,
@@ -26,6 +30,9 @@ mod until;
 const CHAT: &str = "/v1/chat/completions";
 /// The pause between two looks at a condition the script waits for.
 const POLL: Duration = Duration::from_millis(50);
+/// How long one poll read of a worker count, load report, or metrics page may
+/// take before the harness treats it as a stalled observation.
+const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One answer to a request of the harness.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -134,11 +141,17 @@ impl Failure {
             Self::Harness(error) => Self::Harness(error.context(msg)),
         }
     }
+}
 
-    pub(crate) fn into_error(self) -> anyhow::Error {
-        match self {
-            Self::Behavior(error) | Self::Harness(error) => error,
-        }
+/// Combines an open-request outcome into `current`, keeping any harness failure
+/// ahead of a behavioral failure so verdict classification does not depend on
+/// join order.
+fn merge_failure(current: &mut Result<(), Failure>, next: Result<(), Failure>) {
+    match (&*current, next) {
+        (Err(Failure::Harness(_)), _) | (_, Ok(())) => {}
+        (_, Err(Failure::Harness(error))) => *current = Err(Failure::Harness(error)),
+        (Ok(()), Err(Failure::Behavior(error))) => *current = Err(Failure::Behavior(error)),
+        (Err(Failure::Behavior(_)), Err(Failure::Behavior(_))) => {}
     }
 }
 
@@ -150,13 +163,6 @@ impl fmt::Display for Failure {
             write!(f, "{}", self.error())
         }
     }
-}
-
-/// Runs the cell's script against its bed.
-pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
-    execute(cell, bed, client)
-        .await
-        .map_err(Failure::into_error)
 }
 
 /// Runs the cell's script against its bed, distinguishing behavioral failures
@@ -301,10 +307,36 @@ async fn beside_open<T>(
         select! {
             biased;
             Some(ended) = open.join_next() => {
-                ended.map_err(|error| Failure::Harness(error.into()))??;
+                let mut outcome = ended
+                    .map_err(|error| Failure::Harness(error.into()))
+                    .and_then(|ended| ended);
+                if outcome.is_err() {
+                    while let Some(more) = open.try_join_next() {
+                        let more = more
+                            .map_err(|error| Failure::Harness(error.into()))
+                            .and_then(|ended| ended);
+                        merge_failure(&mut outcome, more);
+                    }
+                    outcome?;
+                }
             }
             done = &mut work => return Ok(done),
         }
+    }
+}
+
+/// Runs one observation read beside open requests with a bounded per-read
+/// timeout, classifying both transport errors and stalls as harness failures.
+async fn observe<T>(
+    open: &mut JoinSet<Result<(), Failure>>,
+    what: &str,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T, Failure> {
+    match beside_open(open, timeout(OBSERVATION_TIMEOUT, work)).await? {
+        Ok(result) => result.map_err(Failure::Harness),
+        Err(_) => Err(Failure::Harness(anyhow!(
+            "{what} did not answer within {OBSERVATION_TIMEOUT:?}"
+        ))),
     }
 }
 

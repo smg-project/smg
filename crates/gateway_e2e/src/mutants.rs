@@ -56,8 +56,9 @@ struct MutantCase {
 pub struct MutantOutcome {
     pub cell: String,
     pub mutant: String,
-    /// Passed when the cell failed under the mutant; failed when the cell
-    /// still passed or its bed did not come up.
+    /// Passed when the cell failed on gateway behavior under the mutant; failed
+    /// when the cell still passed, timed out, failed to start, or hit a harness
+    /// observation error.
     pub outcome: Outcome,
     /// The first finding of the cell that killed the mutant, where killed.
     pub killed_by: Option<String>,
@@ -78,7 +79,8 @@ pub struct Report {
 }
 
 impl Report {
-    /// 0 when every mutant was killed, 1 when any survived or failed to start.
+    /// 0 when every mutant was killed, 1 when any survived, timed out, failed
+    /// to start, or hit a harness observation error.
     pub fn exit_code(&self) -> u8 {
         if self.outcomes.iter().all(MutantOutcome::passed) {
             suite::ALL_PASSED

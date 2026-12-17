@@ -1,14 +1,18 @@
 //! The rules every cell's run keeps, whatever the cell expects. Each is read
 //! once the script has ended and the gateway has come to rest, from the mock
 //! workers' own counts and the gateway's metrics page. Each finding names its
-//! rule and its numbers. A rule that cannot be read is a finding too.
+//! rule and its numbers. An unreadable rule returns an error so callers can
+//! keep harness failures apart from behavioral findings.
 
 use std::{collections::BTreeMap, future::Future, time::Duration};
 
 use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde_json::Value;
-use tokio::{select, time::sleep};
+use tokio::{
+    select,
+    time::{sleep, timeout},
+};
 
 use crate::{
     bed::Bed,
@@ -36,6 +40,9 @@ const HARNESS_ROUTES: [&str; 2] = ["/workers", "/readiness"];
 /// a request the script cut ends at the gateway a moment after the cut, and
 /// is answered and let go of only then.
 const REST_WITHIN: Duration = Duration::from_secs(5);
+/// How long one at-rest poll of the bed may take before it is treated as a
+/// stalled observation rather than letting `REST_WITHIN` expire on an old read.
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// The pause between two reads of the page.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -44,15 +51,6 @@ struct AtRest {
     booked: Vec<Series>,
     gateways: Vec<(String, Vec<Sample>)>,
     controller: Option<(String, Vec<Sample>)>,
-}
-
-/// The findings of the rules on a cell's run whose script has ended, its
-/// open requests with it.
-pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Vec<String> {
-    match evaluate(cell, seen, bed, client).await {
-        Ok(findings) => findings,
-        Err(error) => vec![format!("{error:#}")],
-    }
 }
 
 /// Evaluates the rules on a cell's run, returning `Err` when the harness could
@@ -69,7 +67,11 @@ pub(crate) async fn evaluate(
     let sent = sent_by_gateway(&cell.cell);
     settle(
         sleep(REST_WITHIN),
-        || at_rest(seen, bed, client),
+        || async {
+            timeout(READ_TIMEOUT, at_rest(seen, bed, client))
+                .await
+                .map_err(|_| anyhow!("at-rest read did not answer within {READ_TIMEOUT:?}"))?
+        },
         |read: &AtRest| rules_at_rest(read, &holds, &sent),
     )
     .await

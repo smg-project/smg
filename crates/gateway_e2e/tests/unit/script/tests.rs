@@ -203,7 +203,7 @@ expect:
     )
     .unwrap();
     let client = http::client().unwrap();
-    run(&cell, &mut bed, &client).await.unwrap();
+    execute(&cell, &mut bed, &client).await.unwrap();
     // The baseline, four reads short of the rise, a fresh read for the
     // gauge, and the script's end.
     assert!(
@@ -211,4 +211,33 @@ expect:
         "{} reads",
         reads.load(Ordering::SeqCst)
     );
+}
+
+#[tokio::test]
+async fn beside_open_prioritizes_harness_failures_over_behavior_failures() {
+    for behavior_first in [true, false] {
+        let mut open = JoinSet::new();
+        let first = if behavior_first {
+            Failure::Behavior(anyhow!("gateway refused"))
+        } else {
+            Failure::Harness(anyhow!("direct worker failed"))
+        };
+        let second = if behavior_first {
+            Failure::Harness(anyhow!("direct worker failed"))
+        } else {
+            Failure::Behavior(anyhow!("gateway refused"))
+        };
+        let h1 = open.spawn(async move { Err(first) });
+        let h2 = open.spawn(async move { Err(second) });
+        while !h1.is_finished() || !h2.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let err = beside_open(&mut open, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Failure::Harness(_)),
+            "beside_open (behavior_first={behavior_first}) must return Harness, got: {err:?}"
+        );
+    }
 }

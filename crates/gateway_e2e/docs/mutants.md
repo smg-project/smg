@@ -10,7 +10,7 @@ A cell must be able to fail.
 | `gateway-e2e mutants --jobs 2 --out e2e-mutants` | Runs up to two mutants at once and keeps the run folder at `e2e-mutants`. |
 | `gateway-e2e mutants --cells crates/gateway_e2e/cells/canaries` | Runs the mutants of another cells folder. |
 
-The exit code is 0 when every mutant was killed, 1 when a cell still passed under a mutant or its bed did not come up, and 2 when the run could not be made.
+The exit code is 0 when every mutant was killed, 1 when a cell still passed, timed out, failed to start, or hit a harness observation error, and 2 when the run could not be made.
 
 ## Writing a mutant
 

@@ -1,4 +1,10 @@
-use std::{env, fs, os::unix::fs::symlink, path::PathBuf};
+use std::{
+    env, fs,
+    os::unix::fs::symlink,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+};
 
 use serde_json::json;
 
@@ -417,12 +423,26 @@ fn port_after(words: &str, flag: &str) -> u16 {
     words.next().unwrap().parse().unwrap()
 }
 
+struct StopDriver {
+    done: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for StopDriver {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 async fn run_fake_mutant_bed(
     admin_answer: impl Fn(usize, &str) -> String + Send + 'static,
     gateway_chat_answer: impl Fn(usize, &str) -> String + Send + 'static,
     metrics_answer: impl Fn(usize, &str) -> String + Send + 'static,
 ) -> Report {
-    use std::{os::unix::fs::PermissionsExt, thread};
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
 
     let root = tempfile::tempdir().unwrap();
     let cells = root.path().join("cells");
@@ -434,18 +454,13 @@ async fn run_fake_mutant_bed(
         "mutants:\n  - name: break-pick\n    spec: { profiles: { rr: { pick: passthrough } } }",
     );
 
-    let fifo = root.path().join("started");
-    assert!(std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .unwrap()
-        .success());
+    let started = root.path().join("started");
     let script = root.path().join("stand-in");
     fs::write(
         &script,
         format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nexec sleep 60\n",
-            fifo.display()
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec sleep 60\n",
+            started.display()
         ),
     )
     .unwrap();
@@ -454,44 +469,59 @@ async fn run_fake_mutant_bed(
     let mut admin_answer = Some(admin_answer);
     let mut gateway_chat_answer = Some(gateway_chat_answer);
     let mut metrics_answer = Some(metrics_answer);
-    let driver = thread::spawn(move || {
-        let mut lines = Vec::new();
-        while lines.len() < 2 {
-            for line in fs::read_to_string(&fifo).unwrap().lines() {
-                lines.push(line.to_string());
-                if lines.len() == 1 {
-                    let worker_port = port_after(line, "--http-base-port");
-                    let admin_port = port_after(line, "--admin-port");
-                    let listener_name = format!("http:{worker_port}");
-                    let admin = admin_answer.take().unwrap();
-                    stand_in_http(worker_port, |_, _| {
-                        http_response("200 OK", "application/json", "{}")
-                    });
-                    stand_in_http(admin_port, move |n, _| admin(n, &listener_name));
-                } else if lines.len() == 2 {
-                    let worker_port = port_after(&lines[0], "--http-base-port");
-                    let worker_url = format!("http://127.0.0.1:{worker_port}");
-                    let gw_port = port_after(line, "--port");
-                    let metrics_port = port_after(line, "--prometheus-port");
-                    let url_for_gw = worker_url.clone();
-                    let chat = gateway_chat_answer.take().unwrap();
-                    let metrics = metrics_answer.take().unwrap();
-                    stand_in_http(gw_port, move |n, req| {
-                        if req.starts_with("GET /workers ") {
-                            let body = json!({
-                                "workers": [{ "url": url_for_gw, "is_healthy": true }]
-                            })
-                            .to_string();
-                            http_response("200 OK", "application/json", &body)
+    let done = Arc::new(AtomicBool::new(false));
+    let driver_done = Arc::clone(&done);
+    let started_for_driver = started.clone();
+    let driver = StopDriver {
+        done: Arc::clone(&done),
+        handle: Some(thread::spawn(move || {
+            let mut seen = 0;
+            let mut first_line = String::new();
+            while seen < 2 && !driver_done.load(Ordering::SeqCst) {
+                if let Ok(text) = fs::read_to_string(&started_for_driver) {
+                    let lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+                    while seen < lines.len() && seen < 2 {
+                        let line = lines[seen];
+                        seen += 1;
+                        if seen == 1 {
+                            first_line = line.to_string();
+                            let worker_port = port_after(line, "--http-base-port");
+                            let admin_port = port_after(line, "--admin-port");
+                            let listener_name = format!("http:{worker_port}");
+                            let admin = admin_answer.take().unwrap();
+                            stand_in_http(worker_port, |_, _| {
+                                http_response("200 OK", "application/json", "{}")
+                            });
+                            stand_in_http(admin_port, move |n, _| admin(n, &listener_name));
                         } else {
-                            chat(n, &url_for_gw)
+                            let worker_port = port_after(&first_line, "--http-base-port");
+                            let worker_url = format!("http://127.0.0.1:{worker_port}");
+                            let gw_port = port_after(line, "--port");
+                            let metrics_port = port_after(line, "--prometheus-port");
+                            let url_for_gw = worker_url.clone();
+                            let chat = gateway_chat_answer.take().unwrap();
+                            let metrics = metrics_answer.take().unwrap();
+                            stand_in_http(gw_port, move |n, req| {
+                                if req.starts_with("GET /workers ") {
+                                    let body = json!({
+                                        "workers": [{ "url": url_for_gw, "is_healthy": true }]
+                                    })
+                                    .to_string();
+                                    http_response("200 OK", "application/json", &body)
+                                } else {
+                                    chat(n, &url_for_gw)
+                                }
+                            });
+                            stand_in_http(metrics_port, move |n, _| metrics(n, &worker_url));
                         }
-                    });
-                    stand_in_http(metrics_port, move |n, _| metrics(n, &worker_url));
+                    }
+                }
+                if seen < 2 {
+                    thread::sleep(Duration::from_millis(10));
                 }
             }
-        }
-    });
+        })),
+    };
 
     let settings = Settings {
         programs: Programs {
@@ -503,7 +533,7 @@ async fn run_fake_mutant_bed(
         jobs: 1,
     };
     let report = run(vec![loaded], &[], settings).await.unwrap();
-    driver.join().unwrap();
+    drop(driver);
     report
 }
 
@@ -546,6 +576,12 @@ async fn harness_observation_failures_fail_the_mutant_instead_of_killing_it() {
         "worker count read failure falsely killed mutant: {:?}",
         report.outcomes[0]
     );
+    assert!(
+        report.outcomes[0].outcome.findings[0]
+            .starts_with("the harness could not observe mutant `break-pick`:"),
+        "{:?}",
+        report.outcomes[0].outcome.findings
+    );
 
     // 2. Gateway metrics fetch fails at end of script (script.rs:132).
     let report = run_fake_mutant_bed(
@@ -558,6 +594,12 @@ async fn harness_observation_failures_fail_the_mutant_instead_of_killing_it() {
         !report.outcomes[0].passed() && report.outcomes[0].killed_by.is_none(),
         "metrics fetch failure falsely killed mutant: {:?}",
         report.outcomes[0]
+    );
+    assert!(
+        report.outcomes[0].outcome.findings[0]
+            .starts_with("the harness could not observe mutant `break-pick`:"),
+        "{:?}",
+        report.outcomes[0].outcome.findings
     );
 
     // 3. Invariant at-rest metrics fetch fails after expectations pass (invariants.rs:75).
@@ -597,7 +639,7 @@ async fn harness_observation_failures_fail_the_mutant_instead_of_killing_it() {
 
 #[tokio::test]
 async fn unconditional_verdict_classification_covers_kills_survivors_and_short_circuit() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     let ok_admin = |listener: &str| {
         let body = json!({ "workers": [{ "worker": listener, "requests": 1 }] }).to_string();
@@ -690,7 +732,9 @@ async fn unconditional_verdict_classification_covers_kills_survivors_and_short_c
 
 #[tokio::test]
 async fn script_behavioral_failures_kill_while_direct_worker_open_errors_fail_mutant() {
-    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+    use crate::bed::tests::{
+        bed_of, gateway_of, hanging_up, metrics_of, serving, with_admin, writing,
+    };
 
     let root = tempfile::tempdir().unwrap();
     let client = http::client().unwrap();
@@ -806,6 +850,45 @@ expect:
         findings[0].starts_with("the harness could not observe mutant `m`:"),
         "{findings:?}"
     );
+
+    // 4. A non-open direct-to-worker transport failure is a harness error, not a kill.
+    for (suffix, mode) in [("seq", ""), ("conc", ", at_once: true")] {
+        let dead_worker = hanging_up("");
+        let mut bed = bed_of(&[("only", &dead_worker)]);
+        with_admin(
+            &mut bed,
+            "only",
+            &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
+            "http:7001",
+        );
+        let direct = cell::parse(&format!(
+            "
+shows: Direct non-open request to a worker.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: direct, to: only, count: 2{mode} }}
+expect:
+  - answers: {{ of: direct, status: 200 }}
+"
+        ))
+        .unwrap();
+        let loaded = Loaded {
+            name: format!("plans/direct-{suffix}"),
+            dir: root.path().to_path_buf(),
+            cell: direct,
+            spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        };
+        let dir = root.path().join(format!("out-direct-{suffix}"));
+        fs::create_dir_all(&dir).unwrap();
+        let run =
+            suite::evaluate_on_bed(&loaded, &mut bed, &dir, &client, Checks::UntilBroken).await;
+        let (findings, killed_by) = verdict("m", run);
+        assert!(killed_by.is_none(), "{suffix}: {killed_by:?}");
+        assert!(
+            findings[0].starts_with("the harness could not observe mutant `m`:"),
+            "{suffix}: {findings:?}"
+        );
+    }
 }
 
 #[tokio::test]
