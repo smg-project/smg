@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        atomic::{fence, AtomicBool, Ordering},
+        atomic::{fence, AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -919,6 +919,14 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         context_length_from(&self.metadata().spec.models, model_id)
     }
 
+    /// Generation of this worker's model cards: even when settled,
+    /// incremented before and after each [`Self::set_models`] write.
+    /// Implementations that override [`Self::set_models`] must advance this
+    /// generation accordingly.
+    fn models_generation(&self) -> u64 {
+        0
+    }
+
     /// Set models for this worker (for lazy discovery).
     /// Default implementation does nothing - only BasicWorker supports this.
     ///
@@ -1217,6 +1225,8 @@ pub struct BasicWorker {
     /// When not `Wildcard`, overrides metadata.models for routing decisions.
     /// Uses `ArcSwap` for lock-free reads on the hot path (`supports_model`).
     pub models_override: Arc<ArcSwap<WorkerModels>>,
+    /// Generation of `models_override`, even when settled.
+    pub(crate) models_generation: Arc<AtomicU64>,
     /// The KV transfer engine id in force, seeded from the spec and replaced
     /// when a recovered engine reports a new one (see
     /// [`Worker::refresh_kv_engine_id`]). A metadata update shares this state
@@ -1265,6 +1275,7 @@ impl Clone for BasicWorker {
             zmq_connect_abort: Arc::clone(&self.zmq_connect_abort),
             connect_signal_tx: self.connect_signal_tx.clone(),
             models_override: Arc::clone(&self.models_override),
+            models_generation: Arc::clone(&self.models_generation),
             kv_engine_id: Arc::new(ArcSwapOption::new(self.kv_engine_id.load_full())),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(
                 self.kv_engine_id_unconfirmed.load(Ordering::Relaxed),
@@ -2277,14 +2288,20 @@ impl Worker for BasicWorker {
         }
     }
 
+    fn models_generation(&self) -> u64 {
+        self.models_generation.load(Ordering::Acquire)
+    }
+
     fn set_models(&self, models: Vec<ModelCard>) {
         tracing::debug!(
             "Setting {} models for worker {} via lazy discovery",
             models.len(),
             self.metadata.redacted_url
         );
+        self.models_generation.fetch_add(1, Ordering::AcqRel);
         self.models_override
             .store(Arc::new(WorkerModels::from(models)));
+        self.models_generation.fetch_add(1, Ordering::Release);
     }
 
     async fn load_source(&self) -> Option<Arc<dyn LoadSource>> {

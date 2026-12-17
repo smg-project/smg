@@ -6,7 +6,7 @@
 //! registration cards with `include_external=true` requires a recognized gateway key. This
 //! option makes no upstream request, adds no external aliases and affects only the list.
 
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -20,15 +20,21 @@ use openai_protocol::{
 use serde::Deserialize;
 use serde_json::Value;
 use smg_external_router::{known, ExternalRouterSpec};
-use smg_worker::identity::{basic::RuntimeType, endpoint::Endpoint};
+use smg_worker::{
+    identity::endpoint::Endpoint,
+    registry::{Generation, RoutingSnapshot, ServedCards},
+};
 use tracing::{debug, warn};
 
 use crate::{
     app_context::AppContext,
     middleware::{into_messages_envelope, AuthConfig},
     routers::{
-        common::{header_utils::apply_provider_headers, snapshot::WorkerRegistry},
-        error, provider_support,
+        common::{
+            header_utils::apply_provider_headers,
+            snapshot::{ModelWorkerSnapshot, WorkerRegistry},
+        },
+        error,
     },
 };
 
@@ -181,11 +187,17 @@ pub(crate) async fn list_models_with(
                 )
                 .await;
         }
-        if registry.is_empty() {
+        // The members and the cards come from one published fleet.
+        let fleet = registry.global_generation();
+        if fleet.routing().members().is_empty() {
             return shape.no_models(request_id).await;
         }
         return shape
-            .list(registered_inventory_cards(registry), &page, request_id)
+            .list(
+                registered_inventory_cards(registry, fleet.routing()),
+                &page,
+                request_id,
+            )
             .await;
     }
 
@@ -232,12 +244,12 @@ pub(crate) async fn retrieve_model_with(
     model_id: &str,
     request_id: String,
 ) -> Response {
-    let canonical = registry.resolve_model_alias(model_id);
-    let wanted = canonical.as_deref().unwrap_or(model_id);
-    let card = self_hosted_card(registry, wanted);
+    let fleet = registry.global_generation();
+    let (Answer::Alias { card, .. } | Answer::Model(card)) =
+        answer(registry, fleet.routing().served_cards(), model_id);
     let shape = ModelShape::from_headers(headers);
     match card {
-        Some(card) => shape.single(card),
+        Some(card) => shape.single(card.into_owned()),
         None => shape.not_found(model_id, request_id).await,
     }
 }
@@ -261,25 +273,17 @@ fn external_inventory_requested(query: Option<&str>) -> Result<bool, String> {
     Ok(include.unwrap_or(false))
 }
 
-/// Use `spec.models` because lazy discovery can replace `worker.models()` with one caller's
-/// catalogue. Local cards and aliases win id collisions. Fill only missing providers on copies.
-/// As in admission, `provider_of` uses the worker spec's provider, then its URL. External
-/// endpoint registration omits the spec provider even if declared, leaving only the URL.
-/// If neither card nor worker identifies a provider, OpenAI reports `self_hosted`.
-fn registered_inventory_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
-    let mut cards = listed_cards(registry);
-    for worker in registry.get_all() {
-        if worker.metadata().spec.runtime_type == RuntimeType::External {
-            let spec = &worker.metadata().spec;
-            let provider = provider_support::provider_of(spec);
-            cards.extend(spec.models.iter().cloned().map(|mut card| {
-                if card.provider.is_none() {
-                    card.provider.clone_from(&provider);
-                }
-                card
-            }));
-        }
-    }
+/// The external cards are the registration cards, as lazy discovery can replace
+/// `worker.models()` with one caller's catalogue. A card naming no provider carries its
+/// worker's: the spec's, then the URL's, as in admission. External endpoint registration omits
+/// the spec provider even if declared, leaving only the URL. Local cards and aliases win id
+/// collisions. If neither card nor worker identifies a provider, OpenAI reports `self_hosted`.
+fn registered_inventory_cards(
+    registry: &WorkerRegistry,
+    fleet: &RoutingSnapshot,
+) -> Vec<ModelCard> {
+    let mut cards = listed_cards(registry, fleet);
+    cards.extend_from_slice(fleet.served_cards().external());
     cards.sort_by(|a, b| a.id.cmp(&b.id));
     cards.dedup_by(|a, b| a.id == b.id);
     cards
@@ -304,60 +308,211 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-/// Copy only the first matching self-hosted card to avoid cloning whole card lists.
-fn self_hosted_card(registry: &WorkerRegistry, wanted: &str) -> Option<ModelCard> {
-    let mut card = None;
-    for worker in &registry.get_all() {
-        if matches!(worker.metadata().spec.runtime_type, RuntimeType::External) {
-            continue;
-        }
-        let found = worker.any_model(&mut |candidate| {
-            let hit = candidate.id == wanted;
-            if hit {
-                card = Some(candidate.clone());
-            }
-            hit
-        });
-        if found {
-            break;
-        }
-    }
-    card
+/// What a name retrieves, and so the card the list shows it with.
+enum Answer<'a> {
+    /// An alias of `model`, with its card while a self-hosted worker serves it in the live index.
+    Alias {
+        model: Arc<str>,
+        card: Option<Cow<'a, ModelCard>>,
+    },
+    /// The name's own card: the published one, else the live index's.
+    Model(Option<Cow<'a, ModelCard>>),
 }
 
-fn self_hosted_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
-    registry
-        .get_all()
-        .iter()
-        .filter(|w| !matches!(w.metadata().spec.runtime_type, RuntimeType::External))
-        .flat_map(|w| w.models())
-        .collect()
+/// Clone `card` for alias listing under `alias` without copying its `aliases` list.
+fn relabel_alias(card: Cow<'_, ModelCard>, alias: String) -> ModelCard {
+    match card {
+        Cow::Owned(mut card) => {
+            card.id = alias;
+            card.aliases.clear();
+            card
+        }
+        Cow::Borrowed(card) => {
+            let ModelCard {
+                id: _,
+                display_name,
+                aliases: _,
+                model_type,
+                hf_model_type,
+                architectures,
+                provider,
+                context_length,
+                tokenizer_path,
+                chat_template,
+                reasoning_parser,
+                tool_parser,
+                metadata,
+                id2label,
+                num_labels,
+            } = card;
+            ModelCard {
+                id: alias,
+                display_name: display_name.clone(),
+                aliases: Vec::new(),
+                model_type: *model_type,
+                hf_model_type: hf_model_type.clone(),
+                architectures: architectures.clone(),
+                provider: provider.clone(),
+                context_length: *context_length,
+                tokenizer_path: tokenizer_path.clone(),
+                chat_template: chat_template.clone(),
+                reasoning_parser: reasoning_parser.clone(),
+                tool_parser: tool_parser.clone(),
+                metadata: metadata.clone(),
+                id2label: id2label.clone(),
+                num_labels: *num_labels,
+            }
+        }
+    }
+}
+
+/// A batch writes the alias table and the model index before it publishes the fleet, so the
+/// published cards and the live tables can disagree. Both endpoints resolve a name here only, so
+/// the list shows a name as it retrieves.
+fn answer<'a>(registry: &WorkerRegistry, served: &'a ServedCards, name: &str) -> Answer<'a> {
+    let mut current = registry.resolve_model_alias(name);
+    let mut reloaded: Option<Arc<ModelWorkerSnapshot>> = None;
+    loop {
+        match current {
+            Some(model) => {
+                // Reacquire the current fleet after resolving the alias so an alternate holder in
+                // an older captured fleet cannot validate a card the current fleet has superseded.
+                let latest = registry.global_generation();
+                let current_served = latest.routing().served_cards();
+                // Honor a live canonical card published for `name` (e.g. between `replace_as`'s
+                // fleet publish and its index update) before consulting the former alias target.
+                if let Some((published, owner, generation)) =
+                    latest.routing().served_card_owner(name)
+                {
+                    if owner.models_generation() == generation && registry.contains_handle(owner) {
+                        let card = if std::ptr::eq(current_served, served) {
+                            served.card(name).map(Cow::Borrowed)
+                        } else {
+                            Some(Cow::Owned(relabel_alias(
+                                Cow::Borrowed(published),
+                                published.id.clone(),
+                            )))
+                        };
+                        return Answer::Model(card);
+                    }
+                }
+                let generation = registry.model_generation(&model);
+                let live = generation.as_ref().map(|generation| generation.routing());
+                // The model's published card in the current fleet while an equivalent self-hosted
+                // holder still stands in the live index at the same card generation; else the live
+                // index's.
+                let card = match live {
+                    Some(live) if std::ptr::eq(current_served, served) => served
+                        .card_with_holder(&model)
+                        .filter(|&(_, holder)| live.holds_self_hosted(holder))
+                        .map(|(published, _)| Cow::Borrowed(published))
+                        .or_else(|| live.self_hosted_card(&model).map(Cow::Owned)),
+                    Some(live) => current_served
+                        .card_with_holder(&model)
+                        .filter(|&(_, holder)| live.holds_self_hosted(holder))
+                        .map(|(published, _)| {
+                            Cow::Owned(relabel_alias(
+                                Cow::Borrowed(published),
+                                published.id.clone(),
+                            ))
+                        })
+                        .or_else(|| live.self_hosted_card(&model).map(Cow::Owned)),
+                    None => None,
+                };
+                // Revalidate the alias binding by identity after selecting the card on every path
+                // (fast path, live fallback, and retries) so a concurrent replacement that
+                // promoted or rebound `name` cannot inherit the new generation of its former
+                // target (`add_model_alias` allocates a fresh binding).
+                match registry.resolve_model_alias(name) {
+                    Some(same) if Arc::ptr_eq(&same, &model) => {
+                        return Answer::Alias { model, card };
+                    }
+                    other => {
+                        current = other;
+                        reloaded = Some(registry.global_generation());
+                    }
+                }
+            }
+            None => {
+                let card = match &reloaded {
+                    None => served.card(name).map(Cow::Borrowed),
+                    Some(fleet) => fleet.routing().served_cards().card(name).map(|published| {
+                        Cow::Owned(relabel_alias(
+                            Cow::Borrowed(published),
+                            published.id.clone(),
+                        ))
+                    }),
+                }
+                .or_else(|| {
+                    registry
+                        .model_generation(name)
+                        .and_then(|live| live.routing().self_hosted_card(name))
+                        .map(Cow::Owned)
+                });
+                if card.is_none() {
+                    if let Some(model) = registry.resolve_model_alias(name) {
+                        current = Some(model);
+                        continue;
+                    }
+                }
+                return Answer::Model(card);
+            }
+        }
+    }
 }
 
 /// List cards first, then their routable aliases so clients can discover each name they can use.
 /// Sort each group by id because registry order varies and cursors must work across replicas.
 /// List an alias only under the model it resolves to. This excludes registered ids, losing
 /// claims to a contested alias and the reserved wildcard.
-fn listed_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
-    let mut cards = self_hosted_cards(registry);
+/// An alias a batch has registered as a model is listed among the cards, with that model's card,
+/// before the batch publishes it, where it stands after. An id the live tables have since made an
+/// alias is listed among the aliases.
+fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<ModelCard> {
+    let served = fleet.served_cards();
+    let mut cards = Vec::with_capacity(served.cards().len());
+    let mut aliases = Vec::new();
+    for published in served.cards() {
+        match answer(registry, served, &published.id) {
+            Answer::Model(card) => cards.extend(card.map(Cow::into_owned)),
+            Answer::Alias {
+                card: Some(card), ..
+            } => aliases.push(relabel_alias(card, published.id.clone())),
+            Answer::Alias { card: None, .. } => {}
+        }
+    }
+    let mut declared = served.aliases().peekable();
+    while let Some((first_id, first_alias)) = declared.next() {
+        let name = &first_alias.id;
+        let resolved = answer(registry, served, name);
+        let mut matched = match &resolved {
+            Answer::Alias { model, .. } if *first_id == **model => Some(first_alias),
+            _ => None,
+        };
+        while let Some((id, alias)) = declared.next_if(|(_, alias)| alias.id == *name) {
+            if let Answer::Alias { model, .. } = &resolved {
+                if *id == **model {
+                    matched = Some(alias);
+                }
+            }
+        }
+        match resolved {
+            Answer::Alias {
+                card: Some(Cow::Borrowed(_)),
+                ..
+            } if matched.is_some() => aliases.extend(matched.cloned()),
+            Answer::Alias {
+                card: Some(card), ..
+            } => aliases.push(relabel_alias(card, name.clone())),
+            Answer::Model(card) => cards.extend(card.map(Cow::into_owned)),
+            Answer::Alias { card: None, .. } => {}
+        }
+    }
     cards.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut aliased: Vec<ModelCard> = cards
-        .iter()
-        .flat_map(|card| {
-            card.aliases
-                .iter()
-                .filter(|alias| {
-                    registry.resolve_model_alias(alias).as_deref() == Some(card.id.as_str())
-                })
-                .map(|alias| ModelCard {
-                    id: alias.clone(),
-                    aliases: Vec::new(),
-                    ..card.clone()
-                })
-        })
-        .collect();
-    aliased.sort_by(|a, b| a.id.cmp(&b.id));
-    cards.extend(aliased);
+    cards.dedup_by(|a, b| a.id == b.id);
+    aliases.sort_by(|a, b| a.id.cmp(&b.id));
+    aliases.dedup_by(|a, b| a.id == b.id);
+    cards.extend(aliases);
     cards
 }
 
@@ -375,7 +530,7 @@ async fn registry_models_response(
     page: &messages::ListModelsQuery,
     request_id: String,
 ) -> Response {
-    let cards = listed_cards(registry);
+    let cards = listed_cards(registry, registry.global_generation().routing());
     if cards.is_empty() {
         shape.no_models(request_id).await
     } else {
@@ -384,8 +539,9 @@ async fn registry_models_response(
 }
 
 /// Try healthy external upstreams concurrently, restricted to providers the caller's `router`
-/// accepts. Use `provider_of` as in admission. Pass the requested page for Messages clients
-/// and `None` for OpenAI. Return the first successful inventory or `None` if all fail.
+/// accepts: the one a worker's spec names, else its URL's, as in admission. Pass the requested
+/// page for Messages clients and `None` for OpenAI. Return the first successful inventory or
+/// `None` if all fail.
 async fn fetch_upstream_models(
     registry: &WorkerRegistry,
     client: &reqwest::Client,
@@ -394,9 +550,10 @@ async fn fetch_upstream_models(
     page: Option<&messages::ListModelsQuery>,
 ) -> Option<UpstreamModels> {
     let unique_urls: Vec<_> = registry
-        .get_workers_filtered(None, None, None, Some(RuntimeType::External), true)
-        .iter()
-        .filter(|w| router.takes(provider_support::provider_of(&w.metadata().spec).as_ref()))
+        .global_generation()
+        .routing()
+        .external_reaching(|provider| router.takes(provider))
+        .filter(|w| w.is_healthy())
         .map(|w| w.url().to_string())
         .collect::<HashSet<_>>()
         .into_iter()

@@ -22,8 +22,9 @@ pub(crate) struct MissingRouter {
 /// The provider a worker spec targets: an explicit `provider`, else a known
 /// provider URL. `None` for a self-hosted engine, and for an external
 /// endpoint that names no provider, which the OpenAI-compatible router takes
-/// as its fallback. The models listing reads a worker's provider here too, so
-/// admission and the listing judge a worker alike.
+/// as its fallback. The worker crate's fleet lookup by reached provider,
+/// which the models listing reads, applies the same rule: admission and the
+/// listing judge a worker alike.
 pub(crate) fn provider_of(spec: &WorkerSpec) -> Option<ProviderType> {
     spec.provider
         .clone()

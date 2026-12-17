@@ -535,6 +535,10 @@ impl Worker for WritesCards {
         self.inner.any_model(pred)
     }
 
+    fn models_generation(&self) -> u64 {
+        self.inner.models_generation()
+    }
+
     fn set_models(&self, models: Vec<ModelCard>) {
         *self.written_under_lock.lock() = Some(self.registry.global_routing_update.is_locked());
         self.inner.set_models(models);
