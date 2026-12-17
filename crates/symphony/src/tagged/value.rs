@@ -152,8 +152,9 @@ struct Lookup<'a> {
 impl<'a> Lookup<'a> {
     /// What `schema` admits. The nodes waiting on the node being read stand on a stack of their
     /// own, innermost last, so a chain of references and unions however long takes no deeper call
-    /// stack; members are read in the order a recursive reading reads them. A node with no
-    /// members is done where it is met ([`Lookup::begin`]) and puts nothing on the stack.
+    /// stack; members are read in the order a recursive reading reads them, so a node met while it
+    /// is still being read is the same node. A node with no members is done where it is met
+    /// ([`Lookup::begin`]) and puts nothing on the stack.
     fn admitted(&mut self, schema: &'a Value) -> Types {
         let mut node = match self.begin(schema) {
             Begun::Known(types) => return types,
@@ -524,8 +525,9 @@ fn inferred(text: &str) -> String {
 /// `text` is not one. The literals a template's `{{ value }}` writes for a JSON value: `None`,
 /// `True`, `False`, numbers, strings in single or double quotes with Python's escapes, lists,
 /// tuples and dicts, with trailing commas allowed. Two `\u` escapes that spell the halves of a
-/// surrogate pair are the one character; a half without the other is not a literal. Anything
-/// else, a bare word or an apostrophe in prose among them, is not a literal.
+/// surrogate pair are the one character, which is how the JSON `json.dumps` writes for them reads
+/// back; a half without the other is not a literal. Anything else, a bare word or an apostrophe in
+/// prose among them, is not a literal.
 pub(crate) fn python_literal(text: &str) -> Option<String> {
     literal(text, DoubleQuoted::Python)
 }
@@ -729,7 +731,8 @@ impl Literal<'_> {
                 '/' if self.double_quoted == DoubleQuoted::JsonSlash && quote == b'"' => {
                     value.push('/');
                 }
-                // A backslash before a line ending (`\n`, `\r\n`, a lone `\r`) is dropped.
+                // A backslash and the line ending after it (`\n`, `\r\n` or a lone `\r`) are
+                // dropped together: Python's line continuation.
                 '\n' => {}
                 '\r' => {
                     if self.bytes.get(self.at) == Some(&b'\n') {
@@ -868,9 +871,10 @@ const DEEPEST_IN_THE_OBJECT: usize = PartialJson::DEFAULT_MAX_DEPTH - 1;
 /// strict reader takes cut anywhere, nested no deeper than [`DEEPEST_IN_THE_OBJECT`]. Asked for
 /// what it refuses and `serde_json` reads on: nesting past the bound (`serde_json` follows four
 /// times as deep), and a `\u` escape short of its four hex digits before the closing quote
-/// (`"\u1"`), which the judge refuses from the backslash and `serde_json` asks more bytes of.
-/// Whitespace or a comma after the value is the container's and passes the judge; it is
-/// `serde_json`'s to refuse, which both callers ask first.
+/// (`"\u1"`), which the judge refuses from the backslash and `serde_json` asks more bytes of
+/// when the text ends inside the four it reads blindly. Whitespace or a comma after the value is
+/// the container's and passes the judge; it is `serde_json`'s to refuse, which both callers ask
+/// first.
 fn the_json_judge_takes(text: &str) -> bool {
     let mut judge = Prefix::default();
     judge.feed("[").is_none() && judge.feed(text).is_none()
@@ -927,8 +931,8 @@ pub(crate) fn cut_opens_a_string(text: &str) -> bool {
 /// Whether `text` is a strict prefix of a JSON value an argument may hold: one `serde_json` reads
 /// whole, or stops reading only because the text ended (it refuses a raw control character inside
 /// a string and a number out of its range, which the judge leaves to the client), and which the
-/// crate's own judge ([`the_json_judge_takes`]) takes too, bounding nesting and refusing a cut
-/// escape.
+/// crate's own judge ([`the_json_judge_takes`]) takes too, bounding nesting and refusing a `\u`
+/// escape a quote closes short (`"\u1"`); an escape still under way passes.
 pub(crate) fn json_prefix(text: &str) -> bool {
     let strict = match serde_json::from_str::<Value>(text) {
         Ok(_) => true,
