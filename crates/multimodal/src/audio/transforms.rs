@@ -1261,6 +1261,109 @@ mod tests {
         }
     }
 
+    /// Pins bit-exact tap order, tile/row boundaries, and leading/trailing strand
+    /// zero fills in [`convolve_rows`] against [`convolve_blocks`].
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn convolve_rows_pins_tap_order_tile_boundaries_and_margin_zeros() {
+        use super::{build_polyphase_kernel, convolve_blocks, convolve_rows};
+
+        let make_signal = |len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| {
+                    let sign = if i % 3 == 0 { -1.0_f32 } else { 1.0_f32 };
+                    let mag = 10.0_f32.powi((i % 5) as i32 - 2);
+                    sign * (((i * 37 + 13) % 97) as f32 + 1.0) * mag
+                })
+                .collect()
+        };
+
+        for (orig_freq, new_freq, width, block_counts) in [
+            (
+                441_usize,
+                160_usize,
+                17_usize,
+                &[1_usize, 7, 8, 9, 31, 32, 33, 63, 64, 65, 97, 129][..],
+            ),
+            (
+                3,
+                1,
+                19,
+                &[1, 7, 8, 31, 32, 63, 64, 65, 127, 128, 129, 135, 193][..],
+            ),
+            (
+                1,
+                2,
+                7,
+                &[1, 7, 8, 31, 32, 63, 64, 65, 127, 128, 129, 193][..],
+            ),
+            (441, 320, 9, &[1, 33, 64, 65][..]),
+            (1, 1, 140, &[1, 65, 129, 160][..]),
+        ] {
+            let kernel_len = 2 * width + orig_freq;
+            let kernel = build_polyphase_kernel(
+                (orig_freq, new_freq),
+                width,
+                kernel_len,
+                0.0_f32,
+                |p, k| {
+                    let shift = (p * orig_freq) / new_freq;
+                    if k <= shift || k > shift + 2 * width {
+                        0.0
+                    } else {
+                        let v = (((p * kernel_len + k) * 41 + 17) % 251) as f32 / 251.0 - 0.5;
+                        v * 10.0_f32.powi((k % 3) as i32 - 1)
+                    }
+                },
+            )
+            .unwrap();
+            for &b in block_counts {
+                for delta in [0_usize, 1] {
+                    let len = (b * orig_freq).saturating_sub(delta).max(1);
+                    let samples = make_signal(len);
+                    let target_len = (len * new_freq).div_ceil(orig_freq);
+                    let mut rows = Vec::new();
+                    rows.try_reserve_exact(target_len).unwrap();
+                    let by_rows =
+                        convolve_rows(&mut rows, &samples, &kernel, orig_freq, width, target_len)
+                            .unwrap();
+                    if !by_rows {
+                        return;
+                    }
+                    let mut plain = Vec::new();
+                    convolve_blocks(&mut plain, &samples, &kernel, orig_freq, width, target_len)
+                        .unwrap();
+                    assert!(
+                        rows.iter()
+                            .map(|v| v.to_bits())
+                            .eq(plain.iter().map(|v| v.to_bits())),
+                        "ratio {orig_freq}:{new_freq} width={width} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Pins exact output capacity on `bandlimited_resample` for `new_freq == 1`
+    /// and multi-phase rate pairs.
+    #[test]
+    fn bandlimited_resample_reserves_exact_output_capacity() {
+        for (src_rate, dst_rate, len) in [
+            (48_000, 16_000, 1_003),
+            (44_100, 16_000, 44_100),
+            (22_050, 16_000, 10_003),
+            (8_000, 16_000, 1_001),
+        ] {
+            let samples: Vec<f32> = (0..len).map(|i| ((i % 29) as f32 - 14.0) / 14.0).collect();
+            let out = bandlimited_resample(&samples, src_rate, dst_rate).unwrap();
+            assert_eq!(
+                out.capacity(),
+                out.len(),
+                "src={src_rate} dst={dst_rate} len={len}"
+            );
+        }
+    }
+
     #[test]
     fn compacted_resample_matches_full_block_rows_bit_for_bit() {
         use super::{
