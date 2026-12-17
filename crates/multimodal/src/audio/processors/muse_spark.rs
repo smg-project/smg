@@ -11,7 +11,8 @@ use crate::{
     audio::{
         reserve_refused,
         transforms::{
-            bandlimited_resample_exact_into, ensure_resampled_within_cap, peak_abs_if_finite,
+            bandlimited_resample_exact_into, ensure_resampled_within_cap,
+            exact_resample_kernel_bounds, peak_abs_if_finite,
         },
         AudioPreProcessor, DecodedAudio,
     },
@@ -204,11 +205,13 @@ impl MuseSparkAudioProcessor {
             let resampled = if clip.sample_rate == self.params.sample_rate {
                 clip.samples.len()
             } else {
-                ensure_resampled_within_cap(
+                let len = ensure_resampled_within_cap(
                     clip.samples.len(),
                     clip.sample_rate,
                     self.params.sample_rate,
-                )?
+                )?;
+                exact_resample_kernel_bounds(clip.sample_rate, self.params.sample_rate)?;
+                len
             };
             if resampled == 0 {
                 return Err(TransformError::ShapeError(format!(
