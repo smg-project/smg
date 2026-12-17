@@ -1086,7 +1086,20 @@ fn apply_registry_event<G: Generation>(
         Err(broadcast::error::RecvError::Lagged(n)) => {
             warn!("WorkerManager lagged {n} events; rebuilding schedule from registry");
             next_check.clear();
-            pending_removals.clear();
+            pending_removals.retain(|worker_id, expected_revision| {
+                registry.snapshot_for_probe(worker_id).is_some_and(
+                    |ProbeSnapshot {
+                         worker,
+                         status,
+                         revision,
+                         origin,
+                     }| {
+                        revision == *expected_revision
+                            && ProbeSlot::of_snapshot(worker.as_ref(), status, origin, config)
+                                == ProbeSlot::Removal
+                    },
+                )
+            });
             reconcile_from_registry(registry, next_check, config);
         }
         Err(broadcast::error::RecvError::Closed) => {

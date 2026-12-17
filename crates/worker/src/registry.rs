@@ -1751,6 +1751,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let entering = Some(Arc::clone(&new_worker));
         let intended_status = new_worker.status();
         let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
+        let mut promote_to_ready = false;
         self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, || {
             if !new_worker.inherit_shared_state_from(&*old_worker) {
                 tracing::warn!(
@@ -1766,9 +1767,10 @@ impl<G: Generation> WorkerRegistry<G> {
                     state.total_pending_probes_reset();
                 }
             };
-            // Status adjustments happen here under the per-worker mutation lock
-            // ahead of `WorkerEvent::Replaced` (with no separate `StatusChanged`
-            // event), so subscribers observe the replacement's intended status.
+            // Non-Ready adjustments land before the registry swap; promotions
+            // to Ready wait until routing indexes are updated below (still
+            // under the mutation lock and ahead of `WorkerEvent::Replaced`) so
+            // a failed predecessor never becomes routable under its old models.
             match status_policy {
                 ReplacementStatus::Inherit => {}
                 ReplacementStatus::StartAnew { clear_drain } => {
@@ -1784,7 +1786,11 @@ impl<G: Generation> WorkerRegistry<G> {
                         && intended_status != WorkerStatus::Failed
                     {
                         reset_probes();
-                        new_worker.set_status(intended_status);
+                        if intended_status == WorkerStatus::Ready {
+                            promote_to_ready = true;
+                        } else {
+                            new_worker.set_status(intended_status);
+                        }
                     }
                 }
                 ReplacementStatus::Carry { ready_if_unprobed } => {
@@ -1793,7 +1799,9 @@ impl<G: Generation> WorkerRegistry<G> {
                         && new_worker.status() != WorkerStatus::Draining
                     {
                         reset_probes();
-                        new_worker.set_status(WorkerStatus::Ready);
+                        if new_worker.status() != WorkerStatus::Ready {
+                            promote_to_ready = true;
+                        }
                     }
                 }
             }
@@ -1920,6 +1928,11 @@ impl<G: Generation> WorkerRegistry<G> {
             self.import_records.alter(worker_id, |_, _| record);
         }
 
+        if promote_to_ready {
+            new_worker.set_status(WorkerStatus::Ready);
+            Self::on_status_changed(&new_worker, WorkerStatus::Ready);
+        }
+
         self.announce(WorkerEvent::Replaced {
             worker_id: worker_id.clone(),
             old: old_worker,
@@ -2014,11 +2027,13 @@ impl<G: Generation> WorkerRegistry<G> {
     /// A caller whose target depends on the current status reads it in
     /// `f`, under the lock, never before the call: a status read outside
     /// the lock may be gone by the time the write lands.
-    /// Three other status writes reach a registered worker, and none
-    /// publishes anything: the removal's [`Self::demote_before_removal`],
-    /// the mark [`Self::register_or_replace_clearing_drain`] clears in
-    /// `replace_as`, and the `Pending` that
-    /// [`Self::register_or_replace_starting_anew`] lays there.
+    /// Other status writes reach a registered worker without publishing
+    /// `StatusChanged`: the removal's [`Self::demote_before_removal`], and
+    /// `replace_as`'s `ReplacementStatus` adjustments (clearing `Draining`,
+    /// laying `Pending` on `StartAnew`, resetting `Failed` to admission status
+    /// on registration replacements, and promoting to `Ready` when a local
+    /// replacement disables health checks — promotions to `Ready` run
+    /// [`Self::on_status_changed`] after index updates, ahead of `Replaced`).
     fn transition_under_lock<T, F>(
         &self,
         worker_id: &WorkerId,

@@ -120,6 +120,249 @@ fn a_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
     }
 }
 
+/// Replacing a demoted worker with health checks disabled (`PATCH` or `PUT`)
+/// promotes it to `Ready` under the mutation lock and must run
+/// `on_status_changed` so an open circuit breaker goes on trial at once;
+/// replacing an already-`Ready` worker does not grant a new trial.
+#[test]
+fn a_replace_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
+    for (is_put, initial_demoted) in [
+        (false, WorkerStatus::NotReady),
+        (true, WorkerStatus::Failed),
+    ] {
+        let registry = WorkerRegistry::new();
+        let worker = worker_with_a_hair_trigger_breaker();
+        let worker_id = registry.register(worker.clone()).unwrap();
+
+        worker.record_outcome(503);
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+        assert_eq!(
+            registry.transition_status(&worker_id, initial_demoted),
+            Some((WorkerStatus::Ready, initial_demoted))
+        );
+        assert!(!worker.is_available());
+
+        let revision = worker.revision();
+        let replacement: Arc<dyn Worker> = if is_put {
+            // PUT builds a fresh worker (admitted Ready when health checks are
+            // disabled) with the same breaker config so `replace_as` adopts the
+            // open breaker and promotes `Failed -> Ready`.
+            worker_with_a_hair_trigger_breaker()
+        } else {
+            Arc::new(
+                BasicWorkerBuilder::carrying(&worker)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+        let replaced = if is_put {
+            registry.replace_claiming_local_unless_draining(
+                &worker_id,
+                replacement.clone(),
+                revision,
+            )
+        } else {
+            registry.replace_claiming_local(&worker_id, replacement.clone(), revision)
+        };
+        assert!(replaced, "is_put={is_put}");
+        assert_eq!(replacement.status(), WorkerStatus::Ready, "is_put={is_put}");
+        assert_eq!(
+            replacement.circuit_breaker_state(),
+            CircuitState::HalfOpen,
+            "is_put={is_put}: replace promotion to Ready must put an open breaker on trial"
+        );
+        assert!(replacement.is_available(), "is_put={is_put}");
+    }
+
+    // Replacing an already-Ready worker whose trial failed is not a transition
+    // into Ready and must not grant another breaker trial.
+    let registry = WorkerRegistry::new();
+    let worker = worker_with_a_hair_trigger_breaker();
+    let worker_id = registry.register(worker.clone()).unwrap();
+    worker.record_outcome(503);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::carrying(&worker)
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert!(registry.replace_claiming_local(&worker_id, replacement.clone(), worker.revision()));
+    assert_eq!(replacement.status(), WorkerStatus::Ready);
+    assert_eq!(replacement.circuit_breaker_state(), CircuitState::Open);
+    assert!(!replacement.is_available());
+}
+
+/// A `PUT` with health checks disabled over a `Failed` worker must not mark the
+/// shared runtime `Ready` before the predecessor is removed from its old model's
+/// routing index.
+#[test]
+fn a_put_promoting_to_ready_keeps_the_failed_predecessor_unroutable_until_index_swap() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::{
+        connection::engine::EngineConnection,
+        health::resilience::ResolvedResilience,
+        identity::{error::WorkerResult, metadata::WorkerMetadata},
+        runtime::WorkerRuntime,
+    };
+
+    struct InspectOnAbort {
+        inner: Arc<dyn Worker>,
+        registry: Arc<WorkerRegistry>,
+        observed_ready_in_old_model: Arc<AtomicBool>,
+    }
+
+    impl std::fmt::Debug for InspectOnAbort {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Debug::fmt(&self.inner, f)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for InspectOnAbort {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self.inner.as_any()
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn revision(&self) -> u64 {
+            self.inner.revision()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+            self.inner.runtime_state()
+        }
+        fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {
+            self.inner.inherit_shared_state_from(other)
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+        fn models(&self) -> Vec<ModelCard> {
+            self.inner.models()
+        }
+        fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+            self.inner.any_model(pred)
+        }
+        fn abort_background_tasks(&self) {
+            let still_in_old_model = self
+                .registry
+                .get_by_model("old-model")
+                .iter()
+                .any(|w| w.url() == self.url() && w.status() == WorkerStatus::Ready);
+            if still_in_old_model {
+                self.observed_ready_in_old_model
+                    .store(true, Ordering::SeqCst);
+            }
+            self.inner.abort_background_tasks();
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let observed_ready_in_old_model = Arc::new(AtomicBool::new(false));
+    let inner: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://worker-swap:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("old-model"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let old: Arc<dyn Worker> = Arc::new(InspectOnAbort {
+        inner,
+        registry: Arc::clone(&registry),
+        observed_ready_in_old_model: Arc::clone(&observed_ready_in_old_model),
+    });
+    let worker_id = registry.register(Arc::clone(&old)).unwrap();
+    registry.transition_status(&worker_id, WorkerStatus::Failed);
+    let revision = old.revision();
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://worker-swap:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("new-model"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert!(registry.replace_claiming_local_unless_draining(
+        &worker_id,
+        Arc::clone(&replacement),
+        revision,
+    ));
+    assert!(
+        !observed_ready_in_old_model.load(Ordering::SeqCst),
+        "failed predecessor must not become Ready while still indexed under old-model"
+    );
+    assert!(registry.get_by_model("old-model").is_empty());
+    assert_eq!(registry.get_by_model("new-model").len(), 1);
+    assert_eq!(replacement.status(), WorkerStatus::Ready);
+}
+
 /// A flapping engine: its probes pass, so it is promoted and its breaker
 /// goes on trial; the first failed request reopens the breaker, and
 /// nothing short of another demotion and promotion (or the breaker's own

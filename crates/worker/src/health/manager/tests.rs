@@ -4130,6 +4130,93 @@ fn other_registry_events_do_not_queue_removal_or_schedule_removed_workers() {
     assert!(!pending_removals.contains_key(&worker_id2));
 }
 
+/// Lag recovery must retain `pending_removals` entries whose current locked
+/// snapshot still shows the same failed revision in removal scope so a buffered
+/// `Replaced` event cannot submit a duplicate removal, while pruning stale entries.
+#[tokio::test]
+async fn lag_recovery_retains_pending_removal_for_still_failed_revision() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let config = config_removing(UnhealthyRemovalScope::AllLocal);
+    let mut events = registry.subscribe_events();
+    let mut next_check = HashMap::new();
+    let mut pending_removals = HashMap::new();
+
+    let url = "http://remote:9";
+    registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
+        worker_id: "peer-w9".to_string(),
+        model_id: "m".to_string(),
+        url: url.to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let worker_id = registry.get_id_by_url(url).unwrap();
+    let old = registry.get(&worker_id).unwrap();
+    old.set_status(WorkerStatus::Failed);
+    let old_rev = old.revision();
+    while events.try_recv().is_ok() {}
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+    );
+    assert!(registry.replace_claiming_local(&worker_id, Arc::clone(&replacement), old_rev));
+    let replaced_event = events.try_recv().expect("Replaced event");
+    assert!(matches!(replaced_event, WorkerEvent::Replaced { .. }));
+    let claimed_rev = replacement.revision();
+
+    // A second worker whose removal became stale (promoted back to Ready) must
+    // be dropped from `pending_removals` on lag.
+    let stale_id = registry
+        .register(probed_worker("http://local:9-stale", ConnectionMode::Http))
+        .unwrap();
+    pending_removals.insert(worker_id.clone(), claimed_rev);
+    pending_removals.insert(stale_id.clone(), 0);
+
+    let outcome = apply_registry_event(
+        Err(broadcast::error::RecvError::Lagged(1)),
+        &registry,
+        &mut next_check,
+        &mut pending_removals,
+        &config,
+    );
+    assert!(matches!(outcome, ControlFlow::Continue(None)));
+    assert_eq!(
+        pending_removals.get(&worker_id),
+        Some(&claimed_rev),
+        "still-failed worker in removal scope must remain in pending_removals after lag"
+    );
+    assert!(
+        !pending_removals.contains_key(&stale_id),
+        "worker no longer in removal scope must be pruned on lag"
+    );
+
+    let recorded = Arc::new(RecordedJobs::default());
+    if let ControlFlow::Continue(Some(removal)) = apply_registry_event(
+        Ok(replaced_event),
+        &registry,
+        &mut next_check,
+        &mut pending_removals,
+        &config,
+    ) {
+        submit_removal_once(
+            &registry,
+            &removal,
+            recorded.as_ref(),
+            config.remove_unhealthy,
+            &mut pending_removals,
+        )
+        .await;
+    }
+    assert!(
+        recorded.0.lock().is_empty(),
+        "buffered Replaced after lag must not submit a duplicate removal"
+    );
+}
+
 /// Spawn a loopback HTTP server stubbing the engine admin endpoints,
 /// answering every admin POST with the given status.
 async fn spawn_admin_stub(status: StatusCode) -> String {
