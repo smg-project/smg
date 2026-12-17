@@ -922,3 +922,42 @@ fn a_deferred_seek_racing_an_unlisted_wake_survives_and_evicts() {
         "deferred seek must not stay stranded in Seek::Claimed after an unlisted wake"
     );
 }
+
+/// Rearming a put-back ticket after an unlisted wake keeps host ownership across
+/// waiter replacement so dropping `Preemptible` does not discard the live ticket.
+#[test]
+fn a_rearmed_asked_ticket_keeps_host_ownership_against_give_up_untaken() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now);
+    assert_eq!(stands(&tickets, id), Some(Wait::Now));
+
+    // Host finishes `turn_of` on the asked wake, marking the waiter taken.
+    let waiter = tickets.waiter(id).expect("ticket on file");
+    waiter.take();
+    drop(waiter);
+
+    // Retry over a full replacement pool rearms the ticket back to `Waiting`.
+    let again = Asked {
+        ticket: Some(id),
+        ..asked(-100, 1)
+    };
+    let answer = tickets.admit(&again, spec.pool(), &spec, now);
+    assert!(matches!(
+        answer,
+        Admitted::Held {
+            id: held_id,
+            filed: false,
+            ..
+        } if held_id == id
+    ));
+
+    // Dropping the original `Preemptible` before starting the next wait must not drop the ticket.
+    assert!(tickets.give_up_untaken(id, &spec, now));
+    assert!(
+        tickets.waiter(id).is_some(),
+        "rearmed ticket must keep host ownership when give_up_untaken runs"
+    );
+}

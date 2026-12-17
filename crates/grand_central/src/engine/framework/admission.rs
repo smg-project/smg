@@ -1030,10 +1030,9 @@ impl LoadLimits {
         counts.all(|count| count.load(Relaxed) & !UNLISTED == 0)
     }
 
-    /// Preserve [`Self::members`] between lists. Set [`UNLISTED`] even on zero if no pool
-    /// was asked, so a ticket requests a list. A never-asked pool beside one that was
-    /// asked needs no list for this model.
-    fn staff(&self, pool: usize, stand: Option<usize>, unasked: bool) {
+    /// Preserve [`Self::members`] between lists; set [`UNLISTED`] if no pool was asked.
+    /// Returns whether staffing left an unstaffed room with waiting tickets.
+    fn staff(&self, pool: usize, stand: Option<usize>, unasked: bool) -> bool {
         let members = &self.members[pool];
         let Some(stand) = stand else {
             if members.load(Relaxed) & !UNLISTED != 0 || unasked {
@@ -1041,10 +1040,11 @@ impl LoadLimits {
             } else {
                 members.fetch_and(!UNLISTED, Relaxed);
             }
-            return;
+            return false;
         };
         let stand = u32::try_from(stand).unwrap_or(u32::MAX);
         members.store(stand.min(UNLISTED - 2) + 1, Relaxed);
+        stand == 0 && self.unstaffed() && self.latch.load(SeqCst) & WAITS != 0
     }
 }
 
@@ -2643,6 +2643,7 @@ impl Admitted {
             Update::Refresh => (false, None, None),
             Update::Sweep => (true, None, None),
         };
+        let mut reopened = false;
         if whole {
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
@@ -2656,7 +2657,7 @@ impl Admitted {
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
-                    known.load_limits.staff(pool, stand, unasked);
+                    reopened |= known.load_limits.staff(pool, stand, unasked);
                 }
             }
             let at_of = |load_limits: &Arc<LoadLimits>| {
@@ -2710,7 +2711,6 @@ impl Admitted {
             (given, published)
         };
         let mut through = u64::MAX;
-        let mut reopened = false;
         let stale_gens: Vec<u64> = if whole
             && known
                 .iter()

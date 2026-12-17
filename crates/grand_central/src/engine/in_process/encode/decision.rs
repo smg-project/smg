@@ -937,12 +937,23 @@ fn decided_sizing<'p>(
             }
         },
     };
+    let mut taken =
+        super::super::hold::step_ticket(own, load_limits, &request.facts, road, late, now);
+    if let Some(Step::Answer(decision)) = taken {
+        placed.clear();
+        answer.decision = decision;
+        issued(own, request, answer, None, now, false);
+        return;
+    }
+    let own = match &taken {
+        Some(Step::Booked(booked)) => booked.loaded(own),
+        _ => own,
+    };
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
     // The closure is this road's own, as at [`decided_booked`].
     let counted = move || counted();
-    let mut taken = None;
     let stepped = StepBy(
         |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
             super::super::hold::once(&mut taken, || {

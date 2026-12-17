@@ -520,3 +520,240 @@ fn a_starved_ticket_woken_across_a_pushed_spec_takes_reserved_headroom() {
         );
     }
 }
+
+/// A sized retry whose ticket receives an aged turn during a sweep between worker-verdict
+/// setup and the file lock must still pick reserved headroom rather than shed.
+#[test]
+fn a_sized_asked_ticket_swept_aged_at_the_file_takes_reserved_headroom() {
+    use std::sync::atomic::AtomicBool;
+
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::engine::{decision::Decision, in_process::tickets::tests::at_the_file};
+
+    let snapshot = |runs: &[i32], at: Instant| {
+        let mut map = HashMap::new();
+        for (i, &r) in runs.iter().enumerate() {
+            let mut report = WorkerLoadResponse {
+                sampled_at: Some(at),
+                ..one_rank_load_reqs_only(0, 0.0, 0.0)
+            };
+            report.loads[0].num_running_reqs = r;
+            map.insert(url(i), report);
+        }
+        LoadSnapshot::from_loads_for_test(map.into_iter().collect())
+    };
+
+    let spec_for = |generation: u64| {
+        let load_limits = json!({
+            "single": [{
+                "limit": 200,
+                "metrics": [
+                    { "name": "load.running", "multiplier": 100.0 },
+                    { "name": "sent.uncached_tokens" }
+                ]
+            }]
+        });
+        let queues = json!([
+            { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
+            { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+        ]);
+        let mut doc = fresh(queued(
+            holding(stock("round_robin"), generation, load_limits, 4),
+            queues,
+        ));
+        doc.bindings[0]
+            .overload
+            .get_or_insert_default()
+            .shed_when_all_vetoed = true;
+        doc
+    };
+
+    for pushed in [true, false] {
+        let engine = hosted(&spec_for(1));
+        let first_list = pool(1);
+        let next_list: Arc<[Arc<dyn Worker>]> = first_list.iter().cloned().collect();
+        let mut members = PublishedList::new(first_list);
+        let t0 = Instant::now();
+        let loads = snapshot(&[1], t0);
+        engine.reported(&loads, t0);
+
+        let ask = |members: &PublishedList, ticket: Option<u64>, at: Instant| {
+            let mut asks = Asks::of(stated(), Some(members));
+            asks.request.facts.priority = -100;
+            asks.request.facts.prompt_tokens = 10;
+            asks.loads = Some(Arc::clone(&loads));
+            let asker = Asker {
+                ticket,
+                wait_left: None,
+                minted_under: LeaseId::OWN,
+                holds: true,
+                gateway: GatewayId::LOCAL,
+                body_tokens: 0,
+            };
+            let doc = engine.in_force();
+            let own = engine.under(&doc).for_ticket(ticket, GatewayId::LOCAL);
+            own.decide_without_lease_beside(&asks, Some(&asker), at, None)
+                .expect("decision succeeds")
+                .0
+        };
+
+        let Decision::Queue(queued) = ask(&members, None, t0) else {
+            panic!("pushed={pushed}: band -100 must be held at load 1");
+        };
+        let id = queued.ticket;
+
+        if pushed {
+            engine
+                .apply(validated(&spec_for(2)))
+                .expect("gen 2 applies");
+        } else {
+            members = PublishedList::new(next_list);
+        }
+        let t49 = t0 + Duration::from_millis(49);
+        let t51 = t0 + Duration::from_millis(51);
+        engine.sweep(t49);
+
+        // First file lock is staffing's `reported`; second is `admit_with_aged` after
+        // `worker_verdicts` already judged the request at the ordinary band.
+        let swept = Arc::new(AtomicBool::new(false));
+        let swept_cb = Arc::clone(&swept);
+        at_the_file(move || {
+            at_the_file(move || {
+                swept_cb.store(true, Ordering::SeqCst);
+                engine.sweep(t51);
+            });
+        });
+        let decision = ask(&members, Some(id), t49);
+        assert!(
+            swept.load(Ordering::SeqCst),
+            "pushed={pushed}: sweep must fire between worker_verdicts and admit_with_aged"
+        );
+        assert!(
+            matches!(decision, Decision::Pick(_)),
+            "pushed={pushed}: sized ticket swept aged before file lock must pick reserved headroom, got {decision:?}"
+        );
+    }
+}
+
+/// A local cancellation racing a policy push must retry under the new spec instead of
+/// stranding the departed ticket in order where it can steal the next open slot.
+#[test]
+fn a_local_give_up_racing_a_policy_push_removes_the_ticket_under_the_new_spec() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::{
+        engine::{in_process::tickets::tests::at_the_file, Unplaced},
+        tracking::ReleaseReason,
+    };
+
+    let snapshot = |runs: &[i32], at: Instant| {
+        let mut map = HashMap::new();
+        for (i, &r) in runs.iter().enumerate() {
+            let mut report = WorkerLoadResponse {
+                sampled_at: Some(at),
+                ..one_rank_load_reqs_only(0, 0.0, 0.0)
+            };
+            report.loads[0].num_running_reqs = r;
+            map.insert(url(i), report);
+        }
+        LoadSnapshot::from_loads_for_test(map.into_iter().collect())
+    };
+
+    let engine = hosted(&holding_limit(1, 1));
+    let members = PublishedList::new(pool(1));
+    let t0 = Instant::now();
+    engine.reported(&snapshot(&[1], t0), t0);
+
+    let first_req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(canceled)) = engine.place(&first_req).map(|_| ()) else {
+        panic!("first request must be held at limit 1 with 1 running");
+    };
+
+    // Push gen 2 between `given_up` reading `in_force` and `give_up` locking the file.
+    at_the_file(move || {
+        engine
+            .apply(validated(&holding_limit(2, 1)))
+            .expect("gen 2 applies");
+    });
+    engine.give_up(canceled, ReleaseReason::ClientGone);
+
+    // Next report opens capacity and sweep runs; a new request must take the slot immediately
+    // rather than being blocked behind the departed ticket.
+    let t1 = t0 + Duration::from_secs(1);
+    engine.reported(&snapshot(&[0], t1), t1);
+    engine.sweep(t1);
+    let second_req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    let placed = engine.place(&second_req).map(|_| ());
+    assert!(
+        placed.is_ok(),
+        "live request must place immediately rather than losing the slot to a canceled ticket: {placed:?}"
+    );
+    assert!(
+        engine.tickets.waiter(canceled.id).is_none(),
+        "canceled ticket must be removed under the new spec"
+    );
+}
+
+/// Staffing an empty replacement worker list wakes waiting tickets unbooked so they shed.
+#[test]
+fn staffing_an_empty_replacement_list_wakes_asked_tickets_to_shed() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::engine::{decision::ShedReason, Unplaced};
+
+    let snapshot = |runs: &[i32], at: Instant| {
+        let mut map = HashMap::new();
+        for (i, &r) in runs.iter().enumerate() {
+            let mut report = WorkerLoadResponse {
+                sampled_at: Some(at),
+                ..one_rank_load_reqs_only(0, 0.0, 0.0)
+            };
+            report.loads[0].num_running_reqs = r;
+            map.insert(url(i), report);
+        }
+        LoadSnapshot::from_loads_for_test(map.into_iter().collect())
+    };
+
+    let engine = hosted(&holding_limit(1, 1));
+    let members = PublishedList::new(pool(1));
+    let t0 = Instant::now();
+    engine.reported(&snapshot(&[1], t0), t0);
+
+    let first = {
+        let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        let Err(Unplaced::Held(ticket)) = engine.place(&req).map(|_| ()) else {
+            panic!("first request must be held at limit 1 with 1 running");
+        };
+        ticket
+    };
+    let second = {
+        let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        let Err(Unplaced::Held(ticket)) = engine.place(&req).map(|_| ()) else {
+            panic!("second request must be held");
+        };
+        ticket
+    };
+
+    // Drop the old list and sweep so `first` wakes to lend the next list (now empty).
+    drop(members);
+    let empty = PublishedList::new(pool(0));
+    engine.sweep(t0 + Duration::from_secs(1));
+
+    let req1 = request(-100, 0, Some(first), WorkerLists::Single(empty.lent()));
+    assert!(matches!(
+        engine.place(&req1).map(|_| ()),
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            ..
+        })
+    ));
+    let req2 = request(-100, 0, Some(second), WorkerLists::Single(empty.lent()));
+    assert!(matches!(
+        engine.place(&req2).map(|_| ()),
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            ..
+        })
+    ));
+}

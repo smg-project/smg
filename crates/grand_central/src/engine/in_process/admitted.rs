@@ -369,7 +369,7 @@ impl<'d> Loaded<'_, 'd> {
             return None;
         }
         let (admitted, limits) = self.worker_limits(facts, pools, loads, now)?;
-        let reserved = facts.attempt == 0 && self.reserved_for(limits, facts.model, now);
+        let reserved = facts.attempt == 0 && self.reserved(limits.number());
         let band = (!reserved).then_some(facts.priority);
         Some(admitted.verdicts(limits, band))
     }

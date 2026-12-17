@@ -1306,7 +1306,7 @@ impl InProcess {
         Loaded {
             object: self,
             document,
-            reserved: super::loaded::Reserved::None,
+            reserved: None,
         }
     }
 }

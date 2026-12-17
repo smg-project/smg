@@ -794,9 +794,8 @@ This section is a host's own process.
 
 - **Between two worker lists.**
   A host may drop a pool's list before a request asks the next.
-  The pool then counts no worker.
-  One ticket's turn comes with no worker counted, each time the engine finds no list there.
-  Its request has the next list asked, and the others wait.
+  The pool then counts no worker, so one waiting ticket wakes while keeping its place.
+  Its request lends the next list and books if room exists; otherwise it waits again.
 
 - **The encoders' pool is the exception**, where a load limit reads it.
   With no list, or a list with no worker, the load limit closes nothing, and no ticket takes its turn by it.
@@ -807,17 +806,16 @@ This section is a host's own process.
 
 - **Across a pushed spec.**
   A ticket that keeps its place stands on the later spec's load limits.
-  Those count no worker until a request asks a list of the model.
-  One ticket's turn at a time comes so: its request has the list asked, and the others wait.
+  Those count no worker until a request lends a list.
+  One waiting ticket wakes at a time while keeping its place, booking only if the staffed pool has room.
 
 - **Shutdown.**
   A host closes the step as the first act of its shutdown.
   Every ticket ends at once, and the host refuses each request with the retry hint.
   Behind the close a request that would take a ticket is shed `PolicyDeclined` under the name `admission-closed`, with the retry hint.
 
-- **A request that had its turn** is not held again.
-  A decision with `attempt` above zero passes the step, and so does a pair's decode decided again.
-  So does an ask that its host states as made again inside one attempt, with no ticket.
+- **A request that had its turn** is not held again; a list-ask wake still returns the same ticket if no room exists.
+  A decision with `attempt` above zero passes the step, as does a pair's decode or a host retry with no ticket.
 
 **A pushed spec.**
 A ticket lives under the spec in force.

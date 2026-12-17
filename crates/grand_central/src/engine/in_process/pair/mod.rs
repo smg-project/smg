@@ -2249,11 +2249,20 @@ fn decided_sizing<'p, 'h>(
     word: Option<Charged>,
     answer: &mut DecideOutcome,
 ) {
+    let mut taken = hold::step_ticket(own, load_limits, &request.facts, hold::PAIR, late, now);
+    if let Some(Step::Answer(decision)) = taken {
+        answer.decision = decision;
+        issued(own, request, answer, None, now, false);
+        return;
+    }
+    let own = match &taken {
+        Some(Step::Booked(booked)) => booked.loaded(own),
+        _ => own,
+    };
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
     let counted = move || counted();
-    let mut taken = None;
     let stepped = StepBy(
         |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
             hold::once(&mut taken, || {

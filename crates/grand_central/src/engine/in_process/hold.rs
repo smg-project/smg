@@ -978,6 +978,29 @@ fn first_answer(asked: &Asked<'_>, stated: Option<u64>, returned: bool) -> bool 
     !returned && !stated.is_some_and(|stated| hosts_own(asked, stated))
 }
 
+fn asked_of<'a>(
+    admission: &'a str,
+    facts: &'a RequestFacts<'a>,
+    (part, pools): (Part, u8),
+    asker: Asker,
+) -> Asked<'a> {
+    Asked {
+        admission,
+        model: facts.model,
+        band: facts.priority,
+        part,
+        pools,
+        seed: facts.seed,
+        tenant: facts.tenant.hash,
+        ticket: asker.ticket,
+        wait_left: asker.wait_left,
+        minted_under: asker.minted_under,
+        holds: asker.holds,
+        gateway: asker.gateway,
+        held_blocks: facts.held_blocks,
+    }
+}
+
 /// The file handles a returning ticket or an arrival that did not pass the latch.
 /// Keep this path out of the inlined step.
 #[inline(never)]
@@ -990,30 +1013,10 @@ fn filed<'m>(
     asker: Option<&Asker>,
     now: Instant,
 ) -> Step<'m> {
-    // A host's own word of the step, where no controller states one.
     let asker = asker
         .copied()
         .unwrap_or_else(|| Asker::own(late.and_then(Made::ticket)));
-    let asked = Asked {
-        admission: load_limits.name(),
-        model: facts.model,
-        band: facts.priority,
-        part,
-        pools: booked_on,
-        seed: facts.seed,
-        // The tenant's fingerprint, 0 for a request that states none: a
-        // ticket filed under `tenant-fair` joins that tenant's line.
-        tenant: facts.tenant.hash,
-        ticket: asker.ticket,
-        wait_left: asker.wait_left,
-        minted_under: asker.minted_under,
-        holds: asker.holds,
-        gateway: asker.gateway,
-        // The count of the call's one estimate, which a ticket the request
-        // takes keeps for the ask at its turn: zero under a document that
-        // matches by no estimate, and for a request no placing call made.
-        held_blocks: facts.held_blocks,
-    };
+    let asked = asked_of(load_limits.name(), facts, (part, booked_on), asker);
     let trace = Trace {
         seed: facts.seed,
         generation: own.document.spec.generation(),
@@ -1414,7 +1417,15 @@ fn single_sized<'a>(
             own, request, members, maker, late, loads, now, said, unstepped,
         );
     }
+    let ticket = asker
+        .and_then(|asker| asker.ticket)
+        .or_else(|| late.and_then(Made::ticket).map(|ticket| ticket.id));
+    let own = match (own.reserved, ticket) {
+        (None, Some(id)) => own.for_ticket(Some(id), asker.map_or(GatewayId::LOCAL, |a| a.gateway)),
+        _ => own,
+    };
     let mut taken = None;
+    let mut rejudge = false;
     let stepped = single::SteppedBy(|facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
         once(&mut taken, || {
             let share = holders_share(own, facts, cx, owing.is_some());
@@ -1428,10 +1439,32 @@ fn single_sized<'a>(
                 }
             }
         })
+        .or_else(|| {
+            let Some(Step::Booked(booking)) = &taken else {
+                return None;
+            };
+            // An aged turn granted after `worker_verdicts` ran must be judged at reserved level.
+            if booking.turn && booking.aged && !own.reserved(booking.load_limits.number()) {
+                rejudge = true;
+                return Some(Decision::Queue(Queue {
+                    ticket: 0,
+                    max_wait_micros: 0,
+                    trace: Trace::default(),
+                }));
+            }
+            None
+        })
     });
     let mut decision = binding_labels::decide(
         own, request, members, maker, late, loads, now, said, stepped,
     );
+    if let Some(Step::Booked(booking)) = taken.as_ref().filter(|_| rejudge) {
+        *said = None;
+        let (own, unstepped) = (booking.loaded(own), single::Unstepped);
+        decision = binding_labels::decide(
+            own, request, members, maker, late, loads, now, said, unstepped,
+        );
+    }
     let facts = &request.facts;
     let unnamed = || match (owing, load_limits) {
         (None, Some(load_limits)) => {
@@ -1775,6 +1808,66 @@ pub(super) fn pair_estimate(
     let blocks = facts.blocks(own.document.spec.block_size());
     let deepest = overlap::deepest(Feed::Column(prefills), cx.places, blocks);
     load_limits.left(stated, deepest.share().held_of(stated))
+}
+
+/// Pool mask for a pair's two pools (`FIRST | DECODES`).
+pub(super) const PAIR: u8 = FIRST | DECODES;
+
+/// Resolves a returning own ticket ahead of a sized pair or encode decision so worker
+/// verdicts observe any aged booking; returns `None` when the request must size as an arrival.
+#[cold]
+#[inline(never)]
+pub(super) fn step_ticket<'m>(
+    own: Loaded<'_, '_>,
+    load_limits: &'m Arc<LoadLimits>,
+    facts: &RequestFacts<'_>,
+    road: u8,
+    late: Option<&Made<'_, '_>>,
+    now: Instant,
+) -> Option<Step<'m>> {
+    let enforce = load_limits.hold().keeps() && load_limits.hold().enforce;
+    if facts.attempt != 0
+        || !first_ask(late)
+        || stated(late, None, enforce).is_none()
+        || (unjudged(late) && load_limits.needs_reports_to_hold())
+    {
+        return None;
+    }
+    let asker = Asker::own(late.and_then(Made::ticket));
+    let asked = asked_of(
+        load_limits.name(),
+        facts,
+        (Part::of(facts), road & PAIR),
+        asker,
+    );
+    let (admitted, aged) = own
+        .tickets
+        .take_ticket(&asked, &**load_limits, own.document, now)?;
+    match admitted {
+        tickets::Admitted::Passed { booked } => {
+            Some(passed(load_limits, facts, false, booked, true, aged))
+        }
+        tickets::Admitted::Held {
+            id,
+            max_wait_micros,
+            ..
+        } => {
+            if let Some(made) = late {
+                made.held_by(own, load_limits.name());
+            }
+            let trace = Trace {
+                seed: facts.seed,
+                generation: own.document.spec.generation(),
+                ..Trace::default()
+            };
+            Some(Step::Answer(Decision::Queue(Queue {
+                ticket: id,
+                max_wait_micros,
+                trace,
+            })))
+        }
+        _ => None,
+    }
 }
 
 /// The admission step of a pair that is sized by its prefills' column

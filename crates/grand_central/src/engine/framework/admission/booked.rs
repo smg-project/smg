@@ -166,8 +166,9 @@ impl LoadLimits {
     /// the later document's load limits, which no request was judged over.
     /// Such a pool's load limits count no worker, and a request alone asks a
     /// list. The word is taken at its read, and the next whole pass of
-    /// the load limits says it again while it holds: the file of tickets gives
-    /// one ticket its turn by it, whose request has the list asked.
+    /// the load limits says it again while it holds: the file of tickets wakes
+    /// one waiting ticket while keeping its place, so its request lends the
+    /// list and books only if the staffed pool has room.
     ///
     /// The word is a pair's two pools': a load limit of the encoders
     /// counts no sends, so their pool says it to nobody.

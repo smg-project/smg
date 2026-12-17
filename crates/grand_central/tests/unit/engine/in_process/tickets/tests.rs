@@ -1156,8 +1156,9 @@ fn between_two_lists_one_tickets_turn_has_the_next_list_asked() {
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
     assert_eq!(stands(&tickets, third), None);
 
-    // Once room opens, `first` books the place and `second` stays held.
+    // Once staffing opens room, `first` books the place and `second` stays held.
     spec.pool().free.set(1);
+    tickets.reported(&spec, now);
     let answer = tickets.admit(&again, spec.pool(), &spec, now);
     assert_eq!(
         answer,
@@ -1381,6 +1382,7 @@ fn an_asked_ticket_tracks_unstaffed_close_apply_and_abandonment() {
     assert!(tickets.local_charged(first, ADMISSION, MODEL, 1).is_some());
     assert!(tickets.local_charged(first, "other", MODEL, 1).is_none());
     spec.pool().unstaffed.set(true);
+    tickets.reported(&spec, now);
     let again = Asked {
         ticket: Some(first),
         ..asked(-100, 1)
