@@ -1,36 +1,46 @@
 # Policy documents and routing flags
 
-`gateway-e2e documents` checks policy files and the policies that routing
-flags produce. Each case runs `smg` once or twice. It needs no worker,
-listener, controller or traffic. Run this command separately from
-`gateway-e2e run`, which runs the behaviour cells. The `gateway-cells` CI
-job runs both against the `smg` it builds, and a failed case fails it.
+`gateway-e2e documents` checks policy files, controller refusals, and the
+policies that routing flags produce. Refusal and print-only cases need no
+worker or traffic. Printed flag cases may also declare `decisions` to verify
+that `smg` makes the same placement decisions from the flags and from the
+printed spec. Run this command separately from `gateway-e2e run`, which runs
+the behaviour cells. The `gateway-cells` CI job runs both against the binaries
+it builds, and a failed case fails it.
 
-From the repository root on Unix, build the two binaries and run all cases
+From the repository root on Unix, build the binaries and run all cases
 or name the ones to run.
 
 ```sh
-cargo build -p smg -p gateway-e2e --bin smg --bin gateway-e2e
+cargo build -p smg -p mock-worker -p gateway-e2e --bin smg --bin mock-worker --bin gateway-e2e
+cargo build -p smg-grand-central --features controller,discovery --bin smg-grand-central
 bin="${CARGO_TARGET_DIR:-target}/debug"
 "$bin/gateway-e2e" documents
 "$bin/gateway-e2e" documents --jobs 2 syntax/unknown-key flags/resident-tokens
 ```
 
 The two named cases should end with `2 cells: 2 passed, 0 failed`.
-The harness looks for `smg` beside itself. Use `--gateway-bin PATH` to check
-another build. `--jobs` limits how many cases run at once. It defaults to
+The harness looks for `smg`, `smg-grand-central` and `mock-worker` beside
+itself, and resolves the controller or mock worker only when a selected case
+needs it. Use `--gateway-bin`, `--controller-bin` or `--mock-worker-bin` to
+check other builds. `--jobs` limits how many cases run at once. It defaults to
 half the available cores, rounded down and limited to 1–8.
-Each command has 30 seconds to exit.
+Each refusal or print command has 30 seconds to exit. Under `decisions`, each
+worker or gateway start has 30 seconds to become ready and each request has
+15 seconds.
 
 `cargo test -p gateway-e2e --lib documents::tests` always reads every case.
-It also tests the runner with short shell programs. A wrong status and a
-phrase written only to stdout must both fail. The next case must still run.
+It also tests the runner with short shell programs. A wrong status, an
+accepted controller spec, and a phrase on the wrong stream must each fail.
+The next case must still run.
 
-Build `smg` in the same profile first to exercise both tests that use the
-real gateway. One runs every case and keeps the run directory on failure.
-The other checks five refusals twice. Each must pass as written, then fail
-when the test replaces the last required phrase with the case name.
-The failure must identify that missing phrase.
+Build `smg`, `smg-grand-central` and `mock-worker` in the same profile first
+to exercise the real-binary tests. One runs every case and keeps the run
+directory on failure. Another verifies that every controller refusal passes
+`smg --check-policy-spec` and fails fast when `smg-grand-central` accepts a
+valid spec. A third checks five refusals twice, failing when the last required
+phrase is replaced with the case name. A fourth verifies that real flag-versus-
+spec decision divergence fails and writes `decisions.json`.
 
 ## Add a case
 
@@ -57,19 +67,31 @@ contains:
   - "unknown field `filters`"
 ```
 
-The only supported command is `smg --check-policy-spec`. The controller has
-no standalone document check. Even `smg spec apply --dry-run` needs a running
-controller. The harness copies the input byte for byte and runs
-`smg --check-policy-spec --grand-central on --policy-spec FILE`.
-Files with a `json` extension in any letter case become `input.json`.
-All others become `input.yaml`. The command runs in the case's output
-directory. This keeps both the case name and the original filename out
-of parse errors, where they could satisfy a required phrase.
+Three commands are supported for `kind: refused`:
+
+- `smg --check-policy-spec`: takes `spec`. Copies the input byte for byte and
+  runs `smg --check-policy-spec --grand-central on --policy-spec FILE`. Checks
+  `contains` against stderr.
+- `smg-grand-central --spec-file`: takes `spec`. First checks that
+  `smg --check-policy-spec` exits 0 so the refusal stays controller-only, then
+  runs `smg-grand-central` on ephemeral loopback ports (`127.0.0.1:0`) with
+  `--spec-file FILE`, no workers and no traffic. Fails immediately if the
+  controller logs that it applied the spec (including if it exits after
+  applying). Checks `contains` against stdout, where controller startup logs
+  write.
+- `smg --print-policy-spec`: takes `flags` (one or more arguments) instead of
+  `spec`. Runs `smg --print-policy-spec` and checks `contains` against stderr.
+
+For file-based refusals, files with a `json` extension in any letter case
+become `input.json`. All others become `input.yaml` (so malformed YAML can
+live in `spec.txt` without tripping repository YAML linters). The command runs
+in the case's output directory. This keeps both the case name and the original
+filename out of parse errors, where they could satisfy a required phrase.
 
 The exit status must equal `exit`, a nonzero number from 1 to 255.
 List at least one nonblank string in `contains`. Every string must occur
-literally in stderr, with the same case, in any order. Include the field
-path and the reason so an unrelated refusal fails the case.
+literally in the checked stream, with the same case, in any order. Include the
+field path and the reason so an unrelated refusal fails the case.
 
 Warnings alone leave the exit status at zero. For example, putting a
 `pd-pair` binding after an unconditional `single` binding can give a warning.
@@ -107,6 +129,18 @@ The gateway can print a complete document and still exit with an error.
 After a successful print and comparison, the harness passes the original
 stdout to the policy check without the routing flags. Both commands must exit 0.
 
+A printed case may also declare `decisions` with `workers` (each with a plain
+`name` and optional stated `load`) and `requests` (each with optional `count`,
+per-request `loads`, `headers`, `prompt`, expected `status`, expected `worker`,
+and expected `error_code`). The harness starts mock workers, posts any stated
+loads, and runs the same requests through `smg launch --grand-central on <flags>`
+and through `smg launch --grand-central on --policy-spec printed.yaml`. Every
+request must produce the exact same status, routed worker, and error code on
+both gateways. Both gateways run on one runtime thread
+(`--runtime-worker-threads 1`), so Grand Central holds each stated load before
+the next request. A case with stated loads whose `flags` set
+`--runtime-worker-threads` to any other value is refused.
+
 ## Read the results
 
 The result lines and exit codes follow `gateway-e2e run`. Each case gets an
@@ -119,7 +153,11 @@ its location. `--out DIR` names the run directory instead. The run keeps it,
 and it must be new or empty.
 
 Look under `<group>/<case>/` for `input.yaml` or `input.json`
-on a refusal, or for `printed.yaml` and `print.stderr` on a print.
-Each check writes `check.stdout` and `check.stderr`.
+on a file refusal, or for `printed.yaml` and `print.stderr` on a print.
+Each gateway file check writes `check.stdout` and `check.stderr`. A controller
+refusal also writes `controller.stdout` and `controller.stderr`. A refused
+print writes `print.stdout` and `print.stderr` instead, and no input file.
 If the YAML values differ, the harness also saves the parsed expectation as
 `expected.yaml` beside `printed.yaml`.
+When `decisions` runs, worker and gateway logs live in `worker-<name>.log`,
+`flags.log` and `spec.log`; a decision mismatch saves `decisions.json`.

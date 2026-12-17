@@ -64,6 +64,11 @@ pub async fn post_json(client: &Client, url: &str, body: &Value) -> Result<Strin
     answer_text("POST", url, with_json(client.post(url), body)).await
 }
 
+/// `DELETE url`: the body of a 2xx answer.
+pub async fn delete(client: &Client, url: &str) -> Result<String> {
+    answer_text("DELETE", url, client.delete(url)).await
+}
+
 /// Sends a call to a program's own route and reads its 2xx answer.
 async fn answer_text(method: &str, url: &str, request: RequestBuilder) -> Result<String> {
     let response = request

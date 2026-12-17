@@ -12,3 +12,13 @@ flags:
   - --eviction-interval
   - "15"
 expected: spec.yaml
+decisions:
+  workers:
+    - name: light
+      load: { num_running_reqs: 0, num_waiting_reqs: 0, token_usage: 0.1 }
+    - name: overloaded
+      load: { num_running_reqs: 4, num_waiting_reqs: 10, token_usage: 0.9 }
+  requests:
+    - count: 4
+      headers: { x-team: team-1 }
+      worker: light
