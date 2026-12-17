@@ -4604,7 +4604,7 @@ mod tests {
     fn f32_steps_patches_matches_table_across_sizes_and_padding() {
         let distinct_channels = Bf16Steps {
             factor: 1.0 / 255.0,
-            mean: [0.5, 0.25, 0.75],
+            mean: [0.5, 0.125, 0.75],
             std: [0.5, 0.25, 1.0],
         };
         for (name, steps) in [
