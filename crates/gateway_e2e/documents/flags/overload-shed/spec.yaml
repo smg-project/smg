@@ -1,0 +1,11 @@
+apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  round_robin:
+    filter: [healthy, not-overloaded, not-tried]
+    score: []
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: round_robin
+    overload: { enabled: true, shed_when_all_vetoed: true }
