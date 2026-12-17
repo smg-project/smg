@@ -1184,6 +1184,43 @@ fn a_forgotten_block_size_is_gone_and_a_new_one_stands() {
     assert_eq!(tables.block_size(model), Some(16));
 }
 
+#[test]
+fn a_cached_lane_refuses_admission_as_soon_as_forget_retires_it() {
+    let store = Kept::new();
+    let row = publishing(&store, "w", 0);
+    let mut cached = None;
+    let mut called = false;
+    assert_eq!(
+        store
+            .kv()
+            .admit_through_cached(row, 0, &mut cached, batch(1), &mut |lane| {
+                called = true;
+                one_block(1)(lane);
+            }),
+        BatchOutcome::Applied
+    );
+    assert!(called);
+    assert!(cached.is_some());
+
+    // Simulate the window in `forget` after unlinking & retiring the slot under
+    // the table lock, before `held.take()` acquires the lane lock.
+    let entry = cached.as_ref().expect("cached lane");
+    entry.lane.retire();
+    let mut called_after_retire = false;
+    // Remove from table too so the slow-path fallback also sees the row gone.
+    store.kv().table.lock().lanes.remove(&row);
+    assert_eq!(
+        store
+            .kv()
+            .admit_through_cached(row, 0, &mut cached, batch(2), &mut |_| {
+                called_after_retire = true;
+            }),
+        BatchOutcome::Skipped
+    );
+    assert!(!called_after_retire);
+    assert!(cached.is_none());
+}
+
 fn publishing(store: &Kept, key: &str, rank: u16) -> WorkerId {
     let facts = WorkerFacts {
         dp_rank: rank,

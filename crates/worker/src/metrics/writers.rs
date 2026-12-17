@@ -1255,20 +1255,28 @@ impl Metrics {
             }
             Self::count_kv_event_batch(kept, worker_url, disposition);
             if let Some(seconds) = apply_seconds {
-                kept.apply
-                    .get_or_insert_with(|| {
-                        histogram!(KV_EVENT_APPLY_SECONDS, "worker" => intern_string(worker_url))
-                    })
-                    .record(seconds);
+                Self::observe_kv_event_apply(kept, worker_url, seconds);
             }
             if let Some(blocks) = index_blocks {
-                kept.index_blocks
-                    .get_or_insert_with(
-                        || gauge!("smg_kv_index_blocks", "worker" => intern_string(worker_url)),
-                    )
-                    .set(blocks as f64);
+                Self::set_kv_index_blocks_in(kept, worker_url, blocks);
             }
         });
+    }
+
+    fn observe_kv_event_apply(kept: &mut handles::KvEventHandles, worker_url: &str, seconds: f64) {
+        kept.apply
+            .get_or_insert_with(
+                || histogram!(KV_EVENT_APPLY_SECONDS, "worker" => intern_string(worker_url)),
+            )
+            .record(seconds);
+    }
+
+    fn set_kv_index_blocks_in(kept: &mut handles::KvEventHandles, worker_url: &str, blocks: usize) {
+        kept.index_blocks
+            .get_or_insert_with(
+                || gauge!("smg_kv_index_blocks", "worker" => intern_string(worker_url)),
+            )
+            .set(blocks as f64);
     }
 
     fn count_kv_event_batch(
@@ -1397,11 +1405,7 @@ impl Metrics {
     /// Time to apply one batch to the index.
     pub fn record_kv_event_apply(worker_url: &str, seconds: f64) {
         Self::with_kv_event_handles(worker_url, |kept| {
-            kept.apply
-                .get_or_insert_with(
-                    || histogram!(KV_EVENT_APPLY_SECONDS, "worker" => intern_string(worker_url)),
-                )
-                .record(seconds);
+            Self::observe_kv_event_apply(kept, worker_url, seconds);
         });
     }
 
@@ -1416,11 +1420,7 @@ impl Metrics {
     /// from the lookup path, so routing reads nothing that writes.
     pub fn set_kv_index_blocks(worker_url: &str, blocks: usize) {
         Self::with_kv_event_handles(worker_url, |kept| {
-            kept.index_blocks
-                .get_or_insert_with(
-                    || gauge!("smg_kv_index_blocks", "worker" => intern_string(worker_url)),
-                )
-                .set(blocks as f64);
+            Self::set_kv_index_blocks_in(kept, worker_url, blocks);
         });
     }
 

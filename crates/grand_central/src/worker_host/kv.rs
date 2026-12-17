@@ -496,7 +496,6 @@ impl KvAdapter {
             return None;
         }
         let applied = rows.claim(stream, row)?;
-        self.publish_written(&rows);
         if row != stream {
             if let Some(feed) = self.feeds.lock().get(&stream) {
                 feed.has_other_ranks.store(true, Ordering::Release);
@@ -506,6 +505,9 @@ impl KvAdapter {
         // clear. What the engine told before stays out of the index until it is told again, and
         // the fresh cursor reads no gap and no degraded rank for it.
         self.tables.removed(row);
+        // Published after the clear while still holding `rows`: a lock-free fast-path admission
+        // sees the entry only once the lane is cleared, and until then waits in `applied`.
+        self.publish_written(&rows);
         Some(applied)
     }
 
@@ -561,7 +563,9 @@ impl KvAdapter {
                 let before = rows.written.insert(row, Written::mark(stream));
                 stood.extend(before.map(|before| before.applied));
             }
-            self.publish_written(&rows);
+            if !leaving.is_empty() {
+                self.publish_written(&rows);
+            }
             (leaving, stood, answer)
         };
         // Nothing was marked: nothing is cleared or forgotten, and nobody
@@ -600,7 +604,7 @@ impl KvAdapter {
 
     /// A feed's own `row` begins: it waits out a mark on the row, asks the holder in the hold that
     /// writes the row's entry, claims the row where its entry is missing or another stream's (its
-    /// lane cleared), and counts the feed ([`Self::opened`]). Rows of other ranks its stream still
+    /// lane cleared), and counts the feed ([`Self::opened_with`]). Rows of other ranks its stream still
     /// writes that the holder names no longer are first released as at a removal ([`Self::leave`]).
     ///
     /// # Errors
@@ -650,6 +654,7 @@ impl KvAdapter {
                     // is, and on the caller's task: it ends before the feed
                     // is handed back.
                     self.tables.removed(row);
+                    self.publish_written(rows);
                 }
                 // The rows the stream reaches no longer leave first, in a call that counts
                 // nothing, by this one read of the holder's answer.
@@ -695,7 +700,13 @@ impl KvAdapter {
 
     #[cfg(test)]
     fn opened(&self, row: WorkerId, model: &str, url: &str) {
-        self.opened_with(row, model, url, false);
+        let has_other_ranks = self
+            .rows
+            .lock()
+            .fed
+            .get(&row)
+            .is_some_and(|fed| !fed.is_empty());
+        self.opened_with(row, model, url, has_other_ranks);
     }
 
     /// A feed opened for its own `row`, under `model` and `url`, is counted in the hold that
@@ -745,6 +756,9 @@ impl KvAdapter {
         let model = &feed.model;
         let last = sizes.get(model).copied();
         let word = last.map_or(size, |last| last.max(size));
+        // Seqlock order: capture the epoch ahead of validating `block_size` so any external
+        // update landing after validation forces a re-check instead of being folded into the cache.
+        let epoch = self.tables.block_sizes_epoch();
         let of_record = self.tables.block_size(model);
         let differs = of_record != Some(word);
         if differs {
@@ -759,7 +773,6 @@ impl KvAdapter {
         if last != Some(word) {
             sizes.insert(Arc::clone(model), word);
         }
-        let epoch = self.tables.block_sizes_epoch();
         feed.learned_size.store(
             (1u64 << 63) | (u64::from(epoch & 0x7fff_ffff) << 32) | u64::from(word),
             Ordering::Release,
@@ -851,7 +864,7 @@ impl KvAdapter {
                     record = state.block_of_record();
                 });
         if outcome == BatchOutcome::Applied {
-            applied.blocks.store(row_blocks, Ordering::Relaxed);
+            applied.blocks.store(row_blocks, Ordering::Release);
         }
         // Let go ahead of the gauge's sum, which reads each state.
         drop(locked);
@@ -869,8 +882,10 @@ impl KvAdapter {
                         self.learn(id, feed, width);
                     }
                 }
+                // Read the current count at publication time so a batch delayed in `learn`
+                // cannot regress the gauge behind a newer removal on an overlapping feed.
                 let total_blocks = if row == id && !feed.has_other_ranks.load(Ordering::Acquire) {
-                    row_blocks
+                    applied.blocks.load(Ordering::Acquire)
                 } else {
                     self.held(id)
                 };

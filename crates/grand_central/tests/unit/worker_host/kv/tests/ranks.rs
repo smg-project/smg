@@ -1719,3 +1719,49 @@ fn a_take_asks_the_holder_in_the_hold_that_writes_its_row() {
     assert_eq!(outcome, BatchOutcome::Skipped);
     assert_eq!(asks(), (3, 3), "its route, then the take's two reads");
 }
+
+/// `take` clears the claimed row's lane before publishing the new entry into
+/// `written_view`, so a concurrent fast-path admission on another feed of the
+/// same stream cannot slip in ahead of the clear and lose its blocks.
+#[test]
+fn a_take_publishes_its_written_snapshot_only_after_clearing_the_lane() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let store = |hash| Data::Stored(wide_store(hash, 16));
+    let (sink, lower) = (&f.sink, f.lower);
+    let take_call = || {
+        assert_eq!(
+            sink.admit(lower, 1, facts(1), &batch([store(1)])),
+            BatchOutcome::Applied
+        );
+    };
+    let during_clear = || {
+        // Wait briefly once `rows` is locked so `take` is parked inside
+        // `tables.removed(upper)` before checking `written_view`.
+        if sink.rows.try_lock().is_some() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sink.rows.try_lock().is_none().then(|| {
+            sink.written_view
+                .load()
+                .get(&upper)
+                .map(|entry| entry.stream)
+        })
+    };
+    let seen_during_clear = at_its_clear(&f.tables, upper, 1, 1, take_call, during_clear);
+    assert_eq!(
+        seen_during_clear, None,
+        "written_view must not expose the newly claimed row before its lane clear completes"
+    );
+    assert_eq!(
+        sink.written_view
+            .load()
+            .get(&upper)
+            .map(|entry| entry.stream),
+        Some(lower)
+    );
+    // Own-row admission on a stream that writes another rank sums across all ranks.
+    assert_eq!(f.admit(0, 1, store(2)), BatchOutcome::Applied);
+    assert_eq!(sink.held(lower), 2);
+}

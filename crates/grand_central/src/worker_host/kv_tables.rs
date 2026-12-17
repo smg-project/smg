@@ -27,14 +27,14 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
 };
 
 pub(super) use kv_index::{ApplyError, ChainBlockMap, SequenceHash, StoredBlock, WorkerGroups};
 use kv_index::{ChainIndex, GroupViews};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason};
 
@@ -92,7 +92,7 @@ fn emptying() -> u64 {
 }
 
 /// A row's lane, lent to the body of one admitted batch
-/// ([`KvTables::admit_through`], which states the body's rules): the chain's
+/// ([`KvTables::admit_through_cached`], which states the body's rules): the chain's
 /// calls under the row's id, the row's group view and its reverse map.
 ///
 /// The map is the lane's between batches, since the tables empty a rank by it:
@@ -222,11 +222,43 @@ fn admitted<B: Blocks>(
     }
 }
 
+/// One lane behind its retirement mark: `forget()` sets `retired` under the
+/// table lock before taking the lane lock, so a cached admission sees the
+/// retirement immediately instead of admitting into an unlinked lane.
+struct LaneSlot {
+    retired: AtomicBool,
+    lane: Mutex<Lane>,
+}
+
+impl LaneSlot {
+    fn new(lane: Lane) -> Self {
+        Self {
+            retired: AtomicBool::new(false),
+            lane: Mutex::new(lane),
+        }
+    }
+
+    #[inline]
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn lock(&self) -> MutexGuard<'_, Lane> {
+        self.lane.lock()
+    }
+}
+
 /// Cached handle to a row's lane held by [`KvAdapter`](super::kv::KvAdapter) so steady-state
 /// batches skip the global `KvTables` table lock.
 pub(super) struct CachedLane {
     rank: u16,
-    lane: Arc<Mutex<Lane>>,
+    lane: Arc<LaneSlot>,
 }
 
 /// One row's writer.
@@ -263,7 +295,7 @@ struct Entry {
     index: Arc<Index>,
     #[cfg(feature = "controller")]
     worker: u32,
-    lane: Arc<Mutex<Lane>>,
+    lane: Arc<LaneSlot>,
 }
 
 /// One model's index: the chain index and each row's view of its cache
@@ -398,7 +430,7 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
 pub struct KvTables {
     table: Mutex<Table>,
     resyncs: [AtomicU64; REASONS],
-    /// Bumped whenever `block_sizes` changes so [`KvAdapter`] can skip its
+    /// Bumped whenever `block_sizes` changes so [`super::kv::KvAdapter`] can skip its
     /// `learn()` lock path on steady-state stores without missing updates from
     /// registrations, departures, or other hosts.
     block_sizes_epoch: AtomicU32,
@@ -460,7 +492,7 @@ impl KvTables {
                 index: lent,
                 #[cfg(feature = "controller")]
                 worker,
-                lane: Arc::new(Mutex::new(lane)),
+                lane: Arc::new(LaneSlot::new(lane)),
             },
         );
         Some(worker)
@@ -473,7 +505,14 @@ impl KvTables {
     /// holder's lock, which keeps every other statement of a row out
     /// between the steps.
     pub(super) fn forget(&self, id: WorkerId) {
-        let Some(entry) = self.table.lock().lanes.remove(&id) else {
+        let Some(entry) = ({
+            let mut table = self.table.lock();
+            let entry = table.lanes.remove(&id);
+            if let Some(ref entry) = entry {
+                entry.lane.retire();
+            }
+            entry
+        }) else {
             return;
         };
         if let Some(Held {
@@ -496,7 +535,7 @@ impl KvTables {
 
     /// The lane of `id`, when the tables hold one for `rank` (any rank
     /// under `None`).
-    fn lane(&self, id: WorkerId, rank: Option<u16>) -> Option<Arc<Mutex<Lane>>> {
+    fn lane(&self, id: WorkerId, rank: Option<u16>) -> Option<Arc<LaneSlot>> {
         let table = self.table.lock();
         let entry = table.lanes.get(&id)?;
         rank.is_none_or(|rank| rank == entry.rank)
@@ -537,9 +576,14 @@ impl KvTables {
         self.admit_through_cached(id, rank, &mut None, facts, body)
     }
 
-    /// As [`Self::admit_through`], reusing `cached` to avoid the global table lock on steady-state
-    /// batches. If the cached lane has left (`held.is_none()`) or changed rank, it is dropped and
+    /// Run one batch through its row's lane, reusing `cached` to skip the global table lock on
+    /// steady-state batches. If the cached lane has retired or changed rank, it is dropped and
     /// re-fetched once from the table.
+    ///
+    /// A batch the cursor skips or answers with a gap runs no body. The cursor reads `facts`
+    /// alone, since it holds no batch to look into: a batch that carries the engine's own clear
+    /// says so in [`BatchFacts::clears`]. The body runs under the lane's lock and calls nothing
+    /// of the tables for its own row. A body that unwinds has the lane start over ([`Lent`]).
     pub(super) fn admit_through_cached(
         &self,
         id: WorkerId,
@@ -549,26 +593,29 @@ impl KvTables {
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> BatchOutcome {
         if let Some(entry) = cached.as_ref().filter(|entry| entry.rank == rank) {
-            let mut lane = entry.lane.lock();
-            if lane.held.is_some() {
-                return self.admit_locked(&mut lane, facts, body);
+            if !entry.lane.is_retired() {
+                let mut lane = entry.lane.lock();
+                if !entry.lane.is_retired() && lane.held.is_some() {
+                    return self.admit_locked(&mut lane, facts, body);
+                }
             }
-            drop(lane);
             *cached = None;
         }
         let Some(lane_arc) = self.lane(id, Some(rank)) else {
             return BatchOutcome::Skipped;
         };
         let mut lane = lane_arc.lock();
-        if lane.held.is_none() {
+        if lane_arc.is_retired() || lane.held.is_none() {
             return BatchOutcome::Skipped;
         }
         let outcome = self.admit_locked(&mut lane, facts, body);
         drop(lane);
-        *cached = Some(CachedLane {
-            rank,
-            lane: lane_arc,
-        });
+        if !lane_arc.is_retired() {
+            *cached = Some(CachedLane {
+                rank,
+                lane: lane_arc,
+            });
+        }
         outcome
     }
 
@@ -768,7 +815,7 @@ impl KvTables {
         &self,
         id: WorkerId,
         named: &rustc_hash::FxHashSet<&str>,
-    ) -> Option<Arc<Mutex<Lane>>> {
+    ) -> Option<Arc<LaneSlot>> {
         let table = self.table.lock();
         let entry = table.lanes.get(&id)?;
         let told = named.is_empty() || named.contains(&*entry.model);
