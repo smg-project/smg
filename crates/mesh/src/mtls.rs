@@ -1,6 +1,4 @@
-//! mTLS (mutual TLS) support for mesh cluster communication
-//!
-//! Provides optional mTLS encryption for gRPC mesh connections using rustls.
+//! Optional mutual TLS for mesh gRPC connections using rustls.
 
 use std::path::PathBuf;
 
@@ -10,16 +8,13 @@ use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
 
 use crate::transport::limits::TLS_HANDSHAKE_TIMEOUT;
 
-/// mTLS configuration
 #[derive(Debug, Clone)]
 pub struct MTLSConfig {
-    /// Path to CA certificate file
     pub ca_cert_path: PathBuf,
-    /// Path to server certificate file
     pub server_cert_path: PathBuf,
     /// Path to server private key file
     pub server_key_path: PathBuf,
-    /// Whether to require client certificates
+    /// Client certificates are required by default.
     pub require_client_cert: bool,
 }
 
@@ -34,32 +29,23 @@ impl Default for MTLSConfig {
     }
 }
 
-/// The TLS server name for a peer dialled at `host`, the host of its URL.
-///
-/// An IPv6 literal comes out of a URL bracketed (`[fd00::1]`), which is
-/// neither a DNS name nor an IP address to the TLS stack; without the
-/// brackets it is an IP server name and the peer's certificate is checked
-/// for that IP SAN. IPv4 literals (an IP server name too) and DNS names
-/// pass through unchanged.
+/// Strip URL brackets so TLS checks an IPv6 literal against the certificate's IP SAN.
+/// IPv4 literals and DNS names pass through unchanged.
 pub(crate) fn tls_server_name(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(host)
 }
 
-/// The node's TLS material: the paths, and what they hold once read.
+/// The listener and outgoing connections share the node's certificate, private key and CA.
 #[derive(Debug)]
 pub struct MTLSManager {
     config: MTLSConfig,
-    /// The CA and this node's identity, read from their files the first time
-    /// the listener or a dial asks for them and kept for the life of the
-    /// process: the probes dial once a second, and read the three files (the
-    /// CA twice) on every dial before.
+    /// Load on the first listener or dial request. Cache success for the manager's lifetime
+    /// so new TLS endpoints need no further reads of the three files.
     material: OnceCell<Material>,
 }
 
-/// What the three files hold: the CA the peers' certificates chain to and
-/// this node's certificate with its key.
 #[derive(Debug)]
 struct Material {
     ca: Certificate,
@@ -67,7 +53,6 @@ struct Material {
 }
 
 impl MTLSManager {
-    /// Create a new mTLS manager
     pub fn new(config: MTLSConfig) -> Self {
         Self {
             config,
@@ -75,8 +60,7 @@ impl MTLSManager {
         }
     }
 
-    /// The material, read on the first call. A read that fails leaves the
-    /// cell empty, so the next call reads again.
+    /// A failed read leaves the cell empty so the next call retries.
     async fn material(&self) -> Result<&Material> {
         self.material
             .get_or_try_init(|| async {
@@ -91,10 +75,8 @@ impl MTLSManager {
             .await
     }
 
-    /// What the mesh listener serves: this node's certificate and key, and,
-    /// when client certificates are required, the CA as the trust root the
-    /// peers' certificates must chain to. A connection whose handshake has
-    /// not finished within `TLS_HANDSHAKE_TIMEOUT` is closed.
+    /// When client certificates are required, they must chain to the configured CA.
+    /// Connections close if the handshake exceeds `TLS_HANDSHAKE_TIMEOUT`.
     pub async fn server_tls_config(&self) -> Result<ServerTlsConfig> {
         let material = self.material().await?;
         let mut tls = ServerTlsConfig::new()
@@ -106,8 +88,7 @@ impl MTLSManager {
         Ok(tls)
     }
 
-    /// What a dial to the peer named `server_name` trusts and presents: the
-    /// CA as the trust root, this node's certificate as its identity.
+    /// Trust the configured CA for `server_name` and present this node's certificate.
     pub async fn client_tls_config(&self, server_name: &str) -> Result<ClientTlsConfig> {
         let material = self.material().await?;
         Ok(ClientTlsConfig::new()

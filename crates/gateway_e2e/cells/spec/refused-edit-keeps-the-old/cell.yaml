@@ -1,0 +1,26 @@
+shows: A refused live spec edit increments the rejection counter and keeps the running binding in force.
+
+workers:
+  - name: long
+    args: [--context-length, "65536"]
+  - name: short
+    args: [--context-length, "32768"]
+
+script:
+  - send: { as: before, count: 4 }
+  - spec: { file: refused.yaml, refused: true }
+  - send: { as: after, count: 4 }
+
+expect:
+  - answers:
+      of: before
+      status: 200
+      worker: { long: 4 }
+  - answers:
+      of: after
+      status: 200
+      worker: { long: 4 }
+  - received: { long: 8, short: 0 }
+  - metric: { name: smg_policy_spec_generation, is: 1 }
+  - metric: { name: smg_policy_spec_apply_total, labels: { result: applied }, is: 1 }
+  - metric: { name: smg_policy_spec_apply_total, labels: { result: rejected }, is: 1 }

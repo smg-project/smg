@@ -891,7 +891,10 @@ fn byte_fallback_invalid_run_keeps_the_decode_window_bounded() {
     // 日本語 (three characters) streamed before the invalid byte, then one
     // replacement character per remaining byte, then x.
     assert_eq!(chars, 3 + (2_000 - 9) + 1);
-    assert!(max_window <= 16, "held window grew to {max_window} tokens");
+    assert!(
+        max_window > 0 && max_window <= 16,
+        "held window must be active and bounded, got {max_window} tokens"
+    );
 }
 
 /// One stream through the client stop decoder with special tokens skipped:
@@ -954,8 +957,8 @@ fn skipped_special_among_bytes_does_not_hide_a_lost_run() {
         assert_eq!(text, tokenizer.decode(&ids, true).unwrap(), "{name}");
         assert_eq!(mismatches, 0, "{name}");
         assert!(
-            max_window <= 16,
-            "{name}: held window grew to {max_window} tokens"
+            max_window > 0 && max_window <= 16,
+            "{name}: held window must be active and bounded, got {max_window} tokens"
         );
         assert!(
             rendered <= 8 * ids.len() as u64,
@@ -1646,7 +1649,7 @@ fn byte_fallback_lost_run_stays_a_small_window_behind_a_skipped_special_token() 
     };
     let plain = read(false);
     assert!(
-        plain.1 <= 8 && plain.2 <= 64,
+        plain.1 > 0 && plain.1 <= 8 && plain.2 <= 64,
         "the run without the token: {plain:?}"
     );
     assert_eq!(
@@ -2151,6 +2154,92 @@ fn word_pieces_with_an_id_at_70_000() -> Arc<dyn crate::TokenizerTrait> {
     wrapped
 }
 
+/// Asserts the streaming road `Sequence` actually installed (`actual_direct`
+/// vs `expect_direct`) and the render-count bound for a run test. Direct-stream
+/// fixtures (either `sequence_decoder` or `ByteFallbackStream`) must install a
+/// direct stream, read zero window ids when `expect_zero_renders` is true
+/// (plain, skipped-special, and unknown-id runs; U+FFFD runs on byte-fallback
+/// keep the linear bound), AND stay within the linear render bound when
+/// replayed through the window path (`ForwardingTokenizer::window_only`), which
+/// production logprob replay (`replay_boundaries`) continues to use.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper for run render budgets"
+)]
+fn assert_run_render_budget(
+    tokenizer: &Arc<dyn crate::TokenizerTrait>,
+    ids: &[u32],
+    skip: bool,
+    stop_matching: bool,
+    actual_direct: bool,
+    expect_direct: bool,
+    expect_zero_renders: bool,
+    rendered: u64,
+    expected_text: &str,
+    case: &str,
+) {
+    use crate::{
+        huggingface::rendered_ids, token_text::tests::ForwardingTokenizer, SequenceDecoderOutput,
+        StopSequenceConfig, StopSequenceDecoder,
+    };
+    if expect_direct {
+        assert!(
+            actual_direct,
+            "{case}: Sequence did not install a direct stream for this fixture"
+        );
+        if expect_zero_renders {
+            assert_eq!(
+                rendered, 0,
+                "{case}: direct stream should perform no window renders"
+            );
+        } else {
+            assert!(
+                rendered <= 8 * ids.len() as u64,
+                "{case}: byte-fallback stream read {rendered} ids for {} tokens",
+                ids.len()
+            );
+        }
+        let window_tok = ForwardingTokenizer::window_only(tokenizer.clone());
+        let config = StopSequenceConfig::default();
+        let mut win_decoder = if stop_matching {
+            StopSequenceDecoder::for_stop_matching(window_tok, config, skip)
+        } else {
+            StopSequenceDecoder::new(window_tok, config, skip)
+        };
+        assert!(
+            !win_decoder.has_direct_stream(),
+            "{case} (window replay): expected window fallback"
+        );
+        let before = rendered_ids();
+        let mut emitted = String::new();
+        for &id in ids {
+            if let SequenceDecoderOutput::Text(delta) = win_decoder.process_token(id).unwrap() {
+                emitted.push_str(&delta);
+            }
+        }
+        if let SequenceDecoderOutput::Text(delta) = win_decoder.finish().unwrap() {
+            emitted.push_str(&delta);
+        }
+        let window_rendered = rendered_ids() - before;
+        assert_eq!(emitted, expected_text, "{case} (window replay)");
+        assert!(
+            window_rendered > 0 && window_rendered <= 8 * ids.len() as u64,
+            "{case} (window replay): the renders read {window_rendered} ids for {} tokens",
+            ids.len()
+        );
+    } else {
+        assert!(
+            !actual_direct,
+            "{case}: expected window fallback for this fixture"
+        );
+        assert!(
+            rendered > 0 && rendered <= 8 * ids.len() as u64,
+            "{case}: the renders read {rendered} ids for {} tokens",
+            ids.len()
+        );
+    }
+}
+
 #[test]
 fn skipped_special_run_costs_each_token_no_render() {
     // 4,096 special tokens the stream skips, behind one token of text and
@@ -2163,16 +2252,17 @@ fn skipped_special_run_costs_each_token_no_render() {
     };
     const RUN: usize = 4_096;
     let vocabularies = [
-        ("fuse", fused_words().1, 1u32, 3u32),
-        ("wordpiece", word_pieces().1, 1, 4),
+        ("fuse", fused_words().1, 1u32, 3u32, false),
+        ("wordpiece", word_pieces().1, 1, 4, true),
         (
             "byte fallback",
             byte_fallback_full_tokenizer(vec![]),
             1,
             258,
+            true,
         ),
     ];
-    for (name, tokenizer, text, special) in vocabularies {
+    for (name, tokenizer, text, special, expect_direct) in vocabularies {
         for text_first in [true, false] {
             for stop_matching in [false, true] {
                 let mut ids = vec![special; RUN];
@@ -2198,11 +2288,19 @@ fn skipped_special_run_costs_each_token_no_render() {
                 }
                 let rendered = rendered_ids() - before;
                 let case = format!("{name} text_first={text_first} stop_matching={stop_matching}");
-                assert_eq!(emitted, tokenizer.decode(&ids, true).unwrap(), "{case}");
-                assert!(
-                    rendered > 0 && rendered <= 8 * ids.len() as u64,
-                    "{case}: the renders read {rendered} ids for {} tokens",
-                    ids.len()
+                let expected = tokenizer.decode(&ids, true).unwrap();
+                assert_eq!(emitted, expected, "{case}");
+                assert_run_render_budget(
+                    &tokenizer,
+                    &ids,
+                    true,
+                    stop_matching,
+                    decoder.has_direct_stream(),
+                    expect_direct,
+                    expect_direct,
+                    rendered,
+                    &expected,
+                    &case,
                 );
             }
         }
@@ -2219,8 +2317,8 @@ fn skipped_specials_leave_every_step_as_it_was() {
     // recoveries, and, where no byte run is in play, gives the client what
     // the `tokenizers` stream gives.
     use crate::{
-        huggingface::render_every_token, SequenceDecoderOutput, StopSequenceConfig,
-        StopSequenceDecoder,
+        huggingface::render_every_token, token_text::tests::ForwardingTokenizer,
+        SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     };
     let (fused, fused_wrapped) = fused_words();
     let (pieces, pieces_wrapped) = word_pieces();
@@ -2258,15 +2356,29 @@ fn skipped_specials_leave_every_step_as_it_was() {
         ),
         (
             "wordpiece",
+            Some(pieces.clone()),
+            pieces_wrapped.clone(),
+            vec![4, 5, 9],
+            vec![1, 2, 3, 6, 7],
+        ),
+        (
+            "wordpiece (window)",
             Some(pieces),
-            pieces_wrapped,
+            ForwardingTokenizer::window_only(pieces_wrapped),
             vec![4, 5, 9],
             vec![1, 2, 3, 6, 7],
         ),
         (
             "wordpiece, a gap",
+            Some(gapped_pieces.clone()),
+            gapped_pieces_wrapped.clone(),
+            vec![4, 12, 1_000],
+            vec![1, 2, 20],
+        ),
+        (
+            "wordpiece, a gap (window)",
             Some(gapped_pieces),
-            gapped_pieces_wrapped,
+            ForwardingTokenizer::window_only(gapped_pieces_wrapped),
             vec![4, 12, 1_000],
             vec![1, 2, 20],
         ),
@@ -2309,15 +2421,20 @@ fn skipped_specials_leave_every_step_as_it_was() {
             for skip in [true, false] {
                 for stop_matching in [false, true] {
                     let case = format!("{name} ids={ids:?} skip={skip} matching={stop_matching}");
-                    let build = || {
+                    let build = |tok: Arc<dyn crate::TokenizerTrait>| {
                         let config = StopSequenceConfig::default();
                         if stop_matching {
-                            StopSequenceDecoder::for_stop_matching(tokenizer.clone(), config, skip)
+                            StopSequenceDecoder::for_stop_matching(tok, config, skip)
                         } else {
-                            StopSequenceDecoder::new(tokenizer.clone(), config, skip)
+                            StopSequenceDecoder::new(tok, config, skip)
                         }
                     };
-                    let (mut short, mut full) = (build(), build());
+                    // Force `full` through the window path so `render_every_token(true)`
+                    // renders every token even when `short` takes `TokenTextStream`.
+                    let (mut short, mut full) = (
+                        build(tokenizer.clone()),
+                        build(ForwardingTokenizer::window_only(tokenizer.clone())),
+                    );
                     let mut steps = Vec::with_capacity(ids.len());
                     for &id in &ids {
                         render_every_token(true);
@@ -2391,14 +2508,15 @@ fn unknown_id_run_costs_each_token_no_render() {
     // id beyond its last; the one with no gap (the model is not asked
     // there) with two ids beyond its last.
     let vocabularies = [
-        ("fuse", fuse.1, 12u32, 1_000u32),
-        ("fuse, no gap", fused_words().1, 6, 1_000),
-        ("wordpiece", wordpiece.1, 12, 1_000),
+        ("fuse", fuse.1, 12u32, 1_000u32, false),
+        ("fuse, no gap", fused_words().1, 6, 1_000, false),
+        ("wordpiece", wordpiece.1, 12, 1_000, true),
         (
             "byte fallback",
             byte_fallback_full_with(vec![], &[("far", 300)]),
             280,
             100_000,
+            true,
         ),
     ];
     let mut roads = Vec::new();
@@ -2409,7 +2527,7 @@ fn unknown_id_run_costs_each_token_no_render() {
             }
         }
     }
-    for (name, tokenizer, gap, beyond) in vocabularies {
+    for (name, tokenizer, gap, beyond, expect_direct) in vocabularies {
         for unknown in [gap, beyond] {
             for &(text_first, stop_matching, skip) in &roads {
                 let mut ids = vec![unknown; RUN];
@@ -2437,11 +2555,19 @@ fn unknown_id_run_costs_each_token_no_render() {
                 let case = format!(
                     "{name} id={unknown} first={text_first} matching={stop_matching} skip={skip}"
                 );
-                assert_eq!(emitted, tokenizer.decode(&ids, skip).unwrap(), "{case}");
-                assert!(
-                    rendered > 0 && rendered <= 8 * ids.len() as u64,
-                    "{case}: the renders read {rendered} ids for {} tokens",
-                    ids.len()
+                let expected = tokenizer.decode(&ids, skip).unwrap();
+                assert_eq!(emitted, expected, "{case}");
+                assert_run_render_budget(
+                    &tokenizer,
+                    &ids,
+                    skip,
+                    stop_matching,
+                    decoder.has_direct_stream(),
+                    expect_direct,
+                    expect_direct,
+                    rendered,
+                    &expected,
+                    &case,
                 );
             }
         }
@@ -2663,19 +2789,23 @@ fn replacement_token_run_costs_each_token_no_render() {
     };
     const RUN: usize = 4_096;
     let vocabularies = [
-        ("wordpiece", word_pieces().1, 1u32, 6u32),
+        ("wordpiece", word_pieces().1, 1u32, 6u32, true),
         (
             "wordpiece, an id at 70,000",
             word_pieces_with_an_id_at_70_000(),
             1,
             6,
+            true,
         ),
         (
             "byte fallback",
             byte_fallback_full_with(vec![], &[("\u{FFFD}", 259)]),
             1,
             259,
+            true,
         ),
+        // A special byte token keeps the vocabulary off the direct stream
+        // (`supports_direct_stream`): this fixture pins the window road.
         (
             "byte fallback, a byte token special",
             Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(
@@ -2683,9 +2813,10 @@ fn replacement_token_run_costs_each_token_no_render() {
             )) as Arc<dyn crate::TokenizerTrait>,
             1,
             259,
+            false,
         ),
     ];
-    for (name, tokenizer, text, replacement) in vocabularies {
+    for (name, tokenizer, text, replacement, expect_direct) in vocabularies {
         for stop_matching in [false, true] {
             let mut ids = vec![replacement; RUN];
             ids.insert(0, text);
@@ -2712,17 +2843,62 @@ fn replacement_token_run_costs_each_token_no_render() {
                 .collect();
             let case = format!("{name} stop_matching={stop_matching}");
             assert!(texts[1..=RUN].iter().all(|text| text.is_empty()), "{case}");
-            assert_eq!(
-                texts.concat(),
-                tokenizer.decode(&ids, true).unwrap(),
-                "{case}"
-            );
-            assert!(
-                rendered > 0 && rendered <= 8 * ids.len() as u64,
-                "{case}: the renders read {rendered} ids for {} tokens",
-                ids.len()
+            let expected = tokenizer.decode(&ids, true).unwrap();
+            assert_eq!(texts.concat(), expected, "{case}");
+            let expect_zero_renders = tokenizer.sequence_decoder(true).is_some();
+            assert_run_render_budget(
+                &tokenizer,
+                &ids,
+                true,
+                stop_matching,
+                decoder.has_direct_stream(),
+                expect_direct,
+                expect_zero_renders,
+                rendered,
+                &expected,
+                &case,
             );
         }
+    }
+}
+
+#[test]
+fn direct_stream_token_ids_and_text_retain_seed_across_append_and_finish_for_both_families() {
+    use crate::{
+        byte_fallback::tests::synthetic, huggingface::HuggingFaceTokenizer, sequence::Sequence,
+        traits::Tokenizer as TokenizerTrait,
+    };
+
+    let wp: Arc<dyn TokenizerTrait> = word_pieces().1;
+    let bf: Arc<dyn TokenizerTrait> =
+        Arc::new(HuggingFaceTokenizer::from_tokenizer(synthetic(true)));
+
+    // Both an existing incremental family (WordPiece) and direct byte-fallback
+    // follow the same `Sequence::token_ids()` / `Sequence::text()` contract:
+    // retained seed only across `append_token*` and `finish()`, cleared by `clear()`.
+    for (name, tok, seed_id, next_id, expected_seed_text, expected_delta) in [
+        ("wordpiece", wp, 1u32, 3u32, "hello", " world"),
+        ("byte_fallback", bf, 4u32, 5u32, "hello", " world"),
+    ] {
+        let mut seq = Sequence::with_tokens_and_options(Arc::clone(&tok), vec![seed_id], true);
+        assert!(seq.has_direct_stream(), "{name}: expected direct stream");
+        assert_eq!(seq.append_token(next_id).unwrap(), expected_delta, "{name}");
+        assert_eq!(seq.token_ids(), &[seed_id], "{name} after append");
+        assert_eq!(
+            seq.text().unwrap(),
+            expected_seed_text,
+            "{name} after append"
+        );
+        assert_eq!(seq.finish().unwrap(), "", "{name} finish");
+        assert_eq!(seq.token_ids(), &[seed_id], "{name} after finish");
+        assert_eq!(
+            seq.text().unwrap(),
+            expected_seed_text,
+            "{name} after finish"
+        );
+        seq.clear();
+        assert!(seq.token_ids().is_empty(), "{name} after clear");
+        assert_eq!(seq.text().unwrap(), "", "{name} after clear");
     }
 }
 
@@ -2736,8 +2912,8 @@ fn replacement_tokens_leave_every_step_as_it_was() {
     // and, where no byte run is in play, gives the client what the
     // `tokenizers` stream gives.
     use crate::{
-        huggingface::render_every_token, SequenceDecoderOutput, StopSequenceConfig,
-        StopSequenceDecoder,
+        huggingface::render_every_token, token_text::tests::ForwardingTokenizer,
+        SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     };
     let (pieces, pieces_wrapped) = word_pieces();
     // A vocabulary's U+FFFD token, then its other ids; the byte fallback
@@ -2745,8 +2921,15 @@ fn replacement_tokens_leave_every_step_as_it_was() {
     let vocabularies = [
         (
             "wordpiece",
+            Some(pieces.clone()),
+            pieces_wrapped.clone(),
+            6u32,
+            vec![1, 2, 3, 4, 5, 7],
+        ),
+        (
+            "wordpiece (window)",
             Some(pieces),
-            pieces_wrapped,
+            ForwardingTokenizer::window_only(pieces_wrapped),
             6u32,
             vec![1, 2, 3, 4, 5, 7],
         ),
@@ -2781,15 +2964,20 @@ fn replacement_tokens_leave_every_step_as_it_was() {
             for skip in [true, false] {
                 for stop_matching in [false, true] {
                     let case = format!("{name} ids={ids:?} skip={skip} matching={stop_matching}");
-                    let build = || {
+                    let build = |tok: Arc<dyn crate::TokenizerTrait>| {
                         let config = StopSequenceConfig::default();
                         if stop_matching {
-                            StopSequenceDecoder::for_stop_matching(tokenizer.clone(), config, skip)
+                            StopSequenceDecoder::for_stop_matching(tok, config, skip)
                         } else {
-                            StopSequenceDecoder::new(tokenizer.clone(), config, skip)
+                            StopSequenceDecoder::new(tok, config, skip)
                         }
                     };
-                    let (mut short, mut full) = (build(), build());
+                    // Force `full` through the window path so `render_every_token(true)`
+                    // renders every token even when `short` takes `TokenTextStream`.
+                    let (mut short, mut full) = (
+                        build(tokenizer.clone()),
+                        build(ForwardingTokenizer::window_only(tokenizer.clone())),
+                    );
                     let mut steps = Vec::with_capacity(ids.len());
                     for &id in &ids {
                         render_every_token(true);
@@ -3583,7 +3771,12 @@ fn normalized_special_bytes_stream_as_bytes_without_a_table() {
 /// `xok\u{FFFD}`).
 #[test]
 fn tokens_the_load_re_adds_stream_by_their_decode_spelling() {
-    use crate::byte_fallback::PieceTable;
+    use crate::{
+        byte_fallback::PieceTable,
+        sequence::Sequence as Seq,
+        stop::{StopSequenceConfig, StopSequenceDecoder},
+        token_text::tests::ForwardingTokenizer,
+    };
     let dir = tempfile::TempDir::new().unwrap();
     for (case, from, to, added, ids_of) in [
         (
@@ -3609,11 +3802,37 @@ fn tokens_the_load_re_adds_stream_by_their_decode_spelling() {
         let path = dir.path().join(format!("{}.json", case.replace(' ', "-")));
         native.save(&path, false).unwrap();
         let native = tokenizers::Tokenizer::from_file(&path).unwrap();
-        assert!(PieceTable::build(&native).is_some(), "{case}");
+        let raw_table = PieceTable::build(&native).expect(case);
+        assert!(
+            !raw_table.supports_direct_stream(),
+            "{case}: PieceTable built without byte table must fail closed"
+        );
         let tokenizer: Arc<dyn crate::TokenizerTrait> =
             Arc::new(crate::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
         let plain: Arc<dyn crate::TokenizerTrait> =
             Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+        let window = ForwardingTokenizer::window_only(Arc::clone(&tokenizer));
+        for skip in [false, true] {
+            for (label, tok) in [("from_file", &tokenizer), ("from_tokenizer", &plain)] {
+                let seq = Seq::new_with_options(Arc::clone(tok), skip);
+                assert!(
+                    seq.has_direct_stream(),
+                    "{case} {label} new skip={skip} must select ByteFallbackStream"
+                );
+                let stop_seq = Seq::for_stop_matching(Arc::clone(tok), skip);
+                assert!(
+                    stop_seq.has_direct_stream(),
+                    "{case} {label} for_stop_matching skip={skip} must select ByteFallbackStream"
+                );
+                let stop =
+                    StopSequenceDecoder::new(Arc::clone(tok), StopSequenceConfig::default(), skip);
+                assert!(
+                    stop.has_direct_stream(),
+                    "{case} {label} StopSequenceDecoder skip={skip} must select ByteFallbackStream"
+                );
+            }
+            assert!(!Seq::new_with_options(Arc::clone(&window), skip).has_direct_stream());
+        }
         if case == "demoted byte token" {
             let ids = [1, native.token_to_id(ids_of).unwrap()];
             for (path, (_, all)) in ["stop decoder", "DecodeStream"]
@@ -3642,6 +3861,60 @@ fn tokens_the_load_re_adds_stream_by_their_decode_spelling() {
                 {
                     assert_eq!(stream, reference, "{case} {ids:?} skip={skip} {path}");
                 }
+                // `DecodeStream` reaches the tokenizer through `decode` and
+                // `finish_decode`, which `window_only` forwards unchanged, so
+                // only the stop decoder and an eager `Sequence` are compared
+                // with the window road here.
+                let [stop, _] = steps_of_both_streams(&tokenizer, &ids, skip);
+                let [stop_window, _] = steps_of_both_streams(&window, &ids, skip);
+                assert_eq!(
+                    stop, stop_window,
+                    "{case} {ids:?} skip={skip} stop decoder vs window"
+                );
+                let eager = |tok: &Arc<dyn crate::TokenizerTrait>, direct: bool| {
+                    let mut seq = Seq::for_stop_matching(Arc::clone(tok), skip);
+                    assert_eq!(seq.has_direct_stream(), direct, "{case} skip={skip}");
+                    let mut steps: Vec<String> = ids
+                        .iter()
+                        .map(|&id| seq.append_token(id).unwrap())
+                        .collect();
+                    steps.push(seq.finish().unwrap());
+                    steps
+                };
+                assert_eq!(
+                    eager(&tokenizer, true),
+                    eager(&window, false),
+                    "{case} {ids:?} skip={skip} eager Sequence vs window"
+                );
+            }
+        }
+        // Seeded parity holding the re-added token: plain seed `[1]` enters
+        // `ByteFallbackStream` directly; seed `[1, id]` ends on `TEXT_ODD`
+        // (`ok\u{FFFD}`) or `BYTE` (`<0xC3>`) so `seeded_plain_tail` declines it.
+        for (seed, tail, expect_direct) in [
+            (vec![1u32], vec![id, 0xA9 + 2, 1], true),
+            (vec![1u32, id], vec![0xA9 + 2, 1], false),
+        ] {
+            for skip in [false, true] {
+                let mut sd =
+                    Seq::with_tokens_and_options(Arc::clone(&tokenizer), seed.clone(), skip);
+                let mut sw = Seq::with_tokens_and_options(Arc::clone(&window), seed.clone(), skip);
+                assert_eq!(
+                    sd.has_direct_stream(),
+                    expect_direct,
+                    "{case} seed={seed:?} skip={skip}"
+                );
+                assert!(!sw.has_direct_stream());
+                for &tok_id in &tail {
+                    assert_eq!(
+                        sd.append_token(tok_id).unwrap(),
+                        sw.append_token(tok_id).unwrap(),
+                        "{case} seed={seed:?} tok_id={tok_id} skip={skip}"
+                    );
+                    assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                }
+                assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+                assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
             }
         }
     }

@@ -1,22 +1,18 @@
-//! The video stream metadata the probe tool reports for an MP4 / MOV file,
-//! read from the container's own tables.
+//! The video stream metadata the probe tool reports for an MP4 / MOV file, read from the
+//! container's own tables so the media connector can size a clip (frame count, frame rate,
+//! duration) without a probe process.
 //!
-//! The media connector sizes a clip (its frame count, frame rate and
-//! duration) before it decodes it, to pin the frames the engine's loader
-//! would pick. That took a probe process per clip; for the common file shape
-//! the same numbers sit in the `moov` box and are read here without one. The
-//! shape is checked, not assumed: the first video track (the probe's `v:0`;
-//! later video tracks are ignored, as the probe ignores them), a single
-//! constant frame duration, an edit list that is the whole track at rate 1.0
-//! exactly or none, a stated size and a positive duration. Any other file
-//! returns `None` and keeps the probe process, so the values this module
-//! yields are the probe's for every file it accepts (the agreement test runs
-//! the tool when it is installed). One caveat: the size is the sample entry's,
-//! what the muxer wrote, which the probe replaces with the decoder's own size
-//! after it has looked at the stream; the two agree on the files common
-//! muxers write, and the connector checks the decoded frames' own size
-//! against this one and re-reads a disagreeing file from the probe before any
-//! raw framing:
+//! The file shape is checked, not assumed: the first video track (the probe's `v:0`; later
+//! video tracks are ignored, as the probe ignores them), a single constant frame duration, an
+//! edit list that is the whole track at rate 1.0 exactly or none, a stated size and a positive
+//! duration. Any other file returns `None` and keeps the probe process, so the values returned
+//! are the probe's for every file accepted (the agreement test runs the tool when it is
+//! installed).
+//!
+//! Caveat: the size is the sample entry's, what the muxer wrote; the probe replaces it with the
+//! decoder's own size after it has looked at the stream. The two agree on the files common
+//! muxers write, and the connector checks the decoded frames' own size against this one and
+//! re-reads a disagreeing file from the probe before any raw framing.
 //!
 //! - `width` / `height`: the first visual sample entry's;
 //! - `duration_ts` / `time_base`: the media header's duration and time scale
@@ -26,10 +22,9 @@
 //!   duration, in lowest terms (the demuxer's own derivation);
 //! - the movie header's duration and time scale for the container's duration.
 //!
-//! The edit list may start at the track's first sample or at the codec's
-//! reorder delay, where ffmpeg's muxer starts it by default for a video with
-//! B-frames; the demuxer reports the same numbers either way (see
-//! `edit_list_is_whole_track`).
+//! The edit list may start at the track's first sample or at the codec's reorder delay (where
+//! ffmpeg's muxer starts it by default for a video with B-frames); the demuxer reports the
+//! same numbers either way (see `edit_list_is_whole_track`).
 
 use std::{
     fs::File,
@@ -219,9 +214,8 @@ fn time_scale_kept(time_scale: u32) -> bool {
 fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
     let top = boxes(moov)?;
     let (movie_timescale, movie_duration_ts) = header_timescale_duration(child(&top, *b"mvhd")?)?;
-    // The demuxer puts a tick a second in place of a time scale it cannot
-    // hold, so its numbers are not the header's; and against a zero movie
-    // time scale a zero-length edit would pass for the track.
+    // A time scale the demuxer replaces makes its numbers not the header's; and against a zero
+    // movie time scale a zero-length edit would pass for the track.
     if !time_scale_kept(movie_timescale) {
         return None;
     }
@@ -235,8 +229,7 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
         if hdlr.get(8..12)? != b"vide" {
             continue;
         }
-        // The first video track decides; a shape this module does not
-        // accept keeps the probe process.
+        // The first video track decides.
         let (timescale, duration_ts) = header_timescale_duration(child(&mdia, *b"mdhd")?)?;
         if !time_scale_kept(timescale) || duration_ts == 0 {
             return None;
@@ -290,20 +283,14 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
     None
 }
 
-/// The deepest codec reorder delay accepted as the start of an edit list, in
-/// frames. A muxer starts the list at the delay so that the first frame is
-/// presented at zero, and the decoded picture buffer bounds the delay: 16
-/// frames in H.264 (`max_num_reorder_frames` <= `max_dec_frame_buffering`
-/// <= 16), 15 in HEVC (`sps_max_num_reorder_pics` <=
-/// `sps_max_dec_pic_buffering_minus1` <= 15).
+/// The deepest codec reorder delay accepted as an edit-list start, in frames: the decoded
+/// picture buffer bounds it (16 in H.264, 15 in HEVC).
 const MAX_REORDER_FRAMES: u64 = 16;
 
-/// Whether an edit list that starts `media_time` media ticks into the track
-/// starts where a muxer starts one: at the first sample, or at a codec
-/// reorder delay of whole frames (`delta` ticks each) up to
-/// [`MAX_REORDER_FRAMES`]. A negative start is neither: `-1` is an empty
-/// edit, which presents nothing for its duration, and the format defines no
-/// other.
+/// Whether an edit list starting `media_time` media ticks into the track starts where a muxer
+/// starts one: the first sample, or a codec reorder delay of whole frames (`delta` ticks each)
+/// up to [`MAX_REORDER_FRAMES`]. A negative start is neither: `-1` is an empty edit, which
+/// presents nothing for its duration, and the format defines no other.
 fn is_codec_reorder_delay(media_time: i64, delta: u64) -> bool {
     let Ok(media_time) = u64::try_from(media_time) else {
         return false;
@@ -311,23 +298,20 @@ fn is_codec_reorder_delay(media_time: i64, delta: u64) -> bool {
     delta != 0 && media_time % delta == 0 && media_time / delta <= MAX_REORDER_FRAMES
 }
 
-/// True for an edit list of one entry, at normal speed, whose duration is
-/// the track's and which starts at the first sample or at a codec reorder
-/// delay: the shapes under which the demuxer's stream duration is the media
-/// header's and its frame count the sample count.
+/// True for an edit list of one entry, at normal speed, whose duration is the track's and which
+/// starts at the first sample or at a codec reorder delay: the shapes under which the demuxer's
+/// stream duration is the media header's and its frame count the sample count.
 ///
-/// The start is in none of those numbers. The demuxer takes the stream
-/// duration from the media header, the sample table and the edit's
-/// duration, and the frame count and average rate from the sample table, so
-/// a whole-track edit reports the same numbers wherever it starts, and an
-/// edit shorter than the track is refused by the duration clause, since the
-/// demuxer reports the edit's length. The start is held to what a muxer
-/// writes all the same, whole frames up to [`MAX_REORDER_FRAMES`], so that a
-/// shape nobody has compared with the probe keeps the probe. Nor is it
-/// checked against the track's composition offsets: a start past the codec's
-/// own delay drops frames from the decoded output, and the probe still
-/// counts them. `delta` is the track's one frame duration, which the caller
-/// has read and checked.
+/// # Invariants
+///
+/// The start is in none of the demuxer's numbers: it takes the stream duration from the media
+/// header, the sample table and the edit's duration, and the frame count and average rate from
+/// the sample table. A whole-track edit therefore reports the same wherever it starts, and an
+/// edit shorter than the track is refused by the duration clause. The start is held to what a
+/// muxer writes all the same (whole frames up to [`MAX_REORDER_FRAMES`]) so that a shape nobody
+/// has compared with the probe keeps the probe. It is not checked against the track's
+/// composition offsets: a start past the codec's own delay drops frames from the decoded output
+/// and the probe still counts them. `delta` is the track's one frame duration, already checked.
 fn edit_list_is_whole_track(
     elst: &[u8],
     duration_ts: u64,
@@ -363,12 +347,8 @@ fn edit_list_is_whole_track(
         },
         _ => return false,
     };
-    // A start a muxer writes (in the media's time scale), rate 1.0 exactly,
-    // and the edit's duration (in the movie's time scale) equal to the
-    // track's (in the media's). Not every cut reaches the duration clause: a
-    // B-frame clip stream-copied with `-t` to a point inside a group of
-    // B-frames keeps an edit as long as its media header, which then runs
-    // past the sample table, and is refused before, by the header check.
+    // A start a muxer writes (media time scale), rate 1.0 exactly, and the edit's duration
+    // (movie time scale) equal to the track's (media time scale).
     is_codec_reorder_delay(media_time, delta)
         && rate == 1
         && fraction == 0
@@ -597,13 +577,8 @@ mod tests {
         assert_eq!(info.frames_per_second(), Some(30000.0 / 1001.0));
     }
 
-    /// The edit list a muxer writes when the codec reorders frames: the whole
-    /// track at normal speed, started at the reorder delay, a whole number of
-    /// frames in (16 is the deepest accepted). The demuxer's numbers do not
-    /// depend on the start, so the track reads exactly as it does when its
-    /// edit list starts at the first sample. (A real B-frame track also
-    /// carries composition offsets, `ctts`; the reader does not read them,
-    /// and the agreement test in the media module runs real B-frame clips.)
+    /// An edit starting at a codec reorder delay (whole frames, 16 at most) reads like one
+    /// starting at the first sample; `ctts` is not read (the media agreement test runs B-frames).
     #[test]
     fn a_codec_delay_edit_is_read_like_the_probe() {
         let undelayed = written(&movie(
@@ -635,10 +610,8 @@ mod tests {
         }
     }
 
-    /// Starts a muxer does not write for a codec delay keep the probe
-    /// process: deeper than 16 frames, part of a frame in, or before the
-    /// track (`-1` is an empty edit, which presents nothing for its
-    /// duration; the format defines no other negative start).
+    /// Starts a muxer does not write for a codec delay keep the probe: past 16 frames, part of
+    /// a frame in, or negative (`-1` is an empty edit; the format defines no other).
     #[test]
     fn an_edit_that_is_no_codec_delay_keeps_the_probe() {
         for media_time in [512 * 17, 700, -1, -512] {
@@ -659,13 +632,8 @@ mod tests {
         }
     }
 
-    /// An edit list that starts at a codec delay but is not the one whole
-    /// track at normal speed keeps the probe process. A shortened edit
-    /// changes what the demuxer reports: the edit's length, which the tables
-    /// do not show. The rate and the entry count are shape policy (the
-    /// demuxer ignores the rate, and reports these two-entry lists as it
-    /// reports the track): the module vouches only for the shape it has
-    /// compared with the probe.
+    /// An edit at a codec delay that is not the one whole track at normal speed keeps the probe.
+    /// A shortened edit changes the demuxer's report; rate and entry count are shape policy.
     #[test]
     fn an_edit_that_is_not_the_whole_track_keeps_the_probe() {
         // 0.9 s of the 1 s track: a trim the tables do not show.
@@ -706,15 +674,9 @@ mod tests {
         }
     }
 
-    /// The repository's H.264 fixture starts its edit list at a codec delay,
-    /// but its media header runs one frame past its sample table (18432
-    /// ticks against 8 frames of 2048), a shape ffmpeg's muxer writes for
-    /// some B-frame clips. The demuxer then reports the shorter of the two,
-    /// which this module does not compute, so the file keeps the probe. The
-    /// fixture's edit is as long as its samples, so the duration clause
-    /// declines it too; a copy whose edit is as long as the header, as a
-    /// B-frame clip cut with `-t` inside a group of B-frames has it, is
-    /// declined by the header check alone.
+    /// A media header running past the sample table (18432 ticks against 8 frames of 2048, as
+    /// ffmpeg's muxer writes for some B-frame clips) keeps the probe: the demuxer reports the
+    /// shorter of the two, which this module does not compute.
     #[test]
     fn a_media_header_past_the_samples_keeps_the_probe() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -733,11 +695,9 @@ mod tests {
         assert_eq!(read(written(&bytes).path()).expect("readable"), None);
     }
 
-    /// Two edit lists in one track, in one `edts` or in two: the demuxer
-    /// reads the last that has entries, so the first is no account of the
-    /// track. Here the first is the whole track and the last only half of
-    /// it, the half the demuxer would report; the file keeps the probe
-    /// process.
+    /// Two edit lists in one track, in one `edts` or two, keep the probe: the demuxer reads the
+    /// last that has entries, so the first is no account of the track (here the first is the whole
+    /// track and the last half of it).
     #[test]
     fn a_track_with_two_edit_lists_keeps_the_probe() {
         let whole = boxed(*b"elst", &edit_starting_at(1000, 512));
@@ -766,12 +726,8 @@ mod tests {
         }
     }
 
-    /// A time scale the demuxer does not read as written keeps the probe
-    /// process: it holds a time scale in a signed 32-bit integer and puts 1
-    /// in place of one that is not positive. Against a zero movie time scale
-    /// a zero-length edit would pass for the whole track, and a media time
-    /// scale past `i32::MAX` would be read as written here and as 1 by the
-    /// probe.
+    /// A time scale the demuxer does not read as written keeps the probe: it puts 1 in place of
+    /// one that is zero or past `i32::MAX`, which this module would read as written.
     #[test]
     fn a_time_scale_the_demuxer_replaces_keeps_the_probe() {
         let cases = [

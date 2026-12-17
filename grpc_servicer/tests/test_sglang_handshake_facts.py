@@ -519,3 +519,16 @@ def test_handshake_sglang_managed_defaults_none_and_survives_epd_advertise(monke
     decoded = msgspec.msgpack.decode(wire.encode(advertised))
     assert decoded["sglang_managed"] == advertised.sglang_managed
     assert decoded["data_parallel_size"] == 4
+
+
+def test_scheduler_kv_events_config_reads_resolved_view_when_raw_is_none(monkeypatch):
+    """Sealed ServerArgs keep raw kv_events_config None; handshake reads the resolved view."""
+    monkeypatch.setenv("SGLANG_HOST_IP", "10.116.218.82")
+    declared = '{"publisher":"zmq","endpoint":"tcp://*:24557"}'
+    sched = _scheduler(dp_size=1, kv_events_config=None)
+    sched.server_args.resolved = SimpleNamespace(dp_size=1, kv_events_config=declared)
+    monkeypatch.setattr(wire, "resolved_server_args", lambda args: getattr(args, "resolved", args))
+    cfg = wire.scheduler_kv_events_config(sched, "tcp://10.116.218.18:20029")
+    assert cfg is not None
+    assert cfg["publisher"] == "zmq"
+    assert cfg["endpoint"] == "tcp://10.116.218.82:24557"

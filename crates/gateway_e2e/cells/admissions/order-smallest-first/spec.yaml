@@ -1,0 +1,38 @@
+# One worker may carry one request. One queue orders waiting tickets from
+# smallest prompt up. Each held request names its own profile in x-cell-request
+# so smg_worker_selection_total shows which request took each turn.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+  headers: [x-cell-request]
+profiles:
+  shared:
+    pick: round-robin
+  large:
+    pick: round-robin
+  small:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+          starvation_threshold_ms: 50000
+          order: smallest-first
+bindings:
+  - match: { model: "*", header: { name: x-cell-request, values: [large] } }
+    profile: large
+    admission: gate
+  - match: { model: "*", header: { name: x-cell-request, values: [small] } }
+    profile: small
+    admission: gate
+  - match: { model: "*" }
+    profile: shared
+    admission: gate
