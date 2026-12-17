@@ -171,6 +171,9 @@ fn a_send_is_counted_under_whatever_label_its_route_takes() {
         ("/v1/responses/abc", true),
         ("/no/such/route", true),
         ("/workers", false),
+        ("/workers/{worker_id}", false),
+        ("/workers/abc", false),
+        ("/workers/abc/extra", true),
         ("/readiness?x=1", false),
     ];
     for (path, expected) in cases {
@@ -178,6 +181,11 @@ fn a_send_is_counted_under_whatever_label_its_route_takes() {
     }
     let page = [
         sample(ANSWERED, &[("path", CHAT), ("status_code", "200")], 1.0),
+        sample(
+            ANSWERED,
+            &[("path", "/workers/{worker_id}"), ("status_code", "202")],
+            1.0,
+        ),
         sample(
             ANSWERED,
             &[

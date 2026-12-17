@@ -4,11 +4,11 @@ workers:
   - name: a
 
 script:
-  # Eight waiting requests put a at the default overload threshold, so
+  # Eight waiting requests put a at the spec's load limit, so
   # every worker is overloaded.
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, waiting: 8 }
   - send: { as: chats, count: 4 }
 
 expect:

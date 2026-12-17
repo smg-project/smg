@@ -138,6 +138,7 @@ fn the_settings_override_pins_an_encode_requests_pair_and_no_item() {
             decode_policy: None,
         },
         policy: PolicySettings::RoundRobin,
+        worker_overload_protection: false, // no load reports here
         ..RoutingSettings::default()
     };
     settings.routing_key_override.enabled = true;
@@ -191,6 +192,7 @@ fn the_settings_override_pins_a_pair_under_the_plan_of_three_sides() {
     let mut settings = RoutingSettings {
         policy: PolicySettings::RoundRobin,
         enable_igw: true,
+        worker_overload_protection: false, // no load reports here
         ..RoutingSettings::default()
     };
     settings.routing_key_override.enabled = true;

@@ -37,9 +37,9 @@ const HELD: &str = "smg_policy_admission_held";
 const ANSWERED: &str = "smg_http_responses_total";
 /// The route of a send that names none.
 const CHAT: &str = "/v1/chat/completions";
-/// The gateway's routes the harness reads itself, whose answers are not the
-/// script's.
-const HARNESS_ROUTES: [&str; 2] = ["/workers", "/readiness"];
+/// The gateway's routes the harness reads or writes itself, whose answers are
+/// not the script's.
+const HARNESS_ROUTES: [&str; 3] = ["/workers", "/workers/{worker_id}", "/readiness"];
 /// How long the gateway may take to come to rest once the script has ended:
 /// a request the script cut ends at the gateway a moment after the cut, and
 /// is answered and let go of only then.
@@ -290,7 +290,8 @@ async fn settle_with<T, F: Future<Output = Result<T>>>(
 async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<AtRest> {
     let mut booked = Vec::new();
     for worker in &bed.workers {
-        if placed(seen, &worker.name, bed.received(client, worker).await?) {
+        // The gateway retires a removed worker's series on removal.
+        if worker.is_listed() && placed(seen, &worker.name, bed.received(client, worker).await?) {
             booked.push(Series {
                 gauge: BOOKED,
                 label: "worker",
@@ -409,11 +410,14 @@ pub fn metrics_add_up(sent: u64, page: &[Sample]) -> Option<String> {
 }
 
 /// Whether the rule counts a request on `path`: the gateway labels it by
-/// the route it matched, or `other`, and the harness's own reads are left
+/// the route it matched, or `other`, and the harness's own calls are left
 /// out.
 fn counted(path: &str) -> bool {
     let route = path.split_once('?').map_or(path, |(route, _)| route);
-    !HARNESS_ROUTES.contains(&route)
+    let worker_id = route
+        .strip_prefix("/workers/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
+    !HARNESS_ROUTES.contains(&route) && !worker_id
 }
 
 /// The script's requests to each gateway that the rule counts: a send that
