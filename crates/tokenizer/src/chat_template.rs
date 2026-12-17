@@ -4437,7 +4437,8 @@ fn render_values_sized(
         kwargs: params.template_kwargs.map(Value::from_serialize),
     });
 
-    // Size from the last render, or from the input when it exceeds `RENDERED_LENGTH_CAP`.
+    // The larger of the last render's length and the input's text bytes, plus `LARGE_INPUT_SLACK`
+    // once the input passes `RENDERED_LENGTH_CAP` (capped at `RENDERED_INPUT_CAP`).
     let hint = rendered_buffer_hint(output_len.hint(), input_bytes);
     // Mirrors minijinja 2.24.0's private `Template::_eval` via `unstable_machinery` so output
     // writes straight into `rendered`; re-diff against `Template::_eval` when the pin moves.
