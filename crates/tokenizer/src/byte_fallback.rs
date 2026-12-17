@@ -2405,6 +2405,60 @@ pub(crate) mod tests {
         }
     }
 
+    fn parse_wordlevel_duplicate_byte_id(byte_spelling: &str, want_id1: &str) -> HfTokenizer {
+        assert!(
+            byte_token(byte_spelling).is_some(),
+            "test fixture spelling {byte_spelling:?} must parse as a byte token"
+        );
+        let raw = format!(
+            r#"{{
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": [],
+                "normalizer": null,
+                "pre_tokenizer": null,
+                "post_processor": null,
+                "decoder": {{
+                    "type": "Sequence",
+                    "decoders": [
+                        {{"type": "Replace", "pattern": {{"String": "\u2581"}}, "content": " "}},
+                        {{"type": "ByteFallback"}},
+                        {{"type": "Fuse"}},
+                        {{"type": "Strip", "content": " ", "start": 1, "stop": 0}}
+                    ]
+                }},
+                "model": {{
+                    "type": "WordLevel",
+                    "vocab": {{
+                        "<unk>": 0,
+                        "{byte_spelling}": 1,
+                        "x": 1,
+                        "\u2581world": 2
+                    }},
+                    "unk_token": "<unk>"
+                }}
+            }}"#
+        );
+        // `WordLevel` deserializes `vocab` into a randomly seeded `AHashMap`
+        // before building its reverse table, so which colliding string wins
+        // `id_to_token(1)` varies across parses; retry with a hard bound until
+        // the requested reverse-lookup order is constructed.
+        const MAX_ATTEMPTS: usize = 256;
+        for _ in 0..MAX_ATTEMPTS {
+            let hf: HfTokenizer = raw.parse().expect("wordlevel tokenizer");
+            if hf.id_to_token(1).as_deref() == Some(want_id1) {
+                assert_eq!(hf.token_to_id(byte_spelling), Some(1));
+                assert_eq!(hf.token_to_id("x"), Some(1));
+                return hf;
+            }
+        }
+        panic!(
+            "WordLevel reverse lookup did not select {want_id1:?} for id 1 \
+             (byte alias {byte_spelling:?}) within {MAX_ATTEMPTS} parses"
+        );
+    }
+
     #[test]
     fn wordlevel_duplicate_byte_id_declines_direct_stream_and_matches_window() {
         use crate::{
@@ -2412,65 +2466,143 @@ pub(crate) mod tests {
             token_text::tests::ForwardingTokenizer, traits::Tokenizer as TokenizerTrait,
         };
 
-        // WordLevel mapping both "<0x41>" and "x" to id 1 while "x" wins reverse
-        // lookup: `byte_fallback_values[1]` classifies id 1 as a byte while
-        // `PieceTable` sees plain "x". Under `Strip(" ", 1, 0)` with seed `[1]`
-        // and next piece `"\u{2581}world"`, the window path discards id 1 as a
-        // completed seed byte run and strips the leading space ("world").
-        let raw = r#"{
-            "version": "1.0",
-            "truncation": null,
-            "padding": null,
-            "added_tokens": [],
-            "normalizer": null,
-            "pre_tokenizer": null,
-            "post_processor": null,
-            "decoder": {
-                "type": "Sequence",
-                "decoders": [
-                    {"type": "Replace", "pattern": {"String": "\u2581"}, "content": " "},
-                    {"type": "ByteFallback"},
-                    {"type": "Fuse"},
-                    {"type": "Strip", "content": " ", "start": 1, "stop": 0}
-                ]
-            },
-            "model": {
-                "type": "WordLevel",
-                "vocab": {
-                    "<unk>": 0,
-                    "<0x41>": 1,
-                    "x": 1,
-                    "\u2581world": 2
-                },
-                "unk_token": "<unk>"
-            }
-        }"#;
-        let hf: HfTokenizer = raw.parse().expect("wordlevel tokenizer");
-        assert_eq!(hf.id_to_token(1).as_deref(), Some("x"));
-        assert_eq!(hf.token_to_id("<0x41>"), Some(1));
-        let tok = HuggingFaceTokenizer::from_tokenizer(hf);
-        let table = tok.byte_fallback_pieces().expect("piece table");
-        assert!(!table.has_empty_piece);
-        assert!(!table.has_special_byte);
-        assert!(table.has_byte_alias);
-        assert!(!table.supports_direct_stream());
+        // WordLevel mapping both a byte spelling and "x" to id 1 while "x" wins
+        // reverse lookup: `byte_fallback_values[1]` classifies id 1 as a byte
+        // while `PieceTable` sees plain "x". Exercise every character class the
+        // `has_byte_alias` scan walks (decimal digits, upper-case hex,
+        // lower-case hex, and leading `+` sign in both valid places).
+        for (byte_spelling, ascii_strip_world) in [
+            ("<0x4A>", true),
+            ("<0x4a>", true),
+            ("<0x+4>", true),
+            ("<0xAB>", false),
+            ("<0xab>", false),
+        ] {
+            let hf = parse_wordlevel_duplicate_byte_id(byte_spelling, "x");
+            let tok = HuggingFaceTokenizer::from_tokenizer(hf);
+            let table = tok.byte_fallback_pieces().expect("piece table");
+            assert!(!table.has_empty_piece, "{byte_spelling}");
+            assert!(!table.has_special_byte, "{byte_spelling}");
+            assert!(table.has_byte_alias, "{byte_spelling}");
+            assert!(!table.supports_direct_stream(), "{byte_spelling}");
 
-        let direct: Arc<dyn TokenizerTrait> = Arc::new(tok);
-        let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
-        for skip in [false, true] {
-            let mut sd = Seq::with_tokens_and_options(Arc::clone(&direct), vec![1], skip);
-            let mut sw = Seq::with_tokens_and_options(Arc::clone(&window), vec![1], skip);
-            assert!(!sd.has_direct_stream());
-            assert_eq!(sd.append_token(2).unwrap(), "world");
-            assert_eq!(sw.append_token(2).unwrap(), "world");
-            assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+            let direct: Arc<dyn TokenizerTrait> = Arc::new(tok);
+            let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+            for skip in [false, true] {
+                let mut sd = Seq::with_tokens_and_options(Arc::clone(&direct), vec![1], skip);
+                let mut sw = Seq::with_tokens_and_options(Arc::clone(&window), vec![1], skip);
+                assert!(!sd.has_direct_stream(), "{byte_spelling}");
+                let d_next = sd.append_token(2).unwrap();
+                let w_next = sw.append_token(2).unwrap();
+                assert_eq!(d_next, w_next, "{byte_spelling}");
+                if ascii_strip_world {
+                    assert_eq!(d_next, "world", "{byte_spelling}");
+                }
+                assert_eq!(
+                    sd.finish().unwrap(),
+                    sw.finish().unwrap(),
+                    "{byte_spelling}"
+                );
 
-            let mut su = Seq::new_with_options(Arc::clone(&direct), skip);
-            let mut wu = Seq::new_with_options(Arc::clone(&window), skip);
-            for id in [1u32, 2] {
-                assert_eq!(su.append_token(id).unwrap(), wu.append_token(id).unwrap());
+                let mut su = Seq::new_with_options(Arc::clone(&direct), skip);
+                let mut wu = Seq::new_with_options(Arc::clone(&window), skip);
+                assert!(!su.has_direct_stream(), "{byte_spelling}");
+                for id in [1u32, 2] {
+                    assert_eq!(
+                        su.append_token(id).unwrap(),
+                        wu.append_token(id).unwrap(),
+                        "{byte_spelling}"
+                    );
+                }
+                assert_eq!(
+                    su.finish().unwrap(),
+                    wu.finish().unwrap(),
+                    "{byte_spelling}"
+                );
             }
-            assert_eq!(su.finish().unwrap(), wu.finish().unwrap());
+        }
+    }
+
+    #[test]
+    fn wordlevel_duplicate_byte_id_when_byte_wins_reverse_lookup_uses_direct_stream() {
+        use crate::{
+            huggingface::HuggingFaceTokenizer, sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer, traits::Tokenizer as TokenizerTrait,
+        };
+
+        // Opposite reverse-lookup order: the byte spelling itself wins
+        // `id_to_token(1)`, so both `PieceTable` (`BYTE`) and
+        // `byte_fallback_values` agree that id 1 is a byte. `has_byte_alias`
+        // stays false, `supports_direct_stream()` holds, unseeded and
+        // plain-tail-seeded streams take the direct stream, and every stream
+        // matches `window_only`.
+        for byte_spelling in ["<0x4A>", "<0x4a>", "<0x+4>", "<0xAB>", "<0xab>"] {
+            let hf = parse_wordlevel_duplicate_byte_id(byte_spelling, byte_spelling);
+            let tok = HuggingFaceTokenizer::from_tokenizer(hf);
+            let table = tok.byte_fallback_pieces().expect("piece table");
+            assert!(!table.has_empty_piece, "{byte_spelling}");
+            assert!(!table.has_special_byte, "{byte_spelling}");
+            assert!(!table.has_byte_alias, "{byte_spelling}");
+            assert!(table.supports_direct_stream(), "{byte_spelling}");
+
+            let direct: Arc<dyn TokenizerTrait> = Arc::new(tok);
+            let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+            for skip in [false, true] {
+                for ids in [vec![1u32, 2], vec![2, 1, 2]] {
+                    let mut su = Seq::new_with_options(Arc::clone(&direct), skip);
+                    let mut wu = Seq::new_with_options(Arc::clone(&window), skip);
+                    assert!(su.has_direct_stream(), "{byte_spelling}");
+                    for &id in &ids {
+                        assert_eq!(
+                            su.append_token(id).unwrap(),
+                            wu.append_token(id).unwrap(),
+                            "{byte_spelling}"
+                        );
+                        assert_eq!(su.prefix_mismatches(), wu.prefix_mismatches());
+                    }
+                    assert_eq!(
+                        su.finish().unwrap(),
+                        wu.finish().unwrap(),
+                        "{byte_spelling}"
+                    );
+                    assert_eq!(su.prefix_mismatches(), wu.prefix_mismatches());
+                }
+
+                // Plain-tail seed enters the direct stream, then transitions to
+                // `BfWindow` on the byte id and matches `window_only`.
+                let mut sp = Seq::with_tokens_and_options(Arc::clone(&direct), vec![2], skip);
+                let mut wp = Seq::with_tokens_and_options(Arc::clone(&window), vec![2], skip);
+                assert!(sp.has_direct_stream(), "{byte_spelling}");
+                for id in [1u32, 2] {
+                    assert_eq!(
+                        sp.append_token(id).unwrap(),
+                        wp.append_token(id).unwrap(),
+                        "{byte_spelling}"
+                    );
+                    assert_eq!(sp.prefix_mismatches(), wp.prefix_mismatches());
+                }
+                assert_eq!(
+                    sp.finish().unwrap(),
+                    wp.finish().unwrap(),
+                    "{byte_spelling}"
+                );
+
+                // Byte-tail seed stays on the base window road (`seeded_plain_tail`
+                // returns `None` for `BYTE`) and matches `window_only`.
+                let mut sb = Seq::with_tokens_and_options(Arc::clone(&direct), vec![1], skip);
+                let mut wb = Seq::with_tokens_and_options(Arc::clone(&window), vec![1], skip);
+                assert!(!sb.has_direct_stream(), "{byte_spelling}");
+                assert_eq!(
+                    sb.append_token(2).unwrap(),
+                    wb.append_token(2).unwrap(),
+                    "{byte_spelling}"
+                );
+                assert_eq!(
+                    sb.finish().unwrap(),
+                    wb.finish().unwrap(),
+                    "{byte_spelling}"
+                );
+            }
         }
     }
 }
