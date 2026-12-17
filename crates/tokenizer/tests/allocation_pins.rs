@@ -1283,3 +1283,73 @@ fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
         );
     }
 }
+
+/// On a warm thread, DeepSeek V3.2 allocates one prompt string (plus one for `marks::strip`),
+/// and DeepSeek V4.1 allocates no prompt-buffer growths across a 20-turn chat.
+#[test]
+fn deepseek_prompt_render_reuses_per_thread_scratch() {
+    use llm_tokenizer::encoders::{deepseek_v32, deepseek_v41};
+    use serde_json::json;
+
+    let mut turns20 = vec![json!({ "role": "system", "content": "s".repeat(300) })];
+    for i in 0..19 {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        turns20.push(json!({ "role": role, "content": "m".repeat(300) }));
+    }
+
+    let turns_v32 = turns20.clone();
+    std::thread::spawn(move || {
+        let p32 = deepseek_v32::EncodeParams::default();
+        let (first, fresh_calls) = allocations_during(|| {
+            deepseek_v32::encode_messages(&turns_v32, deepseek_v32::ThinkingMode::Chat, &p32)
+                .expect("v32 fresh render")
+        });
+        let (second, warm_calls) = allocations_during(|| {
+            deepseek_v32::encode_messages(&turns_v32, deepseek_v32::ThinkingMode::Chat, &p32)
+                .expect("v32 warm render")
+        });
+        assert_eq!(first, second);
+        // Warm V3.2 render: 1 allocation for the exact prompt + 11 inside `marks::strip` (6.6 KB).
+        // A 1-turn prompt of the same byte length makes the exact same call count (0 per-turn).
+        let same_len_one_turn = vec![json!({ "role": "user", "content": "m".repeat(6000) })];
+        let (_, one_turn_warm) = allocations_during(|| {
+            deepseek_v32::encode_messages(
+                &same_len_one_turn,
+                deepseek_v32::ThinkingMode::Chat,
+                &p32,
+            )
+            .expect("v32 one-turn render")
+        });
+        assert_eq!(warm_calls, 12, "warm 20-turn V3.2 made {warm_calls} allocs");
+        assert_eq!(
+            warm_calls, one_turn_warm,
+            "20-turn ({warm_calls}) vs 1-turn ({one_turn_warm}) must add 0 per-turn allocs"
+        );
+        assert_eq!(
+            fresh_calls, 19,
+            "fresh 20-turn V3.2 made {fresh_calls} allocs"
+        );
+    })
+    .join()
+    .expect("v32 pin thread");
+
+    std::thread::spawn(move || {
+        let p41 = deepseek_v41::EncodeParams::default();
+        let (first, fresh_calls) = allocations_during(|| {
+            deepseek_v41::encode_messages(&turns20, deepseek_v41::ThinkingMode::Chat, &p41)
+                .expect("v41 fresh render")
+        });
+        let (second, warm_calls) = allocations_during(|| {
+            deepseek_v41::encode_messages(&turns20, deepseek_v41::ThinkingMode::Chat, &p41)
+                .expect("v41 warm render")
+        });
+        assert_eq!(first, second);
+        // Warm V4.1 render skips all 7 prompt-buffer growths seen on the fresh render.
+        assert!(
+            warm_calls + 7 <= fresh_calls,
+            "warm V4.1 ({warm_calls}) did not save >= 7 scratch growths vs fresh ({fresh_calls})"
+        );
+    })
+    .join()
+    .expect("v41 pin thread");
+}
