@@ -1,8 +1,13 @@
-# The least-loaded worker under the overload thresholds, with a sessions
-# rule over it.
+# The least-loaded worker under the load limit of 8 waiting requests, with
+# a sessions rule over it.
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   default:
     filter: [healthy, not-overloaded]
@@ -15,3 +20,4 @@ bindings:
   - match: { model: "*" }
     profile: default
     sessions: sticky
+    admission: worker_load

@@ -10,6 +10,13 @@ profiles:
           rel_threshold: 2.0
           adjust_interval_s: 30
     pick: best
+admissions:
+  worker_load_single:
+    load_limits:
+      single:
+        - { limit: 8.0, metrics: [{ name: load.queued }], reopen_at_percent: 100.0 }
+        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }], reopen_at_percent: 100.0 }
 bindings:
   - match: { model: "*" }
     profile: bucket
+    admission: worker_load_single

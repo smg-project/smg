@@ -36,7 +36,8 @@ use tokio::net::{TcpListener, TcpSocket};
 use crate::{
     common_proto::KvEventBatch,
     connection::engine::{
-        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadSource, ZmqLink,
+        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, LoadSource,
+        ZmqLink,
     },
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
@@ -485,9 +486,7 @@ impl EngineConnection for NoEngine {
         no_stream()
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         no_stream()
     }
 }
@@ -547,9 +546,7 @@ impl EngineConnection for RefusedEngine {
         NoEngine.subscribe_kv_events(start_seq).await
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         NoEngine.subscribe_load_records().await
     }
 }
@@ -768,9 +765,7 @@ impl EngineConnection for ScriptedAnswers {
         not_scripted()
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         not_scripted()
     }
 }

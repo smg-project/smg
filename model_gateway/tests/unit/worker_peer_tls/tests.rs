@@ -24,7 +24,7 @@ use openai_protocol::{
 };
 use smg_grpc_client::common_proto::KvEventBatch;
 use smg_worker::{
-    connection::engine::{AdminAnswer, EngineConnection, HealthAnswer},
+    connection::engine::{AdminAnswer, EngineConnection, HealthAnswer, LoadRecordStream},
     identity::basic::{ConnectionMode, Worker, WorkerType},
     registry::WorkerId,
     test_support::{no_health_check, NoEngine},
@@ -261,9 +261,7 @@ impl EngineConnection for Engine {
         NoEngine.subscribe_kv_events(start_seq).await
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         NoEngine.subscribe_load_records().await
     }
 }

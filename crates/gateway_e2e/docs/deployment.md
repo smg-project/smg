@@ -15,8 +15,9 @@ Its gateways follow that controller and place no request by themselves while it 
 
 The bed is up once the controller answers ready and each gateway lists every worker as healthy.
 The cell's first request may go out at once: no step waits for a load report.
+A `send` names its gateway with `via` (unwritten, the first), and a `metric` names a gateway, the leader or `each` gateway with `of`.
 
 ## What is not supported yet
 
 A second replica, `controller.copies` and `controller.dial` are refused by name.
-A held `send` and `until.report_read` are refused under `controller`: the controller, not the gateway, holds requests and reads the load.
+A held `send`, `until.report_read` and `spec` are refused under `controller`: the controller, not the gateway, holds requests, reads the load and watches the spec file.

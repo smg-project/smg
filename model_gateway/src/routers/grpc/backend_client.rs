@@ -45,7 +45,7 @@ use smg_peer_tls::Refusal;
 use smg_worker::{
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
-        HealthAnswer, LoadSource, ZmqLink,
+        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
     },
     identity::{
         basic::{RuntimeType, Worker},
@@ -471,7 +471,10 @@ impl EngineConnection for BackendClient {
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
         match self {
             Self::Grpc(client) => client.get_loads().await,
-            Self::Zmq(client) => Ok(client.get_loads_by_rank()),
+            Self::Zmq(client) => {
+                super::zmq_loads::ensure_alive(client)?;
+                Ok(client.get_loads_by_rank())
+            }
         }
     }
 
@@ -546,16 +549,21 @@ impl EngineConnection for BackendClient {
         }
     }
 
-    /// The worker's load records alone, no events; `Unimplemented` over ZMQ
-    /// (the engine pushes its scheduler stats on that wire already).
-    async fn subscribe_load_records(
+    /// Load records over gRPC or from the native output cache.
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        self.subscribe_load_records_for(None).await
+    }
+
+    async fn subscribe_load_records_for(
         &self,
-    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        dp_rank: Option<usize>,
+    ) -> Result<LoadRecordStream, tonic::Status> {
         match self {
-            Self::Grpc(client) => client.subscribe_load_records().await,
-            Self::Zmq(_) => Err(tonic::Status::unimplemented(
-                "SubscribeKvEvents not supported over ZMQ",
-            )),
+            Self::Grpc(client) => client
+                .subscribe_load_records()
+                .await
+                .map(|stream| Box::pin(stream) as LoadRecordStream),
+            Self::Zmq(client) => super::zmq_loads::records(client, dp_rank),
         }
     }
 }
@@ -1109,9 +1117,9 @@ async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked 
     }
 }
 
-// Every call of the worker runtime goes to the front, the two provided
-// ones too: a front's own answer always stands. The two health calls first
-// dial a back that stands refused (`Fronted::back_passes`).
+// Forward the worker runtime's calls to the host, including provided methods.
+// The two health calls first dial a back that stands refused
+// (`Fronted::back_passes`).
 #[async_trait]
 impl EngineConnection for Fronted {
     fn carries_admin_calls(&self) -> bool {
@@ -1189,10 +1197,15 @@ impl EngineConnection for Fronted {
         self.front.subscribe_kv_events(start_seq).await
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         self.front.subscribe_load_records().await
+    }
+
+    async fn subscribe_load_records_for(
+        &self,
+        dp_rank: Option<usize>,
+    ) -> Result<LoadRecordStream, tonic::Status> {
+        self.front.subscribe_load_records_for(dp_rank).await
     }
 }
 
@@ -2466,16 +2479,22 @@ mod tests {
             NoEngine.subscribe_kv_events(start_seq).await
         }
 
-        async fn subscribe_load_records(
-            &self,
-        ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
             self.tell("subscribe_load_records");
+            NoEngine.subscribe_load_records().await
+        }
+
+        async fn subscribe_load_records_for(
+            &self,
+            dp_rank: Option<usize>,
+        ) -> Result<LoadRecordStream, tonic::Status> {
+            assert_eq!(dp_rank, Some(1));
+            self.tell("subscribe_load_records_for");
             NoEngine.subscribe_load_records().await
         }
     }
 
-    /// Each of the worker runtime's fifteen calls on a front reaches the
-    /// host's connection, the provided ones as themselves. A call the
+    /// Each call on a front reaches the host's connection. A call the
     /// trait gains later with a default body is not forwarded until the
     /// front forwards it: this case is its guard.
     #[tokio::test]
@@ -2501,6 +2520,7 @@ mod tests {
         fronted.kv_engine_id().await.ok();
         fronted.subscribe_kv_events(0).await.ok();
         fronted.subscribe_load_records().await.ok();
+        fronted.subscribe_load_records_for(Some(1)).await.ok();
         assert_eq!(
             *told.0.lock().expect("the record"),
             [
@@ -2519,6 +2539,7 @@ mod tests {
                 "kv_engine_id",
                 "subscribe_kv_events",
                 "subscribe_load_records",
+                "subscribe_load_records_for",
             ]
         );
     }
@@ -2625,13 +2646,11 @@ mod tests {
         let this_file = package.join("src/routers/grpc/backend_client.rs");
         let mut sources = Vec::new();
         sources_under(package, &mut sources);
-        for binding in ["golang", "python"] {
-            for folder in ["src", "tests"] {
-                sources_under(
-                    &package.join("../bindings").join(binding).join(folder),
-                    &mut sources,
-                );
-            }
+        for folder in ["src", "tests"] {
+            sources_under(
+                &package.join("../bindings/python").join(folder),
+                &mut sources,
+            );
         }
         assert!(
             sources.contains(&this_file),
@@ -2642,8 +2661,6 @@ mod tests {
             "integration/tests/api_tests.rs",
             "benches/access_log.rs",
             "test_harness/src/lib.rs",
-            "../bindings/golang/src/lib.rs",
-            "../bindings/golang/tests/unit/tests.rs",
             "../bindings/python/src/lib.rs",
         ] {
             assert!(

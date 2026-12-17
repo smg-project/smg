@@ -9,14 +9,12 @@ use crate::codec::OpaqueValue;
 
 const MIB: f64 = 1024.0 * 1024.0;
 
-/// What a connector recorded since its last report, keyed as the connector
-/// keys it: the sample lists its frontend reduces (`transfer_duration` in
-/// seconds, `bytes_transferred`, `num_descriptors`, one entry per
-/// `num_failed_*` and `num_kv_expired_reqs` event), or, for an engine that
-/// stacks connectors, each named connector's own series (sent as the series
-/// map, or as the stats dataclass whose one `data` entry holds it). A key the
-/// reduction does not read rides along untouched, so a connector that records
-/// more loses nothing on this side.
+/// What a connector recorded since its last report, keyed as the connector keys it: sample lists
+/// the engine's frontend reduces (`transfer_duration` in seconds, `bytes_transferred`,
+/// `num_descriptors`, one entry per `num_failed_*` and `num_kv_expired_reqs` event) or, for an
+/// engine that stacks connectors, each named connector's own series (sent as the series map, or
+/// as the stats dataclass whose one `data` entry holds it). A key the summary does not read is
+/// kept as is.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KvTransferStats {
     series: BTreeMap<String, KvTransferSeries>,
@@ -59,9 +57,8 @@ impl KvTransferStats {
         Self { series }
     }
 
-    /// The stats in the engine's wire shape (the inverse of
-    /// [`Self::from_wire`]): what a mock engine puts under
-    /// `kv_connector_stats`.
+    /// The inverse of [`Self::from_wire`]: the stats in the engine's wire shape, as a mock engine
+    /// puts them under `kv_connector_stats`.
     pub fn to_wire(&self) -> OpaqueValue {
         OpaqueValue::Map(
             self.series
@@ -93,8 +90,8 @@ impl KvTransferStats {
         self
     }
 
-    /// Whether no series holds a sample: the engine's own `is_empty`, a report
-    /// of empty lists says nothing.
+    /// Whether no series holds a sample: as the engine's own `is_empty`, a report of empty lists
+    /// is empty.
     pub fn is_empty(&self) -> bool {
         self.series.values().all(|series| match series {
             KvTransferSeries::Samples(samples) => samples.is_empty(),
@@ -129,17 +126,13 @@ impl KvTransferStats {
         }
     }
 
-    /// The reduction the engine's frontend logs after `KV Transfer metrics: `,
-    /// in the keys every connector of the engine shares, in their order and
-    /// spelling, so a reader of the engine's own line reads this one. The
-    /// timing and size figures cover the successful transfers (one
-    /// `transfer_duration` sample each); the failure count sums every
-    /// `num_failed_*` series, the way the engine's connectors group their
-    /// transport failures; the expiry count stands apart, as the engine
-    /// keeps it. A stack of connectors is written one per name as
-    /// `name={k=v, ...}`: this side's own rendering (the frontend writes each
-    /// name's reduction as a Python dict), where the single-connector line is
-    /// the frontend's words.
+    /// The reduction the engine's frontend logs after `KV Transfer metrics: `, in the keys every
+    /// connector of the engine shares, in their order and spelling. Timing and size figures cover
+    /// the successful transfers (one `transfer_duration` sample each); the failure count sums every
+    /// `num_failed_*` series, as the engine's connectors group transport failures; the expiry count
+    /// stands apart. A stack of connectors is written one per name as `name={k=v, ...}`: this
+    /// side's own rendering (the frontend writes each name's reduction as a Python dict). A single
+    /// connector's line is in the frontend's words.
     pub fn summary(&self) -> String {
         let stacked: Vec<String> = self
             .series
@@ -272,9 +265,8 @@ mod tests {
         OpaqueValue::Array(values.iter().copied().map(OpaqueValue::from).collect())
     }
 
-    /// A connector's report: lists of floats and of integers, a lone number
-    /// as one sample, a value that is no sample dropped, a stacked
-    /// connector's map kept under its name.
+    /// Lists of floats and integers, a lone number (one sample) and a stacked connector's map are
+    /// kept; a value that is no sample is dropped.
     #[test]
     fn the_wire_map_becomes_series_as_the_connector_keyed_them() {
         let wire = map(vec![
@@ -318,9 +310,8 @@ mod tests {
         );
     }
 
-    /// An engine that sends each stacked connector's stats dataclass (its one
-    /// `data` entry holding the series) reads as the one that sends the
-    /// series map itself.
+    /// A stack sent as stats dataclasses (one `data` entry each) reads as one sent as series
+    /// maps.
     #[test]
     fn a_stack_sent_as_dataclasses_reads_as_the_series_maps() {
         let series = map(vec![("transfer_duration", numbers(&[0.5]))]);
@@ -387,9 +378,8 @@ mod tests {
         );
     }
 
-    /// Two transfers of 0.1 s and 0.3 s moving 1 MiB and 3 MiB over 2 and 4
-    /// descriptors, one failed transfer and two failed handshakes: the
-    /// engine's line, figure for figure.
+    /// Transfers of 0.1 s / 1 MiB / 2 descriptors and 0.3 s / 3 MiB / 4, one failed transfer and
+    /// two failed handshakes: the engine's line, figure for figure.
     #[test]
     fn the_summary_spells_the_engines_line() {
         let stats = KvTransferStats::default()

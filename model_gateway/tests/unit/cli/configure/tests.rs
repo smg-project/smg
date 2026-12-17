@@ -16,7 +16,11 @@ use super::{
     super::{url_port::CommandLine, Cli, CliArgs},
     PolicySpecPrint,
 };
-use crate::config::{validation::ConfigValidator, RouterConfig, RoutingMode};
+use crate::config::{
+    test_support::{with_flag_limits, with_limits},
+    validation::ConfigValidator,
+    RouterConfig, RoutingMode,
+};
 
 /// The urls of a side that the binary reads ahead of clap, each with its
 /// bootstrap port.
@@ -451,6 +455,9 @@ fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
     let (_, expected) = fenced(item, "## Expected spec");
     let expected: PolicySpec =
         serde_yaml::from_str(expected).map_err(|err| format!("the expected document: {err}"))?;
+    // An item's expected spec states no load limit: the command line's
+    // overload flags write those of `with_limits`.
+    let expected = with_limits(expected, &config);
     if document != expected {
         let another = OTHERS
             .iter()
@@ -528,7 +535,11 @@ fn each_policy_name_on_a_bare_command_line_is_its_preset() {
             let rule = preset.sessions.get_mut("manual");
             rule.expect("the manual preset's session rule").sweep_s = 120;
         }
-        assert_eq!(document(&line, &[]), Ok(Ok(preset)), "{name}");
+        assert_eq!(
+            document(&line, &[]),
+            Ok(Ok(with_flag_limits(preset))),
+            "{name}"
+        );
     }
 }
 
@@ -627,8 +638,6 @@ const HEADINGS: [&str; 2] = ["Routing Policy", "PD Disaggregation"];
 
 const POOLS: &str = "the pools and their addresses are the gateway's";
 const ADMISSION: &str = "the prefill queue and its limits are the gateway's admission";
-const THRESHOLDS: &str = "the gateway builds its worker objects with the two overload thresholds unless the document switches its block off, and no document carries one";
-
 const EPD: &[&str] = &[
     "--epd-disaggregation",
     "--encode",
@@ -658,8 +667,8 @@ const ROUTING_FLAGS: &[Row] = &[
         "it says the default, and is kept so that an old command line still parses",
     ),
     lands("disable-worker-overload-protection", &[], &[]),
-    kept("worker-overload-waiting-requests", &[], &["32"], THRESHOLDS),
-    kept("worker-overload-token-usage", &[], &["0.9"], THRESHOLDS),
+    lands("worker-overload-waiting-requests", &[], &["32"]),
+    lands("worker-overload-token-usage", &[], &["0.9"]),
     lands("worker-overload-shed", &[], &[]),
     lands("overlap-decay", &[], &["0.5"]),
     lands("selection-temperature", &[], &["0.05"]),
@@ -901,7 +910,7 @@ fn the_print_option_answers_with_the_document_a_command_line_means() {
     assert_eq!(answer.refusal(), None);
     assert_eq!(
         read_back(&answer),
-        PolicySpec::preset("cache_aware").expect("a preset")
+        with_flag_limits(PolicySpec::preset("cache_aware").expect("a preset"))
     );
 
     // The uncached credit beside a hash index: its document prints, and

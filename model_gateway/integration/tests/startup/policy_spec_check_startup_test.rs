@@ -12,6 +12,9 @@ use std::{
 use smg_grand_central::document::PolicySpec;
 
 const ROUND_ROBIN_ROW: &str = r#"- "round_robin": filter=["healthy", "not-overloaded", "not-tried"] score=[] pick="round-robin""#;
+const MISSING_LIMIT: &str = "WARNING: Grand Central: bindings[0] requests overload handling for \
+                             single workers but states no load limit. Set load_limits.single in \
+                             an admission attached to the binding\n";
 
 /// A spec with a hold: an admission under `enforce`. A gateway takes it,
 /// but for one whose priority scheduler is on. It caps every tenant at
@@ -137,7 +140,10 @@ fn a_passing_check_lists_stages_by_profile_and_exits_zero() {
     let preset = serde_yaml::to_string(&preset).expect("the preset as YAML");
     // The port is held: a start of this line could not bind it.
     let (_held, port) = held_port().expect("a held port");
-    for (words, row) in [(preset.as_str(), ROUND_ROBIN_ROW), (HOLDING, BEST)] {
+    for (words, row, warnings) in [
+        (preset.as_str(), ROUND_ROBIN_ROW, MISSING_LIMIT),
+        (HOLDING, BEST, ""),
+    ] {
         let file = file_of(words).expect("a spec file");
         let path = file.path().to_str().expect("a UTF-8 path");
         let more = [
@@ -149,7 +155,7 @@ fn a_passing_check_lists_stages_by_profile_and_exits_zero() {
         ];
         let answer = run(&line(path, &more)).expect("the binary runs");
         assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
-        assert_eq!(text(&answer.stderr), "");
+        assert_eq!(text(&answer.stderr), warnings);
         let said = text(&answer.stdout);
         assert_eq!(rows_behind_the_pass(&said, path), [row]);
     }
@@ -264,16 +270,24 @@ fn a_spec_that_leaves_requests_out_passes_with_the_starts_warning_on_stderr() {
         rows_behind_the_pass(&text(&checked.stdout), path),
         [ROUND_ROBIN_ROW]
     );
-    // One row in the shape of the command line's own warnings: no clock,
-    // no level and no source file stand in it.
-    let row = "WARNING: Grand Central: the policy spec in force binds no plan for the requests \
+    let plans = "WARNING: Grand Central: the policy spec in force binds no plan for the requests \
                that need these plans: pd-pair, epd. Each such request is answered 501 \
                no_policy_plan_for_model\n";
-    assert_eq!(text(&checked.stderr), row, "a start logged: {logged}");
-    // A start of the same line logs the same words, and ends at its bind.
+    let warnings = [plans, MISSING_LIMIT];
+    assert_eq!(
+        text(&checked.stderr),
+        warnings.concat(),
+        "a start logged: {logged}"
+    );
     assert_eq!(started.status.code(), Some(1), "{logged}");
-    let words = row.trim_start_matches("WARNING: ").trim_end();
-    assert!(logged.lines().any(|row| row.ends_with(words)), "{logged}");
+    for warning in warnings {
+        let words = warning.trim_start_matches("WARNING: ").trim_end();
+        assert_eq!(
+            logged.lines().filter(|row| row.ends_with(words)).count(),
+            1,
+            "{logged}"
+        );
+    }
 }
 
 /// A start's engine warns of a spec where it takes it: of an estimate read

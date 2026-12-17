@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::health::circuit_breaker::CircuitBreakerConfig;
 use crate::{
     health::overload::OverloadThresholds,
-    worker::{HealthCheckConfig, WorkerType},
+    worker::{HealthCheckConfig, OverloadUpdate, WorkerSpec, WorkerType},
 };
 
 /// Which Failed workers the health checker removes. Mesh-imported workers
@@ -148,8 +148,10 @@ pub struct RegistrationSettings {
     pub circuit_breaker: CircuitBreakerConfig,
     /// Whether a worker uses its circuit breaker unless its spec sets otherwise.
     pub circuit_breaker_enabled: bool,
-    /// Overload thresholds for signals the worker leaves unset.
-    pub overload_defaults: OverloadThresholds,
+    /// Overload thresholds for signals the worker leaves unset. `None`
+    /// where the host's routing policy judges overload: the worker then
+    /// carries no threshold, and its own `overload` block is dropped.
+    pub overload_defaults: Option<OverloadThresholds>,
     /// Health probe settings for a worker before its own overrides.
     pub health: HealthCheckConfig,
     /// Path a worker's HTTP health probe requests.
@@ -183,6 +185,21 @@ impl Default for RoleDpAwareness {
 }
 
 impl RegistrationSettings {
+    /// A rebuild can carry a peer's overrides. Apply the local policy to both builder inputs.
+    pub fn overload_for(&self, spec: &WorkerSpec) -> (OverloadUpdate, OverloadThresholds) {
+        if let Some(defaults) = self.overload_defaults {
+            return (spec.overload, defaults);
+        }
+        #[cfg(feature = "runtime")]
+        if !spec.overload.is_empty() {
+            tracing::warn!(
+                worker_url = %spec.redacted_url(),
+                "ignoring worker overload thresholds under Grand Central. Set load_limits in the policy admission"
+            );
+        }
+        Default::default()
+    }
+
     /// Regular workers always expose routable ranks.
     pub fn dp_aware_for(&self, role: WorkerType) -> bool {
         match role {

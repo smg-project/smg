@@ -28,7 +28,9 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use smg_peer_tls::Refusal;
 use smg_worker::{
-    connection::engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+    connection::engine::{
+        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+    },
     worker::{EngineDial, ProfileOptions, RuntimeType, WorkerLoadResponse},
 };
 use tonic::{Status, Streaming};
@@ -237,8 +239,10 @@ impl EngineConnection for SglangSchedulerClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
-    async fn subscribe_load_records(&self) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_load_records().await
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+        self.subscribe_load_records()
+            .await
+            .map(|stream| Box::pin(stream) as LoadRecordStream)
     }
 }
 
@@ -298,8 +302,10 @@ impl EngineConnection for VllmEngineClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
-    async fn subscribe_load_records(&self) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_load_records().await
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+        self.subscribe_load_records()
+            .await
+            .map(|stream| Box::pin(stream) as LoadRecordStream)
     }
 }
 
@@ -357,8 +363,10 @@ impl EngineConnection for TrtllmServiceClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
-    async fn subscribe_load_records(&self) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_load_records().await
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+        self.subscribe_load_records()
+            .await
+            .map(|stream| Box::pin(stream) as LoadRecordStream)
     }
 }
 
@@ -419,7 +427,7 @@ impl EngineConnection for MlxEngineClient {
         Err(Status::unimplemented(NO_STREAM))
     }
 
-    async fn subscribe_load_records(&self) -> Result<Streaming<KvEventBatch>, Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
         Err(Status::unimplemented(NO_STREAM))
     }
 }
@@ -480,7 +488,9 @@ impl EngineConnection for TokenSpeedSchedulerClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
-    async fn subscribe_load_records(&self) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_load_records().await
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+        self.subscribe_load_records()
+            .await
+            .map(|stream| Box::pin(stream) as LoadRecordStream)
     }
 }

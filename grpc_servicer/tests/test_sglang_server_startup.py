@@ -811,8 +811,16 @@ def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
     launched_with, applied = serve(lambda args: None)
     assert launched_with == applied
     config = json.loads(applied)
-    assert config == {"publisher": "zmq", "endpoint": config["endpoint"]}
+    assert config == {
+        "publisher": "zmq",
+        "endpoint": config["endpoint"],
+        "replay_endpoint": config["replay_endpoint"],
+    }
     assert config["endpoint"].startswith("tcp://*:") and config["endpoint"] != "tcp://*:5557"
+    assert (
+        config["replay_endpoint"].startswith("tcp://*:")
+        and config["replay_endpoint"] != config["endpoint"]
+    )
     assert (
         "KV event publishing enabled: no --kv-events-config was given, so SGLang's ZMQ "
         "publisher is on at a port found free on this host and SubscribeKvEvents relays "
@@ -848,7 +856,7 @@ def test_a_host_with_no_free_publisher_port_is_a_named_exit_on_the_python_path_t
             f"{refusal} after 64 draws; pass --kv-events-config with an endpoint"
         )
 
-    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", no_block)
+    monkeypatch.setattr(rust_lifecycle, "_free_kv_events_endpoint_pair", no_block)
     server_args = _serving_server(monkeypatch, server_mod, [], scheduler_exited=False)
     launched = Mock()
     monkeypatch.setattr(server_mod, "_launch_scheduler_with_request_manager", launched)

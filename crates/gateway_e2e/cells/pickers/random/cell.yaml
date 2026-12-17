@@ -11,7 +11,7 @@ workers:
     args: [--gen-ms, "60000"]
 
 script:
-  # `c` states a long queue, under the thresholds. `a` and `b` state they
+  # `c` states a long queue, under the load limit. `a` and `b` state they
   # are overloaded, so the 120 requests held open go to `c`.
   - state_load: { worker: c, load: { num_waiting_reqs: 5, num_waiting_uncached_tokens: 2000000 } }
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }

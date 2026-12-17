@@ -1238,13 +1238,12 @@ impl AppContextBuilder {
             None => monitor,
         });
         policy_registry.set_load_receiver(Some(monitor.subscribe()));
-        // The overload shed advertises the poll interval as Retry-After — the
-        // veto cannot clear between polls.
+        // Retry-After uses the configured interval even when gRPC pushes load.
         overload::set_shed_retry_after_secs(shed_retry_after_secs(config.load_monitor_interval()));
         // The shed word in force: a supplied document's own where Grand
         // Central runs one, else the configuration's.
         if let Some(registry) = self.worker_registry.as_ref() {
-            registry.set_overload_shed(config.overload_words_in_force().shed);
+            registry.set_overload_shed(config.shed_word_in_force());
         }
         // PD dispatch waits here, not in the decode engine's queue, when the
         // pair's running window is full.
@@ -1313,11 +1312,10 @@ impl AppContextBuilder {
     /// nothing, and with the option off this step returns at its first
     /// test.
     ///
-    /// The overload veto's two words are held last
-    /// (`RouterConfig::supplied_overload_words`). They are read again where
-    /// the registration settings are made and the registry's shed word is
-    /// set. A supplied document this gateway refuses for them is refused
-    /// here, behind the document's own check and in the same form. Under a
+    /// The shed word is held last (`RouterConfig::supplied_shed_word`). It
+    /// is read again where the registry's shed word is set. A supplied
+    /// document this gateway refuses for it is refused here, behind the
+    /// document's own check and in the same form. Under a
     /// controller each pushed spec sets the shed word again, and the
     /// pairing word with it (`PolicyRegistry::put_pushed`).
     fn policy_in_force(
@@ -1372,19 +1370,18 @@ impl AppContextBuilder {
         if !left.is_empty() {
             tracing::warn!("Grand Central: {}", left_out_line(&left));
         }
-        // Check both overload settings last, after reporting any missing plans.
+        // Check the shed word last, after reporting any missing plans.
         config
-            .supplied_overload_words()
+            .supplied_shed_word()
             .map_err(|refused| format!("Grand Central: {refused}"))?;
-        for warning in config.report_age_warnings(&document) {
+        for warning in config.overload_warnings(&document, &spec) {
             tracing::warn!("Grand Central: {warning}");
         }
         Ok(Some((document, spec)))
     }
 
-    /// A start's whole check of its policy spec, and nothing else of a
-    /// start: the spec in force with its checked form, and the overload
-    /// veto's two words behind it ([`Self::policy_in_force`]). A host's
+    /// Checks the spec and the gateway's shed setting as at startup
+    /// ([`Self::policy_in_force`]). A host's
     /// table is made the gateway's first, with this gateway's own words
     /// (`RouterConfig::stage_table`): it lends its ring, states a request's
     /// caller and says what a caller can be. The table comes back for the
@@ -1686,11 +1683,8 @@ impl AppContextBuilder {
     /// number. A refused edit is logged and counted rejected by the crate's
     /// watch, and the spec in force stays.
     ///
-    /// Two words of a spec are read by this gateway at its start alone: the
-    /// `overload` blocks' switch, which every worker object's default
-    /// thresholds are made under, and the pair plan's `pairing`, which the
-    /// routes derive a pair's classes under. An edit that turns either is
-    /// refused in words that name both: a restart turns them.
+    /// The routes derive their pair classes at startup, so changing
+    /// `plans.pd-pair.pairing` requires a restart.
     ///
     /// The layer that states a request's own id is laid at a start alone
     /// too, where the start's spec asks that id: it keeps a sample of its
@@ -1719,7 +1713,6 @@ impl AppContextBuilder {
         let (Some(engine), Some(policies), Some(workers)) = (engine, policies, workers) else {
             return self;
         };
-        let protection = config.overload_words_in_force().protection;
         let pairing = config.pd_pairing_in_force();
         let mut edited = config.clone();
         let check = move |document: PolicySpec| {
@@ -1727,11 +1720,10 @@ impl AppContextBuilder {
                 document.explain.sample != 0 || document.issued_session_headers().next().is_some();
             edited.policy_spec = Some(document);
             let checked = Self::policy_in_force(&edited, stages.as_ref(), caps.as_ref())?;
-            if edited.overload_words_in_force().protection != protection
-                || edited.pd_pairing_in_force() != pairing
+            if edited.pd_pairing_in_force() != pairing
                 || asks && !engine.keeps_sample() && !engine.issues_session_ids()
             {
-                return Err("Grand Central: the edit turns `overload.enabled` or `plans.pd-pair.pairing`, or turns on `explain.sample` or `issue_session_id` under a spec with neither: this gateway reads each at its start alone: restart it".to_owned());
+                return Err("Grand Central: the edit turns `plans.pd-pair.pairing`, or turns on `explain.sample` or `issue_session_id` under a spec with neither: this gateway reads each at its start alone: restart it".to_owned());
             }
             Ok(checked)
         };
@@ -1873,7 +1865,8 @@ impl AppContextBuilder {
     /// routing prices a worker by a record at the engine's cadence rather
     /// than by the last poll (`start_kv_stream` picks the kind per worker,
     /// for a registration and for an update that rebuilt the worker alike;
-    /// HTTP and ZMQ workers are never subscribed). The monitor itself
+    /// direct ZMQ workers stream their cached load records, HTTP workers are
+    /// never subscribed). The monitor itself
     /// is cheap (empty maps) and stays dormant until workers are added; a
     /// model without an events subscription has no index and no index
     /// gauges.
@@ -2559,7 +2552,7 @@ mod tests {
             *cache_boundaries = vec![64, 256];
             *balance_uncached_credit = credits;
         }
-        let mut config = config_with_policy(policy);
+        let mut config = config_with_policy(policy).unreported();
         config.grand_central = true;
         config.health_check.disable_health_check = true;
         let context = AppContext::from_config(config, 30, None, None).await;
