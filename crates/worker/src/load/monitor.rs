@@ -787,6 +787,34 @@ impl PushedFile {
         }
     }
 
+    /// Compare whole windows. Taking the smaller limit on each rank can
+    /// undercount a redistribution of the same slots. Only replace limits
+    /// when the ordered set cannot raise the incoming total.
+    fn cap_replayed_window(&self, load: &mut WorkerLoadResponse) {
+        if !load.lists_every_rank() {
+            return;
+        }
+        let mut difference = 0_i64;
+        for (row, sample) in load.loads.iter().zip(&self.samples) {
+            let Some((_, limit)) = sample.pushed_limit else {
+                return;
+            };
+            if row.is_placeholder || row.max_running_requests <= 0 || row.verdict_excluded {
+                return;
+            }
+            difference += i64::from(row.max_running_requests) - i64::from(limit);
+        }
+        for (row, sample) in load.loads.iter_mut().zip(&self.samples) {
+            // A newer unknown prevents a sum even if a peer replay
+            // would make the incoming total lower.
+            if let Some((_, limit)) = sample.pushed_limit {
+                if difference >= 0 || limit <= 0 {
+                    row.max_running_requests = limit;
+                }
+            }
+        }
+    }
+
     fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
         self.queued = false;
         if self.report.loads.is_empty() {
@@ -813,6 +841,9 @@ impl PushedFile {
                 .max(self.pushed_dp_ranks(load.loads.len())),
         )
         .unwrap_or(i32::MAX);
+        if *self.pusher.connection_mode() == ConnectionMode::Grpc {
+            self.cap_replayed_window(&mut load);
+        }
         Some(LoadOutcome::report(Arc::new(load)))
     }
 
@@ -914,7 +945,7 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     verdict_excluded: bool,
-    /// Newest gRPC sample time and the positive ceiling for older pushes.
+    /// Newest non-placeholder gRPC push and its limit, including unknown (zero).
     /// A poll replacing the row starts a new sequence.
     pushed_limit: Option<(Instant, i32)>,
     /// Latest positive `dp_rank_count` advertised by this rank's push on an
@@ -948,22 +979,6 @@ impl RankSample {
             pushed_limit: None,
             pushed_width,
         }
-    }
-
-    /// An older push can still report a reduction. Never raise its limit
-    /// to a cached value, or let it raise the latest pushed limit.
-    fn cap_replay(&mut self, row: &mut SchedulerLoadSnapshot, at: Instant) {
-        if row.is_placeholder || row.max_running_requests <= 0 {
-            return;
-        }
-        if let Some((latest, limit)) = &mut self.pushed_limit {
-            if at <= *latest {
-                *limit = (*limit).min(row.max_running_requests);
-                row.max_running_requests = *limit;
-                return;
-            }
-        }
-        self.pushed_limit = Some((at, row.max_running_requests));
     }
 
     fn date(
@@ -1448,8 +1463,13 @@ impl<G: Generation> WorkerMonitor<G> {
                     }
                 }
             }
-            if *worker.connection_mode() == ConnectionMode::Grpc {
-                stated.cap_replay(&mut report.loads[at], sampled_at);
+            if *worker.connection_mode() == ConnectionMode::Grpc
+                && !report.loads[at].is_placeholder
+                && stated
+                    .pushed_limit
+                    .is_none_or(|(latest, _)| sampled_at > latest)
+            {
+                stated.pushed_limit = Some((sampled_at, report.loads[at].max_running_requests));
             }
         }
         let pushed_floor = file.pushed_dp_ranks(file.report.loads.len());

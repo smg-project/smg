@@ -447,11 +447,56 @@ async fn a_grpc_replay_cannot_raise_a_ranks_running_window() {
         Some(start - Duration::from_millis(20) - PUSHED_ONE_WAY_MARGIN)
     );
 
+    // A real zero makes the limit unknown. A replay cannot supply it.
+    push(0, 60, 0, 0, 1);
+    push(0, 70, 20, 16, 2);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(10));
+    let snapshot = monitor.load_state.snapshot();
+    assert_eq!(
+        snapshot.get(worker.url()).unwrap().loads[0].max_running_requests,
+        0
+    );
+
+    // A peer replay can lower the total but cannot fill the unknown rank.
+    push(1, 72, 0, 32, 1);
+    push(1, 74, 30, 6, 1);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(10));
+
     // A new sample can raise the limit. A tied sample in the same batch cannot.
+    push(1, 80, 0, 6, 1);
     push(0, 80, 0, 12, 3);
     push(0, 90, 10, 16, 2);
     monitor.flush_pushed();
     assert_eq!(worker.max_running_requests(), Some(18));
+}
+
+/// Taking the minimum independently for each rank would invent a total
+/// of eight, even though both complete reports state twenty.
+#[tokio::test]
+async fn a_grpc_replay_keeps_a_redistributed_window_whole() {
+    let (monitor, worker) = window_worker();
+    let start = Instant::now();
+    for (ms, age_ms, limits) in [(0, 0, [16, 4]), (10, 0, [4, 16]), (20, 20, [16, 4])] {
+        for (rank, limit) in (0..).zip(limits) {
+            let record = common::EngineLoad {
+                dp_rank_count: Some(2),
+                max_running_requests: limit,
+                age_ms,
+                ..Default::default()
+            };
+            monitor.apply_pushed_load(&worker, rank, &record, start + Duration::from_millis(ms));
+        }
+        monitor.flush_pushed();
+        assert_eq!(worker.max_running_requests(), Some(20));
+    }
+    let snapshot = monitor.load_state.snapshot();
+    let rows = &snapshot.get(worker.url()).unwrap().loads;
+    assert_eq!(
+        (rows[0].max_running_requests, rows[1].max_running_requests),
+        (4, 16)
+    );
 }
 
 /// A higher limit on a partial report cannot be copied into a narrower
