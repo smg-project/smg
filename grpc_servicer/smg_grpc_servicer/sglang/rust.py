@@ -639,12 +639,15 @@ def read_prefill_step_setting(environ: Mapping[str, str] | None = None) -> str:
         raise ServicerConfigError(str(error)) from None
 
 
-def default_kv_events_json(endpoint: str) -> str:
+def default_kv_events_json(endpoint: str, replay_endpoint: str | None = None) -> str:
     """What a launcher without --kv-events-config gets under the Rust servicer,
     as SGLang's server args carry it (JSON text): the ZMQ publisher at
-    ``endpoint``, with SGLang's own defaults for the rest (the topic; no
-    replay socket)."""
-    return json.dumps({"publisher": "zmq", "endpoint": endpoint})
+    ``endpoint`` and optional replay ROUTER at ``replay_endpoint``, with
+    SGLang's own defaults for the rest (the topic and replay buffer)."""
+    config: dict[str, str] = {"publisher": "zmq", "endpoint": endpoint}
+    if replay_endpoint:
+        config["replay_endpoint"] = replay_endpoint
+    return json.dumps(config)
 
 
 def resolve_servicer_impl(args: Any = None, environ: Mapping[str, str] | None = None) -> str:
@@ -899,6 +902,7 @@ def default_kv_events_config(
         unless=unless,
         exclude=exclude,
         assign=_set_kv_events_config,
+        replay=True,
     )
 
 

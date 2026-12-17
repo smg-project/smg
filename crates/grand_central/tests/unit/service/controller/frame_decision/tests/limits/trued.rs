@@ -20,6 +20,7 @@ use crate::{
     },
     service::{
         controller::{
+            decision_slots::tests::taken_under,
             frame_decision::filing::faulted,
             lifecycle::{
                 tests::{a_completed, a_released, completed},
@@ -67,27 +68,35 @@ fn asking(id: u8, size: u32) -> proto::DecideRequest {
     sized(frame_for(MODEL, id, u64::from(id)), size, 0)
 }
 
+fn filed(bed: &Bed, frame: proto::DecideRequest, gateway: GatewayId) -> (Decision, Option<Lease>) {
+    filed_under(bed, frame, gateway, 1)
+}
+
 /// Use one snapshot for decision and filing, as on the deciding thread.
-fn filed(
+fn filed_under(
     (store, objects): &Bed,
     frame: proto::DecideRequest,
     gateway: GatewayId,
+    term: u64,
 ) -> (Decision, Option<Lease>) {
     let request = Checked::new(frame).expect("a frame the record holds");
-    let now = Instant::now();
-    let taken = taken_at(&request, gateway, (now, now), None);
+    let taken = taken_under(&request, gateway, term, Instant::now());
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let loads = Arc::new(LoadSnapshot::default());
     store.deciding(|world| {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        let lease = issue(store, world, &taken, 1, &decision, booked);
+        let lease = issue(store, world, &taken, term, &decision, booked);
         (decision, lease.expect("the store files under its own term"))
     })
 }
 
 fn leased(bed: &Bed, frame: proto::DecideRequest, gateway: GatewayId) -> Lease {
-    let (decision, lease) = filed(bed, frame, gateway);
+    leased_under(bed, frame, gateway, 1)
+}
+
+fn leased_under(bed: &Bed, frame: proto::DecideRequest, gateway: GatewayId, term: u64) -> Lease {
+    let (decision, lease) = filed_under(bed, frame, gateway, term);
     lease.unwrap_or_else(|| panic!("no pick: {decision:?}"))
 }
 
@@ -297,18 +306,28 @@ fn held_frame(id: u8, size: u32, ticket: Option<u64>) -> proto::DecideRequest {
 /// The turn rebuilds the record from the size stated at that turn without charging again.
 /// A successful completion with counts can refund excess only under the ticket's issuing spec.
 /// If the same queue and limit carry over to a new spec while the ticket waits, settlement
-/// can only add usage above the size stated at the turn.
-fn turned(pushed: bool, (tokens_in, tokens_out): (u32, u32)) -> ([f64; 3], [usize; 4]) {
+/// can only add usage above the size stated at the turn. The ticket is filed under term
+/// `charged`, stating `older` if given, and its turn runs under term `lead`.
+fn turned(
+    pushed: bool,
+    [charged, lead]: [u64; 2],
+    older: Option<u64>,
+    (tokens_in, tokens_out): (u32, u32),
+) -> ([f64; 3], [usize; 4]) {
     let bed = bed_of(&holding(1));
     let store = &bed.0;
+    store.set_term(charged);
     let hand = open(store, GATEWAY);
-    let fitted = [1, 2].map(|id| leased(&bed, held_frame(id, 0, None), GATEWAY));
+    let fitted = [1, 2].map(|id| leased_under(&bed, held_frame(id, 0, None), GATEWAY, charged));
     let ahead = kept(store);
-    let waits = filed(&bed, held_frame(3, 40, None), GATEWAY).0;
+    let waits = filed_under(&bed, held_frame(3, 40, older), GATEWAY, charged).0;
     let Decision::Queue(queue) = &waits else {
         panic!("the load limit is full: {waits:?}");
     };
-    let (charged, waiting) = stands(store);
+    if let Some(older) = older {
+        assert_eq!(queue.ticket, older, "an older leader's number is kept");
+    }
+    let (spent_queued, waiting) = stands(store);
     if pushed {
         let next = store.apply(served_spec(&holding(2)));
         next.expect("above the first spec");
@@ -317,19 +336,26 @@ fn turned(pushed: bool, (tokens_in, tokens_out): (u32, u32)) -> ([f64; 3], [usiz
         say_given_up(store, &hand, lease);
     }
     store.with_snapshot(|world| world.applied().sweep(Instant::now()));
-    let lease = leased(&bed, held_frame(3, 40, Some(queue.ticket)), GATEWAY);
+    // A replica serves a later term only after it takes the lead.
+    if lead > charged {
+        assert!(taken(store, lead), "the log follows no term yet");
+    } else {
+        store.set_term(lead);
+    }
+    let lease = leased_under(&bed, held_frame(3, 40, Some(queue.ticket)), GATEWAY, lead);
     let (at_turn, at_filing) = stands(store);
     say_ended(store, &hand, &good(&lease, tokens_in, tokens_out));
     let (spent, at_end) = stands(store);
     (
-        [charged, at_turn, spent],
+        [spent_queued, at_turn, spent],
         [ahead, waiting, at_filing, at_end],
     )
 }
 
 #[test]
 fn a_tickets_turn_settles_under_the_spec_that_issued_its_ticket() {
-    let ([charged, at_turn, spent], [ahead, waiting, at_filing, at_end]) = turned(false, (10, 5));
+    let ([charged, at_turn, spent], [ahead, waiting, at_filing, at_end]) =
+        turned(false, [1, 1], None, (10, 5));
     about(charged, 40.0);
     about(at_turn, 40.0);
     about(spent, 15.0);
@@ -340,12 +366,30 @@ fn a_tickets_turn_settles_under_the_spec_that_issued_its_ticket() {
         "the turn's word, which the end takes"
     );
 
-    let ([_, at_turn, spent], [.., at_filing, at_end]) = turned(true, (10, 5));
+    let ([_, at_turn, spent], [.., at_filing, at_end]) = turned(true, [1, 1], None, (10, 5));
     about(at_turn, 40.0);
     about(spent, 40.0);
-    let ([.., beyond], _) = turned(true, (40, 30));
+    let ([.., beyond], _) = turned(true, [1, 1], None, (40, 30));
     about(beyond, 70.0);
     assert_eq!([at_filing, at_end], [1, 0], "the word that takes alone");
+}
+
+/// Under a later term its counters may hold a copy of another leader's spending.
+#[test]
+fn a_tickets_turn_gives_back_only_under_the_term_that_charged_it() {
+    let older = Some((1 << 32) | 7);
+    for (terms, stated, counts, spent) in [
+        ([1, 1], None, (10, 5), 15.0),
+        ([1, 2], None, (10, 5), 40.0),
+        ([1, 3], None, (10, 5), 40.0),
+        ([1, 2], None, (40, 30), 70.0),
+        ([2, 2], older, (10, 5), 15.0),
+        ([2, 3], older, (10, 5), 40.0),
+    ] {
+        let ([charged, _, at_end], _) = turned(false, terms, stated, counts);
+        about(charged, 40.0);
+        about(at_end, spent);
+    }
 }
 
 /// Decides `frame` under the term the store stands at, as a gateway's ask after a take of the

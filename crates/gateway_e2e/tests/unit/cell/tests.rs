@@ -1458,6 +1458,18 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 1 of the script: a held `send` under `controller`",
         ),
         (
+            edited(REPORT_READ, "")
+                .replacen("- wait: { ms: 5 }", "- spec: { file: spec-2.yaml }", 1)
+                .replacen("workers:", "controller: { replicas: [lead] }\nworkers:", 1),
+            "step 2 of the script: `spec` under `controller`",
+        ),
+        (
+            edited(REPORT_READ, "")
+                .replacen("- wait: { ms: 5 }", "- spec: { file: spec-2.yaml }", 1)
+                .replacen("workers:", "gateways: [g1, g2]\nworkers:", 1),
+            "step 2 of the script: `spec` with more than one gateway",
+        ),
+        (
             top("not_under: [{ mode: controller, why: A reason. }]"),
             "`not_under`",
         ),
@@ -1504,10 +1516,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             step("reports: { worker: idle, muted: true }"),
             "step 3 of the script: `reports`",
-        ),
-        (
-            step("spec: { file: spec-2.yaml, refused: true }"),
-            "step 3 of the script: `spec`",
         ),
         (
             step("load: { as: steady, rate: 30, via: g1, prompt_tokens: 8 }"),
@@ -1710,7 +1718,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         "kill",
         "health",
         "reports",
-        "spec",
         "load",
         "load_rate",
         "end_load",
@@ -1784,6 +1791,357 @@ fn reserved_count_keys_never_name_workers_even_when_null() {
                 "{counts}"
             );
         }
+    }
+}
+
+#[test]
+fn a_spec_step_reads_its_file_and_refused_flag() {
+    let accepted = parse(&edited(
+        "- wait: { ms: 5 }",
+        "- spec: { file: spec-2.yaml }",
+    ))
+    .unwrap();
+    assert_eq!(
+        accepted.script[2],
+        Step::Spec(SpecChange {
+            file: "spec-2.yaml".to_string(),
+            refused: false,
+        })
+    );
+    let refused = parse(&edited(
+        "- wait: { ms: 5 }",
+        "- spec: { file: bad.yaml, refused: true }",
+    ))
+    .unwrap();
+    assert_eq!(
+        refused.script[2],
+        Step::Spec(SpecChange {
+            file: "bad.yaml".to_string(),
+            refused: true,
+        })
+    );
+}
+
+#[test]
+fn a_misused_spec_step_is_refused_by_name() {
+    let step = |words: &str| edited("- wait: { ms: 5 }", &format!("- {words}"));
+    for (words, named) in [
+        ("spec: null", "a step is one of"),
+        ("spec: {}", "missing field `file`"),
+        (
+            "spec: { file: spec-2.yaml, extra: true }",
+            "unknown field `extra`",
+        ),
+        (
+            "spec: { file: \"\" }",
+            "`spec.file` must be a plain file name",
+        ),
+        ("spec: { file: . }", "`spec.file` must be a plain file name"),
+        (
+            "spec: { file: .. }",
+            "`spec.file` must be a plain file name",
+        ),
+        (
+            "spec: { file: ../spec.yaml }",
+            "`spec.file` must be a plain file name",
+        ),
+        (
+            "spec: { file: sub/spec.yaml }",
+            "`spec.file` must be a plain file name",
+        ),
+        (
+            "spec: { file: /spec.yaml }",
+            "`spec.file` must be a plain file name",
+        ),
+        (
+            "spec: { file: spec.yaml/ }",
+            "`spec.file` must be a plain file name",
+        ),
+        (
+            "spec: { file: cell.yaml }",
+            "`spec.file` cannot name `cell.yaml`",
+        ),
+    ] {
+        let got = refusal(&step(words));
+        assert!(got.contains(named), "{words}: {got}");
+    }
+}
+
+#[test]
+fn load_reads_referenced_spec_files_and_tracks_final_spec() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spec/case");
+    fs::create_dir_all(&dir).unwrap();
+    let cell_yaml = "
+shows: A spec change.
+workers: [{ name: a }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+  - spec: { file: bad.yaml, refused: true }
+expect:
+  - answers: { of: one, status: 200 }
+";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"first\n").unwrap();
+    fs::write(dir.join("spec-2.yaml"), b"second\n").unwrap();
+    // Missing `bad.yaml` fails at load before anything starts.
+    let missing = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(missing.contains("bad.yaml"), "{missing}");
+
+    fs::write(dir.join("bad.yaml"), b"broken\n").unwrap();
+    let mut loaded = load(root.path(), &dir).unwrap();
+    assert_eq!(loaded.specs["spec-2.yaml"], b"second\n");
+    assert_eq!(loaded.specs["bad.yaml"], b"broken\n");
+    assert_eq!(loaded.final_spec(), Some(b"second\n".as_slice()));
+    assert_eq!(
+        loaded.files(),
+        vec![
+            dir.join(CELL_FILE),
+            dir.join(SPEC_FILE),
+            dir.join("bad.yaml"),
+            dir.join("spec-2.yaml"),
+        ]
+    );
+    loaded.specs.remove("spec-2.yaml");
+    assert_eq!(loaded.final_spec(), None);
+}
+
+#[test]
+fn load_refuses_a_spec_step_that_repeats_the_spec_in_force() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spec/repeat");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"first\n").unwrap();
+    fs::write(dir.join("spec-2.yaml"), b"second\n").unwrap();
+    fs::write(dir.join("bad.yaml"), b"broken\n").unwrap();
+    let write_script = |steps: &str| {
+        let cell_yaml = format!(
+            "shows: Repeated spec.\nworkers: [{{ name: a }}]\nscript:\n  - send: {{ as: one }}\n\
+             {steps}expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        );
+        fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    };
+
+    for (steps, step_no, file) in [
+        ("  - spec: { file: spec.yaml }\n", "step 2", "spec.yaml"),
+        (
+            "  - spec: { file: bad.yaml, refused: true }\n  - spec: { file: spec.yaml }\n",
+            "step 3",
+            "spec.yaml",
+        ),
+        (
+            "  - spec: { file: spec-2.yaml }\n  - spec: { file: spec-2.yaml }\n",
+            "step 3",
+            "spec-2.yaml",
+        ),
+    ] {
+        write_script(steps);
+        let error = format!("{:#}", load(root.path(), &dir).unwrap_err());
+        assert!(
+            error.contains("the cell spec/repeat")
+                && error.contains(step_no)
+                && error.contains(file)
+                && error.contains("spec in force"),
+            "{steps}: {error}"
+        );
+    }
+
+    // Returning to `spec.yaml` after an accepted edit changes the spec in force.
+    write_script("  - spec: { file: spec-2.yaml }\n  - spec: { file: spec.yaml }\n");
+    let loaded = load(root.path(), &dir).unwrap();
+    assert_eq!(loaded.specs[SPEC_FILE], b"first\n");
+}
+
+#[test]
+fn load_refuses_canonical_noop_spec_edits_and_allows_malformed_refusals() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spec/canonical");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(SPEC_FILE),
+        b"apiVersion: grand-central/v1\ngeneration: 1\nprofiles: { rr: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let write_cell = |file: &str, refused: bool| {
+        let cell_yaml = format!(
+            "shows: Canonical spec edit.\nworkers: [{{ name: a }}]\nscript:\n\
+             \x20 - send: {{ as: one }}\n  - spec: {{ file: {file}, refused: {refused} }}\n\
+             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        );
+        fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    };
+
+    for (file, body) in [
+        (
+            "comment.yaml",
+            "# comment only\napiVersion: grand-central/v1\ngeneration: 1\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+        (
+            "order.yaml",
+            "profiles:\n  rr:\n    pick: round-robin\napiVersion: grand-central/v1\ngeneration: 1\n",
+        ),
+        (
+            "gen.yaml",
+            "apiVersion: grand-central/v1\ngeneration: 2\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+        (
+            "no-gen.yaml",
+            "apiVersion: grand-central/v1\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+    ] {
+        fs::write(dir.join(file), body).unwrap();
+        write_cell(file, false);
+        let error = format!("{:#}", load(root.path(), &dir).unwrap_err());
+        assert!(
+            error.contains("the cell spec/canonical")
+                && error.contains("step 2")
+                && error.contains(file)
+                && error.contains("spec in force"),
+            "{file}: {error}"
+        );
+    }
+
+    // Intentionally malformed refusal fixtures stay allowed at load.
+    for (file, body) in [
+        ("bad-syntax.yaml", "broken: [\n"),
+        (
+            "bad-gen.yaml",
+            "apiVersion: grand-central/v1\ngeneration: -1\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+        (
+            "str-gen.yaml",
+            "apiVersion: grand-central/v1\ngeneration: \"two\"\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+        (
+            "dup-key.yaml",
+            "apiVersion: grand-central/v1\napiVersion: grand-central/v1\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+    ] {
+        fs::write(dir.join(file), body).unwrap();
+        write_cell(file, true);
+        load(root.path(), &dir).unwrap_or_else(|e| panic!("{file} should load: {e:#}"));
+    }
+}
+
+#[test]
+fn load_normalizes_view_runtimes_alias_and_empty_optional_sections() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spec/alias");
+    fs::create_dir_all(&dir).unwrap();
+    let write_cell = |file: &str, refused: bool| {
+        let cell_yaml = format!(
+            "shows: Canonical alias and default sections.\nworkers: [{{ name: a }}]\nscript:\n\
+             \x20 - send: {{ as: one }}\n  - spec: {{ file: {file}, refused: {refused} }}\n\
+             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        );
+        fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    };
+
+    fs::write(
+        dir.join(SPEC_FILE),
+        b"apiVersion: smg.policy/v1\nview:\n  engines: [sglang]\nprofiles: { rr: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    for (file, body) in [
+        (
+            "runtimes.yaml",
+            "apiVersion: smg.policy/v1\nview:\n  runtimes: [sglang]\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+        (
+            "empty-sections.yaml",
+            "apiVersion: smg.policy/v1\nview:\n  engines: [sglang]\nadmissions: {}\nbindings: []\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+    ] {
+        fs::write(dir.join(file), body).unwrap();
+        write_cell(file, false);
+        let error = format!("{:#}", load(root.path(), &dir).unwrap_err());
+        assert!(
+            error.contains("the cell spec/alias")
+                && error.contains("step 2")
+                && error.contains(file)
+                && error.contains("spec in force"),
+            "{file}: {error}"
+        );
+    }
+
+    // Specifying both `engines` and `runtimes` is a refusal fixture, not a no-op.
+    fs::write(
+        dir.join("both-keys.yaml"),
+        "apiVersion: smg.policy/v1\nview:\n  engines: [sglang]\n  runtimes: [sglang]\nprofiles: { rr: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    write_cell("both-keys.yaml", true);
+    load(root.path(), &dir).unwrap_or_else(|e| panic!("both-keys.yaml should load: {e:#}"));
+
+    // An empty `view: {}` matches an omitted `view`, while an empty `profiles: {}` is refused.
+    fs::write(
+        dir.join(SPEC_FILE),
+        b"apiVersion: smg.policy/v1\nprofiles: { rr: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("empty-view.yaml"),
+        "apiVersion: smg.policy/v1\nview: {}\nprofiles: { rr: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    write_cell("empty-view.yaml", false);
+    let error = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(
+        error.contains("empty-view.yaml") && error.contains("spec in force"),
+        "empty-view.yaml: {error}"
+    );
+
+    fs::write(
+        dir.join("empty-profiles.yaml"),
+        "apiVersion: smg.policy/v1\nprofiles: {}\n",
+    )
+    .unwrap();
+    write_cell("empty-profiles.yaml", true);
+    load(root.path(), &dir).unwrap_or_else(|e| panic!("empty-profiles.yaml should load: {e:#}"));
+}
+
+#[test]
+fn load_allows_locally_tagged_key_and_value_refusal_fixtures() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spec/tagged");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(SPEC_FILE),
+        b"apiVersion: smg.policy/v1\nprofiles: { rr: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let write_cell = |file: &str| {
+        let cell_yaml = format!(
+            "shows: Tagged YAML refusal fixture.\nworkers: [{{ name: a }}]\nscript:\n\
+             \x20 - send: {{ as: one }}\n  - spec: {{ file: {file}, refused: true }}\n\
+             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        );
+        fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    };
+
+    for (file, body) in [
+        (
+            "tagged-key.yaml",
+            "apiVersion: smg.policy/v1\nprofiles: { rr: { !mine pick: round-robin } }\n",
+        ),
+        (
+            "tagged-root-key.yaml",
+            "apiVersion: smg.policy/v1\n!mine generation: 1\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+        (
+            "tagged-value.yaml",
+            "apiVersion: smg.policy/v1\nprofiles: { rr: { pick: !mine round-robin } }\n",
+        ),
+    ] {
+        let err = format!("{:#}", read_spec(body.as_bytes()).unwrap_err());
+        assert!(
+            err.contains("the tag `!mine` is none JSON writes"),
+            "{file}: {err}"
+        );
+        fs::write(dir.join(file), body).unwrap();
+        write_cell(file);
+        load(root.path(), &dir).unwrap_or_else(|e| panic!("{file} should load: {e:#}"));
     }
 }
 
