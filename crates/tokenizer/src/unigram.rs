@@ -57,8 +57,8 @@ const _: () = assert!(SPLIT_UNITS >= 1);
 #[cfg(test)]
 thread_local! {
     /// Bytes passed to [`UnigramEncoder::map_taken`] on this thread; tests check `mapped` against
-    /// `taken` with it, except for a stretch that opens with a kept line feed before a stopping
-    /// character.
+    /// `taken` with it, except for a stretch that opens with a kept line feed right before a
+    /// stopping character.
     static TAKEN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Double-array unit reads by [`Charsmap::unit`] on this thread; tests bound load-time trie
     /// work on hostile cyclic maps with it, not wall-clock time.
@@ -921,8 +921,8 @@ impl UnigramEncoder {
 
     /// `text`, which holds a byte at `prefix_end` that [`Self::normalized`] did not prove
     /// unchanged, as the map leaves it. `text[..prefix_end]` holds only kept ASCII and unchanged
-    /// admitted characters, so it is copied once and never rescanned (from one character earlier
-    /// when `bytes[prefix_end]` is non-ASCII and may join its neighbor). Each run of kept bytes is
+    /// admitted characters, so it is copied once and never rescanned, less its last character when
+    /// `bytes[prefix_end]` is non-ASCII and may join its neighbor. Each run of kept bytes is
     /// copied, and each stretch between runs is mapped by what the scan saw in it:
     /// - no stopping character (a carriage return, or a character beyond ASCII outside
     ///   [`Self::cjk_unit`] and [`Admitted`]): [`Self::map_taken`], with no library call;

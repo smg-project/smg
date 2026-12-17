@@ -606,11 +606,11 @@ fn pack_later(
 /// Per-stream state for a standalone `WordPiece` or `Metaspace` decoder over its
 /// [`TokenTextTable`], with no decode window.
 ///
-/// `tokenizers` runs `cleanup` per token, never across token borders, so any slice of ids renders
-/// as the `first` text of its first kept token then the `later` text of each later kept token. A
-/// stream so depends only on whether a kept token has been seen and on `pending`, text held back
-/// while the latest non-empty piece ends in U+FFFD (empty and unallocated on vocabularies with no
-/// such piece).
+/// Both decoders render a token from the token and its place alone (`WordPiece`'s `cleanup` runs
+/// per token, never across token borders), so any slice of ids renders as the `first` text of its
+/// first kept token then the `later` text of each later kept token. A stream therefore depends
+/// only on whether a kept token has been seen and on `pending`, text held back while the latest
+/// non-empty piece ends in U+FFFD (empty and unallocated on vocabularies with no such piece).
 ///
 /// Returned only from `Decoder::sequence_decoder` (used by [`crate::Sequence`]), not from
 /// `incremental_decoder`, so callers that expect a decode window for context replay keep the window
@@ -1694,7 +1694,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A wrapper forwarding `sequence_decoder` and hiding itself in `as_any` seeds
+    /// A wrapper forwarding `sequence_decoder` and returning itself from `as_any` seeds
     /// `TokenTextStream` as the direct tokenizer and window step do, also for a seed ending in
     /// U+FFFD.
     #[test]
@@ -1752,7 +1752,7 @@ pub(crate) mod tests {
     }
 
     /// An unseeded Metaspace `Sequence` (bare, cached or forwarded) retains no ids after a plain
-    /// token and `StopSequenceDecoder` keeps a zero window: a fall back to the window fails.
+    /// token and `StopSequenceDecoder` keeps a zero window, catching any fallback to the window.
     #[test]
     fn unseeded_metaspace_stream_retains_no_window_ids() {
         use crate::{
@@ -2724,8 +2724,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A wrapper forwarding `sequence_decoder` and hiding itself in `as_any` seeds WordPiece's
-    /// `TokenTextStream` as the window step does, for every seed shape.
+    /// A wrapper forwarding `sequence_decoder` and returning itself from `as_any` seeds
+    /// WordPiece's `TokenTextStream` as the window step does, for every seed shape.
     #[test]
     fn forwarding_wrapper_seeds_wordpiece_without_downcasting() {
         use crate::{cache::CachedTokenizer, CacheConfig};
