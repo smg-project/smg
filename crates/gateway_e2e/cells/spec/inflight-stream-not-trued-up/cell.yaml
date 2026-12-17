@@ -1,0 +1,81 @@
+shows: A streamed request admitted before a live spec push keeps its stated token charge and is not trued up for output tokens when it ends.
+
+workers:
+  # Each answer sleeps 3 s so the push lands mid-stream, then states 1 input
+  # token and 60 output tokens (over the 50/min output budget).
+  - name: a
+    args: [--gen-ms, "3000", --output-tokens, "60"]
+
+script:
+  # 100 words: estimated at 130 tokens on HTTP (leaving 70 of 200).
+  - send:
+      as: inflight
+      open: true
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: &long "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word" }], stream: true }
+  - spec: { file: spec-2.yaml }
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/messages, status_code: "200", error_code: "" }
+        is: 1
+  # The 130-token estimate stayed in the live counter across the push, so
+  # another 130-token prompt is refused on `tokens`.
+  - send:
+      as: still-charged
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: *long }] }
+  # The in-flight stream's 60 output tokens were never charged, so the 50/min
+  # output budget is untouched and this short stream passes and trues up under
+  # generation 2.
+  - send:
+      as: no-output-debt
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }], stream: true }
+  # Generation 2's stream did true up its 60 output tokens, putting the 50/min
+  # output budget into debt.
+  - send:
+      as: gen2-trued-up
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: still-charged
+      status: 429
+      headers:
+        x-smg-error-code: "policy_rate_limit_exceeded"
+  - answers:
+      of: no-output-debt
+      status: 200
+      worker: { a: 1 }
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: gen2-trued-up
+      status: 429
+      headers:
+        x-smg-error-code: "policy_rate_limit_exceeded"
+  - received: { a: 2 }
+  - metric: { name: smg_policy_spec_generation, is: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: tokens, rate_limit: "0", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: tokens, rate_limit: "0", result: refused, amount: tokens }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: tokens, rate_limit: "0", result: refused, amount: output_tokens }
+      is: 1
+  # Only the generation-2 stream trued up: 1 input token and 60 output tokens.
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: tokens, rate_limit: "0", kind: uncached }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: tokens, rate_limit: "0", kind: output }
+      is: 60

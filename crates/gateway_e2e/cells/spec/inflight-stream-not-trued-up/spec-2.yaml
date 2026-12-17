@@ -1,0 +1,15 @@
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: random
+admissions:
+  tokens:
+    rate_limits:
+      - by: admission
+        tokens_per_minute: 200
+        output_tokens_per_minute: 50
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: tokens

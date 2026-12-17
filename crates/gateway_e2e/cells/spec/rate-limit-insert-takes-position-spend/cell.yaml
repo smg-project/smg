@@ -1,0 +1,45 @@
+shows: Inserting a rate limit ahead of an existing one in a live spec push hands position 0 the old spending and starts the shifted limit full.
+
+workers:
+  - name: a
+
+script:
+  # Spend 3 of the 4/min budget at position 0.
+  - send: { as: before, count: 3 }
+  # Insert a 5/min limit at position 0 and shift the 4/min limit to position 1.
+  - spec: { file: spec-2.yaml }
+  # Position 0 inherits the 3 spent (2 left of 5); position 1 starts full (4 left).
+  - send: { as: after-pass, count: 2 }
+  - send: { as: after-refused, count: 2 }
+
+expect:
+  - answers:
+      of: before
+      status: 200
+      worker: { a: 3 }
+  - answers:
+      of: after-pass
+      status: 200
+      worker: { a: 2 }
+  - answers:
+      of: after-refused
+      status: 429
+      code: policy_rate_limit_exceeded
+  - received: { a: 5 }
+  - metric: { name: smg_policy_spec_generation, is: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, rate_limit: "0", result: passed }
+      is: 5
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, rate_limit: "0", result: refused, amount: requests }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, rate_limit: "1", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, rate_limit: "1", result: refused, amount: requests }
+      is: 0

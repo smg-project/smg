@@ -1,0 +1,14 @@
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 4
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate
