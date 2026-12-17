@@ -5664,16 +5664,22 @@ fn open_held(
 }
 
 /// Whether a profile's single-plan decision may draw first ([`run_drawn`]):
-/// its picker draws first and every other stage answers row by row. A
-/// scorer that weighs every holder ([`Scorer::weighs_every_holder`]) is
-/// handed them behind a draw the rows named join
-/// ([`Picker::joined_by_named`]) and behind no other: under any other
-/// picker its profile does not draw.
+/// its picker draws first and every other stage answers row by row, or the
+/// profile is unfiltered, scorerless `best` whose draw matches `push_alike`
+/// seed for seed. A scorer that weighs every holder
+/// ([`Scorer::weighs_every_holder`]) is handed them behind a draw the rows
+/// named join ([`Picker::joined_by_named`]) and behind no other: under any
+/// other picker its profile does not draw.
 fn draws_first(profile: &Profile) -> bool {
-    profile.picker.draws_first()
+    let plain = profile.picker.draws_first()
         && profile.filters.iter().all(|f| f.row_wise())
         && profile.scorers.iter().all(|w| w.scorer.row_wise())
-        && (profile.picker.joined_by_named() || !profile.weighs_every_holder())
+        && (profile.picker.joined_by_named() || !profile.weighs_every_holder());
+    plain
+        || (profile.filters.is_empty()
+            && profile.scorers.is_empty()
+            && profile.picker.name() == PICKS_THE_BEST_SCORE
+            && profile.picker.takes_best())
 }
 
 /// The rows a host named join the rows a picker drew
@@ -6280,7 +6286,6 @@ const SCORES_BY_ITS_BOOK: &str = "bucket";
 /// [`SCORES_BY_NO_COUNT`] or of [`SCORES_BY_ITS_BOOK`] and this picker
 /// reads no count where no binding runs it as its encode side
 /// ([`Engine::rows_stand_under`]).
-#[cfg(feature = "in-process")]
 const PICKS_THE_BEST_SCORE: &str = "best";
 
 /// The crate's own pickers that draw two rows and compare them, by name.

@@ -165,11 +165,17 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
             entry.cell
         );
     }
-    for flat_cell in ["ticket", "scheduler-pass", "rate-limit-refused"] {
+    for flat_cell in [
+        "pick-best",
+        "ticket",
+        "scheduler-pass",
+        "rate-limit-refused",
+    ] {
         assert!(
-            growth
-                .allow_for(flat_cell, "valgrind_instructions_per_decision")
-                .is_none(),
+            !growth.full_pass.iter().any(|cell| cell == flat_cell)
+                && growth
+                    .allow_for(flat_cell, "valgrind_instructions_per_decision")
+                    .is_none(),
             "{flat_cell} must stay covered by the growth gate"
         );
     }
@@ -403,11 +409,11 @@ fn exact_two_percent_growth_is_within_and_one_instruction_over_fails() {
             &[3_070.914_025, 3_070.914_025],
         ),
         (
-            "pick-best/64/valgrind_instructions_per_decision",
+            "filter-healthy/64/valgrind_instructions_per_decision",
             &[3_010.7, 3_010.7],
         ),
         (
-            "pick-best/512/valgrind_instructions_per_decision",
+            "filter-healthy/512/valgrind_instructions_per_decision",
             &[24_567.312, 24_567.312],
         ),
         (
@@ -441,7 +447,7 @@ fn exact_two_percent_growth_is_within_and_one_instruction_over_fails() {
     let verdict = |cell: &str| rows.iter().find(|row| row.cell == cell).unwrap().verdict;
     assert_eq!(verdict("plain"), GrowthVerdict::Within);
     assert_eq!(verdict("admitted"), GrowthVerdict::Over);
-    assert_eq!(verdict("pick-best"), GrowthVerdict::Within);
+    assert_eq!(verdict("filter-healthy"), GrowthVerdict::Within);
     assert_eq!(verdict("all-overloaded"), GrowthVerdict::Over);
     assert_eq!(verdict("plugins-1"), GrowthVerdict::Within);
     assert_eq!(verdict("plugins-4"), GrowthVerdict::Over);

@@ -534,6 +534,38 @@ impl Picker for Best {
         true
     }
 
+    fn draw_first(
+        &self,
+        _: &RequestFacts<'_>,
+        _: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+        kept: &mut Vec<u32>,
+        draw: &mut Draw,
+    ) -> bool {
+        let (mut ranks, mut order) = ([usize::MAX; MAX_TARGETS], [0usize; MAX_TARGETS]);
+        for slot in 0..MAX_TARGETS.min(candidates.len()) {
+            let row = draw_rank(draw, candidates.len(), slot, &mut ranks, &mut order);
+            if !keep(&candidates[row]) {
+                return false;
+            }
+            kept.push(row as u32);
+        }
+        !kept.is_empty()
+    }
+
+    fn order_drawn(
+        &self,
+        _: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        _: &[f32],
+        _: TieBand,
+        out: &mut Targets,
+    ) {
+        push_drawn(candidates, kept, out);
+    }
+
     fn pick(
         &self,
         facts: &RequestFacts<'_>,
