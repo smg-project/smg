@@ -1,0 +1,31 @@
+# With spill.uncached_credit enabled, a cached hit on `a` credits only the
+# floor (mean_prefill_tokens: 16) toward sent.tokens instead of the full prompt,
+# leaving `a` with fewer credited tokens than `b` for the next cold prompt.
+apiVersion: smg.policy/v1
+view:
+  block_size: 4
+  headers: [x-pin]
+  labels: [max_model_len=65536, max_model_len=32768]
+index:
+  mock-model: { kind: tree }
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity:
+          weight: 4
+          source: predictor
+          spill:
+            uncached_credit: true
+      - least-load: { weight: 1, mean_prefill_tokens: 16 }
+    pick: best
+    sent_report_delay_ms: 600000
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: cache
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=32768]
+    profile: cache
+  - match: { model: "*" }
+    profile: cache
