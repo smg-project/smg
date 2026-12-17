@@ -1016,8 +1016,8 @@ async fn relay_upstream_stream(
                                         == Some(ResponseEvent::IN_PROGRESS)
                                 });
 
-                            if !should_skip {
-                                if !forward_streaming_event(
+                            if !should_skip
+                                && !forward_streaming_event(
                                     SseEventData {
                                         raw_block,
                                         event_name,
@@ -1031,9 +1031,8 @@ async fn relay_upstream_stream(
                                     sequence_number,
                                 )
                                 .await
-                                {
-                                    return RelayEnd::Stopped;
-                                }
+                            {
+                                return RelayEnd::Stopped;
                             }
 
                             if is_in_progress {
