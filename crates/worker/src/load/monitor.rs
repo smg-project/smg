@@ -757,6 +757,16 @@ impl PushedFile {
             .unwrap_or(0)
     }
 
+    /// A replay can widen its published report, but cannot hide a missing
+    /// peer or contribute evidence to a later frontend remap.
+    fn reported_width(&self) -> usize {
+        self.samples
+            .iter()
+            .map(|s| s.pushed_width.max(s.replay_width))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// When a file spans two frontends, a complete set of matching
     /// push advertisements corroborates the new poll's smaller ID set.
     fn confirms_pushed_set(&self, poll: &PolledWidth) -> bool {
@@ -778,7 +788,7 @@ impl PushedFile {
     /// count is no width: a single-rank worker whose engine has not reported
     /// yet publishes `1/2`.
     fn pushed_dp_ranks(&self, rows: usize) -> usize {
-        let advertised = self.advertised_pushed_dp_ranks();
+        let advertised = self.reported_width();
         if self.pusher.dp_rank().is_none() && self.report.loads.iter().any(|row| row.is_placeholder)
         {
             advertised.max(rows.saturating_add(1))
@@ -917,7 +927,10 @@ struct RankSample {
     /// The newest running limit this rank pushed over gRPC and its sample time.
     /// A replay can replace the row's other readings and their timestamp.
     pushed_window: Option<(Instant, i32)>,
-    /// Latest positive `dp_rank_count` advertised by this rank's push on an
+    /// A wider replay keeps its own report partial without changing the
+    /// rank set used for reconciliation.
+    replay_width: usize,
+    /// Latest ordered positive `dp_rank_count` advertised by this rank's push on an
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
 }
@@ -937,7 +950,15 @@ impl RankSample {
         self.version > version || (pushed_since && self.belongs_to(version))
     }
 
-    fn polled(at: Instant, version: Option<(u64, u64)>, pushed_width: usize) -> Self {
+    /// A poll replacing this row supplies its limit. It cannot make a replay
+    /// older than the last push eligible again.
+    fn polled(
+        &self,
+        at: Instant,
+        version: Option<(u64, u64)>,
+        pushed_width: usize,
+        limit: i32,
+    ) -> Self {
         Self {
             version,
             received: None,
@@ -945,25 +966,29 @@ impl RankSample {
             used: Some(at),
             total: Some(at),
             verdict_excluded: false,
-            pushed_window: None,
+            pushed_window: self.pushed_window.map(|(last, _)| (last, limit)),
+            replay_width: 0,
             pushed_width,
         }
     }
 
-    /// Keep the rank's limit in sample order across successive pushes.
-    /// A placeholder has no sample. A real sample with an unknown limit
-    /// (zero) leaves the report incomplete even if an older limit follows.
-    fn order_window(&mut self, row: &mut SchedulerLoadSnapshot, at: Instant) {
+    /// Order a gRPC limit and its width together. A placeholder has no sample.
+    /// A real sample with a zero limit leaves the window unknown.
+    fn order_window(&mut self, row: &mut SchedulerLoadSnapshot, at: Instant, width: Option<u32>) {
+        self.replay_width = 0;
         if row.is_placeholder {
             return;
         }
-        match self.pushed_window {
-            Some((latest, limit)) if at <= latest => {
-                if row.max_running_requests > 0 {
-                    row.max_running_requests = limit;
-                }
+        if let Some((latest, limit)) = self.pushed_window {
+            if at <= latest {
+                row.max_running_requests = limit;
+                self.replay_width = width.unwrap_or_default() as usize;
+                return;
             }
-            _ => self.pushed_window = Some((at, row.max_running_requests)),
+        }
+        self.pushed_window = Some((at, row.max_running_requests));
+        if let Some(width) = width {
+            self.pushed_width = width as usize;
         }
     }
 
@@ -1440,17 +1465,20 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         if let Some(stated) = file.samples.get_mut(at) {
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
-            if file.pusher.dp_rank().is_none() {
+            let width = if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
-                if let Some(width) = record.dp_rank_count() {
+                let width = record.dp_rank_count();
+                if let Some(width) = width {
                     report.loads[at].is_placeholder = width == 0;
-                    if width > 0 {
-                        stated.pushed_width = width as usize;
-                    }
                 }
-            }
+                width.filter(|&width| width > 0)
+            } else {
+                None
+            };
             if *worker.connection_mode() == ConnectionMode::Grpc {
-                stated.order_window(&mut report.loads[at], sampled_at);
+                stated.order_window(&mut report.loads[at], sampled_at, width);
+            } else if let Some(width) = width {
+                stated.pushed_width = width as usize;
             }
         }
         let pushed_floor = file.pushed_dp_ranks(file.report.loads.len());
@@ -1630,7 +1658,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 Some(file) => file
                     .coverage
                     .floor()
-                    .max(file.advertised_pushed_dp_ranks())
+                    .max(file.reported_width())
                     .max(file.report.loads.len()),
                 None => self
                     .polled_dp_ranks
@@ -1737,7 +1765,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     } else {
                         sample.pushed_width
                     };
-                    *sample = RankSample::polled(at, version, pushed_width);
+                    *sample = sample.polled(at, version, pushed_width, row.max_running_requests);
                     return true;
                 }
                 // An omitted pre-poll row stays out of overload verdicts until

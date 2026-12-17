@@ -395,10 +395,8 @@ async fn a_pushed_load_record_becomes_the_workers_report_at_the_next_publish() {
     assert_eq!(report.dp_rank_count, 2);
 }
 
-/// A rank can replay an older sample while its peer keeps reporting.
-/// The replay still supplies the load and the sample time for routing.
-#[tokio::test]
-async fn a_grpc_replay_cannot_raise_a_ranks_running_window() {
+/// A registered gRPC worker whose running window comes from load records.
+fn window_worker() -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
     let (registry, monitor) = build_monitor();
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://window:9000")
@@ -408,6 +406,14 @@ async fn a_grpc_replay_cannot_raise_a_ranks_running_window() {
     );
     worker.set_status(WorkerStatus::Ready);
     registry.register(worker.clone()).unwrap();
+    (monitor, worker)
+}
+
+/// A rank can replay an older sample while its peer keeps reporting.
+/// The replay still supplies the load and the sample time for routing.
+#[tokio::test]
+async fn a_grpc_replay_cannot_raise_a_ranks_running_window() {
+    let (monitor, worker) = window_worker();
     let start = Instant::now();
     let push = |rank, ms, age_ms, limit, running| {
         let record = common::EngineLoad {
@@ -453,6 +459,80 @@ async fn a_grpc_replay_cannot_raise_a_ranks_running_window() {
     push(0, 90, 10, 16, 2);
     monitor.flush_pushed();
     assert_eq!(worker.max_running_requests(), Some(18));
+
+    push(0, 100, 0, 4, 1);
+    push(0, 110, 20, 0, 2);
+    monitor.flush_pushed();
+    let snapshot = monitor.load_state.snapshot();
+    assert_eq!(
+        snapshot.get(worker.url()).unwrap().loads[0].max_running_requests,
+        4
+    );
+    assert_eq!(worker.max_running_requests(), Some(10));
+}
+
+/// An older width must not make a partial set of newer limits look complete.
+#[tokio::test]
+async fn a_grpc_replay_cannot_drop_a_missing_rank() {
+    let (monitor, worker) = window_worker();
+    let start = Instant::now();
+    for (ms, age_ms, width, limit, reported, window) in [
+        (0, 0, Some(1), 4, 1, 4),
+        (10, 0, Some(2), 16, 2, 4),
+        (20, 20, Some(1), 4, 2, 4),
+        // A wider replay keeps its own report partial. A later legacy
+        // push still sees the last ordered width of two.
+        (30, 30, Some(3), 4, 3, 4),
+        (40, 0, None, 16, 2, 4),
+        (50, 0, Some(1), 6, 1, 6),
+    ] {
+        let record = common::EngineLoad {
+            dp_rank_count: width,
+            max_running_requests: limit,
+            age_ms,
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, 0, &record, start + Duration::from_millis(ms));
+        monitor.flush_pushed();
+        assert_eq!(worker.max_running_requests(), Some(window));
+        let snapshot = monitor.load_state.snapshot();
+        let report = snapshot.get(worker.url()).unwrap();
+        assert_eq!((report.loads.len(), report.dp_rank_count), (1, reported));
+    }
+}
+
+/// A poll can replace the limit without making earlier pushes new again.
+#[tokio::test]
+async fn a_grpc_replay_cannot_replace_a_polled_limit_on_a_retained_rank() {
+    let (monitor, worker) = window_worker();
+    let start = Instant::now() - Duration::from_millis(100);
+    let mut record = pushed(1);
+    record.snapshot.max_running_requests = 8;
+    monitor.apply_pushed_load(&worker, 0, &record, start);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(8));
+    polled(
+        &monitor,
+        &worker,
+        WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                max_running_requests: 4,
+                max_total_num_tokens: 1000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(worker.max_running_requests(), Some(4));
+
+    for (ms, age, limit) in [(110, 120, 16), (120, 140, 8)] {
+        record.age = Duration::from_millis(age);
+        record.snapshot.max_running_requests = limit;
+        monitor.apply_pushed_load(&worker, 0, &record, start + Duration::from_millis(ms));
+    }
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(4));
 }
 
 /// A record for a worker the registry no longer holds as this incarnation
