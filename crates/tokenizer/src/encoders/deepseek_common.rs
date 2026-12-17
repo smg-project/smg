@@ -391,6 +391,24 @@ pub(super) const KEPT_ROLES: &[&str] = &[
     "direct_search_results",
 ];
 
+/// Action [`drop_thinking_messages`] takes on one message.
+enum Dropped {
+    Kept,
+    Stripped,
+    Gone,
+}
+
+fn dropped(at: usize, msg: &Value, last_user_idx: Option<usize>, kept_roles: &[&str]) -> Dropped {
+    let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+    if kept_roles.contains(&role) || at_or_after_last_user(at, last_user_idx) {
+        Dropped::Kept
+    } else if role == "assistant" {
+        Dropped::Stripped
+    } else {
+        Dropped::Gone
+    }
+}
+
 /// Drop reasoning_content from earlier assistant turns and remove non-essential
 /// developer messages before the last user.
 ///
@@ -423,21 +441,35 @@ pub(super) fn drop_thinking_messages_keeping(
     messages.retain_mut(|msg| {
         let at = idx;
         idx += 1;
-        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        if kept_roles.contains(&role) || at_or_after_last_user(at, last_user_idx) {
-            return true;
-        }
-        if role == "assistant" {
-            if let Some(obj) = msg.as_object_mut() {
-                obj.remove("reasoning_content");
+        match dropped(at, msg, last_user_idx, kept_roles) {
+            Dropped::Kept => true,
+            Dropped::Stripped => {
+                if let Some(obj) = msg.as_object_mut() {
+                    obj.remove("reasoning_content");
+                }
+                true
             }
-            return true;
+            Dropped::Gone => keep(msg),
         }
-        // developer + other roles before last_user_idx are dropped, unless
-        // `keep` holds to them.
-        keep(msg)
     });
     messages
+}
+
+/// Whether [`drop_thinking_messages`] would remove or edit any entry of `messages`.
+pub(super) fn drop_thinking_would_change(
+    messages: &[Value],
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+) -> bool {
+    messages.iter().enumerate().any(
+        |(at, msg)| match dropped(at, msg, last_user_idx, kept_roles) {
+            Dropped::Kept => false,
+            Dropped::Stripped => msg
+                .as_object()
+                .is_some_and(|obj| obj.contains_key("reasoning_content")),
+            Dropped::Gone => true,
+        },
+    )
 }
 
 /// Encode a single tool call's `arguments` value into `<DSML_TOKEN><parameter>`

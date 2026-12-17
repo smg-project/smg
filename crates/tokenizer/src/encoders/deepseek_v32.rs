@@ -16,9 +16,9 @@ use serde_json::Value;
 // are different algorithms and texts and stay here.
 use super::{
     deepseek_common::{
-        after_last_user, at_or_after_last_user, drop_thinking_messages, find_last_user_index,
-        push_tools_and_response_format, render_system_message, to_json, tool_schemas, Turn,
-        ASSISTANT, BOS, DSML, EOS, THINKING_END, THINKING_START, USER,
+        after_last_user, at_or_after_last_user, drop_thinking_messages, drop_thinking_would_change,
+        find_last_user_index, push_tools_and_response_format, render_system_message, to_json,
+        tool_schemas, Turn, ASSISTANT, BOS, DSML, EOS, THINKING_END, THINKING_START, USER,
     },
     marks, RendererProfile,
 };
@@ -139,8 +139,10 @@ Here are the functions available in JSONSchema format:
     )
 }
 
-fn user_msg(content: &str) -> String {
-    format!("{USER}{content}{ASSISTANT}")
+fn push_user_msg(prompt: &mut String, content: &str) {
+    prompt.push_str(USER);
+    prompt.push_str(content);
+    prompt.push_str(ASSISTANT);
 }
 
 /// Mirrors `encode_arguments_to_dsml`. `tool_call["arguments"]` is a JSON
@@ -202,41 +204,41 @@ fn equals_last_user(index: usize, last_user_idx: Option<usize>) -> bool {
 // ---------------------------------------------------------------------------
 
 fn render_message(
+    prompt: &mut String,
     index: usize,
     messages: &[Value],
     last_user_idx: Option<usize>,
     thinking_mode: ThinkingMode,
-) -> Result<String, DsEncodingError> {
+) -> Result<(), DsEncodingError> {
     let turn = Turn::read(index, messages)?;
-    let mut prompt = String::new();
 
     // The thinking token after a user or developer message opens the thinking
     // at the last user turn in thinking mode and closes it everywhere else.
     let opens_thinking = equals_last_user(index, last_user_idx) && thinking_mode.is_thinking();
 
     match turn.role {
-        "system" => render_system_message(&mut prompt, &turn, render_tools),
-        "developer" => render_developer(&mut prompt, &turn, opens_thinking)?,
-        "user" => render_user(&mut prompt, turn.content, opens_thinking),
+        "system" => render_system_message(prompt, &turn, render_tools),
+        "developer" => render_developer(prompt, &turn, opens_thinking)?,
+        "user" => render_user(prompt, turn.content, opens_thinking),
         "tool" => {
             let position = tool_result_position(index, messages)?;
             // The last result of a block opens the thinking from the last user
             // turn on in thinking mode (not the user message's rule above).
             let block_opens_thinking =
                 at_or_after_last_user(index, last_user_idx) && thinking_mode.is_thinking();
-            render_tool(&mut prompt, position, turn.content, block_opens_thinking);
+            render_tool(prompt, position, turn.content, block_opens_thinking);
         }
         "assistant" => {
             // The turn's thinking goes out in thinking mode after the last
             // user message.
             let emits_thinking =
                 thinking_mode.is_thinking() && after_last_user(index, last_user_idx);
-            render_assistant(&mut prompt, &turn, emits_thinking)?;
+            render_assistant(prompt, &turn, emits_thinking)?;
         }
         other => return Err(DsEncodingError::UnknownRole(other.to_string())),
     }
 
-    Ok(prompt)
+    Ok(())
 }
 
 /// The thinking token that follows a user, developer or final tool message:
@@ -267,7 +269,7 @@ fn render_developer(
     );
     let _ = write!(content_developer, "\n\n# The user's message is: {content}");
 
-    prompt.push_str(&user_msg(&content_developer));
+    push_user_msg(prompt, &content_developer);
     prompt.push_str(thinking_token(opens_thinking));
     Ok(())
 }
@@ -275,7 +277,7 @@ fn render_developer(
 /// A user message: its content between the user and assistant tokens, then
 /// the thinking token.
 fn render_user(prompt: &mut String, content: &str, opens_thinking: bool) {
-    prompt.push_str(&user_msg(content));
+    push_user_msg(prompt, content);
     prompt.push_str(thinking_token(opens_thinking));
 }
 
@@ -377,7 +379,15 @@ fn render_assistant(
     turn: &Turn<'_>,
     emits_thinking: bool,
 ) -> Result<(), DsEncodingError> {
-    let mut thinking_part = String::new();
+    if emits_thinking {
+        let has_reasoning = !turn.reasoning_content.is_empty();
+        let has_tool_calls = turn.tool_calls.is_some();
+        if !has_reasoning && !has_tool_calls {
+            return Err(DsEncodingError::MissingReasoningOrToolCalls(
+                turn.msg.to_string(),
+            ));
+        }
+    }
 
     let mut tool_calls_content = String::new();
     if let Some(tcs) = turn.tool_calls.as_deref() {
@@ -396,22 +406,11 @@ fn render_assistant(
         );
     }
 
-    let summary_content = turn.content;
-
     if emits_thinking {
-        let has_reasoning = !turn.reasoning_content.is_empty();
-        let has_tool_calls = turn.tool_calls.is_some();
-        if !has_reasoning && !has_tool_calls {
-            return Err(DsEncodingError::MissingReasoningOrToolCalls(
-                turn.msg.to_string(),
-            ));
-        }
-        thinking_part.push_str(turn.reasoning_content);
-        thinking_part.push_str(THINKING_END);
+        prompt.push_str(turn.reasoning_content);
+        prompt.push_str(THINKING_END);
     }
-
-    prompt.push_str(&thinking_part);
-    prompt.push_str(summary_content);
+    prompt.push_str(turn.content);
     prompt.push_str(&tool_calls_content);
     prompt.push_str(EOS);
     Ok(())
@@ -455,7 +454,20 @@ pub(crate) fn render_messages(
     // `developer` message as written (its developer-to-system rewrite belongs
     // to its template path, which this encoder never takes), so the vendor
     // encoding's developer branch renders it: a user turn under a heading.
-    let mut full_messages: Vec<Value> = marks::without_marks(messages).into_owned();
+    const KEPT: &[&str] = &["user", "system", "tool"];
+    let clean = marks::without_marks(messages);
+    let owned_dropped;
+    let full_messages: &[Value] = if thinking_mode.is_thinking() && params.drop_thinking {
+        let last_user_idx = find_last_user_index(&clean);
+        if drop_thinking_would_change(&clean, last_user_idx, KEPT) {
+            owned_dropped = drop_thinking_messages(clean.into_owned(), last_user_idx, KEPT);
+            &owned_dropped
+        } else {
+            &clean
+        }
+    } else {
+        &clean
+    };
 
     let mut prompt = if params.add_default_bos_token {
         BOS.to_string()
@@ -463,21 +475,16 @@ pub(crate) fn render_messages(
         String::new()
     };
 
-    if thinking_mode.is_thinking() && params.drop_thinking {
-        let last_user_idx = find_last_user_index(&full_messages);
-        full_messages =
-            drop_thinking_messages(full_messages, last_user_idx, &["user", "system", "tool"]);
-    }
-
     // Read behind the drop, which can move the last user turn.
-    let last_user_idx = find_last_user_index(&full_messages);
+    let last_user_idx = find_last_user_index(full_messages);
     for idx in 0..full_messages.len() {
-        prompt.push_str(&render_message(
+        render_message(
+            &mut prompt,
             idx,
-            &full_messages,
+            full_messages,
             last_user_idx,
             thinking_mode,
-        )?);
+        )?;
     }
 
     Ok(prompt)
