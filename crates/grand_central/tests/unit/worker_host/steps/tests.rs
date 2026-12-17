@@ -120,7 +120,7 @@ impl Fixture {
                 retries_enabled: true,
                 circuit_breaker: Default::default(),
                 circuit_breaker_enabled: true,
-                overload_defaults: Default::default(),
+                overload_defaults: Some(Default::default()),
                 health: Default::default(),
                 health_endpoint: "/health".to_owned(),
                 zmq_startup_timeout_secs: 3,

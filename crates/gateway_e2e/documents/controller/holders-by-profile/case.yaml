@@ -1,0 +1,7 @@
+kind: refused
+command: smg-grand-central --spec-file
+spec: spec.yaml
+exit: 1
+contains:
+  - "bindings[1].profile"
+  - "a second profile that reads who holds a prompt by rows of its own"

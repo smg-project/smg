@@ -41,19 +41,15 @@ const DEFAULT_AUDIO_MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 static AUDIO_PROCESS_TIMEOUT: OnceLock<Duration> = OnceLock::new();
 static AUDIO_MAX_DECODED_BYTES: OnceLock<usize> = OnceLock::new();
 
-/// The highest sample rate a header is believed: the rate at which one second
-/// of mono `f32` fills the decoded-size cap (`DEFAULT_AUDIO_MAX_DECODED_BYTES`
-/// over the sample size, 67 108 864 Hz), so a longer clip at a higher rate is
-/// over the cap anyway. Nothing real is stored within two decades of it: PCM
-/// tops out at 768 kHz, and the external decoder renders DSD at 352.8 kHz
-/// (DSD64) to 5.6 MHz (DSD1024); one flipped bit in a WAV's rate field (8 kHz
-/// read as 2 147 491 648 Hz) is 32 times past it. A header above the bound is
-/// a corrupt field, refused before a decoder is built; the cost of a rate
-/// below it is bounded by the cap on the decode and by the resampler's own
-/// kernel bound (`transforms::MAX_RESAMPLE_KERNEL_LEN`) on the resample. Both
-/// decoders read the bound here, the in-process one from the container's
-/// codec parameters and from its decoded buffers, the external one from its
-/// probe, so it lives in one place.
+/// The highest sample rate a header is believed: the rate at which one second of mono `f32` fills
+/// the decoded-size cap (`DEFAULT_AUDIO_MAX_DECODED_BYTES` over the sample size, 67 108 864 Hz), so
+/// a longer clip at a higher rate is over the cap anyway. Nothing real is stored within two decades
+/// of it: PCM tops out at 768 kHz, the external decoder renders DSD at 352.8 kHz (DSD64) to 5.6 MHz
+/// (DSD1024), and one flipped bit in a WAV's rate field (8 kHz read as 2 147 491 648 Hz) is 32
+/// times past it. A header above it is a corrupt field, refused before a decoder is built; the cost
+/// of a rate below it is bounded by the cap on the decode and by
+/// `transforms::MAX_RESAMPLE_KERNEL_LEN` on the resample. Both decoders read it here: the
+/// in-process one from the codec parameters and decoded buffers, the external one from its probe.
 const MAX_AUDIO_SAMPLE_RATE_HZ: usize = DEFAULT_AUDIO_MAX_DECODED_BYTES / size_of::<f32>();
 
 #[derive(Debug, Clone, PartialEq)]
@@ -447,13 +443,11 @@ fn ensure_vorbis_tables_within(
     }
 }
 
-/// The bytes of the tables the Vorbis setup header in `extra_data` makes the
-/// decoder build, codebook by codebook, or the length of the first codeword
-/// the decoder does not take (see [`codebook_table_bytes`]). The decoder keeps
-/// every table it builds until a codebook does not read; the sum stops at the
-/// first codebook whose fields do not read. The extra data is the
-/// identification header followed by the setup header, or the three headers
-/// in Xiph lacing.
+/// The bytes of the tables the Vorbis setup header in `extra_data` makes the decoder build,
+/// codebook by codebook, or the length of the first codeword the decoder does not take (see
+/// [`codebook_table_bytes`]). The decoder keeps every table it builds until a codebook does not
+/// read, so the sum stops at the first codebook whose fields do not read. `extra_data` is the
+/// identification header followed by the setup header, or the three headers in Xiph lacing.
 fn vorbis_table_bytes(extra_data: &[u8]) -> Option<Result<usize, u8>> {
     let setup = if extra_data.first() == Some(&2) {
         let (ident, rest) = xiph_lace(extra_data.get(1..)?)?;
@@ -474,14 +468,11 @@ fn vorbis_table_bytes(extra_data: &[u8]) -> Option<Result<usize, u8>> {
     Some(Ok(bytes))
 }
 
-/// The bytes the decoder builds for the codebook at the front of `bits`: the
-/// codeword table of its used entries and its lookup table, where it carries
-/// one; `Err` with the length where a run of entries stands at a length the
-/// decoder does not take (a byte, as it stores a length, outside 1 to 32, the
-/// lengths its own table holds); or `None` where a field the walk reads (the
-/// sync, the bounds, the lengths, the lookup type) does not read. Past that
-/// bound, the walk does not check that the lengths form a code the decoder
-/// takes.
+/// The bytes the decoder builds for the codebook at the front of `bits`: the codeword table of its
+/// used entries and its lookup table, where it carries one; `Err` with the length where a run of
+/// entries stands at a length the decoder does not take (a byte, as it stores a length, outside 1
+/// to 32); or `None` where a field the walk reads (the sync, the bounds, the lengths, the lookup
+/// type) does not read. The walk does not check that the lengths form a code the decoder takes.
 fn codebook_table_bytes(bits: &mut LsbBits<'_>) -> Option<Result<usize, u8>> {
     if bits.read(24)? != 0x56_4342 {
         return None;
@@ -701,17 +692,15 @@ fn write_temp_audio_file(
     Ok(input_file)
 }
 
-/// Runs a decoder command to completion under the audio process timeout. A
-/// decoder this process cannot start (not installed, not executable) is this
-/// process's ([`MediaConnectorError::DecoderUnavailable`]), reported in the
-/// operator's terms, and so is the command's own I/O (a pipe that breaks:
-/// [`MediaConnectorError::DecodeIo`]); only what the decoder says about the
-/// clip, and a decode that runs out of its time, is the media's. Standard
-/// output is read to `stdout_limit`, the bound of the caller (a decode its
-/// decoded byte limit and a sample past it, a probe the text bound of the
-/// video probes); one byte more ends the run, refused as over the decoded
-/// limit where it passes it and as over the bound of the caller otherwise.
-/// Of the diagnostics, what [`read_decoder_text`] keeps is kept.
+/// Runs a decoder command to completion under the audio process timeout. A decoder this process
+/// cannot start (not installed, not executable) is this process's fault
+/// ([`MediaConnectorError::DecoderUnavailable`], reported in the operator's terms), and so is the
+/// command's own I/O (a broken pipe: [`MediaConnectorError::DecodeIo`]); only what the decoder says
+/// about the clip, and a decode that runs out of its time, is the media's. Standard output is read
+/// to `stdout_limit`, the caller's bound (a decode its decoded byte limit and a sample past it, a
+/// probe the text bound of the video probes); one byte more ends the run, refused as over the
+/// decoded limit where it passes it and as over the caller's bound otherwise. Of the diagnostics,
+/// what [`read_decoder_text`] keeps is kept.
 async fn run_audio_command_output(
     mut command: Command,
     program: &'static str,
@@ -1100,10 +1089,8 @@ mod tests {
         caf
     }
 
-    /// A track that states its largest packet has the decoder build a buffer
-    /// of that many frames before the first packet is read. A packet past the
-    /// decoded-size cap is the size refusal before the decoder is built; the
-    /// same clip stating a packet the cap holds decodes its one sample.
+    /// A packet the track states past the decoded-size cap is the size refusal before the decoder
+    /// is built; the same clip stating a packet the cap holds decodes its one sample.
     #[test]
     fn a_stated_packet_past_the_decoded_cap_is_refused_before_the_decoder_is_built() {
         let cap = 256 * size_of::<f32>();
@@ -1164,15 +1151,10 @@ mod tests {
         assert!(error.to_string().contains("Symphonia timed out"));
     }
 
-    /// A header whose rate field is corrupt (8 kHz with one bit flipped reads
-    /// 2 147 491 648 Hz) is refused from the probed parameters, before a
-    /// decoder is built: the rate would otherwise size a resampling kernel of
-    /// 35 M coefficients per phase downstream, minutes of work for a clip that
-    /// yields two samples. The same for a rate just past the bound; the rates
-    /// real files carry (PCM to 768 kHz, DSD as the external decoder renders
-    /// it) and the bound itself are decoded as they are. The refusal is the
-    /// decoder's verdict on the clip: the request's fault, answered as an
-    /// undecodable clip is.
+    /// A corrupt rate field (8 kHz with one bit flipped reads 2 147 491 648 Hz) or a rate just past
+    /// the bound is refused from the probed parameters before a decoder is built, as the clip's
+    /// fault; real rates (PCM to 768 kHz, DSD as the external decoder renders it) and the bound
+    /// itself decode.
     #[test]
     fn a_header_rate_above_the_bound_is_refused_before_the_clip_is_decoded() {
         assert_eq!(MAX_AUDIO_SAMPLE_RATE_HZ, 67_108_864);
@@ -1200,8 +1182,7 @@ mod tests {
         }
     }
 
-    /// A header that claims 0 Hz is refused the same way, before the clip is
-    /// decoded; it used to decode whole and fail in the frontend.
+    /// A header that claims 0 Hz is refused the same way, before the clip is decoded.
     #[test]
     fn a_header_rate_of_zero_is_refused_before_the_clip_is_decoded() {
         let error = decode_audio_mono_f32_symphonia(Bytes::from(wav_i16(0, 1, &[0; 480])))
@@ -1212,9 +1193,8 @@ mod tests {
         );
     }
 
-    /// A channel count the format cannot carry (none, or more than the
-    /// container has positions for) is refused at the probe, before any
-    /// sample is decoded.
+    /// A channel count the format cannot carry (none, or more than the container has positions for)
+    /// is refused at the probe, before any sample is decoded.
     #[test]
     fn a_channel_count_the_format_cannot_carry_is_refused_at_the_probe() {
         for channels in [0_u16, 1_000] {
@@ -1229,9 +1209,8 @@ mod tests {
         }
     }
 
-    /// The external probe's rate is held to the same bound, so the external
-    /// decoder never runs for a header the in-process one refuses: a rate of
-    /// 0, one above the bound, or no whole number at all.
+    /// The external probe's rate is held to the same bound (0, above it, or no whole number is
+    /// refused), so the external decoder never runs for a header the in-process one refuses.
     #[test]
     fn a_probed_rate_is_held_to_the_same_bound() {
         assert_eq!(parse_probed_sample_rate("16000\n").unwrap(), 16_000);
@@ -1265,9 +1244,8 @@ mod tests {
         assert_eq!(audio_temp_suffix(b"\0\0\0\x18ftypM4A "), ".m4a");
     }
 
-    /// A decoder this process cannot start is this process's fault, not the
-    /// media's, whatever clip the request sent: the executable is not there,
-    /// or is there but cannot be run. The operator's words stay on the error.
+    /// A decoder this process cannot start (missing, or there but not runnable) is this process's
+    /// fault, not the media's, whatever the clip; the operator's words stay on the error.
     #[tokio::test]
     async fn a_decoder_that_cannot_start_is_our_fault() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -1346,9 +1324,8 @@ mod tests {
         assert_eq!(error.fault(), MediaFault::Client);
     }
 
-    /// A probe answers a short text: one that writes past the text bound of
-    /// the video probes is refused as over that bound, not by the size error
-    /// of a decode, and its read ends there.
+    /// A probe answers a short text: one that writes past the video probes' text bound is refused
+    /// as over that bound, not by a decode's size error, and its read ends there.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_probe_past_the_text_bound_is_refused_as_a_probe() {
@@ -1367,10 +1344,8 @@ mod tests {
         );
     }
 
-    /// The scratch file the external decoder reads from is this process's
-    /// own: in a directory that is not there (or not writable) the error is
-    /// this process's fault, whatever bytes the request sent; the same bytes
-    /// in a writable directory are written as they are.
+    /// In a missing or unwritable directory the scratch file's error is this process's fault,
+    /// whatever bytes the request sent; in a writable one the same bytes are written as they are.
     #[test]
     fn a_scratch_file_that_cannot_be_written_is_our_fault() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -1386,9 +1361,8 @@ mod tests {
         assert_eq!(error.fault(), MediaFault::Internal);
     }
 
-    /// Bytes no decoder can read are the request's fault, whether the
-    /// external decoder ran and said so or could not start at all: the
-    /// in-process decoder's verdict stands when the fallback judged nothing.
+    /// Bytes no decoder can read are the request's fault, whether the external decoder ran and said
+    /// so or could not start; the in-process verdict stands when the fallback judged nothing.
     #[tokio::test]
     async fn a_clip_no_decoder_can_read_is_the_requests() {
         let error = decode_audio_mono_f32(Bytes::from_static(b"not audio at all"))
@@ -1454,11 +1428,9 @@ mod tests {
         })
     }
 
-    /// The bytes the walk counts beside its lookup table for a codebook of
-    /// [`vorbis_extra_data`]: a codeword table of one block of 2^4 entries.
-    /// Its lengths (512 of one bit) form no code the decoder takes: the
-    /// decoder refuses that codebook and builds no codeword table for it; the
-    /// walk does not check the code.
+    /// The bytes the walk counts beside its lookup table for a codebook of [`vorbis_extra_data`]: a
+    /// codeword table of one block of 2^4 entries. Its 512 one-bit lengths form no code the decoder
+    /// takes, so the decoder builds no codeword table for it; the walk does not check the code.
     const PER_CODEBOOK: usize = 16 * 8;
 
     /// Vorbis extra data: the identification header, then a setup header of
@@ -1478,10 +1450,9 @@ mod tests {
         data
     }
 
-    /// The lookup tables a Vorbis setup header unpacks when its decoder is
-    /// made are held to the decoded-size cap before that, in both forms of the
-    /// extra data: two tables pass a cap that holds one and fit a cap that
-    /// holds both; a codebook with no table adds nothing.
+    /// The lookup tables a Vorbis setup header unpacks when its decoder is made are held to the
+    /// decoded-size cap first, in both forms of the extra data: two tables pass a cap that holds
+    /// one and fit a cap that holds both; a codebook with no table adds nothing.
     #[test]
     fn the_lookup_tables_of_a_vorbis_setup_are_held_to_the_decoded_cap() {
         let one_table = 512 * 16 * size_of::<f32>();
@@ -1511,13 +1482,11 @@ mod tests {
         }
     }
 
-    /// The walk keeps the sum of the tables ahead of a codebook it does not
-    /// read: two tables ahead of a codebook of a lookup type the decoder
-    /// refuses pass a cap that holds one. A setup cut inside its first
-    /// codebook holds no table; a header cut ahead of its codebooks is left to
-    /// the decoder. The case pins the walk: the lengths of this fixture form
-    /// no code the decoder takes, so the decoder itself stops at the first
-    /// codebook, holding its lookup table alone.
+    /// The walk keeps the sum of the tables ahead of a codebook it does not read: two tables ahead
+    /// of a codebook of a lookup type the decoder refuses pass a cap that holds one. A setup cut
+    /// inside its first codebook holds no table; a header cut ahead of its codebooks is left to the
+    /// decoder. The fixture's lengths form no code the decoder takes, so the decoder itself stops
+    /// at the first codebook, holding its lookup table alone.
     #[test]
     fn the_tables_ahead_of_a_vorbis_codebook_that_does_not_read_are_held() {
         let one_table = 512 * 16 * size_of::<f32>();
@@ -1539,11 +1508,10 @@ mod tests {
         assert_eq!(vorbis_table_bytes(&cut[..37]), None);
     }
 
-    /// The codeword table the decoder builds for a codebook counts as the
-    /// decoder keeps it: one codebook without a lookup table whose 512
-    /// codewords take 9 bits builds a root block and a block for each 8-bit
-    /// prefix, 2^8 entries each, grown on one vector that may hold twice
-    /// those entries, and passes a cap that holds the table's entries alone.
+    /// The codeword table counts as the decoder keeps it: one codebook with no lookup table whose
+    /// 512 codewords take 9 bits builds a root block and a block for each 8-bit prefix, 2^8 entries
+    /// each, grown on one vector that may hold twice those entries, and passes a cap that holds the
+    /// entries alone.
     #[test]
     fn the_codeword_table_of_a_vorbis_codebook_is_held_to_the_decoded_cap() {
         let setup = vorbis_setup(1, |bits| {
@@ -1636,10 +1604,9 @@ mod tests {
         page
     }
 
-    /// The tables of a Vorbis setup are held to the decoded-size cap on the
-    /// decode path: an Ogg clip of the three headers and one audio packet is
-    /// refused for its two tables under a cap that holds one, before its
-    /// decoder is built, and passes that check under a cap of two.
+    /// On the decode path an Ogg clip of the three headers and one audio packet is refused for its
+    /// two Vorbis tables under a cap that holds one, before its decoder is built, and passes that
+    /// check under a cap of two.
     #[test]
     fn an_ogg_vorbis_clip_is_held_to_the_decoded_cap_before_its_decoder_is_built() {
         let one_table = 512 * 16 * size_of::<f32>();
