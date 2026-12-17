@@ -66,13 +66,20 @@ pub struct DecodedAudio {
 /// scratch file, pipe or task, and a decoder it cannot start, are its own
 /// (see [`MediaConnectorError::fault`]).
 pub async fn decode_audio_mono_f32(bytes: Bytes) -> Result<DecodedAudio, MediaConnectorError> {
-    match audio_decode_backend_override() {
-        Some("symphonia") => decode_audio_with_symphonia_blocking(bytes).await,
+    decode_audio_mono_f32_for_backend(bytes, audio_decode_backend_override()).await
+}
+
+async fn decode_audio_mono_f32_for_backend(
+    bytes: Bytes,
+    backend: Option<&str>,
+) -> Result<DecodedAudio, MediaConnectorError> {
+    match backend {
+        Some("symphonia") => decode_audio_with_symphonia_blocking(bytes, false).await,
         Some("ffmpeg") => decode_audio_with_ffmpeg(bytes).await,
         Some(backend) => Err(MediaConnectorError::decoder_unavailable(format!(
             "unsupported SMG_AUDIO_DECODE_BACKEND={backend}; expected auto, symphonia, or ffmpeg"
         ))),
-        None => match decode_audio_with_symphonia_blocking(bytes.clone()).await {
+        None => match decode_audio_with_symphonia_blocking(bytes.clone(), true).await {
             Ok(decoded) => Ok(decoded),
             Err(symphonia_error) => {
                 debug!(
@@ -97,11 +104,18 @@ pub async fn decode_audio_mono_f32(bytes: Bytes) -> Result<DecodedAudio, MediaCo
 
 async fn decode_audio_with_symphonia_blocking(
     bytes: Bytes,
+    allow_direct_wav: bool,
 ) -> Result<DecodedAudio, MediaConnectorError> {
-    task::spawn_blocking(move || decode_audio_mono_f32_symphonia(bytes))
-        .await
-        .map_err(MediaConnectorError::Blocking)?
-        .map_err(audio_decode)
+    task::spawn_blocking(move || {
+        if allow_direct_wav {
+            decode_audio_mono_f32_in_process(bytes)
+        } else {
+            decode_audio_mono_f32_symphonia(bytes)
+        }
+    })
+    .await
+    .map_err(MediaConnectorError::Blocking)?
+    .map_err(audio_decode)
 }
 
 /// What a decoder said about the clip: the media's fault; a clip over the decoded-size cap is the
@@ -122,6 +136,26 @@ fn audio_decode(error: TransformError) -> MediaConnectorError {
     }
 }
 
+fn decode_audio_mono_f32_in_process(bytes: Bytes) -> Result<DecodedAudio, TransformError> {
+    decode_audio_mono_f32_in_process_with_limits(
+        bytes,
+        audio_max_decoded_bytes(),
+        audio_process_timeout(),
+    )
+}
+
+fn decode_audio_mono_f32_in_process_with_limits(
+    bytes: Bytes,
+    max_decoded_bytes: usize,
+    timeout: Duration,
+) -> Result<DecodedAudio, TransformError> {
+    let started = Instant::now();
+    if let Some(result) = try_decode_wav_pcm_mono_f32(&bytes, max_decoded_bytes, started, timeout) {
+        return result;
+    }
+    decode_audio_mono_f32_symphonia_only(bytes, max_decoded_bytes, started, timeout)
+}
+
 pub(crate) fn decode_audio_mono_f32_symphonia(
     bytes: Bytes,
 ) -> Result<DecodedAudio, TransformError> {
@@ -137,11 +171,7 @@ fn decode_audio_mono_f32_symphonia_with_limits(
     max_decoded_bytes: usize,
     timeout: Duration,
 ) -> Result<DecodedAudio, TransformError> {
-    let started = Instant::now();
-    if let Some(result) = try_decode_wav_pcm_mono_f32(&bytes, max_decoded_bytes, started, timeout) {
-        return result;
-    }
-    decode_audio_mono_f32_symphonia_only(bytes, max_decoded_bytes, started, timeout)
+    decode_audio_mono_f32_symphonia_only(bytes, max_decoded_bytes, Instant::now(), timeout)
 }
 
 fn decode_audio_mono_f32_symphonia_only(
@@ -293,6 +323,13 @@ fn decode_audio_mono_f32_symphonia_only(
 const SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET: usize = 1_152;
 
 #[cfg(test)]
+static DIRECT_WAV_WATCH_RATE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static DIRECT_WAV_WATCH_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
 thread_local! {
     static DIRECT_WAV_DEADLINE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -418,6 +455,10 @@ fn try_decode_wav_pcm_mono_f32(
     }
     if let Err(err) = ensure_sample_rate_within_bounds(sample_rate) {
         return Some(Err(err));
+    }
+    #[cfg(test)]
+    if DIRECT_WAV_WATCH_RATE.load(std::sync::atomic::Ordering::Relaxed) == sample_rate {
+        DIRECT_WAV_WATCH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     // Match Symphonia's refusal order before reserving `mono`: rate bound,
     // upfront packet buffer cap, pre-loop deadline, then running byte cap.
@@ -1032,14 +1073,18 @@ async fn run_audio_command_checked(
     Ok(output)
 }
 
+fn parse_audio_decode_backend(value: &str) -> Option<String> {
+    let trimmed = value.trim().to_ascii_lowercase();
+    (!trimmed.is_empty() && trimmed != "auto").then_some(trimmed)
+}
+
 fn audio_decode_backend_override() -> Option<&'static str> {
     static BACKEND: OnceLock<Option<String>> = OnceLock::new();
     BACKEND
         .get_or_init(|| {
             std::env::var("SMG_AUDIO_DECODE_BACKEND")
                 .ok()
-                .map(|value| value.trim().to_ascii_lowercase())
-                .filter(|value| !value.is_empty() && value != "auto")
+                .and_then(|value| parse_audio_decode_backend(&value))
         })
         .as_deref()
 }
@@ -2096,7 +2141,7 @@ mod tests {
                 try_decode_wav_pcm_mono_f32(&w, cap, Instant::now(), to).is_none(),
                 "{name}"
             );
-            let a = decode_audio_mono_f32_symphonia_with_limits(Bytes::from(w.clone()), cap, to);
+            let a = decode_audio_mono_f32_in_process_with_limits(Bytes::from(w.clone()), cap, to);
             let b = decode_audio_mono_f32_symphonia_only(Bytes::from(w), cap, Instant::now(), to);
             match (a, b) {
                 (Ok(x), Ok(y)) => assert_bits_eq(&x, &y, name),
@@ -2261,5 +2306,74 @@ mod tests {
                 "deadline check count for {frames} frames"
             );
         }
+    }
+
+    /// Direct WAV shortcut runs only in `auto` mode; explicit `symphonia`, `ffmpeg`, and unknown
+    /// `SMG_AUDIO_DECODE_BACKEND` values follow their documented routing.
+    #[tokio::test]
+    async fn direct_wav_runs_only_in_auto_backend() {
+        use std::sync::atomic::Ordering;
+
+        assert_eq!(parse_audio_decode_backend(""), None);
+        assert_eq!(parse_audio_decode_backend("   "), None);
+        assert_eq!(parse_audio_decode_backend("auto"), None);
+        assert_eq!(parse_audio_decode_backend(" AUTO "), None);
+        assert_eq!(
+            parse_audio_decode_backend(" SYMPHONIA ").as_deref(),
+            Some("symphonia")
+        );
+        assert_eq!(
+            parse_audio_decode_backend("FFmpeg").as_deref(),
+            Some("ffmpeg")
+        );
+        assert_eq!(
+            parse_audio_decode_backend("bogus").as_deref(),
+            Some("bogus")
+        );
+
+        const WATCH_SR: u32 = 19_993;
+        let wav = Bytes::from(make_wav(
+            (1, 1, WATCH_SR, 16),
+            &[],
+            &[],
+            &[0, 16, 0, 32],
+            &[],
+        ));
+        let expected = decode_audio_mono_f32_symphonia_only(
+            wav.clone(),
+            DEFAULT_AUDIO_MAX_DECODED_BYTES,
+            Instant::now(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        DIRECT_WAV_WATCH_RATE.store(WATCH_SR as usize, Ordering::SeqCst);
+        DIRECT_WAV_WATCH_HITS.store(0, Ordering::SeqCst);
+
+        let auto_out = decode_audio_mono_f32_for_backend(wav.clone(), None)
+            .await
+            .unwrap();
+        assert_bits_eq(&auto_out, &expected, "auto");
+        assert_eq!(DIRECT_WAV_WATCH_HITS.load(Ordering::SeqCst), 1);
+
+        let sym_out = decode_audio_mono_f32_for_backend(wav.clone(), Some("symphonia"))
+            .await
+            .unwrap();
+        assert_bits_eq(&sym_out, &expected, "symphonia");
+        assert_eq!(DIRECT_WAV_WATCH_HITS.load(Ordering::SeqCst), 1);
+
+        let bad_err = decode_audio_mono_f32_for_backend(wav.clone(), Some("bogus"))
+            .await
+            .unwrap_err();
+        assert!(bad_err.to_string().contains("bogus"), "{bad_err}");
+        assert_eq!(DIRECT_WAV_WATCH_HITS.load(Ordering::SeqCst), 1);
+
+        let ff_res = decode_audio_mono_f32_for_backend(wav, Some("ffmpeg")).await;
+        if let Ok(decoded) = ff_res {
+            assert_eq!(decoded.sample_rate, WATCH_SR as usize);
+        }
+        assert_eq!(DIRECT_WAV_WATCH_HITS.load(Ordering::SeqCst), 1);
+
+        DIRECT_WAV_WATCH_RATE.store(0, Ordering::SeqCst);
     }
 }
