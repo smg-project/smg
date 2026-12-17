@@ -1478,3 +1478,66 @@ fn a_card_keeps_its_own_aliases_and_takes_each_alias_of_the_map_once() {
 
     assert_eq!(card.aliases, ["second", "first", "third"]);
 }
+
+#[tokio::test]
+async fn prefill_and_encode_adopt_discovered_bootstrap_port_unless_configured() {
+    for (worker_type, configured, discovered, expected) in [
+        (WorkerType::Prefill, None, Some("8999"), Some(8999)),
+        (WorkerType::Encode, None, Some("9001"), Some(9001)),
+        (WorkerType::Prefill, Some(9100), Some("8999"), Some(9100)),
+        (WorkerType::Prefill, None, Some("0"), None),
+        (WorkerType::Decode, None, Some("8999"), None),
+        (WorkerType::Regular, None, Some("8999"), None),
+    ] {
+        let host = ordinary_host();
+        let mut spec = WorkerSpec::new("http://worker-p:8000");
+        spec.worker_type = worker_type;
+        spec.bootstrap_port = configured;
+        let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+        let mut labels = vec![("served_model_name", "m")];
+        if let Some(port) = discovered {
+            labels.push(("disaggregation_bootstrap_port", port));
+        }
+        data.discovered_labels = labels_of(&labels);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        let workers = ctx.data.actual_workers.as_ref().unwrap();
+        assert_eq!(
+            workers[0].bootstrap_port(),
+            expected,
+            "worker_type={worker_type:?} configured={configured:?} discovered={discovered:?}"
+        );
+        assert_eq!(
+            workers[0].metadata().spec.bootstrap_port,
+            configured,
+            "discovered port must not overwrite configured spec.bootstrap_port"
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_configured_bootstrap_port_label_is_rejected_before_merge() {
+    for bad in ["0", "70000", "abc", "8999\n"] {
+        let host = ordinary_host();
+        let mut spec = WorkerSpec::new("http://worker-p:8000");
+        spec.worker_type = WorkerType::Prefill;
+        spec.labels = labels_of(&[("disaggregation_bootstrap_port", bad)]);
+        let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+        data.discovered_labels = labels_of(&[
+            ("served_model_name", "m"),
+            ("disaggregation_bootstrap_port", "8999"),
+        ]);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let err = CreateLocalWorkerStep
+            .execute(&mut ctx)
+            .await
+            .expect_err("malformed operator bootstrap_port label must fail");
+        assert!(
+            err.to_string().contains("disaggregation_bootstrap_port"),
+            "unexpected error for {bad:?}: {err}"
+        );
+    }
+}
