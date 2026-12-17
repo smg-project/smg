@@ -2578,8 +2578,6 @@ impl<G: Generation> WorkerMonitor<G> {
                         polled_row.token_usage = row.token_usage;
                         polled_row.active_token_usage = row.active_token_usage;
                     }
-                    row.clone_from(polled_row);
-                    row.sampled_at.get_or_insert(received);
                     // Replacing obsolete telemetry cannot erase a different
                     // width sampled after this poll started.
                     let racing = sample
@@ -2593,7 +2591,39 @@ impl<G: Generation> WorkerMonitor<G> {
                     );
                     if keep_pressure {
                         next.push_clear_counted = sample.push_clear_counted;
+                        // The pressure and the two token counts can come
+                        // from different records. Check each sample against
+                        // the same cutoff before copying it across a swap.
+                        let current = |date: Option<Instant>| {
+                            date.and_then(|at| at.checked_add(PUSHED_ONE_WAY_MARGIN))
+                                .is_some_and(|end| end > pressure_cutoff)
+                        };
+                        let at = polled_row.sampled_at.unwrap_or(received).min(received);
+                        if current(sample.used) {
+                            polled_row.num_used_tokens = row.num_used_tokens;
+                            polled_row.kept.set(
+                                LoadTelemetry::USED_TOKENS,
+                                row.kept.contains(LoadTelemetry::USED_TOKENS),
+                            );
+                            polled_row.kept_used_tokens_age_ms = row.kept_used_tokens_age_ms;
+                            next.used = sample.used;
+                        } else {
+                            next.used = Some(at);
+                        }
+                        if current(sample.total) {
+                            polled_row.max_total_num_tokens = row.max_total_num_tokens;
+                            polled_row.kept.set(
+                                LoadTelemetry::TOTAL_TOKENS,
+                                row.kept.contains(LoadTelemetry::TOTAL_TOKENS),
+                            );
+                            polled_row.kept_total_tokens_age_ms = row.kept_total_tokens_age_ms;
+                            next.total = sample.total;
+                        } else {
+                            next.total = Some(at);
+                        }
                     }
+                    row.clone_from(polled_row);
+                    row.sampled_at.get_or_insert(received);
                     // Even a matching advertisement can corroborate a
                     // later remap before KV profiling completes.
                     if clear_floor {
