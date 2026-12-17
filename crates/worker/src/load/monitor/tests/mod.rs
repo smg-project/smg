@@ -525,6 +525,85 @@ async fn a_grpc_replay_can_arrive_before_the_first_publication() {
     assert_eq!(worker.max_running_requests(), Some(20));
 }
 
+#[tokio::test]
+async fn a_grpc_replay_cannot_complete_a_higher_partial_window() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    for (age, limits) in [(100, [16, 4]), (50, [4, 16])] {
+        push_window(&monitor, &worker, at, age, &limits);
+        monitor.flush_pushed();
+    }
+    monitor.apply_pushed_load(&worker, 0, &window_record(3, 12, 0), at);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(20));
+    for limits in [[16, 16], [16, 4]] {
+        push_window(&monitor, &worker, at, 100, &limits);
+        monitor.flush_pushed();
+        assert_eq!(worker.max_running_requests(), Some(20));
+    }
+    monitor.apply_pushed_load(&worker, 2, &window_record(3, 4, 0), at);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(32));
+}
+
+#[tokio::test]
+async fn a_grpc_replay_repeated_after_a_lower_first_publication_is_stable() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 50, &[4, 16]);
+    for _ in 0..2 {
+        push_window(&monitor, &worker, at, 100, &[12, 4]);
+        monitor.flush_pushed();
+        assert_eq!(worker.max_running_requests(), Some(16));
+    }
+    // The lower published total did not make the replayed 12 authoritative.
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 12, 0), at);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(16));
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_a_heartbeat_preserves_the_whole_window() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 50, &[4, 16]);
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 16, 0), at);
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 4, 100), at);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(20));
+    monitor.apply_pushed_load(
+        &worker,
+        1,
+        &window_record(2, 16, 0),
+        at + Duration::from_millis(1),
+    );
+    push_window(&monitor, &worker, at, 100, &[16, 4]);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(20));
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_promote_a_limit_from_a_discarded_poll() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 50), at);
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 16, 0), at);
+    polled(
+        &monitor,
+        &worker,
+        WorkerLoadResponse {
+            dp_rank_count: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(worker.max_running_requests(), Some(4));
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 50), at);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(4));
+}
+
 /// A lower total cannot promote a stale increase on just one rank.
 #[tokio::test]
 async fn a_grpc_replay_does_not_promote_a_stale_limit_in_a_lower_total() {
@@ -592,6 +671,14 @@ async fn a_grpc_replay_keeps_a_redistribution_when_a_poll_omits_both_ranks() {
 async fn a_grpc_replay_keeps_its_lower_limit_and_its_own_width() {
     let (monitor, worker) = window_worker();
     let at = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 16, 100), at);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), None);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 120), at);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(4));
+
+    let (monitor, worker) = window_worker();
     for (age_ms, width, limit) in [(0, 2, 16), (50, 1, 4)] {
         let record = window_record(width, limit, age_ms);
         monitor.apply_pushed_load(&worker, 0, &record, at);

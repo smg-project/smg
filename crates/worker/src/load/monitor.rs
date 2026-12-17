@@ -798,16 +798,22 @@ impl PushedFile {
             .ok()
     }
 
-    /// A replay cannot change a rank's published contribution. Before its
-    /// first complete publication, accept the ordered limits only if they
-    /// cannot raise the incoming total (e.g. a narrower replay after a
-    /// partial push). Compare excluded rows separately because only the
-    /// worker's whole-window sum includes them.
+    /// Compare whole sets of contributions. Mixing per-rank minima can
+    /// halve a window when slots move between ranks. Excluded rows only
+    /// count towards the worker's sum, so compare them separately.
     fn cap_replayed_window(&mut self, load: &mut WorkerLoadResponse) {
-        if *self.pusher.connection_mode() != ConnectionMode::Grpc {
+        if *self.pusher.connection_mode() != ConnectionMode::Grpc
+            || load.current_ranks().next().is_none()
+        {
             return;
         }
-        let mut difference = [0_i64; 2];
+        let mut groups = [WindowTotals::default(); 2];
+        // A partial report still exposes its own rows. Only a narrower
+        // advertisement can hide the width that went with an increase.
+        let width = load
+            .loads
+            .len()
+            .max(usize::try_from(load.dp_rank_count).unwrap_or_default());
         let mut complete = load.lists_every_rank();
         for row in &load.loads {
             complete &= !row.is_placeholder && row.max_running_requests > 0;
@@ -816,10 +822,12 @@ impl PushedFile {
             };
             if let Some(limit) = self.samples[i].pushed_limit {
                 complete &= limit.value > 0;
-                if !limit.published && limit.value > 0 {
-                    difference[usize::from(row.verdict_excluded)] +=
-                        i64::from(row.max_running_requests) - i64::from(limit.value);
-                }
+                let group = &mut groups[usize::from(row.verdict_excluded)];
+                group.incoming += i64::from(row.max_running_requests);
+                group.newest += i64::from(limit.contribution(width));
+                group.accepted += i64::from(limit.accepted.unwrap_or_default());
+                group.changed |= limit.accepted.is_none()
+                    || limit.pending_width.is_some_and(|needed| needed <= width);
             }
         }
         for row in &mut load.loads {
@@ -829,17 +837,32 @@ impl PushedFile {
             let Some(limit) = &mut self.samples[i].pushed_limit else {
                 continue;
             };
-            if limit.published
-                || difference[usize::from(row.verdict_excluded)] >= 0
-                || limit.value <= 0
-            {
-                row.max_running_requests = limit.value;
+            let group = &groups[usize::from(row.verdict_excluded)];
+            // A replay alone cannot increase the last complete window.
+            // With new evidence, compare against the incoming report.
+            let ceiling = if group.changed {
+                group.incoming
             } else {
-                // A lower total is no evidence for a higher individual limit.
-                limit.value = limit.value.min(row.max_running_requests);
+                group.accepted
+            };
+            if group.newest <= ceiling || limit.value <= 0 {
+                row.max_running_requests = limit.contribution(width);
+            } else if !group.changed {
+                row.max_running_requests = limit.accepted.unwrap_or(row.max_running_requests);
             }
-            limit.published |= complete && row.max_running_requests == limit.value;
-            self.report.loads[i].max_running_requests = row.max_running_requests;
+            if complete {
+                limit.accepted = Some(row.max_running_requests);
+                if limit.pending_width.is_some_and(|needed| needed <= width) {
+                    limit.pending_width = None;
+                }
+            }
+            // Keep a pending increase available if the missing ranks arrive.
+            self.report.loads[i].max_running_requests =
+                if limit.pending_width.is_some_and(|needed| needed > width) {
+                    limit.value
+                } else {
+                    row.max_running_requests
+                };
         }
     }
 
@@ -958,11 +981,33 @@ impl PushedFile {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct WindowTotals {
+    newest: i64,
+    incoming: i64,
+    accepted: i64,
+    changed: bool,
+}
+
+/// Keep the newest real push separate from the contribution accepted
+/// in the last complete report. A replay cannot supply missing ranks.
 #[derive(Clone, Copy)]
 struct PushedLimit {
     sampled_at: Instant,
     value: i32,
-    published: bool,
+    accepted: Option<i32>,
+    /// Width advertised with a change that has yet to reach a complete report.
+    pending_width: Option<usize>,
+}
+
+impl PushedLimit {
+    fn contribution(self, width: usize) -> i32 {
+        if self.pending_width.is_some_and(|needed| needed > width) {
+            self.value.min(self.accepted.unwrap_or(self.value))
+        } else {
+            self.value
+        }
+    }
 }
 
 /// A push can omit either fixed token count. Its age then dates back to
@@ -978,8 +1023,7 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     verdict_excluded: bool,
-    /// Newest real gRPC push time and the accepted limit (zero is unknown).
-    /// A poll replacing the row starts a new sequence.
+    /// A poll replacing the row starts a new sequence of gRPC limits.
     pushed_limit: Option<PushedLimit>,
     /// Latest positive `dp_rank_count` advertised by this rank's push on an
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
@@ -1502,10 +1546,13 @@ impl<G: Generation> WorkerMonitor<G> {
                     .pushed_limit
                     .is_none_or(|limit| sampled_at > limit.sampled_at)
             {
+                let value = report.loads[at].max_running_requests;
+                let accepted = stated.pushed_limit.and_then(|limit| limit.accepted);
                 stated.pushed_limit = Some(PushedLimit {
                     sampled_at,
-                    value: report.loads[at].max_running_requests,
-                    published: false,
+                    value,
+                    accepted,
+                    pending_width: (accepted != Some(value)).then_some(stated.pushed_width),
                 });
             }
         }
