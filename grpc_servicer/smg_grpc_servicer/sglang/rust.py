@@ -1091,19 +1091,9 @@ def refuse_epd_disaggregation(server_args: Any) -> None:
             "entrypoint runs that role on its own encoder server, not on a servicer"
         )
     if args.language_only:
-        from smg_grpc_servicer.sglang.rust_encode import (
-            SCHEDULER_RECEIVE_BACKENDS,
-            resolve_encoder_transfer_backend,
-        )
+        from smg_grpc_servicer.sglang.rust_encode import refuse_a_frontend_receiver
 
-        backend = resolve_encoder_transfer_backend(server_args)
-        if backend not in SCHEDULER_RECEIVE_BACKENDS:
-            raise ServicerConfigError(
-                f"The Rust servicer does not serve a language-only worker on the "
-                f"{backend!r} encoder transfer backend (the frontend receives and processes "
-                "the embeddings itself there); use one of "
-                f"{', '.join(SCHEDULER_RECEIVE_BACKENDS)}"
-            )
+        refuse_a_frontend_receiver(server_args, "Rust")
     if (
         args.disaggregation_mode == "prefill"
         and args.scheduler_count > 1
