@@ -1,16 +1,15 @@
 shows: Under consistent-hash behind not-overloaded every key an overloaded worker owns moves to the other worker, and returns to its owner once the load drops.
 
+gateway:
+  # Debug logging records each hash-ring fill so the bed waits for both workers
+  # to land on the ring before `home-a` runs.
+  args: [--log-level, debug]
+
 workers:
   - name: a
   - name: b
 
 script:
-  # A worker's registration starts the ring's fill before the bed sees the
-  # worker ready. No cell can read the ring: these reads only add time.
-  - until:
-      report_read: { worker: a, running: 0, waiting: 0 }
-  - until:
-      report_read: { worker: b, running: 0, waiting: 0 }
   # Point n of a worker stands at the hash of `<address>#n`, so `${a}#${n}`
   # hashes to `a` and `${b}#${n}` to `b` on any ports.
   - send:

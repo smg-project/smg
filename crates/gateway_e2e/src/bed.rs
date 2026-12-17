@@ -305,21 +305,21 @@ impl Bed {
         Ok(())
     }
 
-    /// Waits until `url` answers and `ready` takes the answer. It fails
-    /// when a program has ended, or at `deadline`, the bed's time to come
-    /// up, whatever a probe still on its way would answer.
-    async fn until_ready(
+    /// Waits until `url` answers and `ready` takes the answer, returning that
+    /// answer. It fails when a program has ended, or at `deadline`, the bed's
+    /// time to come up, whatever a probe still on its way would answer.
+    async fn until_ready_answer(
         &mut self,
         client: &Client,
         url: &str,
         deadline: Instant,
         ready: impl Fn(&str) -> bool,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let waited = timeout_at(deadline.into(), async {
             loop {
                 if let Ok(answer) = http::get_text(client, url).await {
                     if ready(&answer) {
-                        return Ok(());
+                        return Ok(answer);
                     }
                 }
                 self.standing()?;
@@ -335,6 +335,19 @@ impl Bed {
                 logs.join("\n")
             )
         })
+    }
+
+    /// Waits until `url` answers and `ready` takes the answer.
+    async fn until_ready(
+        &mut self,
+        client: &Client,
+        url: &str,
+        deadline: Instant,
+        ready: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        self.until_ready_answer(client, url, deadline, ready)
+            .await
+            .map(|_| ())
     }
 
     /// Fails where a program has ended or found a port taken. An end counts as
