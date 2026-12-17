@@ -725,6 +725,7 @@ impl From<proto::GetLoadsResponse> for openai_protocol::worker::WorkerLoadRespon
             aggregate,
             sampled_at: None,
             dp_rank_count_unverified: !resp.dp_rank_count_verified,
+            source: openai_protocol::worker::LoadReportSource::Poll,
         }
     }
 }

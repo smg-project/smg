@@ -198,6 +198,20 @@ pub enum SignalSource {
     Poll,
 }
 
+/// The signal source of a worker load report.
+#[cfg(any(feature = "in-process", feature = "worker-host"))]
+impl From<smg_worker::worker::LoadReportSource> for SignalSource {
+    fn from(source: smg_worker::worker::LoadReportSource) -> Self {
+        use smg_worker::worker::LoadReportSource;
+        match source {
+            LoadReportSource::None => Self::None,
+            LoadReportSource::Events => Self::Events,
+            LoadReportSource::Scrape => Self::Scrape,
+            LoadReportSource::Poll => Self::Poll,
+        }
+    }
+}
+
 /// The pool's overload regime, as the host reads it per decision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]

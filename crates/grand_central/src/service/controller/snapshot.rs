@@ -52,7 +52,7 @@ use crate::{
     document::operator::snapshot::{self, Rows, WorkerRowsQuery},
     engine::{
         records,
-        view::{Health, Session, SignalSource, WorkerId},
+        view::{Health, Session, WorkerId},
     },
     load::load_row,
     plugins::{grpc::view, shared::Shown},
@@ -807,7 +807,7 @@ fn load_sample(
 ) -> Option<proto::LoadSample> {
     let (report, sampled_at) = loads.report_or_kept(object.url())?;
     let role = records::stated_role(&object.metadata().spec);
-    let load = load_row(report, role, now, sampled_at, SignalSource::Poll);
+    let load = load_row(report, role, now, sampled_at, report.source.into());
     Some(proto::LoadSample {
         worker_id: id.0,
         // One sample a worker, under no rank: the report's ranks summed.

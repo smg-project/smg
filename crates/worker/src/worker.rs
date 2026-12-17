@@ -2186,6 +2186,20 @@ impl EngineAggregateMetricsSnapshot {
     }
 }
 
+/// Where a [`WorkerLoadResponse`] came from, recorded where the report is written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoadReportSource {
+    /// Synthetic starting record; no engine stated this load.
+    None,
+    /// Load records pushed on the worker's event stream.
+    Events,
+    /// Prometheus `/metrics` scrape of an engine without a native load route.
+    Scrape,
+    /// Polled load response (HTTP native route, gRPC `GetLoads`, or ZMQ).
+    #[default]
+    Poll,
+}
+
 /// Full load response for a single worker across all DP ranks.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -2210,6 +2224,11 @@ pub struct WorkerLoadResponse {
     #[serde(skip)]
     #[schemars(skip)]
     pub dp_rank_count_unverified: bool,
+    /// Where this report came from, recorded where the report is written.
+    /// Not serialized: provenance is process-local.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub source: LoadReportSource,
 }
 
 impl WorkerLoadResponse {
