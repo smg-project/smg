@@ -4819,3 +4819,739 @@ async fn a_reset_says_forget_for_a_lost_pusher_and_then_the_reset() {
         vec![Said::Forget("http://w:1".to_string(), true), Said::Reset]
     );
 }
+
+fn failed_poll(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>) {
+    let run = monitor.polls.lock().run;
+    let engine = vec![(Arc::clone(worker), None)];
+    assert!(monitor.publish_polled(
+        run,
+        worker.model_id(),
+        std::slice::from_ref(worker),
+        vec![PollAnswer::new(Instant::now(), None, engine)]
+    ));
+}
+
+/// A failed poll keeps a recent busy report's gauges, then writes `-1` to
+/// every rank once the kept report expires past `KEPT_REPORT_LIFE` while
+/// the worker is still `Ready`. A later report restores the live values.
+#[tokio::test]
+async fn a_failed_poll_clears_engine_gauges_once_a_kept_report_expires() {
+    let (registry, monitor) = build_monitor();
+    let worker = ready_worker("http://w:1", "m");
+    registry.register(Arc::clone(&worker)).unwrap();
+    let busy = PushedRecord {
+        snapshot: SchedulerLoadSnapshot {
+            cache_hit_rate: 0.75,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .with_requests(4, 2)
+    .token_usage(0.25);
+
+    // Push fresh, fail once to move into KeptForScoring with gauges held, then
+    // age the stored sample deterministically across KEPT_REPORT_LIFE and fail
+    // again to clear gauges to `-1`.
+    let recent = render_with_recorder(|| {
+        let now = Instant::now();
+        monitor.apply_pushed_load(&worker, 0, &busy, now);
+        monitor.apply_pushed_load(&worker, 3, &pushed(1), now);
+        monitor.flush_pushed();
+        failed_poll(&monitor, &worker);
+    });
+    assert!(monitor
+        .load_snapshot()
+        .report_or_kept("http://w:1")
+        .is_some());
+    assert!(running_series(&recent).ends_with(" 4"), "{recent}");
+    assert!(
+        series_with(&recent, "smg_engine_waiting_requests", "model=\"m\"").ends_with(" 2"),
+        "{recent}"
+    );
+    assert!(
+        series_with(&recent, "smg_engine_token_usage", "model=\"m\"").ends_with(" 0.25"),
+        "{recent}"
+    );
+    assert!(
+        series_with(&recent, "smg_engine_cache_hit_rate", "model=\"m\"").ends_with(" 0.75"),
+        "{recent}"
+    );
+    assert!(running_series_of(&recent, 3).ends_with(" 1"), "{recent}");
+
+    // Age the kept report past KEPT_REPORT_LIFE without sleeping or pushing a new row.
+    let aged_at = Instant::now()
+        .checked_sub(KEPT_REPORT_LIFE)
+        .expect("clock is older than KEPT_REPORT_LIFE");
+    monitor
+        .load_state
+        .set_sample_time_for_test("http://w:1", aged_at);
+    let expired = render_with_recorder(|| {
+        failed_poll(&monitor, &worker);
+    });
+    assert_eq!(worker.status(), WorkerStatus::Ready);
+    assert!(monitor
+        .load_snapshot()
+        .report_or_kept("http://w:1")
+        .is_none());
+    assert!(running_series(&expired).ends_with(" -1"), "{expired}");
+    assert!(
+        series_with(&expired, "smg_engine_waiting_requests", "model=\"m\"").ends_with(" -1"),
+        "{expired}"
+    );
+    assert!(
+        series_with(&expired, "smg_engine_token_usage", "model=\"m\"").ends_with(" -1"),
+        "{expired}"
+    );
+    assert!(
+        series_with(&expired, "smg_engine_cache_hit_rate", "model=\"m\"").ends_with(" -1"),
+        "{expired}"
+    );
+    assert!(running_series_of(&expired, 3).ends_with(" -1"), "{expired}");
+
+    // A partial push after expiry restores gauges for every rank it republishes.
+    let recovered = render_with_recorder(|| {
+        monitor.apply_pushed_load(&worker, 0, &pushed(6), Instant::now());
+        monitor.flush_pushed();
+    });
+    assert!(running_series(&recovered).ends_with(" 6"), "{recovered}");
+    assert!(
+        running_series_of(&recovered, 3).ends_with(" 1"),
+        "{recovered}"
+    );
+}
+
+/// A failed poll on an idle report drops it from scoring immediately and
+/// writes `-1` to the worker's gauges while the worker stays `Ready`.
+#[tokio::test]
+async fn a_failed_poll_clears_an_idle_workers_engine_gauges_at_once() {
+    let rendered = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let worker = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        let idle = WorkerLoadResponse {
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                token_usage: 0.4,
+                cache_hit_rate: 0.6,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        polled(&monitor, &worker, idle);
+        failed_poll(&monitor, &worker);
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+        assert!(monitor
+            .load_snapshot()
+            .report_or_kept("http://w:1")
+            .is_none());
+    });
+    assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
+    assert!(
+        series_with(&rendered, "smg_engine_token_usage", "model=\"m\"").ends_with(" -1"),
+        "{rendered}"
+    );
+    assert!(
+        series_with(&rendered, "smg_engine_cache_hit_rate", "model=\"m\"").ends_with(" -1"),
+        "{rendered}"
+    );
+}
+
+/// An empty poll withdraws a `Ready` worker's load row and clears its gauges.
+#[tokio::test]
+async fn an_empty_poll_clears_a_ready_workers_engine_gauges() {
+    let rendered = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let worker = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        polled(&monitor, &worker, answer_of(0, 5));
+        polled(&monitor, &worker, WorkerLoadResponse::default());
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+        assert!(monitor
+            .load_snapshot()
+            .report_or_kept("http://w:1")
+            .is_none());
+    });
+    assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
+}
+
+/// A replaced pusher's leftover file is not a live writer and must not shield
+/// its successor's expired gauges before the predecessor's eviction runs.
+#[tokio::test]
+async fn a_replaced_pushers_file_does_not_shield_its_successors_expired_gauges() {
+    // When `flush` is false, `old` publishes no snapshot row for `next` to
+    // displace, so `old`'s file keeps `series_held == false` and only the
+    // registration-identity guard prevents it from shielding `next`'s gauges.
+    for flush in [true, false] {
+        let (registry, monitor) = build_monitor();
+        let old = ready_worker("http://w:1", "m");
+        let id = registry.register(Arc::clone(&old)).unwrap();
+        monitor.apply_pushed_load(&old, 0, &pushed(4), Instant::now());
+        if flush {
+            monitor.flush_pushed();
+        }
+
+        let next = ready_worker("http://w:1", "m");
+        assert!(registry.replace(&id, Arc::clone(&next)));
+
+        let rendered = render_with_recorder(|| {
+            let idle = WorkerLoadResponse {
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 0,
+                    num_waiting_reqs: 0,
+                    token_usage: 0.4,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            polled(&monitor, &next, idle);
+            failed_poll(&monitor, &next);
+        });
+        assert!(
+            running_series(&rendered).ends_with(" -1"),
+            "flush={flush}:\n{rendered}"
+        );
+        assert!(
+            series_with(&rendered, "smg_engine_token_usage", "model=\"m\"").ends_with(" -1"),
+            "flush={flush}:\n{rendered}"
+        );
+    }
+}
+
+/// A rank-pinned worker's sentinel writes only its own rank and any ranks
+/// carried by its ended report, never creating phantom `-1` series for peer ranks.
+#[tokio::test]
+async fn a_pinned_workers_sentinel_writes_only_its_own_rank() {
+    let pinned: Arc<dyn Worker> = {
+        let w = BasicWorkerBuilder::new("http://w:1")
+            .model(ModelCard::new("m"))
+            .dp_config(1, 4)
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let ended = WorkerLoadResponse {
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 5,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let asked = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    write_sentinel(&pinned, Some(&ended), |_, rank, _| {
+        asked.borrow_mut().insert(rank);
+        true
+    });
+    assert_eq!(asked.into_inner(), [1, 5].into_iter().collect());
+
+    let rendered = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        registry.register(Arc::clone(&pinned)).unwrap();
+        let idle = WorkerLoadResponse {
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                token_usage: 0.3,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        polled(&monitor, &pinned, idle);
+        failed_poll(&monitor, &pinned);
+    });
+    assert!(
+        running_series_of(&rendered, 1).ends_with(" -1"),
+        "{rendered}"
+    );
+    for peer in [0, 2, 3] {
+        assert!(
+            !rendered.contains(&format!("dp_rank=\"{peer}\"")),
+            "unexpected phantom peer rank {peer} in:\n{rendered}"
+        );
+    }
+}
+
+/// When a pinned worker's rollup shrinks from `[0, 1]` to `[1]` and later
+/// fails, disappearing rank `0` clears to `-1` while unseen peer ranks are
+/// never created.
+#[tokio::test]
+async fn a_shrinking_rollup_on_a_pinned_worker_clears_dropped_ranks() {
+    let pinned: Arc<dyn Worker> = {
+        let w = BasicWorkerBuilder::new("http://w:1")
+            .model(ModelCard::new("m"))
+            .dp_config(1, 4)
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let (registry, monitor) = build_monitor();
+    registry.register(Arc::clone(&pinned)).unwrap();
+
+    let shrunk = render_with_recorder(|| {
+        let wide = WorkerLoadResponse {
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 3,
+                    token_usage: 0.5,
+                    worker: Some("http://downstream-a:8000".to_string()),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 2,
+                    token_usage: 0.4,
+                    worker: Some("http://downstream-b:8000".to_string()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!wide.ranks_are_dp_ranks());
+        polled(&monitor, &pinned, wide);
+        let narrow_idle = WorkerLoadResponse {
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 0,
+                token_usage: 0.1,
+                worker: Some("http://downstream-b:8000".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!narrow_idle.ranks_are_dp_ranks());
+        polled(&monitor, &pinned, narrow_idle);
+    });
+    assert!(
+        running_series_of(&shrunk, 0).ends_with(" -1"),
+        "dropped rank 0 must clear when the rollup shrinks:\n{shrunk}"
+    );
+    assert!(running_series_of(&shrunk, 1).ends_with(" 0"), "{shrunk}");
+    for peer in [2, 3] {
+        assert!(
+            !shrunk.contains(&format!("dp_rank=\"{peer}\"")),
+            "unexpected phantom peer rank {peer} in:\n{shrunk}"
+        );
+    }
+
+    let failed = render_with_recorder(|| {
+        failed_poll(&monitor, &pinned);
+    });
+    assert!(running_series_of(&failed, 1).ends_with(" -1"), "{failed}");
+    for peer in [0, 2, 3] {
+        assert!(
+            !failed.contains(&format!("dp_rank=\"{peer}\"")),
+            "unexpected peer rank {peer} on failure sentinel:\n{failed}"
+        );
+    }
+}
+
+/// A predecessor's delayed eviction running while its successor is briefly
+/// `NotReady` must not erase the successor's already-written pushed gauges;
+/// the successor's own eviction clears them if it actually leaves.
+#[tokio::test]
+async fn a_predecessors_delayed_eviction_does_not_erase_its_successors_live_gauges() {
+    let (registry, monitor) = build_monitor();
+    let old = ready_worker("http://w:1", "m");
+    let id = registry.register(Arc::clone(&old)).unwrap();
+    monitor.apply_pushed_load(&old, 0, &pushed(4), Instant::now());
+    monitor.flush_pushed();
+
+    let next = ready_worker("http://w:1", "m");
+    assert!(registry.replace(&id, Arc::clone(&next)));
+    monitor.evict_worker_loads(&old);
+
+    let after_flap = render_with_recorder(|| {
+        monitor.apply_pushed_load(&next, 0, &pushed(5), Instant::now());
+        monitor.flush_pushed();
+
+        // `next` briefly flaps NotReady while `old`'s queued eviction flushes.
+        registry.transition_status(&id, WorkerStatus::NotReady);
+        monitor.flush_pending_evictions();
+
+        // `next` returns to Ready ahead of its own leave event and pushes rank 1.
+        registry.transition_status(&id, WorkerStatus::Ready);
+        monitor.apply_pushed_load(&next, 1, &pushed(2), Instant::now());
+        monitor.flush_pushed();
+    });
+    assert!(
+        running_series_of(&after_flap, 0).ends_with(" 5"),
+        "predecessor eviction must not erase successor's rank 0:\n{after_flap}"
+    );
+    assert!(
+        running_series_of(&after_flap, 1).ends_with(" 2"),
+        "{after_flap}"
+    );
+
+    // When `next` itself actually leaves and is evicted, its gauges clear.
+    let evicted = render_with_recorder(|| {
+        registry.transition_status(&id, WorkerStatus::NotReady);
+        monitor.evict_worker_loads(&next);
+        monitor.flush_pending_evictions();
+    });
+    assert!(running_series_of(&evicted, 0).ends_with(" -1"), "{evicted}");
+    assert!(running_series_of(&evicted, 1).ends_with(" -1"), "{evicted}");
+}
+
+/// A partial poll keeps an already-published pushed rank on file (so its
+/// gauge stays live while the worker is live), and a subsequent failed poll
+/// clears both the polled rank and every retained pushed rank.
+#[tokio::test]
+async fn a_failed_poll_after_partial_fallback_clears_retained_pushed_ranks() {
+    let run_partial = |fail: bool| {
+        render_with_recorder(|| {
+            let (registry, monitor) = build_monitor();
+            let worker = ready_worker("http://w:1", "m");
+            registry.register(Arc::clone(&worker)).unwrap();
+
+            let now = Instant::now();
+            monitor.apply_pushed_load(&worker, 0, &pushed(3), now);
+            monitor.apply_pushed_load(&worker, 1, &pushed(4), now);
+            monitor.flush_pushed();
+
+            let mut partial = answer_of(0, 0);
+            partial.dp_rank_count = 2;
+            polled(&monitor, &worker, partial);
+
+            if fail {
+                failed_poll(&monitor, &worker);
+            }
+        })
+    };
+
+    let after_partial = run_partial(false);
+    assert!(
+        running_series_of(&after_partial, 0).ends_with(" 0"),
+        "{after_partial}"
+    );
+    assert!(
+        running_series_of(&after_partial, 1).ends_with(" 4"),
+        "worker's own file must shield retained pushed rank 1 while live:\n{after_partial}"
+    );
+
+    let after_fail = run_partial(true);
+    assert!(
+        running_series_of(&after_fail, 0).ends_with(" -1"),
+        "{after_fail}"
+    );
+    assert!(
+        running_series_of(&after_fail, 1).ends_with(" -1"),
+        "failed poll must clear retained pushed rank 1 too:\n{after_fail}"
+    );
+}
+
+/// A successor that pushes while `Ready` and then flaps `NotReady` before its
+/// join and both flushes keeps its push queued so returning to `Ready` ahead
+/// of its leave event still publishes or retires the row and clears its gauges.
+#[tokio::test]
+async fn a_flapping_successor_push_stays_queued_so_subsequent_failure_clears_its_gauges() {
+    for join_first in [true, false] {
+        let rendered = render_with_recorder(|| {
+            let (registry, monitor) = build_monitor();
+            let old = ready_worker("http://w:1", "m");
+            let id = registry.register(Arc::clone(&old)).unwrap();
+            monitor.apply_pushed_load(&old, 0, &pushed(4), Instant::now());
+            monitor.flush_pushed();
+
+            let next = ready_worker("http://w:1", "m");
+            assert!(registry.replace(&id, Arc::clone(&next)));
+            monitor.evict_worker_loads(&old);
+
+            let idle = PushedRecord::default().with_requests(0, 0).token_usage(0.4);
+            monitor.apply_pushed_load(&next, 0, &idle, Instant::now());
+
+            registry.transition_status(&id, WorkerStatus::NotReady);
+            monitor.ask_joined(&next);
+            monitor.flush_pushed();
+            monitor.flush_pending_evictions();
+            assert_eq!(
+                monitor.pending_pushed_len(),
+                1,
+                "join_first={join_first}: current non-Ready pusher must stay queued"
+            );
+
+            registry.transition_status(&id, WorkerStatus::Ready);
+            if join_first {
+                monitor.ask_joined(&next);
+            }
+            failed_poll(&monitor, &next);
+        });
+        assert!(
+            running_series_of(&rendered, 0).ends_with(" -1"),
+            "join_first={join_first}: returning successor's gauges must clear on failure:\n{rendered}"
+        );
+        assert!(
+            series_with(&rendered, "smg_engine_token_usage", "model=\"m\"").ends_with(" -1"),
+            "join_first={join_first}: returning successor's token_usage must clear on failure:\n{rendered}"
+        );
+    }
+}
+
+/// A delayed eviction that clears a newer queued rank on the same worker
+/// handle marks the surviving pushed file `series_held` so returning to
+/// `Ready` before the second leave event restores that rank's gauges when
+/// `flush_pushed` publishes it.
+#[tokio::test]
+async fn a_delayed_eviction_marks_a_surviving_pushed_file_for_restoration() {
+    let run = |recover: bool| {
+        render_with_recorder(|| {
+            let (registry, monitor) = build_monitor();
+            let worker = ready_worker("http://w:1", "m");
+            let id = registry.register(Arc::clone(&worker)).unwrap();
+            let now = Instant::now();
+            monitor.apply_pushed_load(&worker, 0, &pushed(2), now);
+            monitor.flush_pushed();
+
+            registry.transition_status(&id, WorkerStatus::NotReady);
+            monitor.evict_worker_loads(&worker);
+
+            registry.transition_status(&id, WorkerStatus::Ready);
+            monitor.apply_pushed_load(&worker, 1, &pushed(5), now);
+
+            registry.transition_status(&id, WorkerStatus::NotReady);
+            monitor.flush_pending_evictions();
+
+            if recover {
+                registry.transition_status(&id, WorkerStatus::Ready);
+                monitor.flush_pushed();
+                let snapshot = monitor.load_snapshot();
+                let (report, _) = snapshot
+                    .report_or_kept(worker.url())
+                    .expect("queued rank 1 published live");
+                assert_eq!(
+                    report.loads.iter().map(|r| r.dp_rank).collect::<Vec<_>>(),
+                    vec![1]
+                );
+            }
+        })
+    };
+
+    let after_eviction = run(false);
+    assert!(
+        running_series_of(&after_eviction, 1).ends_with(" -1"),
+        "delayed eviction while NotReady must clear rank 1:\n{after_eviction}"
+    );
+
+    let after_recovery = run(true);
+    assert!(
+        running_series_of(&after_recovery, 1).ends_with(" 5"),
+        "republishing surviving queued rank 1 after recovery must restore its gauge:\n{after_recovery}"
+    );
+}
+
+/// An empty poll that consumes an unflushed push over an already-withdrawn or
+/// starting entry must still clear the live gauge that push wrote.
+#[tokio::test]
+async fn a_repeated_empty_poll_clears_newly_pushed_gauges() {
+    let empty_of_two = || WorkerLoadResponse {
+        dp_rank_count: 2,
+        ..Default::default()
+    };
+
+    let repeated = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let worker = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        let now = Instant::now();
+
+        monitor.apply_pushed_load(&worker, 0, &pushed(3), now);
+        monitor.flush_pushed();
+        polled(&monitor, &worker, empty_of_two());
+
+        monitor.apply_pushed_load(&worker, 1, &pushed(4), now);
+        polled(&monitor, &worker, empty_of_two());
+        assert_eq!(monitor.pending_pushed_len(), 0);
+    });
+    assert!(
+        running_series_of(&repeated, 0).ends_with(" -1"),
+        "{repeated}"
+    );
+    assert!(
+        running_series_of(&repeated, 1).ends_with(" -1"),
+        "repeated empty poll must clear newly pushed rank 1:\n{repeated}"
+    );
+
+    let over_starting = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let worker = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        monitor.publish_ready([Arc::clone(&worker)], false);
+
+        monitor.apply_pushed_load(&worker, 0, &pushed(3), Instant::now());
+        polled(&monitor, &worker, empty_of_two());
+    });
+    assert!(
+        running_series_of(&over_starting, 0).ends_with(" -1"),
+        "empty poll over Starting must clear unflushed pushed rank 0:\n{over_starting}"
+    );
+}
+
+/// When an in-flight poll recovers a rank cleared by a delayed eviction, its
+/// `series_held` mark is released so a subsequent partial poll that keeps the
+/// rank on file shields its gauge instead of flapping it to `-1`.
+#[tokio::test]
+async fn a_poll_recovery_releases_held_rank_so_subsequent_partial_poll_shields_it() {
+    let run = |fail: bool| {
+        render_with_recorder(|| {
+            let (registry, monitor) = build_monitor();
+            let worker = ready_worker("http://w:1", "m");
+            let id = registry.register(Arc::clone(&worker)).unwrap();
+            let now = Instant::now();
+            monitor.apply_pushed_load(&worker, 0, &pushed(2), now);
+            monitor.flush_pushed();
+
+            registry.transition_status(&id, WorkerStatus::NotReady);
+            monitor.evict_worker_loads(&worker);
+
+            registry.transition_status(&id, WorkerStatus::Ready);
+            let before_push = Instant::now();
+            monitor.apply_pushed_load(&worker, 1, &pushed(5), now);
+            let after_push = Instant::now() + Duration::from_millis(1);
+
+            registry.transition_status(&id, WorkerStatus::NotReady);
+            monitor.flush_pending_evictions();
+
+            registry.transition_status(&id, WorkerStatus::Ready);
+            let mut recovery = answer_of(0, 1);
+            recovery.dp_rank_count = 2;
+            let run_id = monitor.polls.lock().run;
+            assert!(monitor.publish_polled(
+                run_id,
+                worker.model_id(),
+                std::slice::from_ref(&worker),
+                vec![PollAnswer::new(
+                    before_push,
+                    None,
+                    vec![(Arc::clone(&worker), Some(recovery))],
+                )],
+            ));
+
+            let mut partial = answer_of(0, 0);
+            partial.dp_rank_count = 2;
+            assert!(monitor.publish_polled(
+                run_id,
+                worker.model_id(),
+                std::slice::from_ref(&worker),
+                vec![PollAnswer::new(
+                    after_push,
+                    None,
+                    vec![(Arc::clone(&worker), Some(partial))],
+                )],
+            ));
+
+            if fail {
+                failed_poll(&monitor, &worker);
+            }
+        })
+    };
+
+    let after_partial = run(false);
+    assert!(
+        running_series_of(&after_partial, 0).ends_with(" 0"),
+        "{after_partial}"
+    );
+    assert!(
+        running_series_of(&after_partial, 1).ends_with(" 5"),
+        "poll-restored rank 1 must stay shielded on a subsequent partial poll:\n{after_partial}"
+    );
+
+    let after_fail = run(true);
+    assert!(
+        running_series_of(&after_fail, 0).ends_with(" -1"),
+        "{after_fail}"
+    );
+    assert!(
+        running_series_of(&after_fail, 1).ends_with(" -1"),
+        "failed poll must still clear retained rank 1:\n{after_fail}"
+    );
+}
+
+/// If a worker turns `NotReady` between `flush_pushed`'s outer check and
+/// `LoadState::apply`'s lock check, the rejected flush must neither restore
+/// gauges nor dequeue the file, so returning to `Ready` ahead of the leave
+/// event publishes the report and later failures can retire and clear it.
+#[tokio::test]
+async fn a_rejected_recovery_flush_leaves_push_queued_and_gauges_unrestored() {
+    let run = |phase: u8| {
+        render_with_recorder(|| {
+            let (registry, monitor) = build_monitor();
+            let worker = ready_worker("http://w:1", "m");
+            let id = registry.register(Arc::clone(&worker)).unwrap();
+            let now = Instant::now();
+            monitor.apply_pushed_load(&worker, 0, &pushed(2), now);
+            monitor.flush_pushed();
+
+            registry.transition_status(&id, WorkerStatus::NotReady);
+            monitor.evict_worker_loads(&worker);
+
+            registry.transition_status(&id, WorkerStatus::Ready);
+            monitor.apply_pushed_load(&worker, 1, &pushed(5), now);
+
+            registry.transition_status(&id, WorkerStatus::NotReady);
+            monitor.flush_pending_evictions();
+
+            registry.transition_status(&id, WorkerStatus::Ready);
+            let reg = Arc::clone(&registry);
+            let worker_id = id.clone();
+            monitor.load_state.set_before_apply_for_test(move || {
+                reg.transition_status(&worker_id, WorkerStatus::NotReady);
+            });
+            monitor.flush_pushed();
+            if phase == 0 {
+                assert_eq!(
+                    monitor.pending_pushed_len(),
+                    1,
+                    "rejected flush must keep current handle's push queued"
+                );
+                return;
+            }
+
+            registry.transition_status(&id, WorkerStatus::Ready);
+            monitor.publish_ready([Arc::clone(&worker)], false);
+            if phase == 1 {
+                let snapshot = monitor.load_snapshot();
+                let (report, _) = snapshot
+                    .report_or_kept(worker.url())
+                    .expect("still-queued push published on return to Ready");
+                assert_eq!(
+                    report.loads.iter().map(|r| r.dp_rank).collect::<Vec<_>>(),
+                    vec![1]
+                );
+                return;
+            }
+
+            let expired = Instant::now() - KEPT_REPORT_LIFE - Duration::from_secs(1);
+            monitor
+                .load_state
+                .set_sample_time_for_test(worker.url(), expired);
+            failed_poll(&monitor, &worker);
+        })
+    };
+
+    let after_rejected = run(0);
+    assert!(
+        running_series_of(&after_rejected, 1).ends_with(" -1"),
+        "rejected flush must not restore rank 1 gauge:\n{after_rejected}"
+    );
+
+    let after_return = run(1);
+    assert!(
+        running_series_of(&after_return, 1).ends_with(" 5"),
+        "returning to Ready must publish the queued push and restore rank 1:\n{after_return}"
+    );
+
+    let after_fail = run(2);
+    assert!(
+        running_series_of(&after_fail, 1).ends_with(" -1"),
+        "failed poll after expiry must clear rank 1:\n{after_fail}"
+    );
+}
