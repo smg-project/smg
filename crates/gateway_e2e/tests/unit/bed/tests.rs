@@ -27,6 +27,20 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                 url: (*url).to_string(),
                 admin: String::new(),
                 listener: String::new(),
+                place: WorkerPlace {
+                    spec: cell::Worker {
+                        name: (*name).to_string(),
+                        args: Vec::new(),
+                        wire: None,
+                        role: None,
+                        ranks: None,
+                        provider: None,
+                        joins: None,
+                    },
+                    ports: (0, 0),
+                },
+                listed: true,
+                prior_received: 0,
             })
             .collect(),
         later: Vec::new(),
@@ -1875,6 +1889,41 @@ async fn reap_reports_timeout_and_wait_error_while_continuing_cleanup() {
         !dir.join("worker-b.pid").exists(),
         "cleanup did not continue to reap worker-b"
     );
+}
+
+#[tokio::test]
+async fn stop_program_handles_exited_child_and_keeps_child_tracked_on_error() {
+    let root = tempfile::tempdir().unwrap();
+    let mut bed = bed_of(&[]);
+
+    // An already-exited child is removed without error.
+    let mut done = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let done_pid = done.id();
+    done.wait().await.unwrap();
+    bed.programs.push(Program {
+        name: "worker-done".to_string(),
+        log: root.path().join("worker-done.log"),
+        pid: done_pid,
+        pid_file: None,
+        child: done,
+    });
+    bed.stop_program("worker-done").await.unwrap();
+    assert!(bed.programs.is_empty());
+
+    // A child whose wait fails stays tracked and names the program.
+    let gone = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let pid = gone.id().unwrap();
+    bed.programs.push(Program {
+        name: "worker-gone".to_string(),
+        log: root.path().join("worker-gone.log"),
+        pid: Some(pid),
+        pid_file: None,
+        child: gone,
+    });
+    reap_externally(pid);
+    let err = format!("{:#}", bed.stop_program("worker-gone").await.unwrap_err());
+    assert!(err.contains("worker-gone"), "{err}");
+    assert_eq!(bed.programs.len(), 1);
 }
 
 #[tokio::test]

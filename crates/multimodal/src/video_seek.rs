@@ -1,22 +1,20 @@
 //! Sampling a long clip by seeking to its picks.
 //!
-//! The media connector pins the exact source frames a family's rule picks
-//! and has the decoder run through the stream from its first frame to the
-//! last pick, keeping only those: a clip then costs its whole length however
-//! few frames the model takes from it, and half an hour of video is tens of
-//! thousands of decoded frames for a few dozen picks.
+//! The media connector pins the exact source frames a family's rule picks and has the decoder
+//! run through the stream from its first frame to the last pick, keeping only those. A clip
+//! then costs its whole length however few frames the model takes: half an hour of video is
+//! tens of thousands of decoded frames for a few dozen picks.
 //!
-//! This module plans the decode the other way round. Each pick is decoded
-//! from the random-access frame (keyframe) before it, in one decoder run per
-//! keyframe that owns picks, so the work is the picks' own neighbourhoods.
-//! The plan is built from the stream's packet listing as the probe tool
-//! prints it without decoding anything (presentation timestamps and keyframe
-//! flags), and it is used only where it clearly beats the run through the
-//! stream. The picks are named to the decoder by their exact presentation
-//! timestamps, and each run ends right after its last pick: a seek that lands
-//! anywhere but where the plan says leaves a pick missing, which costs the run
-//! its own segment and no more, and which the caller sees as a short decode
-//! and answers with the sequential decode, never with a wrong frame.
+//! This module plans the decode the other way round. Each pick is decoded from the
+//! random-access frame (keyframe) before it, in one decoder run per keyframe that owns picks,
+//! so the work is the picks' own neighbourhoods.
+//! - The plan is built from the stream's packet listing as the probe tool prints it without
+//!   decoding anything (presentation timestamps and keyframe flags), and used only where it
+//!   clearly beats the run through the stream.
+//! - The picks are named to the decoder by exact presentation timestamp, and each run ends
+//!   right after its last pick. A seek that lands anywhere but where the plan says leaves a
+//!   pick missing; that costs the run its own segment and no more. The caller sees a short
+//!   decode and answers with the sequential decode, never with a wrong frame.
 
 /// What one decoder run costs besides the frames it decodes (starting the
 /// process, reading the container's tables, seeking), in source frames.
@@ -155,12 +153,10 @@ pub(crate) struct SeekSegment {
 }
 
 impl SeekSegment {
-    /// The run's frame filter: the stream trimmed right after the last pick,
-    /// then the picks named by timestamp. The trim ends the filter graph, and
-    /// with it the run, as soon as the decoder is past the last pick, so a
-    /// pick the seek missed costs the run its segment and no more; the
-    /// `select` alone would have the decoder run to the end of the stream
-    /// looking for it.
+    /// The run's frame filter: the stream trimmed right after the last pick, then the picks
+    /// named by timestamp. The trim ends the filter graph, and the run, once the decoder is
+    /// past the last pick, so a pick the seek missed costs the run its segment and no more;
+    /// `select` alone would run to the end of the stream looking for it.
     pub(crate) fn frame_filter(&self) -> String {
         format!("trim=end_pts={},{}", self.end_pts(), self.select_filter())
     }
@@ -209,8 +205,8 @@ impl SeekPlan {
         let mut keyframe = 0usize;
         let mut cursor = 0usize;
         for &pick in picks {
-            // The picks ascend, so the keyframe before each is found by
-            // walking on from the last one looked at.
+            // The picks ascend, so the keyframe before each is found by walking on from the
+            // last one looked at.
             while cursor <= pick {
                 if table.frames[cursor].1 {
                     keyframe = cursor;
@@ -422,9 +418,8 @@ mod tests {
         assert_eq!(plan.segments[0].end_pts(), 37 * 512 + 1);
     }
 
-    /// Half an hour at 30 fps with a keyframe every 250 frames, sampled by
-    /// the loader's rule at a budget of 32: each pick is its own run, the
-    /// work is the picks' neighbourhoods, and the plan is a clear win.
+    /// Half an hour at 30 fps, a keyframe every 250 frames, sampled by the loader's rule at a
+    /// budget of 32: each pick is its own run and the plan is a clear win.
     #[test]
     fn a_long_clip_sampled_sparsely_is_a_clear_win() {
         let total = 54_000;
