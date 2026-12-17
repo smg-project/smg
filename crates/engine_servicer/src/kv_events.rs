@@ -66,11 +66,13 @@
 //!   (or, on a multi-rank relay, has a hole after it), a rank whose unknown
 //!   count changed since it (the chunks' `unknown_before` would be stale) or a
 //!   failed build starts a snapshot of their own. A single-rank joiner sees
-//!   such a hole as a gap, its gateway's signal to clear. A relay
-//!   serves a few snapshot streams at once (`SMG_KV_EVENT_SNAPSHOT_STREAMS`)
-//!   and builds each chunk on the blocking pool, so a burst of snapshots takes
-//!   little of the runtime it shares with the engine link (the RPC layer still
-//!   encodes each chunk as it sends it). Their bytes can also be paced together
+//!   such a hole as a gap, which its gateway handles like any other: one
+//!   replay, then the rank kept (degraded), or cleared past 1,024 lost
+//!   batches. A relay serves a few snapshot streams at once
+//!   (`SMG_KV_EVENT_SNAPSHOT_STREAMS`) and builds each chunk on the blocking
+//!   pool, so a burst of snapshots takes little of the runtime it shares with
+//!   the engine link (the RPC layer still encodes each chunk as it sends it).
+//!   Their bytes can also be paced together
 //!   (`SMG_KV_EVENT_SNAPSHOT_BYTES_PER_SEC`; unset or 0, the default, unpaced).
 //!   Pacing stretches a snapshot's send, and the live batches behind its cut
 //!   wait in the live channel meanwhile: a rate too low for the history's
@@ -2006,8 +2008,9 @@ impl KvEventRelay {
                 // Across a hole after the cut a multi-rank joiner would see a
                 // gap it cannot resume past (a cursor names one rank: it is
                 // sent back to zero, and to this build again), so it gets a
-                // snapshot of its own. A single-rank joiner sees the gap: its
-                // gateway's signal to clear past 1,024 lost batches.
+                // snapshot of its own. A single-rank joiner sees the gap, which
+                // its gateway handles like any other: one replay, then the rank
+                // kept (degraded), or cleared past 1,024 lost batches.
                 Some(cut) if self.config.sources.len() > 1 => {
                     record.history.whole_after(cut.through)?
                 }

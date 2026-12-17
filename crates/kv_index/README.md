@@ -151,7 +151,8 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
   since the cut, a window that no longer reaches back to it (or, on a multi-rank relay, has a hole
   after it), a rank whose unknown count changed since it (the chunks' `unknown_before` would be
   stale) or a failed build starts a snapshot of their own; a single-rank joiner sees such a hole as
-  a gap, its gateway's signal to clear. A relay serves a few snapshot streams at once, building each
+  a gap, which its gateway handles like any other: one replay, then the rank kept (degraded), or
+  cleared past 1,024 lost batches. A relay serves a few snapshot streams at once, building each
   chunk on the blocking pool, so a burst of gateways subscribing from zero takes little of the
   runtime the engine link shares; a stream past the cap waits for a served one's last chunk before
   it is cut. A stream not read for 30 s mid-snapshot gives its place to the next and ends
