@@ -1,0 +1,54 @@
+shows: Under consistent-hash behind not-overloaded every key an overloaded worker owns moves to the other worker, and returns to its owner once the load drops.
+
+gateway:
+  # Debug logging records each hash-ring fill so the bed waits for both workers
+  # to land on the ring before `home-a` runs.
+  args: [--log-level, debug]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Point n of a worker stands at the hash of `<address>#n`, so `${a}#${n}`
+  # hashes to `a` and `${b}#${n}` to `b` on any ports.
+  - send:
+      as: home-a
+      count: 16
+      headers: { x-session-id: "${a}#${n}" }
+  - send:
+      as: home-b
+      count: 16
+      headers: { x-session-id: "${b}#${n}" }
+  # Eight waiting requests reach the gateway's default overload threshold.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send:
+      as: moved-a
+      count: 16
+      headers: { x-session-id: "${a}#${n}" }
+  - send:
+      as: moved-b
+      count: 16
+      headers: { x-session-id: "${b}#${n}" }
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - send:
+      as: back-a
+      count: 16
+      headers: { x-session-id: "${a}#${n}" }
+  - send:
+      as: back-b
+      count: 16
+      headers: { x-session-id: "${b}#${n}" }
+
+expect:
+  - answers: { of: home-a, status: 200, worker: { a: 16 } }
+  - answers: { of: home-b, status: 200, worker: { b: 16 } }
+  - answers: { of: moved-a, status: 200, worker: { b: 16 } }
+  - answers: { of: moved-b, status: 200, worker: { b: 16 } }
+  - answers: { of: back-a, status: 200, worker: { a: 16 } }
+  - answers: { of: back-b, status: 200, worker: { b: 16 } }
+  - received: { a: 32, b: 64 }
