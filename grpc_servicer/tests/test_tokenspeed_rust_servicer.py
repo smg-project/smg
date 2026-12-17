@@ -2142,17 +2142,17 @@ def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkey
     passes them on to the publishers' draw."""
     asked: list = []
 
-    def endpoint(ranks=1, exclude=()):
+    def endpoint_pair(ranks=1, exclude=()):
         asked.append(set(exclude))
-        return "tcp://*:20000"
+        return "tcp://*:20000", "tcp://*:20100"
 
     monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
-    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    monkeypatch.setattr(rust_lifecycle, "_free_kv_events_endpoint_pair", endpoint_pair)
     monkeypatch.setattr(rust, "kv_events_unpublishable", lambda server_args, model_config: None)
     launcher = rust.TokenSpeedLauncher()
     launcher._cached_model_config = _model_config_of("full_attention")
     assert launcher.kv_events_default(FakeServerArgs(), exclude=(29100,)) is not None
-    assert {50051, 29100} <= asked[-1]
+    assert len(asked) == 1 and {50051, 29100} <= asked[0]
 
 
 @pytest.mark.parametrize(

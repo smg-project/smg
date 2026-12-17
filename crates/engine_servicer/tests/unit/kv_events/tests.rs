@@ -1259,9 +1259,67 @@ async fn overlapping_live_batches_behind_a_replay_are_duplicates_not_a_restart()
     assert_eq!(counts.relayed, 8, "0, 1, replayed 2..=6, and live 7");
     // Once live passed the replay window, a sequence regression is a real restart.
     lab.publish(4, &batch2).await;
-    let err = stream.next().await.expect("closed").unwrap_err();
+    let err = read_error(&mut stream).await;
     assert_eq!(err.code(), tonic::Code::DataLoss);
     assert_eq!(lab.relay.counts().publisher_restarts, 1);
+}
+
+#[tokio::test]
+async fn a_restart_right_after_replay_drains_is_detected_before_the_next_live_batch() {
+    let mut lab = start_lab(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    // Late join: live 3 triggers recover_start(3), and replay covers 0..=3.
+    lab.publish(3, &batch2).await;
+    lab.answer_replay(
+        0,
+        &[
+            (0, cleared_payload()),
+            (1, batch2.clone()),
+            (2, batch2.clone()),
+            (3, batch2.clone()),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 4).await;
+    let mut stream = lab.subscribe(3).expect("caught up at 3");
+    // Live 3 already drained and retired the replay window, so a restart at 0
+    // (with startup AllBlocksCleared) before live 4 arrives must be detected.
+    lab.publish(0, &cleared_payload()).await;
+    let err = read_error(&mut stream).await;
+    assert_eq!(err.code(), tonic::Code::DataLoss);
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+}
+
+#[tokio::test]
+async fn a_noncontiguous_replay_past_a_gap_accepts_the_live_batch_at_the_hole() {
+    let mut lab = start_lab(100, true).await;
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    lab.publish(1, &batch2).await;
+    wait_relayed(&lab.relay, 2).await;
+    let mut stream = lab.subscribe(1).expect("caught up");
+
+    // Live 4 triggers gap recovery for 2..=3, and the replay omits 4 (returning 2, 3, 5).
+    // Recovery must stop before 5 so live 4 is accepted in order rather than marked lost.
+    lab.publish(4, &batch2).await;
+    lab.answer_replay(
+        2,
+        &[
+            (2, batch2.clone()),
+            (3, batch2.clone()),
+            (5, batch2.clone()),
+        ],
+    )
+    .await;
+    for expected in 2..=4 {
+        assert_eq!(read(&mut stream).await.sequence_number, expected);
+    }
+    lab.publish(5, &batch2).await;
+    assert_eq!(read(&mut stream).await.sequence_number, 5);
+    let counts = lab.relay.counts();
+    assert_eq!(counts.publisher_restarts, 0);
+    assert_eq!(counts.gap_batches_lost, 0);
+    assert_eq!(counts.gap_batches_recovered, 2);
 }
 
 #[tokio::test]
@@ -1397,7 +1455,7 @@ fn restart_rules_read_the_same_on_every_wire() {
         started_at: Some(0),
         unknown_before: 0,
         cleared: false,
-        replayed: None,
+        replayed: VecDeque::new(),
     };
     let restart = |reason| Admission::Restart { reason, last: 500 };
     assert_eq!(record.admit(501, false), Admission::Accept);

@@ -764,9 +764,6 @@ def _free_kv_events_endpoint_pair(
     )
 
 
-_DEFAULT_FREE_KV_EVENTS_ENDPOINT = free_kv_events_endpoint
-
-
 def kv_events_ports(endpoint: str, ranks: int = 1) -> tuple[int, ...]:
     """The ports a KV event publisher at ``endpoint`` binds, one per rank
     (``port + r``, as the engines' publishers and the relay offset them):
@@ -831,7 +828,9 @@ def apply_kv_events_default(
     reason keeps the publisher off, said once with what turns it on, before
     any port is drawn. The draw keeps clear of ``target``'s gRPC port
     (``target.port``) and of ``exclude``, the other ports this process is
-    about to bind.
+    about to bind. When ``replay=True``, two non-overlapping ``ranks``-wide
+    blocks are drawn together via :func:`_free_kv_events_endpoint_pair` and
+    handed to ``default(endpoint, replay_endpoint)``.
     """
     source = os.environ if environ is None else environ
     given = getattr(target, "kv_events_config", None)
@@ -846,13 +845,7 @@ def apply_kv_events_default(
     grpc_port = getattr(target, "port", None)
     base_exclude = (grpc_port if isinstance(grpc_port, int) else None, *exclude)
     if replay:
-        if free_kv_events_endpoint is _DEFAULT_FREE_KV_EVENTS_ENDPOINT:
-            endpoint, replay_endpoint = _free_kv_events_endpoint_pair(ranks, exclude=base_exclude)
-        else:
-            endpoint = free_kv_events_endpoint(ranks, exclude=base_exclude)
-            replay_endpoint = free_kv_events_endpoint(
-                ranks, exclude=(*base_exclude, *kv_events_ports(endpoint, ranks))
-            )
+        endpoint, replay_endpoint = _free_kv_events_endpoint_pair(ranks, exclude=base_exclude)
         config = default(endpoint, replay_endpoint)
     else:
         endpoint = free_kv_events_endpoint(ranks, exclude=base_exclude)

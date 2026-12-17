@@ -2210,8 +2210,8 @@ def _kv_events(config):
     )
 
 
-def _publisher_port(config) -> int:
-    """The port of the publisher the Rust path turned on: a free one of this
+def _publisher_ports(config) -> tuple[int, int]:
+    """Assert ``config`` enables ZMQ KV events at a free port on this
     host, never vLLM's fixed default, paired with a distinct free replay port."""
     enabled, publisher, endpoint, replay_endpoint = _kv_events(config)
     assert (enabled, publisher) == (True, "zmq")
@@ -2222,7 +2222,11 @@ def _publisher_port(config) -> int:
     replay_port = int(replay_endpoint.rpartition(":")[2])
     assert rust_lifecycle._bindable(port)
     assert rust_lifecycle._bindable(replay_port)
-    return port
+    return port, replay_port
+
+
+def _publisher_port(config) -> int:
+    return _publisher_ports(config)[0]
 
 
 def test_kv_event_publishing_is_on_by_default_under_the_rust_servicer(monkeypatch):
@@ -2238,10 +2242,13 @@ def test_kv_event_publishing_is_on_by_default_under_the_rust_servicer(monkeypatc
     assert args.kv_events_config is applied
     args = argparse.Namespace(model="org/m", kv_events_config=None)
     _publisher_port(rust.default_kv_events_config(args, environ={}))
-    # Three data-parallel engines publish on three consecutive ports: all free.
+    # Three data-parallel engines publish on three consecutive ports with a
+    # disjoint three-port replay block: all free.
     args = argparse.Namespace(model="org/m", data_parallel_size=3)
-    base = _publisher_port(rust.default_kv_events_config(args, environ={}))
+    base, replay_base = _publisher_ports(rust.default_kv_events_config(args, environ={}))
     assert all(rust_lifecycle._bindable(base + rank) for rank in range(3))
+    assert all(rust_lifecycle._bindable(replay_base + rank) for rank in range(3))
+    assert set(range(base, base + 3)).isdisjoint(range(replay_base, replay_base + 3))
     # The opt-out.
     for value in ("0", "false", "No", " off "):
         args = argparse.Namespace(model="org/m", kv_events_config=None)
@@ -2551,7 +2558,7 @@ def test_the_switch_refuses_a_host_with_no_free_publisher_port_as_the_rust_path_
             f"{refusal} after 64 draws; pass --kv-events-config with an endpoint"
         )
 
-    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", no_block)
+    monkeypatch.setattr(rust_lifecycle, "_free_kv_events_endpoint_pair", no_block)
     served = []
 
     async def serve_grpc(args):
@@ -3871,15 +3878,15 @@ def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkey
     to the publishers' draw."""
     asked: list = []
 
-    def endpoint(ranks=1, exclude=()):
+    def endpoint_pair(ranks=1, exclude=()):
         asked.append(set(exclude))
-        return "tcp://*:20000"
+        return "tcp://*:20000", "tcp://*:20100"
 
     monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
-    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    monkeypatch.setattr(rust_lifecycle, "_free_kv_events_endpoint_pair", endpoint_pair)
     args = argparse.Namespace(model="org/m", port=50051)
     assert rust.VllmLauncher().kv_events_default(args, exclude=(29100,)) is not None
-    assert {50051, 29100} <= asked[-1]
+    assert len(asked) == 1 and {50051, 29100} <= asked[0]
 
 
 @pytest.mark.parametrize(
@@ -3909,13 +3916,13 @@ def test_the_switch_draws_the_publishers_clear_of_the_engine_handshake(monkeypat
 
     asked: list = []
 
-    def endpoint(ranks=1, exclude=()):
+    def endpoint_pair(ranks=1, exclude=()):
         asked.append(set(exclude))
-        return "tcp://*:20000"
+        return "tcp://*:20000", "tcp://*:20100"
 
     monkeypatch.setenv(rust.SERVICER_IMPL_ENV, "python")
     monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
-    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    monkeypatch.setattr(rust_lifecycle, "_free_kv_events_endpoint_pair", endpoint_pair)
     monkeypatch.setattr(rust, "require_python_media_mode", lambda args: None)
     served = []
 
@@ -3936,4 +3943,4 @@ def test_the_switch_draws_the_publishers_clear_of_the_engine_handshake(monkeypat
         )
     )
     assert len(served) == 1
-    assert {50051, 29550} <= asked[-1]
+    assert len(asked) == 1 and {50051, 29550} <= asked[0]

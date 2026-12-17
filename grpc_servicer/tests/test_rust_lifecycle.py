@@ -1148,17 +1148,22 @@ def test_the_kv_events_default_draws_clear_of_the_targets_grpc_port(monkeypatch)
 
 
 def test_apply_kv_events_default_with_replay_draws_non_overlapping_blocks(monkeypatch):
-    """When ``replay=True``, the second port draw excludes the publisher's full
-    rank block as well as the base exclusions, and hands both endpoints to the
-    builder."""
-    calls: list[tuple[int, set[int | None]]] = []
-    drawn = iter(["tcp://*:20000", "tcp://*:20100"])
-
-    def fake_draw(ranks=1, exclude=()):
-        calls.append((ranks, set(exclude)))
-        return next(drawn)
-
-    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", fake_draw)
+    """When ``replay=True``, the production pair allocator rejects publisher
+    and replay candidates that overlap ``target.port``, ``exclude``, or each
+    other across all ranks, and hands both endpoints to the builder."""
+    monkeypatch.setattr(rust_lifecycle, "_ephemeral_low", lambda: 32768)
+    monkeypatch.setattr(rust_lifecycle, "_bindable", lambda port: True)
+    # Publisher draws:
+    # - 29998 (block 29998..30002 overlaps target.port=30000) -> rejected
+    # - 29099 (block 29099..29103 overlaps exclude=29100) -> rejected
+    # - 20000 (block 20000..20004 free) -> accepted
+    # Replay draws:
+    # - 20002 (block 20002..20006 overlaps publisher 20000..20004) -> rejected
+    # - 29097 (block 29097..29101 overlaps exclude=29100) -> rejected
+    # - 29997 (block 29997..30001 overlaps target.port=30000) -> rejected
+    # - 20100 (block 20100..20104 free) -> accepted
+    draws = iter([29998, 29099, 20000, 20002, 29097, 29997, 20100])
+    monkeypatch.setattr(rust_lifecycle._port_draw, "randrange", lambda low, high: next(draws))
     target = types.SimpleNamespace(kv_events_config=None, port=30000)
     applied = rust_lifecycle.apply_kv_events_default(
         target,
@@ -1171,9 +1176,6 @@ def test_apply_kv_events_default_with_replay_draws_non_overlapping_blocks(monkey
     )
     assert applied == {"endpoint": "tcp://*:20000", "replay_endpoint": "tcp://*:20100"}
     assert target.kv_events_config == applied
-    assert len(calls) == 2
-    assert calls[0][0] == 4 and {30000, 29100} <= calls[0][1]
-    assert calls[1][0] == 4 and {30000, 29100, 20000, 20001, 20002, 20003} <= calls[1][1]
 
 
 def test_apply_kv_events_default_with_replay_retries_both_blocks_in_narrow_range(monkeypatch):

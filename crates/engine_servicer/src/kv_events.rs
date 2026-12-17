@@ -1014,10 +1014,11 @@ struct RankRecord {
     /// `AllBlocksCleared`: nothing from before it is live, so the sequences
     /// before the record no longer matter to a snapshot.
     cleared: bool,
-    /// Inclusive sequence interval already forwarded by a replay whose
-    /// overlapping live deliveries may still be queued on the ZMQ SUB socket.
-    /// Cleared once a live batch advances past the interval's high end.
-    replayed: Option<(u64, u64)>,
+    /// Sequences already forwarded by a replay whose overlapping live deliveries
+    /// may still be queued on the ZMQ SUB socket (strictly ascending, excluding
+    /// lost holes). Drained through each live duplicate as it arrives and
+    /// cleared once live advances past its high end.
+    replayed: VecDeque<u64>,
 }
 
 /// The state the publisher tasks and the subscribers share.
@@ -1083,7 +1084,7 @@ impl RankRecord {
             started_at: None,
             unknown_before: 0,
             cleared: false,
-            replayed: None,
+            replayed: VecDeque::new(),
         }
     }
 
@@ -1113,7 +1114,7 @@ impl RankRecord {
                 to: seq - 1,
             };
         }
-        if self.replayed.is_some_and(|(lo, hi)| seq >= lo && seq <= hi) {
+        if self.replayed.binary_search(&seq).is_ok() {
             return Admission::Duplicate;
         }
         let restart = |reason| Admission::Restart { reason, last };
@@ -1128,6 +1129,18 @@ impl RankRecord {
         }
         Admission::Duplicate
     }
+
+    /// Classify a live SUB batch and retire drained replay-overlap entries once
+    /// the live stream catches up through `seq`.
+    fn admit_live(&mut self, seq: u64, startup_clear: bool) -> Admission {
+        let admission = self.admit(seq, startup_clear);
+        if admission == Admission::Duplicate {
+            while self.replayed.front().is_some_and(|&s| s <= seq) {
+                self.replayed.pop_front();
+            }
+        }
+        admission
+    }
 }
 
 impl Shared {
@@ -1141,7 +1154,7 @@ impl Shared {
         record.started_at = None;
         record.unknown_before = 0;
         record.cleared = false;
-        record.replayed = None;
+        record.replayed.clear();
         self.state.clear_rank(dp_rank);
         self.counts.publisher_restarts += 1;
         self.generation
@@ -2146,22 +2159,22 @@ async fn run(
                 if matches!(batch.events.first(), Some(WireEvent::AllBlocksCleared { .. }))
         );
         let (first, mut admission) = {
-            let shared = lock(&shared);
-            let record = &shared.ranks[index];
+            let mut shared = lock(&shared);
+            let record = &mut shared.ranks[index];
             (
                 record.cursor.is_none(),
-                record.admit(sequence, startup_clear),
+                record.admit_live(sequence, startup_clear),
             )
         };
         if first && admission == Admission::Accept && joined_late(sequence, startup_clear) {
             relay.recover_start(sequence).await;
             // The replay may have given this sequence too.
-            admission = lock(&shared).ranks[index].admit(sequence, startup_clear);
+            admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear);
         }
         if let Admission::Gap { from, to } = admission {
             relay.recover_gap(from..=to).await;
             // The replay may have run past the live sequence.
-            admission = lock(&shared).ranks[index].admit(sequence, startup_clear);
+            admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear);
         }
         match admission {
             Admission::Accept => relay.relay_live(sequence, decoded),
@@ -2187,7 +2200,7 @@ async fn run(
                 // The SUB re-joins a restarted publisher a moment late too.
                 if joined_late(sequence, startup_clear) {
                     relay.recover_start(sequence).await;
-                    if lock(&shared).ranks[index].admit(sequence, startup_clear)
+                    if lock(&shared).ranks[index].admit_live(sequence, startup_clear)
                         != Admission::Accept
                     {
                         continue;
@@ -2298,8 +2311,8 @@ impl Relaying<'_> {
                 record.started_at = Some(sequence);
             }
             record.cursor = Some(sequence);
-            if from_live && record.replayed.is_some_and(|(_, hi)| sequence > hi) {
-                record.replayed = None;
+            if from_live && record.replayed.back().is_some_and(|&hi| sequence > hi) {
+                record.replayed.clear();
             }
             if clears_rank(&batch) {
                 // The engine's cache is empty: nothing the batches before
@@ -2440,6 +2453,7 @@ impl Relaying<'_> {
         let mut expected = first;
         let mut taken = 0u64;
         let mut last = first;
+        let mut replayed_seqs = VecDeque::new();
         for (sequence, payload) in replies {
             if sequence < expected {
                 continue;
@@ -2448,6 +2462,7 @@ impl Relaying<'_> {
                 self.lose(expected, sequence - 1);
             }
             self.relay(sequence, decode(&payload, sequence));
+            replayed_seqs.push_back(sequence);
             taken += 1;
             last = sequence;
             expected = sequence + 1;
@@ -2456,7 +2471,7 @@ impl Relaying<'_> {
             let mut shared = lock(self.shared);
             let record = &mut shared.ranks[self.index];
             record.unknown_before = unknown_before;
-            record.replayed = Some((first, last));
+            record.replayed = replayed_seqs;
             shared.counts.unknown_before_start += unknown_before;
             shared.counts.primed_batches += taken;
             shared.counts.clone()
@@ -2514,9 +2529,15 @@ impl Relaying<'_> {
             unknown_before: 0,
         };
         let mut first_known = None;
+        let mut replayed_seqs = VecDeque::new();
         for (sequence, payload) in replies {
             if sequence < expected {
                 continue;
+            }
+            if sequence > to && sequence > expected {
+                // Any reply past `to` must extend contiguously without skipping
+                // over the live batch (`to + 1`) the caller already holds.
+                break;
             }
             if expected < sequence {
                 filled.lost += sequence - expected;
@@ -2526,6 +2547,7 @@ impl Relaying<'_> {
                 first_known = Some(sequence);
             }
             self.relay(sequence, decode(&payload, sequence));
+            replayed_seqs.push_back(sequence);
             filled.recovered += 1;
             expected = sequence + 1;
         }
@@ -2536,9 +2558,7 @@ impl Relaying<'_> {
         filled.unknown_before = first_known.map_or(to + 1 - from, |first| first - from);
         {
             let mut shared = lock(self.shared);
-            if let Some(first) = first_known {
-                shared.ranks[self.index].replayed = Some((first, expected - 1));
-            }
+            shared.ranks[self.index].replayed = replayed_seqs;
             shared.counts.gap_batches_recovered += filled.recovered;
         }
         filled

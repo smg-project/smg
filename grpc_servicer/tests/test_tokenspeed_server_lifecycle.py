@@ -485,7 +485,7 @@ def test_a_host_with_no_free_publisher_port_is_a_named_exit_on_the_python_path_t
             f"{refusal} after 64 draws; pass --kv-events-config with an endpoint"
         )
 
-    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", no_block)
+    monkeypatch.setattr(rust_lifecycle, "_free_kv_events_endpoint_pair", no_block)
     server_args = _wire(monkeypatch, server_mod, [])
     launched = Mock()
     monkeypatch.setattr(server_mod, "launch_engine", launched)
