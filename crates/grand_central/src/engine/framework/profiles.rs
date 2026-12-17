@@ -16,12 +16,14 @@ impl Engine {
         self.profiles.iter().map(|profile| profile.name.as_str())
     }
 
-    /// Only the binding's own, decode and EPD encode positions qualify.
+    /// The binding's own, decode and EPD encode positions qualify. Under a single binding any
+    /// position does: a canary, or a request under `override: allowed`, may pick another profile.
     /// Returns `None` for any other position or an out-of-range index.
     pub(crate) fn profile_under(&self, binding: &Binding, at: u16) -> Option<&Profile> {
         let bound = at == binding.profile
             || binding.decode_profile == Some(at)
-            || matches!(binding.plan, Plan::Epd { encode } if encode == at);
+            || matches!(binding.plan, Plan::Epd { encode } if encode == at)
+            || binding.plan == Plan::Single;
         self.profiles
             .get(usize::from(at))
             .filter(|_| bound)
