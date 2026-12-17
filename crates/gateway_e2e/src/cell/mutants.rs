@@ -10,8 +10,8 @@ use serde::{
 };
 use serde_json::{Map, Value};
 
-use super::{is_plain_name, SPEC_FILE};
-use crate::{files::DOCUMENT_BYTES, yaml};
+use super::{is_plain_name, spec_yaml, SPEC_FILE};
+use crate::files::DOCUMENT_BYTES;
 
 /// One deliberate break of a cell, under which the cell must fail.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -127,14 +127,14 @@ fn check_no_nulls(map: &Map<String, Value>, path: &str) -> Result<()> {
 }
 
 fn parse_spec(spec_text: &[u8]) -> Result<Map<String, Value>> {
-    match yaml::read_spec(spec_text)? {
+    match spec_yaml::read_spec(spec_text)? {
         Value::Object(root) => Ok(root),
         _ => bail!("`{SPEC_FILE}` is no mapping"),
     }
 }
 
 fn patch_map<'de, D: Deserializer<'de>>(from: D) -> Result<Map<String, Value>, D::Error> {
-    match yaml::deserialize_value(from)? {
+    match spec_yaml::deserialize_value(from)? {
         Value::Object(map) => Ok(map),
         _ => Err(de::Error::custom("expected a map")),
     }

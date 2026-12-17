@@ -23,6 +23,7 @@ use crate::{
 
 mod open;
 mod send;
+mod spec_change;
 mod state_load;
 mod until;
 
@@ -192,6 +193,9 @@ pub(crate) async fn execute(cell: &Cell, bed: &mut Bed, client: &Client) -> Resu
                 .await
                 .with_context(at)
                 .map_err(Failure::Harness),
+            Step::Spec(spec) => spec_change::run(spec, bed, client, &mut open)
+                .await
+                .map_err(|error| error.context(at())),
             Step::Until(until) => until::run(until, &mut held, bed, client, &mut open)
                 .await
                 .map_err(|error| error.context(at())),

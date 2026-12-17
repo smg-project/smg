@@ -4,7 +4,7 @@ End-to-end cells for the policy spec.
 
 A cell starts the real gateway binary in front of mock workers, sends it scripted traffic, and holds every answer against what the cell expects.
 A cell is data: no cell is code.
-It is a folder of two files:
+It is a folder holding `spec.yaml`, `cell.yaml`, and any replacement spec files its `spec` steps name:
 
 | File | What it holds |
 |---|---|
@@ -76,7 +76,7 @@ Any other folder there is refused before a file in it is touched, whatever path 
 No cell runs where a link stands on that path of a cell the run names: its files would land somewhere else.
 That holds whether the link leads to a folder or to none yet.
 Nor does a cell run where a cell's file, or a link on the way to it, stands in the run folder.
-Such a way holds a link: on the cell's folder, on its cell file or spec, or on what one of them leads to.
+Such a way holds a link: on the cell's folder, on its cell file or any of its spec files, or on what one of them leads to.
 A run removes its earlier files in the run folder, so it would remove that file, or that link.
 Every cell of the cells folder is read for this before the first one runs, whichever cells the run names.
 A folder is known there by what it is on the file system, not by the spelling of its path.

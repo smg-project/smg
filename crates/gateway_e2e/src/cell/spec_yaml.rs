@@ -1,4 +1,4 @@
-//! Strict YAML reading for policy specs and mutant spec patches.
+//! Policy spec YAML read into JSON values under the gateway's structural rules.
 
 use std::fmt;
 
@@ -11,23 +11,25 @@ use crate::files::DOCUMENT_BYTES;
 /// What reading a spec may build, at the gateway's figure: 80 bytes a byte of 128 KiB.
 const SPEC_BUILT_BYTES: usize = 80 * DOCUMENT_BYTES;
 
-/// Reads a spec's YAML bytes into the JSON value it writes, within the byte budget.
+/// Reads a policy spec's YAML bytes into JSON values for `cell::spec_change::same_spec`,
+/// `cell::mutants`, `invariants`, and `coverage`.
+///
+/// Soundness rule for `same_spec`: this reader must never accept a file that
+/// the gateway's YAML reader (`crates/grand_central/src/document/operator/reader.rs`,
+/// `read_yaml`) refuses and produce a value equal to a valid spec; otherwise
+/// load-time no-op checks would reject a legitimate `refused: true` fixture.
+/// Keys keep their written text (so `1` and `0x10` stay distinct), and duplicate
+/// keys, non-JSON numbers, local YAML tags (on keys or values) and alias
+/// expansion past [`SPEC_BUILT_BYTES`] are all refused.
 pub(crate) fn read_spec(bytes: &[u8]) -> Result<Value> {
     let yaml = serde_yaml::Deserializer::from_slice(bytes);
     Ok(deserialize_value(yaml)?)
 }
 
-/// Deserializes a strict JSON-compatible YAML value within the byte budget.
+/// Deserializes a strict JSON-compatible YAML value within [`SPEC_BUILT_BYTES`].
 pub(crate) fn deserialize_value<'de, D: Deserializer<'de>>(from: D) -> Result<Value, D::Error> {
     let mut left = SPEC_BUILT_BYTES;
     SpecValue(&mut left).deserialize(from)
-}
-
-fn local_tag<E: de::Error>(tag: &str) -> E {
-    E::custom(format_args!(
-        "the tag `!{}` is none JSON writes: take the tag out",
-        tag.trim_start_matches('!')
-    ))
 }
 
 fn hold<E: de::Error>(left: &mut usize, bytes: usize) -> Result<(), E> {
@@ -39,10 +41,13 @@ fn hold<E: de::Error>(left: &mut usize, bytes: usize) -> Result<(), E> {
     Ok(())
 }
 
-/// A spec's YAML read into the JSON values it writes, within the bytes left
-/// to build. A key is the text written, so `1` and `0x10` are keys of those
-/// characters. What one JSON value cannot hold — a key written twice, a local
-/// YAML tag, or a number JSON does not write — is refused.
+fn local_tag<E: de::Error>(tag: &str) -> E {
+    E::custom(format_args!(
+        "the tag `!{}` is none JSON writes: take the tag out",
+        tag.trim_start_matches('!')
+    ))
+}
+
 struct SpecValue<'a>(&'a mut usize);
 
 impl<'de> DeserializeSeed<'de> for SpecValue<'_> {
@@ -112,7 +117,7 @@ impl<'de> Visitor<'de> for SpecValue<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut fields = Map::new();
-        while let Some(key) = map.next_key_seed(Key(&mut *self.0))? {
+        while let Some(key) = map.next_key_seed(SpecKey(&mut *self.0))? {
             if fields.contains_key(&key) {
                 let refusal = format_args!("the key `{key}` is written twice");
                 return Err(de::Error::custom(refusal));
@@ -123,11 +128,11 @@ impl<'de> Visitor<'de> for SpecValue<'_> {
     }
 }
 
-/// Keep keys as text, even numeric keys. Only the enum entry exposes local tags
-/// so [`KeyVariant`] can reject them; `deserialize_str` would discard the tag.
-struct Key<'a>(&'a mut usize);
+/// Reads a map key as text while refusing local YAML tags (`deserialize_str`
+/// alone would silently discard a tag).
+struct SpecKey<'a>(&'a mut usize);
 
-impl<'de> DeserializeSeed<'de> for Key<'_> {
+impl<'de> DeserializeSeed<'de> for SpecKey<'_> {
     type Value = String;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
@@ -135,7 +140,7 @@ impl<'de> DeserializeSeed<'de> for Key<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for Key<'_> {
+impl<'de> Visitor<'de> for SpecKey<'_> {
     type Value = String;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -143,7 +148,8 @@ impl<'de> Visitor<'de> for Key<'_> {
     }
 
     fn visit_enum<A: EnumAccess<'de>>(self, key: A) -> Result<String, A::Error> {
-        key.variant_seed(KeyVariant(self.0)).map(|(text, _)| text)
+        key.variant_seed(SpecKeyVariant(self.0))
+            .map(|(text, _)| text)
     }
 
     fn visit_str<E: de::Error>(self, text: &str) -> Result<String, E> {
@@ -152,9 +158,9 @@ impl<'de> Visitor<'de> for Key<'_> {
     }
 }
 
-struct KeyVariant<'a>(&'a mut usize);
+struct SpecKeyVariant<'a>(&'a mut usize);
 
-impl<'de> DeserializeSeed<'de> for KeyVariant<'_> {
+impl<'de> DeserializeSeed<'de> for SpecKeyVariant<'_> {
     type Value = String;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
@@ -162,7 +168,7 @@ impl<'de> DeserializeSeed<'de> for KeyVariant<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for KeyVariant<'_> {
+impl<'de> Visitor<'de> for SpecKeyVariant<'_> {
     type Value = String;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -173,7 +179,7 @@ impl<'de> Visitor<'de> for KeyVariant<'_> {
         self,
         deserializer: D,
     ) -> Result<String, D::Error> {
-        deserializer.deserialize_str(Key(self.0))
+        deserializer.deserialize_str(SpecKey(self.0))
     }
 
     fn visit_str<E: de::Error>(self, tag: &str) -> Result<String, E> {

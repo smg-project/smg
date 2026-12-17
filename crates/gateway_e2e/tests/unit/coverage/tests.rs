@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    slice,
+};
 
 use serde_json::json;
 
@@ -92,6 +95,7 @@ expect: [{ answers: { of: one, status: 200 } }]
         dir: PathBuf::from(name),
         cell,
         spec_text: spec.as_bytes().to_vec(),
+        specs: BTreeMap::new(),
     }
 }
 
@@ -491,4 +495,75 @@ fn a_ref_that_names_no_definition_or_one_it_stands_inside_is_refused() {
         let refusal = format!("{:#}", Coverage::of(&schema, "", &[]).unwrap_err());
         assert!(refusal.contains(refused), "{refusal}");
     }
+}
+
+#[test]
+fn coverage_counts_accepted_replacement_specs_once_and_skips_refused() {
+    let cell = cell::parse(
+        "
+shows: Switches mode in a live spec edit.
+workers: [{ name: only }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+  - spec: { file: bad.yaml, refused: true }
+expect: [{ answers: { of: one, status: 200 } }]
+",
+    )
+    .unwrap();
+    let loaded = Loaded {
+        name: "switch".to_string(),
+        dir: PathBuf::from("switch"),
+        cell,
+        spec_text: b"mode: count-only\n".to_vec(),
+        specs: BTreeMap::from([
+            ("spec-2.yaml".to_string(), b"mode: enforce\n".to_vec()),
+            ("bad.yaml".to_string(), b"not: [valid\n".to_vec()),
+        ]),
+    };
+    let coverage = Coverage::of(&schema(), "", slice::from_ref(&loaded)).unwrap();
+    assert_eq!(coverage.cells_by_path["mode"], ["switch"]);
+    assert_eq!(coverage.cells_by_path["mode = count-only"], ["switch"]);
+    assert_eq!(coverage.cells_by_path["mode = enforce"], ["switch"]);
+
+    let mut missing = loaded;
+    missing.specs.remove("spec-2.yaml");
+    let refusal = format!("{:#}", Coverage::of(&schema(), "", &[missing]).unwrap_err());
+    assert!(refusal.contains("spec-2.yaml"), "{refusal}");
+}
+
+#[test]
+fn coverage_counts_accepted_rollback_to_spec_file_when_spec_text_differs() {
+    let cell = cell::parse(
+        "
+shows: Rolls back to spec.yaml after an accepted edit.
+workers: [{ name: only }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+  - spec: { file: spec.yaml }
+expect: [{ answers: { of: one, status: 200 } }]
+",
+    )
+    .unwrap();
+    let loaded = Loaded {
+        name: "rollback".to_string(),
+        dir: PathBuf::from("rollback"),
+        cell,
+        spec_text: b"apiVersion: v1\n".to_vec(),
+        specs: BTreeMap::from([
+            ("spec-2.yaml".to_string(), b"mode: enforce\n".to_vec()),
+            (SPEC_FILE.to_string(), b"mode: count-only\n".to_vec()),
+        ]),
+    };
+    let coverage = Coverage::of(&schema(), "", slice::from_ref(&loaded)).unwrap();
+    assert_eq!(coverage.cells_by_path["apiVersion"], ["rollback"]);
+    assert_eq!(coverage.cells_by_path["mode = enforce"], ["rollback"]);
+    assert_eq!(coverage.cells_by_path["mode = count-only"], ["rollback"]);
+    assert_eq!(coverage.cells_by_path["mode"], ["rollback"]);
+
+    let mut missing = loaded;
+    missing.specs.remove(SPEC_FILE);
+    let refusal = format!("{:#}", Coverage::of(&schema(), "", &[missing]).unwrap_err());
+    assert!(refusal.contains(SPEC_FILE), "{refusal}");
 }

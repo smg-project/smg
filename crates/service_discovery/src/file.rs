@@ -179,8 +179,9 @@ pub fn export_manifest(workers: &[WorkerInfo]) -> Manifest {
             id: None,
             url,
             worker_type: Some(spec.worker_type),
-            bootstrap_port: spec
-                .bootstrap_port
+            bootstrap_port: info
+                .operator_bootstrap_port
+                .or(spec.bootstrap_port)
                 .filter(|_| takes_bootstrap_port(spec.worker_type)),
             model_id: info.model_id.clone(),
             kv_connector: spec.kv_connector.clone(),

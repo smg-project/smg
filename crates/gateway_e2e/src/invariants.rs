@@ -16,11 +16,10 @@ use tokio::{
 
 use crate::{
     bed::Bed,
-    cell::{Cell, Loaded, Step},
+    cell::{read_spec, Cell, Loaded, Step},
     http,
     metrics::{self, Sample},
     script::Seen,
-    yaml,
 };
 
 /// The requests the gateway placed on a worker that have not ended, by
@@ -61,7 +60,10 @@ pub(crate) async fn evaluate(
     bed: &Bed,
     client: &Client,
 ) -> Result<Vec<String>> {
-    let spec = yaml::read_spec(&cell.spec_text)
+    let spec_bytes = cell.final_spec().ok_or_else(|| {
+        anyhow!("the rules could not read the cell's spec: its final spec file was not loaded")
+    })?;
+    let spec = read_spec(spec_bytes)
         .map_err(|error| anyhow!("the rules could not read the cell's spec: {error}"))?;
     let holds: Vec<Series> = holding(&spec).collect();
     let sent = sent_by_gateway(&cell.cell);

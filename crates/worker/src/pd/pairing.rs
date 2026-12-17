@@ -42,8 +42,8 @@ pub const PAIRING_PROTOCOL_LABEL: &str = "pairing_protocol";
 const LAYOUT_FACTS: [(&str, &str, &[&str]); 4] = [
     ("dtype", "kv_cache_dtype", &[]),
     ("page", "page_size", &["block_size"]),
-    ("attn", "attention_backend", &[]),
-    ("model", "model_dtype", &[]),
+    ("attn", "attention_backend", &["dsv4_attn_backend"]),
+    ("model", "model_dtype", &["dtype"]),
 ];
 
 /// The canonical labels of the KV layout facts, in the order a descriptor
@@ -479,6 +479,21 @@ fn normalise_connector(connector: &str) -> String {
     }
 }
 
+/// Canonicalize a model-dtype string (`model_dtype` or SGLang's `dtype` arg)
+/// into a comparable spelling, returning `None` when the value is unresolved
+/// (`auto`) so lenient pairing treats it as unreported rather than a mismatch.
+fn normalise_model_dtype(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let stripped = lower.strip_prefix("torch.").unwrap_or(lower.as_str());
+    match stripped {
+        "auto" => None,
+        "half" | "fp16" => Some("float16".to_string()),
+        "bf16" => Some("bfloat16".to_string()),
+        "float" | "fp32" => Some("float32".to_string()),
+        other => Some(other.to_string()),
+    }
+}
+
 /// The KV layout facts the engine reports, by short name; a fact the labels
 /// do not carry is absent.
 fn kv_layout_of(labels: &HashMap<String, String>) -> BTreeMap<&'static str, String> {
@@ -487,8 +502,15 @@ fn kv_layout_of(labels: &HashMap<String, String>) -> BTreeMap<&'static str, Stri
         .filter_map(|(short, label, aliases)| {
             std::iter::once(label)
                 .chain(aliases.iter())
-                .find_map(|name| non_empty(labels.get(*name)))
-                .map(|value| (*short, value.to_ascii_lowercase()))
+                .find_map(|name| {
+                    let value = non_empty(labels.get(*name))?;
+                    if *short == "model" {
+                        normalise_model_dtype(&value)
+                    } else {
+                        Some(value.to_ascii_lowercase())
+                    }
+                })
+                .map(|value| (*short, value))
         })
         .collect()
 }
@@ -525,7 +547,7 @@ mod tests {
         assert_eq!(pairing.version(), Some("0.27.1"));
         assert_eq!(
             pairing.key(),
-            "vllm/nixl/dtype=auto,page=16,attn=flash_attn,model=torch.bfloat16"
+            "vllm/nixl/dtype=auto,page=16,attn=flash_attn,model=bfloat16"
         );
         // The connector may also arrive as a discovered label.
         let s = spec(
@@ -884,6 +906,101 @@ mod tests {
         assert_eq!(
             PairingMismatch::Unknown("attention_backend").describe(),
             "unknown attention_backend"
+        );
+    }
+
+    #[test]
+    fn dsv4_attn_backend_and_dtype_aliases_feed_canonical_layout_facts() {
+        let a = PdPairing::derive(&spec(
+            RuntimeType::Sglang,
+            &[
+                ("version", "0.5.23"),
+                ("disaggregation_transfer_backend", "mooncake"),
+                ("kv_cache_dtype", "fp8_e4m3"),
+                ("page_size", "256"),
+                ("dsv4_attn_backend", "flashmla_mega"),
+                ("dtype", "bfloat16"),
+            ],
+        ));
+        let same = PdPairing::derive(&spec(
+            RuntimeType::Sglang,
+            &[
+                ("version", "0.5.23"),
+                ("disaggregation_transfer_backend", "mooncake"),
+                ("kv_cache_dtype", "fp8_e4m3"),
+                ("page_size", "256"),
+                ("attention_backend", "flashmla_mega"),
+                ("model_dtype", "bfloat16"),
+            ],
+        ));
+        let other_attn = PdPairing::derive(&spec(
+            RuntimeType::Sglang,
+            &[
+                ("version", "0.5.23"),
+                ("disaggregation_transfer_backend", "mooncake"),
+                ("kv_cache_dtype", "fp8_e4m3"),
+                ("page_size", "256"),
+                ("dsv4_attn_backend", "fa3"),
+                ("dtype", "bfloat16"),
+            ],
+        ));
+        let other_dtype = PdPairing::derive(&spec(
+            RuntimeType::Sglang,
+            &[
+                ("version", "0.5.23"),
+                ("disaggregation_transfer_backend", "mooncake"),
+                ("kv_cache_dtype", "fp8_e4m3"),
+                ("page_size", "256"),
+                ("dsv4_attn_backend", "flashmla_mega"),
+                ("dtype", "float16"),
+            ],
+        ));
+        assert!(a.compatible(&same, PdPairingMode::Strict));
+        assert_eq!(
+            a.mismatch(&other_attn, PdPairingMode::Lenient),
+            Some(PairingMismatch::KvLayout("attention_backend"))
+        );
+        assert_eq!(
+            a.mismatch(&other_dtype, PdPairingMode::Lenient),
+            Some(PairingMismatch::KvLayout("model_dtype"))
+        );
+    }
+
+    #[test]
+    fn model_dtype_canonicalizes_spellings_and_treats_auto_as_unreported() {
+        let base = |dtype_key: &str, dtype_val: &str| {
+            PdPairing::derive(&spec(
+                RuntimeType::Sglang,
+                &[
+                    ("version", "0.5.23"),
+                    ("disaggregation_transfer_backend", "mooncake"),
+                    ("kv_cache_dtype", "fp8_e4m3"),
+                    ("page_size", "256"),
+                    ("attention_backend", "flashmla_mega"),
+                    (dtype_key, dtype_val),
+                ],
+            ))
+        };
+
+        // Equivalent spellings (torch.* prefix and half/bf16/float aliases) agree in strict mode.
+        assert!(base("dtype", "half")
+            .compatible(&base("model_dtype", "torch.float16"), PdPairingMode::Strict));
+        assert!(base("dtype", "bf16").compatible(
+            &base("model_dtype", "torch.bfloat16"),
+            PdPairingMode::Strict
+        ));
+        assert!(base("dtype", "float")
+            .compatible(&base("model_dtype", "torch.float32"), PdPairingMode::Strict));
+
+        // Unresolved `--dtype auto` is unreported: lenient pairs it with a concrete dtype,
+        // while strict still rejects the unknown layout fact.
+        let auto = base("dtype", "auto");
+        let bf16 = base("model_dtype", "bfloat16");
+        assert!(auto.kv_layout().all(|(k, _)| k != "model_dtype"));
+        assert!(auto.compatible(&bf16, PdPairingMode::Lenient));
+        assert_eq!(
+            auto.mismatch(&bf16, PdPairingMode::Strict),
+            Some(PairingMismatch::Unknown("model_dtype"))
         );
     }
 }

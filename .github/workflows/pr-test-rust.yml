@@ -1105,6 +1105,18 @@ jobs:
               - 'scripts/ci_cargo_audit.sh'
               - '.github/workflows/pr-test-rust.yml'
 
+      # The commit the two classify steps below compare with: on a pull request the first
+      # parent of the merge commit checked out, since main can have moved past the event's
+      # base.sha; on a push the tip it replaced. A script that fails leaves the output
+      # empty, and both steps then keep every lane.
+      - name: Find the commit this change was made on
+        id: change-base
+        env:
+          BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "base=$(scripts/ci_change_base.sh "$GITHUB_EVENT_NAME" "$BEFORE" "$HEAD_SHA")" >> "$GITHUB_OUTPUT"
+
       # The comment-only shortcut: a change that edits nothing but comments in Rust
       # sources (scripts/ci_comments_only.py; a doc comment counts only in a file where
       # no macro reads it) builds the binaries its base built. On a pull request the
@@ -1118,7 +1130,7 @@ jobs:
         id: comment-only
         env:
           FORCE_FULL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') }}
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ steps.change-base.outputs.base }}
         run: |
           comment_only=false
           if [ "$FORCE_FULL" = "true" ]; then
@@ -1157,7 +1169,7 @@ jobs:
           # output, the summary and the lanes agree (the same expression the "Decide
           # the e2e lanes" step reads for its own shortcut).
           FORCE_FULL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') }}
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ steps.change-base.outputs.base }}
           COMMENT_ONLY_PUSH: ${{ github.event_name == 'push' && steps.comment-only.outputs.comment-only == 'true' }}
         run: |
           from=""

@@ -783,6 +783,7 @@ expect:
         dir: root.path().to_path_buf(),
         cell,
         spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
     };
     let dir = root.path().join("out-wait");
     fs::create_dir_all(&dir).unwrap();
@@ -819,6 +820,7 @@ expect:
         dir: root.path().to_path_buf(),
         cell: gw_open,
         spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
     };
     let dir = root.path().join("out-gw-open");
     fs::create_dir_all(&dir).unwrap();
@@ -856,6 +858,7 @@ expect:
         dir: root.path().to_path_buf(),
         cell: direct_open,
         spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
     };
     let dir = root.path().join("out-direct");
     fs::create_dir_all(&dir).unwrap();
@@ -897,6 +900,7 @@ expect:
             dir: root.path().to_path_buf(),
             cell: direct,
             spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+            specs: BTreeMap::new(),
         };
         let dir = root.path().join(format!("out-direct-{suffix}"));
         fs::create_dir_all(&dir).unwrap();

@@ -1,0 +1,184 @@
+//! The `spec` step: atomically replaces the bed's watched `spec.yaml` and
+//! waits on the gateway's metrics page for the next generation or a refusal.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use reqwest::Client;
+use tokio::{
+    task::JoinSet,
+    time::{sleep, Instant},
+};
+
+use super::{beside_open, observe, page_beside, Failure, POLL};
+use crate::{
+    bed::Bed,
+    cell::SpecChange,
+    http,
+    metrics::{self, Sample},
+};
+
+const SPEC_GENERATION: &str = "smg_policy_spec_generation";
+const SPEC_APPLY: &str = "smg_policy_spec_apply_total";
+const SPEC_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SpecState {
+    generation: f64,
+    applied: f64,
+    rejected: f64,
+}
+
+pub(super) async fn run(
+    change: &SpecChange,
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<(), Failure>>,
+) -> Result<(), Failure> {
+    run_within(change, SPEC_TIMEOUT, bed, client, open).await
+}
+
+async fn run_within(
+    change: &SpecChange,
+    within: Duration,
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<(), Failure>>,
+) -> Result<(), Failure> {
+    let before =
+        spec_state(&page_beside(open, client, bed, None).await?).map_err(Failure::Harness)?;
+    bed.replace_spec(&change.file).map_err(Failure::Harness)?;
+    wait_for_change(change, before, within, bed, client, open).await
+}
+
+async fn wait_for_change(
+    change: &SpecChange,
+    before: SpecState,
+    within: Duration,
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<(), Failure>>,
+) -> Result<(), Failure> {
+    let deadline = Instant::now() + within;
+    let mut observed = false;
+    let last = loop {
+        let url = bed.metrics_page(None).map_err(Failure::Harness)?;
+        let page = observe(
+            open,
+            "reading the metrics page",
+            http::get_text(client, url),
+        )
+        .await?;
+        let now = spec_state(&metrics::parse(&page)).map_err(Failure::Harness)?;
+        let in_time = Instant::now() < deadline;
+        match verdict(change, before, now) {
+            Ok(true) => {
+                if in_time {
+                    return Ok(());
+                }
+                return Err(Failure::Harness(anyhow!(
+                    "the gateway changed `{}` only on a read that ended after {} ms",
+                    change.file,
+                    within.as_millis()
+                )));
+            }
+            Ok(false) => {}
+            Err(error) => {
+                if in_time || observed {
+                    return Err(Failure::Behavior(error));
+                }
+                return Err(Failure::Harness(anyhow!(
+                    "no read of the metrics page finished within {} ms",
+                    within.as_millis()
+                )));
+            }
+        }
+        bed.all_alive().map_err(Failure::Harness)?;
+        if !in_time {
+            if observed {
+                break now;
+            }
+            return Err(Failure::Harness(anyhow!(
+                "no read of the metrics page finished within {} ms",
+                within.as_millis()
+            )));
+        }
+        observed = true;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break now;
+        }
+        beside_open(open, sleep(POLL.min(remaining))).await?;
+        if Instant::now() >= deadline {
+            break now;
+        }
+    };
+    let want = if change.refused { "refuse" } else { "apply" };
+    Err(Failure::Behavior(anyhow!(
+        "within {} ms the gateway did not {want} `{}` \
+         (generation {} -> {}, applied {} -> {}, rejected {} -> {})",
+        within.as_millis(),
+        change.file,
+        before.generation,
+        last.generation,
+        before.applied,
+        last.applied,
+        before.rejected,
+        last.rejected
+    )))
+}
+
+fn verdict(change: &SpecChange, before: SpecState, now: SpecState) -> Result<bool> {
+    if change.refused {
+        if now.applied != before.applied || now.generation != before.generation {
+            bail!(
+                "the gateway applied `{}`, where the cell expects a refusal \
+                 (generation {} -> {}, applied {} -> {})",
+                change.file,
+                before.generation,
+                now.generation,
+                before.applied,
+                now.applied
+            );
+        }
+        return Ok(now.rejected >= before.rejected + 1.0);
+    }
+    if now.rejected > before.rejected {
+        bail!(
+            "the gateway refused `{}` (rejected {} -> {}, generation stays {})",
+            change.file,
+            before.rejected,
+            now.rejected,
+            now.generation
+        );
+    }
+    // The engine bumps `applied` after releasing tickets, behind the generation store.
+    Ok(now.applied >= before.applied + 1.0 && now.generation >= before.generation + 1.0)
+}
+
+fn spec_state(page: &[Sample]) -> Result<SpecState> {
+    let empty = BTreeMap::new();
+    let applied_labels = BTreeMap::from([("result".to_string(), "applied".to_string())]);
+    let rejected_labels = BTreeMap::from([("result".to_string(), "rejected".to_string())]);
+    let generation = metrics::sum(page, SPEC_GENERATION, &empty)
+        .with_context(|| format!("the metrics page has no sample of {SPEC_GENERATION}"))?;
+    let applied = metrics::sum(page, SPEC_APPLY, &applied_labels).with_context(|| {
+        format!("the metrics page has no sample of {SPEC_APPLY}{{result=\"applied\"}}")
+    })?;
+    let rejected = metrics::sum(page, SPEC_APPLY, &rejected_labels).with_context(|| {
+        format!("the metrics page has no sample of {SPEC_APPLY}{{result=\"rejected\"}}")
+    })?;
+    ensure!(
+        !generation.is_nan() && !applied.is_nan() && !rejected.is_nan(),
+        "the gateway's spec metrics hold NaN"
+    );
+    Ok(SpecState {
+        generation,
+        applied,
+        rejected,
+    })
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/script/spec_change/tests.rs"]
+mod tests;
