@@ -184,6 +184,9 @@ pub(crate) struct PieceTable {
     /// spelling to the same id); initialized `true` (fails closed) until
     /// [`Self::with_bytes`] checks the finalized byte table.
     has_byte_alias: bool,
+    /// First non-special `<0xHH>` token id per byte (`u32::MAX` when absent)
+    /// for `O(1)` byte-to-id mapping when spilling an inline run into `BfWindow`.
+    byte_ids: [TokenIdType; 256],
 }
 
 const WORD_MARKER: char = '\u{2581}';
@@ -261,15 +264,22 @@ impl PieceTable {
         let mut entries = Vec::with_capacity(ids);
         let mut text = String::with_capacity(ids * 4);
         let mut overflow = Vec::new();
+        let mut byte_ids = [TokenIdType::MAX; 256];
         let mut has_special_byte = false;
         let mut has_empty_piece = false;
-        for entry in decode_entries(tokenizer, listing, max_id) {
+        for (id, entry) in decode_entries(tokenizer, listing, max_id).enumerate() {
             let packed = match entry {
                 None => Entry::ABSENT,
                 // A special byte token keeps its text so skipped vs kept
                 // follows `skip_special_tokens`.
                 Some((token, special)) => match byte_token(&token).filter(|_| !special) {
-                    Some(byte) => Entry::byte(byte),
+                    Some(byte) => {
+                        let slot = &mut byte_ids[usize::from(byte)];
+                        if *slot == TokenIdType::MAX {
+                            *slot = id as TokenIdType;
+                        }
+                        Entry::byte(byte)
+                    }
                     None => {
                         let start = text.len();
                         if !replaces_marker {
@@ -328,6 +338,7 @@ impl PieceTable {
             entries,
             text,
             overflow: overflow.into_boxed_slice(),
+            byte_ids,
             strips_leading_space,
             has_special_byte,
             has_empty_piece,
@@ -513,6 +524,14 @@ impl PieceTable {
         (!text.is_empty() && !text.ends_with('\u{FFFD}')).then_some(text)
     }
 
+    /// `O(1)` lookup of a non-special `<0xHH>` token id for `byte` when
+    /// materializing a collapsed inline run into `BfWindow`.
+    #[inline(always)]
+    fn byte_id(&self, byte: u8) -> Option<TokenIdType> {
+        let id = self.byte_ids[usize::from(byte)];
+        (id != TokenIdType::MAX).then_some(id)
+    }
+
     /// Maximum trailing skipped tokens [`Self::seeded_plain_tail`] walks past
     /// to locate a plain anchor; deeper skipped tails stay on `Sequence`'s
     /// window in O(1).
@@ -619,6 +638,15 @@ fn close_run(out: &mut String, run: &mut Vec<u8>) {
 const STREAM_EMPTY: u8 = 0;
 const STREAM_FAST: u8 = 1;
 const STREAM_WINDOW: u8 = 2;
+const STREAM_RUN: u8 = 3;
+
+const META_SEEDED: u8 = 1 << 0;
+const META_ANCHOR: u8 = 1 << 1;
+const META_EMITTED: u8 = 1 << 2;
+const META_PLEN_SHIFT: u8 = 3;
+const META_PLEN_MASK: u8 = 0x03 << META_PLEN_SHIFT;
+const META_NEED_SHIFT: u8 = 5;
+const META_NEED_MASK: u8 = 0x03 << META_NEED_SHIFT;
 
 /// Upper bound for `flag.wrapping_sub(TEXT_PLAIN) < limit` on settled plain
 /// entries: `1` matches `TEXT_PLAIN` alone (`skip = true`), `2` matches
@@ -652,22 +680,26 @@ impl BfWindow {
 /// Per-stream direct decoder for [`PieceTable`]-backed byte-fallback
 /// tokenizers that pass [`PieceTable::supports_direct_stream`].
 ///
-/// Settled plain tokens stream straight from [`PieceTable::entries`] with zero
-/// per-token heap allocation and no window decode. Slow tokens materialize a
-/// non-empty non-byte anchor into `window` and delegate to
-/// `Decoder::decode_step_into` / `finish_decode` / `finish_unseeded_decode`,
-/// returning to `STREAM_FAST` once a packed plain token settles the window.
+/// Settled plain tokens stream straight from [`PieceTable::entries`] with no
+/// window decode. Valid 1..=4-byte UTF-8 `<0xHH>` runs accumulate inline in
+/// `STREAM_RUN` via `run_buf` and `last_id`; invalid, overlong, surrogate,
+/// U+FFFD, stripped `<0x20>`, or interrupted runs spill into `window` and
+/// return to `STREAM_FAST` once a packed plain token settles it.
 pub(crate) struct ByteFallbackStream {
     table: Arc<PieceTable>,
     tokenizer: Arc<dyn TokenizerTrait>,
     window: Option<Box<BfWindow>>,
+    /// Prior plain anchor id in `STREAM_FAST` or un-emitted `STREAM_RUN`; once
+    /// `META_EMITTED` is set, holds `u32::from(ch)` for the last emitted scalar.
     last_id: TokenIdType,
     mismatches: u32,
+    /// Byte 0: metadata (`seeded`, `anchor`, `emitted`, `plen`, `need - 1`).
+    /// Bytes 1..4: up to three buffered valid incomplete UTF-8 prefix bytes.
+    run_buf: u32,
     state: u8,
     fast_limit: u8,
     skip_special_tokens: bool,
     eager_stop_matching: bool,
-    seeded: bool,
 }
 
 const _: () = assert!(size_of::<ByteFallbackStream>() == 48);
@@ -680,9 +712,14 @@ impl ByteFallbackStream {
         eager: bool,
         seeded_tail: Option<TokenIdType>,
     ) -> Self {
-        let (state, fast_limit, last_id, seeded) = match seeded_tail {
-            Some(id) => (STREAM_FAST, active_plain_limit(skip), id, true),
-            None => (STREAM_EMPTY, 0, 0, false),
+        let (state, fast_limit, last_id, run_buf) = match seeded_tail {
+            Some(id) => (
+                STREAM_FAST,
+                active_plain_limit(skip),
+                id,
+                u32::from(META_SEEDED),
+            ),
+            None => (STREAM_EMPTY, 0, 0, 0),
         };
         Self {
             table,
@@ -690,11 +727,11 @@ impl ByteFallbackStream {
             window: None,
             last_id,
             mismatches: 0,
+            run_buf,
             state,
             fast_limit,
             skip_special_tokens: skip,
             eager_stop_matching: eager,
-            seeded,
         }
     }
 
@@ -708,6 +745,216 @@ impl ByteFallbackStream {
         self.window.as_ref().map_or(0, |w| w.token_ids.len())
     }
 
+    #[inline(always)]
+    const fn meta(&self) -> u8 {
+        self.run_buf as u8
+    }
+
+    #[inline(always)]
+    const fn pending_len(&self) -> usize {
+        ((self.meta() & META_PLEN_MASK) >> META_PLEN_SHIFT) as usize
+    }
+
+    #[inline(always)]
+    const fn pending_byte(&self, idx: usize) -> u8 {
+        (self.run_buf >> (8 * (idx + 1))) as u8
+    }
+
+    #[inline(always)]
+    fn set_pending_byte(&mut self, idx: usize, b: u8) {
+        let sh = 8 * (idx + 1);
+        self.run_buf = (self.run_buf & !(0xFFu32 << sh)) | (u32::from(b) << sh);
+    }
+
+    #[inline(always)]
+    const fn emitted_char(&self) -> Option<char> {
+        if (self.meta() & META_EMITTED) != 0 {
+            char::from_u32(self.last_id)
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_run_to_window(&mut self) {
+        let emitted = self.emitted_char();
+        let meta = self.meta();
+        let plen = self.pending_len();
+        let run_buf = self.run_buf;
+        let w = self.window.get_or_insert_with(Box::default);
+        w.clear();
+        if let Some(ch) = emitted {
+            // The last emitted scalar is already non-empty, non-FFFD, and
+            // never a stripped leading space; anchoring on its byte tokens
+            // matches what `decode_step_into` retains after emitting `ch`.
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            for &b in s.as_bytes() {
+                if let Some(id) = self.table.byte_id(b) {
+                    w.token_ids.push(id);
+                }
+            }
+            w.cached_prefix.push_str(s);
+            w.prefix_index = s.len();
+        } else if (meta & META_ANCHOR) != 0 {
+            let last_text = self.table.packed_text_of(self.table.entry(self.last_id));
+            let first = self.table.at_window_start(last_text);
+            w.token_ids.push(self.last_id);
+            if first.is_empty() {
+                // Safe because `supports_direct_stream()` excludes vocabularies
+                // with empty non-special pieces or special byte tokens.
+                w.token_ids.push(self.last_id);
+                w.cached_prefix.push_str(last_text);
+                w.prefix_index = 2;
+            } else {
+                w.cached_prefix.push_str(first);
+                w.prefix_index = 1;
+            }
+        }
+        for i in 0..plen {
+            let b = (run_buf >> (8 * (i + 1))) as u8;
+            if let Some(id) = self.table.byte_id(b) {
+                w.token_ids.push(id);
+            }
+        }
+        self.run_buf = u32::from(meta & META_SEEDED);
+        (self.state, self.fast_limit) = (STREAM_WINDOW, 0);
+    }
+
+    /// Enters `STREAM_RUN` on a pre-validated ASCII or 2..=4-byte UTF-8 lead
+    /// byte from `STREAM_EMPTY` or `STREAM_FAST`. Kept out of line so
+    /// `step_slow_into` stays lean on plain/special first-token calls.
+    #[inline(never)]
+    fn start_byte_run_into(&mut self, b: u8, anchor: bool, out: &mut String) -> bool {
+        let seeded = self.meta() & META_SEEDED;
+        (self.state, self.fast_limit) = (STREAM_RUN, 0);
+        if b < 0x80 {
+            let ch = b as char;
+            out.push(ch);
+            self.last_id = u32::from(ch);
+            self.run_buf = u32::from(seeded | META_EMITTED);
+            return true;
+        }
+        let need: u8 = if b <= 0xDF {
+            2
+        } else if b <= 0xEF {
+            3
+        } else {
+            4
+        };
+        let meta = seeded
+            | (u8::from(anchor) << 1)
+            | (1 << META_PLEN_SHIFT)
+            | ((need - 1) << META_NEED_SHIFT);
+        self.run_buf = u32::from(meta) | (u32::from(b) << 8);
+        false
+    }
+
+    /// Consumes a `<0xHH>` byte token (`b`) inline inside `STREAM_RUN`; returns
+    /// `Some(appended)` on valid 1..=4-byte UTF-8 progress or completion, or
+    /// `None` when the run must spill to `STREAM_WINDOW` (invalid byte,
+    /// overlong/surrogate, literal U+FFFD, or `<0x20>` under `Strip`).
+    #[inline(always)]
+    fn step_byte_inline(&mut self, b: u8, out: &mut String) -> Option<bool> {
+        let plen = self.pending_len();
+        if plen == 0 {
+            if b < 0x80 {
+                if self.table.strips_leading_space && b == b' ' {
+                    return None;
+                }
+                let ch = b as char;
+                out.push(ch);
+                self.last_id = u32::from(ch);
+                self.run_buf = u32::from((self.meta() & META_SEEDED) | META_EMITTED);
+                return Some(true);
+            }
+            let need: u8 = match b {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => return None,
+            };
+            let meta = (self.meta() & !(META_PLEN_MASK | META_NEED_MASK))
+                | (1 << META_PLEN_SHIFT)
+                | ((need - 1) << META_NEED_SHIFT);
+            self.run_buf = u32::from(meta) | (u32::from(b) << 8);
+            return Some(false);
+        }
+        if (b & 0xC0) != 0x80 {
+            return None;
+        }
+        let b0 = self.pending_byte(0);
+        if plen == 1
+            && ((b0 == 0xE0 && b < 0xA0)
+                || (b0 == 0xED && b >= 0xA0)
+                || (b0 == 0xF0 && b < 0x90)
+                || (b0 == 0xF4 && b >= 0x90))
+        {
+            return None;
+        }
+        let need = (((self.meta() & META_NEED_MASK) >> META_NEED_SHIFT) + 1) as usize;
+        let next_len = plen + 1;
+        if next_len < need {
+            self.set_pending_byte(plen, b);
+            let meta = (self.meta() & !META_PLEN_MASK) | ((next_len as u8) << META_PLEN_SHIFT);
+            self.run_buf = (self.run_buf & !0xFF) | u32::from(meta);
+            return Some(false);
+        }
+        let b1 = self.pending_byte(1);
+        let cp = match need {
+            2 => (u32::from(b0 & 0x1F) << 6) | u32::from(b & 0x3F),
+            3 => {
+                if b0 == 0xEF && b1 == 0xBF && b == 0xBD {
+                    // Literal U+FFFD is held by the window step.
+                    return None;
+                }
+                (u32::from(b0 & 0x0F) << 12) | (u32::from(b1 & 0x3F) << 6) | u32::from(b & 0x3F)
+            }
+            _ => {
+                let b2 = self.pending_byte(2);
+                (u32::from(b0 & 0x07) << 18)
+                    | (u32::from(b1 & 0x3F) << 12)
+                    | (u32::from(b2 & 0x3F) << 6)
+                    | u32::from(b & 0x3F)
+            }
+        };
+        let ch = char::from_u32(cp)?;
+        out.push(ch);
+        self.last_id = u32::from(ch);
+        self.run_buf = u32::from((self.meta() & META_SEEDED) | META_EMITTED);
+        Some(true)
+    }
+
+    /// Handles a token while in `STREAM_RUN`; kept out of line from
+    /// `step_slow_into` so first-token plain/special calls pay zero extra
+    /// register pressure and byte-run steps stay in a small leaf frame.
+    #[inline(never)]
+    fn step_run_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
+        let skip = self.skip_special_tokens;
+        let entry = self.table.entry(token_id);
+        let flag = entry.flag();
+        if flag == BYTE {
+            if let Some(appended) = self.step_byte_inline(entry.byte_value(), out) {
+                return Ok(appended);
+            }
+        } else if self.pending_len() == 0 {
+            if self.table.skips(token_id, skip) {
+                return Ok(false);
+            }
+            let limit = active_plain_limit(skip);
+            if flag.wrapping_sub(TEXT_PLAIN) < limit {
+                debug_assert!((self.meta() & META_EMITTED) != 0);
+                out.push_str(self.table.packed_text_of(entry));
+                (self.last_id, self.state, self.fast_limit) = (token_id, STREAM_FAST, limit);
+                self.run_buf = u32::from(self.meta() & META_SEEDED);
+                return Ok(true);
+            }
+        }
+        self.materialize_run_to_window();
+        self.step_slow_into(token_id, out)
+    }
+
     #[cold]
     #[inline(never)]
     fn step_slow_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
@@ -716,7 +963,8 @@ impl ByteFallbackStream {
             STREAM_EMPTY => {
                 let limit = active_plain_limit(skip);
                 let entry = self.table.entry(token_id);
-                if entry.flag().wrapping_sub(TEXT_PLAIN) < limit {
+                let flag = entry.flag();
+                if flag.wrapping_sub(TEXT_PLAIN) < limit {
                     let text = self.table.at_window_start(self.table.packed_text_of(entry));
                     if !text.is_empty() {
                         out.push_str(text);
@@ -735,6 +983,14 @@ impl ByteFallbackStream {
                 if self.table.skips(token_id, skip) {
                     return Ok(false);
                 }
+                if flag == BYTE {
+                    let b = entry.byte_value();
+                    if (b < 0x80 && !(self.table.strips_leading_space && b == b' '))
+                        || (0xC2..=0xF4).contains(&b)
+                    {
+                        return Ok(self.start_byte_run_into(b, false, out));
+                    }
+                }
                 self.window.get_or_insert_with(Box::default).clear();
                 (self.state, self.fast_limit) = (STREAM_WINDOW, 0);
             }
@@ -742,26 +998,19 @@ impl ByteFallbackStream {
                 if self.table.skips(token_id, skip) {
                     return Ok(false);
                 }
-                let w = self.window.get_or_insert_with(Box::default);
-                w.clear();
-                let last_text = self.table.packed_text_of(self.table.entry(self.last_id));
-                let first = self.table.at_window_start(last_text);
-                w.token_ids.push(self.last_id);
-                if first.is_empty() {
-                    // Safe because `supports_direct_stream()` excludes vocabularies
-                    // with empty non-special pieces or special byte tokens: a
-                    // non-empty `" "` prefix avoids re-rendering `[last_id]` on
-                    // every held byte step while giving identical text and
-                    // lost-run recovery.
-                    w.token_ids.push(self.last_id);
-                    w.cached_prefix.push_str(last_text);
-                    w.prefix_index = 2;
-                } else {
-                    w.cached_prefix.push_str(first);
-                    w.prefix_index = 1;
+                let entry = self.table.entry(token_id);
+                if entry.flag() == BYTE {
+                    let b = entry.byte_value();
+                    if (b < 0x80 && !(self.table.strips_leading_space && b == b' '))
+                        || (0xC2..=0xF4).contains(&b)
+                    {
+                        return Ok(self.start_byte_run_into(b, true, out));
+                    }
                 }
-                (self.state, self.fast_limit) = (STREAM_WINDOW, 0);
+                self.run_buf = u32::from((self.meta() & META_SEEDED) | META_ANCHOR);
+                self.materialize_run_to_window();
             }
+            STREAM_RUN => return self.step_run_into(token_id, out),
             _ => {}
         }
 
@@ -809,8 +1058,8 @@ impl ByteFallbackStream {
     #[inline]
     pub(crate) fn finish(&mut self) -> Result<String> {
         let was_window = self.state == STREAM_WINDOW;
-        let seeded = self.seeded;
-        (self.state, self.fast_limit, self.seeded) = (STREAM_EMPTY, 0, false);
+        let seeded = (self.meta() & META_SEEDED) != 0;
+        (self.state, self.fast_limit, self.run_buf) = (STREAM_EMPTY, 0, 0);
         if !was_window {
             return Ok(String::new());
         }
@@ -831,7 +1080,7 @@ impl ByteFallbackStream {
     }
 
     pub(crate) fn reset(&mut self) {
-        (self.state, self.fast_limit, self.seeded, self.mismatches) = (STREAM_EMPTY, 0, false, 0);
+        (self.state, self.fast_limit, self.run_buf, self.mismatches) = (STREAM_EMPTY, 0, 0, 0);
         if let Some(w) = self.window.as_mut() {
             w.clear();
         }
@@ -847,7 +1096,7 @@ impl ByteFallbackStream {
             self.last_id = tail_id;
             self.state = STREAM_FAST;
             self.fast_limit = active_plain_limit(self.skip_special_tokens);
-            self.seeded = true;
+            self.run_buf = u32::from(META_SEEDED);
         }
         Ok(())
     }
@@ -1389,6 +1638,7 @@ pub(crate) mod tests {
             // Keep the `PieceTable::overflow` invariant: overflow is non-empty
             // because `all_flags` includes `TEXT_OVERFLOW` and `SPECIAL_OVERFLOW`.
             overflow: Box::new([(0, 0)]),
+            byte_ids: [TokenIdType::MAX; 256],
             strips_leading_space: false,
             has_special_byte: false,
             has_empty_piece: false,
@@ -2320,7 +2570,7 @@ pub(crate) mod tests {
         assert_eq!(moved.prefix_mismatches(), 1);
         let mut boxed = Box::new(moved);
         assert_eq!(boxed.prefix_mismatches(), 1);
-        let _ = boxed.step_into(8, &mut out).unwrap();
+        let _ = boxed.step_into(14, &mut out).unwrap();
         assert!(boxed.window_len() > 0);
         boxed.reset();
         assert_eq!(boxed.prefix_mismatches(), 0);
