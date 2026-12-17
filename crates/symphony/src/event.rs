@@ -159,9 +159,9 @@ pub enum DropReason {
     MalformedCall,
 }
 
-/// The reasons, each with its doc and the sentence a log or a report shows: one list defines the
-/// enum, [`MalformedReason::ALL`] and [`MalformedReason::sentence`], so a reason added here is in
-/// all three at once.
+/// The reasons, each with the sentence a log or a report shows and, where it adds to the name, a
+/// doc: one list defines the enum, [`MalformedReason::ALL`] and [`MalformedReason::sentence`], so a
+/// reason added here is in all three at once.
 macro_rules! malformed_reasons {
     ($($(#[$doc:meta])* $name:ident => $sentence:literal,)*) => {
         /// Why a region could not be parsed. Its text is returned, never lost: with the event, or,
@@ -368,8 +368,9 @@ pub enum Event<'d> {
     /// JSON a strict reader accepts (a number out of the reader's range excepted: the prefix judge
     /// reads a number's grammar, not its size) until a `Malformed { InvalidArguments }` event of no
     /// bytes says where they stopped being one; from there the fragments are the model's bytes as
-    /// written (`json` equal to `source`), and they equal the final arguments when the call ends. A
-    /// call whose arguments are no whole JSON says so by a `Malformed` event before its end.
+    /// written (`json` equal to `source`). Concatenated, all of the index's fragments equal the
+    /// final arguments when the call ends; a call whose arguments are no whole JSON says so by a
+    /// `Malformed` event before its end.
     ToolCallArguments {
         index: u32,
         /// Borrowed from the delta it came from where the fragment is the model's own bytes and

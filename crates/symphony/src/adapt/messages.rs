@@ -14,15 +14,17 @@
 //! - one whole JSON text by syntax no `input` value holds (a number outside the range a reader
 //!   keeps, a surrogate escape without its other half, nesting past the reader's limit): `{}`, and
 //!   no event says so; [`Output::refused`] names the call with the reader's reason. The crate's own
-//!   readers refuse the last two as they arrive.
+//!   readers refuse the last two as they arrive and say so, so from them the set is the numbers.
 //!
 //! [`Stream`] is the streaming half: one block open at a time. A `tool_use` block's
 //! `input_json_delta`s stop at a `Malformed { InvalidArguments }` event of no bytes, so the joined
 //! `partial_json` is the prefix a strict reader accepted. Whitespace-only text with no text block
 //! open is held: it leads the next text with substance and is let go when another kind of block
 //! starts or the stream ends. Stream and fold give the same blocks only for one reasoning region,
-//! then text, then calls, each call's events together. Otherwise the stream keeps the model's order
-//! and the fold gathers each kind into one block. More: `docs/adapters.md`.
+//! then text, then calls, with nothing but calls after the first call and each call's events
+//! together. Otherwise the stream keeps the model's order and lets go of whitespace between blocks;
+//! the fold gathers each kind into one block and, once its text has substance, keeps every run of
+//! whitespace in it, the separators after a call included. More: `docs/adapters.md`.
 
 use std::mem;
 
@@ -1238,8 +1240,10 @@ mod tests {
         assert_eq!(stop, folded.stop_reason);
     }
 
-    /// A call whose arguments stop being JSON, in two pieces at every cut and ended at every byte:
-    /// the fold, the client-assembled stream blocks and the stop reasons agree.
+    /// A call whose arguments stop being JSON. In two pieces at every cut, the fold gives the
+    /// whole's blocks, the stream sends only the accepted prefix, and the client-assembled blocks
+    /// and the stop reason are the fold's; ended at every byte, the client's `input` and the stop
+    /// reason are the fold's.
     #[test]
     fn the_stream_and_the_fold_agree_on_a_call_whose_arguments_stop_being_json_at_every_cut() {
         const OUTPUT: &str = concat!(
@@ -1317,8 +1321,8 @@ mod tests {
         parsed_in(&[output], EngineFinish::Stop)
     }
 
-    /// The events of an output that arrives in `pieces`, read by Qwen3 through its own engine,
-    /// ended by `finish`.
+    /// The events of an output that arrives in `pieces`, read by the Qwen3 table through an engine
+    /// of its own and ended by `finish`.
     fn parsed_in(pieces: &[&str], finish: EngineFinish) -> Vec<Event<'static>> {
         let mut engine = Engine::new(qwen3(CallSyntax::Json), Declared::default());
         let mut out = Events::new();
