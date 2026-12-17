@@ -267,7 +267,7 @@ fn held_over(
     for seed in 0..64u64 {
         let now = Instant::now();
         let mut facts = made.bare(plain, seed).facts;
-        let target = loaded.place_drawn(own, profile, &mut facts, now);
+        let target = loaded.place_drawn(own, profile, &mut facts, now, request.headers);
         let mut whole = None;
         loaded.decide_bare_at(&made, plain, own, seed, now, &mut whole);
         let (bare, _) = whole.expect("the decision");

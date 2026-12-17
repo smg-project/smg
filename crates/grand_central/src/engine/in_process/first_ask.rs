@@ -12,7 +12,10 @@
 //! - A built request with admission keeps its lease.
 
 use super::document::SingleFirst;
-use crate::{document::spec::AppliedSpec, tracking::lease::EventSet};
+use crate::{
+    document::{spec::AppliedSpec, KeySources},
+    tracking::lease::EventSet,
+};
 
 /// The flags describe what the spec permits. The request and list still have to qualify.
 /// Lease events here exclude token-limit settlement ([`crate::engine::Engine::hears_untrued`]).
@@ -50,6 +53,8 @@ pub(super) struct FirstAsk {
     /// [`SingleFirst::Key`] may follow a settled pin without building the request where
     /// sessions assign keyless requests and impose no per-key request cap.
     pub(super) follows_settled: bool,
+    /// Binding index whose target header every single-phase request must read unconditionally.
+    pub(super) every_single_target: Option<u32>,
 }
 
 impl FirstAsk {
@@ -74,20 +79,26 @@ impl FirstAsk {
         let owes_sends_unadmitted = engine.owes_sends_unadmitted();
         let draws = owes_sends_alone && !spec.names_key_source();
         // Both by-request flags require a binding that matches request facts. Neither path
-        // builds headers or hashes the prompt against the list to estimate uncached tokens.
+        // hashes the prompt against the list to estimate uncached tokens.
         // A draw names no holders. Check all single places and, for overrides, all profiles.
         let estimates = engine.matches_by_estimate();
         let drawn_by_request = draws
             && !estimates
             && engine.singles_drawn_by_request()
-            && spec.view_headers().next().is_none()
             && !super::singles_read_holders(spec);
         // A built request's placement names its key. A pick names none.
         let picked_by_request = !leases_or_samples
             && !estimates
             && engine.singles_alone_by_request()
-            && spec.view_headers().next().is_none()
             && !spec.names_key_source();
+        let every_single_target = if spec.names_target() {
+            engine.every_single_target(|at| {
+                spec.key_sources_at(at)
+                    .is_some_and(KeySources::names_target)
+            })
+        } else {
+            None
+        };
         let single_first = if spec.names_target() {
             SingleFirst::Target
         } else if picked_by_request || (!leases_or_samples && engine.singles_alone()) {
@@ -122,6 +133,7 @@ impl FirstAsk {
             charges_labelled: !leases_or_samples && engine.charges_labelled(),
             draws_charged: single_first == SingleFirst::Drawn && engine.draws_charged(),
             follows_settled: single_first == SingleFirst::Key && engine.follows_settled(),
+            every_single_target,
         };
         (made, single_first)
     }

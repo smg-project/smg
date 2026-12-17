@@ -362,3 +362,154 @@ fn a_ring_by_the_routing_key_places_the_one_key_a_models_bindings_name_alike() {
     }
     assert!(homes.len() > 1, "eight keys on one worker: {homes:?}");
 }
+
+/// Header-matched pick and draw specs keep `SingleFirst::Place` and `SingleFirst::Drawn`,
+/// matching headers accurately on both fast draws and overloaded fallbacks.
+#[test]
+fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
+    let pick_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
+          "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold"},
+          {"match":{"model":"*"},"profile":"base"}]}"#;
+    let pick_doc: PolicySpec = serde_json::from_str(pick_spec).expect("valid spec");
+    let pick_engine = hosted(engine_of(&pick_doc));
+    assert_eq!(pick_engine.in_force().single_first, SingleFirst::Place);
+    assert!(pick_engine.in_force().first_ask.picked_by_request);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let gold = [("x-tier", "gold")];
+    let silver = [("x-tier", "silver")];
+    for _ in 0..4 {
+        let p = pick_engine
+            .place(&PlaceRequest {
+                headers: &gold,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("gold");
+        assert_eq!(p.profile, "gold");
+        assert!(Arc::ptr_eq(&p.worker, &list[0]));
+    }
+    let mut seen = BTreeSet::new();
+    for headers in [&() as &dyn HeaderRead, &silver, &(), &silver] {
+        let p = pick_engine
+            .place(&PlaceRequest {
+                headers,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("base");
+        assert_eq!(p.profile, "base");
+        seen.insert(p.id());
+    }
+    assert_eq!(seen.len(), 4);
+
+    // A model not matched by a model-scoped header binding stays on Place and reads no headers.
+    let scoped_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
+          "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"other","header":{"name":"x-tier","values":["gold"]}},"profile":"gold"},
+          {"match":{"model":"*"},"profile":"base"}]}"#;
+    let scoped_doc: PolicySpec = serde_json::from_str(scoped_spec).expect("valid spec");
+    let scoped_engine = hosted(engine_of(&scoped_doc));
+    assert_eq!(scoped_engine.in_force().single_first, SingleFirst::Place);
+    assert!(scoped_engine.in_force().first_ask.picked_by_request);
+    let header_reads = Cell::new(0_u32);
+    struct CountReads<'a>(&'a Cell<u32>);
+    impl HeaderRead for CountReads<'_> {
+        fn header(&self, _name: &str) -> Option<&[u8]> {
+            self.0.set(self.0.get() + 1);
+            None
+        }
+    }
+    let reader = CountReads(&header_reads);
+    let p = scoped_engine
+        .place(&PlaceRequest {
+            headers: &reader,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("unconcerned model");
+    assert_eq!(p.profile, "base");
+    assert_eq!(header_reads.get(), 0);
+
+    // Draw spec with a header match, including all-overloaded fallback to `first_decided`.
+    let draw_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "gold":{"filter":["healthy","not-overloaded","not-tried"],"score":["least-load"],"pick":"power-of-two"},
+          "base":{"filter":["healthy","not-overloaded","not-tried"],"score":["least-load"],"pick":"power-of-two"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold",
+           "overload":{"shed_when_all_vetoed":true}},
+          {"match":{"model":"*"},"profile":"base"}]}"#;
+    let draw_doc: PolicySpec = serde_json::from_str(draw_spec).expect("valid spec");
+    let draw_engine = hosted(engine_of(&draw_doc));
+    assert_eq!(draw_engine.in_force().single_first, SingleFirst::Drawn);
+    assert!(draw_engine.in_force().first_ask.drawn_by_request);
+    let p_gold = draw_engine
+        .place(&PlaceRequest {
+            headers: &gold,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("gold draw");
+    assert_eq!(p_gold.profile, "gold");
+    let p_base = draw_engine
+        .place(&PlaceRequest::of(
+            MODEL,
+            WorkerLists::Single(members.lent()),
+        ))
+        .expect("base draw");
+    assert_eq!(p_base.profile, "base");
+    let overloaded = pool(4);
+    for w in overloaded.iter() {
+        w.set_overloaded(true);
+    }
+    let ov_members = PublishedList::new(overloaded);
+    assert!(
+        draw_engine
+            .place(&PlaceRequest {
+                headers: &gold,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
+            })
+            .is_err(),
+        "gold sheds when all overloaded"
+    );
+    let lifted = draw_engine
+        .place(&PlaceRequest::of(
+            MODEL,
+            WorkerLists::Single(ov_members.lent()),
+        ))
+        .expect("base lifts veto");
+    assert_eq!(lifted.profile, "base");
+
+    // `every_single_target` is set on consistent_hashing and unset when a binding omits targets.
+    let mut ring_doc = PolicySpec::preset("consistent_hashing").expect("preset");
+    ring_doc.generation = 1;
+    let ring_engine = hosted(engine_of(&ring_doc));
+    assert_eq!(
+        ring_engine.in_force().first_ask.every_single_target,
+        Some(0)
+    );
+    let mixed_target = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"],
+          "routing_key":{"sources":[{"header":"x-smg-routing-key"},
+            {"header":"x-smg-target-worker","target":true}]}},
+        "profiles":{
+          "turns":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
+          "ring":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"turns"},
+          {"match":{"model":"*"},"profile":"ring"}]}"#;
+    let mixed_doc: PolicySpec = serde_json::from_str(mixed_target).expect("valid spec");
+    let mixed_engine = hosted(engine_of(&mixed_doc));
+    assert!(mixed_engine
+        .in_force()
+        .first_ask
+        .every_single_target
+        .is_none());
+}

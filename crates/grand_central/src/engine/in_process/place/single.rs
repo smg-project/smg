@@ -34,7 +34,7 @@ use crate::{
             call::{Call, ASKED_AGAIN},
             lists::LentList,
             made::{ready, Made},
-            request::{matched_of, plain_of, plain_single, ByKeptName, PlaceRequest},
+            request::{matched_of, plain_of, plain_single, shown, ByKeptName, PlaceRequest},
             single::Ahead,
             unplaced::Unplaced,
             Loaded, RuledBehind,
@@ -327,7 +327,7 @@ fn picked_by_request<'a>(
             return Ok(ByRequest::Fell(None));
         }
         let facts = matched_of(request);
-        let (profile, lent) = found_by_request(spec.engine(), kept, &facts);
+        let (profile, lent) = found_by_request(spec, kept, request, &facts);
         let Some(profile) = profile else {
             return Ok(ByRequest::Fell(lent));
         };
@@ -359,21 +359,40 @@ fn picked_by_request<'a>(
 /// size and a band, by [`Engine::drawn_profile_of`](crate::engine::framework::Engine::drawn_profile_of).
 #[inline(always)]
 fn found_by_request(
-    framework: &super::super::Engine,
+    spec: &AppliedSpec,
     kept: Option<&super::super::AloneKept>,
+    request: &PlaceRequest<'_>,
     facts: &RequestFacts<'_>,
 ) -> (Option<super::super::AloneProfile>, Option<usize>) {
     debug_assert_eq!(facts.phase, Phase::Single, "a list keeps its singles' own");
     let Some(takers) = kept.and_then(|kept| kept.4.as_ref()) else {
-        return framework.drawn_profile_of(facts);
+        return drawn_profile_with_headers(spec, request, facts);
     };
     let found = takers.found(facts);
     debug_assert_eq!(
         found,
-        framework.drawn_profile_of(facts),
+        drawn_profile_with_headers(spec, request, facts),
         "a list's bindings answer as the lookup of every binding does"
     );
     found
+}
+
+#[inline(never)]
+fn drawn_profile_with_headers(
+    spec: &AppliedSpec,
+    request: &PlaceRequest<'_>,
+    facts: &RequestFacts<'_>,
+) -> (Option<super::super::AloneProfile>, Option<usize>) {
+    let framework = spec.engine();
+    if spec.view_headers().next().is_none() {
+        return framework.drawn_profile_of(facts);
+    }
+    let headers = shown(spec, request.headers, |_| None);
+    let with_headers = RequestFacts {
+        headers: headers.as_slice(),
+        ..*facts
+    };
+    framework.drawn_profile_of(&with_headers)
 }
 
 /// The profile [`found_by_request`] names, for the draw ahead of a making ([`drawn_ahead`]), by
@@ -382,17 +401,18 @@ fn found_by_request(
 /// to the second's answer.
 #[inline(always)]
 fn profile_ahead_of_draw(
-    framework: &super::super::Engine,
+    spec: &AppliedSpec,
     kept: Option<&super::super::AloneKept>,
+    request: &PlaceRequest<'_>,
     facts: &RequestFacts<'_>,
 ) -> Option<super::super::AloneProfile> {
     let Some(takers) = kept.and_then(|kept| kept.4.as_ref()) else {
-        return framework.drawn_profile_of(facts).0;
+        return drawn_profile_with_headers(spec, request, facts).0;
     };
     let profile = profile_among(takers, facts);
     debug_assert_eq!(
         profile,
-        framework.drawn_profile_of(facts).0,
+        drawn_profile_with_headers(spec, request, facts).0,
         "a list's bindings answer as the lookup of every binding does"
     );
     profile
@@ -663,7 +683,7 @@ fn drawn_unruled<'a>(
             // the request's own facts find names the profile. A request
             // no binding takes draws no seed and reads no clock here.
             facts = matched_of(request);
-            let Some(profile) = profile_ahead_of_draw(spec.engine(), kept, &facts) else {
+            let Some(profile) = profile_ahead_of_draw(spec, kept, request, &facts) else {
                 return Ok(None);
             };
             facts.budget_micros = super::super::budget::shown(request.budget_micros);
@@ -686,7 +706,7 @@ fn drawn_unruled<'a>(
         } else {
             return Ok(None);
         };
-        let first = engine.place_drawn(members, profile, &mut facts, now);
+        let first = engine.place_drawn(members, profile, &mut facts, now, request.headers);
         counted.set(Some(facts.now_micros));
         Ok(Some((first, profile, now)))
     });

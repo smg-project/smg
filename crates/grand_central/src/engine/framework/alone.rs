@@ -19,6 +19,8 @@
 
 use std::fmt;
 
+#[cfg(feature = "in-process")]
+use super::NumberHolds;
 use super::{profile_index, Binding, Engine, Marks, PairSide, Plan, Profile};
 #[cfg(feature = "in-process")]
 use crate::engine::view::{Session, WorkerId};
@@ -764,6 +766,29 @@ impl Engine {
             takers: takers.into(),
             past,
         })
+    }
+
+    /// Binding index whose target header every single-phase request of any model must read.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn every_single_target(&self, names_target_at: impl Fn(u32) -> bool) -> Option<u32> {
+        let mut first = None;
+        for (at, entry) in (0_u32..).zip(&self.bindings) {
+            if !entry.covers(Phase::Single) {
+                continue;
+            }
+            if !matches!(
+                self.names_worker_alone_at(at, Phase::Single),
+                NumberHolds::Every
+            ) || !names_target_at(at)
+            {
+                return None;
+            }
+            first.get_or_insert(at);
+            if entry.binding.model == "*" && !self.asks_at(at) {
+                return first;
+            }
+        }
+        None
     }
 
     /// Whether one pick decides every single place for a request that states no key of its

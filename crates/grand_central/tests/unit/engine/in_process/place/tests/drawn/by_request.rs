@@ -123,10 +123,14 @@ fn a_document_drawn_but_for_its_match_asks_the_draw_under_a_requests_binding() {
         stages.push("beside".into());
         assert_eq!(asked_under(&read), decided, "{profile} reads the request");
     }
-    // Even an unused header in the view would require building the header list.
+    // View headers no longer disable early draws; bindings read headers on demand.
     let mut shown = by_size();
     shown.view.headers = vec!["x-team".to_owned()];
-    assert_eq!(asked_under(&shown), decided, "a header in the view");
+    assert_eq!(
+        asked_under(&shown),
+        (SingleFirst::Drawn, true),
+        "a header in the view"
+    );
     let mut sampled = by_size();
     sampled.explain.sample = 1;
     assert_eq!(asked_under(&sampled), decided, "a sample kept");
@@ -270,7 +274,7 @@ fn held_by_its_binding(
         let (profile, _) = spec.engine().drawn_profile_of(&facts);
         let profile = profile.expect("a binding takes the request");
         assert_eq!(loaded.label_at(profile.0), label);
-        let target = loaded.place_drawn(own, profile, &mut facts, now);
+        let target = loaded.place_drawn(own, profile, &mut facts, now, request.headers);
         let mut whole = loaded.made(&made, true, true);
         whole.facts.seed = seed;
         let mut said = None;
