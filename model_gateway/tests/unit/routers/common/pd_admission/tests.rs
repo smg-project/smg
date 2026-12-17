@@ -906,12 +906,14 @@ fn uncontended_concurrent_arrivals_count_zero_waits_while_a_contended_one_counts
     let start = Barrier::new(threads);
     let release = Barrier::new(threads);
 
+    let failures = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads {
             let decode = Arc::clone(&decode);
             let recorder = &recorder;
             let start = &start;
             let release = &release;
+            let failures = &failures;
             scope.spawn(move || {
                 let _guard = metrics::set_default_local_recorder(recorder);
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -920,16 +922,24 @@ fn uncontended_concurrent_arrivals_count_zero_waits_while_a_contended_one_counts
                     .expect("runtime");
                 for _ in 0..rounds {
                     start.wait();
-                    let guard = rt
-                        .block_on(admit_alone(&decode, 1))
-                        .expect("no shed")
-                        .expect("a claim");
+                    let guard = match rt.block_on(admit_alone(&decode, 1)) {
+                        Ok(Some(guard)) => Some(guard),
+                        _ => {
+                            failures.fetch_add(1, Ordering::Relaxed);
+                            None
+                        }
+                    };
                     release.wait();
                     drop(guard);
                 }
             });
         }
     });
+    assert_eq!(
+        failures.load(Ordering::Relaxed),
+        0,
+        "uncontended concurrent arrivals must claim without shedding"
+    );
 
     let rendered = recorder.handle().render();
     assert_eq!(
@@ -1052,7 +1062,9 @@ async fn wait_histogram_and_queued_gauge_track_held_requests() {
     );
 
     // Shedding at the deadline also leaves the queue and records the wait.
+    let started = Instant::now();
     let shed = admit_alone(&decode_b, 1).await;
+    let waited = started.elapsed().as_secs_f64();
     assert!(shed.is_err());
     let rendered = recorder.handle().render();
     assert_eq!(
@@ -1066,8 +1078,8 @@ async fn wait_histogram_and_queued_gauge_track_held_requests() {
     let sum_after_shed =
         metric_value(&rendered, "smg_pd_admission_wait_seconds_sum").expect("wait sum");
     assert!(
-        sum_after_shed >= 30.4,
-        "expected shed wait included in sum, got {sum_after_shed}"
+        waited > 0.0 && (sum_after_shed - sum_after_admit - waited).abs() < 1e-3,
+        "expected the shed's {waited}s wait in the sum, got {sum_after_shed}"
     );
 
     drop(admitted_a);

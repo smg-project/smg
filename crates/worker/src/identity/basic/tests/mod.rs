@@ -366,7 +366,10 @@ fn test_pd_immediate_claim_skips_queue_and_respects_older_waiters() {
     use crate::test_support::BasicWorkerBuilder;
     let worker = BasicWorkerBuilder::new("grpc://w:30001").build();
 
-    assert!(worker.pd_try_admit_or_enqueue(1, 2).is_none());
+    assert!(matches!(
+        worker.pd_try_admit_or_enqueue(1, 2),
+        PdTry::Claimed
+    ));
     assert_eq!(worker.pd_admitted(), 1);
     assert_eq!(worker.pd_waiting_rooms(), 0);
 
@@ -376,9 +379,13 @@ fn test_pd_immediate_claim_skips_queue_and_respects_older_waiters() {
     assert_eq!(worker.pd_admitted(), 2);
 
     // When full, try_admit_or_enqueue atomically enqueues behind existing waiters.
-    let (queued, wake) = worker
-        .pd_try_admit_or_enqueue(1, 2)
-        .expect("full window enqueues");
+    let PdTry::Queued {
+        place: queued,
+        wake,
+    } = worker.pd_try_admit_or_enqueue(1, 2)
+    else {
+        panic!("full window enqueues");
+    };
     assert!(wake.is_some());
     assert_eq!(worker.pd_waiting_rooms(), 3);
 
@@ -389,6 +396,142 @@ fn test_pd_immediate_claim_skips_queue_and_respects_older_waiters() {
     worker.pd_dequeue(wide);
     assert_eq!(worker.pd_waiting_rooms(), 0);
     assert!(worker.pd_try_claim_immediate(1, 2));
+}
+
+#[test]
+fn test_pd_worker_defaults_preserve_queue_order_for_custom_implementors() {
+    use crate::test_support::BasicWorkerBuilder;
+
+    /// Delegates only the original PD admission and queue hooks, leaving the
+    /// newer `pd_try_claim_immediate` and `pd_try_admit_or_enqueue` defaults.
+    #[derive(Debug)]
+    struct QueueHooksOnly(BasicWorker);
+
+    #[async_trait]
+    impl Worker for QueueHooksOnly {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.0.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.0.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.0.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.0.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.0.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.0.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.0.load()
+        }
+        fn increment_load(&self) {
+            self.0.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.0.decrement_load();
+        }
+        fn try_admit_pd(&self, count: usize, window: usize) -> bool {
+            self.0.try_admit_pd(count, window)
+        }
+        fn release_pd(&self, count: usize) {
+            self.0.release_pd(count);
+        }
+        fn pd_admitted(&self) -> usize {
+            self.0.pd_admitted()
+        }
+        fn pd_waiting_rooms(&self) -> usize {
+            self.0.pd_waiting_rooms()
+        }
+        fn pd_enqueue(&self, rooms: usize) -> u64 {
+            self.0.pd_enqueue(rooms)
+        }
+        fn pd_may_claim(&self, place: u64) -> bool {
+            self.0.pd_may_claim(place)
+        }
+        fn pd_dequeue(&self, place: u64) {
+            self.0.pd_dequeue(place);
+        }
+        fn pd_wake(&self, place: u64) -> Option<Arc<Notify>> {
+            self.0.pd_wake(place)
+        }
+        fn routing_key_load(&self) -> usize {
+            self.0.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.0.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.0.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.0.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.0.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.0.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.0.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.0.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.0.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.0.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.0.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.0.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.0.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.0.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.0.engine_connection().await
+        }
+    }
+
+    let worker = QueueHooksOnly(BasicWorkerBuilder::new("grpc://w:30002").build());
+    assert!(worker.try_admit_pd(1, 2));
+    let older = worker.pd_enqueue(1);
+
+    // A room is free (1 of 2 admitted), yet an equal-sized newcomer must yield to `older`.
+    assert!(
+        !worker.pd_try_claim_immediate(1, 2),
+        "default pd_try_claim_immediate must not bypass an older waiter"
+    );
+    let PdTry::Queued { place: queued, .. } = worker.pd_try_admit_or_enqueue(1, 2) else {
+        panic!("default pd_try_admit_or_enqueue must queue behind an older waiter");
+    };
+    assert_eq!(worker.pd_admitted(), 1);
+    worker.pd_dequeue(queued);
+    worker.pd_dequeue(older);
+
+    // Once no older waiter blocks it, the default claims immediately.
+    assert!(matches!(
+        worker.pd_try_admit_or_enqueue(1, 2),
+        PdTry::Claimed
+    ));
+    assert_eq!(worker.pd_admitted(), 2);
 }
 
 #[test]

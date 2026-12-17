@@ -52,7 +52,7 @@ use std::{
 };
 
 use axum::response::Response;
-use smg_worker::identity::basic::{Worker, WorkerType};
+use smg_worker::identity::basic::{PdTry, Worker, WorkerType};
 use tokio::{
     sync::{watch, Notify},
     time::Instant,
@@ -296,9 +296,9 @@ pub(crate) async fn admit_decode(
                 decode.pd_try_claim_immediate(rooms, w)
             } else {
                 match decode.pd_try_admit_or_enqueue(rooms, w) {
-                    None => true,
-                    Some(ticket) => {
-                        queued = Some(ticket);
+                    PdTry::Claimed => true,
+                    PdTry::Queued { place, wake } => {
+                        queued = Some((place, wake));
                         false
                     }
                 }

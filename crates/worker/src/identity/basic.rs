@@ -59,7 +59,7 @@ use crate::{
 };
 pub use crate::{
     load::inflight::{GuardKept, WorkerLoadGuard, WorkerRoutingKeyLoad},
-    runtime::{RoutingState, StallReason, WorkerRuntime},
+    runtime::{PdTry, RoutingState, StallReason, WorkerRuntime},
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
 
@@ -375,21 +375,31 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     }
 
     /// Claim `rooms` without queueing when no older waiter needs as few rooms.
+    ///
+    /// The default runs through the queue hooks, so an implementation that
+    /// orders its queue keeps that order without overriding this.
+    #[must_use]
     fn pd_try_claim_immediate(&self, rooms: usize, window: usize) -> bool {
-        self.try_admit_pd(rooms, window)
+        let place = self.pd_enqueue(rooms);
+        let claimed = self.pd_may_claim(place) && self.try_admit_pd(rooms, window);
+        self.pd_dequeue(place);
+        claimed
     }
 
     /// Claim `rooms` immediately if unblocked, or enqueue under the same lock.
-    fn pd_try_admit_or_enqueue(
-        &self,
-        rooms: usize,
-        window: usize,
-    ) -> Option<(u64, Option<Arc<Notify>>)> {
-        if self.try_admit_pd(rooms, window) {
-            None
+    ///
+    /// A returned [`PdTry::Queued`] place must go back through [`Worker::pd_dequeue`].
+    /// The default runs through the queue hooks, preserving queue order.
+    fn pd_try_admit_or_enqueue(&self, rooms: usize, window: usize) -> PdTry {
+        let place = self.pd_enqueue(rooms);
+        if self.pd_may_claim(place) && self.try_admit_pd(rooms, window) {
+            self.pd_dequeue(place);
+            PdTry::Claimed
         } else {
-            let place = self.pd_enqueue(rooms);
-            Some((place, self.pd_wake(place)))
+            PdTry::Queued {
+                place,
+                wake: self.pd_wake(place),
+            }
         }
     }
 
@@ -1988,15 +1998,8 @@ impl Worker for BasicWorker {
         self.runtime.load().pd_try_claim_immediate(rooms, window)
     }
 
-    fn pd_try_admit_or_enqueue(
-        &self,
-        rooms: usize,
-        window: usize,
-    ) -> Option<(u64, Option<Arc<Notify>>)> {
-        self.runtime
-            .load()
-            .pd_try_admit_or_enqueue(rooms, window)
-            .map(|(place, wake)| (place, Some(wake)))
+    fn pd_try_admit_or_enqueue(&self, rooms: usize, window: usize) -> PdTry {
+        self.runtime.load().pd_try_admit_or_enqueue(rooms, window)
     }
 
     fn pd_enqueue(&self, rooms: usize) -> u64 {

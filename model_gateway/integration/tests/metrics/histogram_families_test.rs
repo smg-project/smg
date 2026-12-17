@@ -64,3 +64,38 @@ fn a_host_that_renders_the_handle_alone_reads_every_histogram_family() {
         );
     }
 }
+
+#[test]
+fn pd_admission_wait_renders_histogram_buckets() {
+    let handle = recorder();
+
+    histogram!("smg_pd_admission_wait_seconds", "case" => "buckets").record(0.1);
+
+    let body = handle.render();
+    let wait_lines: Vec<&str> = body
+        .lines()
+        .filter(|line| line.contains("smg_pd_admission_wait_seconds"))
+        .collect();
+
+    assert!(
+        wait_lines.contains(&"# TYPE smg_pd_admission_wait_seconds histogram"),
+        "smg_pd_admission_wait_seconds is not a histogram:\n{}",
+        wait_lines.join("\n")
+    );
+    assert!(
+        !wait_lines.iter().any(|line| line.contains("quantile=")),
+        "smg_pd_admission_wait_seconds still renders summary quantiles:\n{}",
+        wait_lines.join("\n")
+    );
+    assert!(
+        wait_lines
+            .contains(&"smg_pd_admission_wait_seconds_bucket{case=\"buckets\",le=\"0.05\"} 0"),
+        "missing le=0.05 bucket:\n{}",
+        wait_lines.join("\n")
+    );
+    assert!(
+        wait_lines.contains(&"smg_pd_admission_wait_seconds_bucket{case=\"buckets\",le=\"0.1\"} 1"),
+        "missing le=0.1 bucket:\n{}",
+        wait_lines.join("\n")
+    );
+}
