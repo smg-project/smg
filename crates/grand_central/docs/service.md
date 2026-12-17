@@ -1561,7 +1561,7 @@ The standby leaves after 3 s without a frame.
 A request to restore, a rejected event, an unread value or a lease that names another take ends sync immediately.
 A stream that only breaks keeps the last frame until the sync bound lapses, and the next stream resumes from the standby's place.
 After a request to restore, the standby regains sync once it has restored the whole snapshot and applied the log through the leader's head.
-[Replication](guarantees.md#replication) gives the failover bounds.
+[Replication](guarantees.md#replication) explains which rate-limit counts cross a takeover and gives the failover bounds.
 
 ### A pushed policy spec
 

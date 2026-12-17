@@ -163,6 +163,23 @@ const HIRAGANA_LAST: u32 = 0x3096;
 const KANA_FIRST: u32 = 0x309B;
 const KANA_LAST: u32 = 0x30FF;
 
+/// First scalar value covered by [`Admitted::cjk_3000`]: `U+3000`
+/// (UTF-8 `0xE3 0x80 0x80`).
+const CJK_3000_FIRST: u32 = 0x3000;
+
+/// CJK punctuation and Kana candidate ranges inside `U+3000..=U+30FF` whose
+/// every code point has Unicode grapheme-break class Other and is not
+/// `Extended_Pictographic`. Excludes tone marks (`U+302A..=U+302F`), wavy dash
+/// (`U+3030`), part alternation mark (`U+303D`), unassigned `U+3040` /
+/// `U+3097..=U+3098`, and combining kana voicing marks (`U+3099..=U+309A`).
+const CJK_3000_CANDIDATES: &[std::ops::RangeInclusive<u32>] = &[
+    CJK_PUNCTUATION_FIRST..=CJK_PUNCTUATION_LAST,
+    CJK_PUNCTUATION_MIDDLE_FIRST..=CJK_PUNCTUATION_MIDDLE_LAST,
+    CJK_PUNCTUATION_END_FIRST..=CJK_PUNCTUATION_END_LAST,
+    HIRAGANA_FIRST..=HIRAGANA_LAST,
+    KANA_FIRST..=KANA_LAST,
+];
+
 /// Katakana Phonetic Extensions.
 const KATAKANA_EXTENSIONS_FIRST: u32 = 0x31F0;
 const KATAKANA_EXTENSIONS_LAST: u32 = 0x31FF;
@@ -430,22 +447,25 @@ impl Charsmap {
         let Some(index) = first_result else {
             return Ok(None);
         };
+        self.validate_offset(index).map(Some)
+    }
+
+    /// Validates that byte offset `index` lies within [`Self::norm`] on a UTF-8
+    /// character boundary, matching `lookup_offset`'s check.
+    fn validate_offset(&self, index: usize) -> Result<usize, String> {
         if index > self.norm.len() || !self.norm.is_char_boundary(index) {
             return Err(String::from(
                 "the precompiled character map replacement offset is malformed",
             ));
         }
-        Ok(Some(index))
+        Ok(index)
     }
 
-    /// Whether the map leaves `chunk` unchanged (no prefix matches, or the
-    /// matched NUL- or EOF-terminated replacement equals `chunk`), inspecting
-    /// at most `chunk.len() + 1` bytes of the replacement blob.
-    fn leaves_unchanged(&self, chunk: &str) -> Result<bool, String> {
-        let Some(index) = self.lookup_offset(chunk)? else {
-            return Ok(true);
-        };
-        let want = chunk.as_bytes();
+    /// Whether the NUL- or EOF-terminated replacement at validated byte offset
+    /// `index` equals `want`, inspecting at most `want.len() + 1` bytes via
+    /// [`Self::norm_byte`].
+    fn replacement_equals(&self, index: usize, want: &[u8]) -> Result<bool, String> {
+        let index = self.validate_offset(index)?;
         if want.contains(&0) {
             return Ok(false);
         }
@@ -460,6 +480,16 @@ impl Charsmap {
         Ok(self
             .norm_byte(index + want.len())
             .is_none_or(|byte| byte == 0))
+    }
+
+    /// Whether the map leaves `chunk` unchanged (no prefix matches, or the
+    /// matched NUL- or EOF-terminated replacement equals `chunk`), inspecting
+    /// at most `chunk.len() + 1` bytes of the replacement blob.
+    fn leaves_unchanged(&self, chunk: &str) -> Result<bool, String> {
+        let Some(index) = self.lookup_offset(chunk)? else {
+            return Ok(true);
+        };
+        self.replacement_equals(index, chunk.as_bytes())
     }
 
     /// Byte `pos` of the replacement blob, or `None` past its end.
@@ -488,9 +518,106 @@ impl Charsmap {
             .map(Some)
             .ok_or_else(|| String::from("the precompiled character map replacement is malformed"))
     }
+
+    /// Whether every three-byte UTF-8 sequence `(b0, b1, b2)` with `b1` in
+    /// `b1_range` and `b2` in `0x80..=0xBF` is left unchanged by this map.
+    /// Walks the double-array trie through [`Self::unit`] and checks matched
+    /// replacements through [`Self::validate_offset`] and
+    /// [`Self::replacement_equals`] (at most 4 bytes via [`Self::norm_byte`]),
+    /// so an absent lead byte finishes after two unit loads (root and lead
+    /// byte; 12 unit loads across `0xE4..=0xE9` when all six lead bytes are
+    /// absent) and a corrupt entry the walk reaches returns `Err` (which
+    /// [`UnigramEncoder::from_tokenizer`] maps to [`UnigramLoadError::Declined`]
+    /// like every other non-ASCII candidate). The walk stops at the first
+    /// rewritten entry, depth-1/2 prefix leaf, or `budget` exhaustion (leaving
+    /// the range on the library road), so entries past that point go unchecked.
+    fn three_byte_range_unchanged(
+        &self,
+        b0: u8,
+        b1_range: std::ops::RangeInclusive<u8>,
+        budget: &mut usize,
+    ) -> Result<bool, String> {
+        let mut read_unit = |pos: usize, msg: &str| -> Result<Option<usize>, String> {
+            if *budget == 0 {
+                return Ok(None);
+            }
+            *budget -= 1;
+            self.unit(pos).map(Some).ok_or_else(|| String::from(msg))
+        };
+        let Some(root_unit) = read_unit(0, "the precompiled character map trie is malformed")?
+        else {
+            return Ok(false);
+        };
+        let root_pos = (root_unit >> 10) << ((root_unit & (1usize << 9)) >> 6);
+        let p1 = root_pos ^ usize::from(b0);
+        let Some(u1) = read_unit(p1, "the precompiled character map trie is malformed")? else {
+            return Ok(false);
+        };
+        if (u1 & ((1usize << 31) | 0xFF)) != usize::from(b0) {
+            return Ok(true);
+        }
+        let base1 = p1 ^ ((u1 >> 10) << ((u1 & (1usize << 9)) >> 6));
+        if (u1 >> 8) & 1 == 1 {
+            let Some(leaf) = read_unit(
+                base1,
+                "the precompiled character map trie leaf is out of bounds",
+            )?
+            else {
+                return Ok(false);
+            };
+            let _ = self.validate_offset(leaf & ((1usize << 31) - 1))?;
+            return Ok(false);
+        }
+        for b1 in b1_range {
+            let p2 = base1 ^ usize::from(b1);
+            let Some(u2) = read_unit(p2, "the precompiled character map trie is malformed")? else {
+                return Ok(false);
+            };
+            if (u2 & ((1usize << 31) | 0xFF)) != usize::from(b1) {
+                continue;
+            }
+            let base2 = p2 ^ ((u2 >> 10) << ((u2 & (1usize << 9)) >> 6));
+            if (u2 >> 8) & 1 == 1 {
+                let Some(leaf) = read_unit(
+                    base2,
+                    "the precompiled character map trie leaf is out of bounds",
+                )?
+                else {
+                    return Ok(false);
+                };
+                let _ = self.validate_offset(leaf & ((1usize << 31) - 1))?;
+                return Ok(false);
+            }
+            for b2 in 0x80u8..=0xBF {
+                let p3 = base2 ^ usize::from(b2);
+                let Some(u3) = read_unit(p3, "the precompiled character map trie is malformed")?
+                else {
+                    return Ok(false);
+                };
+                if (u3 & ((1usize << 31) | 0xFF)) != usize::from(b2) {
+                    continue;
+                }
+                if (u3 >> 8) & 1 == 1 {
+                    let base3 = p3 ^ ((u3 >> 10) << ((u3 & (1usize << 9)) >> 6));
+                    let Some(leaf) = read_unit(
+                        base3,
+                        "the precompiled character map trie leaf is out of bounds",
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    if !self.replacement_equals(leaf & ((1usize << 31) - 1), &[b0, b1, b2])? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
-/// Non-ASCII characters in [`TWO_BYTE_CANDIDATES`] and [`PUNCT_CANDIDATES`]
+/// Non-ASCII characters in [`TWO_BYTE_CANDIDATES`], [`PUNCT_CANDIDATES`],
+/// [`CJK_3000_CANDIDATES`], and CJK Unified Ideographs (`U+4E00..=U+9FFF`)
 /// that the loaded model's precompiled map leaves unchanged.
 ///
 /// Every admitted code point (across [`TWO_BYTE_CANDIDATES`],
@@ -511,13 +638,22 @@ struct Admitted {
     /// `0xE2 0x81`: bit `b2 & 0x3F` is set iff the code point belongs to
     /// [`PUNCT_CANDIDATES`] and the map leaves it unchanged.
     punct: [u64; 2],
+    /// Bitset over `U+3000..=U+30FF` (UTF-8 `0xE3 0x80..=0x83`): bit `b2 & 0x3F`
+    /// is set iff the code point belongs to [`CJK_3000_CANDIDATES`] and the map
+    /// leaves it unchanged.
+    cjk_3000: [u64; 4],
+    /// True when the loaded map leaves every CJK Unified Ideograph
+    /// (`U+4E00..=U+9FFF`) unchanged.
+    cjk_ideographs_unchanged: bool,
 }
 
 impl Admitted {
-    /// Builds the admitted non-ASCII bitsets by querying `map` once per
-    /// candidate code point, returning `Err` if any candidate probe meets a
-    /// malformed entry.
+    /// Builds the admitted non-ASCII bitsets by querying `map` for each
+    /// candidate range (walking the trie directly for `U+4E00..=U+9FFF`),
+    /// returning `Err` if any reachable trie transition or replacement slice is
+    /// malformed.
     fn of(map: &Charsmap) -> Result<Self, String> {
+        const _: () = assert!(IDEOGRAPHS_FIRST == 0x4E00 && IDEOGRAPHS_LAST == 0x9FFF);
         let mut buffer = [0u8; 4];
         let mut two_byte = [0u64; TWO_BYTE_WORDS];
         for range in TWO_BYTE_CANDIDATES {
@@ -543,7 +679,35 @@ impl Admitted {
                 }
             }
         }
-        Ok(Self { two_byte, punct })
+        let mut cjk_3000 = [0u64; 4];
+        for range in CJK_3000_CANDIDATES {
+            for code in range.clone() {
+                if let Some(c) = char::from_u32(code) {
+                    let text: &str = c.encode_utf8(&mut buffer);
+                    if map.leaves_unchanged(text)? {
+                        let offset = (code - CJK_3000_FIRST) as usize;
+                        cjk_3000[offset >> 6] |= 1u64 << (offset & 63);
+                    }
+                }
+            }
+        }
+        let mut range_budget = 2_048usize;
+        let mut cjk_ideographs_unchanged =
+            map.three_byte_range_unchanged(0xE4, 0xB8..=0xBF, &mut range_budget)?;
+        if cjk_ideographs_unchanged {
+            for b0 in 0xE5u8..=0xE9 {
+                if !map.three_byte_range_unchanged(b0, 0x80..=0xBF, &mut range_budget)? {
+                    cjk_ideographs_unchanged = false;
+                    break;
+                }
+            }
+        }
+        Ok(Self {
+            two_byte,
+            punct,
+            cjk_3000,
+            cjk_ideographs_unchanged,
+        })
     }
 
     /// Whether the two-byte UTF-8 sequence `(first, second)` is admitted.
@@ -558,6 +722,22 @@ impl Admitted {
     #[inline(always)]
     fn keeps_punct(&self, second: u8, third: u8) -> bool {
         (second & 0xFE) == 0x80 && (self.punct[usize::from(second & 1)] >> (third & 0x3F)) & 1 != 0
+    }
+
+    /// Whether the three-byte CJK/Kana sequence `(b0, b1, b2)` (`b0 >= 0xE3`)
+    /// belongs to an admitted range proven unchanged by the loaded character
+    /// map.
+    #[inline(always)]
+    fn keeps_cjk(&self, b0: u8, b1: u8, b2: u8) -> bool {
+        const E9_IDEO_LAST_B0: u8 = 0xE0 | (IDEOGRAPHS_LAST >> 12) as u8;
+        if self.cjk_ideographs_unchanged
+            && ((0xE5..=E9_IDEO_LAST_B0).contains(&b0) || (b0 == 0xE4 && b1 >= 0xB8))
+        {
+            return true;
+        }
+        b0 == 0xE3
+            && (0x80..=0x83).contains(&b1)
+            && (self.cjk_3000[usize::from(b1 - 0x80)] >> (b2 & 0x3F)) & 1 != 0
     }
 }
 
@@ -579,8 +759,9 @@ pub(crate) struct UnigramEncoder {
     unknown_score: f64,
     /// Which bytes of ASCII the character map leaves as they are.
     kept: [bool; 128],
-    /// Admitted two-byte BMP and General Punctuation characters left unchanged
-    /// by the loaded character map.
+    /// Admitted non-ASCII characters left unchanged by the loaded character map
+    /// (two-byte BMP, General Punctuation, `U+3000..=U+30FF` punctuation/kana,
+    /// and CJK Unified Ideographs `U+4E00..=U+9FFF`).
     admitted: Box<Admitted>,
 }
 
@@ -699,46 +880,131 @@ impl UnigramEncoder {
         byte < 0x80 && self.kept[usize::from(byte)]
     }
 
-    /// `text` as the character map leaves it. The map works one cluster at
-    /// a time, and between two bytes of ASCII there is always a cluster
-    /// boundary (a carriage return before a line feed apart). So a run of
-    /// bytes the map keeps is copied as it is, and the rest is mapped by
-    /// [`Self::mapped`]; a kept byte beside a character beyond ASCII goes
-    /// with that character, for the two may be one cluster.
+    /// `text` as the character map leaves it. Every character in [`Self::kept`]
+    /// or proven unchanged in [`Admitted`] (two-byte BMP, General Punctuation,
+    /// `U+3000..=U+30FF` punctuation/kana, and CJK Unified Ideographs) has
+    /// grapheme-break class Other (or non-`\r` ASCII) and is not
+    /// `Extended_Pictographic`, so a text made solely of such characters
+    /// splits into single-character clusters that the map leaves untouched and
+    /// is borrowed directly without copying into `out`. Pure kept ASCII finishes
+    /// in the leading byte-iterator scan without loading [`Self::admitted`];
+    /// any remaining text continues out of line in [`Self::normalized_from`].
     fn normalized<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
-        if text.bytes().all(|byte| self.keeps(byte)) {
+        let Some(at) = text.bytes().position(|byte| !self.keeps(byte)) else {
             return text;
-        }
-        self.mapped(map, text, out)
+        };
+        self.normalized_from(map, text, out, at)
     }
 
-    /// `text`, which holds a byte the map may change, as the map leaves it:
-    /// each run of bytes the map keeps is copied, and each stretch between
-    /// runs is mapped according to what the scan saw in it. A stretch with
-    /// no stopping character (neither a carriage return nor a character
-    /// beyond ASCII outside [`Self::cjk_unit`] and [`Admitted`]) is mapped
-    /// by [`Self::map_taken`], with no library call. A stretch with a
-    /// stopping character after at least [`SPLIT_UNITS`] counted characters
-    /// (an admitted character beyond ASCII, or an unkept ASCII byte other
-    /// than a carriage return — line feeds, tabs, controls, and map-changed
-    /// ASCII) and a non-empty taken prefix maps that prefix by
-    /// [`Self::map_taken`] and hands the rest to the library in one call.
-    /// Any other stretch with a stopping character goes to the library whole,
-    /// scanned in a tight loop to the next copied run. Every character taken
-    /// by [`Self::map_taken`] has the stretch's start or a taken character
-    /// on its left (never a carriage return, for [`Self::kept`] holds none)
-    /// and either a line feed's right edge, a byte of ASCII, an admitted
-    /// character, or the stretch's end on its right, so under the
-    /// grapheme-break Other property held by [`TWO_BYTE_CANDIDATES`],
-    /// [`PUNCT_CANDIDATES`], and [`Self::cjk_unit`] each is a cluster of its
-    /// own. `#[inline(never)]`: a text the map keeps whole pays its check in
-    /// [`Self::normalized`] and nothing of this function.
+    /// Continuation of [`Self::normalized`] starting at `at`, the first byte
+    /// not in [`Self::kept`]: scans admitted non-ASCII and kept ASCII to return
+    /// `text` zero-copy when every remaining character is unchanged, else hands
+    /// `at` to [`Self::mapped`] without rescanning `text[..at]`.
     #[inline(never)]
-    fn mapped<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
+    fn normalized_from<'a>(
+        &self,
+        map: &Precompiled,
+        text: &'a str,
+        out: &'a mut String,
+        mut at: usize,
+    ) -> &'a str {
+        let bytes = text.as_bytes();
+        let admitted = &*self.admitted;
+        while at < bytes.len() {
+            let b = bytes[at];
+            if b < 0x80 {
+                if !self.kept[usize::from(b)] {
+                    return self.mapped(map, text, out, at);
+                }
+                at += 1;
+                continue;
+            }
+            if b >= 0xE3 {
+                if b < 0xF0 {
+                    if let &[_, b1, b2, ..] = &bytes[at..] {
+                        if admitted.keeps_cjk(b, b1, b2) {
+                            at += 3;
+                            continue;
+                        }
+                    }
+                }
+            } else if b < 0xE0 {
+                if let &[_, b1, ..] = &bytes[at..] {
+                    if admitted.keeps_two_byte(b, b1) {
+                        at += 2;
+                        continue;
+                    }
+                }
+            } else if b == 0xE2 {
+                if let &[_, b1, b2, ..] = &bytes[at..] {
+                    if admitted.keeps_punct(b1, b2) {
+                        at += 3;
+                        continue;
+                    }
+                }
+            }
+            return self.mapped(map, text, out, at);
+        }
+        text
+    }
+
+    /// `text`, which holds a byte at `prefix_end` that [`Self::normalized`]
+    /// did not prove unchanged, as the map leaves it: `text[..prefix_end]`
+    /// holds only kept ASCII and unchanged admitted characters, so everything
+    /// before `prefix_end` (or one character earlier when `bytes[prefix_end]`
+    /// is non-ASCII and may join its neighbor) is copied once and never
+    /// rescanned. Each run of bytes the map keeps is copied, and each stretch
+    /// between runs is mapped according to what the scan saw in it. A stretch
+    /// with no stopping character (neither a carriage return nor a character
+    /// beyond ASCII outside [`Self::cjk_unit`] and [`Admitted`]) is mapped by
+    /// [`Self::map_taken`], with no library call. A stretch with a stopping
+    /// character after at least [`SPLIT_UNITS`] counted characters (an admitted
+    /// character beyond ASCII, or an unkept ASCII byte other than a carriage
+    /// return — line feeds, tabs, controls, and map-changed ASCII) and a
+    /// non-empty taken prefix maps that prefix by [`Self::map_taken`] and hands
+    /// the rest to the library in one call. Any other stretch with a stopping
+    /// character goes to the library whole, scanned in a tight loop to the next
+    /// copied run. Every character taken by [`Self::map_taken`] has the
+    /// stretch's start or a taken character on its left (never a carriage
+    /// return, for [`Self::kept`] holds none) and either a line feed's right
+    /// edge, a byte of ASCII, an admitted character, or the stretch's end on
+    /// its right, so under the grapheme-break Other property held by
+    /// [`TWO_BYTE_CANDIDATES`], [`PUNCT_CANDIDATES`], and [`Self::cjk_unit`]
+    /// each is a cluster of its own. `#[inline(never)]`: a text the map keeps
+    /// whole pays its check in [`Self::normalized`] and nothing of this
+    /// function.
+    #[inline(never)]
+    fn mapped<'a>(
+        &self,
+        map: &Precompiled,
+        text: &'a str,
+        out: &'a mut String,
+        prefix_end: usize,
+    ) -> &'a str {
         let bytes = text.as_bytes();
         out.clear();
-        let mut done = 0;
-        let mut at = 0;
+        let mut done = if prefix_end == 0 {
+            0
+        } else if bytes[prefix_end] < 0x80 {
+            prefix_end
+        } else {
+            let prev = bytes[prefix_end - 1];
+            if prev < 0x80 {
+                if prev == b'\n' {
+                    prefix_end
+                } else {
+                    prefix_end - 1
+                }
+            } else if bytes[prefix_end - 2] >= 0xC0 {
+                prefix_end - 2
+            } else {
+                prefix_end - 3
+            }
+        };
+        if done > 0 {
+            out.push_str(&text[..done]);
+        }
+        let mut at = done;
         // Whether `bytes[done..at]` has met a stopping character, how many
         // counted `unit` characters (admitted non-ASCII, or unkept ASCII
         // other than `\r`) appeared before it, and the byte offset where the
@@ -911,18 +1177,20 @@ impl UnigramEncoder {
 
     /// `stretch`, every character of which is a byte of ASCII or an admitted
     /// character of [`Admitted`] or [`Self::cjk_unit`] taken alone, as the
-    /// character map leaves it, written to `out`. Runs of kept ASCII, admitted
-    /// two-byte characters, and admitted General Punctuation characters are
-    /// copied in place because [`Admitted::of`] proved `map` leaves each
-    /// unchanged; unkept ASCII and CJK characters query `map.transform`.
+    /// character map leaves it, written to `out`. Runs of kept ASCII and
+    /// unchanged characters proven in [`Admitted`] (two-byte BMP, General
+    /// Punctuation, `U+3000..=U+30FF` punctuation/kana, and CJK Unified
+    /// Ideographs) are copied in place without calling `map.transform`; unkept
+    /// ASCII and remaining CJK characters query `map.transform`.
     fn map_taken(&self, map: &Precompiled, stretch: &str, out: &mut String) {
         let bytes = stretch.as_bytes();
         #[cfg(test)]
         TAKEN_BYTES.with(|count| count.set(count.get() + bytes.len()));
+        let admitted = &*self.admitted;
         let mut at = 0;
         while at < bytes.len() {
             let byte = bytes[at];
-            if byte >= 0xE3 {
+            if byte >= 0xE3 && !admitted.keeps_cjk(byte, bytes[at + 1], bytes[at + 2]) {
                 let character = &stretch[at..at + 3];
                 out.push_str(map.transform(character).unwrap_or(character));
                 at += 3;
@@ -936,22 +1204,25 @@ impl UnigramEncoder {
                     1
                 } else if byte < 0xE0 {
                     debug_assert!(
-                        self.admitted.keeps_two_byte(byte, bytes[at + 1]),
+                        admitted.keeps_two_byte(byte, bytes[at + 1]),
                         "two-byte character in map_taken must be an admitted kept unit"
                     );
                     2
+                } else if byte == 0xE2 {
+                    debug_assert!(
+                        admitted.keeps_punct(bytes[at + 1], bytes[at + 2]),
+                        "General Punctuation character in map_taken must be an admitted kept unit"
+                    );
+                    3
                 } else {
                     debug_assert!(
-                        byte == 0xE2 && self.admitted.keeps_punct(bytes[at + 1], bytes[at + 2]),
-                        "General Punctuation character in map_taken must be an admitted kept unit"
+                        admitted.keeps_cjk(byte, bytes[at + 1], bytes[at + 2]),
+                        "CJK character in map_taken must be an admitted kept unit"
                     );
                     3
                 };
                 while at < bytes.len() {
                     let next = bytes[at];
-                    if next >= 0xE3 {
-                        break;
-                    }
                     if next < 0x80 {
                         if !self.kept[usize::from(next)] {
                             break;
@@ -959,16 +1230,20 @@ impl UnigramEncoder {
                         at += 1;
                     } else if next < 0xE0 {
                         debug_assert!(
-                            self.admitted.keeps_two_byte(next, bytes[at + 1]),
+                            admitted.keeps_two_byte(next, bytes[at + 1]),
                             "two-byte character in map_taken must be an admitted kept unit"
                         );
                         at += 2;
-                    } else {
+                    } else if next == 0xE2 {
                         debug_assert!(
-                            next == 0xE2 && self.admitted.keeps_punct(bytes[at + 1], bytes[at + 2]),
+                            admitted.keeps_punct(bytes[at + 1], bytes[at + 2]),
                             "General Punctuation character in map_taken must be an admitted kept unit"
                         );
                         at += 3;
+                    } else if admitted.keeps_cjk(next, bytes[at + 1], bytes[at + 2]) {
+                        at += 3;
+                    } else {
+                        break;
                     }
                 }
                 out.push_str(&stretch[start..at]);
@@ -1074,11 +1349,14 @@ impl UnigramEncoder {
     /// this encoder admits it alone, or 0 when the character stops the walk.
     ///
     /// Admitted characters are:
-    /// - code points in [`TWO_BYTE_CANDIDATES`] (`0xC2..=0xDB`) and
-    ///   [`PUNCT_CANDIDATES`] (`0xE2 0x80..=0x81`) that the loaded model's
-    ///   character map leaves unchanged (recorded in [`Admitted`]); and
-    /// - the three-byte CJK ranges from [`CJK_PUNCTUATION_FIRST`] to
-    ///   [`FULLWIDTH_FORMS_LAST`] (mapped through `map.transform`).
+    /// - code points in [`TWO_BYTE_CANDIDATES`] (`0xC2..=0xDB`),
+    ///   [`PUNCT_CANDIDATES`] (`0xE2 0x80..=0x81`), [`CJK_3000_CANDIDATES`]
+    ///   (`0xE3 0x80..=0x83`), and CJK Unified Ideographs (`U+4E00..=U+9FFF`)
+    ///   that the loaded model's character map leaves unchanged (recorded in
+    ///   [`Admitted`] and copied without calling `map.transform`); and
+    /// - the remaining three-byte CJK ranges from [`CJK_PUNCTUATION_FIRST`] to
+    ///   [`FULLWIDTH_FORMS_LAST`] (the rest of [`Self::cjk_unit`], mapped
+    ///   through `map.transform`).
     ///
     /// Every admitted code point has Unicode grapheme-break class Other and is
     /// not `Extended_Pictographic` in `unicode-segmentation` 1.13 (Unicode 17),

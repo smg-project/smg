@@ -15,9 +15,9 @@
 //! What the store tells its [`Journal`](crate::store::Journal), each inside
 //! the write's own critical section: a membership write with its row
 //! ([`Event::Member`]), a status write with the models its row serves and
-//! no row ([`Event::Status`]), an applied generation by its number
-//! ([`Event::Generation`]), and the store's take of a term, which is a
-//! position of its own ([`Event::Term`]). A standby journals that event too
+//! no row ([`Event::Status`]), an applied generation's number ([`Event::Generation`])
+//! and the store's take at its own position ([`Event::Term`]). The leader journals
+//! each changed limit ([`Event::RateLimits`]). A standby journals a term start
 //! at the place of a load row an older leader tells it. Every other entry
 //! of the store stands on one list with what rebuilds it on a standby,
 //! which a case of this module holds against the store's own file: a
