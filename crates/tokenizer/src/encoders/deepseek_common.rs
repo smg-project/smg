@@ -1405,6 +1405,50 @@ mod tests {
             .to_owned();
             assert_eq!(after_v41_err, fresh_v41);
 
+            // Caller error after appending a continuation prefix still clears the buffer.
+            let caller_err: Result<(), &'static str> = (|| {
+                let mut hold = deepseek_v32::render_messages(
+                    &[json!({ "role": "user", "content": "hi" })],
+                    deepseek_v32::ThinkingMode::Chat,
+                    &p32,
+                )
+                .unwrap();
+                hold.buf().push_str("stale-continuation-prefix-err");
+                Err("caller failed")
+            })();
+            assert!(caller_err.is_err());
+            assert!(kept_prompt_scratch_capacity() > 0);
+            let after_caller_err = deepseek_v32::render_messages(
+                &[json!({ "role": "user", "content": "hi" })],
+                deepseek_v32::ThinkingMode::Chat,
+                &p32,
+            )
+            .unwrap()
+            .to_owned();
+            assert_eq!(after_caller_err, fresh_short);
+            assert!(!after_caller_err.contains("stale-continuation-prefix-err"));
+
+            // Caller panic after appending a continuation prefix still clears the buffer.
+            let _ = std::panic::catch_unwind(|| {
+                let mut hold = deepseek_v32::render_messages(
+                    &[json!({ "role": "user", "content": "hi" })],
+                    deepseek_v32::ThinkingMode::Chat,
+                    &p32,
+                )
+                .unwrap();
+                hold.buf().push_str("stale-continuation-prefix-panic");
+                panic!("caller panicked");
+            });
+            let after_caller_panic = deepseek_v32::render_messages(
+                &[json!({ "role": "user", "content": "hi" })],
+                deepseek_v32::ThinkingMode::Chat,
+                &p32,
+            )
+            .unwrap()
+            .to_owned();
+            assert_eq!(after_caller_panic, fresh_short);
+            assert!(!after_caller_panic.contains("stale-continuation-prefix-panic"));
+
             // Oversized 1 MiB prompt is not retained in TLS once its hold drops.
             let mib = vec![json!({ "role": "user", "content": "m".repeat(1024 * 1024) })];
             let out_mib =
@@ -1448,6 +1492,27 @@ mod tests {
             .join()
             .unwrap();
         }
+
+        // Continuation prefix pushing capacity past 256 KiB drops the buffer on put-back.
+        std::thread::spawn(|| {
+            let p32 = deepseek_v32::EncodeParams::default();
+            let msgs = vec![json!({ "role": "user", "content": "x".repeat(102_400) })];
+            {
+                let mut hold =
+                    deepseek_v32::render_messages(&msgs, deepseek_v32::ThinkingMode::Chat, &p32)
+                        .unwrap();
+                assert!(hold.buf().capacity() <= PROMPT_SCRATCH_KEPT);
+                hold.buf().push_str(&"p".repeat(180 * 1024));
+                assert!(hold.buf().capacity() > PROMPT_SCRATCH_KEPT);
+            }
+            assert_eq!(
+                kept_prompt_scratch_capacity(),
+                0,
+                "prefix-grown buffer past 256 KiB must not be retained"
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     /// Interleaves mixed-size, mixed-dialect renders on one thread against fresh renders.
@@ -1811,9 +1876,12 @@ mod tests {
             .and_then(|s| s.parse().ok())
             .unwrap_or(2_000);
 
-        // Interleave V3.2 and V4.1 requests of mixed sizes on ONE thread; compare each with
-        // a fresh empty-TLS render (and verify exact output capacity == len).
+        // Interleave V3.2 (with continuations) and V4.1 requests of mixed sizes on ONE thread;
+        // compare each with a fresh empty-TLS render.
         let mut ok_count = 0usize;
+        let mut rescaled_count = 0usize;
+        let mut original_count = 0usize;
+        let mut cont_count = 0usize;
         for idx in 0..total {
             let seed = (idx as u64) + 1;
             let v41 = idx.is_multiple_of(2);
@@ -1832,15 +1900,18 @@ mod tests {
                 deepseek_v32::ThinkingMode::Chat
             };
             if v41 {
+                let effort_table = if (idx / 2).is_multiple_of(2) {
+                    rescaled_count += 1;
+                    deepseek_v41::EffortTable::Rescaled
+                } else {
+                    original_count += 1;
+                    deepseek_v41::EffortTable::Original
+                };
                 let params = deepseek_v41::EncodeParams {
                     add_default_bos_token: add_bos,
                     drop_thinking,
                     reasoning_effort: effort,
-                    effort_table: if seed.is_multiple_of(2) {
-                        deepseek_v41::EffortTable::Rescaled
-                    } else {
-                        deepseek_v41::EffortTable::Original
-                    },
+                    effort_table,
                 };
                 let warm = deepseek_v41::render_messages(
                     msgs.clone(),
@@ -1874,11 +1945,29 @@ mod tests {
                     add_default_bos_token: add_bos,
                     drop_thinking,
                 };
-                let warm =
-                    deepseek_v32::render_messages(&msgs, mode, &params).map(|h| h.to_owned());
+                let cont_prefix = if (idx / 2).is_multiple_of(2) {
+                    cont_count += 1;
+                    Some(if (idx / 4).is_multiple_of(2) {
+                        "x"
+                    } else {
+                        "prefill-continuation-marker-100B-payload"
+                    })
+                } else {
+                    None
+                };
+                let warm = deepseek_v32::render_messages(&msgs, mode, &params).map(|mut h| {
+                    if let Some(prefix) = cont_prefix {
+                        h.buf().push_str(prefix);
+                    }
+                    h.to_owned()
+                });
                 let saved = PROMPT_SCRATCH.with(std::cell::Cell::take);
-                let fresh =
-                    deepseek_v32::render_messages(&msgs, mode, &params).map(|h| h.to_owned());
+                let fresh = deepseek_v32::render_messages(&msgs, mode, &params).map(|mut h| {
+                    if let Some(prefix) = cont_prefix {
+                        h.buf().push_str(prefix);
+                    }
+                    h.to_owned()
+                });
                 PROMPT_SCRATCH.with(|c| c.set(saved));
                 match (warm, fresh) {
                     (Ok(w), Ok(f)) => {
@@ -1892,5 +1981,7 @@ mod tests {
             assert!(kept_prompt_scratch_capacity() <= PROMPT_SCRATCH_KEPT);
         }
         assert!(ok_count > 0);
+        assert!(rescaled_count > 0 && original_count > 0);
+        assert!(cont_count > 0);
     }
 }
