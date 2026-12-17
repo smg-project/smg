@@ -423,6 +423,113 @@ fn a_row_tells_its_address_without_userinfo_in_every_field() {
     assert_eq!(cut.rows[0].facts.key, key);
 }
 
+#[test]
+fn a_data_parallel_row_keeps_its_engine_host_port_and_rank() {
+    let store = MemoryStore::new();
+    let upsert_rank = |engine: &str, dp_rank: u16, dp_size: u16| {
+        let key = format!("{engine}@{dp_rank}");
+        let mut facts = stated(&key, "model-a");
+        facts.engine = engine.to_owned();
+        facts.dp_rank = dp_rank;
+        facts.dp_size = dp_size;
+        store.upsert(facts);
+    };
+
+    upsert_rank("grpc://engine-0:50051", 0, 4);
+    upsert_rank("grpc://engine-0:50051", 2, 4);
+    upsert_rank("grpc://engine-1:50051", 2, 4);
+    upsert_rank("grpc://operator-name:s3cret-word@engine-2:50051", 3, 4);
+    upsert_rank("https://operator-name:s3cret-word@engine-3:8443/v1", 1, 2);
+    upsert_rank("http://operator-name:s3/cret@engine-4:8000", 1, 2);
+    // An unranked worker whose host is digits must still strip userinfo.
+    register(
+        &store,
+        "http://operator-name:s3cret-word@2130706433",
+        "model-a",
+    );
+
+    let cut = store.checkpoint();
+    let now = Instant::now();
+    let (told, truncated) = rows(&cut.rows, &ROWS, now);
+    assert!(!truncated);
+
+    let shown: Vec<(&str, &str, &str, u32, u32)> = told
+        .iter()
+        .map(|row| {
+            (
+                row.url.as_str(),
+                row.registration_key.as_str(),
+                row.engine.as_str(),
+                row.dp_rank,
+                row.dp_size,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            (
+                "grpc://engine-0:50051@0",
+                "grpc://engine-0:50051@0",
+                "grpc://engine-0:50051",
+                0,
+                4,
+            ),
+            (
+                "grpc://engine-0:50051@2",
+                "grpc://engine-0:50051@2",
+                "grpc://engine-0:50051",
+                2,
+                4,
+            ),
+            (
+                "grpc://engine-1:50051@2",
+                "grpc://engine-1:50051@2",
+                "grpc://engine-1:50051",
+                2,
+                4,
+            ),
+            (
+                "grpc://engine-2:50051@3",
+                "grpc://engine-2:50051@3",
+                "grpc://engine-2:50051",
+                3,
+                4,
+            ),
+            (UNPARSABLE, UNPARSABLE, UNPARSABLE, 1, 2),
+            (
+                "http://2130706433",
+                "http://2130706433",
+                "http://2130706433",
+                0,
+                1,
+            ),
+            (
+                "https://engine-3:8443/v1@1",
+                "https://engine-3:8443/v1@1",
+                "https://engine-3:8443/v1",
+                1,
+                2,
+            ),
+        ]
+    );
+    for row in &told {
+        let bytes = row.encode_to_vec();
+        for secret in ["s3cret-word", "s3/cret", "operator-name"] {
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes()),
+                "the row tells {secret}"
+            );
+        }
+    }
+    assert!(cut
+        .rows
+        .iter()
+        .any(|row| row.facts.key == "grpc://operator-name:s3cret-word@engine-2:50051@3"));
+}
+
 /// A provider's key for a worker is its own text and may hold an
 /// address with a credential: a redacted row tells a key that is a URL
 /// without its userinfo, and any other key that holds an `@` as the
