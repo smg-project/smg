@@ -244,23 +244,26 @@ impl<'a> WorkerSelector<'a> {
             .min_by_key(|w| w.load())
     }
 
-    /// The verdict on a pool whose every worker is vetoed, judged on the miss
-    /// path only: a shed when the pool is all-overloaded under
-    /// `--worker-overload-shed`, else the least-loaded routable worker (an
-    /// overloaded one never under shedding; a liveness veto steers either
-    /// way). `None` when the pool is not all-vetoed (or nothing in it is
-    /// routable), so the usual miss handling continues.
+    /// The verdict on a pool after selection missed: a shed when every routable
+    /// worker is overloaded under `--worker-overload-shed`, the least-loaded
+    /// vetoed worker when steering is permitted, or an eligible worker when a
+    /// veto lifted between reads. `None` when nothing in the pool is routable.
     fn all_overloaded_verdict(
         &self,
         req: &SelectWorkerRequest<'_>,
     ) -> Option<Result<Arc<dyn Worker>, Response>> {
         let candidates = self.candidate_pool(req, false);
         let shedding = self.registry.overload_shed_enabled();
-        if let Some(shed) = overload::shed_if_all_overloaded(&candidates, req.model_id, shedding) {
-            return Some(Err(shed));
+        match overload::evaluate_veto_miss(&candidates, req.model_id, STAGE_SELECTION, shedding) {
+            overload::VetoOutcome::AllOverloaded => {
+                Some(Err(overload::selection_shed(req.model_id)))
+            }
+            overload::VetoOutcome::Steered(worker) => Some(Ok(worker)),
+            overload::VetoOutcome::AvailableNow(worker) => {
+                Some(Ok(self.find_best_worker(req).unwrap_or(worker)))
+            }
+            overload::VetoOutcome::Unavailable => None,
         }
-        overload::fallback_if_all_vetoed(&candidates, req.model_id, STAGE_SELECTION, shedding)
-            .map(Ok)
     }
 
     /// Check if any healthy worker supports the model (regardless of circuit breaker).

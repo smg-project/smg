@@ -2007,17 +2007,18 @@ fn a_veto_that_lifts_between_the_two_reads_is_no_refusal() {
         // lift before the pass's own read, the test would pass without
         // the gap between that read and the fallback's.
         let alone = [VetoLiftsAfterARead::vetoed("http://w:1")];
-        assert_eq!(
-            select_pass(
-                &registry,
-                &policies,
-                MODEL,
-                &alone,
-                None,
-                PlacementInputs::default()
-            )
-            .err(),
-            Some(Miss::NobodyAvailable),
+        assert!(
+            matches!(
+                select_pass(
+                    &registry,
+                    &policies,
+                    MODEL,
+                    &alone,
+                    None,
+                    PlacementInputs::default()
+                ),
+                Err(Miss::AvailableNow(_))
+            ),
             "one pass alone, under {}",
             policies.get_policy_or_default(MODEL).name()
         );
@@ -2030,7 +2031,7 @@ fn a_veto_that_lifts_between_the_two_reads_is_no_refusal() {
             None,
             PlacementInputs::default(),
         );
-        if selected.is_none() {
+        if selected.is_err() {
             refused.push(policies.get_policy_or_default(MODEL).name());
         }
     }
@@ -2609,14 +2610,16 @@ fn an_explicit_target_indexes_the_available_workers() {
             list,
             positions: None,
         });
-        assert_eq!(
-            select_pass(&registry, &policies, MODEL, drawn, whole, inputs).err(),
-            Some(Miss::Declined),
+        assert!(
+            matches!(
+                select_pass(&registry, &policies, MODEL, drawn, whole, inputs),
+                Err(Miss::Declined)
+            ),
             "{veto}: one pass declines a target past the available workers"
         );
         let one_pass = asked.swap(0, Ordering::Relaxed);
         let selected = select_among(&registry, &policies, MODEL, drawn, whole, inputs);
-        assert!(selected.is_none(), "{veto}: index 2 names nobody");
+        assert!(selected.is_err(), "{veto}: index 2 names nobody");
         assert_eq!(
             asked.load(Ordering::Relaxed),
             one_pass,

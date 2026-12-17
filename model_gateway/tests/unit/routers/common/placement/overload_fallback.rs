@@ -1,3 +1,5 @@
+use std::{any::Any, collections::VecDeque, sync::PoisonError};
+
 use super::*;
 
 #[test]
@@ -138,4 +140,256 @@ fn a_pair_the_prefill_admission_refuses_counts_no_overload_fallback() {
     prefill.decrement_load();
     assert!(admit());
     assert_eq!(overload_fallbacks(&recorder.handle().render()), 1);
+}
+
+/// A ready worker whose overload veto follows a scripted per-read sequence,
+/// holding its last value once the sequence ends.
+#[derive(Debug)]
+struct ScriptedOverload {
+    worker: BasicWorker,
+    reads: Mutex<VecDeque<bool>>,
+}
+
+impl ScriptedOverload {
+    fn with_sequence(url: &str, sequence: &[bool]) -> Arc<dyn Worker> {
+        let worker = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        let first = sequence.first().copied().unwrap_or(false);
+        worker.set_overloaded(first);
+        Arc::new(Self {
+            worker,
+            reads: Mutex::new(sequence.iter().copied().collect()),
+        })
+    }
+
+    fn advance(&self) {
+        let mut queue = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.len() > 1 {
+            queue.pop_front();
+        }
+        if let Some(&next) = queue.front() {
+            self.worker.set_overloaded(next);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Worker for ScriptedOverload {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn url(&self) -> &str {
+        self.worker.url()
+    }
+    fn api_key(&self) -> Option<&String> {
+        self.worker.api_key()
+    }
+    fn worker_type(&self) -> &WorkerType {
+        self.worker.worker_type()
+    }
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.worker.connection_mode()
+    }
+    fn status(&self) -> WorkerStatus {
+        self.worker.status()
+    }
+    fn set_status(&self, status: WorkerStatus) {
+        self.worker.set_status(status);
+    }
+    fn load(&self) -> usize {
+        self.worker.load()
+    }
+    fn increment_load(&self) {
+        self.worker.increment_load();
+    }
+    fn decrement_load(&self) {
+        self.worker.decrement_load();
+    }
+    fn routing_key_load(&self) -> usize {
+        self.worker.routing_key_load()
+    }
+    fn routing_key_inflight(&self, routing_key: &str) -> usize {
+        self.worker.routing_key_inflight(routing_key)
+    }
+    fn increment_routing_key_load(&self, routing_key: &str) {
+        self.worker.increment_routing_key_load(routing_key);
+    }
+    fn decrement_routing_key_load(&self, routing_key: &str) {
+        self.worker.decrement_routing_key_load(routing_key);
+    }
+    fn processed_requests(&self) -> usize {
+        self.worker.processed_requests()
+    }
+    fn increment_processed(&self) {
+        self.worker.increment_processed();
+    }
+    fn metadata(&self) -> &WorkerMetadata {
+        self.worker.metadata()
+    }
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.worker.circuit_breaker_state()
+    }
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.worker.circuit_breaker_can_execute()
+    }
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.worker.record_circuit_breaker_outcome(success);
+    }
+    fn resilience(&self) -> &ResolvedResilience {
+        self.worker.resilience()
+    }
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.worker.http_client()
+    }
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.worker.http_client_handle_if_initialized()
+    }
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        self.worker.check_health_async().await
+    }
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.worker.engine_connection().await
+    }
+    fn is_available(&self) -> bool {
+        let seen = self.worker.is_available();
+        self.advance();
+        seen
+    }
+    fn routing_state(&self) -> RoutingState {
+        let seen = self.worker.routing_state();
+        self.advance();
+        seen
+    }
+    fn is_overloaded(&self) -> bool {
+        let seen = self.worker.is_overloaded();
+        self.advance();
+        seen
+    }
+    fn stall_reason(&self) -> Option<StallReason> {
+        self.worker.stall_reason()
+    }
+}
+
+/// Classic overload shedding must not leak `no_available_workers` when a worker's
+/// overload latch clears between selection and failure classification.
+#[test]
+fn classic_overload_shed_keeps_shed_verdict_when_veto_clears_before_classification() {
+    for config in [
+        cache_aware_policy(),
+        PolicyConfig::PowerOfTwo {
+            load_metric: Default::default(),
+        },
+        PolicyConfig::RoundRobin,
+        PolicyConfig::ConsistentHashing,
+    ] {
+        let registry = registry_with(&[
+            ("grpc://g:1", ConnectionMode::Grpc, RuntimeType::Sglang),
+            ("grpc://g:2", ConnectionMode::Grpc, RuntimeType::Sglang),
+        ]);
+        registry.set_overload_shed(true);
+        let workers = registry.get_all();
+        for worker in &workers {
+            registry.set_worker_overloaded(worker, true);
+        }
+        let policies = PolicyRegistry::new(config);
+        let policy_name = policies.get_policy_or_default(MODEL).name();
+        let miss = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        )
+        .expect_err("all-overloaded pool must not select under shedding");
+        // A load push clears one worker's overload latch before failure classification.
+        registry.set_worker_overloaded(&workers[0], false);
+        let failure = single_failure(
+            &registry,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            miss,
+        );
+        match failure {
+            PlacementFailure::AllOverloaded(response) => {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{policy_name}");
+                assert_eq!(
+                    error::extract_error_code_from_response(&response),
+                    overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+                    "{policy_name}"
+                );
+                assert_eq!(
+                    response.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
+                    Some("10"),
+                    "{policy_name}"
+                );
+                assert!(!is_retryable_response(&response), "{policy_name}");
+            }
+            other => panic!(
+                "{policy_name}: leaked {other:?} instead of AllOverloaded when veto cleared before classification"
+            ),
+        }
+    }
+}
+
+/// Classic overload shedding must never leak `no_available_workers` even when a
+/// worker's overload latch flips between selection and veto evaluation on both passes.
+#[test]
+fn classic_overload_shed_never_leaks_unavailable_when_veto_oscillates_mid_selection() {
+    for config in [
+        cache_aware_policy(),
+        PolicyConfig::PowerOfTwo {
+            load_metric: Default::default(),
+        },
+        PolicyConfig::RoundRobin,
+        PolicyConfig::ConsistentHashing,
+    ] {
+        let registry = WorkerRegistry::new();
+        registry.set_overload_shed(true);
+        // Overloaded on reads 1 and 3 (pass 1 and pass 2 selection); clear on
+        // read 2 (pass 1 retry check) and read 4+ (pass 2 miss and classification).
+        let worker = ScriptedOverload::with_sequence("grpc://osc:1", &[true, false, true, false]);
+        registry.register(worker);
+        let policies = PolicyRegistry::new(config);
+        let policy_name = policies.get_policy_or_default(MODEL).name();
+        let outcome = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        );
+        if let Err(miss) = outcome {
+            let failure = single_failure(
+                &registry,
+                MODEL,
+                RoutingPool::GrpcPipelineRegular,
+                None,
+                miss,
+            );
+            match failure {
+                PlacementFailure::AllOverloaded(response) => {
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "{policy_name}"
+                    );
+                    assert_eq!(
+                        error::extract_error_code_from_response(&response),
+                        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+                        "{policy_name}"
+                    );
+                }
+                other => panic!("{policy_name}: leaked {other:?} under oscillating overload veto"),
+            }
+        }
+    }
 }
