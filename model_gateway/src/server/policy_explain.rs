@@ -2,14 +2,14 @@
 //! request, in the JSON the Grand Central crate writes a kept decision in. The gateway adds each
 //! worker's address and writes no other field.
 //!
-//! The engine keeps a sample of its picks where the policy spec sets `explain.sample`. A kept
-//! decision stands under the id its route stated as the request's own: the id in the body, where
-//! the route reads the body and hands that id on. Where the route stated none, it stands under
-//! the gateway's own id, the one the response's `x-request-id` header shows. Under a policy spec
-//! that keeps a sample, the gateway restates that id on the request (`middleware::request_id`)
+//! The engine keeps a sample of its picks and sheds where the policy spec sets `explain.sample`. A
+//! kept decision stands under the id its route stated as the request's own: the id in the body,
+//! where the route reads the body and hands that id on. Where the route stated none, it stands
+//! under the gateway's own id, the one the response's `x-request-id` header shows. Under a policy
+//! spec that keeps a sample, the gateway restates that id on the request (`middleware::request_id`)
 //! and the engine reads it from there. A request that states no id and whose route hands its
-//! placement no headers keeps no decision. An id with no record is answered 404 with the reason,
-//! in the control plane's error envelope.
+//! placement no headers keeps no decision. An id with no record is answered 404 with the reason, in
+//! the control plane's error envelope.
 //!
 //! A decision kept under the gateway's own id may be one its route let go: a request forwarded
 //! unread and handed back to the buffered path behind its pick is placed again, and where its
@@ -79,7 +79,7 @@ fn addresses(workers: &[Arc<dyn Worker>]) -> HashMap<WorkerId, &str> {
 
 /// 200 with the kept decision of the request the id names, or 404 with one of three reasons
 /// ([`OFF`], [`NO_SAMPLE`], [`NOT_KEPT`]; under a controller the third is [`NOT_KEPT_HERE`]).
-/// No id is refused for its form: an id the path extractor read is looked up as given.
+/// This handler refuses no id for its form: an id the path extractor read is looked up as given.
 ///
 /// The body is `DecisionRecord::json` under the engine of the policy spec in force. Workers are
 /// written with their [`addresses`], read once from the registry; a worker that has left the

@@ -113,8 +113,8 @@ pub(super) async fn get(State(state): State<Arc<AppState>>) -> Response {
 /// alone. The revision lives in this gateway's memory: a restart reads the start's file again,
 /// and another gateway holds its own.
 pub(super) async fn put(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    // The control-plane gate admits `admin` alone to a PUT before any handler; the principal
-    // names the writer in the revision.
+    // The control-plane gate admits `admin` alone to a PUT before any handler, and the role
+    // matrix test pins this route. The principal names the writer in the revision.
     let Some(principal) = request.principal().map(|p| p.id.clone()) else {
         return (
             StatusCode::UNAUTHORIZED,

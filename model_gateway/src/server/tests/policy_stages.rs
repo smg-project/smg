@@ -244,6 +244,7 @@ async fn the_start_takes_a_spec_that_matches_by_a_tenant() {
 
 /// With a routing key, a sessions rule and shadow on the long prompts' binding, and a target
 /// source under the plain hash ring: a long prompt counts once in the shadow, a short one never.
+/// Either size goes to the worker its number counts; past the workers, a long prompt goes nowhere.
 #[tokio::test]
 async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
     const KEY: &str = "x-smg-routing-key";
@@ -365,7 +366,7 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
 }
 
 /// On the filled ring a long prompt (the ring binding's) keeps one worker and a short one spreads.
-/// A ring profile that a request cannot reach ends the start by that profile's path.
+/// A second ring profile that a request cannot reach ends the start by that profile's path.
 #[tokio::test]
 async fn the_start_takes_one_ring_profile_beside_a_match() {
     let ringed = |rings: &[&str]| {
@@ -784,8 +785,8 @@ async fn the_start_takes_a_band_match_with_the_scheduler_on_or_off() {
 /// The name of the one admission of these cases' specs.
 const ADMISSION: &str = "low";
 
-/// An admission under `count-only`, with one load limit of four, sends a worker and holds the
-/// bands under zero. It is on where a binding names it, off where none does.
+/// An admission under `count-only` whose one load limit is four sends a worker; it holds the bands
+/// under zero. It is on where a binding names it, off where none does.
 fn admission() -> Admission {
     let admission = serde_json::json!({
         "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] },
@@ -797,8 +798,9 @@ fn admission() -> Admission {
     serde_json::from_value(admission).expect("an admission")
 }
 
-/// A gateway under a supplied spec whose first binding matches by `matcher` and lists one
-/// admission: on where `named`, else off. The scheduler is off; its settings name a missing `file`.
+/// A gateway under a supplied spec whose first binding matches by `matcher`, and which lists one
+/// admission: on where `named`, since that binding names it, else off. The scheduler is off; its
+/// settings name a missing `file`.
 fn admitting(named: bool, matcher: serde_json::Value, file: &str) -> RouterConfig {
     let mut config = matching(matcher, false);
     let document = config.policy_spec.as_mut().expect("a supplied spec");

@@ -2,7 +2,7 @@
 //!
 //! Nothing is authenticated unless a key is configured: the admin and worker-management routes,
 //! the serving routes and the metrics listener all answer whoever can reach them. That default
-//! keeps a local start to one command, so a deployment that reaches it by omission should learn
+//! keeps a local start to one command, but a deployment that reaches it by omission should learn
 //! so from its first log lines. One WARN record names every open surface and the flag that
 //! closes it.
 //!
