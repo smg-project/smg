@@ -481,3 +481,361 @@ async fn a_zmq_partial_fallback_poll_preserves_current_stream_rank_membership() 
     assert!(report.lists_every_rank());
     assert_eq!(report.total_resident_tokens(), Some(70));
 }
+
+#[tokio::test]
+async fn a_native_zmq_worker_reconciles_width_reduction_without_kv_capacity() {
+    let native = |ranks: &[i32]| WorkerLoadResponse {
+        loads: ranks
+            .iter()
+            .map(|&dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_total_num_tokens: 0,
+                max_running_requests: 8,
+                ..Default::default()
+            })
+            .collect(),
+        dp_rank_count: i32::try_from(ranks.len()).unwrap(),
+        ..Default::default()
+    };
+    let (registry, monitor) = build_monitor();
+    let worker = zmq_worker(
+        "tcp://engine-e.invalid:5555",
+        QueuedLoads::of([native(&[0, 1]), native(&[0])]),
+    );
+    registry.register(Arc::clone(&worker)).unwrap();
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+
+    poll_group_once(&monitor, &group(ConnectionMode::Zmq), interval, t0).await;
+    assert_eq!(worker.max_running_requests(), Some(16));
+
+    let width_one = |running_requests| EngineLoad {
+        running_requests,
+        dp_rank_count: Some(1),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &width_one(2), t0 + Duration::from_secs(1));
+    monitor.flush_pushed();
+
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        t0 + interval / 2,
+    )
+    .await;
+    assert_eq!(
+        monitor.poll_totals(),
+        PollTotals {
+            polls: 1,
+            fallbacks: 1,
+            rows: 3,
+            ..PollTotals::default()
+        }
+    );
+    assert_eq!(worker.max_running_requests(), Some(8));
+    let reconciled = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("reconciled")
+        .clone();
+    assert_eq!((reconciled.loads.len(), reconciled.dp_rank_count), (1, 1));
+    assert!(reconciled.lists_every_rank());
+
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &width_one(4),
+        t0 + interval / 2 + Duration::from_secs(1),
+    );
+    monitor.flush_pushed();
+    let pushed_after = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("pushed after reconcile")
+        .clone();
+    assert_eq!(
+        (pushed_after.loads.len(), pushed_after.dp_rank_count),
+        (1, 1)
+    );
+    assert!(pushed_after.lists_every_rank());
+
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        t0 + interval,
+    )
+    .await;
+    assert_eq!(
+        monitor.poll_totals(),
+        PollTotals {
+            polls: 1,
+            fallbacks: 1,
+            suppressed: 1,
+            rows: 3,
+            ..PollTotals::default()
+        }
+    );
+    let after = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("suppressed after reconcile")
+        .clone();
+    assert_eq!(after.loads[0].num_running_reqs, 4);
+    assert!(after.lists_every_rank());
+}
+
+#[tokio::test]
+async fn a_confirmed_poll_preserves_rank_generation_for_subsequent_mixed_reopen() {
+    let profiled = |ranks: &[i32]| WorkerLoadResponse {
+        loads: ranks
+            .iter()
+            .map(|&dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_total_num_tokens: 1000,
+                max_running_requests: 8,
+                ..Default::default()
+            })
+            .collect(),
+        dp_rank_count: i32::try_from(ranks.len()).unwrap(),
+        ..Default::default()
+    };
+    let (registry, monitor) = build_monitor();
+    let worker = zmq_worker(
+        "tcp://engine-f.invalid:5555",
+        QueuedLoads::of([profiled(&[0, 1]), profiled(&[0])]),
+    );
+    registry.register(Arc::clone(&worker)).unwrap();
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+
+    poll_group_once(&monitor, &group(ConnectionMode::Zmq), interval, t0).await;
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &EngineLoad {
+            dp_rank_count: Some(1),
+            max_running_requests: 8,
+            ..Default::default()
+        },
+        t0 + Duration::from_secs(1),
+    );
+    monitor.flush_pushed();
+
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        t0 + interval / 2,
+    )
+    .await;
+    assert_eq!(worker.max_running_requests(), Some(8));
+
+    monitor.note_stream_opened(&worker);
+    let new_frontend = EngineLoad {
+        dp_rank_count: Some(2),
+        max_running_requests: 4,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(
+        &worker,
+        1,
+        &new_frontend,
+        t0 + interval / 2 + Duration::from_secs(1),
+    );
+    monitor.flush_pushed();
+    let mixed = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("mixed set")
+        .clone();
+    assert_eq!((mixed.loads.len(), mixed.dp_rank_count), (2, 3));
+    assert!(!mixed.lists_every_rank());
+    assert_eq!(worker.max_running_requests(), Some(8));
+
+    monitor.apply_pushed_load(
+        &worker,
+        2,
+        &new_frontend,
+        t0 + interval / 2 + Duration::from_secs(2),
+    );
+    monitor.flush_pushed();
+    let retired = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("retired old rank")
+        .clone();
+    let ranks: Vec<i32> = retired.loads.iter().map(|r| r.dp_rank).collect();
+    assert_eq!(ranks, vec![1, 2]);
+    assert_eq!((retired.loads.len(), retired.dp_rank_count), (2, 2));
+    assert!(retired.lists_every_rank());
+    assert_eq!(worker.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn an_in_flight_confirmation_cannot_republish_ranks_retired_by_a_newer_stream() {
+    #[derive(Debug)]
+    struct GatedAnswer {
+        response: WorkerLoadResponse,
+        gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    }
+
+    #[derive(Debug)]
+    struct GatedQueuedLoads {
+        answers: Mutex<VecDeque<GatedAnswer>>,
+    }
+
+    #[async_trait::async_trait]
+    impl EngineConnection for GatedQueuedLoads {
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            unscripted()
+        }
+
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            let answer = self
+                .answers
+                .lock()
+                .pop_front()
+                .ok_or_else(|| tonic::Status::unavailable("no queued load answer"))?;
+            if let Some((entered, release)) = answer.gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(answer.response)
+        }
+
+        async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+            unscripted()
+        }
+
+        async fn start_profile(
+            &self,
+            _options: &ProfileOptions,
+        ) -> Result<AdminAnswer, tonic::Status> {
+            unscripted()
+        }
+
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            unscripted()
+        }
+
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            unscripted()
+        }
+
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            unscripted()
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _start_seq: u64,
+        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+            unscripted()
+        }
+
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+            unscripted()
+        }
+    }
+
+    let unprofiled = |ranks: &[i32]| WorkerLoadResponse {
+        loads: ranks
+            .iter()
+            .map(|&dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_total_num_tokens: 0,
+                max_running_requests: 8,
+                ..Default::default()
+            })
+            .collect(),
+        dp_rank_count: i32::try_from(ranks.len()).unwrap(),
+        ..Default::default()
+    };
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let connection = GatedQueuedLoads {
+        answers: Mutex::new(VecDeque::from([
+            GatedAnswer {
+                response: unprofiled(&[0, 1, 2]),
+                gate: None,
+            },
+            GatedAnswer {
+                response: unprofiled(&[0, 1]),
+                gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+            },
+        ])),
+    };
+    let (registry, monitor) = build_monitor();
+    let worker = zmq_worker("tcp://engine-g.invalid:5555", connection);
+    registry.register(Arc::clone(&worker)).unwrap();
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+
+    poll_group_once(&monitor, &group(ConnectionMode::Zmq), interval, t0).await;
+    assert_eq!(worker.max_running_requests(), Some(24));
+
+    let width_two = EngineLoad {
+        dp_rank_count: Some(2),
+        max_running_requests: 8,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &width_two, t0 + Duration::from_secs(1));
+    monitor.apply_pushed_load(&worker, 1, &width_two, t0 + Duration::from_secs(1));
+    monitor.flush_pushed();
+
+    let asked = t0 + interval / 2;
+    let zmq_group = group(ConnectionMode::Zmq);
+    let poll = poll_group_once(&monitor, &zmq_group, interval, asked);
+    let reopen = async {
+        entered.notified().await;
+        monitor.note_stream_opened(&worker);
+        monitor.apply_pushed_load(
+            &worker,
+            0,
+            &EngineLoad {
+                dp_rank_count: Some(1),
+                max_running_requests: 8,
+                ..Default::default()
+            },
+            asked + Duration::from_secs(1),
+        );
+        monitor.flush_pushed();
+        assert_eq!(worker.max_running_requests(), Some(8));
+        release.notify_one();
+    };
+    tokio::join!(poll, reopen);
+
+    let published = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("published")
+        .clone();
+    let ranks: Vec<i32> = published.loads.iter().map(|r| r.dp_rank).collect();
+    assert_eq!(ranks, vec![0]);
+    assert_eq!((published.loads.len(), published.dp_rank_count), (1, 1));
+    assert!(published.lists_every_rank());
+    assert_eq!(worker.max_running_requests(), Some(8));
+
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        asked + Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(monitor.poll_totals().suppressed, 1);
+}

@@ -573,6 +573,11 @@ struct PushedFile {
     /// A new rank joined alongside rows from an earlier set; clears once one
     /// set names every row on file.
     grew_across_sets: bool,
+    /// The last `set` whose pushes named every rank of its stated width.
+    completed_set: u64,
+    /// When `completed_set` became whole, and under which policy/term version.
+    completed_at: Option<Instant>,
+    completed_version: Option<(u64, u64)>,
 }
 
 fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
@@ -652,11 +657,11 @@ fn rank_mask(load: &WorkerLoadResponse) -> u64 {
         .fold(0, |mask, row| mask | rank_bit(row.dp_rank))
 }
 
-/// Whether a poll carries per-rank telemetry (gRPC `GetLoads`, even when KV
+/// Whether a poll carries per-rank telemetry (gRPC or direct ZMQ, even when KV
 /// capacity is unprofiled, or HTTP with absolute token capacity) rather than an
 /// aggregated ratio-only `/metrics` scrape.
-fn carries_per_rank_telemetry(is_grpc: bool, load: &WorkerLoadResponse) -> bool {
-    is_grpc || load.has_absolute_token_data()
+fn carries_per_rank_telemetry(uses_grpc_pipeline: bool, load: &WorkerLoadResponse) -> bool {
+    uses_grpc_pipeline || load.has_absolute_token_data()
 }
 
 /// Whether a poll establishes the complete set of managed DP ranks.
@@ -675,10 +680,10 @@ fn confirms_complete_ranks(load: &WorkerLoadResponse) -> bool {
 /// Floor a non-empty per-rank poll's `dp_rank_count` at the worker's static
 /// declared DP width while leaving aggregated ratio-only `/metrics` scrapes complete.
 fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResponse) {
-    let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
+    let uses_grpc_pipeline = worker.connection_mode().uses_grpc_pipeline();
     if !load.loads.is_empty()
         && load.ranks_are_dp_ranks()
-        && carries_per_rank_telemetry(is_grpc, load)
+        && carries_per_rank_telemetry(uses_grpc_pipeline, load)
     {
         let declared = pushed_expected_dp_ranks(worker);
         if declared > 1 {
@@ -709,14 +714,14 @@ struct PolledWidth {
 
 impl PolledWidth {
     fn of(worker: &Arc<dyn Worker>, load: &WorkerLoadResponse) -> Self {
-        let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
+        let uses_grpc_pipeline = worker.connection_mode().uses_grpc_pipeline();
         let ranks = rank_mask(load);
         let polled = if worker.dp_rank().is_some() {
             usize::from(!load.loads.is_empty())
         } else {
-            // gRPC servicers (e.g. Python vLLM `scheduler_loads.py`) advertise
-            // managed width via `dp_rank_count`; HTTP `/v1/loads` uses row count.
-            let advertised = if is_grpc {
+            // gRPC servicers and direct ZMQ connections advertise managed width
+            // via `dp_rank_count`; HTTP `/v1/loads` uses row count.
+            let advertised = if uses_grpc_pipeline {
                 usize::try_from(load.dp_rank_count).unwrap_or(0)
             } else {
                 0
@@ -727,12 +732,12 @@ impl PolledWidth {
             declared: pushed_expected_dp_ranks(worker),
             polled,
             complete: confirms_complete_ranks(load),
-            ranks: if carries_per_rank_telemetry(is_grpc, load) {
+            ranks: if carries_per_rank_telemetry(uses_grpc_pipeline, load) {
                 ranks
             } else {
                 0
             },
-            verified: is_grpc && load.verified_dp_rank_count().is_some(),
+            verified: uses_grpc_pipeline && load.verified_dp_rank_count().is_some(),
         }
     }
 }
@@ -760,6 +765,9 @@ impl PushedFile {
             set_width: 0,
             reopened: false,
             grew_across_sets: false,
+            completed_set: 0,
+            completed_at: None,
+            completed_version: None,
         }
     }
 
@@ -777,7 +785,13 @@ impl PushedFile {
     /// record states (`None`: unstated; a placeholder names nothing). Returns
     /// whether rows left: once a set of stated width is whole, those it does not
     /// name are a frontend's the stream left or engines its frontend dropped.
-    fn name_rank(&mut self, at: usize, advertised: Option<u32>) -> bool {
+    fn name_rank(
+        &mut self,
+        at: usize,
+        advertised: Option<u32>,
+        received_at: Instant,
+        version: Option<(u64, u64)>,
+    ) -> bool {
         if advertised == Some(0) || self.pusher.dp_rank().is_some() {
             return false;
         }
@@ -809,30 +823,43 @@ impl PushedFile {
         if named == rows {
             self.grew_across_sets = false;
         }
-        if width == 0 || rows <= width || named < width || named == rows {
-            return false;
-        }
-        self.retain_rows(|_, sample| sample.set == set);
-        self.grew_across_sets = false;
-        self.coverage = RankCoverage {
-            expected: pushed_expected_dp_ranks(&self.pusher).max(width),
-            observed: rank_mask(&self.report),
+        let retired = if width != 0 && rows > width && named >= width && named < rows {
+            self.retain_rows(|_, sample| sample.set == set);
+            self.grew_across_sets = false;
+            self.coverage = RankCoverage {
+                expected: pushed_expected_dp_ranks(&self.pusher).max(width),
+                observed: rank_mask(&self.report),
+            };
+            true
+        } else {
+            false
         };
-        true
+        if width != 0
+            && set != self.completed_set
+            && self.report.loads.len() == width
+            && self.samples.iter().all(|sample| sample.set == set)
+        {
+            self.completed_set = set;
+            self.completed_at = Some(received_at);
+            self.completed_version = version;
+        }
+        retired
     }
 
     /// When a file spans two frontends, a complete set of matching
     /// push advertisements corroborates the new poll's smaller ID set.
     fn confirms_pushed_set(&self, poll: &PolledWidth) -> bool {
-        self.report
-            .loads
-            .iter()
-            .zip(&self.samples)
-            .filter(|(row, sample)| {
-                poll.ranks & rank_bit(row.dp_rank) != 0 && sample.pushed_width == poll.polled
-            })
-            .count()
-            == poll.polled
+        poll.polled > 0
+            && self
+                .report
+                .loads
+                .iter()
+                .zip(&self.samples)
+                .filter(|(row, sample)| {
+                    poll.ranks & rank_bit(row.dp_rank) != 0 && sample.pushed_width == poll.polled
+                })
+                .count()
+                == poll.polled
     }
 
     /// The rank count a report of `rows` rows publishes at least, from the
@@ -997,7 +1024,7 @@ struct RankSample {
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
     /// The file's `set` at this rank's last push that was no placeholder
-    /// (`0` for pinned, placeholder, or confirmed poll-laid rows).
+    /// (`0` for pinned or placeholder rows; preserved across poll refreshes).
     set: u64,
 }
 
@@ -1512,7 +1539,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
         }
-        if file.name_rank(at, record.dp_rank_count()) {
+        if file.name_rank(at, record.dp_rank_count(), received_at, version) {
             // This push named its rank in the set, so the rank stays.
             at = file
                 .report
@@ -1697,7 +1724,7 @@ impl<G: Generation> WorkerMonitor<G> {
         load: &mut WorkerLoadResponse,
         polled_rows: usize,
     ) {
-        let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
+        let uses_grpc_pipeline = worker.connection_mode().uses_grpc_pipeline();
         let mut min_count = if load.loads.len() > polled_rows {
             load.loads.len()
         } else {
@@ -1705,7 +1732,7 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         if worker.dp_rank().is_none()
             && load.ranks_are_dp_ranks()
-            && carries_per_rank_telemetry(is_grpc, load)
+            && carries_per_rank_telemetry(uses_grpc_pipeline, load)
         {
             let learned = match file {
                 Some(file) => file
@@ -1782,12 +1809,49 @@ impl<G: Generation> WorkerMonitor<G> {
         (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
     ) -> MergedPoll {
+        let width = PolledWidth::of(&file.pusher, load);
+        let completed_since = file.completed_set != 0
+            && !file.report.loads.is_empty()
+            && (file.completed_version > version
+                || (file.completed_version == version
+                    && file.completed_at.is_some_and(|at| at >= asked)));
+        let obsolete_poll = completed_since
+            && (file.completed_set != file.set
+                || width.polled > file.set_width
+                || (width.polled < file.set_width && (width.complete || width.verified))
+                || load.loads.iter().any(|row| {
+                    file.report
+                        .loads
+                        .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
+                        .is_err()
+                }));
+        if obsolete_poll {
+            for sample in &mut file.samples {
+                sample.unpublished = false;
+            }
+            self.unqueue(file);
+            file.queued = false;
+            load.loads.clone_from(&file.report.loads);
+            load.dp_rank_count = file.report.dp_rank_count;
+            load.dp_rank_count_unverified = true;
+            load.sampled_at = Some(
+                file.report
+                    .sampled_at
+                    .map_or(received, |at| at.min(received)),
+            );
+            for row in &mut load.loads {
+                row.sampled_at.get_or_insert(received);
+            }
+            return MergedPoll {
+                pushed: load.loads.len(),
+                dropped_from_verdict: false,
+            };
+        }
         let mut local = PolledRanks::default();
         if let Some(classic) = &self.classic {
             let url = file.pusher.url();
             classic.merge(url, load, Some(&file.report), asked, &mut local);
         }
-        let width = PolledWidth::of(&file.pusher, load);
         let stale_version = file.samples.iter().any(|sample| sample.version > version);
         let clear_pushed_width = !stale_version && width.complete;
         let on_file = file.report.loads.len();
@@ -1813,12 +1877,12 @@ impl<G: Generation> WorkerMonitor<G> {
                     let polled_row = &load.loads[i];
                     row.clone_from(polled_row);
                     let at = *row.sampled_at.get_or_insert(received);
-                    let (pushed_width, set) = if clear_pushed_width {
-                        (0, 0)
+                    let pushed_width = if clear_pushed_width {
+                        0
                     } else {
-                        (sample.pushed_width, sample.set)
+                        sample.pushed_width
                     };
-                    *sample = RankSample::polled(at, version, pushed_width, set);
+                    *sample = RankSample::polled(at, version, pushed_width, sample.set);
                     return true;
                 }
                 // An omitted pre-poll row stays out of overload verdicts until
@@ -1849,6 +1913,12 @@ impl<G: Generation> WorkerMonitor<G> {
         // the poll. A same-rank replacement leaves the ID set intact.
         let same_members = load.loads.len() == listed;
         let verified = !stale_version && same_members && width.verified;
+        let zmq_confirmed = verified
+            && !width.complete
+            && *file.pusher.connection_mode() == ConnectionMode::Zmq
+            && file.pusher.dp_rank().is_none()
+            && width.polled >= file.advertised_pushed_dp_ranks()
+            && file.confirms_pushed_set(&width);
         // A narrow zero-capacity answer cannot retire ranks. Keep the
         // identities as well as the width of every row that survives.
         let remapped = verified
@@ -1860,10 +1930,10 @@ impl<G: Generation> WorkerMonitor<G> {
                     .expected
                     .max(file.advertised_pushed_dp_ranks())
             && (width.polled >= on_file || file.confirms_pushed_set(&width));
-        if remapped {
-            // An attested remap at the same or greater width can retire old
-            // IDs before KV profiling. Otherwise the next push republishes
-            // ranks from the previous frontend alongside the new ones.
+        if remapped || zmq_confirmed {
+            // An attested remap at the same or greater width, or a verified
+            // ZMQ poll matching the complete pushed set, retires old IDs
+            // without waiting for KV capacity profiling.
             file.retain_rows(|row, _| width.ranks & rank_bit(row.dp_rank) != 0);
         }
         let retained = file.report.loads.len();
@@ -1874,10 +1944,10 @@ impl<G: Generation> WorkerMonitor<G> {
             } else {
                 rank_mask(load)
             };
-            let reset_width = !stale_version && (width.complete || departed);
+            let reset_width = !stale_version && (width.complete || departed || zmq_confirmed);
             file.coverage.observe(&width, ranks, reset_width, remapped);
         }
-        if clear_pushed_width || remapped {
+        if clear_pushed_width || remapped || zmq_confirmed {
             file.grew_across_sets = false;
         }
         let pushed_floor = file.pushed_dp_ranks(retained);
