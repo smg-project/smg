@@ -298,19 +298,15 @@ impl ByteLevelTableBuilder {
         }
     }
 
-    /// Records a non-settled or invalid byte piece on the cold path, routing
-    /// packed non-special incomplete UTF-8 prefixes shorter than
-    /// [`REREAD_PREFIX`] into `incomplete_bytes` so [`Self::finish`] places
-    /// them below `incomplete_end` without changing any flag value `0..=8`.
+    /// Records a non-settled or invalid byte piece on the cold path. When
+    /// `is_incomplete` is true (derived in [`Self::push`] from the first
+    /// `std::str::from_utf8` scan: non-special, `error_len().is_none()`, and
+    /// `valid_up_to() < REREAD_PREFIX`), routes packed pieces into
+    /// `incomplete_bytes` so [`Self::finish`] prepends them below
+    /// `incomplete_end` without changing any flag value `0..=8`.
     #[cold]
     #[inline(never)]
-    fn push_bytes(&mut self, bytes: &[u8], special: bool) {
-        let is_incomplete = !special
-            && bytes.last().is_some_and(|&b| b >= 0x80)
-            && matches!(
-                std::str::from_utf8(bytes),
-                Err(e) if e.error_len().is_none() && e.valid_up_to() < REREAD_PREFIX
-            );
+    fn push_bytes(&mut self, bytes: &[u8], special: bool, is_incomplete: bool) {
         if is_incomplete {
             let start = self.incomplete_bytes.len();
             let end = start + bytes.len();
@@ -371,12 +367,17 @@ impl ByteLevelTableBuilder {
     /// `skip_special_tokens` strips. A token that is whole on its own goes to
     /// the text store, classified here once rather than on every step.
     pub(crate) fn push(&mut self, bytes: &[u8], special: bool) {
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            self.push_bytes(bytes, special);
-            return;
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(e) => {
+                let is_incomplete =
+                    !special && e.error_len().is_none() && e.valid_up_to() < REREAD_PREFIX;
+                self.push_bytes(bytes, special, is_incomplete);
+                return;
+            }
         };
         if !settled(text) {
-            self.push_bytes(bytes, special);
+            self.push_bytes(bytes, special, false);
             return;
         }
         let start = self.text.len();
