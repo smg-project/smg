@@ -2337,20 +2337,20 @@ impl WorkerLoadResponse {
         {
             return None;
         }
-        let sorted_unique = self.loads.windows(2).all(|w| w[0].dp_rank < w[1].dp_rank);
-        if !sorted_unique {
-            if self.loads.len() <= 16 {
-                let has_dup = self.loads.iter().enumerate().any(|(i, load)| {
-                    self.loads[..i]
-                        .iter()
-                        .any(|earlier| earlier.dp_rank == load.dp_rank)
-                });
-                if has_dup {
-                    return None;
-                }
-            } else {
-                let mut seen = HashSet::with_capacity(self.loads.len());
-                if !self.loads.iter().all(|load| seen.insert(load.dp_rank)) {
+        if !self.loads.windows(2).all(|w| w[0].dp_rank < w[1].dp_rank) {
+            // The monitor keeps ranks 0 to 63 in their order of arrival, and
+            // a routing decision asks this of every candidate: a bit a rank
+            // checks them with no allocation. A sparse id past the mask
+            // goes to a set, which allocates only once it holds one.
+            let mut seen = 0u64;
+            let mut higher = HashSet::new();
+            for load in &self.loads {
+                if let Some(bit) = 1u64.checked_shl(load.dp_rank as u32) {
+                    if seen & bit != 0 {
+                        return None;
+                    }
+                    seen |= bit;
+                } else if !higher.insert(load.dp_rank) {
                     return None;
                 }
             }
@@ -2373,6 +2373,23 @@ impl WorkerLoadResponse {
     pub fn total_active_kv_tokens(&self) -> Option<u64> {
         self.verified_dp_rank_count()?;
         self.sum_active_kv_tokens()
+    }
+
+    /// Non-evictable KV tokens held on the ranks that have a request
+    /// running, summed across DP ranks; `None` whenever
+    /// [`Self::total_active_kv_tokens`] is. A rank with nothing running adds
+    /// none: an engine that has drained can keep its last usage ratio until
+    /// its next batch, and that ratio prices no running work.
+    pub fn running_active_kv_tokens(&self) -> Option<u64> {
+        self.verified_dp_rank_count()?;
+        self.loads.iter().try_fold(0u64, |sum, rank| {
+            let tokens = rank.active_kv_tokens()?;
+            Some(if rank.num_running_reqs > 0 {
+                sum.saturating_add(tokens)
+            } else {
+                sum
+            })
+        })
     }
 
     /// Whether this response carries real absolute per-rank token counts
@@ -3554,6 +3571,48 @@ mod active_kv_and_rank_coverage_tests {
                 .verified_dp_rank_count(),
             None
         );
+    }
+
+    /// Rank order does not change coverage, on either side of the mask's
+    /// 64 ranks.
+    #[test]
+    fn reversed_rank_ids_are_covered_and_a_duplicate_is_not() {
+        let mut report = WorkerLoadResponse {
+            dp_rank_count: 64,
+            loads: (0..64)
+                .rev()
+                .map(|id| rank(id, 100, 20, 0.2, None))
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(report.total_active_kv_tokens(), Some(1_280));
+        report.loads[63].dp_rank = 63;
+        assert_eq!(report.verified_dp_rank_count(), None);
+        report.loads[63].dp_rank = 127;
+        assert_eq!(report.verified_dp_rank_count(), Some(64));
+        report.loads[0].dp_rank = 127;
+        assert_eq!(report.verified_dp_rank_count(), None);
+    }
+
+    /// Only the ranks with a request running hold running work; an idle
+    /// rank still has to be countable for the report to count.
+    #[test]
+    fn running_active_kv_tokens_count_the_ranks_with_a_request_running() {
+        let mut busy = rank(0, 100_000, 0, 0.0, Some(0.6));
+        busy.num_running_reqs = 3;
+        let drained = rank(1, 100_000, 0, 0.7, None);
+        let mut report = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![busy, drained],
+            ..Default::default()
+        };
+        assert_eq!(report.total_active_kv_tokens(), Some(130_000));
+        assert_eq!(report.running_active_kv_tokens(), Some(60_000));
+        report.loads[1].max_total_num_tokens = 0;
+        assert_eq!(report.running_active_kv_tokens(), None, "ratio-only rank");
+        report.loads[1].max_total_num_tokens = 100_000;
+        report.dp_rank_count_unverified = true;
+        assert_eq!(report.running_active_kv_tokens(), None, "unverified width");
     }
 }
 

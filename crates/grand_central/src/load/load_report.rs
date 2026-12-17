@@ -26,6 +26,9 @@ use crate::{
 /// Their sum over the ranks is exact in any order of the ranks, in a count
 /// wider than a rank's: the row's field reads a sum past it as the most it
 /// states and one under zero as none, and nothing wraps.
+/// A decode or single worker's row counts the KV tokens its running
+/// requests hold where the report verifies its rank width and states every
+/// rank's capacity (`WorkerLoadResponse::running_active_kv_tokens`).
 /// `source` says where the report came from. Age runs from the oldest rank
 /// to `now`. An unstamped rank or an empty report uses `sampled_at`.
 pub fn load_row(
@@ -117,6 +120,16 @@ pub(crate) fn sampled_row(
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
     }
+    let active_kv_tokens = match role {
+        Role::Decode | Role::Single => report.running_active_kv_tokens().or_else(|| {
+            // A pressure that is not a number makes the gateway's own scorer
+            // read the report as none, so it holds no peer back from the
+            // floor there. Here it counts no token, as its pressure reads
+            // none.
+            report.effective_kv_pressure().is_nan().then_some(0)
+        }),
+        Role::Prefill | Role::Encode => None,
+    };
     let ranks = counted.max(1) as f64;
     let row = LoadRow {
         running: narrow(running),
@@ -135,6 +148,8 @@ pub(crate) fn sampled_row(
         resident_tokens: resident.map_or(0, narrow),
         // Counted when the report is complete and every rank it lists sends it.
         resident_counted: resident.is_some(),
+        active_kv_tokens: active_kv_tokens.map_or(0, narrow),
+        active_kv_counted: active_kv_tokens.is_some(),
         report_age_ms: 0,
         source,
         max_running: narrow(max_running),

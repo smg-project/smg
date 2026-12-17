@@ -32,6 +32,8 @@ fn candidate_row() -> Candidate {
             resident_tokens: 14,
             resident_counted: true,
             queue_complete: true,
+            active_kv_tokens: 17,
+            active_kv_counted: true,
             report_age_ms: 15,
             source: SignalSource::Relay,
             max_running: 16,

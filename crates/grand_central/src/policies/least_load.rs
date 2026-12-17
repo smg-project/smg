@@ -42,7 +42,9 @@ pub(crate) fn profile() -> ProfileSpec {
 
 /// The expected wait: token-work over drain rate plus a convex KV-pressure
 /// barrier, the since-report dispatch credit water-filling arrivals between
-/// reports. The host's in-flight count floors the report.
+/// reports. The host's in-flight count floors the report. On a decode or
+/// single row the KV its running requests hold floors their work, where
+/// every such row that reports counts it.
 #[derive(Debug)]
 pub struct LeastLoad {
     pub kv_pressure_weight: f32,
@@ -167,17 +169,50 @@ impl LeastLoad {
     }
 
     /// The token-work a reporting candidate owes once its credit work is
-    /// known: what waits, what runs and the credit work.
+    /// known: what waits, what runs and the credit work. What runs is the
+    /// running requests at the mean prefill, and with `kv_floor` no less
+    /// than the KV they hold: a few long requests owe more than as many
+    /// short ones.
     #[inline(always)]
-    fn owed_work(&self, r: &LoadRow, credit_work: f32) -> f32 {
+    fn owed_work(&self, r: &LoadRow, credit_work: f32, kv_floor: bool) -> f32 {
         let mean = self.mean_prefill_tokens as f32;
         let queued = if r.waiting_uncached_tokens > 0 {
             r.waiting_uncached_tokens as f32
         } else {
             r.queued as f32 * mean
         };
-        let running = r.running as f32 * mean;
+        let mut running = r.running as f32 * mean;
+        if kv_floor {
+            running = running.max(r.active_kv_tokens as f32);
+        }
         queued + running + credit_work
+    }
+
+    /// Whether a row's report lets the KV floor in: a row of a role that
+    /// drains at the default rate counts the KV its running requests hold,
+    /// and a row of any other role has no floor to hold back.
+    #[inline(always)]
+    fn kv_counted(c: &Candidate, r: &LoadRow) -> bool {
+        !Self::uses_default_rate(c.role) || r.active_kv_counted
+    }
+
+    /// Whether the KV the running requests hold floors their work in this
+    /// decision: every kept decode or single row that holds a report counts
+    /// it. One that does not (a ratio-only report, an unverified rank
+    /// width) keeps every row on the request-count estimate, or a row priced
+    /// by its count alone would read lighter than one whose engine reports
+    /// more. Asked once a decision, at its first counted row: a pool whose
+    /// reports count none never asks.
+    #[inline(never)]
+    fn kv_floors(
+        candidates: &[Candidate],
+        kept: &[u32],
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    ) -> bool {
+        kept.iter().all(|&i| {
+            let c = &candidates[i as usize];
+            load(c).is_none_or(|r| Self::kv_counted(c, r))
+        })
     }
 
     /// The expected wait of a reporting candidate that owes `owed`
@@ -307,7 +342,9 @@ impl LeastLoad {
     }
 
     /// The token-work a reporting row owes: its report's queued and running
-    /// work plus the credit of the sends since that report.
+    /// work plus the credit of the sends since that report, its running work
+    /// floored at the KV it holds where `kv_floor` says the decision lets it
+    /// ([`Self::kv_floors`]).
     #[inline(always)]
     fn owed_of(
         &self,
@@ -315,16 +352,20 @@ impl LeastLoad {
         c: &Candidate,
         r: &LoadRow,
         sends: &impl ReportedSends,
+        kv_floor: bool,
     ) -> f32 {
         let sent = sends.reported(c);
         let tokens =
             sent.tokens + u64::from(sent.unsized_requests) * u64::from(self.mean_prefill_tokens);
         let work = self.credit_work(r, facts.in_flight(c), tokens, u64::from(sent.requests));
-        self.owed_work(r, work)
+        let kv_floor = kv_floor && Self::uses_default_rate(c.role) && r.active_kv_counted;
+        self.owed_work(r, work, kv_floor)
     }
 
-    /// Costs each reporting row: a decode row at `default_throughput`, any
-    /// other at the rate it states; one stating none waits for the kept rows'
+    /// Costs each reporting row: a decode or single row at
+    /// `default_throughput`, its running work floored at the KV it holds
+    /// where every such kept row counts it ([`Self::kv_floors`]), any other
+    /// at the rate it states; one stating none waits for the kept rows'
     /// mean rate, its slot holding its owed work ([`Self::owed_work`]) and its
     /// place listed. Marks each row without a report; writes what it met into
     /// `walked`. `SUMS`: the rows are the kept rows; the walk sums their rates.
@@ -340,16 +381,22 @@ impl LeastLoad {
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         rows: &[u32],
+        kept: &[u32],
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
         sends: &impl ReportedSends,
         walked: &mut Walked,
     ) {
+        let mut kv_floors = None;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match load(c) {
                 Some(report) => {
-                    let owed = self.owed_of(facts, c, report, sends);
+                    let kv_floor = Self::uses_default_rate(c.role)
+                        && report.active_kv_counted
+                        && *kv_floors
+                            .get_or_insert_with(|| Self::kv_floors(candidates, kept, load));
+                    let owed = self.owed_of(facts, c, report, sends, kv_floor);
                     // Decode and aggregated (`Single`) `gen_throughput` grows with
                     // the batch (and dips during prefill stalls on aggregated
                     // servers), so draining at it cancels `running` and routes
@@ -417,6 +464,9 @@ impl LeastLoad {
         (o0, o1): (&mut f32, &mut f32),
     ) -> TieBand {
         let (s0, s1) = (Self::stated_rate(c0, r0), Self::stated_rate(c1, r1));
+        // The two rows are every kept row: the floor holds where both let
+        // it in ([`Self::kv_floors`]).
+        let kv_floor = Self::kv_counted(c0, r0) && Self::kv_counted(c1, r1);
         let drain = |c: &Candidate, stated: u32, peer: u32| {
             if Self::uses_default_rate(c.role) {
                 self.default_throughput
@@ -429,8 +479,16 @@ impl LeastLoad {
             }
         };
         Self::normalize_pair(
-            self.wait_of(r0, self.owed_of(facts, c0, r0, sends), drain(c0, s0, s1)),
-            self.wait_of(r1, self.owed_of(facts, c1, r1, sends), drain(c1, s1, s0)),
+            self.wait_of(
+                r0,
+                self.owed_of(facts, c0, r0, sends, kv_floor),
+                drain(c0, s0, s1),
+            ),
+            self.wait_of(
+                r1,
+                self.owed_of(facts, c1, r1, sends, kv_floor),
+                drain(c1, s1, s0),
+            ),
             o0,
             o1,
         )
@@ -458,11 +516,29 @@ impl LeastLoad {
         if self.sent.limited() {
             let pass = self.sent.pass(facts);
             let sends = pass.rows();
-            self.walk::<WHOLE>(facts, candidates, rows, out, load, &sends, &mut walked);
+            self.walk::<WHOLE>(
+                facts,
+                candidates,
+                rows,
+                kept,
+                out,
+                load,
+                &sends,
+                &mut walked,
+            );
         } else {
             let pass = self.sent.reads_unlimited();
             let sends = pass.rows();
-            self.walk::<WHOLE>(facts, candidates, rows, out, load, &sends, &mut walked);
+            self.walk::<WHOLE>(
+                facts,
+                candidates,
+                rows,
+                kept,
+                out,
+                load,
+                &sends,
+                &mut walked,
+            );
         }
         // The mean rate a row drains at that states none or holds no
         // report: the walk's own sum over the kept rows, in their order, or
@@ -577,7 +653,9 @@ impl Scorer for LeastLoad {
     }
 
     /// Yes: a row with no report costs the least cost among the rows that
-    /// report, and a report with no rate drains at their mean rate.
+    /// report, a report with no rate drains at their mean rate, and the KV a
+    /// row's running requests hold floors their work only where every row
+    /// counts it.
     fn orders_by_its_rows(&self) -> bool {
         true
     }
@@ -659,9 +737,11 @@ impl ReadsLoad for LeastLoad {
 
     /// As [`Self::score`], for the rows asked. If a row asked holds no report,
     /// answers [`ScoreFront::Whole`] before costing any: its cost needs every
-    /// kept row. A report without a rate drains at the kept rows' mean rate, so
-    /// a row asked costs what it costs among every kept row. Costs spread over
-    /// the front's own span, so it can tell apart rows the whole pass cannot.
+    /// kept row. A report without a rate drains at the kept rows' mean rate,
+    /// and a decode or single row's running work is floored at the KV it
+    /// holds only where every kept row counts it, so a row asked costs what
+    /// it costs among every kept row. Costs spread over the front's own
+    /// span, so it can tell apart rows the whole pass cannot.
     fn score_front_with(
         &self,
         facts: &RequestFacts<'_>,
