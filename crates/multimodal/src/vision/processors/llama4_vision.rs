@@ -32,7 +32,7 @@ use ndarray::Array4;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::{Bf16Steps, PatchGrid, StepsPatchWriter, StepsWriter},
+    pixel_convert::{Bf16Steps, PatchGrid, StepsF32PatchWriter, StepsPatchWriter, StepsWriter},
     vision::{
         execution,
         preprocessor_config::PreProcessorConfig,
@@ -428,6 +428,43 @@ impl Llama4VisionProcessor {
         }
     }
 
+    /// Resizes `image` and gathers its tiles and optional global view directly
+    /// into `wire` as `float32` planes without splitting through a tile buffer.
+    #[inline(never)]
+    fn write_image_f32_patches(
+        &self,
+        image: &DynamicImage,
+        plan: &Plan,
+        writer: StepsF32PatchWriter<'_>,
+        block_bytes: usize,
+        wire: &mut [u8],
+    ) {
+        let tile = self.tile_size as usize;
+        let (width, height) = plan.resized;
+        let size = (width as usize, height as usize);
+        let (resized, view) = self.resized_views(image, plan);
+        let main_bytes = plan.grid.0 * plan.grid.1 * 3 * block_bytes;
+        let (main_dst, global_dst) = wire.split_at_mut(main_bytes);
+        let main_layout = PatchGrid {
+            image: size,
+            grid: (plan.grid.1, plan.grid.0),
+            patch: tile,
+        };
+        writer.write_patches(main_dst, &resized, &main_layout);
+        if let Cow::Owned(resized) = resized {
+            buffer_pool::recycle(resized);
+        }
+        if let Some(view) = view {
+            let global_layout = PatchGrid {
+                image: (tile, tile),
+                grid: (1, 1),
+                patch: tile,
+            };
+            writer.write_patches(global_dst, &view, &global_layout);
+            buffer_pool::recycle(view);
+        }
+    }
+
     /// The batch's outputs around its tiles, the same for both forms of the
     /// encoder input.
     fn outputs(
@@ -677,6 +714,18 @@ impl VisionPreProcessor for Llama4VisionProcessor {
             for (image, plan) in images.iter().zip(&plans) {
                 let image_bytes = plan.tiles() * 3 * block_bytes;
                 self.write_image_patches(
+                    image,
+                    plan,
+                    patch_writer,
+                    block_bytes,
+                    &mut wire[written..written + image_bytes],
+                );
+                written += image_bytes;
+            }
+        } else if let Some(patch_writer) = writer.f32_patch_writer() {
+            for (image, plan) in images.iter().zip(&plans) {
+                let image_bytes = plan.tiles() * 3 * block_bytes;
+                self.write_image_f32_patches(
                     image,
                     plan,
                     patch_writer,
@@ -1699,4 +1748,5 @@ mod tests {
         assert_eq_two_pass(&[&good, &empty_h, &good], "empty_middle");
         assert_eq_two_pass(&[&good, &empty_w], "empty_last");
     }
+
 }

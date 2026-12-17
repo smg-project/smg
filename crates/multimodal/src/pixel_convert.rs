@@ -842,6 +842,58 @@ impl StepsWriter {
         }
         None
     }
+
+    /// The direct stepped `float32` patch writer where this writer carries a
+    /// reproducing x86-64 AVX2 `float32` formula, or `None` otherwise.
+    #[inline]
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        expect(
+            clippy::unused_self,
+            reason = "only the x86-64 formula arm reads the writer"
+        )
+    )]
+    pub(crate) fn f32_patch_writer(&self) -> Option<StepsF32PatchWriter<'_>> {
+        #[cfg(target_arch = "x86_64")]
+        if let Self::Formula(formula) = self {
+            if formula.single {
+                return Some(StepsF32PatchWriter { formula });
+            }
+        }
+        None
+    }
+}
+
+/// An infallible stepped `float32` patch writer returned by
+/// [`StepsWriter::f32_patch_writer`] when a reproducing x86-64 AVX2 formula holds.
+#[derive(Clone, Copy)]
+pub(crate) struct StepsF32PatchWriter<'a> {
+    #[cfg(target_arch = "x86_64")]
+    formula: &'a StepsFormula,
+    #[cfg(not(target_arch = "x86_64"))]
+    _never: std::convert::Infallible,
+    #[cfg(not(target_arch = "x86_64"))]
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl StepsF32PatchWriter<'_> {
+    /// Gathers interleaved RGB pixels directly into `[grid, 3, patch, patch]`
+    /// `float32` planes without an intermediate split buffer, filling margins
+    /// beyond `layout.image` with each channel's zero-byte word.
+    pub(crate) fn write_patches(self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) {
+        debug_assert_eq!(Some(rgb.len()), layout.image_bytes());
+        debug_assert_eq!(
+            Some(dst.len()),
+            layout.cells().and_then(|cells| cells.checked_mul(4))
+        );
+        #[cfg(target_arch = "x86_64")]
+        self.formula.write_f32_patches(dst, rgb, layout);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (dst, rgb, layout);
+            match self._never {}
+        }
+    }
 }
 
 /// An infallible stepped `bfloat16` patch writer returned by
@@ -971,6 +1023,13 @@ impl StepsFormula {
     fn write_patches(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) {
         debug_assert!(!self.single);
         avx2::write_bf16_steps_patches(dst, rgb, layout, self.pad, self.factor, self.mean);
+    }
+
+    /// Writes `layout`'s patches over interleaved `rgb` into `dst` as `float32`
+    /// words through the stepped formula, filling margins with `self.pad`.
+    fn write_f32_patches(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) {
+        debug_assert!(self.single);
+        avx2::write_f32_steps_patches(dst, rgb, layout, self.pad, self.factor, self.mean);
     }
 }
 
@@ -2477,6 +2536,221 @@ mod avx2 {
                 let (f, m) = (factor[ch], mean[ch]);
                 for (out, px) in cells.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
                     *out = ((steps_bits_scalar(px[ch], f, m) >> 16) as u16).to_le_bytes();
+                }
+            }
+        });
+    }
+
+    /// Walks `layout`'s `float32` patch rows, filling uncovered margins with
+    /// each channel's widened `pad` word and passing covered rows to `run`.
+    #[inline]
+    fn walk_f32_patch_rows(
+        layout: &PatchGrid,
+        dst: &mut [u8],
+        rgb: &[u8],
+        pad: [[u8; 2]; 3],
+        mut run: impl FnMut([&mut [u8]; 3], &[u8]),
+    ) {
+        let (image_w, image_h) = layout.image;
+        let (grid_w, grid_h) = layout.grid;
+        let patch = layout.patch;
+        assert!(
+            Some(rgb.len()) == layout.image_bytes()
+                && Some(dst.len()) == layout.cells().and_then(|cells| cells.checked_mul(4)),
+            "a float32 patch grid over slices of other lengths than its layout's"
+        );
+        if dst.is_empty() {
+            return;
+        }
+        let pad_f32 = pad.map(|w| [0, 0, w[0], w[1]]);
+        let stride = image_w.saturating_mul(3).max(1);
+        let row_bytes = patch * 4;
+        let block_bytes = patch * row_bytes;
+        let mut patches = dst.chunks_exact_mut(3 * block_bytes);
+        for top in (0..grid_h).map(|row| row * patch) {
+            for left in (0..grid_w).map(|column| column * patch) {
+                let Some(cells) = patches.next() else {
+                    return;
+                };
+                let inside = image_w.saturating_sub(left).min(patch);
+                let rows_inside = if inside > 0 {
+                    image_h.saturating_sub(top).min(patch)
+                } else {
+                    0
+                };
+                let pixels = if rows_inside > 0 {
+                    &rgb[(top * image_w + left) * 3..]
+                } else {
+                    &[]
+                };
+                let (red, rest) = cells.split_at_mut(block_bytes);
+                let (green, blue) = rest.split_at_mut(block_bytes);
+                let mut planes = [red, green, blue];
+                for (plane, pword) in planes.iter_mut().zip(&pad_f32) {
+                    let (kept, beyond) =
+                        std::mem::take(plane).split_at_mut(rows_inside * row_bytes);
+                    beyond.as_chunks_mut::<4>().0.fill(*pword);
+                    *plane = kept;
+                }
+                let [red, green, blue] = planes;
+                let rows = red
+                    .chunks_exact_mut(row_bytes)
+                    .zip(green.chunks_exact_mut(row_bytes))
+                    .zip(blue.chunks_exact_mut(row_bytes));
+                for (((red, green), blue), line) in rows.zip(pixels.chunks(stride)) {
+                    let mut row_planes = [red, green, blue];
+                    if inside < patch {
+                        for (plane, pword) in row_planes.iter_mut().zip(&pad_f32) {
+                            let (kept, beyond) = std::mem::take(plane).split_at_mut(inside * 4);
+                            beyond.as_chunks_mut::<4>().0.fill(*pword);
+                            *plane = kept;
+                        }
+                    }
+                    run(row_planes, line);
+                }
+            }
+        }
+    }
+
+    /// Writes `layout`'s patches over interleaved `rgb` into `dst` as stepped
+    /// `float32` words.
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_f32_steps_patches(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        factor: [f32; 3],
+        mean: [f32; 3],
+    ) {
+        kernel_or_plain!(
+            write_f32_steps_patches_avx2(dst, rgb, layout, pad, factor, mean),
+            write_f32_steps_patches_scalar(dst, rgb, layout, pad, factor, mean)
+        );
+    }
+
+    /// Direct 256-bit byte-gather masks for `lo_in = [bytes 0..16, bytes 12..28]`
+    /// and `hi_in = [bytes 24..40, bytes 32..48]`: `GATHER_F32[channel][0=lo,1=hi]`.
+    const GATHER_F32: [[[u8; 32]; 2]; 3] = {
+        let mut masks = [[[0x80; 32]; 2]; 3];
+        let mut ch = 0;
+        while ch < 3 {
+            let mut lane = 0;
+            while lane < 4 {
+                let b = (3 * lane + ch) as u8;
+                masks[ch][0][4 * lane] = b;
+                masks[ch][0][16 + 4 * lane] = b;
+                masks[ch][1][4 * lane] = b;
+                masks[ch][1][16 + 4 * lane] = 4 + b;
+                lane += 1;
+            }
+            ch += 1;
+        }
+        masks
+    };
+
+    /// Converts 16 interleaved RGB pixels (`lo_in`, `hi_in`) for channel `$ch`
+    /// into 16 contiguous stepped `float32` words.
+    macro_rules! steps_f32_ch {
+        ($ch:expr, $lo:expr, $hi:expr, $f:expr, $m:expr, $bias:expr, $word:expr) => {{
+            let low = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(
+                $lo,
+                bytemuck::must_cast(GATHER_F32[$ch][0]),
+            ));
+            let high = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(
+                $hi,
+                bytemuck::must_cast(GATHER_F32[$ch][1]),
+            ));
+            bytemuck::must_cast::<[__m256i; 2], [u8; 64]>([
+                _mm256_and_si256(steps_bits(low, $f, $m, $bias, $word), $word),
+                _mm256_and_si256(steps_bits(high, $f, $m, $bias, $word), $word),
+            ])
+        }};
+    }
+
+    #[inline]
+    fn store_head_64(dst: &mut [u8], words: &[u8; 64]) {
+        if let Some((first, tail)) = dst.split_first_chunk_mut::<32>() {
+            *first = *words.first_chunk::<32>().unwrap_or(&[0; 32]);
+            copy_head(tail, &words[32..]);
+        } else {
+            copy_head(dst, &words[..32]);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load_f32_windows(window: &[u8; 48]) -> (__m256i, __m256i) {
+        let q0: __m128i =
+            bytemuck::must_cast(*window[0..16].first_chunk::<16>().unwrap_or(&[0; 16]));
+        let q1: __m128i =
+            bytemuck::must_cast(*window[12..28].first_chunk::<16>().unwrap_or(&[0; 16]));
+        let q2: __m128i =
+            bytemuck::must_cast(*window[24..40].first_chunk::<16>().unwrap_or(&[0; 16]));
+        let q3: __m128i =
+            bytemuck::must_cast(*window[32..48].first_chunk::<16>().unwrap_or(&[0; 16]));
+        (_mm256_set_m128i(q1, q0), _mm256_set_m128i(q3, q2))
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn write_f32_steps_patches_avx2(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        factor: [f32; 3],
+        mean: [f32; 3],
+    ) {
+        let factor_v = factor.map(|v| _mm256_set1_ps(v));
+        let mean_v = mean.map(|v| _mm256_set1_ps(v));
+        let bias = _mm256_set1_epi32(0x8000);
+        let word = _mm256_set1_epi32(-0x1_0000);
+        walk_f32_patch_rows(layout, dst, rgb, pad, |[red, green, blue], pixels| {
+            let (red_steps, red_tail) = red.as_chunks_mut::<64>();
+            let (green_steps, green_tail) = green.as_chunks_mut::<64>();
+            let (blue_steps, blue_tail) = blue.as_chunks_mut::<64>();
+            let mut rest = pixels;
+            for ((r, g), b) in red_steps.iter_mut().zip(green_steps).zip(blue_steps) {
+                let Some((window, after)) = rest.split_first_chunk::<48>() else {
+                    return;
+                };
+                let (lo_in, hi_in) = load_f32_windows(window);
+                *r = steps_f32_ch!(0, lo_in, hi_in, factor_v[0], mean_v[0], bias, word);
+                *g = steps_f32_ch!(1, lo_in, hi_in, factor_v[1], mean_v[1], bias, word);
+                *b = steps_f32_ch!(2, lo_in, hi_in, factor_v[2], mean_v[2], bias, word);
+                rest = after;
+            }
+            if red_tail.is_empty() {
+                return;
+            }
+            let window = match rest.first_chunk::<48>() {
+                Some(window) => *window,
+                None => load_head::<48>(rest),
+            };
+            let (lo_in, hi_in) = load_f32_windows(&window);
+            let r = steps_f32_ch!(0, lo_in, hi_in, factor_v[0], mean_v[0], bias, word);
+            let g = steps_f32_ch!(1, lo_in, hi_in, factor_v[1], mean_v[1], bias, word);
+            let b = steps_f32_ch!(2, lo_in, hi_in, factor_v[2], mean_v[2], bias, word);
+            store_head_64(red_tail, &r);
+            store_head_64(green_tail, &g);
+            store_head_64(blue_tail, &b);
+        });
+    }
+
+    pub(super) fn write_f32_steps_patches_scalar(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        factor: [f32; 3],
+        mean: [f32; 3],
+    ) {
+        walk_f32_patch_rows(layout, dst, rgb, pad, |cells, pixels| {
+            let pixels = pixels.as_chunks::<3>().0;
+            for (ch, cells) in cells.into_iter().enumerate() {
+                let (f, m) = (factor[ch], mean[ch]);
+                for (out, px) in cells.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+                    *out = (steps_bits_scalar(px[ch], f, m) & 0xffff_0000).to_le_bytes();
                 }
             }
         });
@@ -4388,4 +4662,5 @@ mod tests {
             assert_eq!(t1, want_t);
         }
     }
+
 }
