@@ -59,7 +59,7 @@ use crate::{
     },
     registry::{Generation, WorkerRegistry},
     value_bounds::MAX_RANKS,
-    worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus},
+    worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus},
 };
 
 /// Subscription handle to the published load snapshots. `borrow().clone()`
@@ -595,6 +595,7 @@ fn idle_load(worker: &dyn Worker) -> WorkerLoadResponse {
     WorkerLoadResponse {
         dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
         dp_rank_count_unverified: true,
+        source: LoadReportSource::None,
         loads,
         ..Default::default()
     }

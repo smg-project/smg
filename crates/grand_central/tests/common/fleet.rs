@@ -31,7 +31,7 @@ use openai_protocol::worker::RuntimeType;
 use parking_lot::Mutex;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
-    engine::{fingerprint, LoadRow, Role, SignalSource, WireModes, WorkerId},
+    engine::{fingerprint, LoadRow, Role, WireModes, WorkerId},
     load::load_row,
     service::{
         client::Client,
@@ -1190,7 +1190,13 @@ impl Harness {
                     format!("the store holds a row no registration made: {:?}", row.id)
                 })?;
                 let load = reports.report(&row.facts.key).map(|(report, sampled)| {
-                    load_row(report, row.facts.role, sampled, sampled, SignalSource::Poll)
+                    load_row(
+                        report,
+                        row.facts.role,
+                        sampled,
+                        sampled,
+                        report.source.into(),
+                    )
                 });
                 Ok(Seen {
                     engine,

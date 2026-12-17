@@ -677,3 +677,63 @@ fn mixed_and_negative_rank_windows_state_no_window() {
     let row = load_row(&all_zero, Role::Single, now, now, SignalSource::Events);
     assert_eq!(row.max_running, 0);
 }
+
+#[test]
+fn a_queue_baseline_requires_a_complete_rank_listing() {
+    let now = Instant::now();
+    for (ids, accepted) in [
+        ([3, 1], true),
+        ([1, 1], false),
+        ([65, 66], true),
+        ([66, 65], false),
+        ([-1, 1], false),
+    ] {
+        let report = report(
+            ids.into_iter()
+                .map(|dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let row = load_row(&report, Role::Single, now, now, SignalSource::Poll);
+        assert_eq!(
+            row.complete_queue_tokens(),
+            accepted.then_some(0),
+            "{ids:?}"
+        );
+    }
+}
+
+#[test]
+fn a_partially_measured_queue_is_not_a_baseline() {
+    let now = Instant::now();
+    let mut report = report(vec![
+        SchedulerLoadSnapshot {
+            num_waiting_reqs: 1,
+            num_waiting_uncached_tokens: 16,
+            ..Default::default()
+        },
+        SchedulerLoadSnapshot {
+            dp_rank: 1,
+            num_waiting_reqs: 1,
+            ..Default::default()
+        },
+    ]);
+    let queue = |report: &WorkerLoadResponse| {
+        load_row(report, Role::Single, now, now, SignalSource::Poll).complete_queue_tokens()
+    };
+    assert_eq!(queue(&report), None);
+    report.loads[1].num_waiting_reqs = 0;
+    assert_eq!(queue(&report), Some(16));
+    report.dp_rank_count_unverified = true;
+    assert_eq!(queue(&report), None);
+    report.dp_rank_count_unverified = false;
+    report.loads[1].worker = Some("another-upstream-worker".to_owned());
+    assert_eq!(queue(&report), None);
+    report.loads[1].worker = None;
+    report.loads[1].num_waiting_uncached_tokens = 4096;
+    assert_eq!(queue(&report), None, "tokens without a queued request");
+    report.loads[1].num_waiting_uncached_tokens = -1;
+    assert_eq!(queue(&report), None);
+}

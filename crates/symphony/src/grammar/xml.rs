@@ -6,38 +6,31 @@
 //! `<invoke name="NAME">`, its arguments, the separator, `</invoke>` and a newline. Each argument
 //! is an element, the separator and `<key>`, its value, the separator and `</key>`, one per
 //! property in the schema's order, present when the schema requires the property and otherwise
-//! optional. `<tool_call>` triggers the tag, as the terminal that opens the block is the trigger
-//! under every syntax, and the separator the template writes before it is admitted, optional,
-//! right before the trigger: a forced call's tag is written at once, so the separator the model
-//! writes first has to be the tag's own, while the block without it, which the grammar forced
-//! until now and which the table reads as well since it drops the separator wherever it stands,
-//! stays valid. What precedes that (the model's thought, or the bare close of an empty one, when
-//! the prompt leaves the thought to the model; the free text that closes a thought the prompt
-//! left open) is the table's ([`Format::grammar`](crate::Format::grammar)), the same under every
-//! syntax.
+//! optional. `<tool_call>` triggers the tag, as the terminal that opens the block does under every
+//! syntax, and the separator before it is admitted, optional, right before the trigger: a forced
+//! call's tag is written at once, so the separator the model writes first has to be the tag's own.
+//! The block without it stays valid, since the table drops the separator wherever it stands. What
+//! precedes the block (the model's thought, the bare close of an empty one, the free text that
+//! closes a thought the prompt left open) is the table's
+//! ([`Format::grammar`](crate::Format::grammar)), the same under every syntax.
 //!
 //! A value follows the property's type as the template writes it and the XML assembler reads it
 //! ([`tagged::xml`](crate::tagged::xml)): a string as it is, any text that holds neither the
 //! separator, nor the element's own closing tag, nor a marker that ends the call; a string `enum`
-//! as one of its values; a number as the JSON its schema accepts; a boolean as one of the words the
-//! assembler reads, `true`, `false`, `True` or `False`; an object with properties as nested
-//! elements, one per property, as deep as the schema goes; an array with items as `<item>`
-//! elements, each a value of the items' type; `null` as nothing at all, since the template leaves
-//! out an argument whose value is None and writes an item that is None as an empty element. A
-//! property that pins no type, an object without properties or an array without items takes any
-//! text that holds neither its closing tag nor a marker that ends the call, separators and nested
-//! tags included, which the assembler reads as it infers; a schema without properties takes the
-//! same for the whole invoke.
+//! as one of its values; a number as the JSON its schema accepts; a boolean as `true`, `false`,
+//! `True` or `False`; an object with properties as nested elements, one per property, as deep as
+//! the schema goes; an array with items as `<item>` elements, each a value of the items' type;
+//! `null` as nothing at all, since the template leaves out an argument whose value is None and
+//! writes an item that is None as an empty element. A property that pins no type, an object
+//! without properties or an array without items takes any text that holds neither its closing tag
+//! nor a marker that ends the call, separators and nested tags included, which the assembler
+//! reads as it infers; a schema without properties takes the same for the whole invoke.
 //!
-//! One invoke writes at most [`NODES`] elements; past that, the values still to write (the rest of
-//! an object, a list) are the same any text, so an acyclic schema with a wide fan-out, which the
-//! depth cap alone does not bound, stays bounded. The budget is spent depth first, in the schema's
-//! order, but an object's later properties each keep one element while an earlier one is written,
-//! so what runs short loses its structure from the inside out: the nested objects first, the
-//! top-level arguments last. A property typed `null`, written as nothing, costs nothing. The
-//! leaves' spellings count against [`LEAF_BYTES`] besides: an enum's words, and a number's schema
-//! with the definitions its pointers reach; once they are spent, an enum is text as it is and a
-//! number any text, so a value that is large or reused through references cannot multiply the tag.
+//! One invoke writes at most [`NODES`] elements, and its leaves spell at most [`LEAF_BYTES`]
+//! bytes; past either, values are any text (or text as it is), so a wide fan-out stays bounded.
+//! The budget is spent depth first in the schema's order, but each later property of an object
+//! keeps one element, so what runs short loses its structure from the inside out. A property
+//! typed `null`, written as nothing, costs nothing.
 
 use std::collections::HashMap;
 
@@ -59,19 +52,17 @@ const ITEM: &str = "item";
 const DEPTH: usize = 16;
 /// How many elements one invoke's grammar may hold; past that, the values still to write are any
 /// text. An acyclic schema unfolds as k^d elements for k properties over d levels, which the depth
-/// cap alone does not bound; ordinary tool schemas stay far below this. The budget is each invoke's
-/// own: a tag for many tools holds up to this many elements per tool. It counts elements, not
-/// bytes: a value's own spelling (an enum's words, a number's schema) is counted by
-/// [`LEAF_BYTES`]. A value past the budget is any text up to its own closing tag, as one past the
-/// depth cap is, so it cannot hold a descendant whose tag spells the same close (the separator
-/// stands before inner tags too); the budget makes that fallback reachable at any depth, where the
-/// depth cap kept it past the sixteenth.
+/// cap alone does not bound; ordinary tool schemas stay far below this. The budget is each
+/// invoke's own: a tag for many tools holds up to this many elements per tool. It counts elements,
+/// not bytes ([`LEAF_BYTES`] counts a value's own spelling). A value past the budget is any text
+/// up to its own closing tag, as one past the depth cap is, so it cannot hold a descendant whose
+/// tag spells the same close (the separator stands before inner tags too); the budget makes that
+/// fallback reachable at any depth, not only past [`DEPTH`].
 const NODES: usize = 1024;
 /// How many bytes the leaves of one invoke may spell: an enum's words, a number's schema with the
 /// definitions its pointers reach. Past that, a string with an enum is text as it is and a number
-/// any text, so a value that is large, or reused through references, cannot multiply the tag: a
-/// 5,000-word enum reached by a thousand number leaves is written while it fits, not a thousand
-/// times. Each invoke's own, as [`NODES`] is, and spent in the schema's order.
+/// any text, so a value that is large, or reused through references, cannot multiply the tag.
+/// Each invoke's own, as [`NODES`] is, and spent in the schema's order.
 const LEAF_BYTES: usize = 256 * 1024;
 /// How many bytes the walks behind one invoke's number leaves may size, the refused walks counted
 /// too. A walk stops at what the leaves may still spell, but a leaf that is refused spends none of
@@ -130,9 +121,9 @@ impl Budget {
     /// What a number leaf's fragment would cost, with the definitions its pointers reach, when
     /// that fits what the leaves may still spell ([`Definitions::reached_within`]); `None` when
     /// it does not. Worked out once per leaf schema per invoke: a leaf refused once is refused
-    /// again, the budget only shrinking. The walks, refused ones too, spend [`WALK_BYTES`] at the
-    /// pace of the bytes they size; past it a leaf with pointers is refused without a walk, while
-    /// a leaf without pointers, which walks nothing but itself, is neither bound nor charged.
+    /// again, the budget only shrinking. Walks, refused ones too, spend [`WALK_BYTES`]; past it
+    /// a leaf with pointers is refused without a walk, and a leaf without pointers is neither
+    /// bound nor charged.
     fn fragment_cost(&mut self, schema: &Value, definitions: Definitions<'_>) -> Option<usize> {
         let key = std::ptr::from_ref(schema) as usize;
         if let Some(known) = self.fragment_bytes.get(&key) {
@@ -1033,9 +1024,8 @@ mod tests {
     #[test]
     fn number_fragments_past_the_byte_budget_are_any_text() {
         // A 5,000-word enum under `$defs`, reached by 32 x 32 number leaves through `not`: it
-        // travelled with every fragment (about 110 MB of tag from a 113 KB request); it travels
-        // while the budget lasts, the leaves after that are any text, and the tag stays well
-        // under a megabyte.
+        // travels while the budget lasts, the leaves after that are any text, and the tag stays
+        // well under a megabyte.
         let words: Vec<String> = (0..5000).map(|i| format!("option_number_{i:05}")).collect();
         let row: serde_json::Map<String, Value> = (0..32)
             .map(|i| {

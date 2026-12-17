@@ -5,6 +5,8 @@
 //! verifier expects. Only requests entering through `ValidatedJson` reach
 //! these rules; the Responses conversion builds its chat request without them.
 
+mod endless;
+
 use std::collections::HashSet;
 
 use crate::{
@@ -55,6 +57,7 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
     if is_k3(&req.model) {
         validate_sampling(req)?;
         validate_thinking(req)?;
+        endless::validate_strict_tools(req)?;
     }
     validate_message_tools(req)
 }
