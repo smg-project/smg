@@ -467,7 +467,10 @@ impl PixtralProcessor {
         wire: &mut Vec<u8>,
     ) -> Result<(), TransformError> {
         #[cfg(test)]
-        tests::record_road(|v| v.striped += 1);
+        tests::record_road(|v| {
+            v.striped += 1;
+            v.append_striped += 1;
+        });
         let splitter = RgbSplitter::detect();
         let mut out = [0u8; 1024];
         let mut append_one = |resized: &[u8]| {
@@ -852,11 +855,17 @@ mod tests {
     pub(super) struct WireRoadCounts {
         pub(super) direct: usize,
         pub(super) striped: usize,
+        pub(super) append_striped: usize,
     }
 
     thread_local! {
-        static WIRE_ROAD_COUNTS: std::cell::Cell<WireRoadCounts> =
-            const { std::cell::Cell::new(WireRoadCounts { direct: 0, striped: 0 }) };
+        static WIRE_ROAD_COUNTS: std::cell::Cell<WireRoadCounts> = const {
+            std::cell::Cell::new(WireRoadCounts {
+                direct: 0,
+                striped: 0,
+                append_striped: 0,
+            })
+        };
     }
 
     fn wire_road_counts() -> WireRoadCounts {
@@ -1598,6 +1607,85 @@ mod tests {
                 cfg!(target_arch = "x86_64"),
                 "2x 2048x2048 rgb ({dtype}) matches target banded vs unbanded scratch"
             );
+        }
+    }
+
+    /// Pins the exact `plane <= WIRE_STRIP_PIXELS` (8,192 vs 8,193) append/bounded
+    /// boundary on a cold thread for both `bfloat16` and `float32`: `8,192` px
+    /// enters `append_wire_images_striped` with `<= 24,576 B` scratch, while
+    /// `8,193` px bypasses the append road into the bounded writer (`0 B` scratch
+    /// under `PatchFormula`, `24,576 B` under `write_wire_images_striped`).
+    #[test]
+    fn pixtral_append_road_cuts_off_between_8192_and_8193_pixels() {
+        let mut unit_cfg = checkpoint_config();
+        unit_cfg.size = Some(HashMap::from([("longest_edge".to_string(), 16_384)]));
+        unit_cfg.patch_size = Some(PatchSize {
+            height: Some(1),
+            width: Some(1),
+        });
+        let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
+        let max_scratch = 3 * WIRE_STRIP_PIXELS;
+
+        for (dtype, elem) in [(EncoderDtype::BFloat16, 2usize), (EncoderDtype::Float32, 4)] {
+            for (pixels, want_append) in [(WIRE_STRIP_PIXELS, 1usize), (WIRE_STRIP_PIXELS + 1, 0)] {
+                let img = lcg_rgb_image(pixels as u32, 1, pixels as u32 ^ 0x55);
+                let expected = unit_proc
+                    .preprocess(&[&img])
+                    .unwrap()
+                    .encoder_input
+                    .write_as(dtype);
+                assert_eq!(
+                    expected.len(),
+                    3 * pixels * elem,
+                    "{pixels}x1 ({dtype}) must not resize away from exact pixel boundary"
+                );
+                let (got, d_direct, d_striped, d_append, scratch_len) =
+                    std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                let before = wire_road_counts();
+                                let wire = unit_proc
+                                    .preprocess_wire(&[&img], dtype)
+                                    .unwrap()
+                                    .unwrap()
+                                    .encoder_input
+                                    .write_as(dtype);
+                                let after = wire_road_counts();
+                                let scratch_len = WIRE_STRIP_SCRATCH.with(|c| c.borrow().len());
+                                (
+                                    wire,
+                                    after.direct - before.direct,
+                                    after.striped - before.striped,
+                                    after.append_striped - before.append_striped,
+                                    scratch_len,
+                                )
+                            })
+                            .join()
+                            .expect("cold thread")
+                    });
+                assert_eq!(got, expected, "{pixels}x1 ({dtype}) bytes");
+                assert_eq!(d_direct, 0, "{pixels}x1 ({dtype}) direct count");
+                assert_eq!(d_striped, 1, "{pixels}x1 ({dtype}) striped count");
+                assert_eq!(
+                    d_append, want_append,
+                    "{pixels}x1 ({dtype}) append road count"
+                );
+                let want_scratch = if want_append == 1 {
+                    max_scratch
+                } else if dtype == EncoderDtype::BFloat16 && unit_proc.bf16_formula.is_some() {
+                    0
+                } else {
+                    max_scratch
+                };
+                assert_eq!(
+                    scratch_len, want_scratch,
+                    "{pixels}x1 ({dtype}) cold-thread scratch len"
+                );
+                assert!(
+                    scratch_len <= max_scratch,
+                    "{pixels}x1 ({dtype}) scratch {scratch_len} > {max_scratch}"
+                );
+            }
         }
     }
 }
