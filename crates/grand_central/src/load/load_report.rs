@@ -21,8 +21,9 @@ use crate::{
 /// the scorer prices the worker at the fleet's nominal rate. Any other
 /// role's drain is the generation rate of the ranks with a request running.
 /// A known rate under one token a second reads as one, zero being unknown.
-/// The resident tokens are counted by such a complete report alone: a
-/// rank the report leaves out holds tokens no sum of the others states.
+/// The resident tokens and `max_running` are counted by such a complete
+/// report alone: a rank the report leaves out holds tokens and capacity no
+/// sum of the others states.
 /// Their sum over the ranks is exact in any order of the ranks, in a count
 /// wider than a rank's: the row's field reads a sum past it as the most it
 /// states and one under zero as none, and nothing wraps.
@@ -68,7 +69,9 @@ pub(crate) fn sampled_row(
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
         uncached += i64::from(rank.num_waiting_uncached_tokens);
-        max_running += i64::from(rank.max_running_requests);
+        if complete {
+            max_running += i64::from(rank.max_running_requests);
+        }
         kv_usage += rank.token_usage;
         active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
         match role {
@@ -110,6 +113,7 @@ pub(crate) fn sampled_row(
         report_age_ms: 0,
         source,
         max_running: narrow(max_running),
+        complete,
     };
     (row, oldest.unwrap_or(sampled_at))
 }

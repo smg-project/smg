@@ -614,3 +614,40 @@ fn report_samples_notices_a_verdict_exclusion_change() {
     );
     assert!(!report_samples(&report(vec![excluded]), at, &mut previous));
 }
+
+#[test]
+fn max_running_requires_a_complete_report() {
+    let now = Instant::now();
+    let of = |dp_rank, window| SchedulerLoadSnapshot {
+        dp_rank,
+        max_running_requests: window,
+        ..Default::default()
+    };
+
+    let four = report((0..4).map(|r| of(r, 64)).collect());
+    let row = load_row(&four, Role::Single, now, now, SignalSource::Events);
+    assert_eq!((row.max_running, row.complete), (256, true));
+
+    let mut partial = report(vec![of(0, 64)]);
+    partial.dp_rank_count = 4;
+    let row = load_row(&partial, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(
+        (row.max_running, row.complete),
+        (0, false),
+        "one rank of four must not state a worker window"
+    );
+
+    let mut excluded = of(0, 64);
+    excluded.verdict_excluded = true;
+    let with_excluded = report(vec![excluded, of(1, 64)]);
+    let row = load_row(&with_excluded, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(
+        (row.max_running, row.complete),
+        (0, false),
+        "an excluded rank makes the report incomplete"
+    );
+
+    let narrowed = report((0..2).map(|r| of(r, 64)).collect());
+    let row = load_row(&narrowed, Role::Single, now, now, SignalSource::Events);
+    assert_eq!((row.max_running, row.complete), (128, true));
+}
