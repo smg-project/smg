@@ -1705,7 +1705,7 @@ impl KvEventRelay {
         request: common::SubscribeKvEventsRequest,
     ) -> Result<BoxStream<common::KvEventBatch>, Status> {
         self.start();
-        let opened = self.open(request.start_sequence_number, None)?;
+        let opened = self.open(request.start_sequence_number, None, None)?;
         let mut subscriber = Subscriber {
             snapshot: SnapshotPhase::None,
             replay: VecDeque::new(),
@@ -1756,8 +1756,15 @@ impl KvEventRelay {
     /// snapshot is cut only with one of the relay's snapshot permits:
     /// `permit`, or one free now; with none free the subscription is queued
     /// and opened again once it holds one, so a stream's cut is never older
-    /// than its turn to be served.
-    fn open(&self, cursor: u64, permit: Option<OwnedSemaphorePermit>) -> Result<Opened, Status> {
+    /// than its turn to be served. Opened again, it names the generation it
+    /// was queued in (`queued_in`): past a restart since, anything but a
+    /// snapshot is refused with `DATA_LOSS`.
+    fn open(
+        &self,
+        cursor: u64,
+        permit: Option<OwnedSemaphorePermit>,
+        queued_in: Option<u64>,
+    ) -> Result<Opened, Status> {
         let label = self.config.label();
         // Declared before the lock's guard, so dropped after it.
         let mut rejected_build = None;
@@ -1767,6 +1774,19 @@ impl KvEventRelay {
             if let Some(error) = &shared.failed {
                 return Err(Status::internal(format!(
                     "SubscribeKvEvents: the relay for {label} is down: {error}"
+                )));
+            }
+            // A stream queued (in generation `queued_in`) across a restart
+            // missed its notice: it had no receiver. Only a snapshot starts
+            // with a clear; the history from the start, or live, would leave
+            // its gateway the old publisher's blocks.
+            if queued_in.is_some_and(|queued| queued != generation)
+                && (shared.complete_from_start() || !shared.relayed_anything())
+            {
+                return Err(Status::data_loss(format!(
+                    "SubscribeKvEvents: publisher at {label} restarted (incarnation \
+                     {generation}) while the stream waited for a snapshot permit; \
+                     resubscribe from zero"
                 )));
             }
             // Subscribed under the lock that relays: no batch lands between
@@ -2912,23 +2932,7 @@ impl Subscriber {
                         self.done = true;
                         return None;
                     };
-                    match relay.open(0, Some(permit)) {
-                        // A restart while it waited never reached it (it had
-                        // no receiver), and only a snapshot starts with a
-                        // clear: anything else would leave its gateway the
-                        // old publisher's blocks.
-                        Ok(opened)
-                            if opened.generation != self.generation
-                                && !matches!(opened.serve, Serve::Snapshot { .. }) =>
-                        {
-                            self.done = true;
-                            return Some(Err(Status::data_loss(format!(
-                                "SubscribeKvEvents: publisher at {} restarted (incarnation {}) \
-                                 while the stream waited for a snapshot permit; resubscribe \
-                                 from zero",
-                                self.endpoint, opened.generation
-                            ))));
-                        }
+                    match relay.open(0, Some(permit), Some(self.generation)) {
                         Ok(opened) => self.begin(opened),
                         Err(status) => {
                             self.done = true;

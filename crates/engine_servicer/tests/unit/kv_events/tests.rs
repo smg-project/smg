@@ -4150,7 +4150,7 @@ async fn a_stream_queued_across_a_restart_and_not_given_a_snapshot_ends_with_dat
         );
         read_end(&mut queued).await;
         assert_eq!(relay.snapshot_permits.available_permits(), 1);
-        assert_eq!(relay.counts().served_from_history, u64::from(from_history));
+        assert_eq!(relay.counts().served_from_history, 0, "refused, not served");
     }
 }
 
