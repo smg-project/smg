@@ -419,8 +419,10 @@ vLLM 0.35, `OffloadingConnector` reports `host` for its CPU tier, `disk` for a
 file-system tier and `p2p` for a peer tier; `SimpleCPUOffloadConnector` reports
 `host` or `disk`; NIXL, Mooncake and MoRI-IO report `p2p` (another instance,
 under disaggregated prefill). `external_unspecified` takes a connector that
-names no tier, a tier or split shape this servicer does not know (the first
-such report is logged once), and every connector hit of a vLLM before 0.32. The
+names no tier, a tier this servicer does not know, and every connector hit of a
+vLLM before 0.32. A cache record or count of a shape it does not expect is
+skipped without a log, rather than failing the step. The first unknown tier
+name, or split that is no map or has a key that is no name, is logged once. The
 family needs the engine's statistics, so it is absent under
 `--disable-log-stats`. It counts at admission and leaves out a preempted
 request's re-admission, as vLLM does, so it need not match

@@ -81,7 +81,7 @@ fn unplaced(what: std::fmt::Arguments<'_>) {
     if !LOGGED.swap(true, Ordering::Relaxed) {
         warn!(
             "the engine reported cached prompt tokens under {what}, which this client \
-             does not know: they count as external_unspecified"
+             does not know"
         );
     }
 }
