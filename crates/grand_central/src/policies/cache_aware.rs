@@ -546,6 +546,8 @@ pub struct PrefixAffinity<const TEMPERED: bool = false> {
     accounts: bool,
     /// Whether runner-up holders (`0 < matched < best`) are scored proportionally in `(0.5, 1.0)`.
     proportional: bool,
+    /// Enabled only for the typed cache-aware composition at profile build.
+    backend_queue: bool,
 }
 
 impl PrefixAffinity {
@@ -590,7 +592,14 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             decay: params.decay.unwrap_or(0.0).clamp(0.0, f32::MAX),
             accounts: params.accounting_time() != 0,
             proportional: params.proportional.unwrap_or(false),
+            backend_queue: false,
         }
+    }
+
+    /// A load-aware composition opts this instance into using complete backend queues.
+    pub(crate) fn with_backend_queue(mut self, enabled: bool) -> Self {
+        self.backend_queue = enabled;
+        self
     }
 
     /// The match that takes the ceiling under the stage's temperature: the drawn holder's. `out`
@@ -736,8 +745,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                     low = low.min(matched);
                 }
                 count(i);
-                let candidate = &candidates[i as usize];
-                queue.observe(facts.in_flight(candidate), load(candidate));
+                if self.backend_queue {
+                    let candidate = &candidates[i as usize];
+                    queue.observe(facts.in_flight(candidate), load(candidate));
+                }
             }
         }
         // Holders of two matches or more: the one that takes the ceiling
@@ -854,7 +865,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         };
         let (holder, anyone) = (self.gates.spill(avg, held), self.gates.spill(avg, 0.0));
         let queue = QueueGate {
-            idle_peer: named.drawn_idle_peer,
+            idle_peer: self.backend_queue && named.drawn_idle_peer,
             ..QueueGate::default()
         };
         let queue_price = self.queue_price(best, facts);
@@ -958,7 +969,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     ) -> (TieBand, u32) {
         let (units, price) = self.followed(tree, facts.hash_kind);
         let mut queue = QueueGate {
-            idle_peer: named.drawn_idle_peer,
+            idle_peer: self.backend_queue && named.drawn_idle_peer,
             ..QueueGate::default()
         };
         let avg = named.mean_in_flight.unwrap_or_else(|| {
@@ -970,7 +981,9 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 let candidate = &candidates[i as usize];
                 let local = facts.in_flight(candidate);
                 sum += u64::from(local);
-                queue.observe(local, load(candidate));
+                if self.backend_queue {
+                    queue.observe(local, load(candidate));
+                }
             }
             sum as f32 / kept.len().max(1) as f32
         });
@@ -1035,13 +1048,13 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let mut least: Option<u32> = None;
         let drawn = facts.named_alone().filter(|named| named.drawn());
         let mut queue = QueueGate {
-            idle_peer: drawn.is_some_and(|named| named.drawn_idle_peer),
+            idle_peer: self.backend_queue && drawn.is_some_and(|named| named.drawn_idle_peer),
             ..QueueGate::default()
         };
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
             let report = load(candidate);
-            if drawn.is_none() {
+            if self.backend_queue && drawn.is_none() {
                 queue.observe(facts.in_flight(candidate), report);
             }
             let (matched, floors, spared) = match tree {
@@ -1406,10 +1419,9 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
             // A sent prefix's share is taken of the prompt's size: a host
             // that can send a request on unread reads it under this stage.
             prompt_size: true,
-            // The queue gate uses reports already held by the profile, as in
-            // stock cache_aware beside least-load. It never requests reports
-            // for an otherwise load-free standalone stage.
-            loads: self.gates.kv_configured() || self.decays(),
+            // A stage without the composition's queue gate still only reads
+            // reports for its own KV gate or decay.
+            loads: self.backend_queue || self.gates.kv_configured() || self.decays(),
             ..Needs::default()
         }
     }

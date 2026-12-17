@@ -344,6 +344,27 @@ fn gates_of(p: &ProfileSpec, view: &ViewSpec) -> Gates {
     Gates::of(affinity, kv, view.block_size)
 }
 
+/// The load-aware scoring composition used by the cache-aware preset.
+/// Match the built-ins, not the profile name: pairs and serialized
+/// documents may use the same composition under another name.
+fn has_backend_queue(score: &[ScoreSpec], from: StageInputs<'_>) -> bool {
+    let typed = |entry: &ScoreSpec| match entry {
+        ScoreSpec::Params(stage) => Some(stage.clone()),
+        ScoreSpec::Name(name) if matches!(from.catalog.find_scorer(name), Some(Found::Typed)) => {
+            ScoreStage::by_name(name)
+        }
+        _ => None,
+    };
+    matches!(
+        score,
+        [warmup, prefix, kv, load]
+            if matches!(typed(warmup), Some(ScoreStage::WarmupSlice(_)))
+                && matches!(typed(prefix), Some(ScoreStage::PrefixAffinity(_)))
+                && matches!(typed(kv), Some(ScoreStage::KvPressure(_)))
+                && matches!(typed(load), Some(ScoreStage::LeastLoad(_)))
+    )
+}
+
 /// The least a send to a holder counts in the profile's count of sends
 /// ([`SentSettings::uncached_floor`]): `Some` where a `prefix-affinity`
 /// entry of the profile writes `spill.uncached_credit: true`. It is the
@@ -389,6 +410,7 @@ fn credited_at(p: &ProfileSpec) -> Option<usize> {
 fn scorer_of(
     stage: &ScoreStage,
     gates: Gates,
+    backend_queue: bool,
     boundaries: &[u32],
     from: StageInputs<'_>,
     sent: impl FnOnce() -> Arc<DispatchCredit>,
@@ -429,9 +451,15 @@ fn scorer_of(
             let above = |written: Option<f32>| written.is_some_and(|value| value > 0.0);
             let timed = p.accounting_time() != 0;
             if above(p.decay) || above(p.temperature) || timed {
-                with_load_report_age_limit(PrefixAffinity::tempered(p, gates), max_age)
+                with_load_report_age_limit(
+                    PrefixAffinity::tempered(p, gates).with_backend_queue(backend_queue),
+                    max_age,
+                )
             } else {
-                with_load_report_age_limit(PrefixAffinity::new(p, gates), max_age)
+                with_load_report_age_limit(
+                    PrefixAffinity::new(p, gates).with_backend_queue(backend_queue),
+                    max_age,
+                )
             }
         }
         ScoreStage::KvPressure(_) => built_scorer(KvPressure),
@@ -1178,6 +1206,7 @@ pub(super) fn check_profile(
         };
         filters.push(filter);
     }
+    let backend_queue = has_backend_queue(&p.score, from);
     let mut scorers = Vec::with_capacity(p.score.len());
     let mut by_key = false;
     let mut kv_gate = None;
@@ -1252,7 +1281,15 @@ pub(super) fn check_profile(
             check_prefix_depth(&stage, gates, view, &stage_at)?;
         }
         let count = || profile_sent(&mut sent, settings);
-        let scorer = scorer_of(&stage, gates, &view.boundaries, from, count, &stage_at)?;
+        let scorer = scorer_of(
+            &stage,
+            gates,
+            backend_queue,
+            &view.boundaries,
+            from,
+            count,
+            &stage_at,
+        )?;
         let read = HashDepth::of_scorer(&stage, &view.boundaries, scorer.needs());
         depth.deepen(read, !matches!(stage, ScoreStage::PrefixAffinity(_)));
         scorers.push(WeightedScorer {

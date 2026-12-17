@@ -14,6 +14,26 @@ fn the_deepest_holders_rank_first_and_a_miss_leaves_every_row_alike() {
     assert_eq!(scores(&affinity(None), &facts(16), &miss), vec![0.5, 0.5]);
 }
 
+#[test]
+fn a_standalone_stage_does_not_read_the_loads_it_does_not_declare() {
+    let pool = [candidate(0, 0, 8), candidate(1, 0, 0)];
+    let (rows, column) = (rows(&pool), column(&pool));
+    let mut out = [0.0; 2];
+    let stage = affinity(None);
+    assert!(!stage.needs().loads);
+    stage.score_with(
+        &RequestFacts {
+            affinity: &column,
+            ..facts(16)
+        },
+        &rows,
+        &kept(2),
+        &mut out,
+        |_| panic!("a standalone prefix-affinity stage declared no load reads"),
+    );
+    assert_eq!(out, [1.0, 0.5]);
+}
+
 /// The pass reads a kept row's entry once: the row's match rides its score
 /// slot to the scoring, which reads no entry again.
 #[test]
