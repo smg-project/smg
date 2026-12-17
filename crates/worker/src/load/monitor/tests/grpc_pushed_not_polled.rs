@@ -84,6 +84,76 @@ impl EngineConnection for QueuedLoads {
     }
 }
 
+#[derive(Debug)]
+struct GatedAnswer {
+    response: WorkerLoadResponse,
+    gate: Option<(Arc<Notify>, Arc<Notify>)>,
+}
+
+#[derive(Debug)]
+struct GatedQueuedLoads {
+    answers: Mutex<VecDeque<GatedAnswer>>,
+}
+
+#[async_trait::async_trait]
+impl EngineConnection for GatedQueuedLoads {
+    fn carries_admin_calls(&self) -> bool {
+        false
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        unscripted()
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        let answer = self
+            .answers
+            .lock()
+            .pop_front()
+            .ok_or_else(|| tonic::Status::unavailable("no queued load answer"))?;
+        if let Some((entered, release)) = answer.gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+        Ok(answer.response)
+    }
+
+    async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+        unscripted()
+    }
+
+    async fn start_profile(&self, _options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+        unscripted()
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+        unscripted()
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        unscripted()
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        unscripted()
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _start_seq: u64,
+    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        unscripted()
+    }
+
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        unscripted()
+    }
+}
+
 fn zmq_worker(url: &str, connection: impl EngineConnection + 'static) -> Arc<dyn Worker> {
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
@@ -678,79 +748,6 @@ async fn a_confirmed_poll_preserves_rank_generation_for_subsequent_mixed_reopen(
 
 #[tokio::test]
 async fn an_in_flight_confirmation_cannot_republish_ranks_retired_by_a_newer_stream() {
-    #[derive(Debug)]
-    struct GatedAnswer {
-        response: WorkerLoadResponse,
-        gate: Option<(Arc<Notify>, Arc<Notify>)>,
-    }
-
-    #[derive(Debug)]
-    struct GatedQueuedLoads {
-        answers: Mutex<VecDeque<GatedAnswer>>,
-    }
-
-    #[async_trait::async_trait]
-    impl EngineConnection for GatedQueuedLoads {
-        fn carries_admin_calls(&self) -> bool {
-            false
-        }
-
-        fn is_alive(&self) -> bool {
-            true
-        }
-
-        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
-            unscripted()
-        }
-
-        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
-            let answer = self
-                .answers
-                .lock()
-                .pop_front()
-                .ok_or_else(|| tonic::Status::unavailable("no queued load answer"))?;
-            if let Some((entered, release)) = answer.gate {
-                entered.notify_one();
-                release.notified().await;
-            }
-            Ok(answer.response)
-        }
-
-        async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
-            unscripted()
-        }
-
-        async fn start_profile(
-            &self,
-            _options: &ProfileOptions,
-        ) -> Result<AdminAnswer, tonic::Status> {
-            unscripted()
-        }
-
-        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
-            unscripted()
-        }
-
-        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
-            unscripted()
-        }
-
-        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
-            unscripted()
-        }
-
-        async fn subscribe_kv_events(
-            &self,
-            _start_seq: u64,
-        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
-            unscripted()
-        }
-
-        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
-            unscripted()
-        }
-    }
-
     let unprofiled = |ranks: &[i32]| WorkerLoadResponse {
         loads: ranks
             .iter()
@@ -799,24 +796,26 @@ async fn an_in_flight_confirmation_cannot_republish_ranks_retired_by_a_newer_str
     let asked = t0 + interval / 2;
     let zmq_group = group(ConnectionMode::Zmq);
     let poll = poll_group_once(&monitor, &zmq_group, interval, asked);
-    let reopen = async {
-        entered.notified().await;
-        monitor.note_stream_opened(&worker);
-        monitor.apply_pushed_load(
-            &worker,
-            0,
-            &EngineLoad {
-                dp_rank_count: Some(1),
-                max_running_requests: 8,
-                ..Default::default()
-            },
-            asked + Duration::from_secs(1),
-        );
-        monitor.flush_pushed();
-        assert_eq!(worker.max_running_requests(), Some(8));
-        release.notify_one();
-    };
-    tokio::join!(poll, reopen);
+    tokio::pin!(poll);
+    tokio::select! {
+        () = &mut poll => panic!("confirming poll finished without calling get_loads"),
+        () = entered.notified() => {}
+    }
+    monitor.note_stream_opened(&worker);
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &EngineLoad {
+            dp_rank_count: Some(1),
+            max_running_requests: 8,
+            ..Default::default()
+        },
+        asked + Duration::from_secs(1),
+    );
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(8));
+    release.notify_one();
+    poll.await;
 
     let published = monitor
         .load_state
@@ -838,4 +837,167 @@ async fn an_in_flight_confirmation_cannot_republish_ranks_retired_by_a_newer_str
     )
     .await;
     assert_eq!(monitor.poll_totals().suppressed, 1);
+}
+
+#[tokio::test]
+async fn a_poll_only_zmq_worker_shrinks_learned_width_without_kv_capacity() {
+    let native = |ranks: &[i32]| WorkerLoadResponse {
+        loads: ranks
+            .iter()
+            .map(|&dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_total_num_tokens: 0,
+                max_running_requests: 8,
+                ..Default::default()
+            })
+            .collect(),
+        dp_rank_count: i32::try_from(ranks.len()).unwrap(),
+        ..Default::default()
+    };
+    let (registry, monitor) = build_monitor();
+    let unpinned = zmq_worker(
+        "tcp://engine-h.invalid:5555",
+        QueuedLoads::of([native(&[0, 1]), native(&[0])]),
+    );
+    let declared: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("tcp://engine-i.invalid:5555")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Zmq)
+            .model(ModelCard::new("m"))
+            .zmq_engine_group(2)
+            .engine_connection(QueuedLoads::of([native(&[0, 1]), native(&[0])]))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    declared.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&unpinned)).unwrap();
+    registry.register(Arc::clone(&declared)).unwrap();
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+
+    poll_group_once(&monitor, &group(ConnectionMode::Zmq), interval, t0).await;
+    assert_eq!(unpinned.max_running_requests(), Some(16));
+    assert_eq!(declared.max_running_requests(), Some(16));
+
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        t0 + interval,
+    )
+    .await;
+    let snapshot = monitor.load_state.snapshot();
+    let shrunk = snapshot.get(unpinned.url()).expect("shrunk").clone();
+    assert_eq!((shrunk.loads.len(), shrunk.dp_rank_count), (1, 1));
+    assert!(shrunk.lists_every_rank());
+    assert_eq!(shrunk.verified_dp_rank_count(), Some(1));
+    assert_eq!(unpinned.max_running_requests(), Some(8));
+
+    let kept = snapshot
+        .get(declared.url())
+        .expect("declared width kept")
+        .clone();
+    assert_eq!((kept.loads.len(), kept.dp_rank_count), (1, 2));
+    assert!(!kept.lists_every_rank());
+    assert_eq!(declared.max_running_requests(), Some(16));
+}
+
+#[tokio::test]
+async fn a_delayed_zmq_poll_cannot_confirm_a_rank_set_mixed_across_streams() {
+    let unprofiled = |ranks: &[i32]| WorkerLoadResponse {
+        loads: ranks
+            .iter()
+            .map(|&dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_total_num_tokens: 0,
+                max_running_requests: 8,
+                ..Default::default()
+            })
+            .collect(),
+        dp_rank_count: i32::try_from(ranks.len()).unwrap(),
+        ..Default::default()
+    };
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let connection = GatedQueuedLoads {
+        answers: Mutex::new(VecDeque::from([
+            GatedAnswer {
+                response: unprofiled(&[0, 1, 2]),
+                gate: None,
+            },
+            GatedAnswer {
+                response: unprofiled(&[0, 1]),
+                gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+            },
+        ])),
+    };
+    let (registry, monitor) = build_monitor();
+    let worker = zmq_worker("tcp://engine-j.invalid:5555", connection);
+    registry.register(Arc::clone(&worker)).unwrap();
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+
+    poll_group_once(&monitor, &group(ConnectionMode::Zmq), interval, t0).await;
+    assert_eq!(worker.max_running_requests(), Some(24));
+
+    let width_two = |running_requests| EngineLoad {
+        running_requests,
+        dp_rank_count: Some(2),
+        max_running_requests: 8,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &width_two(1), t0 + Duration::from_secs(1));
+    monitor.flush_pushed();
+
+    let asked = t0 + interval + Duration::from_secs(2);
+    let zmq_group = group(ConnectionMode::Zmq);
+    let poll = poll_group_once(&monitor, &zmq_group, interval, asked);
+    tokio::pin!(poll);
+    tokio::select! {
+        () = &mut poll => panic!("fallback poll finished without calling get_loads"),
+        () = entered.notified() => {}
+    }
+    monitor.note_stream_opened(&worker);
+    monitor.apply_pushed_load(&worker, 1, &width_two(2), asked + Duration::from_secs(1));
+    monitor.flush_pushed();
+    release.notify_one();
+    poll.await;
+
+    let after_poll = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("after delayed poll")
+        .clone();
+    assert_eq!((after_poll.loads.len(), after_poll.dp_rank_count), (2, 3));
+    assert!(!after_poll.lists_every_rank());
+    assert_eq!(worker.max_running_requests(), Some(24));
+
+    monitor.apply_pushed_load(&worker, 1, &width_two(3), asked + Duration::from_secs(2));
+    monitor.flush_pushed();
+    let after_push = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("after subsequent rank-1 push")
+        .clone();
+    assert_eq!((after_push.loads.len(), after_push.dp_rank_count), (2, 3));
+    assert!(!after_push.lists_every_rank());
+    assert_eq!(worker.max_running_requests(), Some(24));
+
+    monitor.apply_pushed_load(&worker, 2, &width_two(4), asked + Duration::from_secs(3));
+    monitor.flush_pushed();
+    let retired = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("after rank-2 push retires stale rank 0")
+        .clone();
+    let ranks: Vec<i32> = retired.loads.iter().map(|r| r.dp_rank).collect();
+    assert_eq!(ranks, vec![1, 2]);
+    assert_eq!((retired.loads.len(), retired.dp_rank_count), (2, 2));
+    assert!(retired.lists_every_rank());
+    assert_eq!(worker.max_running_requests(), Some(16));
 }

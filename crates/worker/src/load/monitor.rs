@@ -847,16 +847,20 @@ impl PushedFile {
     }
 
     /// When a file spans two frontends, a complete set of matching
-    /// push advertisements corroborates the new poll's smaller ID set.
+    /// push advertisements from the current stream corroborates the new
+    /// poll's smaller ID set.
     fn confirms_pushed_set(&self, poll: &PolledWidth) -> bool {
         poll.polled > 0
+            && self.set_width == poll.polled
             && self
                 .report
                 .loads
                 .iter()
                 .zip(&self.samples)
                 .filter(|(row, sample)| {
-                    poll.ranks & rank_bit(row.dp_rank) != 0 && sample.pushed_width == poll.polled
+                    poll.ranks & rank_bit(row.dp_rank) != 0
+                        && sample.set == self.set
+                        && sample.pushed_width == poll.polled
                 })
                 .count()
                 == poll.polled
@@ -1698,16 +1702,18 @@ impl<G: Generation> WorkerMonitor<G> {
             return;
         }
         let width = PolledWidth::of(worker, load);
+        let reset_width =
+            width.complete || (width.verified && *worker.connection_mode() == ConnectionMode::Zmq);
         let mut polled = self.polled_dp_ranks.lock();
         if let Some((_, coverage)) = polled
             .get_mut(worker.url())
             .filter(|(w, _)| same_worker_weak(w, worker))
         {
-            coverage.observe(&width, width.ranks, width.complete, width.verified);
+            coverage.observe(&width, width.ranks, reset_width, width.verified);
             return;
         }
         let mut coverage = RankCoverage::default();
-        coverage.observe(&width, width.ranks, width.complete, width.verified);
+        coverage.observe(&width, width.ranks, reset_width, width.verified);
         if coverage.expected > 1 || coverage.observed != 0 {
             polled.insert(worker.url().to_string(), (Arc::downgrade(worker), coverage));
         }
@@ -1796,11 +1802,13 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// Merge each rank once for both the file and the poll. An omitted row is
-    /// published with the poll only if its push is newer than the poll, or
-    /// is unpublished and its rank does not leave. The poll takes the place
-    /// of the queued flush. The file's expected rank width shrinks only on a
-    /// confirmed membership change.
+    /// Merge each rank once for both the file and the poll. A poll asked before
+    /// a newer stream completed a conflicting pushed set is obsolete: its rows
+    /// are dropped and the file's report is republished instead. Otherwise an
+    /// omitted row is published with the poll only if its push is newer than
+    /// the poll, or is unpublished and its rank does not leave. The poll takes
+    /// the place of the queued flush. The file's expected rank width shrinks
+    /// only on a confirmed membership change.
     fn lay_polled(
         &self,
         file: &mut PushedFile,
@@ -1919,8 +1927,9 @@ impl<G: Generation> WorkerMonitor<G> {
             && file.pusher.dp_rank().is_none()
             && width.polled >= file.advertised_pushed_dp_ranks()
             && file.confirms_pushed_set(&width);
-        // A narrow zero-capacity answer cannot retire ranks. Keep the
-        // identities as well as the width of every row that survives.
+        // A narrow zero-capacity answer retires ranks only as a verified ZMQ
+        // listing matching the complete pushed set (`zmq_confirmed`); otherwise
+        // keep the identities as well as the width of every row that survives.
         let remapped = verified
             && !width.complete
             && file.pusher.dp_rank().is_none()
@@ -1947,7 +1956,9 @@ impl<G: Generation> WorkerMonitor<G> {
             let reset_width = !stale_version && (width.complete || departed || zmq_confirmed);
             file.coverage.observe(&width, ranks, reset_width, remapped);
         }
-        if clear_pushed_width || remapped || zmq_confirmed {
+        if (clear_pushed_width || remapped || zmq_confirmed)
+            && (pushed == 0 || file.samples.iter().all(|sample| sample.set == file.set))
+        {
             file.grew_across_sets = false;
         }
         let pushed_floor = file.pushed_dp_ranks(retained);
