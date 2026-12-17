@@ -291,3 +291,29 @@ def test_the_run_step_runs_the_documents_and_the_cells_and_reports_the_worse(tmp
         calls = harness.with_name("gateway-e2e.calls").read_text()
         ran = f"documents --out {out}/documents\n" + (f"run --out {out}\n" if cells_ran else "")
         assert calls == ran, label
+
+
+def test_exit_3_summary_keeps_earlier_cell_failures_past_the_tail(tmp_path):
+    (tmp_path / "scripts").symlink_to(REPO / "scripts")
+    out = tmp_path / "gateway-e2e-run"
+    passing = "".join(f"ok   plans/p{i:02d} (0.1 s)\n" for i in range(25))
+    cleanup = (
+        "26 cells: 25 passed, 1 failed\n"
+        "gateway-e2e: failed to clean up every bed program:\n"
+        "gateway (pid 123): timed out waiting for child to exit\n"
+        f"the run folder is kept: {out}\n"
+    )
+    (tmp_path / "gateway-e2e-run.txt").write_text(
+        "FAIL plans/a (1.0 s)\n     - `burst`: a read that did not hold\n" + passing + cleanup
+    )
+    (tmp_path / "gateway-e2e-run.status").write_text("harness=3\nlog=0\noutput=written\n")
+    summary = tmp_path / "summary"
+    result = step_run(tmp_path, SUMMARY, {"CELLS_OUTCOME": "failure"}, tmp_path / "output", summary)
+    assert result.returncode == 0, result.stderr
+    text = summary.read_text()
+    assert "Bed cleanup failed after the run: the harness exited 3." in text
+    assert "FAIL plans/a (1.0 s)" in text
+    assert "     - `burst`: a read that did not hold" in text
+    assert "26 cells: 25 passed, 1 failed" in text
+    assert "gateway (pid 123): timed out waiting for child to exit" in text
+    assert f"the run folder is kept: {out}" in text

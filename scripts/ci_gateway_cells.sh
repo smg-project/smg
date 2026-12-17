@@ -74,6 +74,7 @@ summary() {
             grep -E '^(FAIL |     - |[0-9]+ cells?: )' "$out.txt"
         elif [ "$harness" = 3 ]; then
             echo "Bed cleanup failed after the run: the harness exited $harness."
+            grep -E '^(FAIL |     - |[0-9]+ cells?: )' "$out.txt" 2>/dev/null
             tail -n 20 "$out.txt" 2>/dev/null
         else
             echo "The run could not be made: the harness exited $harness."

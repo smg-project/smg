@@ -47,7 +47,7 @@ A name with no folder is read in the folder the run starts in, and never on the 
 | `gateway-e2e list` | Lists the cells, each with what it shows. |
 | `gateway-e2e coverage` | Counts the cells that use each path and choice of the policy spec ([`docs/coverage.md`](docs/coverage.md)). |
 
-The exit code is 0 when every cell passed, 1 when a cell failed, 2 when the run could not be made, 3 when bed cleanup failed after the run, and 130 or 143 when stopped by SIGINT or SIGTERM.
+The exit code is 0 when every cell passed, 1 when a cell failed, 2 when the run could not be made, 3 when bed cleanup failed after the run (including when a cell also failed), and 130 or 143 when stopped by SIGINT or SIGTERM.
 
 Each cell gets a gateway and mock workers of its own, on free loopback ports.
 No program takes a proxy from the environment, nor a setting by which a gateway asks its callers for a key or a token.
