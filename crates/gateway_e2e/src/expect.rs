@@ -42,7 +42,7 @@ pub fn check(expected: &[Entry], seen: &Seen, fill: &dyn Fn(&str) -> String) -> 
                             "`{}`: no answer carries status {only}, which the entry reads alone",
                             want.of
                         )),
-                        _ => answers(want, &got, &mut findings),
+                        _ => answers(want, &got, seen, &mut findings),
                     }
                 }
                 None => findings.push(format!("`{}`: the send did not run", want.of)),

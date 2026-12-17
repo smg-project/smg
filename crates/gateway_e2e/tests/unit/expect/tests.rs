@@ -429,3 +429,116 @@ fn a_metric_with_of_reads_the_named_program_or_each_gateway_alone() {
         ]
     );
 }
+
+#[test]
+fn ended_before_and_ended_after_compare_recorded_end_instants() {
+    use std::time::Duration;
+    let at = |status: u16, ms: u64| Answer {
+        status,
+        ended_at: Duration::from_millis(ms),
+        ..Answer::default()
+    };
+    let seen = Seen {
+        answers: BTreeMap::from([
+            ("fast".to_string(), vec![at(200, 300)]),
+            ("slow".to_string(), vec![at(200, 6300)]),
+            ("mixed".to_string(), vec![at(429, 200), at(200, 6500)]),
+        ]),
+        open_ended: BTreeMap::from([
+            (
+                "done-open".to_string(),
+                vec![Some(Duration::from_millis(6000))],
+            ),
+            ("still-open".to_string(), vec![None]),
+            (
+                "part-open".to_string(),
+                vec![Some(Duration::from_millis(5000)), None],
+            ),
+        ]),
+        ..Seen::default()
+    };
+    let held = findings_of(
+        &seen,
+        "
+  - answers: { of: fast, status: 200, ended_before: done-open }
+  - answers: { of: fast, status: 200, ended_before: still-open }
+  - answers: { of: fast, status: 200, ended_before: part-open }
+  - answers: { of: slow, status: 200, ended_after: done-open }
+  - answers: { of: mixed, only: 429, status: 429, ended_before: { of: mixed, status: 200 } }
+  - answers: { of: mixed, only: 200, status: 200, ended_after: { of: mixed, status: 429 } }
+",
+    );
+    assert_eq!(held, Vec::<String>::new());
+
+    // Broken orderings and an open request that has not ended.
+    let broken = findings_of(
+        &seen,
+        "
+  - answers: { of: slow, status: 200, ended_before: done-open }
+  - answers: { of: fast, status: 200, ended_after: done-open }
+  - answers: { of: slow, status: 200, ended_after: still-open }
+  - answers: { of: slow, status: 200, ended_after: part-open }
+  - answers: { of: mixed, only: 200, status: 200, ended_before: { of: mixed, status: 429 } }
+",
+    );
+    assert_eq!(broken.len(), 5, "{broken:?}");
+    assert!(
+        broken[0].contains("did not end before `done-open`"),
+        "{broken:?}"
+    );
+    assert!(
+        broken[1].contains("did not end after `done-open`"),
+        "{broken:?}"
+    );
+    assert!(
+        broken[2].contains("did not end after `still-open`"),
+        "{broken:?}"
+    );
+    assert!(
+        broken[3].contains("did not end after `part-open`"),
+        "{broken:?}"
+    );
+    assert!(
+        broken[4].contains("did not end before status 429 of `mixed`"),
+        "{broken:?}"
+    );
+}
+
+#[test]
+fn header_less_seconds_since_reads_elapsed_time_from_a_mark() {
+    use std::time::Duration;
+    let mut refused = answer(429, None, 100);
+    refused.ended_at = Duration::from_millis(6500);
+    refused
+        .headers
+        .insert("retry-after".to_string(), "24".to_string());
+    let seen = Seen {
+        answers: BTreeMap::from([("over".to_string(), vec![refused])]),
+        marks: BTreeMap::from([("start".to_string(), Duration::from_millis(1000))]),
+        ..Seen::default()
+    };
+    // 5500 ms since `start` -> 6 whole seconds -> min 30 becomes 24.
+    let ok = findings_of(
+        &seen,
+        "  - answers: { of: over, status: 429, headers: { retry-after: { min: 30, max: 30, less_seconds_since: start } } }",
+    );
+    assert_eq!(ok, Vec::<String>::new());
+
+    // With min 31 -> lowered to 25 -> 24 breaks it.
+    let low = findings_of(
+        &seen,
+        "  - answers: { of: over, status: 429, headers: { retry-after: { min: 31, max: 31, less_seconds_since: start } } }",
+    );
+    assert_eq!(low.len(), 1, "{low:?}");
+    assert!(
+        low[0].contains("it is at least 31 less the seconds since `start`"),
+        "{low:?}"
+    );
+
+    // A mark that never ran fails with its name.
+    let missing = findings_of(
+        &seen,
+        "  - answers: { of: over, status: 429, headers: { retry-after: { min: 30, less_seconds_since: gone } } }",
+    );
+    assert_eq!(missing, ["`over`: the mark `gone` did not run"]);
+}

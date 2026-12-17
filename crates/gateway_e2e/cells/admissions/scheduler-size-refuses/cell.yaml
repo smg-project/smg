@@ -79,7 +79,7 @@ expect:
       code: policy_hold_full
       headers:
         retry-after: { min: 1, max: 5 }
-      took_ms: { max: 3000 }
+      ended_before: ahead
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "100", result: full }

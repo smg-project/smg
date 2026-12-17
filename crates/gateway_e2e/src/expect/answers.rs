@@ -1,15 +1,18 @@
 //! An `answers` entry: what the answers to one send must be.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use super::{broken, tally};
 use crate::{
-    cell::{Answers, Bound, HeaderRule, Statuses},
-    script::Answer,
+    cell::{Answers, Bound, EndOrder, HeaderRule, Statuses},
+    script::{Answer, Seen},
 };
 
 /// One send's answers against what the cell expects of them.
-pub(super) fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
+pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mut Vec<String>) {
     let of = want.of.as_str();
     // The rules below read the answers that came: a request that got none
     // is a finding of its own.
@@ -32,11 +35,33 @@ pub(super) fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>
     }
     for (name, rule) in &want.headers {
         let name = name.to_ascii_lowercase();
+        let since = match rule {
+            HeaderRule::Loose(loose) => match &loose.less_seconds_since {
+                None => None,
+                Some(None) => {
+                    findings.push(format!(
+                        "`{of}`: `less_seconds_since` of the header `{name}` is null"
+                    ));
+                    continue;
+                }
+                Some(Some(mark)) => match seen.marks.get(mark) {
+                    Some(&at) => Some(at),
+                    None => {
+                        findings.push(format!("`{of}`: the mark `{mark}` did not run"));
+                        continue;
+                    }
+                },
+            },
+            HeaderRule::Is(_) => None,
+        };
         findings.extend(broken(
             of,
             got,
             &format!("break the rule of the header `{name}`: {}", in_words(rule)),
-            |answer| answer.came() && !header_holds(rule, answer.headers.get(&name)),
+            |answer| {
+                answer.came()
+                    && !header_holds(rule, answer.headers.get(&name), answer.ended_at, since)
+            },
         ));
     }
     let served = tally(got.iter().map(|answer| answer.worker.as_deref()));
@@ -76,6 +101,106 @@ pub(super) fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>
             &format!("did not take {bound} ms"),
             |answer| answer.came() && !bound.holds(answer.took_ms),
         ));
+    }
+    if let Some(order) = &want.ended_before {
+        end_order(of, got, seen, order.as_ref(), true, findings);
+    }
+    if let Some(order) = &want.ended_after {
+        end_order(of, got, seen, order.as_ref(), false, findings);
+    }
+}
+
+/// Checks `ended_before` (`before == true`) or `ended_after` (`before == false`)
+/// against the target send's recorded end instants.
+fn end_order(
+    of: &str,
+    got: &[Answer],
+    seen: &Seen,
+    order: Option<&EndOrder>,
+    before: bool,
+    findings: &mut Vec<String>,
+) {
+    let word = if before {
+        "ended_before"
+    } else {
+        "ended_after"
+    };
+    let Some(target) = order else {
+        findings.push(format!("`{of}`: `answers.{word}` is null"));
+        return;
+    };
+    let ends = match end_times(target, seen) {
+        Ok(ends) => ends,
+        Err(why) => {
+            findings.push(format!("`{of}`: {why}"));
+            return;
+        }
+    };
+    let label = match target {
+        EndOrder::Send(other) => format!("`{other}`"),
+        EndOrder::OfStatus { of: other, status } => format!("status {status} of `{other}`"),
+    };
+    if before {
+        let first = ends.iter().flatten().copied().min();
+        findings.extend(broken(
+            of,
+            got,
+            &format!("did not end before {label}"),
+            |answer| answer.came() && first.is_some_and(|first| answer.ended_at >= first),
+        ));
+    } else {
+        let last = if ends.iter().any(Option::is_none) {
+            None
+        } else {
+            ends.iter().flatten().copied().max()
+        };
+        findings.extend(broken(
+            of,
+            got,
+            &format!("did not end after {label}"),
+            |answer| answer.came() && last.is_none_or(|last| answer.ended_at <= last),
+        ));
+    }
+}
+
+/// Recorded end instants of the send or status subset `target` names.
+/// `None` inside the list means an open request stood open until the script ended.
+fn end_times(target: &EndOrder, seen: &Seen) -> Result<Vec<Option<Duration>>, String> {
+    match target {
+        EndOrder::Send(other) => {
+            if let Some(answers) = seen.answers.get(other) {
+                let ends: Vec<Option<Duration>> = answers
+                    .iter()
+                    .filter(|answer| answer.came())
+                    .map(|answer| Some(answer.ended_at))
+                    .collect();
+                if ends.is_empty() {
+                    return Err(format!("no answer of `{other}` came"));
+                }
+                Ok(ends)
+            } else if let Some(ends) = seen.open_ended.get(other) {
+                if ends.is_empty() {
+                    return Err(format!("the send `{other}` did not run"));
+                }
+                Ok(ends.clone())
+            } else {
+                Err(format!("the send `{other}` did not run"))
+            }
+        }
+        EndOrder::OfStatus { of: other, status } => {
+            let Some(answers) = seen.answers.get(other) else {
+                return Err(format!("the send `{other}` did not run"));
+            };
+            let ends: Vec<Option<Duration>> = answers
+                .iter()
+                .filter(|answer| answer.came() && answer.status == *status)
+                .map(|answer| Some(answer.ended_at))
+                .collect();
+            if ends.is_empty() {
+                return Err(format!("no answer of `{other}` carries status {status}"));
+            }
+            Ok(ends)
+        }
     }
 }
 
@@ -127,13 +252,28 @@ fn statuses(of: &str, counts: &BTreeMap<u16, Bound>, got: &[Answer], findings: &
     }
 }
 
+/// Whole seconds elapsed from `mark` to `ended_at`, rounded up.
+fn whole_seconds_since(ended_at: Duration, mark: Duration) -> u64 {
+    let elapsed = ended_at.saturating_sub(mark);
+    elapsed.as_secs() + u64::from(elapsed.subsec_nanos() > 0)
+}
+
 /// Whether a header of an answer meets its rule.
-fn header_holds(rule: &HeaderRule, value: Option<&String>) -> bool {
+fn header_holds(
+    rule: &HeaderRule,
+    value: Option<&String>,
+    ended_at: Duration,
+    since: Option<Duration>,
+) -> bool {
     let loose = match rule {
         HeaderRule::Is(want) => return value == Some(want),
         HeaderRule::Loose(loose) => loose,
     };
-    let numbered = loose.min.is_some() || loose.max.is_some();
+    let min = loose.min.map(|min| match since {
+        Some(mark) => min - whole_seconds_since(ended_at, mark) as f64,
+        None => min,
+    });
+    let numbered = min.is_some() || loose.max.is_some();
     match value {
         // Of no header only the rule that asks for none holds: a rule that
         // bounds a number asks for a header that carries one.
@@ -141,7 +281,7 @@ fn header_holds(rule: &HeaderRule, value: Option<&String>) -> bool {
         Some(_) if loose.present == Some(false) => false,
         Some(_) if !numbered => true,
         Some(value) => value.trim().parse::<f64>().is_ok_and(|number| {
-            loose.min.is_none_or(|min| number >= min) && loose.max.is_none_or(|max| number <= max)
+            min.is_none_or(|min| number >= min) && loose.max.is_none_or(|max| number <= max)
         }),
     }
 }
@@ -159,7 +299,12 @@ fn in_words(rule: &HeaderRule) -> String {
         None => {}
     }
     if let Some(min) = loose.min {
-        parts.push(format!("it is at least {min}"));
+        match loose.less_seconds_since.as_ref().and_then(Option::as_deref) {
+            Some(mark) => parts.push(format!(
+                "it is at least {min} less the seconds since `{mark}`"
+            )),
+            None => parts.push(format!("it is at least {min}")),
+        }
     }
     if let Some(max) = loose.max {
         parts.push(format!("it is at most {max}"));

@@ -8,6 +8,7 @@ workers:
   - name: a
 
 script:
+  - mark: start
   - send: { as: first-within, count: 2, headers: { x-smg-tenant-id: first } }
   - send: { as: first-over, headers: { x-smg-tenant-id: first } }
   - send: { as: second, count: 2, headers: { x-smg-tenant-id: second } }
@@ -23,7 +24,7 @@ expect:
       headers:
         # Two a minute frees one request each 30 seconds; at 4 a minute
         # it would be 15.
-        retry-after: { min: 20, max: 30 }
+        retry-after: { min: 30, max: 30, less_seconds_since: start }
   - answers:
       of: second
       status: 200

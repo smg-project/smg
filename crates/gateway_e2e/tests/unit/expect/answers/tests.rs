@@ -15,14 +15,74 @@ fn a_header_rule_holds_of_a_value_or_of_none() {
         ("{ present: true, min: 1, max: 15 }", true, false, false),
     ] {
         let rule = rule(text);
-        assert_eq!(header_holds(&rule, Some(&seven)), of_seven, "{text} of 7");
         assert_eq!(
-            header_holds(&rule, Some(&word)),
+            header_holds(&rule, Some(&seven), Duration::ZERO, None),
+            of_seven,
+            "{text} of 7"
+        );
+        assert_eq!(
+            header_holds(&rule, Some(&word), Duration::ZERO, None),
             of_word,
             "{text} of a word"
         );
-        assert_eq!(header_holds(&rule, None), of_none, "{text} of no header");
+        assert_eq!(
+            header_holds(&rule, None, Duration::ZERO, None),
+            of_none,
+            "{text} of no header"
+        );
     }
+}
+
+#[test]
+fn less_seconds_since_lowers_min_by_whole_seconds_rounded_up() {
+    let rule: HeaderRule =
+        serde_yaml::from_str("{ min: 30, max: 30, less_seconds_since: start }").unwrap();
+    let mark = Duration::from_millis(1000);
+    // 0 ms elapsed -> min stays 30.
+    assert!(header_holds(
+        &rule,
+        Some(&"30".to_string()),
+        Duration::from_millis(1000),
+        Some(mark)
+    ));
+    assert!(!header_holds(
+        &rule,
+        Some(&"29".to_string()),
+        Duration::from_millis(1000),
+        Some(mark)
+    ));
+    // 1 ms elapsed -> 1 whole second -> min becomes 29.
+    assert!(header_holds(
+        &rule,
+        Some(&"29".to_string()),
+        Duration::from_millis(1001),
+        Some(mark)
+    ));
+    assert!(!header_holds(
+        &rule,
+        Some(&"28".to_string()),
+        Duration::from_millis(1001),
+        Some(mark)
+    ));
+    // 6200 ms elapsed -> 7 whole seconds -> min becomes 23, max stays 30.
+    assert!(header_holds(
+        &rule,
+        Some(&"23".to_string()),
+        Duration::from_millis(7200),
+        Some(mark)
+    ));
+    assert!(!header_holds(
+        &rule,
+        Some(&"22".to_string()),
+        Duration::from_millis(7200),
+        Some(mark)
+    ));
+    assert!(!header_holds(
+        &rule,
+        Some(&"31".to_string()),
+        Duration::from_millis(7200),
+        Some(mark)
+    ));
 }
 
 /// The definition of `in_turn`, written out plainly: n is the number of

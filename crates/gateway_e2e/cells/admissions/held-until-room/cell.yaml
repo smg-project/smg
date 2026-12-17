@@ -27,10 +27,8 @@ script:
       as: ahead
       open: true
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
-  # The script goes on within 2 seconds of that send, or the cell fails.
   - until:
       report_read: { worker: a, running: 1 }
-      within_ms: 2000
   # One output token: placed at once, it is answered in one pass.
   - send:
       as: behind
@@ -40,14 +38,11 @@ expect:
   - answers:
       of: prime
       status: 200
-  # Held, it waits out what is left of the 6 seconds of `ahead`: 4 seconds
-  # at the least, since it was sent within 2. It is then placed within a
-  # second, the engine's look for room, and answered in its own pass:
-  # under 8 seconds in all, with a second to spare.
+  # Held until `ahead` frees the worker, so it ends after `ahead`.
   - answers:
       of: behind
       status: 200
-      took_ms: { min: 3000, max: 9000 }
+      ended_after: ahead
   - received: { a: 3 }
   - metric:
       name: smg_policy_admission_requests_total

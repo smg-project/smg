@@ -7,6 +7,7 @@ workers:
 
 script:
   # A check that wanted room for the cap of 800 would refuse the second.
+  - mark: start
   - send:
       as: within
       count: 2
@@ -27,7 +28,7 @@ expect:
       status: 429
       code: policy_rate_limit_exceeded
       headers:
-        retry-after: { min: 9, max: 12 }
+        retry-after: { min: 12, max: 12, less_seconds_since: start }
   - received: { a: 2 }
   - metric:
       name: smg_policy_admission_rate_limit_requests_total

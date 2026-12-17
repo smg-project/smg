@@ -6,6 +6,7 @@ workers:
     args: [--output-tokens, "600"]
 
 script:
+  - mark: start
   - send: { as: short-prompt }
   - send: { as: long-prompt, prompt_tokens: 600 }
 
@@ -23,7 +24,7 @@ expect:
       status: 429
       code: policy_rate_limit_exceeded
       headers:
-        retry-after: { min: 20, max: 23 }
+        retry-after: { min: 23, max: 23, less_seconds_since: start }
   - received: { a: 1 }
   - metric:
       name: smg_policy_admission_rate_limit_requests_total

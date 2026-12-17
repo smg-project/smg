@@ -73,7 +73,7 @@ expect:
   - answers:
       of: high
       status: 200
-      took_ms: { max: 3000 }
+      ended_before: low
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "100", result: passed }

@@ -7,6 +7,7 @@ workers:
     args: [--engine, realistic]
 
 script:
+  - mark: start
   - send: { as: within, prompt_tokens: 600 }
   - send: { as: over, prompt_tokens: 600 }
 
@@ -24,7 +25,7 @@ expect:
       status: 429
       code: policy_rate_limit_exceeded
       headers:
-        retry-after: { min: 20, max: 23 }
+        retry-after: { min: 23, max: 23, less_seconds_since: start }
   - received: { a: 1 }
   - metric:
       name: smg_policy_admission_rate_limit_requests_total

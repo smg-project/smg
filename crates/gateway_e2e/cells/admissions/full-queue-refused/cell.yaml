@@ -52,7 +52,7 @@ expect:
       worker: { a: 0 }
       headers:
         retry-after: { min: 1, max: 5 }
-      took_ms: { max: 3000 }
+      ended_before: { of: contenders, status: 200 }
   - answers:
       of: after-release
       status: 200

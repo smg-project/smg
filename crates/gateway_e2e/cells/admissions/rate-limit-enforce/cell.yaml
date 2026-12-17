@@ -4,6 +4,7 @@ workers:
   - name: a
 
 script:
+  - mark: start
   - send: { as: within, count: 2 }
   - send: { as: over, count: 3 }
 
@@ -15,14 +16,14 @@ expect:
   # rate-limit-tenants.md: the bucket "starts full" and "refills evenly,
   # the whole amount in a minute", so one request every 30 seconds; and
   # `Retry-After` "is the wait until every limit that refused has room for
-  # the request, rounded up to a whole second". The script takes well
-  # under five seconds, so the hint is 30 less the time gone, rounded up.
+  # the request, rounded up to a whole second": 30 less the seconds since
+  # the budget's first use.
   - answers:
       of: over
       status: 429
       code: policy_rate_limit_exceeded
       headers:
-        retry-after: { min: 25, max: 30 }
+        retry-after: { min: 30, max: 30, less_seconds_since: start }
   - received: { a: 2 }
   - metric:
       name: smg_policy_admission_rate_limit_requests_total

@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -15,7 +16,8 @@ use tokio::{
 };
 
 use super::{
-    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, Seen, CHAT, POLL,
+    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, OpenEnded, Seen, CHAT,
+    POLL,
 };
 use crate::{bed::Bed, cell::SendStep, http};
 
@@ -36,11 +38,14 @@ const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sends a step's requests: read whole into `seen`, or left open in `open`
 /// until the workers have counted them. A held send waits for no count: it
 /// leaves in `held` the count of requests held before it, and how many it sends.
+#[expect(clippy::too_many_arguments)]
 pub(super) async fn run<'a>(
     send: &'a SendStep,
     bed: &mut Bed,
     client: &Client,
+    started: Instant,
     open: &mut JoinSet<Result<()>>,
+    open_ended: &OpenEnded,
     own: &mut BTreeMap<&'a str, u64>,
     held: &mut Option<(f64, u64)>,
     seen: &mut Seen,
@@ -62,8 +67,26 @@ pub(super) async fn run<'a>(
         *held = Some((held_so_far(&page), sent));
     }
     if send.open {
+        open_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(send.name.clone(), vec![None; send.count as usize]);
         for (number, request) in requests.into_iter().enumerate() {
-            open.spawn(held_open(send.name.clone(), number, request));
+            let name = send.name.clone();
+            let ended = Arc::clone(open_ended);
+            open.spawn(async move {
+                held_open(name.clone(), number, request).await?;
+                let at = started.elapsed();
+                if let Some(slot) = ended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&name)
+                    .and_then(|slots| slots.get_mut(number))
+                {
+                    *slot = Some(at);
+                }
+                Ok(())
+            });
         }
         // The requests are on their way: each is counted when it
         // arrives, and the step ends when all are. So nothing of
@@ -80,9 +103,9 @@ pub(super) async fn run<'a>(
         }
     } else {
         let mut answers = if send.at_once.together() {
-            together(requests).await
+            together(requests, started).await
         } else {
-            in_turn(requests).await
+            in_turn(requests, started).await
         };
         for answer in &mut answers {
             answer.worker = served_by(answer, send, bed);
@@ -240,20 +263,20 @@ fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
 
 /// Sends the requests one after another, each when the one before it was
 /// answered.
-async fn in_turn(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+async fn in_turn(requests: Vec<RequestBuilder>, started: Instant) -> Vec<Answer> {
     let mut answers = Vec::with_capacity(requests.len());
     for request in requests {
-        answers.push(answer(request).await);
+        answers.push(answer(request, started).await);
     }
     answers
 }
 
 /// Sends the requests together. The answers stand in the requests' order.
-async fn together(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+async fn together(requests: Vec<RequestBuilder>, started: Instant) -> Vec<Answer> {
     let mut answers = vec![Answer::none("the request was not sent".to_string()); requests.len()];
     let mut sent = JoinSet::new();
     for (index, request) in requests.into_iter().enumerate() {
-        sent.spawn(async move { (index, answer(request).await) });
+        sent.spawn(async move { (index, answer(request, started).await) });
     }
     while let Some(joined) = sent.join_next().await {
         if let Ok((index, answer)) = joined {
@@ -266,7 +289,7 @@ async fn together(requests: Vec<RequestBuilder>) -> Vec<Answer> {
 }
 
 /// Sends one request and reads its answer to the end.
-async fn answer(request: RequestBuilder) -> Answer {
+async fn answer(request: RequestBuilder, started: Instant) -> Answer {
     let start = Instant::now();
     let read = async {
         let response = request.timeout(ANSWER_TIMEOUT).send().await?;
@@ -291,7 +314,10 @@ async fn answer(request: RequestBuilder) -> Answer {
         },
         Err(error) => Answer::none(format!("{:#}", anyhow::Error::from(error))),
     };
-    answer.took_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let now = Instant::now();
+    answer.took_ms =
+        u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
+    answer.ended_at = now.saturating_duration_since(started);
     answer
 }
 

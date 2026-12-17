@@ -8,6 +8,7 @@ workers:
   - name: a
 
 script:
+  - mark: start
   - send: { as: short-within, count: 2, headers: { x-smg-tenant-id: short } }
   - send: { as: short-over, headers: { x-smg-tenant-id: short } }
   - send: { as: minute, count: 3 }
@@ -22,7 +23,7 @@ expect:
       status: 429
       code: policy_rate_limit_exceeded
       headers:
-        retry-after: { min: 3, max: 5 }
+        retry-after: { min: 5, max: 5, less_seconds_since: start }
   - answers:
       of: minute
       status: 200
