@@ -35,7 +35,8 @@ use crate::{
         processor::{PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor},
         scratch,
         transforms::{
-            pil_to_filter, resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes, TransformError,
+            pil_to_filter, resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes, ClipBicubic,
+            TransformError,
         },
     },
 };
@@ -387,6 +388,26 @@ impl Layout {
         Ok(Cow::Owned(resized.into_raw()))
     }
 
+    /// [`Self::pixels`], reusing `shared` when it matches this frame's source size.
+    fn pixels_shared<'a>(
+        &self,
+        raw: Cow<'a, [u8]>,
+        source_w: usize,
+        source_h: usize,
+        filter: FilterType,
+        shared: Option<&ClipBicubic>,
+    ) -> Result<Cow<'a, [u8]>, TransformError> {
+        if (self.height, self.width) == (source_h, source_w) {
+            return Ok(raw);
+        }
+        if let Some(bytes) = shared
+            .and_then(|kernels| kernels.resize(source_w as u32, source_h as u32, raw.as_ref()))
+        {
+            return Ok(Cow::Owned(bytes));
+        }
+        self.pixels(raw, source_w, source_h, filter)
+    }
+
     /// `(x, y)` per patch in reading order into `positions`, `-1` for the
     /// padding after them.
     fn write_positions(&self, positions: &mut [i64]) {
@@ -404,46 +425,163 @@ impl Layout {
     }
 }
 
-/// One image or frame appended to its batch: its patches in reading order,
-/// then the zero padding to `max_patches * patch_pixels` values, onto
-/// `values`, and its `max_patches * 2` positions onto `positions`; the
-/// soft-token count.
-fn encode<F: RgbSource>(
-    frame: &F,
+/// Byte size of one default 16x16 RGB patch gathered on the stack before vector conversion.
+const PATCH_STACK_BYTES: usize = DEFAULT_PATCH_SIZE * DEFAULT_PATCH_SIZE * CHANNELS;
+
+/// Per-batch state shared across frames in [`stack`]: pixel writer and cached resize kernels.
+struct BatchEncoder<'a> {
     params: Params,
-    pixels: &Pixels,
-    values: &mut Vec<f32>,
-    positions: &mut Vec<i64>,
-) -> Result<usize, TransformError> {
-    let (source_w, source_h) = frame.dimensions();
-    let (source_w, source_h) = (source_w as usize, source_h as usize);
-    let layout = Layout::new(source_w, source_h, params, pixels)?;
-    let patch_pixels = params.patch_pixels();
-    let end = values.len() + params.max_patches() * patch_pixels;
-    let data = layout.pixels(frame.rgb()?, source_w, source_h, pixels.filter)?;
-    let lut = &pixels.lut;
+    pixels: &'a Pixels,
+    writer: Option<WireWriter>,
+    shared: Option<ClipBicubic>,
+}
+
+impl<'a> BatchEncoder<'a> {
+    fn new(params: Params, pixels: &'a Pixels) -> Self {
+        let writer = (cfg!(target_endian = "little") && pixels.one_table())
+            .then(|| WireWriter::new(&pixels.norm, EncoderDtype::Float32))
+            .flatten();
+        Self {
+            params,
+            pixels,
+            writer,
+            shared: None,
+        }
+    }
+
+    /// Reuse the cached clip kernel for `source`, or build one when more frames remain.
+    fn shared_resize(
+        &mut self,
+        remaining: usize,
+        source: (u32, u32),
+        layout: &Layout,
+    ) -> Option<&ClipBicubic> {
+        if self.pixels.filter != FilterType::CatmullRom
+            || (layout.height, layout.width) == (source.1 as usize, source.0 as usize)
+        {
+            return None;
+        }
+        if self
+            .shared
+            .as_ref()
+            .is_some_and(|kernels| kernels.takes(source.0, source.1))
+        {
+            return self.shared.as_ref();
+        }
+        if remaining > 1 {
+            let target = (
+                u32::try_from(layout.width).ok()?,
+                u32::try_from(layout.height).ok()?,
+            );
+            self.shared = ClipBicubic::torch_aa(remaining, source, target);
+            self.shared.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Write one frame's patches and zero padding into `band`, returning its layout.
+    fn encode<F: RgbSource>(
+        &mut self,
+        frame: &F,
+        remaining: usize,
+        band: &mut [f32],
+    ) -> Result<Layout, TransformError> {
+        let (src_w, src_h) = frame.dimensions();
+        let (source_w, source_h) = (src_w as usize, src_h as usize);
+        let layout = Layout::new(source_w, source_h, self.params, self.pixels)?;
+        let filter = self.pixels.filter;
+        let shared = self.shared_resize(remaining, (src_w, src_h), &layout);
+        let data = layout.pixels_shared(frame.rgb()?, source_w, source_h, filter, shared)?;
+        let written = if let Some(writer) = self.writer.as_ref() {
+            write_patches_with_writer(writer, &data, &layout, self.params, band)
+        } else {
+            write_patches_with_lut(&self.pixels.lut, &data, &layout, self.params, band)
+        };
+        band[written..].fill(0.0);
+        Ok(layout)
+    }
+}
+
+/// Convert `data`'s patches into `band` via `writer`, returning the count of floats written.
+fn write_patches_with_writer(
+    writer: &WireWriter,
+    data: &[u8],
+    layout: &Layout,
+    params: Params,
+    band: &mut [f32],
+) -> usize {
+    let run = params.patch * CHANNELS;
     let row_bytes = layout.width * CHANNELS;
-    for patch_y in 0..layout.grid_h {
-        for patch_x in 0..layout.grid_w {
-            // Patch elements run `[dy][dx][channel]`, the interleaved layout
-            // of the source rows (the reference's `(ph, pw, p, p, c)` view).
-            for dy in 0..params.patch {
-                let source =
-                    (patch_y * params.patch + dy) * row_bytes + patch_x * params.patch * CHANNELS;
-                let row = &data[source..source + params.patch * CHANNELS];
-                values.extend(
-                    row.iter()
-                        .zip(lut.iter().cycle())
-                        .map(|(value, lut)| lut[*value as usize]),
+    let patch_bytes = params.patch_pixels();
+    let band_bytes: &mut [u8] = bytemuck::cast_slice_mut(band);
+    let mut written = 0;
+    if patch_bytes <= PATCH_STACK_BYTES {
+        let mut patch_buf = [0_u8; PATCH_STACK_BYTES];
+        let dst_patch_bytes = patch_bytes * size_of::<f32>();
+        for patch_y in 0..layout.grid_h {
+            for patch_x in 0..layout.grid_w {
+                for dy in 0..params.patch {
+                    let source = (patch_y * params.patch + dy) * row_bytes + patch_x * run;
+                    let dst_at = dy * run;
+                    patch_buf[dst_at..dst_at + run].copy_from_slice(&data[source..source + run]);
+                }
+                writer.write_run(
+                    &mut band_bytes[written..written + dst_patch_bytes],
+                    &patch_buf[..patch_bytes],
+                    0,
                 );
+                written += dst_patch_bytes;
+            }
+        }
+    } else {
+        let run_bytes = run * size_of::<f32>();
+        for patch_y in 0..layout.grid_h {
+            for patch_x in 0..layout.grid_w {
+                for dy in 0..params.patch {
+                    let source = (patch_y * params.patch + dy) * row_bytes + patch_x * run;
+                    writer.write_run(
+                        &mut band_bytes[written..written + run_bytes],
+                        &data[source..source + run],
+                        0,
+                    );
+                    written += run_bytes;
+                }
             }
         }
     }
-    values.resize(end, 0.0);
-    let start = positions.len();
-    positions.resize(start + params.max_patches() * 2, 0);
-    layout.write_positions(&mut positions[start..]);
-    Ok(layout.num_patches() / (params.pool * params.pool))
+    written / size_of::<f32>()
+}
+
+/// Convert `data`'s patches into `band` using per-channel tables, returning floats written.
+fn write_patches_with_lut(
+    lut: &[[f32; 256]; 3],
+    data: &[u8],
+    layout: &Layout,
+    params: Params,
+    band: &mut [f32],
+) -> usize {
+    let run = params.patch * CHANNELS;
+    let row_bytes = layout.width * CHANNELS;
+    let [red, green, blue] = lut;
+    let mut written = 0;
+    for patch_y in 0..layout.grid_h {
+        for patch_x in 0..layout.grid_w {
+            for dy in 0..params.patch {
+                let source = (patch_y * params.patch + dy) * row_bytes + patch_x * run;
+                for (dst, &[r, g, b]) in band[written..written + run]
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(data[source..source + run].as_chunks::<3>().0)
+                {
+                    *dst = [red[r as usize], green[g as usize], blue[b as usize]];
+                }
+                written += run;
+            }
+        }
+    }
+    written
 }
 
 /// [`encode`] straight into the wire: the patches of one image or frame
@@ -493,24 +631,41 @@ fn stack<'a, F: RgbSource + 'a>(
 ) -> Result<(Array3<f32>, ModelSpecificValue, Vec<usize>), TransformError> {
     let count = frames.len();
     let (max_patches, patch_pixels) = (params.max_patches(), params.patch_pixels());
-    // Every frame encodes straight into the batch, each element written once
-    // into one plain allocation: a zeroed allocation of this size costs the
-    // allocator's page faults, and the patches overwrite all of it but the
-    // padding. Counted and reserved before the first resize, so a batch too
-    // large to count or to reserve is the request's error before that work.
-    let elements = max_patches
-        .checked_mul(patch_pixels)
-        .and_then(|frame| frame.checked_mul(count))
-        .ok_or_else(|| {
-            TransformError::ReserveRefused("Gemma 4 patch batch size overflow".into())
-        })?;
-    // From the thread's float pool, where the tensor a sent request wrote out
-    // went back.
-    let mut values = scratch::try_take_f32_cap(elements).map_err(refused)?;
-    let mut positions = Vec::with_capacity(count * max_patches * 2);
-    let tokens = frames
-        .map(|frame| encode(frame, params, pixels, &mut values, &mut positions))
-        .collect::<Result<Vec<_>, _>>()?;
+    let frame_values = max_patches.checked_mul(patch_pixels).ok_or_else(|| {
+        TransformError::ReserveRefused("Gemma 4 patch batch size overflow".into())
+    })?;
+    let elements = frame_values.checked_mul(count).ok_or_else(|| {
+        TransformError::ReserveRefused("Gemma 4 patch batch size overflow".into())
+    })?;
+    let pos_per_frame = max_patches * 2;
+    let pos_len = pos_per_frame.checked_mul(count).ok_or_else(|| {
+        TransformError::ReserveRefused("Gemma 4 patch batch size overflow".into())
+    })?;
+    // Pooled buffer reused without clearing; each frame writes all its patches and padding.
+    let mut values = scratch::try_take_f32_for_whole_write(elements).map_err(refused)?;
+    let mut encoder = BatchEncoder::new(params, pixels);
+    let mut layouts = Vec::with_capacity(count);
+    for (index, (frame, band)) in frames
+        .zip(values.chunks_exact_mut(frame_values))
+        .enumerate()
+    {
+        layouts.push(encoder.encode(frame, count - index, band)?);
+    }
+    // Release resize kernels and writer tables before allocating `positions` to keep peak live
+    // bytes below the per-frame resize peak.
+    drop(encoder);
+    let mut positions = Vec::new();
+    positions.try_reserve_exact(pos_len).map_err(refused)?;
+    positions.resize(pos_len, 0);
+    let pool_area = params.pool * params.pool;
+    let mut tokens = Vec::with_capacity(count);
+    for (layout, pos) in layouts
+        .iter()
+        .zip(positions.chunks_exact_mut(pos_per_frame))
+    {
+        layout.write_positions(pos);
+        tokens.push(layout.num_patches() / pool_area);
+    }
     let tensor = Array3::from_shape_vec((count, max_patches, patch_pixels), values)
         .map_err(|error| shape(format!("failed to build Gemma 4 patches: {error}")))?;
     let positions = ModelSpecificValue::IntTensor {
@@ -964,8 +1119,12 @@ mod tests {
             do_resize: false,
             ..Pixels::from_config(&image_config()).unwrap()
         };
-        let (mut values, mut positions) = (Vec::new(), Vec::new());
-        let tokens = encode(&frame, params, &pipeline, &mut values, &mut positions).unwrap();
+        let mut values = vec![f32::NAN; params.max_patches() * params.patch_pixels()];
+        let mut positions = vec![99_i64; params.max_patches() * 2];
+        let mut encoder = BatchEncoder::new(params, &pipeline);
+        let layout = encoder.encode(&frame, 1, &mut values).unwrap();
+        layout.write_positions(&mut positions);
+        let tokens = layout.num_patches() / (params.pool * params.pool);
         let (patch, patch_pixels) = (params.patch, params.patch_pixels());
         let (grid_w, grid_h) = (width / patch, height / patch);
         let mut expected = vec![0.0_f32; params.max_patches() * patch_pixels];
@@ -1262,5 +1421,178 @@ mod tests {
             Err(TransformError::ShapeError(message))
                 if message == "Gemma 4 patch output size overflow"
         ));
+    }
+
+    /// Reused scratch storage filled with NaN is overwritten completely, padding included.
+    #[test]
+    fn reused_poisoned_scratch_writes_every_patch_and_zero_padding() {
+        std::thread::spawn(|| {
+            let processor =
+                Gemma4Processor::from_config_for(&video_config(), Modality::Video).unwrap();
+            let frames = vec![gradient(320, 240, 11); 3];
+            let clip = VideoClipOptions::sampled_at(2.0);
+            let elements = 3 * 630 * 768;
+            // Prime this thread's float pool so `give_f32` retains the poisoned buffer.
+            drop(scratch::take_f32_cap(16));
+            scratch::give_f32(vec![f32::from_bits(0x7fc0_1234); elements]);
+            let first = processor.preprocess_video(&frames, &clip).unwrap();
+            let first_bits: Vec<u32> = first
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert!(
+                first_bits.iter().all(|&b| !f32::from_bits(b).is_nan()),
+                "no stale NaN may survive"
+            );
+            // Frame 0 has 567 real patches; patches 567..630 must be exact +0.0.
+            assert!(
+                first_bits[567 * 768..630 * 768].iter().all(|&b| b == 0),
+                "padding must be overwritten with +0.0"
+            );
+            scratch::give_f32(vec![42.0_f32; elements]);
+            let second = processor.preprocess_video(&frames, &clip).unwrap();
+            let second_bits: Vec<u32> = second
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(first_bits, second_bits);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Mixed-size batches (including transposed equal-byte sizes) never reuse the wrong kernel.
+    #[test]
+    fn mixed_size_batches_match_single_image_resizes() {
+        let processor = Gemma4Processor::from_config_for(&image_config(), Modality::Image).unwrap();
+        let a = gradient(120, 80, 1);
+        let b = gradient(80, 120, 2);
+        let c = gradient(192, 108, 3);
+        let batches = [vec![&a, &b], vec![&a, &a, &b, &b], vec![&a, &b, &c, &a]];
+        for batch in batches {
+            let stacked = processor.preprocess(&batch).unwrap();
+            let stacked_vals = stacked.encoder_input.as_f32();
+            for (idx, image) in batch.iter().enumerate() {
+                let single = processor.preprocess(&[*image]).unwrap();
+                assert_eq!(
+                    stacked_vals.index_axis(ndarray::Axis(0), idx),
+                    single
+                        .encoder_input
+                        .as_f32()
+                        .index_axis(ndarray::Axis(0), 0),
+                    "frame {idx} of batch len {}",
+                    batch.len()
+                );
+            }
+        }
+    }
+
+    /// Distinct per-channel norms, non-bicubic filters, and non-default patch sizes stay exact.
+    #[test]
+    fn distinct_channels_non_bicubic_filters_and_other_patch_sizes_stay_exact() {
+        let clip = VideoClipOptions::sampled_at(2.0);
+        // 1. Distinct per-channel normalization takes the per-channel LUT path.
+        let norm_cfg: PreProcessorConfig = serde_json::from_value(serde_json::json!({
+            "do_normalize": true,
+            "do_resize": false,
+            "image_mean": [0.2, 0.5, 0.8],
+            "image_std": [0.4, 0.5, 0.6],
+            "video_processor_type": "Gemma4VideoProcessor"
+        }))
+        .unwrap();
+        let norm_proc = Gemma4Processor::from_config_for(&norm_cfg, Modality::Video).unwrap();
+        let pixels = gradient_rgb(96, 48, 5);
+        let frame_ref = RgbFrameRef {
+            width: 96,
+            height: 48,
+            data: &pixels,
+        };
+        let norm_out = norm_proc
+            .preprocess_video_rgb(&[frame_ref, frame_ref], &clip)
+            .unwrap();
+        let lut = pixel_norm(&norm_cfg).unwrap().table_f32();
+        let vals = norm_out.encoder_input.as_f32();
+        for c in 0..3 {
+            assert_eq!(
+                vals[[0, 0, c]].to_bits(),
+                lut[c][pixels[c] as usize].to_bits()
+            );
+            assert_eq!(
+                vals[[1, 0, c]].to_bits(),
+                lut[c][pixels[c] as usize].to_bits()
+            );
+        }
+
+        // 2. Non-bicubic filters (Triangle = 2, Nearest = 0) never enter ClipBicubic::torch_aa.
+        for resample in [0_u64, 2] {
+            let cfg: PreProcessorConfig = serde_json::from_value(serde_json::json!({
+                "resample": resample,
+                "video_processor_type": "Gemma4VideoProcessor"
+            }))
+            .unwrap();
+            let proc = Gemma4Processor::from_config_for(&cfg, Modality::Video).unwrap();
+            let frames = [gradient(120, 90, 3), gradient(120, 90, 7)];
+            let multi = proc.preprocess_video(&frames, &clip).unwrap();
+            for (idx, frame) in frames.iter().enumerate() {
+                let single = proc
+                    .preprocess_video(std::slice::from_ref(frame), &clip)
+                    .unwrap();
+                assert_eq!(
+                    multi
+                        .encoder_input
+                        .as_f32()
+                        .index_axis(ndarray::Axis(0), idx),
+                    single
+                        .encoder_input
+                        .as_f32()
+                        .index_axis(ndarray::Axis(0), 0),
+                    "resample={resample} frame {idx}"
+                );
+            }
+        }
+
+        // 3. Patch sizes below (8) and above (24) the 16x16 stack buffer match one-pass wire.
+        for patch_size in [8_usize, 24] {
+            let cfg: PreProcessorConfig = serde_json::from_value(serde_json::json!({
+                "patch_size": patch_size,
+                "video_processor_type": "Gemma4VideoProcessor"
+            }))
+            .unwrap();
+            let proc = Gemma4Processor::from_config_for(&cfg, Modality::Video).unwrap();
+            let frames = [gradient(120, 90, 4), gradient(120, 90, 9)];
+            let multi = proc.preprocess_video(&frames, &clip).unwrap();
+            for (idx, frame) in frames.iter().enumerate() {
+                let single = proc
+                    .preprocess_video(std::slice::from_ref(frame), &clip)
+                    .unwrap();
+                assert_eq!(
+                    multi
+                        .encoder_input
+                        .as_f32()
+                        .index_axis(ndarray::Axis(0), idx),
+                    single
+                        .encoder_input
+                        .as_f32()
+                        .index_axis(ndarray::Axis(0), 0),
+                    "patch_size={patch_size} frame {idx}"
+                );
+            }
+            let img_proc = Gemma4Processor::from_config_for(&cfg, Modality::Image).unwrap();
+            let refs = [&frames[0], &frames[1]];
+            let two_pass = img_proc.preprocess(&refs).unwrap();
+            let one_pass = img_proc
+                .preprocess_wire(&refs, EncoderDtype::Float32)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                two_pass.encoder_input.write_as(EncoderDtype::Float32),
+                one_pass.encoder_input.write_as(EncoderDtype::Float32),
+                "patch_size={patch_size} wire parity"
+            );
+        }
     }
 }
