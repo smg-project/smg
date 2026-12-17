@@ -4211,12 +4211,14 @@ pub(crate) mod tests {
     /// The split `step_withheld` roads preserve both validation invariants:
     /// a first incomplete `BYTES` token validates 0 bytes, invalid continuation
     /// runs (1, 2, 8, 40, 400 of lead, continuation, and alternating bytes)
-    /// validate each byte once plus one lossy completion pass, and
-    /// `step_first_other` handles `SPECIAL_BYTES` and `OVERFLOW_*` entries
-    /// both as first tokens and after withheld bytes.
+    /// validate each byte once plus one lossy completion pass,
+    /// `step_first_other` handles `SPECIAL_BYTES` and `OVERFLOW_*` first
+    /// tokens, the continuation road takes `SPECIAL_BYTES` and `OVERFLOW_TEXT`
+    /// after withheld bytes, and a first `BYTES` token that settles on its own
+    /// leaves the fast road open.
     #[test]
     fn step_withheld_first_other_and_continuation_validate_exact_bytes() {
-        let mut b = ByteLevelTableBuilder::with_limits(9, 1024, 4);
+        let mut b = ByteLevelTableBuilder::with_limits(10, 1024, 4);
         b.push(&[0xC3], false); // 0: incomplete BYTES (< incomplete_end)
         b.push(&[0xFF], false); // 1: invalid lead BYTES
         b.push(&[0x80], false); // 2: stray continuation BYTES
@@ -4226,7 +4228,10 @@ pub(crate) mod tests {
         b.push(b"<spec>", true); // 6: OVERFLOW_SPECIAL_TEXT
         b.push(&[0xFF, 0xFE, 0xFD, 0xFC, 0xFB], false); // 7: OVERFLOW_BYTES
         b.push(&[0x80, 0x81, 0x82, 0x83, 0x84], true); // 8: OVERFLOW_SPECIAL_BYTES
+        b.push(&[0xFF, b'a'], false); // 9: BYTES that settles on its own
         let table = b.finish();
+        assert_eq!(table.entries[9].flag(), BYTES);
+        assert!(table.entries[9].span().start >= table.incomplete_end);
         assert_eq!(table.entries[4].flag(), SPECIAL_BYTES);
         assert_eq!(table.entries[5].flag(), OVERFLOW_TEXT);
         assert_eq!(table.entries[6].flag(), OVERFLOW_SPECIAL_TEXT);
@@ -4294,5 +4299,15 @@ pub(crate) mod tests {
         assert!(!dec.step_into(4, &mut out).expect("spec_bytes cont"));
         assert!(dec.step_into(5, &mut out).expect("ov_text cont"));
         assert_eq!(out, "\u{FFFD}\u{FFFD}hello!");
+
+        // 4. A first `BYTES` token that settles on its own leaves the fast
+        //    road open: the next `TEXT` token validates nothing.
+        dec.reset();
+        out.clear();
+        assert!(dec.step_into(9, &mut out).expect("settles alone"));
+        let before = validated_bytes();
+        assert!(dec.step_into(3, &mut out).expect("fast road stays open"));
+        assert_eq!(validated_bytes() - before, 0);
+        assert_eq!(out, "\u{FFFD}aa");
     }
 }
