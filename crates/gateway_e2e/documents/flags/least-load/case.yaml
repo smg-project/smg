@@ -9,3 +9,12 @@ flags:
   - --least-load-mean-prefill-tokens
   - "512"
 expected: spec.yaml
+decisions:
+  workers:
+    - name: light
+      load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.1 }
+    - name: heavy
+      load: { num_running_reqs: 1, num_waiting_reqs: 4, token_usage: 0.7 }
+  requests:
+    - count: 4
+      worker: light

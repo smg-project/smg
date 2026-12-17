@@ -16,16 +16,16 @@ use crate::codec::tensor::{TensorFields, WireArrayData, WireTensor};
 /// Python: `list[MultiModalFeatureSpec] | None` (`vllm/v1/engine/__init__.py`).
 pub type MmFeatures = Vec<MmFeatureSpec>;
 
-/// A single multimodal input with its processed data and metadata. A request
-/// containing multiple multimodal items carries one `MmFeatureSpec` per item.
+/// A single multimodal input with its processed data and metadata; a request with several
+/// carries one `MmFeatureSpec` per item.
 ///
 /// Python: `MultiModalFeatureSpec` (`vllm/multimodal/inputs.py`), a dataclass —
 /// encodes as a string-keyed msgpack map.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MmFeatureSpec {
-    /// Processed multimodal data for this item. `None` only when the engine's
-    /// receiver cache already holds `identifier` — an external frontend that
-    /// does not mirror that cache protocol must always send the full data.
+    /// Processed multimodal data for this item. `None` only when the engine's receiver cache
+    /// already holds `identifier`; an external frontend that does not mirror that cache protocol
+    /// must always send the full data.
     pub data: Option<MmKwargsItem>,
 
     /// The input modality, e.g. `"image"`, `"audio"`, `"video"`.
@@ -34,8 +34,7 @@ pub struct MmFeatureSpec {
     /// The hash for caching encoder outputs (with LoRA prefix if applicable).
     pub identifier: String,
 
-    /// The location of the `modality` tokens corresponding to this item in
-    /// the prompt.
+    /// The location of the `modality` tokens of this item in the prompt.
     pub mm_position: PlaceholderRange,
 
     /// The hash for caching processor outputs (without LoRA prefix).
@@ -150,8 +149,8 @@ pub enum MmField {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MmBatchedField {
-    /// If `true`, this field is excluded from being moved to the accelerator
-    /// when multimodal items are grouped and batched.
+    /// If `true`, this field is excluded from being moved to the accelerator when items are
+    /// grouped and batched.
     pub keep_on_cpu: bool,
 }
 
@@ -166,8 +165,7 @@ pub struct MmFlatField {
     /// The dimension to extract data from, default 0.
     pub dim: i32,
 
-    /// If `true`, this field is excluded from being moved to the accelerator
-    /// when multimodal items are grouped and batched.
+    /// As [`MmBatchedField::keep_on_cpu`].
     pub keep_on_cpu: bool,
 }
 
@@ -177,8 +175,7 @@ pub struct MmFlatField {
 pub struct MmSharedField {
     pub batch_size: usize,
 
-    /// If `true`, this field is excluded from being moved to the accelerator
-    /// when multimodal items are grouped and batched.
+    /// As [`MmBatchedField::keep_on_cpu`].
     pub keep_on_cpu: bool,
 }
 
@@ -340,8 +337,7 @@ mod tests {
             );
         }
 
-        // The tensor payload must reach the wire as the 3-tuple
-        // (dtype, shape, ext-3 raw view).
+        // The tensor payload must reach the wire as the 3-tuple (dtype, shape, ext-3 raw view).
         let data = entries
             .iter()
             .find(|(k, _)| k.as_str() == Some("data"))

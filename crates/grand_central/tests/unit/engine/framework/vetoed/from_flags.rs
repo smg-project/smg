@@ -9,6 +9,15 @@ use crate::{
 fn ring_flags() -> RoutingSettings {
     RoutingSettings {
         policy: PolicySettings::ConsistentHashing,
+        ..unlimited()
+    }
+}
+
+/// The worker flags supply the only overload verdict in these cases.
+fn unlimited() -> RoutingSettings {
+    RoutingSettings {
+        worker_overload_waiting_requests: None,
+        worker_overload_token_usage: None,
         ..RoutingSettings::default()
     }
 }
@@ -39,7 +48,7 @@ bindings:
         ..ring_flags()
     };
     let active = settings
-        .policy_document_in_force(&RoutingSettings::default())
+        .policy_document_in_force(&unlimited())
         .expect("the settings agree with the saved ring");
     assert_eq!(active, saved);
     assert_eq!(
@@ -57,6 +66,10 @@ bindings:
     profile.score =
         serde_yaml::from_str("[{consistent-hash: {session_key_keeps_overloaded_owner: true}}]")
             .expect("the explicit setting");
+    saved.bindings[0].overload = Some(OverloadSpec {
+        enabled: false,
+        ..OverloadSpec::default()
+    });
     assert_eq!(
         saved,
         ring_flags().policy_document().expect("the printed policy")
@@ -105,7 +118,7 @@ fn startup_compares_each_saved_ring_with_the_settings_of_its_own_profile() {
             policy_spec: Some(saved.clone()),
             ..settings.clone()
         };
-        let active = config.policy_document_in_force(&RoutingSettings::default());
+        let active = config.policy_document_in_force(&unlimited());
         if let Some(field) = conflict {
             let Err(RoutingSettingsError::Disagreement { at, .. }) = active else {
                 panic!("{score} must conflict with the preset");
