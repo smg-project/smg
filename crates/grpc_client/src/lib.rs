@@ -204,10 +204,11 @@ pub const KV_EVENT_MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 ///
 /// Each engine's generated proto client has a `subscribe_kv_events` RPC method
 /// with identical signature (using common proto types). This macro provides
-/// the wrapper that returns a `tonic::Streaming<KvEventBatch>`, decoding up to
-/// [`KV_EVENT_MAX_DECODING_MESSAGE_SIZE`] per message.
+/// the wrapper that returns a `tonic::Streaming<KvEventBatch>`, opening the
+/// subscription on the client's isolated KV-event channel (`for_kv_events`)
+/// and decoding up to [`KV_EVENT_MAX_DECODING_MESSAGE_SIZE`] per message.
 macro_rules! impl_subscribe_kv_events {
-    () => {
+    ($client_ty:ty) => {
         /// Subscribe to KV cache events from the backend.
         /// Returns a long-lived server-streaming response. The servicer's
         /// load records (`KvEventBatch.load`) start with the publisher's
@@ -273,9 +274,7 @@ macro_rules! impl_subscribe_kv_events {
             request: $crate::common_proto::SubscribeKvEventsRequest,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
             let request = tonic::Request::new(request);
-            let mut client = self
-                .client
-                .clone()
+            let mut client = <$client_ty>::new(self.channel.for_kv_events())
                 .max_decoding_message_size($crate::KV_EVENT_MAX_DECODING_MESSAGE_SIZE);
             let response = client.subscribe_kv_events(request).await?;
             Ok(response.into_inner())

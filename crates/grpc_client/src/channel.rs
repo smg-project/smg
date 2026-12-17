@@ -36,7 +36,7 @@ use std::{
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -324,6 +324,12 @@ pub(crate) struct Shared {
     /// worker's key is the channel's.
     authorization: Option<HeaderValue>,
     connect_timeout: Duration,
+    /// HTTP/2 initial stream receive window advertised on this channel's
+    /// connections.
+    stream_window: u32,
+    /// HTTP/2 initial connection receive window advertised on this channel's
+    /// connections.
+    connection_window: u32,
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
     live: Mutex<Option<Connection>>,
@@ -336,6 +342,10 @@ pub(crate) struct Shared {
     /// lock and knows, once it holds the lock, whether a dial ended while
     /// it waited.
     dials: AtomicU64,
+    /// Dedicated sibling channel for `SubscribeKvEvents` streams, initialized
+    /// lazily on first subscription so inference-only clients open no extra
+    /// socket.
+    kv_shared: OnceLock<Arc<Shared>>,
 }
 
 impl Channel {
@@ -367,6 +377,41 @@ impl Channel {
     /// The peer as the diagnostics name it: host and port.
     pub(crate) fn peer(&self) -> String {
         peer_of(&self.shared.origin)
+    }
+
+    /// A sibling channel to the same endpoint on an isolated HTTP/2 connection
+    /// sized for KV-event snapshot streaming
+    /// ([`connection::KV_EVENT_STREAM_WINDOW`],
+    /// [`connection::KV_EVENT_CONNECTION_WINDOW`]).
+    ///
+    /// Lazily initialized and lazily dialed on first subscription, sharing
+    /// this channel's origin, authorization header, connect timeout, and send
+    /// policy while isolating KV-event streams from inference connection
+    /// resets and head-of-line blocking. Calling this on a channel already
+    /// configured for KV events returns a clone of itself.
+    pub(crate) fn for_kv_events(&self) -> Self {
+        if self.shared.stream_window == connection::KV_EVENT_STREAM_WINDOW
+            && self.shared.connection_window == connection::KV_EVENT_CONNECTION_WINDOW
+        {
+            return self.clone();
+        }
+        let kv = self.shared.kv_shared.get_or_init(|| {
+            Arc::new(Shared {
+                origin: self.shared.origin.clone(),
+                authorization: self.shared.authorization.clone(),
+                connect_timeout: self.shared.connect_timeout,
+                stream_window: connection::KV_EVENT_STREAM_WINDOW,
+                connection_window: connection::KV_EVENT_CONNECTION_WINDOW,
+                live: Mutex::new(None),
+                dial: tokio::sync::Mutex::new(None),
+                dials: AtomicU64::new(0),
+                kv_shared: OnceLock::new(),
+            })
+        });
+        Self {
+            shared: Arc::clone(kv),
+            policy: self.policy.clone(),
+        }
     }
 }
 
@@ -452,9 +497,12 @@ impl Shared {
             origin: origin_of(endpoint)?,
             authorization: key.map(bearer).transpose()?,
             connect_timeout,
+            stream_window: connection::STREAM_WINDOW,
+            connection_window: connection::CONNECTION_WINDOW,
             live: Mutex::new(None),
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
+            kv_shared: OnceLock::new(),
         }))
     }
 
@@ -516,7 +564,13 @@ impl Shared {
 
     /// Dials the origin and publishes the connection to the clones.
     async fn dial(&self) -> Result<Connection, BoxError> {
-        let connection = connection::connect(&self.origin, self.connect_timeout).await?;
+        let connection = connection::connect(
+            &self.origin,
+            self.connect_timeout,
+            self.stream_window,
+            self.connection_window,
+        )
+        .await?;
         let previous = self
             .live
             .lock()

@@ -80,6 +80,27 @@ pub(super) const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
 // cannot tear down the connection they share.
 const _: () = assert!((STREAM_WINDOW as usize) * 255 * 4 <= (CONNECTION_WINDOW as usize) / 2);
 
+/// HTTP/2 receive window per stream on a dedicated KV-event channel.
+///
+/// `SubscribeKvEvents` carries large snapshot chunks (up to
+/// [`crate::KV_EVENT_MAX_DECODING_MESSAGE_SIZE`]) and batched cache updates on
+/// its own connection, isolated from slow SSE inference streams. A 2 MiB
+/// window (8x [`STREAM_WINDOW`]) reduces flow-control round-trips during
+/// multi-megabyte snapshot resyncs while staying inside h2's worst-case
+/// small-DATA-frame budget for two concurrent streams (`SubscribeKvEvents` +
+/// `subscribe_load_records`) under [`KV_EVENT_CONNECTION_WINDOW`].
+pub(super) const KV_EVENT_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+
+/// HTTP/2 receive window per connection on a dedicated KV-event channel
+/// (RFC 9113 maximum window, `2^31 - 1`).
+pub(super) const KV_EVENT_CONNECTION_WINDOW: u32 = (1 << 31) - 1;
+
+// Two concurrent KV-event streams packed with 1-byte DATA frames still fit
+// inside h2's small-DATA-frame budget (`KV_EVENT_CONNECTION_WINDOW / 2`).
+const _: () = assert!(
+    (KV_EVENT_STREAM_WINDOW as usize) * 255 * 2 <= (KV_EVENT_CONNECTION_WINDOW as usize) / 2
+);
+
 /// The largest header block the connection takes from the peer, advertised
 /// in its SETTINGS and enforced on receipt. hyper advertised and enforced
 /// the same; h2 left to itself advertises nothing and decodes up to 16 MiB.
@@ -257,6 +278,8 @@ impl std::error::Error for DialFailure {}
 pub(super) async fn connect(
     origin: &Uri,
     connect_timeout: Duration,
+    stream_window: u32,
+    connection_window: u32,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
     // takes the address inside them (the request's `:authority` keeps the
@@ -271,7 +294,7 @@ pub(super) async fn connect(
     let socket = tokio::time::timeout(connect_timeout, connect_tcp(host, port, connect_timeout))
         .await
         .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
-    connect_io(socket, peer).await
+    connect_io(socket, peer, stream_window, connection_window).await
 }
 
 /// The TCP connection to `host:port` within `within`: each address the host
@@ -326,11 +349,16 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
 /// `io` as a connection of the channel's profile: the handshake, then one
 /// task for the connection's socket and keep-alive pings, for as long as it
 /// lives. Generic over the socket: a TLS stream would enter here.
-pub(super) async fn connect_io<IO>(io: IO, peer: String) -> Result<Connection, BoxError>
+pub(super) async fn connect_io<IO>(
+    io: IO,
+    peer: String,
+    stream_window: u32,
+    connection_window: u32,
+) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (requests, mut driver) = open(io, STREAM_WINDOW, CONNECTION_WINDOW).await?;
+    let (requests, mut driver) = open(io, stream_window, connection_window).await?;
     let pings = driver
         .ping_pong()
         .ok_or("the connection handed out no ping handle")?;

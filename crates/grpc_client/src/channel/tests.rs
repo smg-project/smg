@@ -27,7 +27,8 @@ use super::{
     bearer,
     connection::{
         drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
-        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
+        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, KV_EVENT_CONNECTION_WINDOW, KV_EVENT_STREAM_WINDOW,
+        STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, DEFAULT_CONNECT_TIMEOUT,
@@ -937,6 +938,189 @@ async fn the_channel_advertises_its_stream_window_and_header_table() {
     };
     assert_eq!(advertised(0x4), Some(STREAM_WINDOW));
     assert_eq!(advertised(0x1), Some(1024));
+}
+
+#[tokio::test]
+async fn the_kv_event_channel_advertises_its_own_window_and_dials_lazily() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let url = format!("http://{addr}");
+
+    let read_initial_window = |mut sock: TcpStream| async move {
+        let mut preface = [0u8; 24];
+        sock.read_exact(&mut preface).await.expect("read preface");
+        assert_eq!(&preface[..16], b"PRI * HTTP/2.0\r\n");
+        let (kind, _flags, _id, payload) = read_frame(&mut sock).await.expect("a frame");
+        assert_eq!(kind, 0x4, "first frame must be SETTINGS");
+        let (entries, _) = payload.as_chunks::<6>();
+        let window = entries
+            .iter()
+            .find(|e| u16::from_be_bytes([e[0], e[1]]) == 0x4)
+            .map(|e| u32::from_be_bytes([e[2], e[3], e[4], e[5]]));
+        (window, sock)
+    };
+
+    // Connecting the main channel opens only the inference connection.
+    let (first, connected) = tokio::join!(
+        async {
+            let (sock, _) = listener.accept().await.expect("accept inference");
+            read_initial_window(sock).await
+        },
+        super::connect_channel(&url)
+    );
+    let (main_window, _main_sock) = first;
+    assert_eq!(main_window, Some(STREAM_WINDOW));
+    let channel = connected.expect("connect");
+
+    // Creating the sibling handle is lazy: no second TCP dial until a call runs.
+    let kv = channel.for_kv_events();
+    let kv_clone = channel.clone().for_kv_events();
+    let kv_idem = kv.for_kv_events();
+    assert!(Arc::ptr_eq(&kv.shared, &kv_clone.shared));
+    assert!(Arc::ptr_eq(&kv.shared, &kv_idem.shared));
+    assert!(!Arc::ptr_eq(&channel.shared, &kv.shared));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err(),
+        "for_kv_events must not dial before a subscription call"
+    );
+
+    // First call on the KV channel dials a second connection advertising KV_EVENT_STREAM_WINDOW.
+    let (second, _) = tokio::join!(
+        async {
+            let (sock, _) = listener.accept().await.expect("accept kv");
+            read_initial_window(sock).await
+        },
+        kv.shared.dial()
+    );
+    let (kv_window, _kv_sock) = second;
+    assert_eq!(kv_window, Some(KV_EVENT_STREAM_WINDOW));
+    const { assert!(KV_EVENT_CONNECTION_WINDOW >= CONNECTION_WINDOW) };
+}
+
+#[tokio::test]
+async fn the_kv_event_channel_survives_an_inference_connection_reset_and_carries_credentials() {
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let url = format!("http://{addr}");
+    let dial = EngineDial::for_key(Some("kv-secret"));
+    let mut main_channel =
+        Channel::unconnected_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial).expect("main channel");
+    let mut kv_channel = main_channel.for_kv_events();
+
+    let (drop_main_tx, drop_main_rx) = oneshot::channel::<()>();
+    let (main_dropped_tx, main_dropped_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test server task")]
+    let server = tokio::spawn(async move {
+        // Connection 1: inference call, then abrupt connection drop.
+        let (sock1, _) = listener.accept().await.expect("accept main");
+        let mut h2_main = h2::server::handshake(sock1).await.expect("h2 main");
+        let (req1, mut respond1) = h2_main
+            .accept()
+            .await
+            .expect("main request")
+            .expect("main req ok");
+        assert_eq!(
+            req1.headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer kv-secret")
+        );
+        let resp1 = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let mut send1 = respond1
+            .send_response(resp1, false)
+            .expect("send main head");
+        let mut trailers1 = http::HeaderMap::new();
+        trailers1.insert("grpc-status", http::HeaderValue::from_static("0"));
+        send1.send_trailers(trailers1).expect("send main trailers");
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = drop_main_rx => {}
+                () = async { while h2_main.accept().await.is_some() {} } => {}
+            }
+            drop(h2_main);
+            let _ = main_dropped_tx.send(());
+        });
+
+        // Connection 2: long-lived KV-event stream stays open across connection 1's drop.
+        let (sock2, _) = listener.accept().await.expect("accept kv");
+        let mut h2_kv = h2::server::handshake(sock2).await.expect("h2 kv");
+        let (req2, mut respond2) = h2_kv
+            .accept()
+            .await
+            .expect("kv request")
+            .expect("kv req ok");
+        assert_eq!(
+            req2.headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer kv-secret")
+        );
+        let resp2 = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let mut send2 = respond2.send_response(resp2, false).expect("send kv head");
+        tokio::spawn(async move {
+            send2
+                .send_data(Bytes::from_static(b"chunk-before-reset"), false)
+                .expect("chunk 1");
+            let _ = drop_main_tx.send(());
+            let _ = main_dropped_rx.await;
+            send2
+                .send_data(Bytes::from_static(b"chunk-after-reset"), false)
+                .expect("chunk 2");
+            let mut trailers2 = http::HeaderMap::new();
+            trailers2.insert("grpc-status", http::HeaderValue::from_static("0"));
+            send2.send_trailers(trailers2).expect("kv trailers");
+        });
+        while h2_kv.accept().await.is_some() {}
+    });
+
+    // Complete one inference call on connection 1.
+    let main_resp = call(
+        &mut main_channel,
+        request("/svc/Generate", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("main call");
+    assert_eq!(main_resp.status(), 200);
+
+    // Open a KV-event stream on connection 2 and read frames before and after connection 1 drops.
+    let kv_resp = call(
+        &mut kv_channel,
+        request("/svc/SubscribeKvEvents", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("kv call");
+    assert_eq!(kv_resp.status(), 200);
+    let mut body = kv_resp.into_body();
+    let mut chunks = Vec::new();
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let frame = frame.expect("kv frame ok");
+        if let Ok(data) = frame.into_data() {
+            chunks.push(data);
+        }
+    }
+    let combined: Vec<u8> = chunks.into_iter().flat_map(|b| b.to_vec()).collect();
+    assert_eq!(combined, b"chunk-before-resetchunk-after-reset");
+    drop(body);
+    drop(kv_channel);
+    drop(main_channel);
+    server.abort();
 }
 
 #[derive(Debug)]
