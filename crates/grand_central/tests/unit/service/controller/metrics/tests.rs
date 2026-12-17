@@ -1177,6 +1177,7 @@ mod worker_loads {
     use metrics_exporter_prometheus::PrometheusBuilder;
     use smg_worker::{
         common_proto::EngineLoad,
+        connection::engine::{EngineConnection, EngineConnector, LoadSource, ZmqLink},
         identity::basic::Worker,
         load::{
             monitor::poll_group_once_for_test,
@@ -1187,7 +1188,7 @@ mod worker_loads {
         registry::WorkerRegistry,
         test_support::BasicWorkerBuilder,
         worker::{
-            ConnectionMode, SchedulerLoadSnapshot, WorkerGroupKey, WorkerLoadResponse,
+            ConnectionMode, RuntimeType, SchedulerLoadSnapshot, WorkerGroupKey, WorkerLoadResponse,
             WorkerStatus, WorkerType,
         },
         UNKNOWN_MODEL_ID,
@@ -1312,11 +1313,54 @@ mod worker_loads {
         ]
     }
 
+    /// An HTTP worker's load source that answers no poll.
+    struct NoLoads;
+
+    #[async_trait::async_trait]
+    impl LoadSource for NoLoads {
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            Err(tonic::Status::unavailable("no load report"))
+        }
+    }
+
+    /// A connector whose one answer is the load source of [`NoLoads`].
+    #[derive(Debug)]
+    struct Unanswered;
+
+    #[async_trait::async_trait]
+    impl EngineConnector for Unanswered {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("an HTTP worker".to_owned())
+        }
+
+        async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("an HTTP worker".to_owned())
+        }
+
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Err("an HTTP worker".to_owned())
+        }
+
+        async fn http_load_source(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Option<Arc<dyn LoadSource>> {
+            Some(Arc::new(NoLoads))
+        }
+    }
+
+    /// A ready HTTP worker whose every load poll fails.
     fn ready_worker(url: &str, model: &str) -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new(url)
                 .model(ModelCard::new(model))
-                .connection_mode(ConnectionMode::Grpc)
+                .connection_mode(ConnectionMode::Http)
+                .engine_connector(Arc::new(Unanswered))
                 .status(WorkerStatus::Ready)
                 .build(),
         )
@@ -1324,7 +1368,7 @@ mod worker_loads {
 
     #[tokio::test(start_paused = true)]
     async fn a_replacement_at_the_same_url_inherits_neither_live_nor_kept_requests() {
-        const URL: &str = "grpc://replacement:1";
+        const URL: &str = "http://replacement:1";
         let interval = Duration::from_secs(1);
         let registry = Arc::new(WorkerRegistry::<Members>::new());
         let monitor = load_monitor(&Arc::new(Objects::new(Arc::clone(&registry))), interval);
@@ -1345,7 +1389,7 @@ mod worker_loads {
         let group = WorkerGroupKey {
             model_id: "old".into(),
             worker_type: WorkerType::Regular,
-            connection_mode: ConnectionMode::Grpc,
+            connection_mode: ConnectionMode::Http,
         };
         poll_group_once_for_test(&monitor, &group, interval, received + 2 * interval).await;
         assert!(monitor.load_snapshot().get(URL).is_none());
@@ -1377,12 +1421,12 @@ mod worker_loads {
 
     #[tokio::test(start_paused = true)]
     async fn a_failed_poll_keeps_both_request_gauges_only_for_a_recent_report_of_work() {
-        const URL: &str = "grpc://worker:1";
+        const URL: &str = "http://worker:1";
         let interval = Duration::from_secs(1);
         let group = WorkerGroupKey {
             model_id: "m".into(),
             worker_type: WorkerType::Regular,
-            connection_mode: ConnectionMode::Grpc,
+            connection_mode: ConnectionMode::Http,
         };
         for (running_requests, waiting_requests, age_ms, kept) in [
             (3, 0, 0, true),
@@ -1410,7 +1454,7 @@ mod worker_loads {
             expected.push(overload.to_owned());
             assert_eq!(samples(&scrape(&metrics)), expected);
 
-            // The stream goes quiet and the worker has no connector to answer the poll.
+            // The record goes quiet and the worker's load source answers no poll.
             poll_group_once_for_test(&monitor, &group, interval, received + 2 * interval).await;
             assert!(monitor.load_snapshot().get(URL).is_none());
             let after = scrape(&metrics);

@@ -148,9 +148,9 @@ async fn a_standby_takes_the_fleet_when_its_leader_stops() {
             .await
             .expect("the leases given up leave the file");
 
-        // The promoted controller polls the engines itself from here on:
-        // requests held on one engine reach its row, and nobody else writes
-        // a load now.
+        // The promoted controller reads the engines' pushed loads itself from
+        // here on: requests held on one engine reach its row, and nobody else
+        // writes a load now.
         harness
             .hold(busy, HELD as usize)
             .await

@@ -23,10 +23,9 @@ use std::{
 
 use crate::{identity::basic::Worker, worker::WorkerLoadResponse};
 
-/// Where a worker's load comes from at a tick. An engine that reports its
-/// load on its KV-event stream is not asked for it again: in gRPC mode the
-/// `GetLoads` poll is the fallback, for servicers that predate the pushed
-/// record, for a stream that is down and for heartbeats that stopped.
+/// Where the load of a worker that is not in gRPC mode comes from at a
+/// tick. A gRPC worker's load comes only from the records its stream
+/// pushes, and no tick decides a mode for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PollMode {
     /// No pushed record on file: the poll is the only source.

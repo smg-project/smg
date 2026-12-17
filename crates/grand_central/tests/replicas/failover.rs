@@ -5,7 +5,7 @@
 //! standby takes the lease when the dead leader's hold of it runs out, and
 //! the gateway that turns to it is answered under a higher term, each
 //! routing key on the worker the dead leader named, by a controller that
-//! polls the engines itself.
+//! reads the engines' pushed loads itself.
 //!
 //! What crosses the take is what a standby applies: the fleet's rows, under
 //! the ids the leader gave them, their loads, and the leader's document.
@@ -77,7 +77,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use engines::{eventually, mock_engine};
+use engines::mock_engine;
 use openai_protocol::worker::RuntimeType;
 use replicas::{Lease, Replica, ROOM};
 use smg_grand_central::service::{
@@ -788,19 +788,33 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
             tokio::time::sleep(PACE).await;
         }
 
-        // The promoted standby polls the engines itself: no other
-        // controller is left to.
-        let before: Vec<usize> = engines.iter().map(|engine| polls(*engine)).collect();
-        let polled = eventually(ROOM, || {
-            engines
-                .iter()
-                .zip(&before)
-                .all(|(engine, before)| polls(*engine) >= before + 2)
-        })
-        .await;
-        assert!(
+        // The promoted standby reads each engine's load itself, from the
+        // engine's stream: no other controller is left to, and none polls.
+        let reading = Instant::now();
+        loop {
+            let (_, page) = net::http_get(standby.admin, "/metrics")
+                .await
+                .expect("the promoted standby's metrics page");
+            let read = engines.iter().all(|engine| {
+                let worker = format!("worker=\"http://{engine}\"");
+                page.lines().any(|line| {
+                    line.starts_with("smg_engine_waiting_requests{") && line.contains(&worker)
+                })
+            });
+            if read {
+                break;
+            }
+            assert!(
+                reading.elapsed() < ROOM,
+                "a promoted standby's own load monitor reads every engine: {page}"
+            );
+            tokio::time::sleep(PACE).await;
+        }
+        let polled: Vec<usize> = engines.iter().map(|engine| polls(*engine)).collect();
+        assert_eq!(
             polled,
-            "a promoted standby's own load monitor polls every engine"
+            vec![0; engines.len()],
+            "no controller polls a gRPC engine"
         );
 
         // The watch opened at the standby ended once that standby's sync

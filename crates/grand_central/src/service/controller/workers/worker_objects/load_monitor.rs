@@ -110,6 +110,10 @@ impl PushedLoadSink for PushedRecords {
                 .apply_pushed_load(worker, dp_rank, record, received_at);
         }
     }
+
+    fn stream_opened(self: Arc<Self>, worker: &Arc<dyn Worker>) {
+        self.monitor.note_stream_opened(worker);
+    }
 }
 
 impl LoadMonitor {

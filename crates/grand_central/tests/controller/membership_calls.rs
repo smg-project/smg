@@ -24,7 +24,6 @@ mod replicas;
 
 use std::{
     ffi::OsStr,
-    io::Write,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -460,41 +459,49 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         .expect_err("the retry names a registration that left");
     assert_eq!(retried.code(), Code::NotFound);
 
-    // The one ready engine streams fresh load records, so the leader skips a poll.
-    // The follower has no registrations here and thus no polls to suppress.
-    let left = "smg_grand_central_load_polls_total{mode=\"suppressed\"}";
+    // The one ready gRPC engine pushes its load on its stream; neither replica polls it.
+    let polls = [
+        "smg_grand_central_load_polls_total{mode=\"poll\"}",
+        "smg_grand_central_load_polls_total{mode=\"fallback\"}",
+        "smg_grand_central_load_polls_total{mode=\"suppressed\"}",
+    ];
     let requests = ["running", "waiting"].map(|state| {
         format!(
             r#"smg_engine_{state}_requests{{worker="{engine_url}",model="model-a",dp_rank="0",role="null"}}"#
         )
     });
     let started = Instant::now();
-    let streamed = loop {
+    loop {
         let (status, scrape) = http_get(replicas[leader].admin, "/metrics")
             .await
             .expect("the leader's scrape");
         assert_eq!(status, 200);
-        let ticks = counter(&scrape, left);
         let counts = requests.each_ref().map(|name| counter(&scrape, name));
-        if ticks.is_some_and(|ticks| ticks > 0) && counts == [Some(0); 2] {
+        if counts == [Some(0); 2] {
             assert_eq!(
                 counter(&scrape, r#"smg_workers_overloaded{model="model-a"}"#),
                 Some(0)
             );
-            break ticks;
+            assert_eq!(
+                counter(&scrape, "smg_grand_central_load_rows_total"),
+                Some(0)
+            );
+            for series in polls {
+                assert_eq!(counter(&scrape, series), Some(0), "{series}");
+            }
+            break;
         }
         assert!(
             started.elapsed() < 2 * Config::DEFAULT_LOAD_POLL_INTERVAL + Duration::from_secs(20),
-            "expected a suppressed poll and an idle engine, got {ticks:?} ticks and {counts:?} requests"
+            "expected an idle engine's pushed load, got {counts:?} requests"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    writeln!(
-        std::io::stdout(),
-        "the leader left {streamed:?} ticks to the engine's stream {:?} after its registration",
-        started.elapsed()
-    )
-    .expect("stdout");
+    }
+    assert_eq!(
+        mock_worker::overrides::for_port(engine.port()).loads_polls(),
+        0,
+        "no controller polls a gRPC engine"
+    );
     let (_, scrape) = http_get(replicas[follower].admin, "/metrics")
         .await
         .expect("the follower's scrape");
@@ -502,7 +509,13 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         counter(&scrape, "smg_grand_central_load_rows_total"),
         Some(0)
     );
-    assert_eq!(counter(&scrape, left), Some(0));
+    for series in polls {
+        assert_eq!(counter(&scrape, series), Some(0), "{series}");
+    }
+    assert_eq!(
+        requests.each_ref().map(|name| counter(&scrape, name)),
+        [None; 2]
+    );
     record.check().expect("the election's promise held");
 }
 
