@@ -680,6 +680,41 @@ async fn worker_rejects_missing_or_unsupported_grpc_runtime() -> Result<()> {
             "--runtime",
             "bogus",
         ],
+        &[
+            "register",
+            "--mode",
+            "upsert",
+            "--url",
+            "grpc://127.0.0.1:30001",
+            "--wire",
+            "grpc",
+            "--role",
+            "single",
+            "--model",
+            "m1",
+        ],
+        &[
+            "register",
+            "--mode",
+            "upsert",
+            "--url",
+            "http://127.0.0.1:30001",
+            "--wire",
+            "grpc",
+            "--role",
+            "single",
+            "--model",
+            "m1",
+        ],
+        &[
+            "register",
+            "--mode",
+            "replace",
+            "--url",
+            "http://127.0.0.1:30001",
+            "--wire",
+            "grpc",
+        ],
     ] {
         let (_, error) = command(url, "operator", args, 2).await?;
         assert_worker_usage(&error, "--runtime");
@@ -716,19 +751,6 @@ async fn worker_rejects_invalid_or_wire_mismatched_urls() -> Result<()> {
         &[
             "register",
             "--url",
-            "http://127.0.0.1:30001",
-            "--wire",
-            "grpc",
-            "--role",
-            "single",
-            "--runtime",
-            "sglang",
-            "--model",
-            "m1",
-        ][..],
-        &[
-            "register",
-            "--url",
             "https://127.0.0.1:30001",
             "--wire",
             "grpc",
@@ -738,7 +760,7 @@ async fn worker_rejects_invalid_or_wire_mismatched_urls() -> Result<()> {
             "sglang",
             "--model",
             "m1",
-        ],
+        ][..],
         &[
             "register",
             "--url",
@@ -912,5 +934,77 @@ async fn sourceless_controller_serves_worker_list() -> Result<()> {
             Ok(())
         },
     )
+    .await
+}
+
+#[tokio::test]
+async fn http_url_grpc_worker_upsert_enables_kv_events_in_place() -> Result<()> {
+    leader(async |control, _| {
+        let (_, added) = worker(
+            control,
+            &[
+                "register",
+                "--url",
+                "http://127.0.0.1:30005",
+                "--wire",
+                "grpc",
+                "--role",
+                "single",
+                "--runtime",
+                "sglang",
+                "--model",
+                "m1",
+                "--health-checks",
+                "off",
+            ],
+            0,
+        )
+        .await?;
+        assert!(added.starts_with("registered "), "{added}");
+        assert_eq!(field(&added, "revision")?, "1");
+        assert_eq!(field(&added, "wire")?, "grpc");
+        assert_eq!(field(&added, "url")?, "http://127.0.0.1:30005");
+        assert_eq!(field(&added, "status")?, "ready");
+        assert!(!added.contains("kv_events=on"), "{added}");
+        let id = field(&added, "id")?.to_owned();
+
+        let (out, updated) = worker(
+            control,
+            &[
+                "register",
+                "--mode",
+                "upsert",
+                "--url",
+                "http://127.0.0.1:30005",
+                "--wire",
+                "grpc",
+                "--runtime",
+                "sglang",
+                "--kv-events",
+                "on",
+                "--health-checks",
+                "off",
+            ],
+            0,
+        )
+        .await?;
+        assert!(out.is_empty(), "{out:?}");
+        assert!(updated.starts_with("relabelled "), "{updated}");
+        assert_eq!(field(&updated, "id")?, id);
+        assert_eq!(field(&updated, "revision")?, "2");
+        assert_eq!(field(&updated, "wire")?, "grpc");
+        assert_eq!(field(&updated, "status")?, "ready");
+        assert!(updated.contains("health_checks=off"), "{updated}");
+        assert!(updated.contains("kv_events=on"), "{updated}");
+
+        let (rows, meta) = worker(control, &["list"], 0).await?;
+        assert!(meta.contains("workers=1"), "{meta}");
+        assert_eq!(rows.lines().count(), 1, "{rows}");
+        assert_eq!(field(&rows, "id")?, id);
+        assert_eq!(field(&rows, "url")?, "http://127.0.0.1:30005");
+        assert_eq!(field(&rows, "wire")?, "grpc");
+        assert!(rows.contains("kv_events=on"), "{rows}");
+        Ok(())
+    })
     .await
 }

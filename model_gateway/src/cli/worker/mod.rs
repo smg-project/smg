@@ -78,7 +78,7 @@ pub(super) struct RegisterArgs {
     /// Model ID served by the worker; repeat for multiple (required for --mode add)
     #[arg(long = "model", value_name = "MODEL", action = ArgAction::Append, value_parser = NonEmptyStringValueParser::new())]
     pub(super) models: Vec<String>,
-    /// Engine runtime name (sglang, vllm, trtllm, mlx, tokenspeed; required for --wire grpc --mode add)
+    /// Engine runtime name (sglang, vllm, trtllm, mlx, tokenspeed; required with --wire grpc)
     #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
     pub(super) runtime: Option<String>,
     /// Worker label as KEY=VALUE; repeat for multiple
@@ -207,11 +207,13 @@ fn validate_register(args: &RegisterArgs) -> Result<(), (ErrorKind, String)> {
     }
     let scheme = args.url.split_once("://").map_or("", |(s, _)| s);
     match (args.wire, scheme) {
-        (Some(Wire::Grpc), "grpc")
+        (Some(Wire::Grpc), "grpc" | "http")
         | (Some(Wire::Http), "http" | "https")
         | (None, "http" | "https" | "grpc") => {}
         (Some(Wire::Grpc), _) => {
-            return Err(invalid("--wire grpc requires a grpc:// worker --url"))
+            return Err(invalid(
+                "--wire grpc requires a grpc:// or http:// worker --url",
+            ))
         }
         (Some(Wire::Http), _) => {
             return Err(invalid(
@@ -224,10 +226,11 @@ fn validate_register(args: &RegisterArgs) -> Result<(), (ErrorKind, String)> {
             ))
         }
     }
-    if args.wire == Some(Wire::Grpc) || scheme == "grpc" {
+    let grpc = args.wire == Some(Wire::Grpc) || scheme == "grpc";
+    if grpc {
         const GRPC_RUNTIMES: &str = "sglang, vllm, trtllm, mlx or tokenspeed";
         match args.runtime.as_deref() {
-            None if args.mode == RegisterMode::Add => {
+            None if args.wire == Some(Wire::Grpc) => {
                 return Err(missing(&format!(
                     "--wire grpc requires --runtime ({GRPC_RUNTIMES})"
                 )));
@@ -240,9 +243,9 @@ fn validate_register(args: &RegisterArgs) -> Result<(), (ErrorKind, String)> {
             _ => {}
         }
     }
-    if args.kv_events == Some(Toggle::On) && (args.wire == Some(Wire::Http) || scheme != "grpc") {
+    if args.kv_events == Some(Toggle::On) && !grpc {
         return Err(invalid(
-            "--kv-events on requires --wire grpc and a grpc:// worker --url",
+            "--kv-events on requires --wire grpc or a grpc:// worker --url",
         ));
     }
     check_unique_labels(&args.labels)

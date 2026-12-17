@@ -293,5 +293,5 @@ fn wire_name(bits: i32) -> String {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/cli/worker_controller_tests.rs"]
+#[path = "../../../tests/unit/cli/worker/controller/tests.rs"]
 mod tests;
