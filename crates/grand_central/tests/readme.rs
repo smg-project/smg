@@ -9,8 +9,8 @@
 //!   catalog that states tenants or holds requests, and the stock catalog refuses it;
 //! - the stage tables of the stages' page and of the reference tables name the catalog's
 //!   filters, scorers and pickers: every name, no other, in the catalog's order;
-//! - the presets' page shows every preset: each `preset` block is the crate's preset but for
-//!   its `generation` line, and two tables name each constructor's scorers and picker;
+//! - the presets' page shows every preset: each `yaml` block under `PRESET` is the crate's preset
+//!   but for its `generation` line; `readme_cases/presets.rs` reads its tables;
 //! - the service page names every flag of the standalone binary and every controller call, the
 //!   metrics page every exported series; each list is read off its declaring files, both ways;
 //! - the embedding page's feature table names every manifest feature and no other, with the
@@ -160,7 +160,7 @@ const TENANTS: &str = "<!-- a host that states tenants -->";
 const TENANT_DOCUMENTS: usize = 2;
 
 /// The mark before a hold document. It runs under a host that holds requests, as an SMG gateway
-/// does with its priority scheduler off. The stock catalog refuses it at the scheduler's `mode`.
+/// does with its priority scheduler off. The stock catalog refuses it at its `scheduler.mode`.
 const HOLDS: &str = "<!-- a host that holds requests -->";
 
 /// The documents the pages show under that mark: the three worked examples of the page of a hold,
@@ -997,8 +997,7 @@ fn the_embedding_page_names_every_cargo_feature_of_the_manifest() {
     );
 }
 
-/// `follower` turns on neither `controller` nor a package of the server, through every feature it
-/// names, so a gateway that follows a controller links no listener. `client` turns on both.
+/// A gateway that follows a controller links no listener; `client` is `follower` and `controller`.
 #[test]
 fn the_follower_feature_turns_on_no_part_of_the_controller() {
     let entries = feature_entries();
@@ -1168,9 +1167,9 @@ fn stage_table() -> PathBuf {
 
 /// The stage table's registration calls, read off its source: each `pub fn` whose line holds
 /// `(&mut self,` or `(&mut self)`, or ends at a parenthesis ahead of a line that begins
-/// `&mut self,` or `&mut self)`, in a block that the line `impl StageRegistry {` opens. Lines are
-/// read by text alone: a call an attribute turns off, one a macro writes and one in a block opened
-/// by other words are not told apart, and a call that takes the table by value is none.
+/// `&mut self,` or `&mut self)`, in a block that the line `impl StageRegistry {` opens. The source
+/// is read as rustfmt leaves it, by text alone: a call an attribute turns off, one a macro writes
+/// and one in a block opened by other words are not told apart; a call taking `self` is none.
 fn registration_calls(source: &str) -> Vec<String> {
     let mut calls = Vec::new();
     let mut inside = false;
