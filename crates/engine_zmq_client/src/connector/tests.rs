@@ -1681,7 +1681,12 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         None,
         "idle confirmation must stay deferred while an unhanded reservation is still in flight"
     );
+    let (_, at, before) = client.engine_load_revision(0).unwrap();
     client.inner.release_one(&engine_id, "req-b", None);
+    let (_, after, revision) = client.engine_load_revision(0).unwrap();
+    assert_eq!(at, after);
+    assert!(revision > before);
+    assert_eq!(client.engine_load_revision(0).unwrap().2, revision);
     assert_eq!(
         client
             .engine_load(0)
@@ -2020,6 +2025,8 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
                     ..Default::default()
                 },
                 received_at: base.into_std(),
+                last_read: None,
+                revision: 0,
             },
         );
         let pending = routing

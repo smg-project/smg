@@ -1950,6 +1950,10 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub sampled_at: Option<std::time::Instant>,
+    /// Changes to one direct ZMQ cache entry do not advance its sample time.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub native_revision: u16,
 }
 
 impl SchedulerLoadSnapshot {

@@ -10,6 +10,14 @@ fn counting_monitor(
     clears: Arc<AtomicUsize>,
     generation: Arc<AtomicUsize>,
 ) -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
+    counting_monitor_for(clears, generation, ConnectionMode::Grpc)
+}
+
+fn counting_monitor_for(
+    clears: Arc<AtomicUsize>,
+    generation: Arc<AtomicUsize>,
+    mode: ConnectionMode,
+) -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
     struct Writer(Arc<WorkerRegistry>, Arc<AtomicUsize>, Arc<AtomicUsize>);
     impl OverloadWriter for Writer {
         fn version(&self) -> Option<(u64, u64)> {
@@ -41,7 +49,7 @@ fn counting_monitor(
     ));
     let w: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://versioned-remap:9000")
-            .connection_mode(ConnectionMode::Grpc)
+            .connection_mode(mode)
             .model(ModelCard::new("m"))
             .health_config(crate::test_support::no_health_check())
             .overload_defaults(OverloadThresholds {
@@ -1998,4 +2006,36 @@ async fn rank_width_a_cached_row_orders_a_placeholder_after_a_kept_push() {
     cold.age = Duration::from_millis(38);
     monitor.apply_pushed_load(&w, 0, &cold, at(230));
     assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_a_versioned_poll_counts_a_native_clear_once() {
+    for delivered in [55, 65] {
+        let clears = Arc::new(AtomicUsize::new(0));
+        let (monitor, w) = counting_monitor_for(
+            clears.clone(),
+            Arc::new(AtomicUsize::new(1)),
+            ConnectionMode::Zmq,
+        );
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let idle = rank_push(1, 0).with_requests(0, 0);
+        monitor.apply_load_observation(
+            &w,
+            0,
+            &idle,
+            at(delivered),
+            Some(LoadObservation {
+                sampled_at: at(50),
+                revision: 0,
+            }),
+        );
+        assert_eq!(clears.load(Ordering::Relaxed), 1);
+        for (asked, measured, expected) in [(60, 50, 1), (140, 50, 1), (220, 210, 2)] {
+            let mut poll = poll_response(&[(0, 0)], 1, false);
+            poll.loads[0].sampled_at = Some(at(measured));
+            versioned_poll(&monitor, &w, at(asked), poll);
+            assert_eq!(clears.load(Ordering::Relaxed), expected);
+        }
+    }
 }

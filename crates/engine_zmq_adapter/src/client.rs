@@ -2200,11 +2200,21 @@ impl ZmqEngineClient {
         &self,
         engine_index: u32,
     ) -> Option<(EngineLoad, std::time::Instant)> {
+        self.engine_load_revision(engine_index)
+            .map(|(load, at, _)| (load, at))
+    }
+
+    /// The sample time orders engine reports. The revision orders local
+    /// changes to the same cached report.
+    pub fn engine_load_revision(
+        &self,
+        engine_index: u32,
+    ) -> Option<(EngineLoad, std::time::Instant, u16)> {
         match &self.backend {
-            ZmqBackend::Vllm(client) => client.engine_load_observation(engine_index),
-            ZmqBackend::TokenSpeed(client) => client.engine_load_observation(engine_index),
-            ZmqBackend::Sglang(client) => client.engine_load_observation(engine_index),
-            ZmqBackend::Trtllm(client) => client.engine_load_observation(engine_index),
+            ZmqBackend::Vllm(client) => client.engine_load_revision(engine_index),
+            ZmqBackend::TokenSpeed(client) => client.engine_load_revision(engine_index),
+            ZmqBackend::Sglang(client) => client.engine_load_revision(engine_index),
+            ZmqBackend::Trtllm(client) => client.engine_load_revision(engine_index),
         }
     }
 
@@ -2477,8 +2487,8 @@ impl ZmqEngineClient {
         &self,
         engine_index: u32,
     ) -> Option<(SchedulerLoadSnapshot, std::time::Instant)> {
-        self.engine_load_observation(engine_index)
-            .map(|(load, received_at)| {
+        self.engine_load_revision(engine_index)
+            .map(|(load, received_at, native_revision)| {
                 (
                     SchedulerLoadSnapshot {
                         dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
@@ -2486,6 +2496,7 @@ impl ZmqEngineClient {
                         num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
                         token_usage: load.kv_cache_usage,
                         active_token_usage: load.active_kv_usage,
+                        native_revision,
                         num_resident_tokens: load
                             .num_resident_tokens
                             .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),

@@ -1098,6 +1098,8 @@ enum InputAck {
 struct ReceivedLoad {
     load: EngineLoad,
     received_at: std::time::Instant,
+    last_read: Option<(bool, bool)>,
+    revision: u16,
 }
 
 /// One frame queued for the engines' shared input socket.
@@ -2602,19 +2604,41 @@ impl<P: EngineProtocol> Client<P> {
         &self,
         engine_index: u32,
     ) -> Option<(EngineLoad, std::time::Instant)> {
-        let routing = self.inner.routing.lock();
-        let ReceivedLoad {
-            mut load,
-            received_at,
-        } = *routing.load.get(&engine_index)?;
-        if routing
+        self.engine_load_revision(engine_index)
+            .map(|(load, at, _)| (load, at))
+    }
+
+    /// Read the reported sample and the local changes visible at that
+    /// instant under the routing lock. Only a queue clear or an idle KV
+    /// override can change the view before the next engine report.
+    pub fn engine_load_revision(
+        &self,
+        engine_index: u32,
+    ) -> Option<(EngineLoad, std::time::Instant, u16)> {
+        let mut routing = self.inner.routing.lock();
+        let idle = routing
             .ranks
             .get(&engine_index)
-            .is_some_and(|rank| rank.idle == Idle::Confirmed)
+            .is_some_and(|rank| rank.idle == Idle::Confirmed);
+        let cached = routing.load.get_mut(&engine_index)?;
+        let mut load = cached.load;
+        let drained = load.num_running == 0
+            && load.num_waiting == 0
+            && load.num_resident_tokens.unwrap_or(0) == 0
+            && load.num_waiting_uncached_tokens.unwrap_or(0) == 0;
+        let override_kv = idle && load.active_kv_usage != Some(0.0);
+        let state = (drained, override_kv);
+        if cached
+            .last_read
+            .replace(state)
+            .is_some_and(|old| old != state)
         {
+            cached.revision = cached.revision.saturating_add(1);
+        }
+        if override_kv {
             load.active_kv_usage = Some(0.0);
         }
-        Some((load, received_at))
+        Some((load, cached.received_at, cached.revision))
     }
 
     /// The KV-transfer samples every rank's connector reported since the last
@@ -3404,6 +3428,8 @@ impl<P: EngineProtocol> Dispatcher<P> {
                         ReceivedLoad {
                             load,
                             received_at: received_at.into_std(),
+                            last_read: None,
+                            revision: 0,
                         },
                     );
                 }
