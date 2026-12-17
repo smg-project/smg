@@ -2243,16 +2243,21 @@ mod tests {
         assert_eq!(decoded.samples.len(), 3_000);
         assert_eq!(decoded.samples.capacity(), 3_000);
 
-        // Mid-decode deadline: pre-loop check passes, in-loop re-check fires before completion.
-        let mid_data = vec![0_u8; 8_000_000 * 2];
-        let mid_wav = make_wav((1, 1, 16_000, 16), &[], &[], &mid_data, &[]);
-        let mid_to = Duration::from_millis(1);
-        let mid_started = Instant::now();
-        assert!(mid_started.elapsed() < mid_to);
-        let mid_err = try_decode_wav_pcm_mono_f32(&mid_wav, cap, mid_started, mid_to)
+        // Mid-decode deadline: pre-loop check passes, in-loop check fires deterministically.
+        struct ResetMidExpire;
+        impl Drop for ResetMidExpire {
+            fn drop(&mut self) {
+                DIRECT_WAV_EXPIRE_ON_CHECK.with(|c| c.set(0));
+            }
+        }
+        let _mid_guard = ResetMidExpire;
+        DIRECT_WAV_DEADLINE_CHECKS.with(|c| c.set(0));
+        DIRECT_WAV_EXPIRE_ON_CHECK.with(|c| c.set(3));
+        let mid_err = try_decode_wav_pcm_mono_f32(&clip_3000, cap, Instant::now(), to)
             .unwrap()
             .unwrap_err();
         assert!(mid_err.to_string().contains("timed out"), "{mid_err}");
+        assert_eq!(DIRECT_WAV_DEADLINE_CHECKS.with(std::cell::Cell::get), 3);
     }
 
     /// Direct WAV `max_decoded_bytes` matches Symphonia's 1,152-frame packet accounting.
@@ -2437,9 +2442,24 @@ mod tests {
         assert!(bad_err.to_string().contains("bogus"), "{bad_err}");
         assert_eq!(DIRECT_WAV_WATCH_HITS.load(Ordering::SeqCst), 1);
 
+        use crate::test_support::video_tools_available;
+
         let ff_res = decode_audio_mono_f32_for_backend(wav, Some("ffmpeg")).await;
-        if let Ok(decoded) = ff_res {
+        if video_tools_available() {
+            let decoded = ff_res.expect("ffmpeg backend decodes valid WAV");
             assert_eq!(decoded.sample_rate, WATCH_SR as usize);
+            assert_eq!(decoded.samples.len(), expected.samples.len());
+        } else {
+            let err = ff_res.unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("unsupported SMG_AUDIO_DECODE_BACKEND"),
+                "missing ffmpeg must not report unknown backend: {msg}"
+            );
+            assert!(
+                msg.contains("ffmpeg") || msg.contains("ffprobe"),
+                "expected missing ffmpeg/ffprobe error: {msg}"
+            );
         }
         assert_eq!(DIRECT_WAV_WATCH_HITS.load(Ordering::SeqCst), 1);
 
