@@ -4820,3 +4820,301 @@ async fn a_reset_says_forget_for_a_lost_pusher_and_then_the_reset() {
         vec![Said::Forget("http://w:1".to_string(), true), Said::Reset]
     );
 }
+
+mod counting_worker {
+    use std::{
+        any::Any,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    use crate::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{
+            basic::{BasicWorker, ConnectionMode, Worker, WorkerType},
+            error::WorkerResult,
+            metadata::WorkerMetadata,
+        },
+        worker::WorkerStatus,
+    };
+
+    #[derive(Debug)]
+    pub(super) struct CountingWorker {
+        pub(super) inner: BasicWorker,
+        pub(super) metadata_reads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for CountingWorker {
+        fn as_any(&self) -> &dyn Any {
+            self.inner.as_any()
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.metadata_reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn join_and_leave_do_not_walk_existing_group_members() {
+    use std::sync::atomic::AtomicUsize;
+
+    use counting_worker::CountingWorker;
+
+    let mut join_512 = 0;
+    let mut leave_512 = 0;
+
+    for fleet_size in [8usize, 64, 512] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            3600,
+            true,
+            false,
+        ));
+        let reads = Arc::new(AtomicUsize::new(0));
+
+        for index in 0..fleet_size {
+            let inner = BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 50_000 + index))
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("shared-model"))
+                .build();
+            let worker: Arc<dyn Worker> = Arc::new(CountingWorker {
+                inner,
+                metadata_reads: Arc::clone(&reads),
+            });
+            registry.register(worker).expect("worker registers");
+        }
+
+        monitor.start_event_loop();
+        // Let the initial group loop tick once and park for 3600s.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        let shared_key = WorkerGroupKey {
+            model_id: "shared-model".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+        assert_eq!(
+            monitor.group_handles.lock()[&shared_key].interval,
+            Duration::from_secs(3600)
+        );
+
+        // Measure one join into the shared group. The shorter override lets us
+        // wait deterministically for the event loop to process the event without
+        // registering a sentinel.
+        let mut extra_spec =
+            crate::worker::WorkerSpec::new(format!("http://127.0.0.1:{}", 55_000 + fleet_size));
+        extra_spec.load_monitor_interval_secs = Some(10);
+        let extra: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(extra_spec)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("shared-model"))
+                .build(),
+        );
+        let extra_id = registry.register(extra).expect("extra registers");
+        reads.store(0, Ordering::Relaxed);
+        for _ in 0..1024 {
+            if monitor.group_handles.lock()[&shared_key].interval == Duration::from_secs(10) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            monitor.group_handles.lock()[&shared_key].interval,
+            Duration::from_secs(10),
+            "event loop processed join"
+        );
+        let join_reads = reads.load(Ordering::Relaxed);
+
+        // Measure one leave from the shared group.
+        registry.remove(&extra_id).expect("extra removes");
+        reads.store(0, Ordering::Relaxed);
+        for _ in 0..1024 {
+            if monitor.group_handles.lock()[&shared_key].interval == Duration::from_secs(3600) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            monitor.group_handles.lock()[&shared_key].interval,
+            Duration::from_secs(3600),
+            "event loop processed leave"
+        );
+        let leave_reads = reads.load(Ordering::Relaxed);
+
+        assert_eq!(join_reads, 0, "join at fleet={fleet_size}");
+        assert_eq!(leave_reads, 0, "leave at fleet={fleet_size}");
+        if fleet_size == 512 {
+            join_512 = join_reads;
+            leave_512 = leave_reads;
+        }
+        monitor.stop().await;
+    }
+
+    assert_eq!(
+        join_512, 0,
+        "joining a 512-worker group walked {join_512} existing members"
+    );
+    assert_eq!(
+        leave_512, 0,
+        "leaving a 512-worker group walked {leave_512} existing members"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_membership_delta_tracks_overrides_replacements_and_replays() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        30,
+        true,
+        false,
+    ));
+    let key = |model: &str| WorkerGroupKey {
+        model_id: model.to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let make = |url: &str, model: &str, interval: Option<u64>| -> Arc<dyn Worker> {
+        let mut spec = crate::worker::WorkerSpec::new(url);
+        spec.load_monitor_interval_secs = interval;
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .build(),
+        )
+    };
+    let wait_interval = |k: WorkerGroupKey, expected: Option<Duration>| {
+        let monitor = Arc::clone(&monitor);
+        async move {
+            for _ in 0..1024 {
+                if monitor.group_handles.lock().get(&k).map(|s| s.interval) == expected {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                monitor.group_handles.lock().get(&k).map(|s| s.interval),
+                expected
+            );
+        }
+    };
+
+    monitor.start_event_loop();
+
+    let id_a = registry
+        .register(make("http://w-a:8000", "m1", None))
+        .unwrap();
+    wait_interval(key("m1"), Some(Duration::from_secs(30))).await;
+
+    let id_b = registry
+        .register(make("http://w-b:8000", "m1", Some(5)))
+        .unwrap();
+    wait_interval(key("m1"), Some(Duration::from_secs(5))).await;
+
+    let id_c = registry
+        .register(make("http://w-c:8000", "m1", Some(2)))
+        .unwrap();
+    wait_interval(key("m1"), Some(Duration::from_secs(2))).await;
+
+    // Idempotent replay of an already-present member must not double-count its override.
+    monitor.apply_group_join(key("m1"), id_c.clone(), Some(2));
+    registry.remove(&id_c).unwrap();
+    wait_interval(key("m1"), Some(Duration::from_secs(5))).await;
+
+    // Replacing B with a slower override updates the group interval.
+    assert!(registry.replace(&id_b, make("http://w-b:8000", "m1", Some(8))));
+    wait_interval(key("m1"), Some(Duration::from_secs(8))).await;
+
+    // Replacing B to move from m1 to m2 restores m1's default and starts m2.
+    assert!(registry.replace(&id_b, make("http://w-b:8000", "m2", Some(8))));
+    wait_interval(key("m1"), Some(Duration::from_secs(30))).await;
+    wait_interval(key("m2"), Some(Duration::from_secs(8))).await;
+
+    // Removing the last worker stops each group.
+    registry.remove(&id_a).unwrap();
+    wait_interval(key("m1"), None).await;
+    registry.remove(&id_b).unwrap();
+    wait_interval(key("m2"), None).await;
+
+    monitor.stop().await;
+}

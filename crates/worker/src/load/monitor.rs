@@ -89,7 +89,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{btree_map, BTreeMap, HashMap},
     fmt::Debug,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -331,6 +331,64 @@ fn dp_rank_token_loads(report: &WorkerLoadResponse) -> HashMap<isize, isize> {
         .collect()
 }
 
+/// Per-group membership and polling-interval overrides maintained incrementally
+/// from registry deltas.
+#[derive(Default)]
+struct GroupMembership {
+    members: FxHashMap<crate::registry::WorkerId, Option<u64>>,
+    override_counts: BTreeMap<u64, usize>,
+}
+
+impl GroupMembership {
+    fn upsert(&mut self, worker_id: crate::registry::WorkerId, override_secs: Option<u64>) {
+        if let Some(previous) = self.members.insert(worker_id, override_secs) {
+            if previous == override_secs {
+                return;
+            }
+            if let Some(prev) = previous {
+                Self::dec_override(&mut self.override_counts, prev);
+            }
+        }
+        if let Some(secs) = override_secs {
+            *self.override_counts.entry(secs).or_insert(0) += 1;
+        }
+    }
+
+    fn remove(&mut self, worker_id: &crate::registry::WorkerId) -> bool {
+        let Some(previous) = self.members.remove(worker_id) else {
+            return false;
+        };
+        if let Some(prev) = previous {
+            Self::dec_override(&mut self.override_counts, prev);
+        }
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    fn interval(&self, default_interval: Duration) -> Duration {
+        let interval = self
+            .override_counts
+            .keys()
+            .next()
+            .map(|&s| Duration::from_secs(s.max(1)))
+            .unwrap_or(default_interval);
+        interval.max(LEAST_POLL_INTERVAL)
+    }
+
+    fn dec_override(counts: &mut BTreeMap<u64, usize>, secs: u64) {
+        if let btree_map::Entry::Occupied(mut entry) = counts.entry(secs) {
+            let count = entry.get_mut();
+            *count -= 1;
+            if *count == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
 /// Per-group polling loop state.
 struct GroupState {
     handle: JoinHandle<()>,
@@ -339,6 +397,7 @@ struct GroupState {
     /// at its next tick, and a tick ends at the next beat at the latest
     /// ([`WorkerMonitor::ask_joined`]).
     joins: Arc<Joined>,
+    membership: GroupMembership,
 }
 
 /// The workers that joined a group and that its loop has yet to ask, the
@@ -2475,83 +2534,98 @@ impl<G: Generation> WorkerMonitor<G> {
     /// rebuild after `RecvError::Lagged`. Stops every existing loop,
     /// seeds new registrations, then starts fresh loops for each group.
     fn reconcile_from_registry(self: &Arc<Self>) {
-        let mut workers = self.worker_registry.get_all();
-        let groups: FxHashSet<_> = workers.iter().flat_map(group_keys_for_worker).collect();
-        workers.retain(|worker| {
-            worker.status() == WorkerStatus::Ready
-                && self.loads_wanted(std::slice::from_ref(worker))
-        });
-        self.reset_groups(Some(workers));
-        for key in groups {
-            self.reconcile_group(&key);
+        let entries = self.worker_registry.get_all_with_ids();
+        let mut groups: FxHashMap<WorkerGroupKey, GroupMembership> = FxHashMap::default();
+        let mut ready = Vec::new();
+        for (worker_id, worker) in entries {
+            let override_secs = worker.metadata().spec.load_monitor_interval_secs;
+            for key in group_keys_for_worker(&worker) {
+                groups
+                    .entry(key)
+                    .or_default()
+                    .upsert(worker_id.clone(), override_secs);
+            }
+            if worker.status() == WorkerStatus::Ready
+                && self.loads_wanted(std::slice::from_ref(&worker))
+            {
+                ready.push(worker);
+            }
+        }
+        self.reset_groups(Some(ready));
+        let mut handles = self.group_handles.lock();
+        for (key, membership) in groups {
+            let desired_interval = membership.interval(self.default_interval);
+            let state = self.start_group_state(key.clone(), desired_interval, membership);
+            if let Some(replaced) = handles.insert(key, state) {
+                replaced.handle.abort();
+            }
         }
     }
 
-    /// Bring a single group's polling state into sync with the registry.
-    ///
-    /// - Empty group: stop the loop (if any), evict the group's cached
-    ///   loads from the watch channel and DP cache.
-    /// - Non-empty group, no current loop: spawn one with the group's
-    ///   desired interval.
-    /// - Non-empty group, loop exists with a stale interval: stop and
-    ///   restart so the new interval takes effect.
-    /// - Non-empty group, loop exists with the correct interval: no-op.
-    fn reconcile_group(self: &Arc<Self>, key: &WorkerGroupKey) {
-        let workers = self.worker_registry.get_workers_filtered(
-            Some(&key.model_id),
-            Some(key.worker_type),
-            Some(key.connection_mode),
-            None,
-            false,
-        );
+    /// Record a worker joining or changing its override in `key`, starting or
+    /// restarting the group's polling loop only if needed.
+    fn apply_group_join(
+        self: &Arc<Self>,
+        key: WorkerGroupKey,
+        worker_id: crate::registry::WorkerId,
+        override_secs: Option<u64>,
+    ) {
+        let mut handles = self.group_handles.lock();
+        if let Some(state) = handles.get_mut(&key) {
+            state.membership.upsert(worker_id, override_secs);
+            self.restart_group_if_interval_changed(&mut handles, &key);
+        } else {
+            let mut membership = GroupMembership::default();
+            membership.upsert(worker_id, override_secs);
+            let desired = membership.interval(self.default_interval);
+            let next = self.start_group_state(key.clone(), desired, membership);
+            handles.insert(key, next);
+        }
+    }
 
-        if workers.is_empty() {
-            self.stop_group(key);
+    /// Remove `worker_id` from `key`, stopping the loop when the group empties
+    /// or restarting it if the minimum interval override changed.
+    fn apply_group_leave(
+        self: &Arc<Self>,
+        key: &WorkerGroupKey,
+        worker_id: &crate::registry::WorkerId,
+    ) {
+        let mut handles = self.group_handles.lock();
+        let Some(state) = handles.get_mut(key) else {
+            return;
+        };
+        if !state.membership.remove(worker_id) {
             return;
         }
-
-        let desired_interval = group_interval(&workers, self.default_interval);
-
-        let needs_start = {
-            let mut handles = self.group_handles.lock();
-            match handles.get(key) {
-                Some(state) if state.interval == desired_interval => false,
-                Some(_) => {
-                    // Interval changed — stop the old loop and fall
-                    // through to start a fresh one below.
-                    if let Some(old) = handles.remove(key) {
-                        debug!("Restarting load monitor group {key} with new interval {desired_interval:?}");
-                        old.handle.abort();
-                    }
-                    true
-                }
-                None => true,
+        if state.membership.is_empty() {
+            if let Some(removed) = handles.remove(key) {
+                info!("Stopping load monitor for empty group {key}");
+                removed.handle.abort();
             }
-        };
-
-        if needs_start {
-            self.spawn_group_loop(key.clone(), desired_interval);
+            return;
         }
+        self.restart_group_if_interval_changed(&mut handles, key);
     }
 
-    /// Stop a single group's polling loop.
-    ///
-    /// Does **not** evict per-worker cached loads from the watch
-    /// channel or DP cache. Callers that know the affected URLs (e.g.
-    /// the event loop on `Removed` / `Replaced` / `StatusChanged`)
-    /// must invoke [`Self::evict_worker_loads`] separately. The
-    /// per-group polling loop itself prunes URLs on the next tick when
-    /// the worker is gone, but a stopped loop never gets a next tick.
-    fn stop_group(&self, key: &WorkerGroupKey) {
-        let removed = {
-            let mut handles = self.group_handles.lock();
-            handles.remove(key)
+    fn restart_group_if_interval_changed(
+        self: &Arc<Self>,
+        handles: &mut HashMap<WorkerGroupKey, GroupState>,
+        key: &WorkerGroupKey,
+    ) {
+        let Some(state) = handles.get_mut(key) else {
+            return;
         };
-
-        if let Some(state) = removed {
-            info!("Stopping load monitor for empty group {key}");
-            state.handle.abort();
+        let desired = state.membership.interval(self.default_interval);
+        if state.interval == desired {
+            return;
         }
+        let membership = std::mem::take(&mut state.membership);
+        if let Some(old) = handles.remove(key) {
+            debug!("Restarting load monitor group {key} with new interval {desired:?}");
+            old.handle.abort();
+        }
+        let next = self.start_group_state(key.clone(), desired, membership);
+        handles.insert(key.clone(), next);
     }
 
     /// Apply evictions lost with registry events. The stream survives a
@@ -2741,16 +2815,19 @@ impl<G: Generation> WorkerMonitor<G> {
         });
     }
 
-    /// Spawn the polling loop for a single group. A loop of the group
-    /// that still stands is told to end: its handle is written over.
-    fn spawn_group_loop(self: &Arc<Self>, key: WorkerGroupKey, interval: Duration) {
+    /// Spawn the polling loop task for `key` and return its [`GroupState`].
+    fn start_group_state(
+        self: &Arc<Self>,
+        key: WorkerGroupKey,
+        interval: Duration,
+        membership: GroupMembership,
+    ) -> GroupState {
         info!("Starting load monitor for group {key} with interval {interval:?}");
 
         // Same `Weak<Self>` rationale as `start_event_loop`: the
         // group loop is owned by `group_handles` on the monitor, so
         // it must not own a strong reference back to the monitor.
         let monitor = Arc::downgrade(self);
-        let group_key = key.clone();
         let joins = Arc::new(Joined::default());
         let joined = Arc::clone(&joins);
         let open = OpenFetches::new(self);
@@ -2760,19 +2837,21 @@ impl<G: Generation> WorkerMonitor<G> {
             reason = "Group polling loop runs for the lifetime of the group; the JoinHandle is stored in group_handles and aborted on group removal, or at the monitor's stop or drop"
         )]
         let handle = tokio::spawn(async move {
-            group_monitor_loop(monitor, group_key, interval, joined, open).await;
+            group_monitor_loop(monitor, key, interval, joined, open).await;
         });
 
-        let mut handles = self.group_handles.lock();
-        // Two reconciles of one group can each find no loop and each spawn
-        // one: the loop written over is told to end, so none polls on
-        // with no handle.
-        let state = GroupState {
+        GroupState {
             handle,
             interval,
             joins,
-        };
-        if let Some(replaced) = handles.insert(key, state) {
+            membership,
+        }
+    }
+
+    #[cfg(test)]
+    fn spawn_group_loop(self: &Arc<Self>, key: WorkerGroupKey, interval: Duration) {
+        let state = self.start_group_state(key.clone(), interval, GroupMembership::default());
+        if let Some(replaced) = self.group_handles.lock().insert(key, state) {
             replaced.handle.abort();
         }
     }
@@ -3654,25 +3733,6 @@ fn group_keys_for_worker(worker: &Arc<dyn Worker>) -> Vec<WorkerGroupKey> {
 /// that is pushed on the worker's event stream.
 pub const LEAST_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Compute the polling interval for a group from per-worker overrides.
-///
-/// Uses the smallest `load_monitor_interval_secs` across the group so
-/// the fastest worker's polling cadence wins: a worker's override is whole
-/// seconds, raised to one. Falls back to `default_interval` when no worker
-/// sets an override. Always floored to [`LEAST_POLL_INTERVAL`] to prevent
-/// tight-loop DoS.
-fn group_interval(workers: &[Arc<dyn Worker>], default_interval: Duration) -> Duration {
-    let override_secs = workers
-        .iter()
-        .filter_map(|w| w.metadata().spec.load_monitor_interval_secs)
-        .min();
-
-    let interval = override_secs
-        .map(|s| Duration::from_secs(s.max(1)))
-        .unwrap_or(default_interval);
-    interval.max(LEAST_POLL_INTERVAL)
-}
-
 /// Background event handler. Lives as long as the `WorkerMonitor`.
 ///
 /// Holds a `Weak<WorkerMonitor>` rather than an `Arc<WorkerMonitor>`
@@ -3692,49 +3752,53 @@ async fn run_event_loop<G: Generation>(
             return;
         };
         match event {
-            Ok(WorkerEvent::Registered { worker, .. }) => {
+            Ok(WorkerEvent::Registered { worker_id, worker }) => {
                 // A loop that stands is told of the worker ahead of the
-                // reconcile: a loop the reconcile starts asks the worker
-                // at its own first beat.
+                // delta update: a loop started here asks the worker at its own
+                // first beat.
                 monitor.ask_joined(&worker);
+                let override_secs = worker.metadata().spec.load_monitor_interval_secs;
                 for key in group_keys_for_worker(&worker) {
-                    monitor.reconcile_group(&key);
+                    monitor.apply_group_join(key, worker_id.clone(), override_secs);
                 }
             }
-            Ok(WorkerEvent::Removed { worker, .. }) => {
-                // Evict the worker from both caches BEFORE reconciling
-                // the group. If this was the last worker in its group,
-                // `reconcile_group` will stop the polling loop, and a
-                // stopped loop cannot prune the stale entry on a later
-                // tick — it would persist forever otherwise.
+            Ok(WorkerEvent::Removed { worker_id, worker }) => {
+                // Evict the worker from both caches BEFORE updating the group.
+                // If this was the last worker in its group, `apply_group_leave`
+                // will stop the polling loop, and a stopped loop cannot prune
+                // the stale entry on a later tick — it would persist forever
+                // otherwise.
                 monitor.evict_worker_loads(&worker);
                 monitor.forget_joined(&worker);
                 for key in group_keys_for_worker(&worker) {
-                    monitor.reconcile_group(&key);
+                    monitor.apply_group_leave(&key, &worker_id);
                 }
             }
-            Ok(WorkerEvent::Replaced { old, new, .. }) => {
+            Ok(WorkerEvent::Replaced {
+                worker_id,
+                old,
+                new,
+            }) => {
                 // Registry guarantees `old.url() == new.url()` (replace
                 // rejects URL changes), but the model list may have
                 // shrunk so some old groups disappear. Evict the URL
-                // from caches before reconciling so the disappearing
+                // from caches before updating groups so the disappearing
                 // groups do not leak the entry. A surviving group asks the
                 // successor at once and repopulates it, a new group at
                 // its first beat.
                 monitor.evict_worker_loads(&old);
                 monitor.forget_joined(&old);
                 monitor.ask_joined(&new);
-                let mut keys = group_keys_for_worker(&old);
-                keys.extend(group_keys_for_worker(&new));
-                keys.sort_by(|a, b| {
-                    a.model_id
-                        .cmp(&b.model_id)
-                        .then_with(|| (a.worker_type as u8).cmp(&(b.worker_type as u8)))
-                        .then_with(|| (a.connection_mode as u8).cmp(&(b.connection_mode as u8)))
-                });
-                keys.dedup();
-                for key in keys {
-                    monitor.reconcile_group(&key);
+                let old_keys = group_keys_for_worker(&old);
+                let new_keys = group_keys_for_worker(&new);
+                let new_override = new.metadata().spec.load_monitor_interval_secs;
+                for key in &old_keys {
+                    if !new_keys.contains(key) {
+                        monitor.apply_group_leave(key, &worker_id);
+                    }
+                }
+                for key in new_keys {
+                    monitor.apply_group_join(key, worker_id.clone(), new_override);
                 }
             }
             Ok(WorkerEvent::StatusChanged {
