@@ -906,10 +906,16 @@ async fn image_and_text_admit_different_revisions() {
         ),
         EpdCapacity::Unavailable
     );
-    spare.set_status(WorkerStatus::NotReady);
     other.set_overloaded(false);
     other.set_status(WorkerStatus::Ready);
     decode.set_status(WorkerStatus::NotReady);
+    // The retry cannot lift the spare encoder while the first is open.
+    recompute(&state, &registry, &config);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_of(response).await["degraded_mode"], "text_only");
+
+    spare.set_status(WorkerStatus::NotReady);
     recompute(&state, &registry, &prepared_config());
     assert!(state.readiness().workers_ready && state.readiness().text_only);
 }
@@ -987,12 +993,25 @@ async fn overload_uses_eligible_encoder_classes_and_handoffs() {
     recompute(&state, &registry, &config);
     assert!(state.readiness().workers_ready && !state.readiness().text_only);
 
-    // Grand Central admits a decode served by any registered encoder.
-    // The open but incompatible decode then prevents overload relief.
+    // A complete push pair would prevent retry if its language-only
+    // decode passed Grand Central's vision filter.
     config.grand_central = true;
-    registry.remove_by_url("grpc://127.0.0.1:9601").unwrap();
+    registry
+        .register(Arc::new(
+            add(9606, WorkerType::Prefill, RuntimeType::Vllm)
+                .label("supports_ec_transfer", "true")
+                .label("ec_role", "ec_consumer")
+                .label("ec_connector", "test")
+                .build(),
+        ))
+        .unwrap();
     recompute(&state, &registry, &config);
     assert!(state.readiness().workers_ready && !state.readiness().text_only);
+    registry.remove_by_url("grpc://127.0.0.1:9606").unwrap();
+    registry.remove_by_url("grpc://127.0.0.1:9601").unwrap();
+
+    // Grand Central admits a decode served by any registered encoder.
+    // The open but incompatible decode then prevents overload relief.
     registry.remove_by_url("grpc://127.0.0.1:9603").unwrap();
     encoder.set_overloaded(true);
     for (port, role, status) in [

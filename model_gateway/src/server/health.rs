@@ -1041,12 +1041,11 @@ fn epd_capacity(
                 || (runtime == RuntimeType::Sglang && prepared_input::pd_pair_fits(p, d)))
     };
 
-    let mut media_engine = check_media.then(|| config.engine_decides());
+    let mut engine = config.engine_decides();
+    let mut served = check_media
+        .then(|| WorkerSelectionStage::reference_candidates(workers, &pairs, engine, shed));
     loop {
-        let media = media_engine.is_some();
-        let served = media_engine.map(|engine| {
-            WorkerSelectionStage::reference_candidates(workers, &pairs, engine, shed)
-        });
+        let media = served.is_some();
         let eligible =
             |w: &Arc<dyn Worker>| served.as_ref().is_none_or(|pool| pool.contains(w.url()));
         let lift = |pool: &[Arc<dyn Worker>]| {
@@ -1078,13 +1077,20 @@ fn epd_capacity(
                 }
             }
         }
-        // Grand Central retries with Classic eligibility only on a placement
-        // miss. A selected pair that fails dispatch is final.
-        media_engine = match media_engine {
-            None => return EpdCapacity::Unavailable,
-            Some(true) if !open && pairs.prefill.iter().any(eligible) => Some(false),
-            _ => None,
+        // A placement miss retries with Classic's filter, but Grand Central
+        // still enforces the original encoder classes on the second ask.
+        let Some(pool) = &served else {
+            return EpdCapacity::Unavailable;
         };
+        if engine && !open && pairs.prefill.iter().any(eligible) {
+            let mut retry =
+                WorkerSelectionStage::reference_candidates(workers, &pairs, false, shed);
+            retry.retain(|url| pool.contains(url));
+            served = Some(retry);
+            engine = false;
+        } else {
+            served = None;
+        }
     }
 }
 
