@@ -29,7 +29,7 @@ use minijinja::{
         WhitespaceConfig,
     },
     syntax::SyntaxConfig,
-    value::{DynObject, Enumerator, Kwargs, Object, ObjectExt, ObjectRepr, ValueKind},
+    value::{Enumerator, Kwargs, Object, ObjectExt, ObjectRepr, ValueKind},
     Environment, Error as MinijinjaError, ErrorKind, Output, State, Template, Value,
 };
 use rustc_hash::FxHashSet;
@@ -1052,16 +1052,20 @@ impl PreparedTools {
     /// them on top of the values.
     pub const KEPT_TOJSON_TEXTS_PER_TOOL: usize = KEPT_TOJSON_TEXTS_PER_TOOL;
 
-    /// Converts `tools` as a render converts [`ChatTemplateParams::tools`]:
-    /// the same values, each tool read through a `PreparedTool` that keeps
-    /// its `tojson` text once written.
+    /// Converts `tools` into prepared sequence and map values that cache
+    /// `tojson` texts for the whole list and each tool's top-level maps.
     pub fn new(tools: Vec<JsonValue>) -> Self {
-        let value = Value::from(
-            tools
-                .iter()
-                .map(PreparedTool::value)
-                .collect::<Vec<Value>>(),
-        );
+        let items: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                let mut budget = MAX_CACHED_MAPS_PER_TOOL;
+                prepared_json_value(tool, 0, &mut budget)
+            })
+            .collect();
+        let value = Value::from_object(PreparedToolList {
+            items,
+            texts: Mutex::new(Vec::new()),
+        });
         Self {
             tools,
             value,
@@ -1069,7 +1073,7 @@ impl PreparedTools {
         }
     }
 
-    /// How many `tojson` texts the tools keep between them.
+    /// How many `tojson` texts each top-level tool map keeps.
     #[cfg(test)]
     fn kept_tojson_texts(&self) -> Vec<usize> {
         self.value
@@ -1077,10 +1081,18 @@ impl PreparedTools {
             .into_iter()
             .flatten()
             .map(|tool| {
-                tool.downcast_object_ref::<PreparedTool>()
-                    .map_or(0, PreparedTool::kept_texts)
+                tool.downcast_object_ref::<PreparedMap>()
+                    .map_or(0, PreparedMap::kept_texts)
             })
             .collect()
+    }
+
+    /// How many whole-list `tojson` texts this tool set keeps.
+    #[cfg(test)]
+    fn kept_list_tojson_texts(&self) -> usize {
+        self.value
+            .downcast_object_ref::<PreparedToolList>()
+            .map_or(0, PreparedToolList::kept_texts)
     }
 
     /// The values this was made of: what a caller passes as
@@ -1121,16 +1133,197 @@ impl PreparedTools {
     }
 }
 
-/// One tool of a [`PreparedTools`] value: the converted map, which the render
-/// reads as it reads any map (every read delegates to it), and that map's
-/// `tojson` texts by argument set, kept from the first filter call. A kept
-/// text is what the filter wrote for the map under those arguments, so
-/// `tool | tojson` renders the same bytes kept or written; written, it is a
-/// serialization of the schema for every request (one boxed iterator per map
-/// or array in it), kept, it is a clone of the text.
-struct PreparedTool {
-    map: Value,
+/// Whole prepared tool sequence, caching `tojson` texts for `tools | tojson`.
+struct PreparedToolList {
+    items: Vec<Value>,
     texts: Mutex<Vec<(TojsonArgs, Value)>>,
+}
+
+impl std::fmt::Debug for PreparedToolList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(&self.items).finish()
+    }
+}
+
+impl PreparedToolList {
+    fn tojson_text(
+        &self,
+        indent: Option<&[u8]>,
+        separators: &JsonSeparators,
+        ensure_ascii: bool,
+    ) -> std::result::Result<Value, MinijinjaError> {
+        if let Some(text) = lookup_cached_tojson(&self.texts, indent, separators, ensure_ascii) {
+            return Ok(text);
+        }
+        store_cached_tojson(&self.texts, &self.items, indent, separators, ensure_ascii)
+    }
+
+    #[cfg(test)]
+    fn kept_texts(&self) -> usize {
+        self.texts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+impl Object for PreparedToolList {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Seq
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        key.as_usize().and_then(|i| self.items.get(i).cloned())
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        Enumerator::Seq(self.items.len())
+    }
+
+    fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
+        Some(self.items.len())
+    }
+}
+
+/// Entry count up to which [`PreparedMap`] scans linearly; wider maps use
+/// `minijinja`'s hashed `IndexMap` so lookups stay O(1) on wide schemas.
+const LINEAR_MAP_MAX: usize = 24;
+
+/// Maximum depth inside a tool (`0` = tool, `1` = `function`, `2` = `parameters`)
+/// eligible for a per-map `tojson` text cache.
+const MAX_CACHED_MAP_DEPTH: u8 = 2;
+
+/// Maximum number of per-map `tojson` caches allocated for one tool so hostile
+/// schemas with many shallow sibling objects keep bounded metadata.
+const MAX_CACHED_MAPS_PER_TOOL: usize = 4;
+
+/// Storage for a [`PreparedMap`]: small schemas scan linearly without SipHash,
+/// while wider schemas keep `minijinja`'s insertion-ordered hashed map.
+enum PreparedMapInner {
+    Linear(Box<[(Box<str>, Value)]>),
+    Hashed(Value),
+}
+
+/// Insertion-ordered map for prepared tool schemas with an optional per-map
+/// `tojson` text cache on shallow tool nodes (`depth <= MAX_CACHED_MAP_DEPTH`).
+struct PreparedMap {
+    inner: PreparedMapInner,
+    /// Cached `tojson` texts for shallow tool maps (depth <= [`MAX_CACHED_MAP_DEPTH`]).
+    texts: Option<Mutex<Vec<(TojsonArgs, Value)>>>,
+}
+
+struct PreparedMapSer<'a>(&'a [(Box<str>, Value)]);
+
+impl Serialize for PreparedMapSer<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(k, v)| (&**k, v)))
+    }
+}
+
+fn prepared_json_value(json: &JsonValue, depth: u8, cache_budget: &mut usize) -> Value {
+    match json {
+        JsonValue::Null => Value::from(()),
+        JsonValue::Bool(b) => Value::from(*b),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::from(i)
+            } else if let Some(u) = n.as_u64() {
+                Value::from(u)
+            } else {
+                Value::from(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        JsonValue::String(s) => Value::from(s.as_str()),
+        JsonValue::Array(items) => Value::from_object(
+            items
+                .iter()
+                .map(|v| prepared_json_value(v, depth.saturating_add(1), cache_budget))
+                .collect::<Vec<Value>>(),
+        ),
+        JsonValue::Object(map) => {
+            // Reserve the shallow cache slot before recursing so parents take
+            // precedence over deep siblings when a hostile tool exhausts budget.
+            let texts = if depth <= MAX_CACHED_MAP_DEPTH && *cache_budget > 0 {
+                *cache_budget -= 1;
+                Some(Mutex::new(Vec::new()))
+            } else {
+                None
+            };
+            if map.len() > LINEAR_MAP_MAX {
+                let hashed = Value::from_serialize(json);
+                return match texts {
+                    Some(cache) => Value::from_object(PreparedMap {
+                        inner: PreparedMapInner::Hashed(hashed),
+                        texts: Some(cache),
+                    }),
+                    None => hashed,
+                };
+            }
+            let entries: Box<[(Box<str>, Value)]> = map
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.as_str().into(),
+                        prepared_json_value(v, depth.saturating_add(1), cache_budget),
+                    )
+                })
+                .collect();
+            Value::from_object(PreparedMap {
+                inner: PreparedMapInner::Linear(entries),
+                texts,
+            })
+        }
+    }
+}
+
+fn lookup_cached_tojson(
+    cache: &Mutex<Vec<(TojsonArgs, Value)>>,
+    indent: Option<&[u8]>,
+    separators: &JsonSeparators,
+    ensure_ascii: bool,
+) -> Option<Value> {
+    cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(args, _)| args.matches(indent, separators, ensure_ascii))
+        .map(|(_, text)| text.clone())
+}
+
+#[cold]
+#[inline(never)]
+fn store_cached_tojson<T: Serialize>(
+    cache: &Mutex<Vec<(TojsonArgs, Value)>>,
+    value: &T,
+    indent: Option<&[u8]>,
+    separators: &JsonSeparators,
+    ensure_ascii: bool,
+) -> std::result::Result<Value, MinijinjaError> {
+    let text = Value::from_safe_string(serialize_with_python_json(
+        value,
+        indent,
+        separators.clone(),
+        ensure_ascii,
+    )?);
+    let mut texts = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if texts.len() < KEPT_TOJSON_TEXTS_PER_TOOL
+        && !texts
+            .iter()
+            .any(|(args, _)| args.matches(indent, separators, ensure_ascii))
+    {
+        texts.push((
+            TojsonArgs {
+                indent: indent.map(<[u8]>::to_vec),
+                separators: separators.clone(),
+                ensure_ascii,
+            },
+            text.clone(),
+        ));
+    }
+    Ok(text)
 }
 
 /// The arguments a kept `tojson` text was written with. Texts under
@@ -1160,118 +1353,155 @@ impl TojsonArgs {
 /// form of the filter to a tool, two at most.
 const KEPT_TOJSON_TEXTS_PER_TOOL: usize = 4;
 
-impl PreparedTool {
-    /// The render's value of one tool: a map read through this, or the plain
-    /// value where the tool is not a map (nothing to keep a text for).
-    fn value(tool: &JsonValue) -> Value {
-        let map = Value::from_serialize(tool);
-        if map.kind() != ValueKind::Map {
-            return map;
+impl PreparedMap {
+    #[inline]
+    fn get_str(&self, key: &str) -> Option<Value> {
+        match &self.inner {
+            PreparedMapInner::Linear(entries) => {
+                let len = key.len();
+                let last = key.as_bytes().last().copied();
+                entries
+                    .iter()
+                    .find(|(k, _)| {
+                        k.len() == len && k.as_bytes().last().copied() == last && &**k == key
+                    })
+                    .map(|(_, v)| v.clone())
+            }
+            PreparedMapInner::Hashed(map) => map.as_object()?.get_value_by_str(key),
         }
-        Value::from_object(Self {
-            map,
-            texts: Mutex::new(Vec::new()),
-        })
     }
 
-    fn map(&self) -> Option<&DynObject> {
-        self.map.as_object()
-    }
-
-    /// The map's `tojson` text under these arguments: the kept one, else
-    /// written now and kept (up to [`KEPT_TOJSON_TEXTS_PER_TOOL`] sets).
     fn tojson_text(
         &self,
         indent: Option<&[u8]>,
         separators: &JsonSeparators,
         ensure_ascii: bool,
-    ) -> std::result::Result<Value, MinijinjaError> {
-        let kept = self
-            .texts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|(args, _)| args.matches(indent, separators, ensure_ascii))
-            .map(|(_, text)| text.clone());
-        if let Some(text) = kept {
-            return Ok(text);
+    ) -> Option<std::result::Result<Value, MinijinjaError>> {
+        let cache = self.texts.as_ref()?;
+        if let Some(text) = lookup_cached_tojson(cache, indent, separators, ensure_ascii) {
+            return Some(Ok(text));
         }
-        let text = Value::from_safe_string(serialize_with_python_json(
-            &self.map,
-            indent,
-            separators.clone(),
-            ensure_ascii,
-        )?);
-        let mut texts = self.texts.lock().unwrap_or_else(PoisonError::into_inner);
-        if texts.len() < KEPT_TOJSON_TEXTS_PER_TOOL
-            && !texts
-                .iter()
-                .any(|(args, _)| args.matches(indent, separators, ensure_ascii))
-        {
-            texts.push((
-                TojsonArgs {
-                    indent: indent.map(<[u8]>::to_vec),
-                    separators: separators.clone(),
-                    ensure_ascii,
-                },
-                text.clone(),
-            ));
-        }
-        Ok(text)
+        Some(match &self.inner {
+            PreparedMapInner::Linear(entries) => store_cached_tojson(
+                cache,
+                &PreparedMapSer(entries),
+                indent,
+                separators,
+                ensure_ascii,
+            ),
+            PreparedMapInner::Hashed(map) => {
+                store_cached_tojson(cache, map, indent, separators, ensure_ascii)
+            }
+        })
     }
 
     #[cfg(test)]
     fn kept_texts(&self) -> usize {
-        self.texts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.texts.as_ref().map_or(0, |cache| {
+            cache.lock().unwrap_or_else(PoisonError::into_inner).len()
+        })
     }
 }
 
-/// Prints as the map it reads through (`pprint`, `debug`).
-impl std::fmt::Debug for PreparedTool {
+impl std::fmt::Debug for PreparedMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&self.map, f)
+        match &self.inner {
+            PreparedMapInner::Linear(entries) => f
+                .debug_map()
+                .entries(entries.iter().map(|(k, v)| (&**k, v)))
+                .finish(),
+            PreparedMapInner::Hashed(map) => std::fmt::Debug::fmt(map, f),
+        }
     }
 }
 
-/// Every read a template makes of a tool (`tool.function`, `tool | items`,
-/// `tool | length`, `if tool`, `{{ tool }}`, equality, the slow `tojson`
-/// paths through `Serialize`) goes to the converted map, so the value
-/// behaves as the map did; only [`tojson_filter`] tells the two apart.
-impl Object for PreparedTool {
+impl Object for PreparedMap {
     fn repr(self: &Arc<Self>) -> ObjectRepr {
         ObjectRepr::Map
     }
 
     fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<Value> {
-        self.map()?.get_value_by_str(key)
+        self.get_str(key)
     }
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
-        self.map()?.get_value(key)
+        match &self.inner {
+            PreparedMapInner::Linear(_) => self.get_str(key.as_str()?),
+            PreparedMapInner::Hashed(map) => map.as_object()?.get_value(key),
+        }
+    }
+
+    fn call_method(
+        self: &Arc<Self>,
+        _state: &State<'_, '_>,
+        name: &str,
+        args: &[Value],
+    ) -> std::result::Result<Value, MinijinjaError> {
+        let PreparedMapInner::Linear(_) = &self.inner else {
+            return Err(MinijinjaError::from(ErrorKind::UnknownMethod));
+        };
+        match name {
+            "get" if (args.len() == 1 || args.len() == 2) && !args.iter().any(Value::is_kwargs) => {
+                Ok(match args[0].as_str().and_then(|k| self.get_str(k)) {
+                    Some(v) => v,
+                    None => args
+                        .get(1)
+                        .filter(|v| !v.is_undefined())
+                        .cloned()
+                        .unwrap_or_else(|| Value::from(())),
+                })
+            }
+            "items" if args.is_empty() => Ok(Value::make_object_iterable(Arc::clone(self), |m| {
+                let PreparedMapInner::Linear(entries) = &m.inner else {
+                    return Box::new(iter::empty());
+                };
+                Box::new(
+                    entries
+                        .iter()
+                        .map(|(k, v)| Value::from(vec![Value::from(&**k), v.clone()])),
+                )
+            })),
+            "keys" if args.is_empty() => Ok(Value::make_object_iterable(Arc::clone(self), |m| {
+                let PreparedMapInner::Linear(entries) = &m.inner else {
+                    return Box::new(iter::empty());
+                };
+                Box::new(entries.iter().map(|(k, _)| Value::from(&**k)))
+            })),
+            "values" if args.is_empty() => Ok(Value::make_object_iterable(Arc::clone(self), |m| {
+                let PreparedMapInner::Linear(entries) = &m.inner else {
+                    return Box::new(iter::empty());
+                };
+                Box::new(entries.iter().map(|(_, v)| v.clone()))
+            })),
+            _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
+        }
     }
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
-        self.map().map_or(Enumerator::Empty, DynObject::enumerate)
+        match &self.inner {
+            PreparedMapInner::Linear(_) => self.mapped_rev_key_value_enumerator(|this| {
+                let PreparedMapInner::Linear(entries) = &this.inner else {
+                    return Box::new(iter::empty());
+                };
+                Box::new(entries.iter().map(|(k, v)| (Value::from(&**k), v.clone())))
+            }),
+            PreparedMapInner::Hashed(map) => map
+                .as_object()
+                .map_or(Enumerator::Empty, |obj| obj.enumerate()),
+        }
     }
 
     fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
-        self.map()?.enumerator_len()
+        match &self.inner {
+            PreparedMapInner::Linear(entries) => Some(entries.len()),
+            PreparedMapInner::Hashed(map) => map.as_object()?.enumerator_len(),
+        }
     }
 
     fn is_true(self: &Arc<Self>) -> bool {
-        self.map().is_some_and(DynObject::is_true)
-    }
-
-    fn render(self: &Arc<Self>, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
-    where
-        Self: Sized + 'static,
-    {
-        match self.map() {
-            Some(map) => map.render(f),
-            None => f.write_str("{}"),
+        match &self.inner {
+            PreparedMapInner::Linear(entries) => !entries.is_empty(),
+            PreparedMapInner::Hashed(map) => map.is_true(),
         }
     }
 }
@@ -1670,13 +1900,17 @@ fn tojson_filter(value: Value, kwargs: Kwargs) -> std::result::Result<Value, Min
     let indent = parse_indent(indent)?;
     let separators = parse_separators(separators, indent.is_some())?;
     let ensure_ascii = ensure_ascii.unwrap_or(false);
-    // A tool of a prepared tool set keeps the text written for it under these
-    // arguments, so every later request with the same tools reads the text
-    // instead of serializing the schema again; sorted keys are written from
-    // the tree below, as for any value.
+    // A prepared tool list or shallow tool map keeps its rendered text per
+    // argument set; sorted keys fall through to the tree serializer below.
     if !sort_keys.unwrap_or(false) {
-        if let Some(tool) = value.downcast_object_ref::<PreparedTool>() {
-            return tool.tojson_text(indent.as_deref(), &separators, ensure_ascii);
+        if let Some(obj) = value.as_object() {
+            if let Some(map) = obj.downcast_ref::<PreparedMap>() {
+                if let Some(res) = map.tojson_text(indent.as_deref(), &separators, ensure_ascii) {
+                    return res;
+                }
+            } else if let Some(list) = obj.downcast_ref::<PreparedToolList>() {
+                return list.tojson_text(indent.as_deref(), &separators, ensure_ascii);
+            }
         }
     }
     // The template value is written straight into its JSON text: its serde
