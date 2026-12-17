@@ -1399,3 +1399,116 @@ fn single_rows_drain_at_default_throughput_and_ignore_live_rate() {
         "light single worker must beat busy single worker despite lower gen_throughput: {scores:?}"
     );
 }
+
+#[test]
+fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let facts = RequestFacts::default();
+    let cases = [
+        (Role::Single, None, 2, Role::Single, None, 5),
+        (Role::Single, None, 3, Role::Single, None, 3),
+        (
+            Role::Single,
+            Some(LoadRow {
+                running: 1,
+                queued: 0,
+                live_rate: 500,
+                ..LoadRow::default()
+            }),
+            1,
+            Role::Single,
+            Some(LoadRow {
+                running: 3,
+                queued: 1,
+                live_rate: 3000,
+                ..LoadRow::default()
+            }),
+            4,
+        ),
+        (
+            Role::Prefill,
+            Some(LoadRow {
+                running: 2,
+                queued: 1,
+                live_rate: 1000,
+                ..LoadRow::default()
+            }),
+            2,
+            Role::Prefill,
+            Some(LoadRow {
+                running: 2,
+                queued: 1,
+                live_rate: 0,
+                ..LoadRow::default()
+            }),
+            2,
+        ),
+        (
+            Role::Prefill,
+            Some(LoadRow {
+                running: 1,
+                queued: 0,
+                live_rate: 0,
+                ..LoadRow::default()
+            }),
+            1,
+            Role::Prefill,
+            Some(LoadRow {
+                running: 2,
+                queued: 0,
+                live_rate: 4000,
+                ..LoadRow::default()
+            }),
+            2,
+        ),
+    ];
+    for (r0, l0, f0, r1, l1, f1) in cases {
+        let mut c0 = candidate(0, f0);
+        c0.role = r0;
+        c0.load = l0;
+        let mut c1 = candidate(1, f1);
+        c1.role = r1;
+        c1.load = l1;
+        let pool = [c0, c1];
+        let mut pair_scores = [0.0f32; 2];
+        let pair_band = ll.score(&facts, &pool, &[0, 1], &mut pair_scores);
+        let mut walked = Walked::default();
+        let mut general_scores = [0.0f32; 2];
+        let pass = ll.sent.reads_unlimited();
+        ll.walk::<true>(
+            &facts,
+            &pool,
+            &[0, 1],
+            &mut general_scores,
+            |c| c.load.as_ref(),
+            &pass.rows(),
+            &mut walked,
+        );
+        if let Some(places) = &walked.places {
+            let drain = walked.mean(ll.default_throughput);
+            for &at in &places[..walked.waits] {
+                if let Some(r) = pool[at as usize].load.as_ref() {
+                    general_scores[at as usize] = ll.wait_of(r, general_scores[at as usize], drain);
+                }
+            }
+        }
+        if walked.pending > 0 {
+            ll.cost_pending(
+                &facts,
+                &pool,
+                &[0, 1],
+                &mut general_scores,
+                ll.default_throughput,
+                false,
+            );
+        }
+        let span = normalize_costs(&mut general_scores);
+        let general_band = if span > 0.0 {
+            TieBand((TIE_EPSILON_SECS / span).min(1.0))
+        } else {
+            TieBand::NORMALIZED
+        };
+        assert_eq!(pair_scores, general_scores);
+        assert_eq!(pair_band, general_band);
+    }
+}

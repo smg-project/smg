@@ -112,6 +112,13 @@ impl Draw {
     pub(crate) const fn state(self) -> u64 {
         self.0
     }
+
+    pub(crate) const fn skip(self, count: u64) -> Self {
+        Self(
+            self.0
+                .wrapping_add(count.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+        )
+    }
 }
 
 /// Requests on this thread get distinct seeds, including for a picker placing on its own.

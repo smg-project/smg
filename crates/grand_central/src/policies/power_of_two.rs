@@ -243,6 +243,18 @@ fn push_two(
     let (first, second) = match kept.len() {
         0 => return,
         1 => return out.push(target_of(&candidates[kept[0] as usize])),
+        2 => match order(0, 1) {
+            std::cmp::Ordering::Less => (0, 1),
+            std::cmp::Ordering::Greater => (1, 0),
+            std::cmp::Ordering::Equal => {
+                let (low, high) = if kept[0] < kept[1] { (0, 1) } else { (1, 0) };
+                if Draw::new(seed).skip(2).below(2) == 0 {
+                    (low, high)
+                } else {
+                    (high, low)
+                }
+            }
+        },
         n => {
             let mut draw = Draw::new(seed);
             let (a, b) = two_below(&mut draw, n);

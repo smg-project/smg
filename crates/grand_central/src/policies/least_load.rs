@@ -363,6 +363,62 @@ impl LeastLoad {
         }
     }
 
+    #[inline(always)]
+    fn normalize_pair(a: f32, b: f32, o0: &mut f32, o1: &mut f32) -> TieBand {
+        let (hi, lo, first_wins) = if a < b {
+            (b, a, true)
+        } else if b < a {
+            (a, b, false)
+        } else {
+            (*o0, *o1) = (1.0, 1.0);
+            return TieBand::NORMALIZED;
+        };
+        let span = hi - lo;
+        if span > 0.0 && span.is_finite() {
+            (*o0, *o1) = if first_wins { (1.0, 0.0) } else { (0.0, 1.0) };
+            TieBand((TIE_EPSILON_SECS / span).min(1.0))
+        } else {
+            (*o0, *o1) = (1.0, 1.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    #[inline(always)]
+    fn reported_pair(
+        &self,
+        facts: &RequestFacts<'_>,
+        (c0, c1): (&Candidate, &Candidate),
+        (r0, r1): (&LoadRow, &LoadRow),
+        sends: &impl ReportedSends,
+        (o0, o1): (&mut f32, &mut f32),
+    ) -> TieBand {
+        let mean = u64::from(self.mean_prefill_tokens);
+        let owed = |c: &Candidate, r: &LoadRow| {
+            let s = sends.reported(c);
+            let tokens = s.tokens + u64::from(s.unsized_requests) * mean;
+            let work = self.credit_work(r, facts.in_flight(c), tokens, u64::from(s.requests));
+            self.owed_work(r, work)
+        };
+        let (s0, s1) = (Self::stated_rate(c0, r0), Self::stated_rate(c1, r1));
+        let drain = |c: &Candidate, stated: u32, peer: u32| {
+            if Self::uses_default_rate(c.role) {
+                self.default_throughput
+            } else if stated > 0 {
+                stated as f32
+            } else if peer > 0 {
+                peer as f32
+            } else {
+                self.default_throughput
+            }
+        };
+        Self::normalize_pair(
+            self.wait_of(r0, owed(c0, r0), drain(c0, s0, s1)),
+            self.wait_of(r1, owed(c1, r1), drain(c1, s1, s0)),
+            o0,
+            o1,
+        )
+    }
+
     /// The costs of `rows`, spread over their span, and their band: the one
     /// body behind the stage's two entries. A row that needs a fallback
     /// drains at the mean of the kept rows' rates. `WHOLE` means `rows` are
@@ -378,6 +434,33 @@ impl LeastLoad {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
+        if WHOLE {
+            if let (&[i0, i1], [o0, o1]) = (rows, &mut *out) {
+                let pair = (&candidates[i0 as usize], &candidates[i1 as usize]);
+                match (load(pair.0), load(pair.1)) {
+                    (None, None) => {
+                        return Self::normalize_pair(
+                            facts.in_flight(pair.0) as f32,
+                            facts.in_flight(pair.1) as f32,
+                            o0,
+                            o1,
+                        );
+                    }
+                    (Some(r0), Some(r1)) => {
+                        return if self.sent.limited() {
+                            let pass = self.sent.pass(facts);
+                            let sends = pass.rows();
+                            self.reported_pair(facts, pair, (r0, r1), &sends, (o0, o1))
+                        } else {
+                            let pass = self.sent.reads_unlimited();
+                            let sends = pass.rows();
+                            self.reported_pair(facts, pair, (r0, r1), &sends, (o0, o1))
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
         // One load of the tally, read once ahead of the walk; no writer
         // waits on it. No allocation. Rows that wait for the mean rate or the
         // peer baseline are costed after the walk, once that is known.

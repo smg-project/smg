@@ -428,3 +428,45 @@ fn power_of_two_picks_by_no_fact_of_the_request_but_its_seed() {
     // The seeds draw over the pool: no one row leads every pick.
     assert!(leaders.iter().all(|&led| led < 100), "{leaders:?}");
 }
+
+#[test]
+fn push_two_on_pair_matches_two_below_stream_across_seeds() {
+    let pool = [candidate(0, 1), candidate(1, 2)];
+    for kept in [&[0u32, 1][..], &[1u32, 0][..]] {
+        for scores in [[1.0f32, 0.0], [0.0, 1.0], [1.0, 1.0]] {
+            for seed in 0..128u64 {
+                let mut out = Targets::new();
+                PowerOfTwo.pick(
+                    &RequestFacts {
+                        seed,
+                        ..RequestFacts::default()
+                    },
+                    &pool,
+                    kept,
+                    &scores,
+                    TieBand::NORMALIZED,
+                    &mut out,
+                );
+                let mut draw = Draw::new(seed);
+                let (a, b) = two_below(&mut draw, 2);
+                let (e0, e1) = match score_order(&scores, TieBand::NORMALIZED, a, b) {
+                    std::cmp::Ordering::Less => (a, b),
+                    std::cmp::Ordering::Greater => (b, a),
+                    std::cmp::Ordering::Equal => {
+                        let (lo, hi) = if kept[a] < kept[b] { (a, b) } else { (b, a) };
+                        if draw.below(2) == 0 {
+                            (lo, hi)
+                        } else {
+                            (hi, lo)
+                        }
+                    }
+                };
+                assert_eq!(
+                    [out.as_slice()[0].position, out.as_slice()[1].position],
+                    [kept[e0], kept[e1]],
+                    "kept={kept:?} scores={scores:?} seed={seed}"
+                );
+            }
+        }
+    }
+}
