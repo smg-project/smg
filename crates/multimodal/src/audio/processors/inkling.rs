@@ -1191,18 +1191,64 @@ mod tests {
             }
         }
 
-        // Pin ceil tie rounding and -0.0 normalization across every bin boundary.
-        let span = params.dmel_max_value - params.dmel_min_value;
-        let max_bin = (params.num_dmel_bins - 1) as f64;
-        for bin in 0..params.num_dmel_bins {
-            for offset in [-0.5_f64, -1e-12, 0.0, 1e-12, 0.5, 0.5 - 1e-12, 0.5 + 1e-12] {
-                let target = (bin as f64 + offset).clamp(0.0, max_bin);
-                let log_mel = (params.dmel_min_value + target / max_bin * span)
-                    .clamp(params.dmel_min_value, params.dmel_max_value);
-                let scaled = (log_mel - params.dmel_min_value) / span * max_bin;
-                let fast = ((scaled - 0.5).ceil().clamp(0.0, max_bin) + 0.0) as f32;
-                let ref_v = quantize_dmel(log_mel, &params) as f32;
-                assert_eq!(fast.to_bits(), ref_v.to_bits(), "bin={bin} offset={offset}");
+        // Pin exact half-bin ties and -0.0 normalization through `mag_and_dmel_chunk`.
+        let tie_n_fft = 16usize;
+        let tie_bins = tie_n_fft / 2 + 1;
+        let mut tie_filters = vec![0.0_f32; tie_bins];
+        tie_filters[0] = 1.0;
+        let tie_bands = [(0usize, 1usize)];
+        let mut tie_row_mag = vec![0.0_f32; tie_bins];
+        let mut tie_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); tie_bins];
+
+        let mut tie_cases: Vec<(usize, f64, f64, f32)> = vec![
+            // Unit mag & weight -> log10(1) = 0 -> scaled = 7.5 -> lower bin 7.
+            (16, -1.0, 1.0, 7.0),
+            // scaled = 0.25 -> ceil(-0.25) = -0.0 -> normalized to +0.0.
+            (17, -1.0, 63.0, 0.0),
+            // Wide max_bin > 2^24 exercises the usize fallback branch on an exact tie.
+            ((1 << 25) + 2, -1.0, 1.0, (1u32 << 24) as f32),
+        ];
+        for k in 0..16usize {
+            let min_v = -((2 * k + 1) as f64);
+            let max_v = (31 - 2 * k) as f64;
+            tie_cases.push((17, min_v, max_v, k as f32));
+        }
+        for &(num_bins, min_v, max_v, want_bin) in &tie_cases {
+            let tie_params = InklingAudioEncoderParams {
+                n_mels: 1,
+                num_dmel_bins: num_bins,
+                dmel_min_value: min_v,
+                dmel_max_value: max_v,
+                ..Default::default()
+            };
+            let tie_quant = DmelQuant::from_params(&tie_params);
+            assert_eq!(
+                (quantize_dmel(0.0, &tie_params) as f32).to_bits(),
+                want_bin.to_bits()
+            );
+            for &count in &[1usize, FRAMES_PER_CHUNK] {
+                let mut tie_frames = vec![Complex32::new(0.0, 0.0); count * tie_n_fft];
+                for frame_idx in 0..count {
+                    tie_frames[frame_idx * tie_n_fft] = Complex32::new(1.0, 0.0);
+                }
+                let mut tie_out = vec![-1.0_f32; count];
+                mag_and_dmel_chunk(
+                    &tie_frames,
+                    &mut tie_row_mag,
+                    &mut tie_cols,
+                    &tie_filters,
+                    &tie_bands,
+                    tie_n_fft,
+                    tie_quant,
+                    &mut tie_out,
+                );
+                for (frame_idx, &got_bin) in tie_out.iter().enumerate() {
+                    assert_eq!(
+                        got_bin.to_bits(),
+                        want_bin.to_bits(),
+                        "tie mismatch bins={num_bins} [{min_v},{max_v}] count={count} k={frame_idx}"
+                    );
+                }
             }
         }
     }
