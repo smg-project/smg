@@ -481,7 +481,7 @@ pub(crate) fn draw_alone_by(rows: usize, mut keep: impl FnMut(usize) -> bool) ->
     if keep(first) {
         return Some(first);
     }
-    drawn_again(draw, rows, &mut keep)
+    drawn_again(draw, rows, keep)
 }
 
 /// Trait-object entry for [`draw_alone_by`].
@@ -495,7 +495,7 @@ pub(crate) fn draw_alone(
 
 /// Continue [`draw_alone_by`]'s stream after its first refusal, counting that draw toward the bound.
 #[inline(never)]
-fn drawn_again(mut draw: Draw, rows: usize, keep: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+fn drawn_again(mut draw: Draw, rows: usize, mut keep: impl FnMut(usize) -> bool) -> Option<usize> {
     (1..DRAW_BOUND)
         .map(|_| draw.below(rows))
         .find(|&at| keep(at))

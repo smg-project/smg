@@ -121,14 +121,13 @@ pub(crate) fn pick_in_order_by(rows: usize, mut keep: impl FnMut(usize) -> bool)
     if keep(0) {
         return Some(0);
     }
-    pick_in_order_rest(rows, &mut keep)
+    pick_in_order_rest(rows, keep)
 }
 
-/// Cold scan behind [`pick_in_order_by`] when worker `0` is refused, keeping the loop off the
-/// single-worker fast path.
-#[cold]
+/// Out-of-line scan behind [`pick_in_order_by`] when worker `0` is refused, keeping the loop off
+/// the single-worker fast path.
 #[inline(never)]
-fn pick_in_order_rest(rows: usize, keep: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+fn pick_in_order_rest(rows: usize, mut keep: impl FnMut(usize) -> bool) -> Option<usize> {
     (1..rows).find(|&at| keep(at))
 }
 
