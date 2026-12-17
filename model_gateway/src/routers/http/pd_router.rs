@@ -12804,7 +12804,10 @@ mod tests {
             settings.policy.clone(),
             settings.routing_key_override.clone(),
         );
-        let document = settings.policy_document().expect("the settings' document");
+        let document = settings
+            .unreported()
+            .policy_document()
+            .expect("the settings' document");
         engine_on(
             &policies,
             AppliedSpec::validate(&document).expect("a valid document"),

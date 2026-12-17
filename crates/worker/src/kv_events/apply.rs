@@ -191,7 +191,7 @@ pub struct AppliedBatchStats {
 
 /// Apply a batch's events, record any non-indexed store anomalies, and return
 /// the timing and block counts so the caller can publish all per-batch series
-/// in one metric lookup.
+/// in one metric lookup. Snapshot chunks report no delivery lag.
 pub fn apply_batch_measured<I: BlockIndex>(
     batch: &KvEventBatch,
     worker_url: &str,
@@ -214,21 +214,26 @@ pub fn apply_batch_measured<I: BlockIndex>(
     apply_events(&batch.events, worker_id, indexer, worker_blocks);
     let took = started.elapsed();
     record_not_indexed(worker_url, &worker_blocks.counters, &counters_before);
+    let lag = if batch.snapshot.is_some() {
+        None
+    } else {
+        batch_lag(batch.timestamp)
+    };
     AppliedBatchStats {
         took,
         stored_blocks,
         removed_blocks,
-        lag: batch_lag(batch.timestamp),
+        lag,
     }
 }
 
 /// Apply a batch a worker's index takes and account for it: the blocks it
 /// stored (under `stored_op`) and removed, the stores the index did not
-/// take as is, the batch's age, and the batch itself under `disposition`.
-/// The series are the worker's, under `worker_url`. Returns how long the
-/// apply took: a live stream publishes it as its pace, a snapshot chunk
-/// does not. The worker's index-blocks gauge is its host's to set, since
-/// each host reads that count where its index keeps it.
+/// take as is, the batch's age (none for a snapshot chunk), and the batch
+/// itself under `disposition`. The series are the worker's, under `worker_url`.
+/// Returns how long the apply took: a live stream publishes it as its pace, a
+/// snapshot chunk does not. The worker's index-blocks gauge is its host's to
+/// set, since each host reads that count where its index keeps it.
 pub fn apply_counted<I: BlockIndex>(
     batch: &KvEventBatch,
     worker_url: &str,

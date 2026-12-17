@@ -329,9 +329,8 @@ pub fn permille(ratio: f64) -> u16 {
 /// floor of one, the one conversion every threshold stated as a ratio
 /// takes. At no permille a host's load monitor reads every worker with a
 /// report as over the threshold, an idle one too, so a valid threshold
-/// that would round to none is held as one. A worker's registration is
-/// its one caller.
-#[cfg(feature = "worker-host")]
+/// that would round to none is held as one. A worker's registration and
+/// the gateway's overload threshold as a load limit take it.
 pub(crate) fn threshold_permille(usage: f64) -> u16 {
     permille(usage).max(1)
 }
