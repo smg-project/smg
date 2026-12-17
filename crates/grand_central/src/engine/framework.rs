@@ -61,7 +61,7 @@ use crate::{
         round_robin::RoundRobin,
     },
     stages::{
-        filters::{RowTests, SessionHitFilters},
+        filters::RowTests,
         lifecycle::Lifecycle,
         pickers::{push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests, SessionAffinity},
@@ -97,6 +97,7 @@ mod request_match;
 mod request_sharing;
 #[cfg(feature = "in-process")]
 mod series;
+mod session_hit;
 mod vetoed;
 
 #[cfg(feature = "in-process")]
@@ -123,6 +124,10 @@ pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
 pub(crate) use series::{render_hosts, render_spec};
+use session_hit::{
+    first_surviving_pin, open_with_session_hit, run_stamped_rows, score_session_affinity,
+    SessionHitBuf, SessionHitMode,
+};
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
@@ -1481,15 +1486,6 @@ impl Profile {
         self.scopes().next().is_some()
     }
 
-    /// Whether this profile's own stages may read `Candidate::session_hit`.
-    fn reads_session_hit(&self) -> bool {
-        self.scoped()
-            || self
-                .scorers
-                .iter()
-                .any(|w| w.scorer.name() == SessionAffinity.name())
-    }
-
     fn scopes(&self) -> impl Iterator<Item = &dyn DecisionScope> {
         self.filters
             .iter()
@@ -1899,6 +1895,7 @@ struct Buffers {
     /// ([`stages_turnless`]): the word a front states to the scratch
     /// (`Scratch::turnless`).
     turnless: bool,
+    session_hit_mode: SessionHitMode,
     /// The places a decode's number counts where they are more than the
     /// side may take, for the decision whose constraints say so
     /// ([`Constraints::counted`]): the word the door of a pair or of an
@@ -1911,6 +1908,7 @@ struct Buffers {
     /// between those two asks.
     #[cfg(feature = "in-process")]
     left: Option<DrawLeft>,
+    session_hit_buf: Option<Box<SessionHitBuf>>,
 }
 
 /// A draw that made no decision for a host that asks to be asked again
@@ -2190,7 +2188,7 @@ impl Buffers {
             candidates,
             self,
             targets,
-            turn_by_key(profile, facts, candidates, set),
+            turn_by_key(profile, facts, set),
         );
     }
 
@@ -2442,6 +2440,9 @@ impl Buffers {
     fn reserve_empty(&mut self, rows: usize) {
         self.reserve(rows);
         self.kept.clear();
+        if self.has_session_hit() {
+            self.session_hit_mode = SessionHitMode::None;
+        }
     }
 
     /// The picker's draw, into the rows kept ([`Picker::draw_first`]): what
@@ -2608,20 +2609,22 @@ impl Buffers {
     /// set's, and a survivor behind it has none. Its caller bounds
     /// `compared` by the survivors' count.
     #[inline(always)]
-    fn combine_compared(
+    fn combine_compared<const HIT: bool>(
         &mut self,
         profile: &Profile,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         compared: usize,
+        winner: Option<u32>,
     ) -> TieBand {
-        combine(
+        combine_over::<HIT>(
             profile,
             facts,
             candidates,
             &self.kept[..compared],
             &mut self.scores,
             &mut self.stage,
+            winner,
         )
     }
 
@@ -3072,17 +3075,37 @@ fn combine(
     scores: &mut Vec<f32>,
     stage: &mut Vec<f32>,
 ) -> TieBand {
+    combine_over::<false>(profile, facts, candidates, kept, scores, stage, None)
+}
+
+#[inline(always)]
+fn combine_over<const HIT: bool>(
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    kept: &[u32],
+    scores: &mut Vec<f32>,
+    stage: &mut Vec<f32>,
+    winner: Option<u32>,
+) -> TieBand {
     scores.clear();
     scores.resize(kept.len(), 0.0);
     if profile.scorers.is_empty() {
         return TieBand::NORMALIZED;
     }
+    let score_one = |weighted: &WeightedScorer, out: &mut [f32]| -> TieBand {
+        if HIT && weighted.scorer.name() == SessionAffinity.name() {
+            score_session_affinity(winner, kept, out)
+        } else {
+            weighted.scorer.score(facts, candidates, kept, out)
+        }
+    };
     if let [weighted] = profile.scorers.as_slice() {
         // One stage whose share is the whole sum writes the scores where
         // they stand: each value and the band are the sum's own terms, a
         // zero plus the stage's clamped value.
         if weighted.weight > 0.0 && weighted.sole_share() == 1.0 {
-            let stage_band = weighted.scorer.score(facts, candidates, kept, scores);
+            let stage_band = score_one(weighted, scores);
             debug_assert!(
                 bandless(weighted, stage_band),
                 "{} orders nothing and returned a band",
@@ -3102,7 +3125,7 @@ fn combine(
     for weighted in &profile.scorers {
         stage.clear();
         stage.resize(kept.len(), 0.0);
-        let stage_band = weighted.scorer.score(facts, candidates, kept, stage);
+        let stage_band = score_one(weighted, stage);
         // Among its leading ranks a decision by rank does not ask a stage
         // that orders nothing, so the band of one is none here too
         // ([`ScoreSpread::Alike`]).
@@ -3142,7 +3165,7 @@ fn score_and_pick<const TURNLESS: bool>(
         candidates,
         buf,
         targets,
-        |kept, scores, band, targets| {
+        |candidates, kept, scores, band, targets| {
             let picker = &profile.picker;
             if TURNLESS {
                 let set = RoundRobin::set_key(candidates, kept);
@@ -3168,12 +3191,22 @@ fn score_and(
     candidates: &[Candidate],
     buf: &mut Buffers,
     targets: &mut Targets,
-    pick: impl FnOnce(&[u32], &[f32], TieBand, &mut Targets),
+    pick: impl FnOnce(&[Candidate], &[u32], &[f32], TieBand, &mut Targets),
 ) {
-    let (compared, alternates) = buf.narrow(&*profile.picker, facts, candidates);
-    let band = buf.combine_compared(profile, facts, candidates, compared);
+    let (compared, alternates, band, stamped) = if buf.has_session_hit() {
+        buf.narrow_and_combine_with_hit(profile, facts, candidates)
+    } else {
+        let (compared, alternates) = buf.narrow(&*profile.picker, facts, candidates);
+        let band = buf.combine_compared::<false>(profile, facts, candidates, compared, None);
+        (compared, alternates, band, false)
+    };
+    let active = if stamped {
+        buf.stamped_rows()
+    } else {
+        candidates
+    };
     let before = targets.len();
-    pick(buf.compared(compared), buf.scores(), band, targets);
+    pick(active, buf.compared(compared), buf.scores(), band, targets);
     if targets.len() == before {
         return;
     }
@@ -3183,7 +3216,7 @@ fn score_and(
         .iter()
         .take(MAX_TARGETS)
     {
-        targets.push(target_of(&candidates[i as usize]));
+        targets.push(target_of(&active[i as usize]));
     }
 }
 
@@ -3606,6 +3639,24 @@ fn rank_survivors(
     candidates: &[Candidate],
     buf: &mut Buffers,
 ) -> Decision {
+    if buf.has_session_hit() {
+        let winner = first_surviving_pin(buf.session_hit_pins(), candidates, &buf.kept);
+        return buf.with_stamped(winner, candidates, |buf, rows| {
+            rank_survivors_over(engine, index, facts, pool, rows, buf)
+        });
+    }
+    rank_survivors_over(engine, index, facts, pool, candidates, buf)
+}
+
+#[inline(always)]
+fn rank_survivors_over(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    candidates: &[Candidate],
+    buf: &mut Buffers,
+) -> Decision {
     // The profile and its ranks are read here, by the index.
     let at = usize::from(index);
     let (profile, order) = (&engine.profiles[at], engine.orders[at]);
@@ -3781,14 +3832,15 @@ fn filter(
             return Some(VISION);
         }
     }
+    let folded = set.fold.is_some();
     for hard in profile.filters.iter().filter(|f| !f.soft()) {
-        buf.retain_by(&**hard, facts, candidates, cx);
+        buf.retain_filter::<false>(hard, facts, candidates, cx, folded);
         if buf.is_empty() {
             return Some(vetoed::emptied(hard.name(), profile, facts, cx, buf, set));
         }
     }
     for soft in profile.filters.iter().filter(|f| f.soft()) {
-        buf.retain_soft(soft, facts, candidates, cx);
+        buf.retain_filter::<true>(soft, facts, candidates, cx, folded);
     }
     None
 }
@@ -4236,7 +4288,11 @@ fn pick_survivors(
     } else if !profile.scorers.is_empty() {
         // A kept decode spares the picker's turn alone: the scorers read
         // the survivors as ahead of a pick, and the trace holds their scores.
-        buf.combine(profile, facts, candidates);
+        if buf.has_session_hit() {
+            buf.combine_with_session_hit(profile, facts, candidates);
+        } else {
+            buf.combine(profile, facts, candidates);
+        }
     }
 }
 
@@ -4313,10 +4369,9 @@ fn score_side<const TOP: bool>(
 fn turn_by_key<'a>(
     profile: &'a Profile,
     facts: &'a RequestFacts<'a>,
-    candidates: &'a [Candidate],
     set: u64,
-) -> impl FnOnce(&[u32], &[f32], TieBand, &mut Targets) + 'a {
-    move |kept, scores, band, targets| {
+) -> impl FnOnce(&[Candidate], &[u32], &[f32], TieBand, &mut Targets) + 'a {
+    move |candidates, kept, scores, band, targets| {
         if kept.len() != candidates.len() {
             return profile
                 .picker
@@ -4363,7 +4418,7 @@ fn turn_whole(
         candidates,
         buf,
         &mut targets,
-        turn_by_key(profile, facts, candidates, set),
+        turn_by_key(profile, facts, set),
     );
     let trace = trace_of(index, facts, pool, candidates, &buf.kept, buf.traced());
     if targets.is_empty() {
@@ -7880,6 +7935,7 @@ pub struct Engine {
     /// word. No engine built in code says so.
     #[cfg(feature = "in-process")]
     every_retry_turns: bool,
+    any_session_hit: bool,
     /// Per profile, whether its picker is the crate's own that picks in a
     /// list's order ([`PICKS_IN_ORDER`]), by the same builder's word
     /// ([`Self::picks_in_order`]). No profile's is in an engine built in
@@ -8086,24 +8142,21 @@ pub struct Engine {
     /// (`StageRegistry::own`): none for an engine made in code.
     #[cfg(feature = "in-process")]
     stage_table: Option<u64>,
-    /// The three words a front's own decision keeps of a row, made ready
+    /// The two words a front's own decision keeps of a row, made ready
     /// (`RowWords`): whether a stage reads a worker's count of session
-    /// keys, as the needs say, whether a row is stamped the age of its
-    /// report (`LoadRow::report_age_ms`), and whether any stage may read
-    /// `Candidate::session_hit`.
+    /// keys, as the needs say, and whether a row is stamped the age of its
+    /// report (`LoadRow::report_age_ms`).
     ///
-    /// No row is stamped the age where nothing a decision of the document runs
-    /// can read it: the stage table that made the stages is the stock one,
-    /// whose number is zero (`StageRegistry::own`). A table takes another
-    /// number with each stage a host adds and with each plugin it is handed:
-    /// a plugin's view shows both the age and `session_hit`, and a stage of
-    /// a host's own reads its row whole. Under the stock table, `session_hit`
-    /// is read only where a profile holds `session-affinity` or a scoped
-    /// stage (`Profile::reads_session_hit`). Said where a document's build
-    /// makes the engine ([`Engine::built`]): a hand-built engine
-    /// (`stage_table == None`, [`Engine::new`]) stamps both the age
-    /// ([`Self::reads_report_age`]) and `session_hit` (`with_session_hit(true)`).
-    /// Said again behind each write of the needs ([`Self::rows_said`]).
+    /// No row is stamped where nothing a decision of the document runs
+    /// can read that age: the stage table that made the stages is the
+    /// stock one, whose number is zero (`StageRegistry::own`). A table
+    /// takes another number with each stage a host adds and with each
+    /// plugin it is handed: a plugin's view shows the age, and a stage of
+    /// a host's own reads its row whole. The stock stages read the
+    /// sample's instant. Said where a document's build makes the engine
+    /// ([`Engine::built`]): one made in code says nothing, and its rows
+    /// are stamped the age as ever ([`Self::reads_report_age`]). Said
+    /// again behind each write of the needs ([`Self::rows_said`]).
     #[cfg(feature = "in-process")]
     front_rows: RowWords,
     /// The kinds of event the document takes, but for its counts of sends
@@ -8115,18 +8168,7 @@ pub struct Engine {
     /// The stages' answers alone, as [`Self::hears`] folds them, without
     /// the engine's own ([`Self::hears_beside_table`]).
     stages_hear: EventSet,
-}
-
-/// Which canary profile a single decision runs when resolving active filters for `session_hit`.
-#[cfg(feature = "in-process")]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum SessionHitCanary {
-    /// Binding's own profile (`Engine::decide`, `Engine::decide_keeping`).
-    Own,
-    /// Check `canary.takes(facts)` (`Engine::decide_by_request`, `Engine::decide_keeping_by_request`).
-    Asked,
-    /// Binding's canary profile (`Engine::decide_by_canary`).
-    Taken,
+    session_hit_modes: Box<[SessionHitMode]>,
 }
 
 /// A stage by its place in the engine. The engine lists by it the stages
@@ -10167,9 +10209,10 @@ impl Engine {
             let needs = shadow.and_then(|shadow| profile_needs.get(shadow));
             needs.is_some_and(|needs| needs.ring)
         });
+        let profile_count = profiles.len();
         Self {
             #[cfg(feature = "in-process")]
-            born: vec![generation; profiles.len()],
+            born: vec![generation; profile_count],
             profiles: profiles.into_iter().map(Arc::new).collect(),
             bindings,
             by_model,
@@ -10278,9 +10321,11 @@ impl Engine {
             #[cfg(feature = "in-process")]
             stage_table: None,
             #[cfg(feature = "in-process")]
-            front_rows: RowWords::said(needs.active_sessions, true).with_session_hit(true),
+            front_rows: RowWords::said(needs.active_sessions, true),
             hears,
             stages_hear,
+            session_hit_modes: vec![SessionHitMode::Rows; profile_count].into_boxed_slice(),
+            any_session_hit: profile_count > 0,
         }
     }
 
@@ -11111,84 +11156,7 @@ impl Engine {
         self.front_rows.aged()
     }
 
-    /// Whether any profile, plugin, or non-stock stage table may read
-    /// `Candidate::session_hit`.
-    #[cfg(feature = "in-process")]
-    #[inline(always)]
-    pub(crate) const fn reads_session_hit(&self) -> bool {
-        self.front_rows.session_hit()
-    }
-
-    /// Whether the profile at `index` (or a non-stock stage table) may read
-    /// `Candidate::session_hit`.
-    pub(crate) fn profile_may_read_session_hit(&self, index: u16) -> bool {
-        #[cfg(feature = "in-process")]
-        if self.stage_table != Some(0) {
-            return true;
-        }
-        self.profiles
-            .get(usize::from(index))
-            .is_some_and(|profile| profile.reads_session_hit())
-    }
-
-    /// Stock filter description for `index` used when predicting which session pin survives.
-    pub(crate) fn session_hit_filters_for_profile(&self, index: u16) -> SessionHitFilters {
-        let at = usize::from(index);
-        let Some(profile) = self.profiles.get(at) else {
-            return SessionHitFilters::healthy_only();
-        };
-        SessionHitFilters::of_profile(&profile.filters, self.row_tests[at])
-    }
-
-    /// Stock filter description for the profile chosen by `drawn`.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn session_hit_filters_for_drawn(&self, drawn: Drawn) -> SessionHitFilters {
-        self.session_hit_filters_for_profile(drawn.index)
-    }
-
-    /// Stock filter description of the active profile that will run for `(facts, phase)`,
-    /// matching how `decide_as`, `decide_pair_into`, and `decode_again` resolve bindings and
-    /// canaries.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn session_hit_filters(
-        &self,
-        facts: &RequestFacts<'_>,
-        phase: Phase,
-        canary: SessionHitCanary,
-    ) -> SessionHitFilters {
-        let index = match phase {
-            Phase::Prefill | Phase::Decode => {
-                let entry = self.pair_entry_of(facts).or_else(|| {
-                    (phase == Phase::Decode)
-                        .then(|| self.pair_first_taker(facts.model))
-                        .flatten()
-                });
-                let Some(entry) = entry else {
-                    return SessionHitFilters::healthy_only();
-                };
-                let taken = entry.canary.as_ref().filter(|c| c.takes(facts));
-                let sides = taken.map_or_else(|| live_sides(&entry.binding), |c| c.sides());
-                sides[usize::from(phase == Phase::Decode)]
-            }
-            Phase::Single | Phase::Encode => {
-                let Some((entry, index, _)) = self.resolve_of(facts, phase) else {
-                    return SessionHitFilters::healthy_only();
-                };
-                match canary {
-                    SessionHitCanary::Own => index,
-                    SessionHitCanary::Taken => entry.canary.as_ref().map_or(index, |c| c.profile),
-                    SessionHitCanary::Asked => entry
-                        .canary
-                        .as_ref()
-                        .filter(|c| c.takes(facts))
-                        .map_or(index, |c| c.profile),
-                }
-            }
-        };
-        self.session_hit_filters_for_profile(index)
-    }
-
-    /// The three words a front's own decision keeps of a row, as the engine
+    /// The two words a front's own decision keeps of a row, as the engine
     /// holds them ready: one load where its reads are made
     /// (`Live::of_front`), in the place of the load of the needs' word.
     #[cfg(feature = "in-process")]
@@ -11197,18 +11165,13 @@ impl Engine {
         self.front_rows
     }
 
-    /// Says a front's words on a row again behind each write of the needs.
+    /// Says a front's two words on a row again: the needs' word of a count
+    /// of session keys as it stands now, and a row stamped the age of its
+    /// report where `aged`. Called behind each write of the needs, so the
+    /// byte a front loads never lags them.
     #[cfg(feature = "in-process")]
     fn rows_said(&mut self, aged: bool) {
-        // Hand-built engines (`None`) and non-stock stage tables (host stages or plugins)
-        // may read `Candidate::session_hit` even when no stock scorer names it.
-        let session_hit = self.stage_table != Some(0)
-            || self
-                .profiles
-                .iter()
-                .any(|profile| profile.reads_session_hit());
-        self.front_rows =
-            RowWords::said(self.needs.active_sessions, aged).with_session_hit(session_hit);
+        self.front_rows = RowWords::said(self.needs.active_sessions, aged);
     }
 
     /// [`Self::rows_stand_under`] by the lookup of the decision's pair
@@ -13877,6 +13840,12 @@ impl Engine {
         {
             return None;
         }
+        if self.any_session_hit
+            && !facts.session_key.is_none()
+            && self.defers_draw_for_session_hit(index, facts)
+        {
+            return None;
+        }
         Some(Drawn {
             index,
             vetoed: entry.vetoed,
@@ -14321,6 +14290,11 @@ impl Engine {
                 && binding.plan == Plan::Single
                 && (binding.sessions.is_none() || facts.session_key.is_none())
         };
+        if (!facts.session_key.is_none() && self.any_session_hit)
+            || scratch.single.has_session_hit()
+        {
+            self.set_single_session_hit(binding.plan, index, facts, &mut scratch.single);
+        }
         // A plugin is shown each row as a record of the row's own fields:
         // its host hands rows written for the decision
         // ([`Self::reads_for`]). A mask beside the rows says they are not,
@@ -14334,7 +14308,7 @@ impl Engine {
             if unwritten() {
                 return rows_not_written(bare, index);
             }
-            let opened = profile.open(facts, candidates, pool);
+            let opened = open_with_session_hit(profile, facts, pool, set, cx, &mut scratch.single);
             if placed() {
                 return self
                     .assign::<true>(profile, index, *placing, facts, pool, set, cx, scratch);
@@ -14354,7 +14328,7 @@ impl Engine {
             }
             let opened = marks
                 .keyed_scope()
-                .then(|| profile.open(facts, candidates, pool));
+                .then(|| open_with_session_hit(profile, facts, pool, set, cx, &mut scratch.single));
             if vetoed::keeps_its_key(binding, *placing, *vetoed, facts)
                 && vetoed::regular(candidates, cx)
             {
@@ -14385,6 +14359,9 @@ impl Engine {
         // once: the unit's runs, a draw or the ranks.
         let first = marks.first();
         if first != 0 {
+            if buf.stamps_session_hit_rows() {
+                return run_stamped_rows(self, index, facts, pool, set, cx, buf);
+            }
             // Over a pool whose host lists its engines, at any pool size:
             // a picker whose unit is the engine decides by its draw over
             // them, and a scorer that places a keyed request by itself is
@@ -14620,13 +14597,21 @@ impl Engine {
         let binding = &entry.binding;
         let keyed = !facts.session_key.is_none();
         let rule = binding.sessions.as_ref().filter(|_| keyed);
+        if !OPEN {
+            self.arm_session_hit(
+                index,
+                facts,
+                Some(scratch.sessions_found),
+                &mut scratch.single,
+            );
+        }
         // One compare tells a scope to open or an assignment that places:
         // a profile that holds neither pays what it paid for the one.
         if marks.opens_or_assigns() {
             // A profile that shows its rows to a plugin decides out of
             // line, and comes back here under its open scope.
             if !OPEN && marks.scoped() {
-                return self.shadow_shown::<FOUND>(index, facts, pool, candidates, cx, scratch);
+                return self.shadow_shown::<FOUND>(index, set, facts, pool, cx, scratch);
             }
             // Under no scope the compare told an assignment that places.
             if (!OPEN || marks.by_assignment()) && rule.is_none() {
@@ -14654,6 +14639,9 @@ impl Engine {
             ));
         }
         let buf = &mut scratch.single;
+        if buf.stamps_session_hit_rows() {
+            return Some(run_stamped_rows(self, index, facts, pool, set, cx, buf));
+        }
         if !pool.engines.is_empty() {
             if marks.engines() {
                 return Some(run_engines(self, index, facts, pool, set, cx, buf));
@@ -14711,9 +14699,9 @@ impl Engine {
     fn shadow_shown<const FOUND: bool>(
         &self,
         index: u16,
+        set: Set<'_>,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
-        candidates: &[Candidate],
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Option<Decision> {
@@ -14739,8 +14727,15 @@ impl Engine {
         // The mark is made first, so it drops last: it stands while the
         // scopes close, on an unwinding path too.
         let _run = ShadowRun::enter();
-        let _opened = self.profiles[usize::from(index)].open(facts, candidates, pool);
-        self.shadow_as::<true, FOUND>(facts, pool, candidates, cx, scratch)
+        let _opened = open_with_session_hit(
+            &self.profiles[usize::from(index)],
+            facts,
+            pool,
+            set,
+            cx,
+            &mut scratch.single,
+        );
+        self.shadow_as::<true, FOUND>(facts, pool, set.candidates, cx, scratch)
     }
 
     /// What the request of `facts` has left for the plugins of the shadow
@@ -14780,20 +14775,21 @@ impl Engine {
         &'e self,
         shadow: u16,
         facts: &mut RequestFacts<'_>,
-        rows: &[Candidate],
+        set: Set<'_>,
         pool: &PoolFacts<'_>,
         cx: &Constraints<'_>,
+        buf: &mut Buffers,
     ) -> Option<Option<ShadowScope<'e>>> {
         if !SHOWN {
             return Some(None);
         }
-        self.open_side_shadow(shadow, facts, rows, pool, cx)
+        self.open_side_shadow(shadow, facts, set, pool, cx, buf)
             .map(Some)
     }
 
     /// The scope of a pair side's shadow profile that shows its rows to a
     /// plugin, opened for the side's run as a single's shadow's is
-    /// ([`Self::shadow_shown`]): one scope over `rows`, the side's whole
+    /// ([`Self::shadow_shown`]): one scope over `set.candidates`, the side's whole
     /// list, as the live pair opens one a side ([`Self::decide_pair`]).
     /// It opens under what the request has left less the floor of every
     /// shadow, and `facts` state that budget from here on, for the side's
@@ -14817,9 +14813,10 @@ impl Engine {
         &'e self,
         shadow: u16,
         facts: &mut RequestFacts<'_>,
-        rows: &[Candidate],
+        set: Set<'_>,
         pool: &PoolFacts<'_>,
         cx: &Constraints<'_>,
+        buf: &mut Buffers,
     ) -> Option<ShadowScope<'e>> {
         if !cx.stalled.is_empty() {
             return None;
@@ -14829,7 +14826,7 @@ impl Engine {
         // The mark is made first: it stands while an open that unwinds
         // closes the scopes it opened.
         let run = ShadowRun::enter();
-        let opened = profile.open(facts, rows, pool);
+        let opened = open_with_session_hit(profile, facts, pool, set, cx, buf);
         Some(ShadowScope {
             _opened: opened,
             _run: run,
@@ -15533,15 +15530,23 @@ impl Engine {
             return None;
         }
         let mut targets = Targets::new();
-        let band = buf.combine_drawn(profile, facts, candidates);
-        picker.order_drawn(
-            facts,
-            candidates,
-            buf.drawn(),
-            buf.scores(),
-            band,
-            &mut targets,
-        );
+        if buf.has_session_hit() {
+            let winner = first_surviving_pin(buf.session_hit_pins(), candidates, &buf.kept);
+            buf.with_stamped(winner, candidates, |buf, rows| {
+                let band = buf.combine_drawn(profile, facts, rows);
+                picker.order_drawn(facts, rows, buf.drawn(), buf.scores(), band, &mut targets);
+            });
+        } else {
+            let band = buf.combine_drawn(profile, facts, candidates);
+            picker.order_drawn(
+                facts,
+                candidates,
+                buf.drawn(),
+                buf.scores(),
+                band,
+                &mut targets,
+            );
+        }
         if targets.is_empty() {
             return None;
         }

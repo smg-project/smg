@@ -286,11 +286,12 @@ impl Engine {
         let steers = vetoed == AllVetoed::Steer;
         Some(match side {
             PairSide::Prefill => {
-                // A shadow that shows its rows to a plugin runs under a
-                // scope of its own over the prefills. It closes on every
-                // path out of this arm.
-                let _scope =
-                    self.side_scope::<SHOWN>(index, &mut prefill_facts, prefills, pool, cx)?;
+                self.arm_session_hit(
+                    index,
+                    &prefill_facts,
+                    Some(scratch.sessions_found),
+                    &mut scratch.single,
+                );
                 // The prefills the live prefill profile was shown: the
                 // classes with a partner stand in the scratch as the
                 // pair's decision left them ([`Self::decide_pair`]). The
@@ -303,6 +304,15 @@ impl Engine {
                 // live profile's ([`Self::weighing_lift`]).
                 let lifted_run = self.weighing_lift(index, vetoed, cx);
                 let run_cx = lifted_run.as_ref().unwrap_or(cx);
+                let prefill_set = Set::side(prefills, None, None).ruled(vetoed);
+                let _scope = self.side_scope::<SHOWN>(
+                    index,
+                    &mut prefill_facts,
+                    prefill_set,
+                    pool,
+                    run_cx,
+                    &mut scratch.single,
+                )?;
                 // A refusal the pair's decision goes on from: a shed that is
                 // no picker's decline.
                 let refused = |run: &Decision| match run {
@@ -428,10 +438,26 @@ impl Engine {
             PairSide::Decode => {
                 let prefill = live.targets.first()?;
                 let class = prefills.get(prefill.position as usize)?.pair_class;
-                // The decode's shadow's own scope over the decodes, as the
-                // prefill's above: opened behind every none of the arm.
-                let _scope =
-                    self.side_scope::<SHOWN>(index, &mut decode_facts, decodes, pool, decode_cx)?;
+                self.arm_session_hit(
+                    index,
+                    &decode_facts,
+                    Some(scratch.decode_found),
+                    &mut scratch.decode,
+                );
+                let open_classes = if defaulted == LiftedVeto::None || vetoed != entry.vetoed {
+                    pools.partners(&class, scratch.among_first)
+                } else {
+                    pools.table.of(&class)
+                };
+                let decode_set = Set::side(decodes, Some(open_classes), None).ruled(vetoed);
+                let _scope = self.side_scope::<SHOWN>(
+                    index,
+                    &mut decode_facts,
+                    decode_set,
+                    pool,
+                    decode_cx,
+                    &mut scratch.decode,
+                )?;
                 if defaulted == LiftedVeto::None || vetoed != entry.vetoed {
                     // A different rule can change which veto the default
                     // lifts. Ask it over the partners the live pair read.
@@ -607,16 +633,28 @@ impl Engine {
         let prefill = pools.prefills.iter().find(|row| row.id == prefill)?;
         // The call's own draw sequence, as its live decode's.
         decode_facts.seed = facts.seed;
-        // A shadow that shows its rows to a plugin runs under a scope of
-        // its own over the decodes, as at the pair's first decision.
-        let _scope =
-            self.side_scope::<SHOWN>(index, &mut decode_facts, decodes, pool, decode_cx)?;
+        self.arm_session_hit(
+            index,
+            &decode_facts,
+            Some(scratch.decode_found),
+            &mut scratch.decode,
+        );
         // The partners the live call read: the held prefill's first
         // partners where it read those, by the word it left.
         let class = prefill.pair_class;
         let &(_, vetoed) = self.shadow_rules.get(at as usize)?;
         let classes = pools.partners(&class, scratch.among_first);
         let partners = Set::side(decodes, Some(classes), None).ruled(vetoed);
+        // A shadow that shows its rows to a plugin runs under a scope of
+        // its own over the decodes, as at the pair's first decision.
+        let _scope = self.side_scope::<SHOWN>(
+            index,
+            &mut decode_facts,
+            partners,
+            pool,
+            decode_cx,
+            &mut scratch.decode,
+        )?;
         // The shadow's own place on a lent ring, as its run asks for it.
         let lent = || self.side_ring_profile(at, side).and_then(lends);
         if placed {

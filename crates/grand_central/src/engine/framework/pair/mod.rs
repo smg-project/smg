@@ -24,9 +24,9 @@
 use super::{
     binding_labels::{debug_assert_held, debug_assert_sides_held},
     carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
-    number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
-    run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, Count, Engine, Filter,
-    Half, PairPools, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    number_not_counted, open_with_session_hit, places, reason_of, rows_not_written, run_pair_side,
+    run_profile_joined, run_side, shed, target_missed, undecided, vetoed, written, AllVetoed,
+    Count, Engine, Filter, Half, PairPools, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 #[cfg(feature = "in-process")]
 use super::{
@@ -354,13 +354,37 @@ impl Engine {
             *room = rows_not_written(bare, declining);
             return;
         }
+        if (!facts.session_key.is_none() && self.any_session_hit)
+            || scratch.single.has_session_hit()
+            || scratch.decode.has_session_hit()
+        {
+            self.set_pair_session_hits(
+                (prefill_index, &prefill_facts),
+                (decode_index, &decode_facts),
+                scratch,
+            );
+        }
         // One scope per side: the WIT view has one candidate list, so the
         // prefill stages read the prefill pool and the decode stages the
         // decode pool, through every decode run and the partner passes.
-        let _prefill_opened =
-            prefill_shown.then(|| prefill_profile.open(&prefill_facts, prefills, pool));
-        let _decode_opened =
-            decode_shown.then(|| decode_profile.open(&decode_facts, decodes, pool));
+        let (_prefill_opened, _decode_opened) = if prefill_shown || decode_shown {
+            self.open_pair_scopes(
+                (
+                    prefill_index,
+                    prefill_profile,
+                    prefill_shown,
+                    &prefill_facts,
+                    prefills,
+                ),
+                (decode_profile, decode_shown, &decode_facts, decodes),
+                vetoed,
+                pool,
+                (cx, decode_cx),
+                scratch,
+            )
+        } else {
+            (None, None)
+        };
         // The prefill pool narrows to the prefills with a partner the decode
         // profile's hard filters keep, before the prefill picker truncates to
         // its targets: a pair that exists is found. A decode of class 0 is
@@ -1232,7 +1256,7 @@ impl Engine {
     /// ([`Self::keep`]). A profile whose stages only read the affinity
     /// column keeps the veto: a need says what a stage is fed, and nothing
     /// of a gate.
-    fn weighing_lift<'a>(
+    pub(super) fn weighing_lift<'a>(
         &self,
         index: u16,
         rule: AllVetoed,
@@ -1458,7 +1482,18 @@ impl Engine {
         debug_assert_held(entry.labels, decodes, decode_cx);
         // This call has one draw sequence, seeded by its own request.
         decode_facts.seed = facts.seed;
-        let _opened = shown.then(|| profile.open(&decode_facts, decodes, pool));
+        self.arm_session_hit(index, &decode_facts, None, &mut scratch.decode);
+        let _opened = shown.then(|| {
+            let classes = pools.table.of(&prefill.pair_class);
+            open_with_session_hit(
+                profile,
+                &decode_facts,
+                pool,
+                Set::side(decodes, Some(classes), None).ruled(entry.vetoed),
+                decode_cx,
+                &mut scratch.decode,
+            )
+        });
         debug_assert!(
             pools.first.within(&pools.table).is_ok(),
             "the first partners do not stand within the pair table: {:?}",

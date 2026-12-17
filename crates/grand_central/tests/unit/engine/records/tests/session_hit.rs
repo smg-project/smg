@@ -4,8 +4,11 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::{
-    document::spec::PolicySpec,
-    engine::view::{Header, Identity},
+    document::spec::{PolicySpec, Recovery, RulePlaced},
+    engine::{
+        sticky_sessions::SessionRule,
+        view::{Header, Identity},
+    },
     stages::Lifecycle,
     tracking::{Lease, Side},
 };
@@ -316,7 +319,9 @@ fn stalled_mask_fails_session_hit_over_to_second_pin() {
 }
 
 #[test]
-fn write_kept_marks_and_clears_session_hit_per_phase() {
+fn write_kept_isolates_session_hit_per_phase_without_mutating_rows() {
+    use crate::engine::framework::Scratch;
+
     let clock = DecisionClock::new();
     let now = Instant::now();
     let workers = fleet(2);
@@ -356,54 +361,39 @@ fn write_kept_marks_and_clears_session_hit_per_phase() {
         now_micros,
         &rule,
     );
-
+    // Load both workers unevenly per check: prefill prefers loaded 0, decode prefers loaded 1.
+    workers[0].increment_load();
+    workers[1].increment_load();
     let live = Live::at(spec.engine(), &clock, now, None, None);
     let mut kept = KeptRows::default();
-    let (rows, _) = pool.write_kept(&workers, &live, &mut kept);
-    {
-        let mut guard = SessionHitGuard::stamp(
-            &pool,
-            spec.engine(),
-            &prefill_facts,
-            Phase::Prefill,
-            SessionHitCanary::Own,
-            &Constraints::default(),
-            rows,
-        );
-        assert_eq!(
-            guard
-                .rows_mut()
-                .iter()
-                .map(|r| r.session_hit)
-                .collect::<Vec<_>>(),
-            [true, false]
-        );
-    }
+    let mut scratch = Scratch::new();
+
+    let (rows, pool_facts) = pool.write_kept(&workers, &live, &mut kept);
+    rows[1].in_flight = 0;
+    let prefill_pick = spec.engine().decide(
+        &prefill_facts,
+        &pool_facts,
+        rows,
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert_eq!(picked(&prefill_pick).0, 0);
     assert_eq!(
         rows.iter().map(|r| r.session_hit).collect::<Vec<_>>(),
         [false, false]
     );
 
-    let (rows, _) = pool.write_kept(&workers, &live, &mut kept);
-    {
-        let mut guard = SessionHitGuard::stamp(
-            &pool,
-            spec.engine(),
-            &prefill_facts,
-            Phase::Decode,
-            SessionHitCanary::Own,
-            &Constraints::default(),
-            rows,
-        );
-        assert_eq!(
-            guard
-                .rows_mut()
-                .iter()
-                .map(|r| r.session_hit)
-                .collect::<Vec<_>>(),
-            [false, true]
-        );
-    }
+    let (rows, pool_facts) = pool.write_kept(&workers, &live, &mut kept);
+    rows[0].in_flight = 0;
+    rows[1].in_flight = 1;
+    let decode_pick = spec.engine().decide(
+        &decode_facts,
+        &pool_facts,
+        rows,
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert_eq!(picked(&decode_pick).0, 1);
     assert_eq!(
         rows.iter().map(|r| r.session_hit).collect::<Vec<_>>(),
         [false, false]
@@ -640,7 +630,21 @@ fn drawn_session_hit_fails_over_when_preferred_pin_is_unhealthy_or_stalled() {
     let live = Live::at(spec.engine(), &clock, now, None, None);
     let unsaid = pool.facts(&live, false);
 
-    // Preferred pin 0 is unhealthy: drawn failover pin 1 must receive session_hit.
+    // Unpinned keys still take the lazy draw road; pinned non-stock keys defer to the full
+    // write so session_hit resolves over the full surviving set without scanning duplicates.
+    let unpinned = RequestFacts {
+        seed: 1,
+        session_key: Identity::plain("talk-unpinned"),
+        ..single()
+    };
+    assert!(
+        spec.engine()
+            .drawn_or_again(&unpinned, &unsaid, pool.len())
+            .is_some(),
+        "unpinned key on row-wise scorer and power-of-two still takes the draw road"
+    );
+
+    // Preferred pin 0 is unhealthy: failover pin 1 must receive session_hit.
     for seed in 1..=256u64 {
         let mut facts = RequestFacts {
             seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
@@ -650,8 +654,8 @@ fn drawn_session_hit_fails_over_when_preferred_pin_is_unhealthy_or_stalled() {
         assert!(
             spec.engine()
                 .drawn_or_again(&facts, &unsaid, pool.len())
-                .is_some(),
-            "pool of 16 with row-wise scorer and power-of-two must take the draw road"
+                .is_none(),
+            "pinned non-stock key defers draw to full write"
         );
         let _ = decide(
             spec.engine(),
@@ -791,10 +795,11 @@ fn session_hit_keeps_preferred_pin_under_not_tried_soft_fallback() {
     workers[0].set_status(WorkerStatus::Ready);
 
     // When has-room keeps [0, 2] (dropping 1) and both 0 and 2 are tried, not-tried falls
-    // back softly and keeps [0, 2], so preferred pin 0 must receive session_hit, not dropped 1.
+    // back softly and keeps [0, 2], so preferred pin 0 must receive session_hit and beat idle 2.
     let live = Live::at(spec.engine(), &clock, now, None, None);
     let mut rows = Vec::new();
-    let (written, _) = pool.write(&workers, &live, &mut rows);
+    let (written, pool_facts) = pool.write(&workers, &live, &mut rows);
+    written[0].in_flight = 1;
     written[1].has_room = false;
     let tried = [
         worker_id(workers[0].as_ref()),
@@ -805,22 +810,17 @@ fn session_hit_keeps_preferred_pin_under_not_tried_soft_fallback() {
         tried: &tried,
         ..single()
     };
-    let mut guard = SessionHitGuard::stamp(
-        &pool,
-        spec.engine(),
+    let mut scratch = Scratch::new();
+    let decision = spec.engine().decide(
         &facts,
-        Phase::Single,
-        SessionHitCanary::Own,
-        &Constraints::default(),
+        &pool_facts,
         written,
+        &Constraints::default(),
+        &mut scratch,
     );
     assert_eq!(
-        guard
-            .rows_mut()
-            .iter()
-            .map(|r| r.session_hit)
-            .collect::<Vec<_>>(),
-        [true, false, false],
+        picked(&decision).0,
+        0,
         "has-room drops untried pin 1 before not-tried runs, so soft-fallback keeps pin 0"
     );
 }
@@ -1059,25 +1059,37 @@ fn session_hit_resolves_eligible_duplicate_id_occurrence_in_draw_and_whole_pass(
     };
     let live = Live::at(spec.engine(), &clock, now, None, None);
 
-    // Lazy draw road (seed 1 draws places 1 and 5 under power-of-two-count-first).
-    let mut facts = RequestFacts {
+    // Unconstrained road (pinned non-stock key defers lazy draw to full write).
+    let unsaid = pool.facts(&live, false);
+    let pinned_check = RequestFacts {
         seed: 1,
         session_key: Identity::plain("talk-1"),
         ..single()
     };
-    let unsaid = pool.facts(&live, false);
     assert!(
         spec.engine()
-            .drawn_or_again(&facts, &unsaid, pool.len())
-            .is_some(),
-        "must exercise lazy draw road"
+            .drawn_or_again(&pinned_check, &unsaid, pool.len())
+            .is_none(),
+        "pinned non-stock key defers draw to full write"
     );
-    let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+    let mut picked_place_1 = false;
+    for seed in 1..=64u64 {
+        let mut facts = RequestFacts {
+            seed,
+            session_key: Identity::plain("talk-1"),
+            ..single()
+        };
+        let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+        if saw_hit.swap(false, Ordering::Relaxed) {
+            assert_eq!(picked(&decision).0, 1);
+            picked_place_1 = true;
+            break;
+        }
+    }
     assert!(
-        saw_hit.swap(false, Ordering::Relaxed),
-        "lazy draw must mark eligible duplicate-ID occurrence at place 1"
+        picked_place_1,
+        "must mark eligible duplicate-ID occurrence at place 1 and pick it when drawn"
     );
-    assert_eq!(picked(&decision).0, 1);
 
     // Whole pass road (using cx.places to force whole pass over [0, 1, 2]).
     let places = [0, 1, 2];
@@ -1262,4 +1274,807 @@ fn drawn_session_hit_reuses_sampled_pin_state_without_rereading() {
         saw_consistent,
         "drawn pin 0 must reuse its sampled ready state instead of rereading NotReady"
     );
+}
+
+#[test]
+fn session_hit_fails_over_under_configured_has_room_rule() {
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "headers": ["x-pin"],
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "pin": { "filter": ["healthy"], "pick": "passthrough" },
+            "room_rule": {
+                "filter": [
+                    "healthy",
+                    { "has-room": { "used": { "candidate.in_flight": 1 }, "capacity_per_worker": 1 } }
+                ],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "sessions": {
+            "sticky": { "ttl_s": 10, "sweep_s": 10 }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*", "header": { "name": "x-pin", "values": ["1"] } },
+                "profile": "pin",
+                "sessions": "sticky"
+            },
+            {
+                "match": { "model": "*" },
+                "profile": "room_rule"
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("room rule spec parses");
+    let spec = AppliedSpec::validate(&doc).expect("room rule spec validates");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let workers = fleet(3);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+
+    // Pins [0, 1] via preferred 0 then failover 1 (default recovery is Original).
+    pin_worker(spec.engine(), &pool, &workers, &clock, now, "talk-1", 0);
+    pin_worker(spec.engine(), &pool, &workers, &clock, now, "talk-1", 1);
+    let key = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..single()
+    }
+    .session();
+    assert_eq!(
+        spec.engine().sessions().pins(key),
+        Some([
+            worker_id(workers[0].as_ref()),
+            worker_id(workers[1].as_ref())
+        ])
+    );
+
+    // Worker 0 exceeds capacity_per_worker (2 > 1); worker 1 is at 1; worker 2 is idle.
+    workers[0].increment_load();
+    workers[0].increment_load();
+    workers[1].increment_load();
+    let live = Live::at(spec.engine(), &clock, now, None, None);
+    let mut facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..single()
+    };
+    let decision = decide(
+        spec.engine(),
+        &pool,
+        &workers,
+        &live,
+        &mut facts,
+        &Constraints::default(),
+    );
+    assert_eq!(
+        picked(&decision).0,
+        1,
+        "configured has-room drops pin 0 (2 > 1), so failover pin 1 must take session_hit and beat idle 2"
+    );
+
+    // Soft fallback: all three workers exceed capacity_per_worker (2 > 1), so preferred pin 0 survives.
+    workers[1].increment_load();
+    workers[2].increment_load();
+    workers[2].increment_load();
+    let fallback = decide(
+        spec.engine(),
+        &pool,
+        &workers,
+        &live,
+        &mut facts,
+        &Constraints::default(),
+    );
+    assert_eq!(
+        picked(&fallback).0,
+        0,
+        "when configured has-room falls back softly, preferred pin 0 survives and keeps session_hit"
+    );
+}
+
+#[test]
+fn standalone_prefill_and_decode_use_single_binding_filters() {
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "retry_affinity": {
+                "filter": ["healthy", "not-tried"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*" },
+                "plan": "single",
+                "profile": "retry_affinity"
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("single plan spec parses");
+    let spec = AppliedSpec::validate(&doc).expect("single plan spec validates");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let workers = fleet(3);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    workers[1].increment_load();
+
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 0,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: Default::default(),
+    };
+    let table = spec.engine().sessions();
+
+    for phase in [Phase::Prefill, Phase::Decode] {
+        let base = RequestFacts {
+            phase,
+            session_key: Identity::plain("talk-1"),
+            ..single()
+        };
+        let key = base.session();
+        let _ = table.claim(
+            key,
+            [WorkerId(0); 2],
+            worker_id(workers[1].as_ref()),
+            0,
+            &rule,
+        );
+        table.dispatched(
+            key,
+            SessionVerdict::Claimed(worker_id(workers[1].as_ref())),
+            worker_id(workers[1].as_ref()),
+            0,
+        );
+        table.respilled(key, worker_id(workers[0].as_ref()), 0);
+        assert_eq!(
+            table.pins(key),
+            Some([
+                worker_id(workers[0].as_ref()),
+                worker_id(workers[1].as_ref())
+            ])
+        );
+
+        let tried = [worker_id(workers[0].as_ref())];
+        let mut facts = RequestFacts {
+            tried: &tried,
+            ..base
+        };
+        let live = Live::at(spec.engine(), &clock, now, None, None);
+        let decision = decide(
+            spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut facts,
+            &Constraints::default(),
+        );
+        assert_eq!(
+            picked(&decision).0,
+            1,
+            "standalone {phase:?} under Plan::Single must apply not-tried so failover pin 1 beats idle 2"
+        );
+    }
+}
+
+#[test]
+fn shadow_resolves_session_hit_against_its_own_filters() {
+    use crate::engine::{explain::shadow::Shadow, records::with_shadow};
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "headers": ["x-pin"],
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "pin": { "filter": ["healthy"], "pick": "passthrough" },
+            "live": {
+                "filter": ["healthy"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            },
+            "shadow": {
+                "filter": ["healthy", "not-tried"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "sessions": {
+            "sticky": { "ttl_s": 10, "sweep_s": 10 }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*", "header": { "name": "x-pin", "values": ["1"] } },
+                "profile": "pin",
+                "sessions": "sticky"
+            },
+            {
+                "match": { "model": "*" },
+                "profile": "live",
+                "shadow": "shadow"
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("shadow spec parses");
+    let spec = AppliedSpec::validate(&doc).expect("shadow spec validates");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let workers = fleet(3);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+
+    pin_worker(spec.engine(), &pool, &workers, &clock, now, "talk-1", 0);
+    pin_worker(spec.engine(), &pool, &workers, &clock, now, "talk-1", 1);
+    let key = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..single()
+    }
+    .session();
+    assert_eq!(
+        spec.engine().sessions().pins(key),
+        Some([
+            worker_id(workers[0].as_ref()),
+            worker_id(workers[1].as_ref())
+        ])
+    );
+
+    // Worker 1 is loaded, worker 2 is idle; pin 0 is tried.
+    workers[1].increment_load();
+    let tried = [worker_id(workers[0].as_ref())];
+    let live = Live::at(spec.engine(), &clock, now, None, None);
+    let mut facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        tried: &tried,
+        ..single()
+    };
+    let lends = |_: u16| None;
+    let (decision, shadow) = with_shadow::decide_by_request(
+        spec.engine(),
+        &pool,
+        &workers,
+        &live,
+        &mut facts,
+        &Constraints::default(),
+        &lends,
+    );
+    assert_eq!(
+        picked(&decision).0,
+        0,
+        "live profile has no not-tried filter so preferred pin 0 wins"
+    );
+    let Shadow::Said(said) = shadow else {
+        panic!("expected shadow outcome, got {shadow:?}");
+    };
+    assert_eq!(
+        said.first,
+        Some(worker_id(workers[1].as_ref())),
+        "shadow profile has not-tried so failover pin 1 must get session_hit and beat idle 2"
+    );
+}
+
+#[test]
+fn duplicate_id_pool_reads_each_worker_at_most_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{
+        engine::framework::{Scorer, TieBand},
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct CountReads {
+        counts: Arc<Vec<AtomicUsize>>,
+        ids: Vec<WorkerId>,
+    }
+
+    impl WorkerVerdict for CountReads {
+        fn overloaded(&self, _role: Role, key: (WorkerId, u16)) -> Option<bool> {
+            // Count every time a worker object is sampled; duplicate IDs share key.0, so count
+            // total reads on the pinned ID.
+            if let Some(pos) = self.ids.iter().position(|&id| id == key.0) {
+                self.counts[pos].fetch_add(1, Ordering::Relaxed);
+            }
+            Some(false)
+        }
+    }
+
+    #[derive(Debug)]
+    struct HitScorer;
+
+    impl Lifecycle for HitScorer {}
+
+    impl Scorer for HitScorer {
+        fn name(&self) -> &'static str {
+            "hit-scorer"
+        }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
+
+        fn score(
+            &self,
+            _facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            for (&i, slot) in kept.iter().zip(out.iter_mut()) {
+                *slot = if candidates[i as usize].session_hit {
+                    1.0
+                } else {
+                    0.0
+                };
+            }
+            TieBand(0.0)
+        }
+    }
+
+    // 32 workers: positions 0..16 share one duplicate ID (all stalled), 16 is failover pin,
+    // 17..31 are other workers, and 31 is unpublished so Singly reads worker objects.
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(32);
+    let dup = <BasicWorkerBuilder>::new(url(0))
+        .health_config(no_health_check())
+        .build();
+    let dup: Arc<dyn Worker> = Arc::new(dup);
+    dup.set_status(WorkerStatus::Ready);
+    for _ in 0..16 {
+        workers.push(Arc::clone(&dup));
+    }
+    for i in 16..31 {
+        let w = <BasicWorkerBuilder>::new(url(i))
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        workers.push(Arc::new(w));
+    }
+    let unpublished = <BasicWorkerBuilder>::new(url(31))
+        .health_config(no_health_check())
+        .build();
+    workers.push(Arc::new(unpublished));
+
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer("hit-scorer", || Box::new(HitScorer))
+        .expect("free scorer name");
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "pin": { "filter": ["healthy"], "pick": "passthrough" },
+            "drawn": {
+                "filter": ["healthy"],
+                "score": ["hit-scorer"],
+                "pick": "power-of-two-count-first"
+            }
+        },
+        "bindings": [
+            { "match": { "model": "other" }, "profile": "pin" },
+            { "match": { "model": "*" }, "profile": "drawn" }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("spec parses");
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 0,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: Default::default(),
+    };
+    let key = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..single()
+    }
+    .session();
+    let _ = spec.engine().sessions().claim(
+        key,
+        [WorkerId(0); 2],
+        worker_id(workers[16].as_ref()),
+        0,
+        &rule,
+    );
+    spec.engine().sessions().dispatched(
+        key,
+        SessionVerdict::Claimed(worker_id(workers[16].as_ref())),
+        worker_id(workers[16].as_ref()),
+        0,
+    );
+    spec.engine()
+        .sessions()
+        .respilled(key, worker_id(workers[0].as_ref()), 0);
+    assert_eq!(
+        spec.engine().sessions().pins(key),
+        Some([
+            worker_id(workers[0].as_ref()),
+            worker_id(workers[16].as_ref())
+        ])
+    );
+
+    let stalled: Vec<u32> = (0..16).collect();
+    let cx = Constraints {
+        stalled: &stalled,
+        ..Constraints::default()
+    };
+    // Find a seed that hits stalled duplicates in a draw; before the fix, drawn_session_hit
+    // reads all 16 duplicates upfront (caching only 2) and then decide_drawn rereads drawn
+    // duplicates, exceeding 16 reads on the duplicate ID.
+    // Count reads per position (verdict sees key.0; also check total reads <= 16, and no pre-draw scan).
+    let mut saw_extra_read = false;
+    let mut max_dup_reads = 0usize;
+    for seed in 1..=64u64 {
+        let counts = Arc::new(vec![AtomicUsize::new(0)]);
+        let verdict = CountReads {
+            counts: Arc::clone(&counts),
+            ids: vec![worker_id(workers[0].as_ref())],
+        };
+        let live = Live::at(spec.engine(), &clock, now, None, None)
+            .judged_by(Role::Single, Some(&verdict));
+        let mut facts = RequestFacts {
+            seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            session_key: Identity::plain("talk-1"),
+            ..single()
+        };
+        let _ = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+        let reads = counts[0].load(Ordering::Relaxed);
+        max_dup_reads = max_dup_reads.max(reads);
+        if reads > 16 {
+            saw_extra_read = true;
+        }
+    }
+    assert!(
+        !saw_extra_read && max_dup_reads > 0 && max_dup_reads <= 16,
+        "duplicate pin ID must be read once per row at most (got {max_dup_reads} reads for 16 rows)"
+    );
+}
+
+#[test]
+fn direct_engine_decide_and_custom_filter_resolve_session_hit() {
+    use crate::{
+        engine::{
+            framework::{Filter, Scratch},
+            view::PoolFacts,
+        },
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct DropId(WorkerId);
+
+    impl Filter for DropId {
+        fn name(&self) -> &'static str {
+            "drop-id"
+        }
+
+        fn keep(&self, _facts: &RequestFacts<'_>, c: &Candidate, _cx: &Constraints<'_>) -> bool {
+            c.id != self.0
+        }
+    }
+
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .filter("drop-id", || Box::new(DropId(WorkerId(10))))
+        .expect("free filter name");
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "custom": {
+                "filter": ["healthy", "drop-id"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [
+            { "match": { "model": "*" }, "profile": "custom" }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("custom filter spec parses");
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("custom filter spec validates");
+
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 0,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: Default::default(),
+    };
+    let facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..single()
+    };
+    let key = facts.session();
+    let _ = spec
+        .engine()
+        .sessions()
+        .claim(key, [WorkerId(0); 2], WorkerId(20), 0, &rule);
+    spec.engine().sessions().dispatched(
+        key,
+        SessionVerdict::Claimed(WorkerId(20)),
+        WorkerId(20),
+        0,
+    );
+    spec.engine().sessions().respilled(key, WorkerId(10), 0);
+    assert_eq!(
+        spec.engine().sessions().pins(key),
+        Some([WorkerId(10), WorkerId(20)])
+    );
+
+    let mut candidates = [
+        Candidate::ready(0, WorkerId(10), Role::Single),
+        Candidate::ready(1, WorkerId(20), Role::Single),
+        Candidate::ready(2, WorkerId(30), Role::Single),
+    ];
+    candidates[1].in_flight = 1;
+    let pool_facts = PoolFacts {
+        pool_size: 3,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    let decision = spec.engine().decide(
+        &facts,
+        &pool_facts,
+        &candidates,
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert_eq!(
+        picked(&decision).0,
+        1,
+        "direct Engine::decide with custom filter dropping pin 10 must fail over session_hit to pin 20"
+    );
+}
+
+#[test]
+fn scoped_stage_open_receives_surviving_session_hit_under_has_room_rule() {
+    use std::sync::Mutex;
+
+    use crate::{
+        engine::framework::{DecisionScope, Scorer, TieBand},
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct SeenScope {
+        hits: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl DecisionScope for SeenScope {
+        fn open(&self, _facts: &RequestFacts<'_>, candidates: &[Candidate], _pool: &PoolFacts<'_>) {
+            let mut hits = self.hits.lock().expect("lock");
+            *hits = candidates.iter().map(|c| c.session_hit).collect();
+        }
+
+        fn close(&self) {}
+    }
+
+    #[derive(Debug)]
+    struct ScopedScorer {
+        scope: SeenScope,
+    }
+
+    impl Lifecycle for ScopedScorer {}
+
+    impl Scorer for ScopedScorer {
+        fn name(&self) -> &'static str {
+            "scoped-hit"
+        }
+
+        fn scope(&self) -> Option<&dyn DecisionScope> {
+            Some(&self.scope)
+        }
+
+        fn score(
+            &self,
+            _facts: &RequestFacts<'_>,
+            _candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            let hits = self.scope.hits.lock().expect("lock");
+            for (&i, slot) in kept.iter().zip(out.iter_mut()) {
+                *slot = if hits[i as usize] { 1.0 } else { 0.0 };
+            }
+            TieBand::NORMALIZED
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_copy = Arc::clone(&seen);
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer("scoped-hit", move || {
+            Box::new(ScopedScorer {
+                scope: SeenScope {
+                    hits: Arc::clone(&seen_copy),
+                },
+            })
+        })
+        .expect("free scorer name");
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "scoped": {
+                "filter": [
+                    "healthy",
+                    { "has-room": { "used": { "candidate.in_flight": 1 }, "capacity_per_worker": 1 } }
+                ],
+                "score": [
+                    { "scoped-hit": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [
+            { "match": { "model": "*" }, "profile": "scoped" }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("scoped spec parses");
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("scoped spec validates");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let workers = fleet(3);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 0,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: Default::default(),
+    };
+    let key = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..single()
+    }
+    .session();
+    let _ = spec.engine().sessions().claim(
+        key,
+        [WorkerId(0); 2],
+        worker_id(workers[1].as_ref()),
+        0,
+        &rule,
+    );
+    spec.engine().sessions().dispatched(
+        key,
+        SessionVerdict::Claimed(worker_id(workers[1].as_ref())),
+        worker_id(workers[1].as_ref()),
+        0,
+    );
+    spec.engine()
+        .sessions()
+        .respilled(key, worker_id(workers[0].as_ref()), 0);
+
+    // Worker 0 exceeds capacity_per_worker (2 > 1); worker 1 is at 1; worker 2 is idle.
+    workers[0].increment_load();
+    workers[0].increment_load();
+    workers[1].increment_load();
+    let live = Live::at(spec.engine(), &clock, now, None, None);
+    let mut facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..single()
+    };
+    let decision = decide(
+        spec.engine(),
+        &pool,
+        &workers,
+        &live,
+        &mut facts,
+        &Constraints::default(),
+    );
+    assert_eq!(*seen.lock().expect("lock"), vec![false, true, false]);
+    assert_eq!(picked(&decision).0, 1);
+}
+
+#[test]
+fn session_hit_resolves_under_ranked_pass_with_warmup_slice() {
+    use crate::engine::{framework::Scratch, view::PoolFacts};
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "ranked": {
+                "filter": ["healthy"],
+                "score": [
+                    { "warmup-slice": { "weight": 20.0 } },
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [
+            { "match": { "model": "*" }, "profile": "ranked" }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("ranked spec parses");
+    let spec = AppliedSpec::validate(&doc).expect("ranked spec validates");
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 0,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: Default::default(),
+    };
+    let facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..single()
+    };
+    let _ =
+        spec.engine()
+            .sessions()
+            .claim(facts.session(), [WorkerId(0); 2], WorkerId(105), 0, &rule);
+    let mut candidates: Vec<Candidate> = (0u32..20)
+        .map(|i| Candidate::ready(i, WorkerId(100 + u64::from(i)), Role::Single))
+        .collect();
+    candidates[5].in_flight = 1;
+    let pool_facts = PoolFacts {
+        pool_size: 20,
+        reported: true,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    let decision = spec.engine().decide(
+        &facts,
+        &pool_facts,
+        &candidates,
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert_eq!(picked(&decision).0, 5);
 }

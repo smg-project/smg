@@ -170,7 +170,7 @@ impl Engine {
         // Over a pool whose host lists its engines the ring places the key
         // by its walk, the veto lifted in it as in the pass: the rows it
         // hands are the whole pass's, and `buf` holds the rows it kept.
-        let walked = if self.marks[usize::from(index)].owns() {
+        let walked = if !buf.stamps_session_hit_rows() && self.marks[usize::from(index)].owns() {
             run_owned(self, index, facts, pool, set.candidates, &lifted, buf)
         } else {
             None

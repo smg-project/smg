@@ -17,20 +17,16 @@ pub(crate) struct EngineBuilder {
     sent_credits: Vec<Arc<DispatchCredit>>,
     /// In spec order alongside `profiles`. Index into `sent_credits` if a stage asked for a count.
     sent_of: Vec<Option<usize>>,
-    #[cfg(feature = "in-process")]
     stage_table: u64,
 }
 
 impl EngineBuilder {
     fn new(max_report_age_ms: Option<u64>, stage_table: u64) -> Self {
-        #[cfg(not(feature = "in-process"))]
-        let _ = stage_table;
         Self {
             profiles: Vec::new(),
             max_report_age_ms,
             sent_credits: Vec::new(),
             sent_of: Vec::new(),
-            #[cfg(feature = "in-process")]
             stage_table,
         }
     }
@@ -103,6 +99,7 @@ impl Engine {
         engine.count_sends();
         engine.made_by_a_catalog();
         engine.leave_unasked(&build.sent_of);
+        engine.set_session_hit_modes(build.stage_table == 0);
         #[cfg(feature = "in-process")]
         {
             engine.sent_of = build.sent_of;

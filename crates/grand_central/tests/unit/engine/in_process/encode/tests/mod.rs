@@ -1783,10 +1783,10 @@ fn an_encode_request_behind_a_pair_at_rest_reads_every_worker_object() {
     }
 }
 
-/// Encode decisions stamp session_hit on prefill, decode, and encode rows and clear kept
-/// prefill/decode buffers so later decisions on the same thread do not inherit stale hits.
+/// Encode decisions resolve session_hit for prefill and decode without leaking across
+/// decisions on the same thread; encode items are never pinned by a sessions rule and follow load.
 #[test]
-fn encode_session_hit_stamps_all_three_sides_and_clears_kept_rows() {
+fn encode_session_hit_resolves_pair_sides_without_pinning_encode_items() {
     use crate::{
         document::spec::{Assignment, Recovery, RulePlaced},
         engine::{records::worker_id, sticky_sessions::SessionRule},
@@ -1838,7 +1838,6 @@ fn encode_session_hit_stamps_all_three_sides_and_clears_kept_rows() {
     for (phase, list, place, key) in [
         (Phase::Prefill, 0, 0, "talk-1"),
         (Phase::Decode, 1, 1, "talk-1"),
-        (Phase::Encode, 2, 0, "item-a"),
     ] {
         let f = RequestFacts {
             model: "model-a",
@@ -1855,6 +1854,8 @@ fn encode_session_hit_stamps_all_three_sides_and_clears_kept_rows() {
         );
         host.worker(list, place).increment_load();
     }
+    // Load encoder 0 so unpinned encode items consistently prefer idle encoder 1.
+    host.worker(2, 0).increment_load();
 
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
     let now = Instant::now();
@@ -1889,12 +1890,10 @@ fn encode_session_hit_stamps_all_three_sides_and_clears_kept_rows() {
         (prefill, decode, encoder)
     };
 
-    // Request key pins prefill 0 and decode 1; item key "item-a" pins encode 0.
-    assert_eq!(decide(Some("talk-1"), "item-a"), (0, 1, 0));
-    // Removing request key clears prefill/decode kept rows; unchanged item keeps encoder 0.
-    assert_eq!(decide(None, "item-a"), (1, 0, 0));
-    // Changing request key moves only the pair; unchanged item keeps encoder 0.
-    assert_eq!(decide(Some("talk-2"), "item-a"), (1, 0, 0));
-    // Changing item key moves encoder to idle 1 while request key keeps prefill 0 and decode 1.
+    // Request key pins prefill 0 and decode 1; encode item is not pinned by request key.
+    assert_eq!(decide(Some("talk-1"), "item-a"), (0, 1, 1));
+    // Removing or changing request key clears prefill/decode affinity; encoder still follows load.
+    assert_eq!(decide(None, "item-a"), (1, 0, 1));
+    assert_eq!(decide(Some("talk-2"), "item-a"), (1, 0, 1));
     assert_eq!(decide(Some("talk-1"), "item-b"), (0, 1, 1));
 }

@@ -787,35 +787,6 @@ impl RowTests {
         Some(Self(tests))
     }
 
-    /// Like [`Self::of`], but ignores non-stock filters so session-hit selection still sees
-    /// every stock filter (`healthy`, `not-overloaded`, `has-capacity`, `has-room`, `not-tried`)
-    /// a profile combines with host or plugin filters.
-    pub(crate) fn stock_of(filters: &[Box<dyn Filter>]) -> Self {
-        let mut tests = 0;
-        for filter in filters {
-            let filter: &dyn Any = filter.as_ref();
-            tests |= if filter.is::<Healthy>() {
-                Self::HEALTHY
-            } else if filter.is::<NotOverloaded>() {
-                Self::NOT_OVERLOADED
-            } else if filter.is::<HasCapacity>() {
-                Self::HAS_CAPACITY | Self::NOT_OVERLOADED
-            } else if filter.is::<HasRoom>() {
-                Self::HAS_ROOM
-            } else if filter.is::<NotTried>() {
-                Self::NOT_TRIED
-            } else {
-                0
-            };
-        }
-        Self(tests)
-    }
-
-    /// The health filter alone, used when no binding resolves for a synthetic phase lookup.
-    pub(crate) const fn healthy() -> Self {
-        Self(Self::HEALTHY)
-    }
-
     /// The empty set.
     pub(crate) const fn none() -> Self {
         Self(0)
@@ -830,16 +801,6 @@ impl RowTests {
     /// row to where every soft filter of the set steps aside.
     pub(crate) const fn hard(self) -> Self {
         Self(self.0 & !Self::SOFT)
-    }
-
-    /// The set with the overload test removed (matches the all-vetoed overload lift).
-    pub(crate) const fn without_overload(self) -> Self {
-        Self(self.0 & !Self::NOT_OVERLOADED)
-    }
-
-    /// Whether the set holds the soft room filter (`has-room`).
-    pub(crate) const fn tests_has_room(self) -> bool {
-        self.0 & Self::HAS_ROOM != 0
     }
 
     /// The tests a placement pass that asks for one pick holds itself at a
@@ -870,6 +831,7 @@ impl RowTests {
     /// Whether the set holds the test of the workers a retry tried. A
     /// profile that does not list that filter keeps those workers, so a
     /// pass that leaves them itself does not stand for its decision.
+    #[cfg(feature = "in-process")]
     pub(crate) const fn tests_tried(self) -> bool {
         self.0 & Self::NOT_TRIED != 0
     }
@@ -931,84 +893,6 @@ impl RowTests {
         };
         (row_word(c) ^ Self::KEPT_BY) & self.0 & !lifted == 0
             && (self.0 & Self::NOT_TRIED == 0 || NotTried.keep(facts, c, cx))
-    }
-}
-
-/// The active profile's stock filters, used to predict which pinned row survives filtering
-/// before the pass opens its candidate set.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SessionHitFilters {
-    tests: RowTests,
-    room_before_tried: bool,
-}
-
-impl SessionHitFilters {
-    /// Highest possible rank: passes every hard and soft stock filter, guaranteeing survival.
-    pub(crate) const BEST_RANK: u8 = (2 << 2) | 3;
-
-    /// Fallback matching only `healthy`, for synthetic lookups without a matching binding.
-    pub(crate) const fn healthy_only() -> Self {
-        Self {
-            tests: RowTests::healthy(),
-            room_before_tried: false,
-        }
-    }
-
-    /// Extracts stock filter bits and soft-filter order from a profile's filter list.
-    pub(crate) fn of_profile(filters: &[Box<dyn Filter>], folded: Option<RowTests>) -> Self {
-        let tests = folded.unwrap_or_else(|| RowTests::stock_of(filters));
-        let room_before_tried = if tests.tests_has_room() && tests.tests_tried() {
-            let mut seen_room = false;
-            for filter in filters {
-                let any: &dyn Any = filter.as_ref();
-                if any.is::<HasRoom>() {
-                    seen_room = true;
-                    break;
-                }
-                if any.is::<NotTried>() {
-                    break;
-                }
-            }
-            seen_room
-        } else {
-            false
-        };
-        Self {
-            tests,
-            room_before_tried,
-        }
-    }
-
-    /// Ranks how strongly `row` at `place` survives the profile's stock filters (higher wins).
-    /// Hard tiers distinguish full pass (2), overload-lifted pass (1), and liveness fallback (0).
-    /// Soft tiers follow the profile's soft filter order so a soft filter that keeps an earlier
-    /// pin drops pins that fail it, while falling back softly when no pin passes.
-    pub(crate) fn rank(
-        self,
-        facts: &RequestFacts<'_>,
-        row: &Candidate,
-        place: u32,
-        cx: &Constraints<'_>,
-    ) -> u8 {
-        let hard = self.tests.hard();
-        let masked = hard.masked(cx) && cx.masks(place);
-        let hard_tier = if !masked && hard.keeps(facts, row, cx) {
-            2
-        } else if !masked && hard.without_overload().keeps(facts, row, cx) {
-            1
-        } else {
-            0
-        };
-        let room = !self.tests.tests_has_room() || row.has_room;
-        let tried = !self.tests.tests_tried()
-            || (!facts.tried.contains(&row.id) && !cx.excluded.contains(&row.id));
-        let (first_soft, second_soft) = if self.room_before_tried {
-            (room, tried)
-        } else {
-            (tried, room)
-        };
-        let soft_tier = (u8::from(first_soft) << 1) | u8::from(second_soft);
-        (hard_tier << 2) | soft_tier
     }
 }
 

@@ -27,8 +27,6 @@
 use std::{
     cell::{Cell, RefCell},
     fmt,
-    num::NonZeroU32,
-    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{atomic::Ordering, Arc},
     time::Instant,
 };
@@ -56,8 +54,8 @@ use crate::{
         demands::{Demands, UnmetDemand},
         framework::{
             admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, written, Apart,
-            Engine, FollowsBy, Issuing, PairPools, PrefillHolders, Scratch, SessionHitCanary,
-            ShedOver, UNWRITTEN_ROOM,
+            Engine, FollowsBy, Issuing, PairPools, PrefillHolders, Scratch, ShedOver,
+            UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -1026,22 +1024,6 @@ impl<'a> PairLists<'a> {
                 }
             };
             let unmet = [prefill_side.unmet, decode_side.unmet];
-            if engine.reads_session_hit() && !facts.session_key.is_none() {
-                let unstated = Beside::unstated(cx);
-                let [prefill_cx, decode_cx] = match stated {
-                    Some([prefill_cx, decode_cx]) => [prefill_cx, decode_cx],
-                    None => [&unstated, &unstated],
-                };
-                let prefill_arg = held.is_none().then_some((prefill_records, prefill_cx));
-                buffers.session_hits = stamp_pair_hits(
-                    engine,
-                    facts,
-                    prefill_arg,
-                    (decode_records, decode_cx),
-                    prefills,
-                    decodes,
-                );
-            }
             // Read class tables separately for the live decision and shadows
             // to avoid retaining them across the decision.
             let lists = PairPools {
@@ -1170,11 +1152,7 @@ impl<'a> PairLists<'a> {
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
                 buffers.scratch.no_whole_sides();
-                if spec.engine().reads_session_hit() && !facts.session_key.is_none() {
-                    clearing_session_hits(&mut buffers, |b| decide(b, room));
-                } else {
-                    decide(&mut buffers, room);
-                }
+                decide(&mut buffers, room);
                 // Clear `Turnless` before issue. An issue stage may place another request here.
                 buffers.scratch.turnless([false; 2]);
             }
@@ -1311,60 +1289,6 @@ pub(super) struct Buffers {
     pub(super) meeting: [Vec<u32>; 2],
     pub(super) columns: [overlap::Column; 2],
     pub(super) carrying: [Vec<u32>; 3],
-    pub(super) session_hits: [Option<NonZeroU32>; 2],
-}
-
-/// Stamps `Candidate::session_hit` on prefill (when deciding both sides) and decode rows,
-/// returning each side's stamped place (+1) for cleanup by [`clearing_session_hits`].
-#[cold]
-#[inline(never)]
-pub(super) fn stamp_pair_hits(
-    engine: &Engine,
-    facts: &RequestFacts<'_>,
-    prefill_side: Option<(&PoolRecords, &Constraints<'_>)>,
-    (decode_records, decode_cx): (&PoolRecords, &Constraints<'_>),
-    prefills: &mut [Candidate],
-    decodes: &mut [Candidate],
-) -> [Option<NonZeroU32>; 2] {
-    let prefill_hit = prefill_side
-        .and_then(|(pool, cx)| {
-            pool.stamp_session_hit_fresh(
-                engine,
-                facts,
-                Phase::Prefill,
-                SessionHitCanary::Asked,
-                cx,
-                prefills,
-            )
-        })
-        .and_then(|place| NonZeroU32::new(place.saturating_add(1)));
-    let decode_hit = decode_records
-        .stamp_session_hit_fresh(
-            engine,
-            facts,
-            Phase::Decode,
-            SessionHitCanary::Asked,
-            decode_cx,
-            decodes,
-        )
-        .and_then(|place| NonZeroU32::new(place.saturating_add(1)));
-    [prefill_hit, decode_hit]
-}
-
-/// Runs `run` and clears any stamped `Candidate::session_hit` bits recorded in
-/// `buffers.session_hits` on both normal return and unwind.
-#[cold]
-#[inline(never)]
-pub(super) fn clearing_session_hits(buffers: &mut Buffers, run: impl FnOnce(&mut Buffers)) {
-    let result = catch_unwind(AssertUnwindSafe(|| run(buffers)));
-    for (rows, hit) in buffers.rows.iter_mut().zip(&mut buffers.session_hits) {
-        if let Some(place) = hit.take() {
-            rows.clear_session_hit(place.get() - 1);
-        }
-    }
-    if let Err(payload) = result {
-        resume_unwind(payload);
-    }
 }
 
 thread_local! {

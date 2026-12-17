@@ -8,7 +8,7 @@
 //! For a new pin, the map keeps the role's selection whether the map or the policy chose it.
 
 use super::*;
-use crate::engine::decision::Overlap;
+use crate::engine::{decision::Overlap, view::Header};
 
 /// Only the first pick can state prefill overlap. When the prefill profile reads holders
 /// here, even a miss reports the prompt's block count.
@@ -1244,4 +1244,440 @@ fn pair_session_hit_stamps_both_sides_and_clears_kept_rows() {
     // Repeat keyed then another key on the same thread.
     assert_eq!(decide(Some("talk-1")), (0, 1));
     assert_eq!(decide(Some("talk-2")), (1, 0));
+}
+
+/// A later decode follows the held pair's canary bit even when current request headers change.
+#[test]
+fn later_decode_follows_held_pair_canary_not_changed_request_header() {
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "headers": ["x-canary"],
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "live_decode": {
+                "filter": ["healthy"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            },
+            "canary_decode": {
+                "filter": ["healthy", "has-capacity"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            },
+            "prefill_plain": {
+                "filter": ["healthy"],
+                "pick": "passthrough"
+            }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "prefill_plain", "decode": "live_decode" },
+                "canary": {
+                    "profile": { "prefill": "prefill_plain", "decode": "canary_decode" },
+                    "header": { "name": "x-canary", "values": ["1"] }
+                }
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("canary pair spec parses");
+    let catalog = StageRegistry::builtin().following_first_decisions();
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("canary pair spec validates");
+    let host = Host::under((spec, Arc::default()), 1, 3);
+    let classes = every(1, 3);
+    let now = Instant::now();
+
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 0,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: Default::default(),
+    };
+    let own = host.engine.loaded();
+    let table = own.document.spec.engine().sessions();
+    let decode_facts = RequestFacts {
+        phase: Phase::Decode,
+        session_key: Identity::plain("talk-1"),
+        ..facts()
+    };
+    let _ = table.claim(
+        decode_facts.session(),
+        [WorkerId(0); 2],
+        worker_id(host.decodes[1].as_ref()),
+        0,
+        &rule,
+    );
+    table.dispatched(
+        decode_facts.session(),
+        SessionVerdict::Claimed(worker_id(host.decodes[1].as_ref())),
+        worker_id(host.decodes[1].as_ref()),
+        0,
+    );
+    table.respilled(
+        decode_facts.session(),
+        worker_id(host.decodes[0].as_ref()),
+        0,
+    );
+
+    // Decode 0 is overloaded (still kept by live_decode's [healthy]), decode 1 is loaded, decode 2 idle.
+    assert!(host.decodes[0].set_overloaded(true));
+    host.decodes[0].increment_load();
+    host.decodes[1].increment_load();
+
+    // First decision has no canary header -> held pair runs live_decode (under_canary = false).
+    let Asks(mut first_req, first_lists, _) = host.asks(&classes, true);
+    first_req.facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..facts()
+    };
+    let first = first_lists.decide(&host.engine, None, now, &mut first_req, None);
+    let held = *first
+        .pick()
+        .expect("first pick")
+        .targets
+        .first()
+        .expect("first target");
+    assert!(!held.pair.expect("pair").decode_placing.under_canary());
+    assert_eq!(host.picked(&first).1, 0);
+
+    // Later decode arrives WITH canary header: must still follow held live_decode, keeping hit on 0.
+    let canary_headers = [Header {
+        name: 0,
+        value: "1",
+    }];
+    let Asks(mut later_req, later_lists, _) = host.asks(&classes, false);
+    later_req.facts = RequestFacts {
+        headers: &canary_headers,
+        session_key: Identity::plain("talk-1"),
+        ..facts()
+    };
+    let later = later_lists.decide(&host.engine, None, now, &mut later_req, Some(&held));
+    assert_eq!(
+        host.picked(&later).1,
+        0,
+        "later decode follows held live profile (keeps overloaded pin 0), ignoring changed canary header"
+    );
+}
+
+/// Steering prefill profiles with a load-balancing affinity scorer lift overload; pin selection
+/// must match the lifted pass so an overloaded preferred pin keeps session_hit.
+#[test]
+fn pair_prefill_session_hit_respects_weighing_overload_lift() {
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "weighing_prefill": {
+                "filter": ["healthy", "has-capacity"],
+                "score": [
+                    { "prefix-affinity": { "weight": 1.0 } },
+                    { "session-affinity": { "weight": 5.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            },
+            "decode_plain": {
+                "filter": ["healthy"],
+                "pick": "passthrough"
+            }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "weighing_prefill", "decode": "decode_plain" }
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("weighing pair spec parses");
+    let spec = AppliedSpec::validate(&doc).expect("weighing pair spec validates");
+    let host = Host::under((spec, Arc::default()), 3, 1);
+    let classes = every(3, 1);
+    let now = Instant::now();
+
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 0,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: Default::default(),
+    };
+    let own = host.engine.loaded();
+    let table = own.document.spec.engine().sessions();
+    let prefill_facts = RequestFacts {
+        phase: Phase::Prefill,
+        session_key: Identity::plain("talk-1"),
+        ..facts()
+    };
+    let _ = table.claim(
+        prefill_facts.session(),
+        [WorkerId(0); 2],
+        worker_id(host.prefills[1].as_ref()),
+        0,
+        &rule,
+    );
+    table.dispatched(
+        prefill_facts.session(),
+        SessionVerdict::Claimed(worker_id(host.prefills[1].as_ref())),
+        worker_id(host.prefills[1].as_ref()),
+        0,
+    );
+    table.respilled(
+        prefill_facts.session(),
+        worker_id(host.prefills[0].as_ref()),
+        0,
+    );
+
+    // Prefill 0 is overloaded, prefill 1 is healthy with equal load, prefill 2 is idle.
+    // Because prefix-affinity weighs load against affinity, decide_pair lifts overload on prefill.
+    assert!(host.prefills[0].set_overloaded(true));
+    host.prefills[0].increment_load();
+    host.prefills[1].increment_load();
+
+    let Asks(mut req, lists, _) = host.asks(&classes, false);
+    req.facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..facts()
+    };
+    let decision = lists.decide(&host.engine, None, now, &mut req, None);
+    assert_eq!(
+        host.picked(&decision).0,
+        0,
+        "weighing prefill lifts overload, so preferred pin 0 survives and keeps session_hit"
+    );
+}
+
+/// Decode session_hit must resolve within the chosen prefill's partner classes, not across
+/// non-partner decodes outside the partner set.
+#[test]
+fn pair_decode_session_hit_resolves_within_chosen_prefill_partners() {
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "prefill_plain": {
+                "filter": ["healthy"],
+                "pick": "passthrough"
+            },
+            "decode_room": {
+                "filter": ["healthy", "has-room"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "prefill_plain", "decode": "decode_room" }
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("partner decode spec parses");
+    let spec = AppliedSpec::validate(&doc).expect("partner decode spec validates");
+    let host = Host::under((spec, Arc::default()), 1, 3);
+    // Sole prefill 0 partners only with decodes 0 and 2; decode 1 cannot partner.
+    let classes = PartnerClasses::number(3, [&[0u32, 2][..]]);
+    let now = Instant::now();
+
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 0,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: Default::default(),
+    };
+    let own = host.engine.loaded();
+    let table = own.document.spec.engine().sessions();
+    let decode_facts = RequestFacts {
+        phase: Phase::Decode,
+        session_key: Identity::plain("talk-1"),
+        ..facts()
+    };
+    let _ = table.claim(
+        decode_facts.session(),
+        [WorkerId(0); 2],
+        worker_id(host.decodes[1].as_ref()),
+        0,
+        &rule,
+    );
+    table.dispatched(
+        decode_facts.session(),
+        SessionVerdict::Claimed(worker_id(host.decodes[1].as_ref())),
+        worker_id(host.decodes[1].as_ref()),
+        0,
+    );
+    table.respilled(
+        decode_facts.session(),
+        worker_id(host.decodes[0].as_ref()),
+        0,
+    );
+
+    // Partner decodes 0 and 2 are both full (has_room = false), while non-partner 1 has room.
+    // Within {0, 2}, has-room falls back softly so pin 0 survives and must beat idle 2.
+    host.decodes[0].increment_load();
+    let gates = Gates(|_| true, |decode| decode == 1);
+    let Asks(mut req, mut lists, _) = host.asks(&classes, false);
+    lists.admission = &gates;
+    req.facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        ..facts()
+    };
+    let decision = lists.decide(&host.engine, None, now, &mut req, None);
+    assert_eq!(
+        host.picked(&decision).1,
+        0,
+        "decode session_hit must resolve within partners {{0, 2}}, keeping hit on 0 under has-room soft fallback"
+    );
+}
+
+/// Pair side shadows resolve session_hit against their own filters rather than inheriting
+/// the live side's hit.
+#[test]
+fn pair_side_shadow_resolves_session_hit_against_its_own_filters() {
+    use crate::engine::{
+        in_process::pair::side_shadows::SidesSaid, records::with_shadow::Lends,
+        view::SessionCountedUnder,
+    };
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "prefill_plain": {
+                "filter": ["healthy"],
+                "pick": "passthrough"
+            },
+            "decode_live": {
+                "filter": ["healthy"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            },
+            "decode_shadow": {
+                "filter": ["healthy", "not-tried"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "prefill_plain", "decode": "decode_live" },
+                "shadow": { "decode": "decode_shadow" }
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("pair shadow spec parses");
+    let spec = AppliedSpec::validate(&doc).expect("pair shadow spec validates");
+    let host = Host::under((spec, Arc::default()), 1, 3);
+    let classes = every(1, 3);
+    let now = Instant::now();
+
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 0,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: Default::default(),
+    };
+    let own = host.engine.loaded();
+    let table = own.document.spec.engine().sessions();
+    let decode_facts = RequestFacts {
+        phase: Phase::Decode,
+        session_key: Identity::plain("talk-1"),
+        ..facts()
+    };
+    let _ = table.claim(
+        decode_facts.session(),
+        [WorkerId(0); 2],
+        worker_id(host.decodes[1].as_ref()),
+        0,
+        &rule,
+    );
+    table.dispatched(
+        decode_facts.session(),
+        SessionVerdict::Claimed(worker_id(host.decodes[1].as_ref())),
+        worker_id(host.decodes[1].as_ref()),
+        0,
+    );
+    table.respilled(
+        decode_facts.session(),
+        worker_id(host.decodes[0].as_ref()),
+        0,
+    );
+
+    host.decodes[1].increment_load();
+    let tried = [worker_id(host.decodes[0].as_ref())];
+    let Asks(mut req, lists, _) = host.asks(&classes, false);
+    req.facts = RequestFacts {
+        session_key: Identity::plain("talk-1"),
+        tried: &tried,
+        ..facts()
+    };
+    let sides = (own.members_of(lists.prefill), own.members_of(lists.decode));
+    let mut said: SidesSaid = [None; 2];
+    let lends: Lends<'_> = &|_| None;
+    let mut decision = undecided();
+    lists.decide_sides::<false>(
+        own,
+        sides,
+        None,
+        now,
+        &mut req,
+        (None, None),
+        |_| None,
+        overlap::no_list,
+        |_| true,
+        SessionCountedUnder::default,
+        Some((&mut said, lends)),
+        false,
+        false,
+        NoStep,
+        &mut decision,
+    );
+    assert_eq!(host.picked(&decision).1, 0, "live decode keeps tried pin 0");
+    let decode_shadow = said[PairSide::Decode.index()].expect("decode shadow ran");
+    assert_eq!(
+        decode_shadow.first,
+        Some(worker_id(host.decodes[1].as_ref())),
+        "decode shadow has not-tried so failover pin 1 must get session_hit and beat idle 2"
+    );
 }
