@@ -1,37 +1,28 @@
-//! The byte-level split, the pattern the `ByteLevel` pre-tokenizer applies
-//! itself, matched by a scanner:
+//! The `ByteLevel` pre-tokenizer's own split pattern, matched by a scanner:
 //!
 //! ```text
 //! 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
 //! ```
 //!
-//! with whatever classes stand in those places and whatever clitics lead
-//! it, as long as they all begin with one class. The pattern has no nested
-//! group and no bounded run, so the template scanners decline it, and as the
-//! backtracking program every piece is interpreted op by op. Decided
-//! alternative by alternative a long warm encode costs a third to a half
-//! fewer instructions on the vocabularies that carry the split (counted),
-//! and the pieces are the same:
+//! with whatever classes stand in those places and whatever clitics lead it, as long as they all
+//! begin with one class. The pattern has no nested group and no bounded run, so the template
+//! scanners decline it, and the backtracking program interprets every piece op by op. Alternative
+//! by alternative, a long warm encode costs a third to a half fewer instructions on the
+//! vocabularies that carry the split (counted), with the same pieces:
 //!
-//! 1. a clitic: the first leading alternative whose characters follow in
-//!    order;
-//! 2. a letter run, with the lead-in when a letter follows it;
-//! 3. a digit run, with the lead-in when a digit follows it;
-//! 4. a punctuation run, with the lead-in when punctuation follows it;
-//! 5. whitespace before a non-space: the run short of its last character,
-//!    or whole at the end of the text, when it has a character to give;
+//! 1. a clitic: the first leading alternative whose characters follow in order;
+//! 2-4. a letter, digit or punctuation run, with the lead-in when a run character follows it;
+//! 5. whitespace before a non-space: the run short of its last character, or whole at the end of
+//!    the text, when it has a character to give;
 //! 6. the whitespace run.
 //!
-//! Each is what the engine's backtracking arrives at: a greedy optional
-//! lead-in is kept only when the run after it can start, a run that ends its
-//! alternative never gives a character back, a greedy run before a negative
-//! lookahead gives back characters until the lookahead holds, and the first
-//! alternative to reach the end of the pattern wins. The classes are the
-//! parser's ([`Roles`] reads them), so the scanner and the program cannot
-//! read a category differently, and the program stays as the matcher the
-//! tests hold the scanner against. Its iterator ([`Matches`]) yields what the
-//! pattern's own yields by the program, and the walk over a pipeline's stages
-//! takes it in that one's place.
+//! Each is what the engine's backtracking arrives at: a greedy optional lead-in is kept only
+//! when the run after it can start, a run that ends its alternative never gives a character
+//! back, a greedy run before a negative lookahead gives back characters until the lookahead
+//! holds, and the first alternative to reach the end of the pattern wins. The classes are the
+//! parser's ([`Roles`] reads them), so the scanner and the program cannot read a category
+//! differently; the program stays as the matcher the tests hold the scanner against.
+//! [`Matches`] yields what the pattern's own iterator yields by the program.
 
 use super::{
     pattern::{clitic_match, concat, plain_class, previous_boundary, repeat, Class, Node},
@@ -87,7 +78,6 @@ impl Role {
     }
 }
 
-/// The scanner; see the module documentation.
 #[derive(Debug, Clone)]
 pub(super) struct Scanner {
     roles: Roles,
@@ -158,7 +148,6 @@ impl Scanner {
         })
     }
 
-    /// The number of clitic alternatives.
     #[cfg(test)]
     pub(super) fn clitics(&self) -> usize {
         self.clitics.len()
@@ -193,14 +182,13 @@ impl Scanner {
     pub(super) fn match_at(&self, classes: &[Class], text: &str, pos: usize) -> Option<usize> {
         let (c, len) = self.roles.at(text, pos)?;
         let after = pos + len;
-        // 1. A clitic: the first alternative whose characters follow in order.
+        // 1. A clitic.
         if c & Role::Clitic.bit() != 0 {
             if let Some(end) = clitic_match(classes, text, pos, &self.clitics) {
                 return Some(end);
             }
         }
-        // 2 to 4. A run of letters, of digits, of punctuation, each with its
-        //    lead-in when a character of the run follows it.
+        // 2 to 4. Letters, digits, punctuation, each with its lead-in when the run follows it.
         for (lead, run) in [
             (Role::LetterPrefix, Role::Letter),
             (Role::DigitPrefix, Role::Digit),

@@ -1,74 +1,56 @@
-//! The piece starts of the GPT-4 family's pre-tokenizer template on ASCII
-//! text, a block of 64 bytes at a time.
+//! Piece starts of the GPT-4 family's pre-tokenizer template on ASCII text, in 64-byte blocks.
 //!
-//! The template's scanner (`pattern::Scanner`) decides one piece at a
-//! position: a role read, a dispatch over the alternatives, a run loop,
-//! every branch following the text. This pass decides the starts of a whole
-//! block at once. Each class of the template becomes one bit per byte of
-//! the block ([`Masks`]), and whether a byte starts a piece is a few word
-//! operations on those masks ([`Edge::starts`]), because every alternative
-//! comes down to a rule on a character's class and its neighbours':
+//! The template's scanner (`pattern::Scanner`) decides one piece per position. This pass decides
+//! the starts of a whole block at once: each class of the template becomes one bit per byte
+//! ([`Masks`]), and whether a byte starts a piece is a few word operations on those masks
+//! ([`Edge::starts`]), because every alternative is a rule on a character's class and its
+//! neighbours':
 //!
-//! - a punctuation run starts a piece unless a literal space stands before
-//!   it (the space starts that piece), and takes the line breaks behind it;
-//! - a whitespace run starts a piece at its first character, at its last
-//!   blank when a visible character follows it, and behind its last line
-//!   break when it goes on from there;
-//! - a letter run starts a piece unless its lead-in does (a blank, or a
-//!   punctuation character that starts a piece itself); a clitic is such an
-//!   apostrophe, and the letter behind a clitic starts a piece;
+//! - a punctuation run starts a piece unless a literal space stands before it (the space starts
+//!   that piece), and takes the line breaks behind it;
+//! - a whitespace run starts a piece at its first character, at its last blank when a visible
+//!   character follows it, and behind its last line break when it goes on from there;
+//! - a letter run starts a piece unless its lead-in does (a blank, or a punctuation character
+//!   that starts a piece itself); a clitic is such an apostrophe, and the letter behind a
+//!   clitic starts a piece;
 //! - a digit run starts a piece at every digit the rule's bound apart.
 //!
-//! A blank is whitespace that is no line break. The rules are the
-//! template's only where its classes hold, of ASCII, the plain sets below:
-//! the scanner checks that before it takes the pass
-//! (`Scanner::reads_ascii_as_blocks`) and stays the definition of the
-//! template, and a test cuts generated text both ways. No rule reads the
-//! text before a piece's start, so the pass can begin at any such start
-//! ([`pieces`]) and hand the text back to the scanner at any other.
+//! A blank is whitespace that is no line break. These are the template's rules only where its
+//! classes hold of ASCII, the plain sets below: the scanner checks that before it takes the pass
+//! (`Scanner::reads_ascii_as_blocks`) and stays the definition of the template; a test cuts
+//! generated text both ways. No rule reads the text before a piece's start, so the pass can begin
+//! at any such start ([`pieces`]) and hand the text back to the scanner at any other.
 //!
-//! Two more templates take the same pass, each by three rules of its own.
-//! The three-stage chain's (`chain::Scanner`, [`chain_pieces`]) has no
-//! clitics, keeps a run of blanks before a digit whole and reads a control
-//! character as no punctuation. In the cased-letter template
-//! (`cased::Scanner`, [`cased_pieces`]) a capital behind a small letter
-//! starts a piece, a clitic belongs to the letter piece before it, and the
-//! run behind punctuation takes the slash as well as the line breaks where
-//! the template says so.
+//! The three-stage chain's template ([`chain_pieces`]) and the cased-letter template
+//! ([`cased_pieces`]) take the same pass, each by three rules of its own.
 
 /// Bytes per block: one bit of a mask per byte.
 pub(super) const BLOCK: usize = 64;
 
-/// The shortest text the encoder reads by blocks. Under it the scanner's
-/// own loop is as fast on text the processor has learned: the pass runs
-/// fewer instructions from a few blocks on, but it reads a block ahead and
-/// leaves a stretch's last block to the scanner (measured: a bound of two
-/// blocks costs a memorized unit of 160 to 320 bytes 3 to 5 % of its time
-/// and saves new text of 320 bytes a third).
+/// The shortest text the encoder reads by blocks. Below it the scanner's own loop is as fast on
+/// text the processor has learned: the pass runs fewer instructions from a few blocks on, but it
+/// reads a block ahead and leaves a stretch's last block to the scanner (measured: a bound of two
+/// blocks costs a memorized unit of 160 to 320 bytes 3 to 5 % of its time and saves new text of
+/// 320 bytes a third).
 pub(super) const MIN_BYTES: usize = 8 * BLOCK;
 
-/// The farthest the scanner walks before it tries the pass again where the
-/// pass found no ASCII stretch. The walk doubles from two blocks to this
-/// cap: a long part beyond ASCII pays one test of two blocks per walk, and
-/// the ASCII behind such a part waits for the pass no longer than the cap.
-/// The cap is chosen, not tuned. Counted on mixed text: a cap of 8 blocks
-/// runs 1.7 to 2.3 % fewer instructions at 32k to 500k tokens and within
-/// 0.4 % either way at 2k tokens; a cap of 512 blocks runs 2.3 to 3.6 %
-/// more at 32k to 500k tokens and the same at 2k. Time was measured at
-/// neither.
+/// The farthest the scanner walks before it tries the pass again where the pass found no ASCII
+/// stretch. The walk doubles from two blocks to this cap: a long part beyond ASCII pays one test
+/// of two blocks per walk, and the ASCII behind such a part waits for the pass no longer than the
+/// cap. The cap is chosen, not tuned. Counted on mixed text: a cap of 8 blocks runs 1.7 to 2.3 %
+/// fewer instructions at 32k to 500k tokens and within 0.4 % either way at 2k tokens; 512 blocks
+/// runs 2.3 to 3.6 % more at 32k to 500k tokens and the same at 2k. Time was measured at neither.
 pub(super) const MAX_WALK: usize = 64 * BLOCK;
 
 /// Moves the flag in byte `i` of a word to bit `56 + i` of the product, no
 /// two flags of the eight on one bit.
 const GATHER: u64 = 0x0102_0408_1020_4080;
 
-/// The ASCII letters.
 #[inline(always)]
 pub(super) fn is_letter(byte: u8) -> bool {
     (byte | 0x20).wrapping_sub(b'a') < 26
 }
 
-/// The ASCII digits.
 #[inline(always)]
 pub(super) fn is_digit(byte: u8) -> bool {
     byte.wrapping_sub(b'0') < 10
@@ -80,7 +62,7 @@ pub(super) fn is_space(byte: u8) -> bool {
     byte == b' ' || byte.wrapping_sub(b'\t') < 5
 }
 
-/// The line breaks.
+/// The line breaks, `\n` and `\r` only.
 #[inline(always)]
 pub(super) fn is_break(byte: u8) -> bool {
     byte == b'\n' || byte == b'\r'
@@ -109,12 +91,10 @@ struct Masks {
 }
 
 impl Masks {
-    /// A flag byte per byte first, in a loop with no exit and no table,
-    /// which the compiler emits as vector compares; then the gathers, the
-    /// larger half of the cost. So three flags a byte carry the five
-    /// classes: whether the byte is whitespace, and one of two kinds on
-    /// either side of that (a letter or the literal space, a digit or a
-    /// line break).
+    /// A flag byte per byte first, in a loop with no exit and no table, which the compiler emits
+    /// as vector compares; then the gathers, the larger half of the cost. Three flags a byte
+    /// carry the five classes: whether the byte is whitespace, and one of two kinds on either
+    /// side of that (a letter or the literal space, a digit or a line break).
     #[inline(always)]
     fn of(block: &[u8; BLOCK]) -> Self {
         let mut flags = [[0u8; BLOCK]; 3];
@@ -171,15 +151,12 @@ fn after(mask: u64, first: u64) -> u64 {
 }
 
 impl Edge {
-    /// The piece starts of the block at `base`, bit `i` for byte `base + i`,
-    /// from the block's masks, the next block's (a start can hang on the
-    /// character behind it, and a blank's on where its run ends) and the
-    /// block before, `self`, which this block replaces; `None` when a run
-    /// of blanks behind a line break ends at a character beyond ASCII,
-    /// which may be whitespace too: the scanner's to say. `clitic_end(pos)`
-    /// is the end of the clitic at `pos`, if one begins there.
-    /// `rules` are the template's own beside these ([`Rules`]), with what
-    /// they keep from the block before.
+    /// The piece starts of the block at `base` (bit `i` for byte `base + i`), from its masks, the
+    /// next block's (a start can hang on the character behind it, a blank's on where its run
+    /// ends) and `self`, the block before, which this block replaces. `None` when a run of
+    /// blanks behind a line break ends at a character beyond ASCII, which may be whitespace too:
+    /// the scanner's to say. `clitic_end(pos)` is the end of the clitic at `pos`, if one begins
+    /// there. `rules` are the template's own beside these ([`Rules`]), with what they keep.
     #[inline(always)]
     #[expect(clippy::too_many_arguments)]
     fn starts<const CHAIN: bool, C: Fn(usize) -> Option<usize>, R: Rules>(
@@ -319,10 +296,9 @@ impl Edge {
     }
 }
 
-/// The rules of a template beside the ones [`Edge::starts`] cuts by, with
-/// what they keep from block to block. `()` has none: the GPT-4 family's
-/// template and the chain's are cut by [`Edge::starts`] alone, and each call
-/// below is nothing in their copies of the pass.
+/// The rules of a template beside the ones [`Edge::starts`] cuts by, with what they keep from
+/// block to block. `()` has none (the GPT-4 family's template and the chain's): each call below
+/// is nothing in their copies of the pass.
 trait Rules {
     /// Whether [`Self::letters`] reads the clitics: [`Edge::starts`] then
     /// leaves them to it.
@@ -403,14 +379,11 @@ impl Rules for Cased {
         self.slashes = either & !masks.letters;
     }
 
-    /// The run behind punctuation takes the slash as well as the line
-    /// breaks, in a template that says so. A slash is punctuation itself,
-    /// so that run begins at a line break (a slash right behind punctuation
-    /// is of the punctuation run still) and goes on through breaks and
-    /// slashes. One addition clears each run of the two from its first
-    /// break behind punctuation (the later such breaks of a run come back
-    /// as bits of the sum, and are taken all the same). Punctuation behind
-    /// a taken slash starts a piece: the run before it has ended.
+    /// A slash is punctuation itself, so a run that takes it begins at a line break (a slash
+    /// right behind punctuation belongs to the punctuation run) and goes on through breaks and
+    /// slashes. One addition clears each run of the two from its first break behind punctuation
+    /// (the later such breaks of a run come back as bits of the sum, and are taken all the same).
+    /// Punctuation behind a taken slash starts a piece: the run before it has ended.
     #[inline(always)]
     fn punct(
         &mut self,
@@ -474,21 +447,19 @@ impl Rules for Cased {
     }
 }
 
-/// Cuts the ASCII stretch of `text` that begins at `from`, a piece's start,
-/// by the template with the digit bound `digit_cap`: calls `piece` with the
-/// start and the end of each piece, in order, and returns the start of the
-/// piece it leaves open, which is the caller's to cut by its own matcher
-/// (`from` itself when the pass cut nothing). A block is cut with the masks
-/// of the next one in hand, so the pass stops before the last whole block
-/// ahead of the text's end or of a byte beyond ASCII, and where
-/// [`Edge::starts`] declines; it takes no stretch under two blocks.
-/// `clitic_end(pos)` is the end of the clitic at `pos`, if one begins there.
-/// `rules` are the template's own beside those of [`Edge::starts`]
-/// ([`Rules`]): `()` for a template that has none.
-/// Compiled into its caller: as a routine of its own it took `piece` by
-/// reference, and the encoder's probe then kept its captures in memory
-/// through the caller's walk between two stretches as well (counted: 1.4
-/// instructions per token on a Cyrillic text, 2 to 4 on long mixed text).
+/// Cuts the ASCII stretch of `text` that begins at `from`, a piece's start, by the template with
+/// the digit bound `digit_cap`: calls `piece` with the start and the end of each piece, in
+/// order, and returns the start of the piece it leaves open, which is the caller's to cut by its
+/// own matcher (`from` itself when the pass cut nothing). A block is cut with the masks of the
+/// next one in hand, so the pass stops before the last whole block ahead of the text's end or of
+/// a byte beyond ASCII, and where [`Edge::starts`] declines; it takes no stretch under two
+/// blocks. `clitic_end(pos)` is the end of the clitic at `pos`, if one begins there. `rules` are
+/// the template's own beside those of [`Edge::starts`] ([`Rules`]): `()` for a template with
+/// none.
+/// Compiled into its caller: as a routine of its own it took `piece` by reference, and the
+/// encoder's probe then kept its captures in memory through the caller's walk between two
+/// stretches as well (counted: 1.4 instructions per token on a Cyrillic text, 2 to 4 on long
+/// mixed text).
 #[inline(always)]
 fn pieces_of<const CHAIN: bool, C, F, R>(
     text: &[u8],
@@ -549,12 +520,11 @@ where
     open
 }
 
-/// Whether the pass reads `bytes`: all ASCII, and for the chain's template
-/// (`CHAIN`) no control character either. There a control character is a
-/// lead-in of letters and no punctuation, which the masks do not say, so a
-/// block that holds one is the scanner's, as a block beyond ASCII is. The
-/// ASCII test stands first and alone: it ends at the first bytes beyond
-/// ASCII, so a try of the pass on text in another script costs little.
+/// Whether the pass reads `bytes`: all ASCII, and for the chain's template (`CHAIN`) no control
+/// character either. There a control character is a lead-in of letters and no punctuation,
+/// which the masks do not say, so a block that holds one is the scanner's, as a block beyond
+/// ASCII is. The ASCII test stands first and alone: it ends at the first bytes beyond ASCII, so
+/// a try of the pass on text in another script costs little.
 #[inline(always)]
 fn reads<const CHAIN: bool>(bytes: &[u8]) -> bool {
     bytes.is_ascii()
@@ -580,12 +550,10 @@ where
     pieces_of::<false, C, F, ()>(text, from, digit_cap, clitic_end, (), piece)
 }
 
-/// [`pieces_of`] by the cased-letter template (`cased`). On plain ASCII it
-/// cuts as the GPT-4 family's template but for three rules ([`Cased`]): a
-/// capital behind a small letter starts a piece; a clitic belongs to the
-/// letter piece before it and is no piece of its own; and, in a template
-/// that says so (`take_slash`), the run behind punctuation takes the slash
-/// as well as the line breaks.
+/// [`pieces_of`] by the cased-letter template (`cased`). On plain ASCII it cuts as the GPT-4
+/// family's template but for three rules ([`Cased`]): a capital behind a small letter starts a
+/// piece; a clitic belongs to the letter piece before it and is no piece of its own; and, where
+/// `take_slash` is set, the run behind punctuation takes the slash as well as the line breaks.
 /// `clitic_end(pos)` is the end of the clitic at `pos`, if one begins there.
 #[inline(always)]
 pub(super) fn cased_pieces<C, F>(
@@ -626,23 +594,20 @@ pub(super) fn chain_pieces<F: FnMut(usize, usize)>(
 /// ([`has_stretch`]), on a text of up to [`PLACES`] such steps.
 pub(super) const SAMPLE: usize = 64 * BLOCK;
 
-/// The most places a text is asked at: a longer text is asked at this many,
-/// further apart. A place of a long text is memory the scan has not reached
-/// yet, a cache miss ahead of the scan each (measured on a text of 4 MB
-/// with no stretch, asked every [`SAMPLE`] bytes: 1,024 places, 0.5 to
+/// The most places a text is asked at: a longer text is asked at this many, further apart. A
+/// place of a long text is memory the scan has not reached yet, a cache miss ahead of the scan
+/// each (measured on 4 MB with no stretch, asked every [`SAMPLE`] bytes: 1,024 places, 0.5 to
 /// 2.3 % of the encode's time).
 pub(super) const PLACES: usize = 64;
 
-/// Whether one of the places `text` is asked at begins a stretch [`pieces`]
-/// cuts (two blocks of ASCII): one place per [`SAMPLE`] bytes, on a text of
-/// more than [`PLACES`] such steps that many places evenly apart. The
-/// encoder reads a text by blocks only then: between two stretches the caller of
-/// [`pieces`] walks piece by piece, and on a text with no stretch that walk
-/// is all there is, slower than the scanner's own loop (measured on a
-/// Cyrillic text: 1 % more instructions, 4 to 7 % more time). The first
-/// place alone would not do: a long text of sections in several scripts
-/// opens with any of them. It is a sample and no search, so a text whose
-/// stretches every place misses keeps the scanner's loop and loses nothing.
+/// Whether one of the places `text` is asked at begins a stretch [`pieces`] cuts (two blocks of
+/// ASCII): one place per [`SAMPLE`] bytes, or [`PLACES`] places evenly apart on a text of more
+/// than [`PLACES`] such steps. The encoder reads a text by blocks only then: between two
+/// stretches the caller of [`pieces`] walks piece by piece, and on a text with no stretch that
+/// walk is all there is, slower than the scanner's own loop (measured on a Cyrillic text: 1 %
+/// more instructions, 4 to 7 % more time). The first place alone would not do: a long text of
+/// sections in several scripts opens with any of them. It is a sample and no search, so a text
+/// whose stretches every place misses keeps the scanner's loop and loses nothing.
 pub(super) fn has_stretch(text: &[u8]) -> bool {
     let step = text.len().div_ceil(PLACES).max(SAMPLE);
     text.chunks(step).any(|part| {
@@ -658,9 +623,8 @@ pub(super) const MARKS: u32 = 2;
 /// How far into a text the lean scan looks for its [`MARKS`].
 pub(super) const HEAD: usize = 4 * BLOCK;
 
-/// A text under this many bytes that a thread reads again is one whose
-/// branches the lean scan no longer misses: the pass has to beat a scan at
-/// its best there, which takes more pieces a block.
+/// A text under this many bytes that a thread reads again is one whose branches the lean scan no
+/// longer misses: the pass has to beat a scan at its best there, which takes more pieces a block.
 pub(super) const SHORT_TEXT: usize = 32 * BLOCK;
 
 /// Whether the all-ASCII `text` opens as short pieces: one byte in eight

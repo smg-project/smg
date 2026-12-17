@@ -27,8 +27,7 @@ pub struct MockTokenizer {
     deferred_chat_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Reported as the rendering's `unbilled_prompt_tokens`.
     unbilled_prompt_tokens: u32,
-    /// The renderer-shaped trait hooks, so a test can stand in for a native
-    /// renderer (thinking toggle, effort names, capabilities) without a
+    /// Renderer-shaped trait hooks, so a test can stand in for a native renderer without a
     /// checkpoint.
     thinking_toggle: ThinkingToggle,
     thinking_key_name: Option<ThinkingKeyName>,
@@ -45,9 +44,8 @@ pub struct MockTokenizer {
     /// Reported from `prefill_opens_think_block`; `None` mirrors
     /// `think_in_prefill`, as the trait's default does.
     prefill_opens_think_block: Option<bool>,
-    /// When set, `apply_chat_template` renders the message list and the
-    /// generation-prompt flag as JSON, so a test can assert exactly what
-    /// reached the template.
+    /// When set, `apply_chat_template` renders the messages and the generation-prompt flag as
+    /// JSON, so a test can assert what reached the template.
     json_chat_template: bool,
     response_template: Option<serde_json::Value>,
     /// When set, `apply_chat_template` renders with this template, as a checkpoint's would.
@@ -65,7 +63,6 @@ impl MockTokenizer {
         let mut vocab = HashMap::new();
         let mut reverse_vocab = HashMap::new();
 
-        // Add some basic tokens
         let tokens = vec![
             ("Hello", 1),
             ("world", 2),
@@ -142,7 +139,6 @@ impl MockTokenizer {
         self
     }
 
-    /// Report `value` from `think_in_prefill()`.
     pub fn with_think_in_prefill(mut self, value: bool) -> Self {
         self.think_in_prefill = value;
         self
@@ -155,25 +151,21 @@ impl MockTokenizer {
         self
     }
 
-    /// Report `toggle` from `thinking_toggle()`.
     pub fn with_thinking_toggle(mut self, toggle: ThinkingToggle) -> Self {
         self.thinking_toggle = toggle;
         self
     }
 
-    /// Report `name` from `thinking_key_name()`.
     pub fn with_thinking_key_name(mut self, name: ThinkingKeyName) -> Self {
         self.thinking_key_name = Some(name);
         self
     }
 
-    /// Report `values` from `native_reasoning_effort_values()`.
     pub fn with_native_reasoning_effort_values(mut self, values: &'static [&'static str]) -> Self {
         self.native_reasoning_effort_values = values;
         self
     }
 
-    /// Report `values` from `native_reasoning_effort_off_values()`.
     pub fn with_native_reasoning_effort_off_values(
         mut self,
         values: &'static [&'static str],
@@ -182,13 +174,11 @@ impl MockTokenizer {
         self
     }
 
-    /// Declare `capabilities` from `renderer_capabilities()`.
     pub fn with_renderer_capabilities(mut self, capabilities: RendererCapabilities) -> Self {
         self.renderer_capabilities = capabilities;
         self
     }
 
-    /// Report `format` from `chat_template_content_format()`.
     pub fn with_content_format(mut self, format: ChatTemplateContentFormat) -> Self {
         self.content_format = format;
         self
@@ -201,11 +191,9 @@ impl MockTokenizer {
         self
     }
 
-    /// Render `{"messages": [...], "add_generation_prompt": bool}`, plus
-    /// `"tools": [...]` when the call carries tools and `"template_kwargs":
-    /// {...}` when it carries kwargs, instead of the `role: content` lines, so
-    /// a test can assert on the exact message list, tool list and kwargs the
-    /// template received.
+    /// Render `{"messages": [...], "add_generation_prompt": bool}`, plus `"tools": [...]` when
+    /// the call carries tools and `"template_kwargs": {...}` when it carries kwargs, instead of
+    /// the `role: content` lines, so a test can assert on what the template received.
     pub fn with_json_chat_template(mut self) -> Self {
         self.json_chat_template = true;
         self
@@ -229,7 +217,6 @@ impl MockTokenizer {
         self
     }
 
-    /// Report `template` from `response_template()`.
     pub fn with_response_template(mut self, template: serde_json::Value) -> Self {
         self.response_template = Some(template);
         self
@@ -244,8 +231,7 @@ impl MockTokenizer {
 
 impl Encoder for MockTokenizer {
     fn encode(&self, input: &str, _add_special_tokens: bool) -> Result<Encoding> {
-        // Simple word-based tokenization using the vocab
-        // Split by whitespace and look up each word (decoder adds spaces back)
+        // Splits on whitespace and looks up each word; words not in the vocab are dropped.
         let tokens: Vec<u32> = input
             .split_whitespace()
             .filter_map(|word| self.vocab.get(word).copied())
@@ -345,8 +331,8 @@ impl TokenizerTrait for MockTokenizer {
             .unwrap_or(self.content_format)
     }
 
-    /// One `role: content` line per message, plus an `assistant:` tail when a
-    /// generation prompt is requested.
+    /// Unless `with_chat_template` or `with_json_chat_template` is set: one `role: content`
+    /// line per message, plus an `assistant:` tail when a generation prompt is requested.
     fn apply_chat_template(
         &self,
         messages: &[serde_json::Value],

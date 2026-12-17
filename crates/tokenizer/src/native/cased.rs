@@ -1,5 +1,5 @@
-//! The cased-letter template, the pre-tokenizer of the families whose letter
-//! runs are cut by case, matched by a scanner:
+//! The cased-letter template, the pre-tokenizer of the families whose letter runs are cut by
+//! case, matched by a scanner:
 //!
 //! ```text
 //! [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
@@ -7,60 +7,20 @@
 //! |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
 //! ```
 //!
-//! with whatever classes stand in those places, the clitic group in both
-//! letter alternatives or in neither (the Mistral tekken template has none
-//! and takes one digit at a time), whatever bound the digit rule has, and
-//! in front of the seven, or not, an alternative that is a run of one class
-//! (the Kimi template opens with its ideographs, `[\p{Han}]+`, and takes
-//! them out of both letter classes).
-//! Run as the backtracking program the template costs 750 instructions a
-//! piece (the optional lead-in and the two overlapping runs are entered and
-//! given back at most positions); decided alternative by alternative it
-//! costs a third of that, and the pieces are the same:
+//! with whatever classes stand in those places, the clitic group in both letter alternatives or
+//! in neither (the Mistral tekken template has none and takes one digit at a time), whatever
+//! bound the digit rule has, and in front of the seven, or not, an alternative that is a run of
+//! one class (the Kimi template opens with its ideographs, `[\p{Han}]+`, and takes them out of
+//! both letter classes). As the backtracking program the template costs 750 instructions a piece
+//! (the optional lead-in and the two overlapping runs are entered and given back at most
+//! positions); decided alternative by alternative it costs a third of that, with the same pieces.
 //!
-//! 1. the letter alternative whose lower run is required: the lead-in is
-//!    kept when the body after it matches, else the body is tried at the
-//!    lead-in itself (a combining mark is a lead-in and a letter-run
-//!    character at once); the body is the greedy upper run and a lower run
-//!    of at least one character after it, and when no lower character
-//!    follows the upper run, that run gives back to its last character that
-//!    is also of the lower class (the two classes share Lm, Lo and M), where
-//!    the lower run then is that character alone; the clitic is taken when
-//!    its letters follow;
-//! 2. the letter alternative whose upper run is required: the same lead-in
-//!    rule; the upper run, the lower run after it, the clitic; nothing after
-//!    the upper run can fail, so it never gives back;
-//! 3. up to the bound of digits;
-//! 4. a punctuation run, with the space when punctuation follows it, and
-//!    the run of the break class after it;
-//! 5. whitespace ending in line breaks: the whitespace run up to and
-//!    including the last line break it holds, when it holds one;
-//! 6. whitespace before a non-space: the run short of its last character,
-//!    or whole at the end of the text, when it has a character to give;
-//! 7. the whitespace run.
-//!
-//! Each is what the engine's backtracking arrives at: a greedy optional
-//! lead-in is kept only when the rest matches after it, a greedy run before a
-//! required class gives back characters until the class follows, and the
-//! first alternative to reach the end of the pattern wins.
-//!
-//! The opening run, in a template that has one, is the first alternative: a
-//! piece that starts at a character of its class is that run, whatever else
-//! the character is (a Han radical is punctuation and a Han numeral a digit
-//! inside a piece that began before it, and a run of their own where one
-//! begins). Such a template is the scanner's when no character of the run's
-//! class is one a letter body can begin with (the upper and the lower class
-//! of the first letter alternative, the upper class of the second). A
-//! character of the run then reaches a letter alternative as its lead-in
-//! alone, a role it never plays, since the run is tried first: the role
-//! table holds no lead-in bit for it, and the scanner reads the run in the
-//! digit test, one mask for both. The letter, punctuation and whitespace
-//! pieces of a template with no opening run take the tests they took, and a
-//! digit piece one more. A template whose run shares a character with those
-//! letter classes keeps the program. The classes are
-//! the parser's ([`Roles`] reads them), so the scanner and the program cannot
-//! read a category differently, and the program stays as the matcher the
-//! tests hold the scanner against.
+//! `match_at` tries the alternatives in the pattern's order, each as the engine's backtracking
+//! settles it: a greedy optional lead-in is kept only when the rest matches after it, a greedy
+//! run before a required class gives back characters until the class follows, and the first
+//! alternative to reach the end of the pattern wins. The classes are the parser's ([`Roles`]
+//! reads them), so the scanner and the program cannot read a category differently, and the
+//! program stays as the matcher the tests hold the scanner against.
 
 use super::{
     block,
@@ -139,13 +99,11 @@ impl Role {
     }
 }
 
-/// The scanner; see the module documentation.
 #[derive(Debug, Clone)]
 pub(super) struct Scanner {
     roles: Roles,
-    /// The clitic alternatives of the first and the second letter
-    /// alternative, each the classes of its characters in order; empty for a
-    /// template without the group.
+    /// The clitic alternatives of the first and the second letter alternative, each the classes
+    /// of its characters in order; empty for a template without the group.
     clitics1: Vec<Vec<usize>>,
     clitics2: Vec<Vec<usize>>,
     /// Per ASCII code point, whether a clitic alternative may begin with it.
@@ -210,8 +168,18 @@ fn clitic_group(node: &Node) -> Option<Vec<Vec<usize>>> {
 }
 
 impl Scanner {
-    /// The scanner of `root`, when it is the template; `None` for every
-    /// other shape.
+    /// The scanner of `root`, when it is the template; `None` for every other shape.
+    ///
+    /// A template may open with a run of one class (Kimi's `[\p{Han}]+`), the first alternative:
+    /// a piece that starts at a character of its class is that run, whatever else the character
+    /// is (a Han radical is punctuation and a Han numeral a digit inside a piece that began
+    /// before it, and a run of their own where one begins). Such a template is the scanner's
+    /// when no character of the run's class is one a letter body can begin with (the upper and
+    /// the lower class of the first letter alternative, the upper class of the second). A
+    /// character of the run then reaches a letter alternative as its lead-in alone, a role it
+    /// never plays, since the run is tried first: the role table holds no lead-in bit for it,
+    /// and the scanner reads the run in the digit test, one mask for both. A template whose run
+    /// shares a character with those letter classes keeps the program.
     pub(super) fn recognize(root: &Node, classes: &[Class]) -> Option<Self> {
         let Node::Alt { alternatives, .. } = root else {
             return None;
@@ -279,8 +247,8 @@ impl Scanner {
             .collect::<Option<Vec<&Class>>>()?;
         let mut roles = Roles::build(&role_classes);
         if run.is_some() {
-            // See the module documentation: no character of the run may
-            // begin a letter body, and none is a lead-in.
+            // See the documentation above: no character of the run may begin a letter body,
+            // and none is a lead-in.
             let bodies = Role::Upper1.bit() | Role::Lower1.bit() | Role::Upper2.bit();
             if roles.some_char_holds_both(Role::Run.bit(), bodies) {
                 return None;
@@ -330,12 +298,11 @@ impl Scanner {
         )
     }
 
-    /// Whether [`block`]'s pass cuts ASCII text as this scanner does. The
-    /// pass computes the starts from the plain ASCII sets, so every role
-    /// must hold exactly its set of them (the opening run none); the two
-    /// letter alternatives must carry one clitic group, whose clitics begin
-    /// with the apostrophe alone and go on in letters; and the digit rule's
-    /// bound must fit a block's shifts.
+    /// Whether [`block`]'s pass cuts ASCII text as this scanner does. The pass computes the
+    /// starts from the plain ASCII sets, so every role must hold exactly its set of them (the
+    /// opening run none); the two letter alternatives must carry one clitic group, whose
+    /// clitics begin with the apostrophe alone and go on in letters; and the digit rule's bound
+    /// must fit a block's shifts.
     fn reads_ascii_as_blocks(&self, classes: &[Class]) -> bool {
         let ascii = |test: &dyn Fn(u8) -> bool| {
             (0..128u8)
@@ -442,7 +409,6 @@ impl Scanner {
         );
     }
 
-    /// The most digits the digit alternative takes at once.
     #[cfg(test)]
     pub(super) fn digit_cap(&self) -> u32 {
         self.digit_cap
@@ -454,7 +420,6 @@ impl Scanner {
         &self.roles
     }
 
-    /// The number of clitic alternatives of a letter alternative.
     #[cfg(test)]
     pub(super) fn clitics(&self) -> usize {
         self.clitics1.len()
@@ -487,9 +452,11 @@ impl Scanner {
         }
     }
 
-    /// The body of the first letter alternative at `q`: the upper run, the
-    /// lower run that must follow it (the upper run giving back to its last
-    /// character of the lower class when none follows), then the clitic.
+    /// The body of the first letter alternative at `q`: the greedy upper run, then a lower run
+    /// of at least one character; when no lower character follows the upper run, that run gives
+    /// back to its last character that is also of the lower class (the two classes share Lm, Lo
+    /// and M), and the lower run is that character alone. Then the clitic, when its letters
+    /// follow.
     #[inline(always)]
     fn lower_body<const WORDS: bool>(
         &self,
@@ -512,8 +479,9 @@ impl Scanner {
         last_lower_end.map(|end| self.clitic_end(classes, text, end, clitics))
     }
 
-    /// The body of the second letter alternative at `q`: the upper run of at
-    /// least one character, the lower run after it, then the clitic.
+    /// The body of the second letter alternative at `q`: the upper run of at least one
+    /// character, the lower run after it, then the clitic. Nothing after the upper run can
+    /// fail, so it never gives back.
     #[inline(always)]
     fn upper_body<const WORDS: bool>(
         &self,
@@ -537,11 +505,10 @@ impl Scanner {
         Some(self.clitic_end(classes, text, end, clitics))
     }
 
-    /// The end of the piece that starts at `pos`, if one does: the first of
-    /// the template's alternatives that matches there, as the engine picks
-    /// it.
-    /// Compiled into its callers' loops: out of line it was a call per
-    /// piece, and every value the loop keeps across a call is a spill.
+    /// The end of the piece that starts at `pos`, if one does: the first of the template's
+    /// alternatives that matches there, as the engine picks it.
+    /// Compiled into its callers' loops: out of line it was a call per piece, and every value
+    /// the loop keeps across a call is a spill.
     #[inline(always)]
     pub(super) fn match_at<const WORDS: bool>(
         &self,
@@ -551,7 +518,9 @@ impl Scanner {
     ) -> Option<usize> {
         let (c, len) = self.roles.at(text, pos)?;
         let after = pos + len;
-        // 1. The first letter alternative: with the lead-in, then without it.
+        // 1. The first letter alternative: with the lead-in when the body matches after it, else
+        //    at the character itself (a combining mark is a lead-in and a letter-run character
+        //    at once).
         if c & Role::Lead1.bit() != 0 {
             if let Some(end) = self.lower_body::<WORDS>(
                 classes,
@@ -599,11 +568,10 @@ impl Scanner {
                 &self.clitics2,
             );
         }
-        // 3. Up to the bound of digits; and, behind the same test, the
-        //    opening run of a template that has one: no letter alternative
-        //    takes a character of it (see the module documentation), so the
-        //    first alternative is read here and the pieces of every other
-        //    kind pay no test for it.
+        // 3. Up to the bound of digits; and, behind the same test, the opening run of a template
+        //    that has one: no letter alternative takes a character of it (see `recognize`), so
+        //    the first alternative is read here and the pieces of every other kind pay no test
+        //    for it.
         if c & (Role::Digit.bit() | Role::Run.bit()) != 0 {
             if c & Role::Run.bit() != 0 {
                 return Some(self.roles.run_end(text, after, Role::Run.bit()));
