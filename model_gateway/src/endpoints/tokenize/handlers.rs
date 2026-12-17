@@ -254,6 +254,7 @@ pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerReque
         cache_config: None,
         fail_on_duplicate: true,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let job = Job::AddTokenizer {

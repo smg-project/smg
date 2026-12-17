@@ -109,6 +109,12 @@ async fn load_tokenizer_of_import(
         return;
     };
     let spec = &worker.metadata().spec;
+    let card_tokenizer_path = spec
+        .models
+        .find(model_id)
+        .or_else(|| spec.models.primary())
+        .and_then(|card| card.tokenizer_path.as_deref())
+        .filter(|path| !path.is_empty());
     // The card's template is a path on the owner's node: it is the model's own
     // where the file stands here too; where not, this node's template is first.
     let card = spec
@@ -119,5 +125,13 @@ async fn load_tokenizer_of_import(
         Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
         card => context.router_config.chat_template.clone().or(card),
     };
-    submit_tokenizer_job(context, job_queue, model_id, &spec.labels, chat_template).await;
+    submit_tokenizer_job(
+        context,
+        job_queue,
+        model_id,
+        card_tokenizer_path,
+        &spec.labels,
+        chat_template,
+    )
+    .await;
 }

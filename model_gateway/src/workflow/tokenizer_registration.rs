@@ -64,6 +64,11 @@ pub struct TokenizerConfigRequest {
     /// Startup and operator requests leave it false.
     #[serde(skip)]
     pub for_worker: bool,
+    /// True when `source` came from a worker's model ID rather than an explicit path or flag.
+    /// Inferred IDs skip the built-in OpenAI name heuristic when trying local/Hub checkpoints
+    /// before falling back to gRPC `GetTokenizer`.
+    #[serde(skip)]
+    pub inferred_from_model_id: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,8 +81,9 @@ pub struct TokenizerRemovalRequest {
 /// `tokenizer_load_failed` without `Retry-After`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenizerLoadFailure {
-    /// Neither the worker labels (`tokenizer_path`, `model_path`, `model_id`) nor the router
-    /// flags (`--tokenizer-path`, `--model-path`) supply a nonempty source.
+    /// Neither the model card (`tokenizer_path`), the worker labels (`tokenizer_path`,
+    /// `model_path`, `model_id`), the router flags (`--tokenizer-path`, `--model-path`), nor a
+    /// known `model_id` supply a nonempty source.
     NoSource,
     /// The registration workflow failed; its error, for the log.
     Failed(String),
@@ -91,7 +97,7 @@ impl TokenizerLoadFailure {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::NoSource => {
-                "no tokenizer source in the worker's labels (tokenizer_path, model_path, model_id) or the router configuration"
+                "no tokenizer source in the model card (tokenizer_path), the worker's labels (tokenizer_path, model_path, model_id), the worker's model id, or the router configuration"
             }
             Self::Failed(_) => "the load failed; see the gateway log",
             Self::Removed => "the tokenizer was removed; register one again",
@@ -255,6 +261,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let chat_template = config.chat_template_path.clone();
         let cache_config = config.cache_config.clone();
         let for_worker = config.for_worker;
+        let inferred_from_model_id = config.inferred_from_model_id;
 
         let result = app_context
             .tokenizer_registry
@@ -273,6 +280,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         &source,
                         chat_template.as_deref(),
                         cache_cfg,
+                        inferred_from_model_id,
                     )
                     .await?;
                     // Record ownership under the per-name lock before publication so readers
@@ -317,7 +325,8 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
 
 /// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
 /// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
-/// an untrusted registration source.
+/// an untrusted registration source. Sources inferred from a worker's model ID skip the
+/// built-in OpenAI name heuristic so gRPC workers still supply their own bundle.
 async fn load_tokenizer(
     app_context: &AppContext,
     tokenizer_id: &str,
@@ -325,6 +334,7 @@ async fn load_tokenizer(
     source: &str,
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
+    inferred_from_model_id: bool,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
@@ -335,7 +345,14 @@ async fn load_tokenizer(
             .or(config.model_path.as_deref())
             == Some(source)
     });
-    let base_tokenizer = match load_from_source(source, chat_template, trust_remote_code).await {
+    let base_tokenizer = match load_from_source_inner(
+        source,
+        chat_template,
+        trust_remote_code,
+        !inferred_from_model_id,
+    )
+    .await
+    {
         Ok(tok) => tok,
         Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
             return Err(error.to_string())
@@ -361,10 +378,20 @@ async fn load_tokenizer(
 
 /// [`tokenizer_shares`] rereads files to check for reuse, avoiding a second parse on a hit.
 /// With remote code disabled (`None`), the factory skips Python renderer discovery.
+#[cfg(test)]
 async fn load_from_source(
     source: &str,
     chat_template: Option<&str>,
     trust_remote_code: Option<bool>,
+) -> anyhow::Result<Arc<dyn Tokenizer>> {
+    load_from_source_inner(source, chat_template, trust_remote_code, true).await
+}
+
+async fn load_from_source_inner(
+    source: &str,
+    chat_template: Option<&str>,
+    trust_remote_code: Option<bool>,
+    allow_openai_name_heuristic: bool,
 ) -> anyhow::Result<Arc<dyn Tokenizer>> {
     let read = {
         let (source, chat_template) = (source.to_owned(), chat_template.map(str::to_owned));
@@ -372,6 +399,14 @@ async fn load_from_source(
     };
     tokenizer_shares::shares(trust_remote_code)
         .load(read, || async move {
+            if !allow_openai_name_heuristic {
+                return factory::create_checkpoint_tokenizer(
+                    source,
+                    chat_template,
+                    trust_remote_code,
+                )
+                .await;
+            }
             match trust_remote_code {
                 Some(trust) => {
                     factory::create_registered_tokenizer(source, chat_template, trust).await

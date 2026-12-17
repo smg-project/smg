@@ -519,6 +519,7 @@ pub async fn create_tokenizer_async_with_chat_template(
         chat_template_path,
         None,
         Readings::Released,
+        true,
     )
     .await
 }
@@ -535,6 +536,30 @@ pub async fn create_registered_tokenizer(
         chat_template_path,
         Some(trust_remote_code),
         Readings::Current,
+        true,
+    )
+    .await
+}
+
+/// Load a local path or Hugging Face Hub checkpoint without the built-in
+/// OpenAI name heuristic. `trust_remote_code` selects `Readings::Current`
+/// (`Some`) or `Readings::Released` (`None`).
+pub async fn create_checkpoint_tokenizer(
+    model_name_or_path: &str,
+    chat_template_path: Option<&str>,
+    trust_remote_code: Option<bool>,
+) -> Result<Arc<dyn traits::Tokenizer>> {
+    let readings = if trust_remote_code.is_some() {
+        Readings::Current
+    } else {
+        Readings::Released
+    };
+    load_tokenizer(
+        model_name_or_path,
+        chat_template_path,
+        trust_remote_code,
+        readings,
+        false,
     )
     .await
 }
@@ -544,6 +569,7 @@ async fn load_tokenizer(
     chat_template_path: Option<&str>,
     registration_trust_remote_code: Option<bool>,
     readings: Readings,
+    allow_openai_name_heuristic: bool,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
     // Parse off the runtime. Await the download here so it stops when this future is dropped.
     let path = Path::new(model_name_or_path);
@@ -570,7 +596,7 @@ async fn load_tokenizer(
     }
 
     // Check if it's a GPT model name that should use Tiktoken
-    if is_likely_openai_model(model_name_or_path) {
+    if allow_openai_name_heuristic && is_likely_openai_model(model_name_or_path) {
         // Try tiktoken first, but fall back to HuggingFace if it fails
         let name = model_name_or_path.to_owned();
         match off_the_runtime(move || TiktokenTokenizer::from_model_name(&name)).await {

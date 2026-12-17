@@ -139,6 +139,7 @@ fn test_tokenizer_config_request_serialization() {
         cache_config: None,
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -174,6 +175,7 @@ fn test_tokenizer_config_request_fail_on_duplicate_true() {
         cache_config: None,
         fail_on_duplicate: true,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -197,6 +199,7 @@ fn test_tokenizer_config_request_with_cache() {
         }),
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -406,6 +409,7 @@ async fn load(app_context: &Arc<AppContext>, id: &str, name: &str, source: &str,
         cache_config: None,
         fail_on_duplicate: false,
         for_worker,
+        inferred_from_model_id: false,
     };
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),
@@ -505,7 +509,220 @@ fn request(name: &str, source: &std::path::Path) -> TokenizerConfigRequest {
         cache_config: None,
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
     }
+}
+
+/// An inferred worker model ID that looks like an OpenAI model (`org/gpt-4o`) must not silently
+/// succeed via the built-in tiktoken name heuristic when no worker bundle or checkpoint exists.
+#[tokio::test]
+async fn inferred_openai_named_model_without_worker_bundle_does_not_load_builtin_tiktoken() {
+    let home = tempfile::tempdir().unwrap();
+    let refused = smg_worker::test_support::RefusedAddress::reserve();
+    let endpoint = format!("http://{}", refused.addr());
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let app_context = app_context(WorkerRegistry::new());
+    let mut req = request("org/gpt-4o", std::path::Path::new("org/gpt-4o"));
+    req.for_worker = true;
+    req.inferred_from_model_id = true;
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(req, Arc::clone(&app_context)),
+    );
+    let result = LoadTokenizerStep.execute(&mut context).await;
+    assert!(
+        result.is_err(),
+        "inferred OpenAI-style model id must fail when neither worker bundle nor Hub checkpoint is available"
+    );
+    assert!(!app_context.tokenizer_registry.contains("org/gpt-4o"));
+}
+
+/// An inferred worker model ID that looks like an OpenAI model (`org/gpt-4o`) skips the built-in
+/// tiktoken name heuristic and falls back to the gRPC worker's `GetTokenizer` bundle.
+#[tokio::test]
+async fn inferred_openai_named_model_fetches_worker_bundle_instead_of_builtin_tiktoken() {
+    use std::pin::Pin;
+
+    use futures::Stream;
+    use openai_protocol::worker::RuntimeType;
+    use smg_grpc_client::{
+        common_proto as common,
+        tokenspeed_proto::{
+            self as ts,
+            token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
+        },
+    };
+    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{transport::Server, Request, Response, Status};
+
+    type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+    struct MockTokenizerEngine {
+        bundle: StreamBundle,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for MockTokenizerEngine {
+        type GenerateStream = BoxStream<ts::GenerateResponse>;
+        type SubscribeKvEventsStream = BoxStream<common::KvEventBatch>;
+        type GetTokenizerStream = BoxStream<common::GetTokenizerChunk>;
+
+        async fn generate(
+            &self,
+            _: Request<ts::GenerateRequest>,
+        ) -> Result<Response<Self::GenerateStream>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn health_check(
+            &self,
+            _: Request<ts::HealthCheckRequest>,
+        ) -> Result<Response<ts::HealthCheckResponse>, Status> {
+            Ok(Response::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: "ok".to_string(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: Request<ts::AbortRequest>,
+        ) -> Result<Response<ts::AbortResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: Request<ts::GetModelInfoRequest>,
+        ) -> Result<Response<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: Request<ts::GetServerInfoRequest>,
+        ) -> Result<Response<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: Request<common::FlushCacheRequest>,
+        ) -> Result<Response<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: Request<ts::GetLoadsRequest>,
+        ) -> Result<Response<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: Request<common::SubscribeKvEventsRequest>,
+        ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: Request<common::StartProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: Request<common::StopProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: Request<common::GetTokenizerRequest>,
+        ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+            let chunk = common::GetTokenizerChunk {
+                data: self.bundle.compressed_data.clone(),
+                sha256: self.bundle.sha256.clone(),
+            };
+            Ok(Response::new(Box::pin(futures::stream::iter([Ok(chunk)]))))
+        }
+    }
+
+    const MODEL: &str = "org/gpt-4o";
+    let home = tempfile::tempdir().unwrap();
+    let refused = smg_worker::test_support::RefusedAddress::reserve();
+    let endpoint = format!("http://{}", refused.addr());
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let dir = test_support::tokenizer_dir();
+    let bundle = bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({"chat_template": "from-worker-bundle"}).to_string(),
+        ),
+    ]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let engine = MockTokenizerEngine { bundle };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test stops and awaits the mock gRPC server"
+    )]
+    let handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(TokenSpeedSchedulerServer::new(engine))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+
+    let workers = WorkerRegistry::new();
+    let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    workers.register(Arc::new(worker)).unwrap();
+
+    let app_context = app_context(workers);
+    let mut req = request(MODEL, std::path::Path::new(MODEL));
+    req.for_worker = true;
+    req.inferred_from_model_id = true;
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(req, Arc::clone(&app_context)),
+    );
+    let result = LoadTokenizerStep.execute(&mut context).await;
+
+    let _ = stop.send(());
+    let _ = handle.await;
+
+    assert_eq!(result.expect("load step succeeds"), StepResult::Success);
+    let tok = app_context
+        .tokenizer_registry
+        .get(MODEL)
+        .expect("tokenizer");
+    let messages = [serde_json::json!({"role": "user", "content": "hello"})];
+    let rendered = tok
+        .apply_chat_template(&messages, Default::default())
+        .expect("worker bundle supplies its chat template instead of built-in tiktoken");
+    assert_eq!(rendered, "from-worker-bundle");
 }
 
 /// The registration step run for `request`; the entry it left.
