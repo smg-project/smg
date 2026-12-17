@@ -150,6 +150,8 @@ impl From<&tokenspeed_proto::SchedulerLoad> for common::EngineLoad {
         Self {
             values: load.values.clone(),
             prefill_throughput: load.prefill_throughput,
+            estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+            estimated_prefill_token_rate: load.estimated_prefill_token_rate,
             active_token_usage: load.active_token_usage,
             num_resident_tokens: load
                 .num_resident_tokens
@@ -524,6 +526,8 @@ mod tests {
             }),
             num_resident_tokens: Some(70_000),
             values: Vec::new(),
+            estimated_running_prefill_tokens: None,
+            estimated_prefill_token_rate: None,
         };
         let polled = SchedulerLoadSnapshot::from(rank.clone());
         let record = common::EngineLoad::from(&rank);
