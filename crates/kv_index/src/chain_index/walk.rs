@@ -73,8 +73,9 @@ impl ChainIndex {
             cap,
             below,
             kept,
-            cut: Group::NONE,
-            coming: Group::NONE,
+            groups: [Group::NONE, Group::NONE],
+            cut: 0,
+            coming: 1,
             seen: 0,
         };
         let walked = self.walk_from(entry, content_hashes, hash_of, false, &mut deepest);
@@ -87,12 +88,11 @@ impl ChainIndex {
     /// the lookup's first step, and what lets a sharded lookup pass over a shard that cannot
     /// hold the request at all.
     pub(crate) fn head_entry(&self, first: u64) -> Option<(u32, u32)> {
-        let root = self.slab.run(ROOT);
+        let (root_id, key) = self.root_for_key(first);
+        let root = self.slab.run(root_id);
         loop {
             let (window, version) = root.snapshot();
-            let found = self
-                .arena
-                .table_find(window.children, self.child_key(0, first));
+            let found = self.arena.table_find(window.children, key);
             if root.confirm(version) {
                 return found;
             }
@@ -307,10 +307,13 @@ fn emit(alive: &[u64], score: u32, holders: &mut impl Holders) {
 }
 
 /// The workers of one score as their coverage words; `count` of zero is no group.
-#[derive(Clone, Copy)]
+/// `mask` marks which entries of `words`/`ones` are non-zero (one bit per word,
+/// `MAX_WORDS == 16`), so active slots are visited and cleared without scanning
+/// or copying the full 152-byte arrays.
 struct Group {
     score: u32,
     count: u32,
+    mask: u16,
     /// The workers of each word, counted as the word came.
     ones: [u8; MAX_WORDS],
     words: [u64; MAX_WORDS],
@@ -320,50 +323,123 @@ impl Group {
     const NONE: Self = Self {
         score: 0,
         count: 0,
+        mask: 0,
         ones: [0; MAX_WORDS],
         words: [0; MAX_WORDS],
     };
 
-    /// Take the `nth` worker out, counted from the lowest id; `None` past the last.
-    fn take(&mut self, mut nth: u32) -> Option<u32> {
-        for (index, ones) in self.ones.iter_mut().enumerate() {
-            let here = u32::from(*ones);
-            if nth >= here {
-                nth -= here;
-                continue;
-            }
-            let bit = select(self.words[index], nth);
-            self.words[index] &= !(1u64 << bit);
-            *ones -= 1;
-            self.count -= 1;
-            return Some((index * 64) as u32 + bit);
+    #[inline]
+    fn clear(&mut self) {
+        self.count = 0;
+        self.mask = 0;
+        self.ones = [0; MAX_WORDS];
+    }
+
+    #[inline]
+    fn take_from(&mut self, index: usize, nth: u32) -> u32 {
+        let word = self.words[index];
+        let bit = select(word, nth);
+        let next = word & !(1u64 << bit);
+        self.words[index] = next;
+        self.ones[index] -= 1;
+        if next == 0 {
+            self.mask &= !(1u16 << index);
         }
-        None
+        self.count -= 1;
+        (index * 64) as u32 + bit
+    }
+}
+
+/// Branchless prefix tree over `Group::ones` (`MAX_WORDS == 16`) for multi-word random draws.
+/// Avoids unpredictable linear scans across up to 16 coverage words on every draw.
+struct WordTree {
+    /// Left-half sum of `0..8`.
+    half: u16,
+    /// Left-quarter sums: `0..4`, `8..12`.
+    quarter: [u16; 2],
+    /// Left-pair sums: `0..2`, `4..6`, `8..10`, `12..14`.
+    pair: [u16; 4],
+}
+
+impl WordTree {
+    #[inline]
+    fn new(ones: &[u8; MAX_WORDS]) -> Self {
+        let p = |i: usize| u16::from(ones[i]) + u16::from(ones[i + 1]);
+        let pair = [p(0), p(4), p(8), p(12)];
+        let q0 = pair[0] + p(2);
+        let q1 = pair[2] + p(10);
+        let half = q0 + pair[1] + p(6);
+        Self {
+            half,
+            quarter: [q0, q1],
+            pair,
+        }
+    }
+
+    /// Locate the word holding the `nth` set bit (branchlessly), decrement its ancestor sums,
+    /// and return `(word_index, offset_within_word)`.
+    #[inline]
+    fn pick(&mut self, ones: &[u8; MAX_WORDS], mut nth: u32) -> (usize, u32) {
+        let h = u32::from(self.half);
+        let bh = u32::from(nth >= h);
+        nth -= h & 0u32.wrapping_sub(bh);
+        let mut idx = (bh as usize) << 3;
+        self.half -= (1 - bh) as u16;
+
+        let qi = idx >> 3;
+        let q = u32::from(self.quarter[qi]);
+        let bq = u32::from(nth >= q);
+        nth -= q & 0u32.wrapping_sub(bq);
+        idx |= (bq as usize) << 2;
+        self.quarter[qi] -= (1 - bq) as u16;
+
+        let pi = idx >> 2;
+        let p = u32::from(self.pair[pi]);
+        let bp = u32::from(nth >= p);
+        nth -= p & 0u32.wrapping_sub(bp);
+        idx |= (bp as usize) << 1;
+        self.pair[pi] -= (1 - bp) as u16;
+
+        let s = u32::from(ones[idx]);
+        let bs = u32::from(nth >= s);
+        nth -= s & 0u32.wrapping_sub(bs);
+        idx |= bs as usize;
+
+        (idx, nth)
     }
 }
 
 /// The place of the `nth` set bit of `word`, counted from the lowest; `nth` is under the word's
-/// count of them. By byte: the running counts of the bytes in one multiply, then the byte.
-fn select(word: u64, nth: u32) -> u32 {
+/// count of them. Branchless SWAR prefix sums + 6-step arithmetic binary descent.
+#[inline]
+pub(super) fn select(word: u64, mut nth: u32) -> u32 {
     let pairs = word - ((word >> 1) & 0x5555_5555_5555_5555);
     let fours = (pairs & 0x3333_3333_3333_3333) + ((pairs >> 2) & 0x3333_3333_3333_3333);
     let bytes = (fours + (fours >> 4)) & 0x0f0f_0f0f_0f0f_0f0f;
     // Byte `i` of the product holds the bits set in bytes `0..=i`.
     let running = bytes.wrapping_mul(0x0101_0101_0101_0101);
-    let (mut shift, mut before) = (0u32, 0u32);
-    while shift < 56 {
-        let through = ((running >> shift) & 0xff) as u32;
-        if through > nth {
-            break;
-        }
-        before = through;
-        shift += 8;
-    }
-    let mut left = (word >> shift) & 0xff;
-    for _ in before..nth {
-        left &= left - 1;
-    }
-    shift + left.trailing_zeros()
+
+    let s32 = ((running >> 24) & 0xff) as u32;
+    let mut shift = u32::from(nth >= s32) << 5;
+    let s16 = ((running >> (shift + 8)) & 0xff) as u32;
+    shift += u32::from(nth >= s16) << 4;
+    let s8 = ((running >> shift) & 0xff) as u32;
+    shift += u32::from(nth >= s8) << 3;
+    let prev_mask = 0u32.wrapping_sub(u32::from(shift != 0));
+    nth -= ((running >> shift.saturating_sub(8)) & 0xff) as u32 & prev_mask;
+
+    let mut pos = shift;
+    let lo4 = ((fours >> pos) & 0x0f) as u32;
+    let b4 = u32::from(nth >= lo4);
+    nth -= lo4 & 0u32.wrapping_sub(b4);
+    pos += b4 << 2;
+
+    let lo2 = ((pairs >> pos) & 0x03) as u32;
+    let b2 = u32::from(nth >= lo2);
+    nth -= lo2 & 0u32.wrapping_sub(b2);
+    pos += b2 << 1;
+
+    pos + u32::from(nth >= (((word >> pos) & 1) as u32))
 }
 
 /// The deepest holders of one lookup under a cap ([`ChainIndex::deepest_into`]).
@@ -380,11 +456,13 @@ struct Deepest<'a, B> {
     below: B,
     /// The workers kept one by one, each with its score: every one deeper than `cut`.
     kept: &'a mut Vec<(u32, u32)>,
-    /// The score the cap cuts, while fewer than `cap` deeper workers are kept.
-    cut: Group,
-    /// The words of one score as the walk hands them, until another score or a single worker
-    /// ends them.
-    coming: Group,
+    /// Backing storage for the `cut` and `coming` groups; promoted by index swap instead of
+    /// copying the 152-byte arrays.
+    groups: [Group; 2],
+    /// Index in `groups` of the score the cap cuts, while fewer than `cap` deeper workers are kept.
+    cut: u8,
+    /// Index in `groups` of the score currently arriving as coverage words.
+    coming: u8,
     /// Once `kept` is full: how many workers of its least score the walk handed. The kept ones
     /// of that score are a uniform draw of them.
     seen: u32,
@@ -412,7 +490,7 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
             self.kept.push((worker, score));
             if self.kept.len() == self.cap {
                 // Full of workers deeper than the score the cap cut: that score is past it.
-                self.cut.count = 0;
+                self.groups[self.cut as usize].clear();
                 self.seen = self.floor().1;
             }
             return;
@@ -451,42 +529,92 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
     /// The score that was coming is whole. Where the cap cuts it, it is kept as its words and
     /// what is shallower is dropped; where it fits, its workers are kept one by one.
     fn settle(&mut self) {
-        if self.coming.count == 0 {
+        let coming = self.coming as usize;
+        let coming_count = self.groups[coming].count;
+        if coming_count == 0 {
             return;
         }
-        let mut group = std::mem::replace(&mut self.coming, Group::NONE);
+        let score = self.groups[coming].score;
         debug_assert!(
-            self.cut.count == 0 || self.cut.score < group.score,
+            self.groups[self.cut as usize].count == 0
+                || self.groups[self.cut as usize].score < score,
             "the scores of whole words come ascending"
         );
         let (mut above, mut level) = (0usize, false);
         for kept in self.kept.iter() {
-            above += usize::from(kept.1 > group.score);
-            level |= kept.1 == group.score;
+            above += usize::from(kept.1 > score);
+            level |= kept.1 == score;
         }
         if above >= self.cap {
+            self.groups[coming].clear();
             return;
         }
-        if !level && above + group.count as usize >= self.cap {
-            self.kept.retain(|kept| kept.1 > group.score);
-            self.cut = group;
+        if !level && above + coming_count as usize >= self.cap {
+            self.kept.retain(|kept| kept.1 > score);
+            std::mem::swap(&mut self.cut, &mut self.coming);
+            self.groups[self.coming as usize].clear();
             return;
         }
-        while let Some(worker) = group.take(0) {
-            self.push(worker, group.score);
+        let mut active = self.groups[coming].mask;
+        self.groups[coming].clear();
+        while active != 0 {
+            let index = active.trailing_zeros() as usize;
+            let mut word = self.groups[coming].words[index];
+            while word != 0 {
+                let bit = word.trailing_zeros();
+                word &= word - 1;
+                self.push((index * 64) as u32 + bit, score);
+            }
+            active &= active - 1;
         }
     }
 
     /// The walk is over: the workers that fit of the score the cap cut, by position.
     fn finish(mut self) {
         self.settle();
-        let mut cut = self.cut;
+        let cut_idx = self.cut as usize;
+        let count = self.groups[cut_idx].count;
+        if count == 0 {
+            return;
+        }
+        let score = self.groups[cut_idx].score;
         let room = self.cap.saturating_sub(self.kept.len());
-        let whole = cut.count as usize <= room;
-        for _ in 0..room.min(cut.count as usize) {
-            let at = if whole { 0 } else { self.draw(cut.count) };
-            let Some(worker) = cut.take(at) else { break };
-            self.kept.push((worker, cut.score));
+        if count as usize <= room {
+            let mut active = self.groups[cut_idx].mask;
+            while active != 0 {
+                let index = active.trailing_zeros() as usize;
+                let mut word = self.groups[cut_idx].words[index];
+                while word != 0 {
+                    let bit = word.trailing_zeros();
+                    word &= word - 1;
+                    self.kept.push(((index * 64) as u32 + bit, score));
+                }
+                active &= active - 1;
+            }
+            return;
+        }
+        let mask = self.groups[cut_idx].mask;
+        if mask.count_ones() == 1 {
+            let index = mask.trailing_zeros() as usize;
+            let base = (index * 64) as u32;
+            let mut word = self.groups[cut_idx].words[index];
+            let mut remaining = count;
+            for _ in 0..room {
+                let at = self.draw(remaining);
+                let bit = select(word, at);
+                word &= !(1u64 << bit);
+                remaining -= 1;
+                self.kept.push((base + bit, score));
+            }
+            return;
+        }
+        let mut tree = WordTree::new(&self.groups[cut_idx].ones);
+        for _ in 0..room {
+            let remaining = self.groups[cut_idx].count;
+            let at = self.draw(remaining);
+            let (index, local) = tree.pick(&self.groups[cut_idx].ones, at);
+            let worker = self.groups[cut_idx].take_from(index, local);
+            self.kept.push((worker, score));
         }
     }
 }
@@ -498,16 +626,30 @@ impl<B: FnMut(u32) -> u32> Holders for Deepest<'_, B> {
         if word == 0 {
             return;
         }
-        if self.coming.count != 0 && self.coming.score != score {
+        let coming = &mut self.groups[self.coming as usize];
+        if coming.count != 0 && coming.score != score {
             self.settle();
         }
-        if let Some(slot) = self.coming.words.get_mut(index) {
-            let fresh = word & !*slot;
-            let ones = fresh.count_ones();
-            *slot |= fresh;
-            self.coming.ones[index] += ones as u8;
-            self.coming.score = score;
-            self.coming.count += ones;
+        let coming = &mut self.groups[self.coming as usize];
+        if index < MAX_WORDS {
+            let bit = 1u16 << index;
+            if coming.mask & bit == 0 {
+                let ones = word.count_ones();
+                coming.words[index] = word;
+                coming.ones[index] = ones as u8;
+                coming.mask |= bit;
+                coming.score = score;
+                coming.count += ones;
+            } else {
+                let slot = &mut coming.words[index];
+                let fresh = word & !*slot;
+                if fresh != 0 {
+                    let ones = fresh.count_ones();
+                    *slot |= fresh;
+                    coming.ones[index] += ones as u8;
+                    coming.count += ones;
+                }
+            }
         }
     }
 

@@ -881,7 +881,10 @@ pub(crate) fn load_changed(last: &common::EngineLoad, current: &common::EngineLo
         (None, None) => false,
         _ => true,
     };
-    prefill_changed || last.running_requests != current.running_requests
+    prefill_changed
+        || last.estimated_running_prefill_tokens != current.estimated_running_prefill_tokens
+        || last.estimated_prefill_token_rate != current.estimated_prefill_token_rate
+        || last.running_requests != current.running_requests
         || last.waiting_requests != current.waiting_requests
         || last.waiting_uncached_tokens != current.waiting_uncached_tokens
         || last.num_resident_tokens != current.num_resident_tokens
