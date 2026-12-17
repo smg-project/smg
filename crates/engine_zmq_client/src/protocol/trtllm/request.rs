@@ -144,9 +144,9 @@ pub struct TrtllmSamplingParams {
     pub prompt_logprobs: Option<i32>,
     pub exclude_input_from_output: bool,
     pub return_perf_metrics: bool,
-    /// `(kind, guide)`: `kind` is a `GuidedDecodingParams` field name (`json_object`,
-    /// `json_schema`, `regex`, `grammar`, `structural_tag`); `guide` is its text (empty for
-    /// `json_object`).
+    /// `(kind, guide)`: `kind` is a field name of the LLM API's `GuidedDecodingParams`
+    /// (`json_object`, `json_schema`, `regex`, `grammar`, `structural_tag`); `guide` is its text
+    /// (empty for `json_object`).
     pub guided_decoding: Option<(String, String)>,
 }
 

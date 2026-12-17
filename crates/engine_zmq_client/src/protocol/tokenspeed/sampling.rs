@@ -127,8 +127,8 @@ impl Default for SamplingParams {
 }
 
 impl SamplingParams {
-    /// Resolve the derived fields the engine's `__post_init__` would compute, and set
-    /// `is_normalized` so the engine skips re-derivation. Mirrors the Python: empty
+    /// Resolve the derived fields the engine's `__post_init__` / `normalize()` would compute, and
+    /// set `is_normalized` so the engine skips re-derivation. Mirrors the Python: empty
     /// `stop_token_ids` becomes `None`, a near-zero temperature becomes greedy, a greedy request
     /// pins its seed to 0, and `top_k = -1` becomes [`TOP_K_DISABLED`].
     pub fn normalize(&mut self) {

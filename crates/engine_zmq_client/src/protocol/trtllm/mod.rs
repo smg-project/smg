@@ -5,7 +5,7 @@
 //! - dials the handshake and declares the field order of the structs it decodes
 //!   (`positional_layouts`);
 //! - decodes `[type_byte, payload, images...]` requests: `ADD = 0x00` and `ABORT = 0x01` (the
-//!   payload a plain msgpack `list[str]` of request ids). `CONTROL = 0x02` is reserved: the
+//!   abort payload a plain msgpack `list[str]` of request ids). `CONTROL = 0x02` is reserved: the
 //!   engine's gRPC contract has no call that would send one;
 //! - answers with the slim records the SGLang plugin declares
 //!   ([`crate::protocol::sglang::output::BatchTokenIDSlimOutput`] and
