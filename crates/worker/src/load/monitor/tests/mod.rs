@@ -409,6 +409,15 @@ fn window_worker() -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
     (monitor, worker)
 }
 
+fn window_record(width: u32, limit: u32, age_ms: u32) -> common::EngineLoad {
+    common::EngineLoad {
+        dp_rank_count: Some(width),
+        max_running_requests: limit,
+        age_ms,
+        ..Default::default()
+    }
+}
+
 /// Two higher limits arrive out of order. The second is newer than the
 /// first replay but still predates the four slots rank zero reported.
 #[tokio::test]
@@ -416,13 +425,8 @@ async fn a_grpc_replay_cannot_raise_a_ranks_running_window() {
     let (monitor, worker) = window_worker();
     let start = Instant::now();
     let push = |rank, ms, age_ms, limit, running| {
-        let record = common::EngineLoad {
-            dp_rank_count: Some(2),
-            max_running_requests: limit,
-            running_requests: running,
-            age_ms,
-            ..Default::default()
-        };
+        let mut record = window_record(2, limit, age_ms);
+        record.running_requests = running;
         monitor.apply_pushed_load(&worker, rank, &record, start + Duration::from_millis(ms));
     };
 
@@ -480,12 +484,7 @@ async fn a_grpc_replay_keeps_a_redistributed_window_whole() {
     let start = Instant::now();
     for (ms, age_ms, limits) in [(0, 0, [16, 4]), (10, 0, [4, 16]), (20, 20, [16, 4])] {
         for (rank, limit) in (0..).zip(limits) {
-            let record = common::EngineLoad {
-                dp_rank_count: Some(2),
-                max_running_requests: limit,
-                age_ms,
-                ..Default::default()
-            };
+            let record = window_record(2, limit, age_ms);
             monitor.apply_pushed_load(&worker, rank, &record, start + Duration::from_millis(ms));
         }
         monitor.flush_pushed();
@@ -497,6 +496,12 @@ async fn a_grpc_replay_keeps_a_redistributed_window_whole() {
         (rows[0].max_running_requests, rows[1].max_running_requests),
         (4, 16)
     );
+
+    // Refreshing one rank must not bring back the rejected peer limit.
+    let at = start + Duration::from_millis(30);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 0), at);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(20));
 }
 
 /// A higher limit on a partial report cannot be copied into a narrower
@@ -506,18 +511,98 @@ async fn a_grpc_replay_keeps_its_lower_limit_and_its_own_width() {
     let (monitor, worker) = window_worker();
     let at = Instant::now();
     for (age_ms, width, limit) in [(0, 2, 16), (50, 1, 4)] {
-        let record = common::EngineLoad {
-            dp_rank_count: Some(width),
-            max_running_requests: limit,
-            age_ms,
-            ..Default::default()
-        };
+        let record = window_record(width, limit, age_ms);
         monitor.apply_pushed_load(&worker, 0, &record, at);
     }
     monitor.flush_pushed();
     assert_eq!(worker.max_running_requests(), Some(4));
     let snapshot = monitor.load_state.snapshot();
     assert_eq!(snapshot.get(worker.url()).unwrap().dp_rank_count, 1);
+
+    // An even older record cannot undo the published reduction.
+    let replay = window_record(1, 8, 80);
+    monitor.apply_pushed_load(&worker, 0, &replay, at);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(4));
+}
+
+#[tokio::test]
+async fn a_grpc_replay_stays_capped_when_a_peer_goes_quiet() {
+    let (monitor, worker) = window_worker();
+    let now = Instant::now();
+    let push = |rank, at, age_ms, limit| {
+        let record = window_record(2, limit, age_ms);
+        monitor.apply_pushed_load(&worker, rank, &record, at);
+    };
+    for rank in 0..2 {
+        push(rank, now - Duration::from_secs(1), 0, 4);
+    }
+    monitor.flush_pushed();
+    polled(
+        &monitor,
+        &worker,
+        WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: (0..2)
+                .map(|dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    max_running_requests: 4,
+                    max_total_num_tokens: 1000,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(worker.max_running_requests(), Some(8));
+    push(0, now, 0, 4);
+    push(0, now, 30, 16);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn a_grpc_replay_stays_capped_when_carried_by_a_poll() {
+    let (monitor, worker) = window_worker();
+    // The poll was requested before both pushes.
+    let at = Instant::now() + Duration::from_secs(1);
+    for (age_ms, limit) in [(0, 4), (80, 16)] {
+        let record = window_record(1, limit, age_ms);
+        monitor.apply_pushed_load(&worker, 0, &record, at);
+        monitor.flush_pushed();
+        assert_eq!(worker.max_running_requests(), Some(4));
+    }
+    polled(
+        &monitor,
+        &worker,
+        WorkerLoadResponse {
+            dp_rank_count: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(worker.max_running_requests(), Some(4));
+}
+
+#[tokio::test]
+async fn a_grpc_replay_stays_capped_in_a_partial_report() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    let push = |rank, width, age_ms, limit| {
+        let record = window_record(width, limit, age_ms);
+        monitor.apply_pushed_load(&worker, rank, &record, at);
+    };
+    push(0, 2, 0, 4);
+    push(1, 2, 0, 4);
+    monitor.flush_pushed();
+    push(0, 2, 80, 16);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(8));
+    push(1, 3, 0, 4);
+    monitor.flush_pushed();
+    let snapshot = monitor.load_state.snapshot();
+    let report = snapshot.get(worker.url()).unwrap();
+    assert_eq!(report.dp_rank_count, 3);
+    assert_eq!(report.loads[0].max_running_requests, 4);
 }
 
 /// A poll that replaces the pushed row ends that sequence. The next

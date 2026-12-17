@@ -787,31 +787,52 @@ impl PushedFile {
         }
     }
 
-    /// Compare whole windows. Taking the smaller limit on each rank can
-    /// undercount a redistribution of the same slots. Only replace limits
-    /// when the ordered set cannot raise the incoming total.
-    fn cap_replayed_window(&self, load: &mut WorkerLoadResponse) {
-        if !load.lists_every_rank() {
+    // A merged poll can omit, add or reorder ranks relative to the file.
+    fn pushed_limit_index(&self, row: &SchedulerLoadSnapshot) -> Option<usize> {
+        if row.is_placeholder || row.max_running_requests <= 0 {
+            return None;
+        }
+        self.report
+            .loads
+            .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
+            .ok()
+    }
+
+    /// Compare the pushed limits together. Taking a minimum per rank can
+    /// undercount a redistribution of the same slots. The rows a poll
+    /// supplied contribute equally to both sums, so leave them alone.
+    fn cap_replayed_window(&mut self, load: &mut WorkerLoadResponse) {
+        if *self.pusher.connection_mode() != ConnectionMode::Grpc {
             return;
         }
         let mut difference = 0_i64;
-        for (row, sample) in load.loads.iter().zip(&self.samples) {
-            let Some((_, limit)) = sample.pushed_limit else {
-                return;
-            };
-            if row.is_placeholder || row.max_running_requests <= 0 || row.verdict_excluded {
-                return;
+        for row in load.current_ranks() {
+            let sample = self
+                .pushed_limit_index(row)
+                .and_then(|i| self.samples[i].pushed_limit);
+            if let Some((_, limit)) = sample.filter(|&(_, limit)| limit > 0) {
+                difference += i64::from(row.max_running_requests) - i64::from(limit);
             }
-            difference += i64::from(row.max_running_requests) - i64::from(limit);
         }
-        for (row, sample) in load.loads.iter_mut().zip(&self.samples) {
-            // A newer unknown prevents a sum even if a peer replay
-            // would make the incoming total lower.
-            if let Some((_, limit)) = sample.pushed_limit {
-                if difference >= 0 || limit <= 0 {
-                    row.max_running_requests = limit;
-                }
+        for row in &mut load.loads {
+            let Some(i) = self.pushed_limit_index(row) else {
+                continue;
+            };
+            let Some((_, limit)) = &mut self.samples[i].pushed_limit else {
+                continue;
+            };
+            // An excluded rank doesn't participate in the visible sum.
+            if row.verdict_excluded {
+                row.max_running_requests = row.max_running_requests.min(*limit);
+            } else if difference >= 0 || *limit <= 0 {
+                row.max_running_requests = *limit;
+            } else {
+                // Keep a lower published window across flushes until a
+                // newer push arrives. Do not move the sample time back.
+                *limit = row.max_running_requests;
             }
+            // A peer's next update reuses this row without another push.
+            self.report.loads[i].max_running_requests = row.max_running_requests;
         }
     }
 
@@ -841,9 +862,7 @@ impl PushedFile {
                 .max(self.pushed_dp_ranks(load.loads.len())),
         )
         .unwrap_or(i32::MAX);
-        if *self.pusher.connection_mode() == ConnectionMode::Grpc {
-            self.cap_replayed_window(&mut load);
-        }
+        self.cap_replayed_window(&mut load);
         Some(LoadOutcome::report(Arc::new(load)))
     }
 
@@ -945,7 +964,7 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     verdict_excluded: bool,
-    /// Newest non-placeholder gRPC push and its limit, including unknown (zero).
+    /// Newest real gRPC push time and the accepted limit (zero is unknown).
     /// A poll replacing the row starts a new sequence.
     pushed_limit: Option<(Instant, i32)>,
     /// Latest positive `dp_rank_count` advertised by this rank's push on an
@@ -1834,6 +1853,7 @@ impl<G: Generation> WorkerMonitor<G> {
             for row in &mut load.loads {
                 row.sampled_at.get_or_insert(received);
             }
+            file.cap_replayed_window(load);
         }
         MergedPoll {
             pushed,
