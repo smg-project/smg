@@ -1291,7 +1291,7 @@ async fn http_worker_runtime_upsert_preserves_load_and_scrape_signals() -> Resul
         assert!(!switched.contains("kv_events=on"), "{switched}");
 
         let snap = rpc
-            .get_snapshot(with_principal(snap_req))
+            .get_snapshot(with_principal(snap_req.clone()))
             .await?
             .into_inner();
         let row = snap
@@ -1301,6 +1301,127 @@ async fn http_worker_runtime_upsert_preserves_load_and_scrape_signals() -> Resul
             .context("switched worker missing from snapshot")?;
         let signals = row.signals.as_ref().context("missing signals block")?;
         assert!(!signals.events, "{signals:?}");
+        assert!(signals.loads, "{signals:?}");
+        assert!(signals.scrape, "{signals:?}");
+        assert_eq!(signals.scrape_interval_ms, 2_500, "{signals:?}");
+
+        // Explicit --kv-events off/on updates only events and preserves load and scrape settings.
+        let kv_toggle_url = "http://127.0.0.1:30009";
+        rpc.register_worker(with_principal(register_with_signals(
+            kv_toggle_url,
+            WireMode::Grpc,
+            true,
+        )))
+        .await?;
+
+        let (_, events_off) = worker(
+            control,
+            &[
+                "register",
+                "--mode",
+                "upsert",
+                "--url",
+                kv_toggle_url,
+                "--wire",
+                "grpc",
+                "--runtime",
+                "sglang",
+                "--kv-events",
+                "off",
+                "--health-checks",
+                "off",
+            ],
+            0,
+        )
+        .await?;
+        assert!(!events_off.contains("kv_events=on"), "{events_off}");
+        let snap = rpc
+            .get_snapshot(with_principal(snap_req.clone()))
+            .await?
+            .into_inner();
+        let row = snap
+            .workers
+            .iter()
+            .find(|row| row.url == kv_toggle_url)
+            .context("toggled worker missing from snapshot")?;
+        let signals = row.signals.as_ref().context("missing signals block")?;
+        assert!(!signals.events, "{signals:?}");
+        assert!(signals.loads, "{signals:?}");
+        assert!(signals.scrape, "{signals:?}");
+        assert_eq!(signals.scrape_interval_ms, 2_500, "{signals:?}");
+
+        let (_, events_on) = worker(
+            control,
+            &[
+                "register",
+                "--mode",
+                "upsert",
+                "--url",
+                kv_toggle_url,
+                "--wire",
+                "grpc",
+                "--runtime",
+                "sglang",
+                "--kv-events",
+                "on",
+                "--health-checks",
+                "off",
+            ],
+            0,
+        )
+        .await?;
+        assert!(events_on.contains("kv_events=on"), "{events_on}");
+        let snap = rpc
+            .get_snapshot(with_principal(snap_req.clone()))
+            .await?
+            .into_inner();
+        let row = snap
+            .workers
+            .iter()
+            .find(|row| row.url == kv_toggle_url)
+            .context("re-enabled worker missing from snapshot")?;
+        let signals = row.signals.as_ref().context("missing signals block")?;
+        assert!(signals.events, "{signals:?}");
+        assert!(signals.loads, "{signals:?}");
+        assert!(signals.scrape, "{signals:?}");
+        assert_eq!(signals.scrape_interval_ms, 2_500, "{signals:?}");
+
+        // Direct RPC wire-only round trip (gRPC -> HTTP -> gRPC with signals omitted) preserves events.
+        let rpc_round_trip_url = "http://127.0.0.1:30010";
+        rpc.register_worker(with_principal(register_with_signals(
+            rpc_round_trip_url,
+            WireMode::Grpc,
+            true,
+        )))
+        .await?;
+        let wire_only = |wire: WireMode| {
+            let mut policy = HealthPolicy::default();
+            policy.disabled = true;
+            let mut spec = WorkerSpec::default();
+            spec.url = rpc_round_trip_url.to_owned();
+            spec.wire = wire as i32;
+            spec.health_policy = Some(policy);
+            let mut req = RegisterWorkerRequest::default();
+            req.spec = Some(spec);
+            req.mode = Mode::Upsert as i32;
+            req.wait_ready = true;
+            req
+        };
+        rpc.register_worker(with_principal(wire_only(WireMode::Http)))
+            .await?;
+        rpc.register_worker(with_principal(wire_only(WireMode::Grpc)))
+            .await?;
+        let snap = rpc
+            .get_snapshot(with_principal(snap_req))
+            .await?
+            .into_inner();
+        let row = snap
+            .workers
+            .iter()
+            .find(|row| row.url == rpc_round_trip_url)
+            .context("round-trip worker missing from snapshot")?;
+        let signals = row.signals.as_ref().context("missing signals block")?;
+        assert!(signals.events, "{signals:?}");
         assert!(signals.loads, "{signals:?}");
         assert!(signals.scrape, "{signals:?}");
         assert_eq!(signals.scrape_interval_ms, 2_500, "{signals:?}");

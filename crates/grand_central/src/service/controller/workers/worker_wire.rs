@@ -1003,14 +1003,6 @@ fn over(
     // made has a size.
     facts.wire_modes = wire_modes.ok_or(NEW_WIRE)?;
     facts.role = role.ok_or(NEW_ROLE)?;
-    // Leaving gRPC without an explicit signals block clears inherited KV events
-    // while preserving load and scrape settings.
-    if spec.signals.is_none()
-        && standing.is_some_and(|row| row.wire_modes.contains(WireModes::GRPC))
-        && !facts.wire_modes.contains(WireModes::GRPC)
-    {
-        facts.signals.events = false;
-    }
     fits(&facts, &facts.labels, "spec")?;
     Ok(facts)
 }

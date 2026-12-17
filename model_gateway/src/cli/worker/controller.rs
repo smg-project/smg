@@ -19,7 +19,15 @@ use crate::cli::spec::controller::{one_line, Client};
 pub(super) async fn send(client: &mut Client, operation: Operation) -> Result<()> {
     match operation {
         Operation::Register(args) => {
-            let request = register_request(args);
+            let standing = if needs_standing_signals(&args) {
+                let snapshot = client
+                    .get_snapshot(workers_snapshot_request(Vec::new()))
+                    .await?;
+                find_standing_signals(&snapshot, &args.url)?
+            } else {
+                None
+            };
+            let request = register_request(args, standing.as_ref());
             let wait_ready = request.wait_ready;
             let event = client.register_worker(request).await?;
             report_register(&mut io::stderr().lock(), &event, wait_ready)
@@ -48,11 +56,9 @@ pub(super) async fn send(client: &mut Client, operation: Operation) -> Result<()
             Ok(())
         }
         Operation::List { models } => {
-            let mut request = SnapshotRequest::default();
-            // Ask only the worker slice so synced standbys and sourceless controllers serve it.
-            request.slices = vec![Slice::Workers as i32];
-            request.models = models;
-            let snapshot = client.get_snapshot(request).await?;
+            let snapshot = client
+                .get_snapshot(workers_snapshot_request(models))
+                .await?;
             write_snapshot(
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
@@ -62,7 +68,53 @@ pub(super) async fn send(client: &mut Client, operation: Operation) -> Result<()
     }
 }
 
-fn register_request(args: RegisterArgs) -> RegisterWorkerRequest {
+fn workers_snapshot_request(models: Vec<String>) -> SnapshotRequest {
+    let mut request = SnapshotRequest::default();
+    // Ask only the worker slice so synced standbys and sourceless controllers serve it.
+    request.slices = vec![Slice::Workers as i32];
+    request.models = models;
+    request
+}
+
+fn needs_standing_signals(args: &RegisterArgs) -> bool {
+    args.mode != RegisterMode::Add && (args.kv_events.is_some() || args.wire == Some(Wire::Http))
+}
+
+fn find_standing_signals(snapshot: &Snapshot, url: &str) -> Result<Option<Signals>> {
+    if let Some(row) = snapshot.workers.iter().find(|row| row.url == url) {
+        return Ok(row.signals.clone());
+    }
+    if snapshot.truncated {
+        bail!(
+            "worker snapshot was truncated at {} rows before finding {}; cannot preserve existing signals on update",
+            snapshot.workers.len(),
+            redacted_url(url),
+        );
+    }
+    Ok(None)
+}
+
+fn merge_signals(
+    standing: Option<&Signals>,
+    wire: Option<Wire>,
+    kv_events: Option<Toggle>,
+) -> Option<Signals> {
+    let target_events = match kv_events {
+        Some(toggle) => toggle == Toggle::On,
+        None if wire == Some(Wire::Http) && standing.is_some_and(|s| s.events) => false,
+        None => return None,
+    };
+    let mut signals = Signals::default();
+    if let Some(existing) = standing {
+        signals.loads = existing.loads;
+        signals.scrape = existing.scrape_interval_ms > 0;
+        signals.scrape_interval_ms = existing.scrape_interval_ms;
+    }
+    signals.events = target_events;
+    Some(signals)
+}
+
+fn register_request(args: RegisterArgs, standing: Option<&Signals>) -> RegisterWorkerRequest {
     let mut spec = WorkerSpec::default();
     spec.url = args.url;
     if let Some(wire) = args.wire {
@@ -88,11 +140,7 @@ fn register_request(args: RegisterArgs) -> RegisterWorkerRequest {
         policy.disabled = true;
         spec.health_policy = Some(policy);
     }
-    if let Some(events) = args.kv_events {
-        let mut signals = Signals::default();
-        signals.events = events == Toggle::On;
-        spec.signals = Some(signals);
-    }
+    spec.signals = merge_signals(standing, args.wire, args.kv_events);
     let mut request = RegisterWorkerRequest::default();
     request.spec = Some(spec);
     request.set_mode(match args.mode {

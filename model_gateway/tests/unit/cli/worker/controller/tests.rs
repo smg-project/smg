@@ -137,7 +137,7 @@ fn write_row_prints_health_checks_off_only_when_disabled() {
 }
 
 #[test]
-fn register_request_omits_signals_unless_kv_events_is_set() {
+fn register_request_preserves_standing_signals_and_overrides_events_only() {
     let args = |wire, kv_events| RegisterArgs {
         url: "http://127.0.0.1:30001".to_owned(),
         wire,
@@ -149,27 +149,105 @@ fn register_request_omits_signals_unless_kv_events_is_set() {
         kv_events,
         mode: RegisterMode::Upsert,
     };
+    let mut standing_http = Signals::default();
+    standing_http.events = false;
+    standing_http.loads = true;
+    standing_http.scrape = true;
+    standing_http.scrape_interval_ms = 2_500;
+    standing_http.scrape_family = "sglang".to_owned();
 
-    let http_default = register_request(args(Some(Wire::Http), None))
+    let mut standing_grpc = standing_http.clone();
+    standing_grpc.events = true;
+
+    let mut expected_events_off = Signals::default();
+    expected_events_off.events = false;
+    expected_events_off.loads = true;
+    expected_events_off.scrape = true;
+    expected_events_off.scrape_interval_ms = 2_500;
+
+    let mut expected_events_on = expected_events_off.clone();
+    expected_events_on.events = true;
+
+    let http_same_wire = register_request(args(Some(Wire::Http), None), Some(&standing_http))
         .spec
         .expect("spec");
-    assert_eq!(http_default.signals, None);
+    assert_eq!(http_same_wire.signals, None);
 
-    let http_events_off = register_request(args(Some(Wire::Http), Some(Toggle::Off)))
+    let grpc_to_http = register_request(args(Some(Wire::Http), None), Some(&standing_grpc))
         .spec
         .expect("spec");
-    assert_eq!(http_events_off.signals, Some(Signals::default()));
+    assert_eq!(grpc_to_http.signals, Some(expected_events_off.clone()));
 
-    let grpc_default = register_request(args(Some(Wire::Grpc), None))
+    let events_off = register_request(
+        args(Some(Wire::Grpc), Some(Toggle::Off)),
+        Some(&standing_grpc),
+    )
+    .spec
+    .expect("spec");
+    assert_eq!(events_off.signals, Some(expected_events_off));
+
+    let events_on = register_request(
+        args(Some(Wire::Grpc), Some(Toggle::On)),
+        Some(&standing_http),
+    )
+    .spec
+    .expect("spec");
+    assert_eq!(events_on.signals, Some(expected_events_on));
+
+    let absent_http = register_request(args(Some(Wire::Http), None), None)
+        .spec
+        .expect("spec");
+    assert_eq!(absent_http.signals, None);
+
+    let absent_events_on = register_request(args(Some(Wire::Grpc), Some(Toggle::On)), None)
+        .spec
+        .expect("spec");
+    assert!(absent_events_on
+        .signals
+        .is_some_and(|signals| signals.events
+            && !signals.loads
+            && signals.scrape_interval_ms == 0));
+
+    let grpc_default = register_request(args(Some(Wire::Grpc), None), Some(&standing_grpc))
         .spec
         .expect("spec");
     assert_eq!(grpc_default.signals, None);
 
-    let inherited_wire = register_request(args(None, None)).spec.expect("spec");
-    assert_eq!(inherited_wire.signals, None);
-
-    let grpc_events = register_request(args(Some(Wire::Grpc), Some(Toggle::On)))
+    let inherited_wire = register_request(args(None, None), Some(&standing_grpc))
         .spec
         .expect("spec");
-    assert!(grpc_events.signals.is_some_and(|signals| signals.events));
+    assert_eq!(inherited_wire.signals, None);
+}
+
+#[test]
+fn find_standing_signals_handles_truncation_and_masks_credentials() {
+    let mut standing = Signals::default();
+    standing.events = true;
+    standing.loads = true;
+    standing.scrape = true;
+    standing.scrape_interval_ms = 2_500;
+
+    let mut present = row(1, WorkerStatus::Ready);
+    present.url = "http://127.0.0.1:30001".to_owned();
+    present.signals = Some(standing.clone());
+
+    let mut snapshot = Snapshot::default();
+    snapshot.workers = vec![present];
+    snapshot.truncated = true;
+
+    let found = find_standing_signals(&snapshot, "http://127.0.0.1:30001")
+        .expect("present row succeeds even when truncated");
+    assert_eq!(found, Some(standing));
+
+    let err = find_standing_signals(&snapshot, "http://user:secret@127.0.0.1:30002")
+        .expect_err("absent row on truncated snapshot must fail");
+    let message = format!("{err:#}");
+    assert!(message.contains("truncated"), "{message}");
+    assert!(!message.contains("secret"), "{message}");
+    assert!(message.contains("127.0.0.1:30002"), "{message}");
+
+    snapshot.truncated = false;
+    let missing = find_standing_signals(&snapshot, "http://127.0.0.1:30002")
+        .expect("absent row on complete snapshot returns None");
+    assert_eq!(missing, None);
 }
