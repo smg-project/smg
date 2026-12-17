@@ -57,7 +57,8 @@ pub(super) async fn run<'a>(
     };
     let sent = u64::from(send.count);
     if send.held {
-        let page = page_beside(open, client, bed).await?;
+        let via = send.via.as_ref().and_then(Option::as_deref);
+        let page = page_beside(open, client, bed, via).await?;
         *held = Some((held_so_far(&page), sent));
     }
     if send.open {

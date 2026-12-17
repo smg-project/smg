@@ -3,17 +3,14 @@
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use serde::{Deserialize, Serialize};
 
-/// The API group of the Gateway API resources.
 pub const GATEWAY_API_GROUP: &str = "gateway.networking.k8s.io";
 
-/// The API group of the Gateway API Inference Extension resources.
 pub const INFERENCE_API_GROUP: &str = "inference.networking.k8s.io";
 
 /// The core API group, which the Gateway API spells as the empty string.
 pub const CORE_GROUP: &str = "";
 
-/// A reference from a Route to the resource it attaches to, normally a
-/// Gateway (Gateway API `ParentReference`).
+/// A Route attaches to this resource, normally a Gateway.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ParentReference {
@@ -26,7 +23,6 @@ pub struct ParentReference {
     /// Namespace of the referent; the Route's own namespace when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
-    /// Name of the referent.
     pub name: String,
     /// The name of one listener of the parent Gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,12 +32,9 @@ pub struct ParentReference {
     pub port: Option<i32>,
 }
 
-/// The status a controller reports for one parent of a Route (Gateway API
-/// `RouteParentStatus`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteParentStatus {
-    /// The parent this status entry describes.
     pub parent_ref: ParentReference,
     /// The controller that wrote this entry.
     pub controller_name: String,
@@ -50,7 +43,6 @@ pub struct RouteParentStatus {
     pub conditions: Vec<Condition>,
 }
 
-/// A reference to a Secret (Gateway API `SecretObjectReference`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretObjectReference {
@@ -60,38 +52,32 @@ pub struct SecretObjectReference {
     /// Kind of the referent; `Secret` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// Name of the referent.
     pub name: String,
     /// Namespace of the referent; the referrer's namespace when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
 }
 
-/// A reference to a Kubernetes object in the same or another namespace
-/// (Gateway API `ObjectReference`).
+/// A Kubernetes object in the same or another namespace.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectReference {
     /// API group of the referent; `""` for the core group.
     #[serde(default)]
     pub group: String,
-    /// Kind of the referent (for example, `ConfigMap`).
     #[serde(default)]
     pub kind: String,
-    /// Name of the referent.
     pub name: String,
     /// Namespace of the referent; the referrer's namespace when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
 }
 
-/// A group and kind of Route (Gateway API `RouteGroupKind`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteGroupKind {
     /// Group of the Route; `gateway.networking.k8s.io` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// Kind of the Route.
     pub kind: String,
 }

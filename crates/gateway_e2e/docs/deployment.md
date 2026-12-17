@@ -15,6 +15,7 @@ Its gateways follow that controller and place no request by themselves while it 
 
 The bed is up once the controller answers ready and each gateway lists every worker as healthy.
 The cell's first request may go out at once: no step waits for a load report.
+A `send` names its gateway with `via` (unwritten, the first), and a `metric` names a gateway, the leader or `each` gateway with `of`.
 
 ## What is not supported yet
 

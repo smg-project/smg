@@ -2,6 +2,8 @@
 //! index number changes hands during lookup, neither named rows nor a pair side's column
 //! can use that lookup. The next decision refreshes the table to find the new owner.
 
+use smg_worker::test_support::without_runtime_state;
+
 use super::*;
 
 #[test]
@@ -134,14 +136,16 @@ fn a_number_handed_on_under_a_lookup_names_nobody() {
 #[test]
 fn a_models_first_block_names_a_single_request_its_young_worker() {
     let (affinity, index, _tree) = lending_whenever();
-    let mut bed = Bed::new(affinity, warming_by(1), 7);
-    // Age the first seven workers past the one-second warm-up window.
-    thread::sleep(Duration::from_millis(1_100));
+    let mut bed = Bed::new(affinity, warming_by(3_600), 7);
+    // The first seven track no admission: at two hours in, they are past the
+    // hour's warm-up window, and the eighth, admitted now, is not.
+    let aged = bed.workers.drain(..).map(without_runtime_state).collect();
+    bed.workers = aged;
     bed.workers.push(ready_worker(&address(7), MODEL));
     bed.ids.push(WorkerId(8));
     let asked = prompt(50_000, 2);
     let warming = || {
-        let named = bed.decide(&request(&asked, 7, NOW), None);
+        let named = bed.decide(&request(&asked, 7, 7_200 * SECOND), None);
         named.map_or_else(Vec::new, |rows| rows.warming)
     };
     assert!(warming().is_empty(), "under an index that holds no block");
