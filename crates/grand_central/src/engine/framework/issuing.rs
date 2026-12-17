@@ -164,6 +164,25 @@ impl Engine {
         self.dispatched_held(lease, target, side, since_decision_micros, present, || 0);
     }
 
+    /// Book estimated active prefill window onto `rank` across every send tally held by this
+    /// engine (zero-cost no-op when no profile uses a send tally).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn prefill_issued(
+        &self,
+        rank: (WorkerId, u16),
+        at_micros: u64,
+        uncached_tokens: u32,
+        present: impl Fn() -> bool,
+    ) {
+        if self.sent_credits.is_empty() || at_micros == 0 {
+            return;
+        }
+        for credit in &self.sent_credits {
+            credit.book_prefill(rank, at_micros, uncached_tokens, &present);
+        }
+    }
+
     /// [`Self::dispatched_sent`] for a host that holds the send's
     /// decision: `stated` answers the tokens of the prompt the send's
     /// worker holds by that decision's statement, and none where it

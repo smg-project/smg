@@ -648,6 +648,22 @@ impl Overlap {
         }
     }
 
+    /// Approximate cached prompt tokens on the picked worker given total `tokens`.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn held_of(self, tokens: u32) -> u32 {
+        if self.of == 0 || self.blocks == 0 {
+            return 0;
+        }
+        let held = if self.blocks < self.of {
+            self.blocks
+        } else {
+            self.of
+        };
+        ((tokens as u64 * held as u64) / self.of as u64) as u32
+    }
+
     /// [`Scorer::said`](crate::engine::Scorer::said) and `Self::held` use this same
     /// mapping so identical block counts and index flags name the same source.
     pub(crate) fn of(blocks: u32, indexed: bool, request_blocks: u32, margin_held: bool) -> Self {

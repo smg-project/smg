@@ -132,6 +132,32 @@ impl Credits {
             .map_or(0, |since| since.sends())
     }
 
+    /// Extend `rank`'s active prefill window by `duration_micros` from `at_micros`.
+    /// Creates the rank's entry only if `present` returns true.
+    #[cfg(any(feature = "in-process", test))]
+    #[inline]
+    pub(crate) fn book_prefill(
+        &self,
+        rank: RankKey,
+        at_micros: u64,
+        duration_micros: u64,
+        present: impl FnOnce() -> bool,
+    ) {
+        if at_micros == 0 || duration_micros == 0 {
+            return;
+        }
+        if let Some(since) = self.tally.load().get(&rank) {
+            since.book_prefill(at_micros, duration_micros);
+            return;
+        }
+        if !present() {
+            return;
+        }
+        if let Some(since) = self.entry(rank) {
+            since.book_prefill(at_micros, duration_micros);
+        }
+    }
+
     /// The entry of `rank`, entered where the tally did not know the rank.
     /// `None` where a membership change took the rank away meanwhile. A
     /// rank of a worker a change named stands behind its note or the floor

@@ -162,6 +162,9 @@ pub(crate) struct Hearers<'a, I, L, D> {
     /// Whether the host heard the dispatch of a side ahead of the event. Asked only of
     /// a completion's side, under a load limit ([`ends_a_send`]).
     pub dispatched: D,
+    /// Whether the host already booked virtual prefill time for `target_index == 0` at decision
+    /// issue (true for the standalone controller, avoiding double booking on dispatch).
+    pub prefill_at_issue: bool,
 }
 
 /// The hearers of a host that holds its decisions. `issuing` is what stood
@@ -183,6 +186,7 @@ pub(crate) fn of_host<I: Issuing>(
         sends,
         listed: |_, _| true,
         dispatched: |_| true,
+        prefill_at_issue: false,
     }
 }
 
@@ -264,6 +268,17 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                     hearers
                         .sends
                         .dispatched_held(&lease, &target, counted, since, listed, stated);
+                }
+                if !hearers.prefill_at_issue || dispatch.target_index != 0 {
+                    let at_micros = lease.issued_micros.saturating_add(u64::from(since));
+                    let prompt = lease.prompt_size();
+                    let cached = holding(held.decision, &lease).min(prompt);
+                    hearers.sends.prefill_issued(
+                        (target.id, target.dp_rank),
+                        at_micros,
+                        prompt.saturating_sub(cached),
+                        listed,
+                    );
                 }
             } else {
                 // A kept pick: no count of sends takes its send. The part
@@ -513,6 +528,19 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                         since,
                         listed,
                         stated,
+                    );
+                }
+                if dispatch.side != Side::Decode
+                    && (!hearers.prefill_at_issue || dispatch.target_index != 0)
+                {
+                    let at_micros = told.issued_micros.saturating_add(u64::from(since));
+                    let prompt = told.prompt_size();
+                    let cached = holding(decision, told).min(prompt);
+                    hearers.sends.prefill_issued(
+                        (target.id, target.dp_rank),
+                        at_micros,
+                        prompt.saturating_sub(cached),
+                        listed,
                     );
                 }
             }

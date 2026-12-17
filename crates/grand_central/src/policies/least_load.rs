@@ -60,6 +60,12 @@ pub struct LeastLoad {
 /// stage costs those with no scan of the rows between them.
 const LISTED: usize = 32;
 
+/// Token-work equivalence for remaining active prefill window: 2.5 running-request
+/// equivalents per 100 ms of active prefill (25 * `mean_prefill_tokens` per second).
+/// Avoids stacking a second prefill onto an actively prefilling worker while keeping
+/// running decode batch sizes balanced at high concurrency.
+const PREFILL_WAIT_REQS_PER_SEC: f32 = 25.0;
+
 /// What the stage's walk says of the rows it was handed. The walk writes
 /// it in place: handed back by value, the list was copied out of the walk
 /// of each of the count's two passes.
@@ -144,18 +150,21 @@ impl LeastLoad {
     }
 
     /// A reporting candidate's dispatch credit as token-work: the since-report
-    /// tokens plus the host's in-flight requests no report or credit accounts
-    /// for, at the mean prefill. No division here.
+    /// tokens plus remaining active prefill work (keeping head-of-line prefill
+    /// visible across load-report boundaries without masking burst credit) plus
+    /// the host's in-flight requests no report or credit accounts for, at the mean
+    /// prefill. No division here.
     fn credit_work(
         &self,
         report: &LoadRow,
         in_flight: u32,
         credit_tokens: u64,
         credit_requests: u64,
+        prefill_work: f32,
     ) -> f32 {
         let reported = u64::from(report.running) + u64::from(report.queued);
         let unaccounted = u64::from(in_flight).saturating_sub(reported + credit_requests);
-        unaccounted as f32 * self.mean_prefill_tokens as f32 + credit_tokens as f32
+        unaccounted as f32 * self.mean_prefill_tokens as f32 + credit_tokens as f32 + prefill_work
     }
 
     /// The token-work a reporting candidate owes once its credit work is
@@ -319,17 +328,27 @@ impl LeastLoad {
         walked: &mut Walked,
     ) {
         let mean = u64::from(self.mean_prefill_tokens);
+        let now_micros = facts.now_micros;
+        let prefill_work_per_us =
+            (PREFILL_WAIT_REQS_PER_SEC * 1e-6) * self.mean_prefill_tokens as f32;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match load(c) {
                 Some(report) => {
                     let sent = sends.reported(c);
                     let tokens = sent.tokens + u64::from(sent.unsized_requests) * mean;
+                    let prefill_work = if now_micros > 0 && !matches!(c.role, Role::Decode) {
+                        let remaining_us = sent.prefill_done_micros.saturating_sub(now_micros);
+                        remaining_us as f32 * prefill_work_per_us
+                    } else {
+                        0.0
+                    };
                     let work = self.credit_work(
                         report,
                         facts.in_flight(c),
                         tokens,
                         u64::from(sent.requests),
+                        prefill_work,
                     );
                     let owed = self.owed_work(report, work);
                     // Decode and aggregated (`Single`) `gen_throughput` grows with
@@ -454,7 +473,7 @@ impl LeastLoad {
     #[inline(never)]
     fn feed(&self, lease: &Lease, target: &Target, side: Side, since_decision_micros: u32) {
         self.sent
-            .dispatched(lease, target, side, since_decision_micros, || true);
+            .dispatched_with_prefill(lease, target, side, since_decision_micros, || true);
     }
 }
 

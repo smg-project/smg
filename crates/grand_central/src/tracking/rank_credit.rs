@@ -140,7 +140,6 @@ impl SendSize {
     /// The tokens a document's `sent.` terms read of the dispatch: the
     /// ones it stated, or its estimate where it stated none. What a row
     /// took of the send, and what the send's end gives back.
-    #[cfg(feature = "in-process")]
     pub(crate) const fn read(self) -> u32 {
         self.0 & Self::MOST
     }
@@ -198,9 +197,10 @@ impl Dispatches {
 
 /// One lane of a row's dispatches, on a cache line of its own, so its traffic never invalidates
 /// another lane. The row's head has no word to spare, so the lane's spare 24 bytes (`ended`)
-/// hold, in the first three lanes only: the row's ended sends ([`Ended`]), what its far bound let
-/// go ([`RankCredit::gone`]) and its mark (`RankCredit::copied`). A send and an end read the
-/// mark only where a copy took the row's tally (`Credits::copy_told`).
+/// hold, in the first four lanes only: the row's ended sends ([`Ended`]), what its far bound let
+/// go ([`RankCredit::gone`]), its mark (`RankCredit::copied`), and its virtual prefill finish
+/// instant ([`RankCredit::prefill_done`]). A send and an end read the mark only where a copy took
+/// the row's tally (`Credits::copy_told`).
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -401,8 +401,12 @@ impl HeldCredit {
     };
 }
 
-/// The three numbers a row's read hands a stage that prices a send of no
-/// stated size itself ([`RankCredit::sent_through`]): three loads a row.
+/// Maximum active prefill window tracked per rank (2 seconds), preventing
+/// pathological prompt lengths from dominating load indefinitely.
+const MAX_PREFILL_WINDOW_MICROS: u64 = 2_000_000;
+
+/// The four numbers a row's read hands a stage that prices a send of no
+/// stated size itself ([`RankCredit::sent_through`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SentCredit {
     /// The held dispatches.
@@ -411,6 +415,8 @@ pub(crate) struct SentCredit {
     pub(crate) tokens: u64,
     /// How many of the held dispatches stated no size.
     pub(crate) unsized_requests: u32,
+    /// Virtual prefill completion instant on the engine's microsecond clock (0 when none).
+    pub(crate) prefill_done_micros: u64,
 }
 
 /// The sends a row holds and their prompt tokens: the two numbers a document's `sent.` terms
@@ -872,14 +878,44 @@ impl RankCredit {
 
     /// The second step of [`Self::sent_through`]: the requests and the
     /// stated tokens the held word counts, with the count of the
-    /// dispatches of no tokens loaded behind it.
+    /// dispatches of no tokens and the virtual prefill finish loaded behind it.
     #[inline(always)]
     fn sent_behind(&self, held: &HeldWord) -> SentCredit {
         SentCredit {
             requests: (held.0 & REQUEST_MASK) as u32,
             tokens: held.0 >> REQUEST_BITS,
             unsized_requests: u32::from(self.unsized_held.load(Ordering::Relaxed)),
+            prefill_done_micros: self.prefill_done_micros(),
         }
+    }
+
+    /// Virtual prefill completion instant on the engine's microsecond clock, stored in the
+    /// fourth lane's spare room so `RankCredit` stays 640 bytes and updates do not contend
+    /// with the row's `held` cache line.
+    #[inline(always)]
+    fn prefill_done(&self) -> &AtomicU64 {
+        &self.lanes[3].ended.since
+    }
+
+    /// The rank's current virtual prefill completion instant (microseconds, 0 if none).
+    #[inline(always)]
+    pub(crate) fn prefill_done_micros(&self) -> u64 {
+        self.prefill_done().load(Ordering::Relaxed)
+    }
+
+    /// Extend the rank's active prefill window to at least `at_micros + duration_micros`
+    /// (clamped to `MAX_PREFILL_WINDOW_MICROS`).
+    ///
+    /// Uses non-accumulating `fetch_max` rather than a cumulative virtual clock so high arrival
+    /// rates under batched prefill never run away: `prefill_done_micros - now` stays bounded
+    /// by a single prefill window while ordering workers by how recently they began prefilling.
+    #[inline]
+    pub(crate) fn book_prefill(&self, at_micros: u64, duration_micros: u64) {
+        if at_micros == 0 || duration_micros == 0 {
+            return;
+        }
+        let until = at_micros.saturating_add(duration_micros.min(MAX_PREFILL_WINDOW_MICROS));
+        self.prefill_done().fetch_max(until, Ordering::Relaxed);
     }
 
     /// The estimates of the held dispatches that stated no size, as their
@@ -954,6 +990,8 @@ impl RankCredit {
     fn copy_marked(&self, generation: u64, copy: &Self) {
         self.read_held(|held| {
             copy.hold(&held);
+            copy.prefill_done()
+                .fetch_max(self.prefill_done_micros(), Ordering::Relaxed);
             self.copied().store(generation, Ordering::Relaxed);
         });
     }

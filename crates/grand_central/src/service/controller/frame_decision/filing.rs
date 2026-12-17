@@ -143,6 +143,13 @@ pub(crate) fn issue(
             refiled(stages, booked, pick.trace.seed, Some(lease));
         }
         if hears {
+            let cached = pick.overlap().held_of(tokens);
+            stages.prefill_issued(
+                (first.id, first.dp_rank),
+                lease.issued_micros,
+                tokens.saturating_sub(cached),
+                || store.lists(first.id),
+            );
             stages.on_decision_issued(lease, decision);
         }
     };
@@ -380,6 +387,15 @@ pub(crate) fn issue_pair(
         };
         if untold {
             return;
+        }
+        if lease.side == Side::Prefill {
+            let cached = pick.overlap().held_of(tokens);
+            stages.prefill_issued(
+                (first.id, first.dp_rank),
+                lease.issued_micros,
+                tokens.saturating_sub(cached),
+                || store.lists(first.id),
+            );
         }
         if lease.side == Side::Decode {
             if let Some(target) = lease_events::decode_target(decision) {

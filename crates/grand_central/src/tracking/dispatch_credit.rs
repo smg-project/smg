@@ -14,7 +14,7 @@ use arc_swap::Guard;
 #[cfg(feature = "in-process")]
 use parking_lot::Mutex;
 
-#[cfg(feature = "in-process")]
+#[cfg(any(feature = "in-process", test))]
 use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::{RankCredit, RankSend};
@@ -25,6 +25,25 @@ use crate::{
         Lease, Membership, Side,
     },
 };
+
+/// Fixed per-prefill window base (100 ms): covers launch, KV allocation, and first forward-pass
+/// latency on large models while remaining bounded under non-accumulating `fetch_max`.
+const BASE_PREFILL_US: u64 = 100_000;
+/// Marginal prefill window per 1,024 uncached tokens (5 ms/ktok ~= 205k tok/s).
+const US_PER_KTOK: u64 = 5_000;
+/// Default prompt tokens assumed when a request states no prompt size.
+const FALLBACK_PREFILL_TOKENS: u32 = 1_024;
+
+/// Estimated active prefill window (microseconds) for a dispatch with `uncached_tokens`.
+#[inline]
+pub(crate) const fn prefill_duration_micros(uncached_tokens: u32) -> u64 {
+    let tokens = if uncached_tokens == 0 {
+        FALLBACK_PREFILL_TOKENS
+    } else {
+        uncached_tokens
+    };
+    BASE_PREFILL_US.saturating_add((tokens as u64).saturating_mul(US_PER_KTOK) >> 10)
+}
 
 /// What the deciding host sent a row that no report of the row reflects.
 /// The type is open to further numbers: code outside the crate reads its
@@ -239,6 +258,50 @@ impl DispatchCredit {
         self.credits.copy_fullest(rows);
     }
 
+    /// Book estimated active prefill window onto `rank` starting from `at_micros`.
+    #[cfg(any(feature = "in-process", test))]
+    #[inline]
+    pub(crate) fn book_prefill(
+        &self,
+        rank: (WorkerId, u16),
+        at_micros: u64,
+        uncached_tokens: u32,
+        present: impl FnOnce() -> bool,
+    ) {
+        if at_micros == 0 {
+            return;
+        }
+        let dur = prefill_duration_micros(uncached_tokens);
+        self.credits().book_prefill(rank, at_micros, dur, present);
+    }
+
+    /// Counts one send and books its estimated active prefill window onto the rank (for standalone
+    /// stages that feed their own credit on dispatch without an issue hook).
+    #[inline]
+    pub(crate) fn dispatched_with_prefill(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: impl FnOnce() -> bool,
+    ) {
+        let book = side != Side::Decode;
+        self.credits().dispatched(
+            lease,
+            target,
+            side,
+            since_decision_micros,
+            present,
+            |since, at_micros, size| {
+                since.record(at_micros, size);
+                if book && at_micros != 0 {
+                    since.book_prefill(at_micros, prefill_duration_micros(size.read()));
+                }
+            },
+        );
+    }
+
     /// Counts one send. `present` is asked only where the send would
     /// enter a rank the count does not know. Built into each caller, as
     /// the count's own function is ([`Credits::dispatched`]).
@@ -268,9 +331,14 @@ impl DispatchCredit {
     /// and `present` is asked as [`Self::dispatched`] asks it.
     #[cfg(feature = "in-process")]
     pub(crate) fn sent(&self, sent: RankSend, present: impl FnOnce() -> bool) {
+        let held = sent.held();
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
                 since.record(at_micros, size);
+                if at_micros != 0 {
+                    let uncached = size.read().saturating_sub(held);
+                    since.book_prefill(at_micros, prefill_duration_micros(uncached));
+                }
             });
     }
 
@@ -287,6 +355,10 @@ impl DispatchCredit {
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
                 since.record(at_micros, self.remainder(Side::Single, size, held));
+                if at_micros != 0 {
+                    let uncached = size.read().saturating_sub(held);
+                    since.book_prefill(at_micros, prefill_duration_micros(uncached));
+                }
             });
     }
 

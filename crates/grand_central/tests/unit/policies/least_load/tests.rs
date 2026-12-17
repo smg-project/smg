@@ -152,7 +152,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
         let ll = LeastLoad::new(0.15, mean, 2000.0);
         // Two requests in flight that no report and no credit account
         // for cost the stage's mean each.
-        let in_flight = ll.credit_work(report, 2, 0, 0);
+        let in_flight = ll.credit_work(report, 2, 0, 0, 0.0);
         assert_eq!(in_flight, 2.0 * mean as f32);
         // The first dispatch to a rank enters it and the second finds
         // it: each is credited at that mean, so the two cost dispatched
@@ -163,7 +163,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
         }
         let (tokens, requests) = ll.held_word_at(pool[0].id, 0);
         assert_eq!((tokens, requests), (2 * u64::from(mean), 2));
-        assert_eq!(ll.credit_work(report, 2, tokens, requests), in_flight);
+        assert_eq!(ll.credit_work(report, 2, tokens, requests, 0.0), in_flight);
         // A stated size is credited as stated.
         assert_eq!(ll.held_word_at(pool[1].id, 0), (96, 2));
     }
@@ -1198,7 +1198,26 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                 let sent = ll.sent.read(&facts, row);
                 let tokens = sent.tokens
                     + u64::from(sent.unsized_requests) * u64::from(ll.mean_prefill_tokens);
-                let work = ll.credit_work(report, row.in_flight, tokens, u64::from(sent.requests));
+                let prefill_work = if facts.now_micros > 0 && !matches!(row.role, Role::Decode) {
+                    let done = ll
+                        .sent
+                        .credits()
+                        .tally
+                        .load()
+                        .get(&(row.id, row.dp_rank))
+                        .map_or(0, |r| r.prefill_done_micros());
+                    let rem = done.saturating_sub(facts.now_micros);
+                    rem as f32 * (PREFILL_WAIT_REQS_PER_SEC * 1e-6) * ll.mean_prefill_tokens as f32
+                } else {
+                    0.0
+                };
+                let work = ll.credit_work(
+                    report,
+                    row.in_flight,
+                    tokens,
+                    u64::from(sent.requests),
+                    prefill_work,
+                );
                 let drain = if report.live_rate > 0 {
                     report.live_rate as f32
                 } else {
@@ -1397,5 +1416,128 @@ fn single_rows_drain_at_default_throughput_and_ignore_live_rate() {
     assert!(
         scores[1] > scores[0],
         "light single worker must beat busy single worker despite lower gen_throughput: {scores:?}"
+    );
+}
+
+#[test]
+fn active_prefill_prevents_stacking_after_load_report_expires_dispatch_credit() {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    let mut pool = [candidate(0, 3), candidate(1, 4)];
+    for row in &mut pool {
+        row.role = Role::Single;
+    }
+    // Engine 0 just received a 1k prompt at t = 1_000_000 us (1.0 s).
+    // Even after a load report at t = 1_010_000 us expires DispatchCredit
+    // (showing running=3 on engine 0 vs running=4 on engine 1),
+    // engine 0's active prefill window (~105 ms for 1k tokens) must keep engine 1 ahead.
+    pool[0].load = Some(report(3, 0));
+    pool[0].load_sampled_at_micros = 1_010_000;
+    pool[1].load = Some(report(4, 0));
+    pool[1].load_sampled_at_micros = 1_010_000;
+    send_to(&ll, &pool[0], 1_000_000, 1_024);
+
+    let facts = RequestFacts {
+        now_micros: 1_015_000,
+        ..RequestFacts::default()
+    };
+    let mut scores = [0.0f32; 2];
+    ll.score(&facts, &pool, &kept(2), &mut scores);
+    assert_eq!(
+        ll.held(pool[0].id),
+        0,
+        "load report expired dispatch credit"
+    );
+    assert!(
+        scores[1] > scores[0],
+        "decoding peer (running=4) must beat actively prefilling worker (running=3): {scores:?}"
+    );
+
+    // Once active prefill finishes (t = 1_200_000 us > 1_105_000 us), running=3 wins again.
+    let later = RequestFacts {
+        now_micros: 1_200_000,
+        ..RequestFacts::default()
+    };
+    ll.score(&later, &pool, &kept(2), &mut scores);
+    assert!(
+        scores[0] > scores[1],
+        "after active prefill finishes, lighter running count wins again: {scores:?}"
+    );
+}
+
+#[test]
+fn decode_role_ignores_prefill_wait() {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    let mut pool = [candidate(0, 3), candidate(1, 4)];
+    for row in &mut pool {
+        row.role = Role::Decode;
+        row.load_sampled_at_micros = 1_010_000;
+    }
+    pool[0].load = Some(report(3, 0));
+    pool[1].load = Some(report(4, 0));
+    // Even if a prefill horizon existed on row 0, a Decode candidate does not price prefill wait.
+    ll.sent
+        .book_prefill((pool[0].id, 0), 1_000_000, 8_192, || true);
+    let facts = RequestFacts {
+        now_micros: 1_015_000,
+        ..RequestFacts::default()
+    };
+    let mut scores = [0.0f32; 2];
+    ll.score(&facts, &pool, &kept(2), &mut scores);
+    assert!(
+        scores[0] > scores[1],
+        "Decode role must ignore prefill wait: {scores:?}"
+    );
+}
+
+#[test]
+fn prefill_wait_stays_bounded_under_high_rate_and_breaks_burst_ties() {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    for row in &mut pool {
+        row.role = Role::Single;
+        row.load = Some(report(0, 0));
+        row.load_sampled_at_micros = 900_000;
+    }
+
+    // 1. Burst ties: sending 2 prompts to worker 0 and 1 prompt to worker 1 at the same instant
+    // must keep worker 1 strictly preferred (prefill_work must not mask credit_tokens).
+    send_to(&ll, &pool[0], 1_000_000, 1_024);
+    send_to(&ll, &pool[0], 1_000_000, 1_024);
+    send_to(&ll, &pool[1], 1_000_000, 1_024);
+    let mut scores = [0.0f32; 2];
+    ll.score(
+        &RequestFacts {
+            now_micros: 1_001_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        scores[1] > scores[0],
+        "1-request burst peer must beat 2-request burst peer: {scores:?}"
+    );
+
+    // 2. Non-accumulating window: 200 dispatches spaced 10 ms apart (100 req/s) must never let
+    // prefill_done_micros run away past a single request's window.
+    let mut t = 2_000_000u64;
+    for _ in 0..200 {
+        ll.sent.book_prefill((pool[0].id, 0), t, 1_024, || true);
+        t += 10_000;
+    }
+    let done = ll
+        .sent
+        .credits()
+        .tally
+        .load()
+        .get(&(pool[0].id, 0))
+        .expect("row")
+        .prefill_done_micros();
+    let last_t = t - 10_000;
+    let remaining = done.saturating_sub(last_t);
+    assert!(
+        remaining <= 150_000,
+        "non-accumulating prefill window must stay bounded at ~105 ms, got {remaining} us"
     );
 }
