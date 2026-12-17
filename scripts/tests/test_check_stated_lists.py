@@ -110,8 +110,15 @@ def test_the_verdicts_are_written_where_asked(tmp_path):
 
 @pytest.mark.parametrize(
     "arguments",
-    [["--verdicts"], [".", "another"], ["--counts", "out.tsv"]],
-    ids=["no-file", "two-roots", "unknown-flag"],
+    [
+        ["--verdicts"],
+        ["--verdicts="],
+        ["--verdicts", ""],
+        [""],
+        [".", "another"],
+        ["--counts", "out.tsv"],
+    ],
+    ids=["no-file", "empty-file", "empty-file-apart", "empty-root", "two-roots", "unknown-flag"],
 )
 def test_arguments_the_script_does_not_take_are_refused(arguments, capsys):
     with pytest.raises(SystemExit) as refused:

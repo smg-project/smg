@@ -433,6 +433,13 @@ def check(root):
     return readings, [fault for reading in readings for fault in reading.faults]
 
 
+def path_argument(text):
+    """A path argument; an empty one would read as the current folder."""
+    if not text:
+        raise argparse.ArgumentTypeError("a path may not be empty")
+    return Path(text)
+
+
 def main(arguments):
     parser = argparse.ArgumentParser(
         description="Hold Grand Central's stated lists against the tests they name."
@@ -440,12 +447,12 @@ def main(arguments):
     parser.add_argument(
         "root",
         nargs="?",
-        type=Path,
+        type=path_argument,
         default=Path(__file__).resolve().parents[1],
         help="the repository's folder",
     )
     parser.add_argument(
-        "--verdicts", type=Path, metavar="FILE", help="where to write each row's verdict"
+        "--verdicts", type=path_argument, metavar="FILE", help="where to write each row's verdict"
     )
     options = parser.parse_args(arguments)
     readings, faults = check(options.root.resolve())
