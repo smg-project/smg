@@ -1,20 +1,20 @@
 //! Dispatches to a candidate since its last report, counted per profile.
 
 #[cfg(feature = "in-process")]
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Weak,
-};
+use std::sync::{atomic::AtomicU64, Weak};
 use std::{
     marker::PhantomData,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
 };
 
 use arc_swap::Guard;
 #[cfg(feature = "in-process")]
 use parking_lot::Mutex;
 
-#[cfg(any(feature = "in-process", test))]
+#[cfg(any(feature = "in-process", feature = "controller", test))]
 use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::{RankCredit, RankSend};
@@ -40,35 +40,38 @@ const BASE_PREFILL_US: u64 = 100_000;
 const US_PER_KTOK: u64 = 5_000;
 /// Default prompt tokens assumed when a request states no prompt size.
 const FALLBACK_PREFILL_TOKENS: u32 = 1_024;
-/// Upper bound on wire `since_decision_micros` accepted when anchoring a prefill window,
-/// comfortably above `DISPATCH_TTL` (5 s) and encoder delays while blocking malformed `u32`
-/// frames from pinning a worker's deadline far into the future.
-const MAX_PREFILL_DISPATCH_DELAY_MICROS: u64 = 30_000_000;
-
-/// Estimated active prefill window (microseconds) for a dispatch with `uncached_tokens`.
-/// Returns `0` for explicitly stated small prompts below [`MIN_PREFILL_WINDOW_TOKENS`].
+/// Estimated active prefill window (microseconds) for a prompt of `prompt_tokens`
+/// when the worker already holds `held` cached tokens. Applies the unsized
+/// [`FALLBACK_PREFILL_TOKENS`] default before subtracting `held` so a known full
+/// cache hit (`held >= prompt_tokens`) produces `0` instead of the fallback window.
+/// Returns `0` for uncached remainders below [`MIN_PREFILL_WINDOW_TOKENS`].
 #[inline]
-pub(crate) const fn prefill_duration_micros(uncached_tokens: u32) -> u64 {
-    let tokens = if uncached_tokens == 0 {
+pub(crate) const fn prefill_duration_micros(prompt_tokens: u32, held: u32) -> u64 {
+    let prompt = if prompt_tokens == 0 {
         FALLBACK_PREFILL_TOKENS
-    } else if uncached_tokens < MIN_PREFILL_WINDOW_TOKENS {
-        return 0;
     } else {
-        uncached_tokens
+        prompt_tokens
     };
-    BASE_PREFILL_US.saturating_add((tokens as u64).saturating_mul(US_PER_KTOK) >> 10)
+    let uncached = prompt.saturating_sub(held);
+    if uncached < MIN_PREFILL_WINDOW_TOKENS {
+        return 0;
+    }
+    BASE_PREFILL_US.saturating_add((uncached as u64).saturating_mul(US_PER_KTOK) >> 10)
 }
 
-/// Anchor instant for a dispatch's prefill window: `lease.issued_micros` plus the bounded
-/// decision-to-dispatch elapsed time (`0` when the lease carries no clock).
+/// Anchor instant for a dispatch's prefill window: `lease.issued_micros` plus
+/// `since_decision_micros`, bounded above by `ceiling` (`u64::MAX` for trusted
+/// local hosts; controller receipt time for wire frames). Returns `0` when the
+/// lease carries no clock.
 #[inline(always)]
-fn prefill_dispatch_at(lease: &Lease, since_decision_micros: u32) -> u64 {
+fn prefill_dispatch_at(lease: &Lease, since_decision_micros: u32, ceiling: u64) -> u64 {
     if lease.issued_micros == 0 {
         return 0;
     }
     lease
         .issued_micros
-        .saturating_add(u64::from(since_decision_micros).min(MAX_PREFILL_DISPATCH_DELAY_MICROS))
+        .saturating_add(u64::from(since_decision_micros))
+        .min(ceiling)
 }
 
 /// What the deciding host sent a row that no report of the row reflects.
@@ -150,6 +153,8 @@ pub struct DispatchCredit {
     /// The least a send to a holder counts where the count credits a remainder (one token at the
     /// least); zero where it counts every send whole.
     floor: u32,
+    /// Whether at least one `least-load` stage reads this count's active prefill window.
+    tracks_prefill: AtomicBool,
     /// The settings as the document writes them: a later profile of the document under equal ones
     /// reads this count, and a later document's count under them takes its entries over.
     pub(crate) settings: SentSettings,
@@ -182,6 +187,7 @@ impl DispatchCredit {
             report_delay_micros: settings.report_delay_ms.map_or(0, micros),
             limited: settings.ttl_ms.is_some() || settings.report_delay_ms.is_some(),
             floor: settings.uncached_floor.map_or(0, |floor| floor.max(1)),
+            tracks_prefill: AtomicBool::new(false),
             settings,
             #[cfg(feature = "in-process")]
             ends_since: AtomicU64::new(0),
@@ -195,6 +201,20 @@ impl DispatchCredit {
     #[inline]
     pub(crate) fn credits_remainder(&self) -> bool {
         self.floor != 0
+    }
+
+    /// Mark this count as backing a `least-load` scorer so dispatches book
+    /// active prefill windows onto it (counts read only by `avoid-sent` or
+    /// admissions skip cache-holding reads and prefill bookkeeping).
+    #[inline]
+    pub(crate) fn enable_prefill_window(&self) {
+        self.tracks_prefill.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a `least-load` stage reads active prefill windows from this count.
+    #[inline(always)]
+    pub(crate) fn tracks_prefill(&self) -> bool {
+        self.tracks_prefill.load(Ordering::Relaxed)
     }
 
     /// The least a send to a holder counts, and zero for a count that
@@ -271,7 +291,7 @@ impl DispatchCredit {
     /// under this count's two settings: of each row, the sends of the
     /// standing count that holds the most there, each at its instant and
     /// its size, and a folded send in its fold
-    /// ([`Credits::copy_fullest`]). The count shares no entry
+    /// ([`Credits::copy_fullest_under`]). The count shares no entry
     /// with them: a read of it releases its own alone, and it starts
     /// empty where no count stands. An engine alone calls this, with its
     /// own count and a standing engine's own.
@@ -281,7 +301,7 @@ impl DispatchCredit {
             debug_assert!(count.follows.get().is_none(), "an engine's own count");
             &count.credits
         });
-        self.credits.copy_fullest(rows);
+        self.credits.copy_fullest_under(self.ttl_micros, rows);
     }
 
     /// The profile's configured send TTL in microseconds (`u64::MAX` when unset).
@@ -290,13 +310,29 @@ impl DispatchCredit {
         self.ttl_micros
     }
 
-    /// Prefill window duration bounded by both [`MAX_PREFILL_WINDOW_MICROS`] and this profile's
-    /// configured `sent_ttl_ms` so the penalty never outlives the send TTL.
+    /// Raw prefill window duration (bounded only by [`MAX_PREFILL_WINDOW_MICROS`]),
+    /// or `0` when this count does not track prefill windows or the uncached
+    /// remainder is below [`MIN_PREFILL_WINDOW_TOKENS`].
     #[inline(always)]
-    pub(crate) fn prefill_duration_for(&self, uncached_tokens: u32) -> u64 {
-        prefill_duration_micros(uncached_tokens)
-            .min(MAX_PREFILL_WINDOW_MICROS)
-            .min(self.ttl_micros)
+    pub(crate) fn prefill_raw_duration(&self, prompt_tokens: u32, held: u32) -> u64 {
+        if !self.tracks_prefill() {
+            return 0;
+        }
+        prefill_duration_micros(prompt_tokens, held).min(MAX_PREFILL_WINDOW_MICROS)
+    }
+
+    #[inline(always)]
+    fn prefill_booking(
+        &self,
+        prefill_at: u64,
+        prompt_tokens: u32,
+        held: u32,
+    ) -> Option<(u64, u64, u64)> {
+        if prefill_at == 0 {
+            return None;
+        }
+        let raw_dur = self.prefill_raw_duration(prompt_tokens, held);
+        (raw_dur != 0).then_some((prefill_at, raw_dur, self.ttl_micros))
     }
 
     /// Book committed active prefill window onto `rank` starting from `at_micros`.
@@ -306,45 +342,59 @@ impl DispatchCredit {
         &self,
         rank: (WorkerId, u16),
         at_micros: u64,
-        uncached_tokens: u32,
+        prompt_tokens: u32,
+        held: u32,
         present: impl FnOnce() -> bool,
     ) {
-        let dur = self.prefill_duration_for(uncached_tokens);
-        if at_micros == 0 || dur == 0 {
+        let raw_dur = self.prefill_raw_duration(prompt_tokens, held);
+        if at_micros == 0 || raw_dur == 0 {
             return;
         }
-        self.credits().book_prefill(rank, at_micros, dur, present);
+        self.credits()
+            .book_prefill(rank, at_micros, raw_dur, self.ttl_micros, present);
     }
 
     /// Record a provisional prefill window for controller lease `lease_id` on `rank`.
-    #[cfg(feature = "in-process")]
+    #[cfg(any(feature = "controller", test))]
     #[inline]
     pub(crate) fn reserve_prefill(
         &self,
         rank: (WorkerId, u16),
         lease_id: u64,
         at_micros: u64,
-        uncached_tokens: u32,
+        prompt_tokens: u32,
+        held: u32,
         present: impl FnOnce() -> bool,
     ) {
-        let dur = self.prefill_duration_for(uncached_tokens);
-        if at_micros == 0 || dur == 0 {
+        let raw_dur = self.prefill_raw_duration(prompt_tokens, held);
+        if at_micros == 0 || raw_dur == 0 {
             return;
         }
-        self.credits()
-            .reserve_prefill(rank, lease_id, at_micros, dur, present);
+        self.credits().reserve_prefill(
+            rank,
+            lease_id,
+            at_micros,
+            raw_dur,
+            self.ttl_micros,
+            present,
+        );
     }
 
     /// Retire the provisional prefill reservation for controller lease `lease_id` on `rank`.
-    #[cfg(feature = "in-process")]
+    #[cfg(any(feature = "controller", test))]
     #[inline]
     pub(crate) fn retire_prefill(&self, rank: (WorkerId, u16), lease_id: u64) {
-        self.credits().retire_prefill(rank, lease_id);
+        self.credits()
+            .retire_prefill(rank, lease_id, self.ttl_micros);
     }
 
     /// Counts one send whole and books its active prefill window onto non-decode ranks using
     /// `prefill_held` cached tokens to size the uncached portion.
     #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inlined hot-path dispatch helper avoiding wrapper struct overhead"
+    )]
     pub(crate) fn dispatched_whole(
         &self,
         lease: &Lease,
@@ -353,11 +403,12 @@ impl DispatchCredit {
         since_decision_micros: u32,
         present: impl FnOnce() -> bool,
         prefill_held: u32,
+        prefill_ceiling: u64,
     ) {
-        let prefill_at = if side == Side::Decode {
+        let prefill_at = if side == Side::Decode || !self.tracks_prefill() {
             0
         } else {
-            prefill_dispatch_at(lease, since_decision_micros)
+            prefill_dispatch_at(lease, since_decision_micros, prefill_ceiling)
         };
         self.credits().dispatched(
             lease,
@@ -366,11 +417,8 @@ impl DispatchCredit {
             since_decision_micros,
             present,
             |since, at_micros, size| {
-                since.record(at_micros, size);
-                if prefill_at != 0 {
-                    let uncached = size.read().saturating_sub(prefill_held);
-                    since.book_prefill(prefill_at, self.prefill_duration_for(uncached));
-                }
+                let prefill = self.prefill_booking(prefill_at, size.read(), prefill_held);
+                since.record_prefill(at_micros, size, prefill);
             },
         );
     }
@@ -387,7 +435,15 @@ impl DispatchCredit {
         since_decision_micros: u32,
         present: impl FnOnce() -> bool,
     ) {
-        self.dispatched_whole(lease, target, side, since_decision_micros, present, 0);
+        self.dispatched_whole(
+            lease,
+            target,
+            side,
+            since_decision_micros,
+            present,
+            0,
+            u64::MAX,
+        );
     }
 
     /// Counts one send that no lease states: the send of a placement that
@@ -400,16 +456,13 @@ impl DispatchCredit {
         let held = sent.held();
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
-                since.record(at_micros, size);
-                if at_micros != 0 {
-                    let uncached = size.read().saturating_sub(held);
-                    since.book_prefill(at_micros, self.prefill_duration_for(uncached));
-                }
+                let prefill = self.prefill_booking(at_micros, size.read(), held);
+                since.record_prefill(at_micros, size, prefill);
             });
     }
 
     /// [`Self::sent`] by the share the send states of what its worker holds, as
-    /// [`Self::dispatched_holding`] counts a lease's dispatch: a count that credits a remainder
+    /// [`Self::dispatched_holding_capped`] counts a lease's dispatch: a count that credits a remainder
     /// counts what is left to prefill ([`Self::remainder`]), any other counts it whole. The engine
     /// tells an owed send this way to each of its counts where one of them credits a remainder: the
     /// count in force at the send may be a later document's than the one that decided. Always
@@ -420,11 +473,8 @@ impl DispatchCredit {
         let held = sent.held();
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
-                since.record(at_micros, self.remainder(Side::Single, size, held));
-                if at_micros != 0 {
-                    let uncached = size.read().saturating_sub(held);
-                    since.book_prefill(at_micros, self.prefill_duration_for(uncached));
-                }
+                let prefill = self.prefill_booking(at_micros, size.read(), held);
+                since.record_prefill(at_micros, self.remainder(Side::Single, size, held), prefill);
             });
     }
 
@@ -433,6 +483,7 @@ impl DispatchCredit {
     /// prefill ([`Self::remainder`]); any other counts it whole, as [`Self::dispatched`] does. The
     /// engine tells a send this way where one of its counts credits a remainder, and never under a
     /// document that writes no such profile. Always inlined, as `Self::sent_holding` is.
+    #[cfg(all(feature = "in-process", test))]
     #[inline(always)]
     pub(crate) fn dispatched_holding(
         &self,
@@ -443,10 +494,36 @@ impl DispatchCredit {
         present: impl FnOnce() -> bool,
         held: u32,
     ) {
-        let prefill_at = if side == Side::Decode {
+        self.dispatched_holding_capped(
+            lease,
+            target,
+            side,
+            since_decision_micros,
+            present,
+            held,
+            u64::MAX,
+        );
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inlined hot-path dispatch helper avoiding wrapper struct overhead"
+    )]
+    pub(crate) fn dispatched_holding_capped(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: impl FnOnce() -> bool,
+        held: u32,
+        prefill_ceiling: u64,
+    ) {
+        let prefill_at = if side == Side::Decode || !self.tracks_prefill() {
             0
         } else {
-            prefill_dispatch_at(lease, since_decision_micros)
+            prefill_dispatch_at(lease, since_decision_micros, prefill_ceiling)
         };
         self.credits().dispatched(
             lease,
@@ -455,11 +532,8 @@ impl DispatchCredit {
             since_decision_micros,
             present,
             |since, at_micros, size| {
-                since.record(at_micros, self.remainder(side, size, held));
-                if prefill_at != 0 {
-                    let uncached = size.read().saturating_sub(held);
-                    since.book_prefill(prefill_at, self.prefill_duration_for(uncached));
-                }
+                let prefill = self.prefill_booking(prefill_at, size.read(), held);
+                since.record_prefill(at_micros, self.remainder(side, size, held), prefill);
             },
         );
     }
@@ -559,7 +633,7 @@ impl DispatchCredit {
 
     /// The tokens this count took of the send under `lease` on `side`, whose worker held `held`
     /// tokens of its prompt: the size its dispatch recorded, stated or estimated, as a `sent.` term
-    /// reads it, and the remainder where the count credits one ([`Self::dispatched_holding`]). An
+    /// reads it, and the remainder where the count credits one ([`Self::dispatched_holding_capped`]). An
     /// end gives back what its send put in, and no more.
     #[cfg(feature = "in-process")]
     #[inline]
@@ -580,15 +654,15 @@ impl DispatchCredit {
         lease.generation < self.ends_since()
     }
 
-    /// [`Self::dispatched_holding`] under a document that states a load limit, told by an engine:
+    /// [`Self::dispatched_holding_capped`] under a document that states a load limit, told by an engine:
     /// `told` is that engine's generation and what the send's worker held of its prompt, and
     /// `ENDED` says whether the send is born ended ([`Self::ahead`]). Where it is, the row keeps it
     /// among its ended sends in the same step, under the lock that holds the send
-    /// ([`RankCredit::record_told`]): no release or membership change comes between, and the part
+    /// ([`RankCredit::record_told_with_prefill`]): no release or membership change comes between, and the part
     /// joins no other row. A send dated at or before the instant its row's ended sends count behind
     /// adds no part: a report states it already, or it predates the worker's last membership
     /// change. Every other send records out of line with the tally's mark read under the lane's
-    /// lock ([`RankCredit::record_marked`]). Where a later engine's count copied the row ahead of
+    /// lock ([`RankCredit::record_marked_with_prefill`]). Where a later engine's count copied the row ahead of
     /// this send, the send is handed on ([`Self::forward`]) and each heir asks its own cutoff
     /// whether it is born ended there. Always inlined: its caller names `ENDED` in place, so a send
     /// born ended is built apart.
@@ -603,38 +677,60 @@ impl DispatchCredit {
         since_decision_micros: u32,
         present: &impl Fn() -> bool,
     ) {
+        self.dispatched_from_capped::<ENDED>(
+            told,
+            lease,
+            target,
+            side,
+            since_decision_micros,
+            present,
+            u64::MAX,
+        );
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inlined hot-path dispatch helper avoiding wrapper struct overhead"
+    )]
+    pub(crate) fn dispatched_from_capped<const ENDED: bool>(
+        &self,
+        told: (u64, u32),
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: &impl Fn() -> bool,
+        prefill_ceiling: u64,
+    ) {
         let (teller, held) = told;
         let credits = self.credits();
         let prefill_at = if side == Side::Decode {
             0
         } else {
-            prefill_dispatch_at(lease, since_decision_micros)
+            prefill_dispatch_at(lease, since_decision_micros, prefill_ceiling)
         };
         let mut laid = None;
-        let credit = |row: &RankCredit, at_micros: u64, size: SendSize| {
-            let uncached = size.read().saturating_sub(held);
-            let size = self.remainder(side, size, held);
+        let credit = |row: &RankCredit, at_micros: u64, raw_size: SendSize| {
+            let prompt_tokens = raw_size.read();
+            let prefill = self.prefill_booking(prefill_at, prompt_tokens, held);
+            let size = self.remainder(side, raw_size, held);
             let copied = if ENDED {
-                credits.record_told(row, at_micros, size, || true)
+                credits.record_told(row, at_micros, size, prefill, || true)
             } else {
-                credits.record_marked(row, at_micros, size)
+                credits.record_marked(row, at_micros, size, prefill)
             };
-            if prefill_at != 0 {
-                row.book_prefill(prefill_at, self.prefill_duration_for(uncached));
-            }
-            laid = Some((copied, at_micros, size, uncached));
+            laid = Some((copied, at_micros, size, prompt_tokens));
         };
         let since = since_decision_micros;
         let rank = credits.dispatched(lease, target, side, since, present, credit);
-        if let Some((copied, at_micros, size, uncached)) = laid.filter(|laid| laid.0 > teller) {
+        if let Some((copied, at_micros, size, prompt_tokens)) = laid.filter(|laid| laid.0 > teller)
+        {
             let word = move |heir: &Self, row: &RankCredit| {
-                let next = heir
-                    .credits
-                    .record_told(row, at_micros, size, || heir.ahead(lease));
-                if prefill_at != 0 {
-                    row.book_prefill(prefill_at, heir.prefill_duration_for(uncached));
-                }
-                next
+                let prefill = heir.prefill_booking(prefill_at, prompt_tokens, held);
+                heir.credits
+                    .record_told(row, at_micros, size, prefill, || heir.ahead(lease))
             };
             self.forward((teller, copied), rank, present(), &word);
         }
@@ -654,13 +750,13 @@ impl DispatchCredit {
     ) {
         let held = if holding { sent.held() } else { 0 };
         let size = self.remainder(Side::Single, sent.size, held);
-        let uncached = sent.size.read().saturating_sub(sent.held());
+        let prompt_tokens = sent.size.read();
+        let prefill_held = sent.held();
         let word = |count: &Self, row: &RankCredit| {
-            let copied = count.credits().record_marked(row, sent.at_micros, size);
-            if sent.at_micros != 0 {
-                row.book_prefill(sent.at_micros, count.prefill_duration_for(uncached));
-            }
-            copied
+            let prefill = count.prefill_booking(sent.at_micros, prompt_tokens, prefill_held);
+            count
+                .credits()
+                .record_marked(row, sent.at_micros, size, prefill)
         };
         let mut copied = 0;
         self.credits()
@@ -672,7 +768,7 @@ impl DispatchCredit {
 
     /// Takes `copy`, a count of the engine of `generation`, a copy of what this count holds, and
     /// tells it each word an older engine tells this count from here on by a road that names its
-    /// teller ([`Credits::copy_told`], [`Self::forward`]). A thread that entered under the standing
+    /// teller ([`Credits::copy_told_under`], [`Self::forward`]). A thread that entered under the standing
     /// document speaks to that document's engine to its entry's end, so the copy misses no send and
     /// no end of such a thread. Roads of a document with no load limit name no teller and hand
     /// nothing on: the copy would read their sends as born ended anyway. The copy is named an heir
@@ -698,7 +794,8 @@ impl DispatchCredit {
         heirs.extend(above);
         heirs.push((Arc::downgrade(self), generation, heir));
         copy.ends_carried(self.ends_since());
-        self.credits.copy_told(&copy.credits, generation);
+        self.credits
+            .copy_told_under(&copy.credits, generation, copy.ttl_micros);
     }
 
     /// Hands a word of `rank`'s row to the heirs named at this count ([`Self::copy_told`]) for an

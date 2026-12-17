@@ -916,8 +916,12 @@ struct Apart {
     rule: &'static str,
 }
 
-/// Currently no recorded cache-aware row diverges from the classic sheet.
-const APART: &[Apart] = &[];
+/// Recorded cache-aware rows that intentionally diverge from the classic sheet.
+const APART: &[Apart] = &[Apart {
+    row: "events-under-the-uncached-credit-a-booking-is-never-under-the-mean-prefill",
+    here: &[0, 1, 0],
+    rule: "active prefill window prices worker 1's uncached 512-token prefill above worker 0's full cache hit (0 us prefill)",
+}];
 
 fn held(row: &Row, here: Replayed) -> Replayed {
     let Some(apart) = APART.iter().find(|apart| apart.row == row.name) else {

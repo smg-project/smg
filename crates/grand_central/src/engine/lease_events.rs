@@ -105,6 +105,7 @@ pub(crate) const SINGLE_SEND: Side = Side::Single;
 struct SingleSend<'a, 'h> {
     held: &'a HeldDecision<'h>,
     lease: &'a Lease,
+    prefill_ceiling: u64,
 }
 
 impl Stated for SingleSend<'_, '_> {
@@ -117,6 +118,11 @@ impl Stated for SingleSend<'_, '_> {
     fn booked(&self) -> Option<Key> {
         booked(self.held.decision, self.held.lease)
     }
+
+    #[inline(always)]
+    fn prefill_ceiling(&self) -> u64 {
+        self.prefill_ceiling
+    }
 }
 
 /// What the dispatch of a pair's side states of its request
@@ -128,6 +134,7 @@ impl Stated for SingleSend<'_, '_> {
 struct PairSend<'a> {
     decision: &'a Decision,
     lease: &'a Lease,
+    prefill_ceiling: u64,
 }
 
 impl Stated for PairSend<'_> {
@@ -143,6 +150,26 @@ impl Stated for PairSend<'_> {
     fn booked(&self) -> Option<Key> {
         let pick = self.decision.pick()?;
         pick.targets.booked().then_some(Key::Lease(self.lease.id.0))
+    }
+
+    #[inline(always)]
+    fn prefill_ceiling(&self) -> u64 {
+        self.prefill_ceiling
+    }
+}
+
+/// Holding closure paired with an upper bound on the prefill-window anchor timestamp.
+struct CeilingHolding<F>(F, u64);
+
+impl<F: Fn() -> u32> Stated for CeilingHolding<F> {
+    #[inline(always)]
+    fn holding(&self) -> u32 {
+        (self.0)()
+    }
+
+    #[inline(always)]
+    fn prefill_ceiling(&self) -> u64 {
+        self.1
     }
 }
 
@@ -162,6 +189,9 @@ pub(crate) struct Hearers<'a, I, L, D> {
     /// Whether the host heard the dispatch of a side ahead of the event. Asked only of
     /// a completion's side, under a load limit ([`ends_a_send`]).
     pub dispatched: D,
+    /// Upper bound on the prefill-window anchor timestamp (`u64::MAX` for trusted
+    /// local clocks; controller receipt time for wire `Dispatched` frames).
+    pub prefill_ceiling: u64,
 }
 
 /// The hearers of a host that holds its decisions. `issuing` is what stood
@@ -183,6 +213,7 @@ pub(crate) fn of_host<I: Issuing>(
         sends,
         listed: |_, _| true,
         dispatched: |_| true,
+        prefill_ceiling: u64::MAX,
     }
 }
 
@@ -252,23 +283,20 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                     let stated = SingleSend {
                         held,
                         lease: &lease,
+                        prefill_ceiling: hearers.prefill_ceiling,
                     };
                     hearers
                         .sends
                         .dispatched_held(&lease, &target, counted, since, listed, stated);
                 } else {
                     // What the worker holds of the prompt is the decision's
-                    // own statement: a count that credits a send's remainder
-                    // asks for it, and no other does.
-                    let stated = || holding(held.decision, &lease);
+                    // own statement: a count that credits a send's remainder or
+                    // tracks prefill windows asks for it, and no other does.
+                    let stated =
+                        CeilingHolding(|| holding(held.decision, &lease), hearers.prefill_ceiling);
                     hearers
                         .sends
                         .dispatched_held(&lease, &target, counted, since, listed, stated);
-                }
-                if let Some(first) = held.decision.pick().and_then(|pick| pick.targets.first()) {
-                    hearers
-                        .sends
-                        .prefill_retired((first.id, first.dp_rank), held.lease.id.0);
                 }
             } else {
                 // A kept pick: no count of sends takes its send. The part
@@ -280,6 +308,7 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                     let stated = SingleSend {
                         held,
                         lease: &lease,
+                        prefill_ceiling: hearers.prefill_ceiling,
                     };
                     hearers
                         .sends
@@ -300,11 +329,6 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
             }
         }
         Said::Completed(outcome) => {
-            if let Some(first) = held.decision.pick().and_then(|pick| pick.targets.first()) {
-                hearers
-                    .sends
-                    .prefill_retired((first.id, first.dp_rank), held.lease.id.0);
-            }
             // The request's one send ended: the counts of the engine in
             // force take it, ahead of what the issuing engine hears. A
             // request that no count took ends none (`ends_a_send`).
@@ -335,11 +359,6 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
         // send, so none ends here. A file that releases behind a dispatch
         // ends that send ahead of this event (`released_send_ended`).
         Said::Released(_, reason) => {
-            if let Some(first) = held.decision.pick().and_then(|pick| pick.targets.first()) {
-                hearers
-                    .sends
-                    .prefill_retired((first.id, first.dp_rank), held.lease.id.0);
-            }
             if let Some(engine) = hearers.issuing {
                 if I::BOOKS {
                     // A request given up ahead of its send books no part
@@ -473,6 +492,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                     let stated = PairSend {
                         decision: held.decision,
                         lease: &lease,
+                        prefill_ceiling: hearers.prefill_ceiling,
                     };
                     hearers
                         .sends
@@ -507,6 +527,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                     let stated = PairSend {
                         decision,
                         lease: told,
+                        prefill_ceiling: hearers.prefill_ceiling,
                     };
                     hearers.sends.dispatched_held(
                         told,
@@ -517,10 +538,13 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                         stated,
                     );
                 } else {
-                    let stated = move || match told.side {
-                        Side::Decode => 0,
-                        Side::Single | Side::Prefill | Side::Encode => holding(decision, told),
-                    };
+                    let stated = CeilingHolding(
+                        move || match told.side {
+                            Side::Decode => 0,
+                            Side::Single | Side::Prefill | Side::Encode => holding(decision, told),
+                        },
+                        hearers.prefill_ceiling,
+                    );
                     hearers.sends.dispatched_held(
                         told,
                         &target,
@@ -529,14 +553,6 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                         listed,
                         stated,
                     );
-                }
-                if dispatch.side != Side::Decode {
-                    if let Some(first) = held.decision.pick().and_then(|pick| pick.targets.first())
-                    {
-                        hearers
-                            .sends
-                            .prefill_retired((first.id, first.dp_rank), held.lease.id.0);
-                    }
                 }
             }
             let Some(engine) = hearers.issuing else {
@@ -561,13 +577,6 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             }
         }
         Said::Completed(outcome) => {
-            if outcome.side != Side::Decode {
-                if let Some(first) = held.decision.pick().and_then(|pick| pick.targets.first()) {
-                    hearers
-                        .sends
-                        .prefill_retired((first.id, first.dp_rank), held.lease.id.0);
-                }
-            }
             // The side's send ended: the engine in force's counts are told
             // first, behind one test of its byte. A side that no count took
             // ends none (`ends_a_send`).
@@ -639,13 +648,6 @@ fn pair_released<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) ->
 ) {
     let prefill = held.lease;
     let ends_prefill = matches!(side, None | Some(Side::Prefill));
-    if ends_prefill {
-        if let Some(first) = held.decision.pick().and_then(|pick| pick.targets.first()) {
-            hearers
-                .sends
-                .prefill_retired((first.id, first.dp_rank), held.lease.id.0);
-        }
-    }
     let chosen = held.decode.chosen;
     let decode = decode_lent(held);
     // A release can end a decode's send: the counts are told

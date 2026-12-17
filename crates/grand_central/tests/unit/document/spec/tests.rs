@@ -328,10 +328,10 @@ fn every_preset_validates_and_declares_its_needs() {
         assert_eq!(engine.needs().token_hashes, hashes, "{name}");
         assert_eq!(engine.needs().text_hashes, hashes, "{name}");
         assert!(!engine.needs().text, "{name}");
-        // The request's size is counted where a stage places by it or
-        // takes a share of it: a host that sends a request on unread
-        // reads it for that stage.
-        let sized = ["bucket", "cache_aware"].contains(&name);
+        // The request's size is counted where a stage places by it, takes a
+        // share of it, or sizes its active prefill window by it: a host that
+        // sends a request on unread reads it for that stage.
+        let sized = ["bucket", "cache_aware", "least_load", "power_of_two"].contains(&name);
         assert_eq!(engine.needs().prompt_size, sized, "{name}");
         // The affinity stage's source is left out: it reads each worker
         // by what it has, its cache events or the prefixes sent to it.
@@ -386,6 +386,7 @@ fn the_needs_are_read_per_binding_and_per_phase() {
     let engine = doc(text).validate().expect("validates");
     let loads = Needs {
         loads: true,
+        prompt_size: true,
         ..Needs::default()
     };
     let headers = Needs {
@@ -454,6 +455,7 @@ fn the_needs_rows_feed_what_every_decision_reads() {
     }
     let loads = Needs {
         loads: true,
+        prompt_size: true,
         ..Needs::default()
     };
     let headers = Needs {

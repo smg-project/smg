@@ -206,8 +206,9 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
             "{name}: the pinned request is no send of the policy's"
         );
         given_up(&bed, &plain);
-        // Far's 2,524 beat near's 3,048 until the pinned request ends and near drops to 2,024.
-        bed.loads.send_replace(reports(1_500));
+        // Far's 5,224 beat near's 5,733 (3,048 + first's 2,685 active prefill
+        // work) until the pinned request ends and near drops to 4,709.
+        bed.loads.send_replace(reports(4_200));
         let plain = bed.ask(sized(frame(4, 1_004), 1_000)).await;
         assert_eq!(
             picked(&plain),

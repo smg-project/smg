@@ -498,6 +498,23 @@ impl RankCredit {
         self.record_with(at_micros, size, |_| {});
     }
 
+    /// Holds one dispatch of `size` made at `at_micros` and, when `prefill` is
+    /// `Some((prefill_at, raw_dur, ttl_micros))`, books its active prefill window
+    /// under the same lane lock so a concurrent copy sees both or neither.
+    #[inline(always)]
+    pub(crate) fn record_prefill(
+        &self,
+        at_micros: u64,
+        size: SendSize,
+        prefill: Option<(u64, u64, u64)>,
+    ) {
+        self.record_with(at_micros, size, |row| {
+            if let Some((prefill_at, raw_dur, ttl_micros)) = prefill {
+                row.book_prefill(prefill_at, raw_dur, ttl_micros);
+            }
+        });
+    }
+
     /// [`Self::record`] by the roads a document with a load limit alone takes. Hands back the
     /// row's mark ([`Self::copied`]), read under the lane's lock, where `marked`, the tally's
     /// mark, is set; zero where not. `ended` says whether the send is born ended, one whose end
@@ -514,7 +531,7 @@ impl RankCredit {
     /// - A release holds every lane's lock: it finds the send and its part, or neither.
     /// - A send dated at or before the ended sends' instant adds no part: a release's report states
     ///   it; made ahead of a membership note, it counts a part high to the next report or change.
-    #[cfg(feature = "in-process")]
+    #[cfg(all(feature = "in-process", test))]
     #[inline(always)]
     pub(crate) fn record_told(
         &self,
@@ -523,8 +540,24 @@ impl RankCredit {
         ended: impl FnOnce() -> bool,
         marked: &AtomicU64,
     ) -> u64 {
+        self.record_told_with_prefill(at_micros, size, None, ended, marked)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn record_told_with_prefill(
+        &self,
+        at_micros: u64,
+        size: SendSize,
+        prefill: Option<(u64, u64, u64)>,
+        ended: impl FnOnce() -> bool,
+        marked: &AtomicU64,
+    ) -> u64 {
         let mut copied = 0;
         self.record_with(at_micros, size, |row| {
+            if let Some((prefill_at, raw_dur, ttl_micros)) = prefill {
+                row.book_prefill(prefill_at, raw_dur, ttl_micros);
+            }
             if ended() && at_micros > row.ended().since.load(Ordering::SeqCst) {
                 row.end(1, i64::from(size.read()));
             }
@@ -535,12 +568,18 @@ impl RankCredit {
         copied
     }
 
-    /// [`Self::record_told`] of a send that is not born ended, out of
+    /// [`Self::record_told_with_prefill`] of a send that is not born ended, out of
     /// line as [`Self::record`] is: the record of every send but one
     /// that a push's own moment brings.
     #[cfg(feature = "in-process")]
-    pub(crate) fn record_marked(&self, at_micros: u64, size: SendSize, marked: &AtomicU64) -> u64 {
-        self.record_told(at_micros, size, || false, marked)
+    pub(crate) fn record_marked_with_prefill(
+        &self,
+        at_micros: u64,
+        size: SendSize,
+        prefill: Option<(u64, u64, u64)>,
+        marked: &AtomicU64,
+    ) -> u64 {
+        self.record_told_with_prefill(at_micros, size, prefill, || false, marked)
     }
 
     /// [`Self::record`], with `held_too` run behind the row's words and
@@ -902,38 +941,88 @@ impl RankCredit {
             .max(self.provisional_prefill.load(Ordering::Relaxed))
     }
 
-    /// Committed dispatch prefill completion instant (excluding provisional reservations).
+    /// Committed dispatch prefill state `(raw_done, latest_start)` stored in
+    /// unused lane spare words for TTL-aware spec-reload copies without adding
+    /// bytes to `RankCredit` or touching cache line 0 on reads.
     #[inline(always)]
-    pub(crate) fn committed_prefill_done_micros(&self) -> u64 {
-        self.prefill_done.load(Ordering::Relaxed)
+    fn prefill_raw_done(&self) -> &AtomicU64 {
+        &self.lanes[3].ended.since
+    }
+
+    #[inline(always)]
+    fn prefill_latest_start(&self) -> &AtomicU64 {
+        &self.lanes[4].ended.since
+    }
+
+    /// Snapshot of `(raw_done, latest_start)` for committed prefill windows.
+    #[inline(always)]
+    pub(crate) fn prefill_state(&self) -> (u64, u64) {
+        (
+            self.prefill_raw_done().load(Ordering::Relaxed),
+            self.prefill_latest_start().load(Ordering::Relaxed),
+        )
     }
 
     /// Update the max provisional prefill deadline across issued controller leases on this rank.
-    #[cfg(feature = "in-process")]
+    #[cfg(any(feature = "controller", test))]
     #[inline(always)]
     pub(crate) fn set_provisional_prefill(&self, until: u64) {
         self.provisional_prefill.store(until, Ordering::Relaxed);
     }
 
-    /// Restore a committed prefill completion instant during a spec-reload copy.
+    /// Restore a committed prefill window during a spec-reload copy, re-applying
+    /// `dst_ttl_micros` against the original send start time so a reload to a
+    /// shorter `sent_ttl_ms` expires the window immediately at `start + dst_ttl`.
     #[inline]
-    pub(crate) fn restore_prefill_done(&self, until: u64) {
+    pub(crate) fn restore_prefill(&self, raw_done: u64, latest_start: u64, dst_ttl_micros: u64) {
+        if raw_done == 0 {
+            return;
+        }
+        if self.prefill_raw_done().load(Ordering::Relaxed) < raw_done {
+            self.prefill_raw_done()
+                .fetch_max(raw_done, Ordering::Relaxed);
+        }
+        if self.prefill_latest_start().load(Ordering::Relaxed) < latest_start {
+            self.prefill_latest_start()
+                .fetch_max(latest_start, Ordering::Relaxed);
+        }
+        if dst_ttl_micros == 0 {
+            return;
+        }
+        let until = raw_done.min(latest_start.saturating_add(dst_ttl_micros));
         if until != 0 && self.prefill_done.load(Ordering::Relaxed) < until {
             self.prefill_done.fetch_max(until, Ordering::Relaxed);
         }
     }
 
-    /// Extend the rank's committed active prefill window to at least `at_micros + duration_micros`
-    /// (clamped to [`MAX_PREFILL_WINDOW_MICROS`]).
+    /// Extend the rank's committed active prefill window starting at `at_micros`
+    /// with raw duration `raw_duration_micros` (capped at [`MAX_PREFILL_WINDOW_MICROS`]),
+    /// applying `ttl_micros` to the live `prefill_done` word while retaining the
+    /// raw state for reload copies under a different `sent_ttl_ms`.
     ///
-    /// Uses a relaxed check ahead of non-accumulating `fetch_max` so high arrival rates under
-    /// batched prefill never run away and non-raising dispatches avoid an RMW instruction.
+    /// Uses relaxed checks ahead of non-accumulating `fetch_max` so high arrival
+    /// rates under batched prefill never run away and non-raising dispatches avoid
+    /// RMW instructions.
     #[inline]
-    pub(crate) fn book_prefill(&self, at_micros: u64, duration_micros: u64) {
-        if at_micros == 0 || duration_micros == 0 {
+    pub(crate) fn book_prefill(&self, at_micros: u64, raw_duration_micros: u64, ttl_micros: u64) {
+        if at_micros == 0 || raw_duration_micros == 0 {
             return;
         }
-        let until = at_micros.saturating_add(duration_micros.min(MAX_PREFILL_WINDOW_MICROS));
+        let raw_dur = raw_duration_micros.min(MAX_PREFILL_WINDOW_MICROS);
+        let raw_done = at_micros.saturating_add(raw_dur);
+        if self.prefill_raw_done().load(Ordering::Relaxed) < raw_done {
+            self.prefill_raw_done()
+                .fetch_max(raw_done, Ordering::Relaxed);
+        }
+        if self.prefill_latest_start().load(Ordering::Relaxed) < at_micros {
+            self.prefill_latest_start()
+                .fetch_max(at_micros, Ordering::Relaxed);
+        }
+        let effective_dur = raw_dur.min(ttl_micros);
+        if effective_dur == 0 {
+            return;
+        }
+        let until = at_micros.saturating_add(effective_dur);
         if self.prefill_done.load(Ordering::Relaxed) < until {
             self.prefill_done.fetch_max(until, Ordering::Relaxed);
         }
@@ -1008,10 +1097,11 @@ impl RankCredit {
     /// hold of every lane's lock for both, so no word lands between
     /// the read and the mark.
     #[cfg(feature = "in-process")]
-    fn copy_marked(&self, generation: u64, copy: &Self) {
+    fn copy_marked(&self, generation: u64, dst_ttl_micros: u64, copy: &Self) {
         self.read_held(|held| {
             copy.hold(&held);
-            copy.restore_prefill_done(self.committed_prefill_done_micros());
+            let (raw_done, latest_start) = self.prefill_state();
+            copy.restore_prefill(raw_done, latest_start, dst_ttl_micros);
             self.copied().store(generation, Ordering::Relaxed);
         });
     }
@@ -1077,7 +1167,7 @@ impl RankCredit {
 
     /// Holds from here on the ended sends another row held, then what its far bound let go
     /// ([`Self::gone`]), on a row no thread shares yet. A copy lays them beside the sends it read
-    /// under the same locks ([`Credits::copy_fullest`]), so its sends less its ended ones are the
+    /// under the same locks ([`Credits::copy_fullest_under`]), so its sends less its ended ones are the
     /// sends in flight that row held.
     fn hold_ended(&self, held: [EndedSends; 2]) {
         for (room, (sends, since)) in [self.ended(), self.gone()].into_iter().zip(held) {
@@ -1195,7 +1285,7 @@ impl RankCredit {
     /// settle and a start hold every lane, and an end holds this one
     /// ([`Self::send_ended`]): none crosses the read. A send that is
     /// born ended lands under its own lane's lock
-    /// ([`Self::record_told`]) and may cross it. So the ended sends
+    /// ([`Self::record_told_with_prefill`]) and may cross it. So the ended sends
     /// are read ahead of the sends and behind them, and the lower read
     /// is handed back: the read counts such a send as one in flight,
     /// and never a send in flight as one that went.
@@ -1234,7 +1324,7 @@ impl RankCredit {
     }
 
     /// Holds from here on the dispatches lane `at` of another row held, in the same lane here and
-    /// behind the folds ([`Credits::copy_fullest`]), so two of one instant fold as in that row.
+    /// behind the folds ([`Credits::copy_fullest_under`]), so two of one instant fold as in that row.
     /// The three words and the oldest instant take them as records do. A settled read's
     /// ([`Self::held_sends`]): a lane's share of the bound at most, which the `u16` count holds.
     fn hold_lane(&self, at: usize, sends: &[(u64, SendSize)]) {
@@ -1258,7 +1348,7 @@ impl RankCredit {
     }
 
     /// Holds from here on the folds another row held, on a row that holds nothing yet, ahead of
-    /// its lanes' dispatches ([`Credits::copy_fullest`]). The three words take what the folds
+    /// its lanes' dispatches ([`Credits::copy_fullest_under`]). The three words take what the folds
     /// hold, as records raise them; the oldest instant takes [`Folds::oldest`], so an unsealed
     /// first fold calls for a read, as the one copied did.
     fn hold_folds(&self, held: Folds) {

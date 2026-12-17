@@ -1476,7 +1476,7 @@ fn decode_role_ignores_prefill_wait() {
     pool[1].load = Some(report(4, 0));
     // Even if a prefill horizon existed on row 0, a Decode candidate does not price prefill wait.
     ll.sent
-        .book_prefill((pool[0].id, 0), 1_000_000, 8_192, || true);
+        .book_prefill((pool[0].id, 0), 1_000_000, 8_192, 0, || true);
     let facts = RequestFacts {
         now_micros: 1_015_000,
         ..RequestFacts::default()
@@ -1523,7 +1523,7 @@ fn prefill_wait_stays_bounded_under_high_rate_and_breaks_burst_ties() {
     // prefill_done_micros run away past a single request's window.
     let mut t = 2_000_000u64;
     for _ in 0..200 {
-        ll.sent.book_prefill((pool[0].id, 0), t, 1_024, || true);
+        ll.sent.book_prefill((pool[0].id, 0), t, 1_024, 0, || true);
         t += 10_000;
     }
     let done = ll
@@ -1625,25 +1625,66 @@ fn engine_on_dispatched_and_small_prompt_threshold_and_wire_delay_clamp() {
         "1k-token dispatch through Engine::on_dispatched must steer next arrival away from actively prefilling worker 0"
     );
 
-    // 3. Malformed wire since_decision_micros = u32::MAX is clamped (cannot pin far in future).
-    let wild_lease = Lease {
+    // 3. Local dispatches past 30 s (e.g. long encoder waits) are honored without
+    // backdating: a 31 s dispatch still protects worker 0 right after dispatch.
+    let slow_lease = Lease {
         issued_micros: 2_000_000,
         tokens: 1_024,
         ..Lease::default()
     };
-    engine.on_dispatched(&wild_lease, &target_of(&pool[0]), Side::Single, u32::MAX);
-    // Past 30 s clamp + 2 s max prefill window -> worker 0 must win again.
-    let after_clamp = RequestFacts {
+    engine.on_dispatched(&slow_lease, &target_of(&pool[0]), Side::Single, 31_000_000);
+    let right_after_slow = RequestFacts {
         model: "m",
         prompt_tokens: 1_024,
-        now_micros: 2_000_000 + 35_000_000,
+        now_micros: 2_000_000 + 31_010_000,
         ..RequestFacts::default()
     };
-    pool[0].load_sampled_at_micros = after_clamp.now_micros;
-    pool[1].load_sampled_at_micros = after_clamp.now_micros;
+    pool[0].load_sampled_at_micros = right_after_slow.now_micros;
+    pool[1].load_sampled_at_micros = right_after_slow.now_micros;
     let chosen = engine
         .decide(
-            &after_clamp,
+            &right_after_slow,
+            &pool_facts,
+            &pool,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("picked")
+        .targets
+        .first()
+        .expect("target")
+        .id;
+    assert_eq!(
+        chosen, pool[1].id,
+        "local dispatch after 31 s delay must still open active prefill window at t=31.01 s"
+    );
+
+    // 4. Full cache hit (held == prompt_tokens) opens zero prefill window (never hits the 1k fallback).
+    let full_hit_lease = Lease {
+        issued_micros: 40_000_000,
+        tokens: 4_096,
+        ..Lease::default()
+    };
+    engine.dispatched_held(
+        &full_hit_lease,
+        &target_of(&pool[0]),
+        Side::Single,
+        0,
+        || true,
+        || 4_096,
+    );
+    let after_hit = RequestFacts {
+        model: "m",
+        prompt_tokens: 4_096,
+        now_micros: 40_010_000,
+        ..RequestFacts::default()
+    };
+    pool[0].load_sampled_at_micros = after_hit.now_micros;
+    pool[1].load_sampled_at_micros = after_hit.now_micros;
+    let chosen = engine
+        .decide(
+            &after_hit,
             &pool_facts,
             &pool,
             &Constraints::default(),
@@ -1657,7 +1698,7 @@ fn engine_on_dispatched_and_small_prompt_threshold_and_wire_delay_clamp() {
         .id;
     assert_eq!(
         chosen, pool[0].id,
-        "clamped since_decision_micros must expire well before 35 s"
+        "full cache hit (uncached = 0) must not open fallback prefill window"
     );
 }
 
@@ -1701,12 +1742,14 @@ fn sent_ttl_ms_caps_prefill_window_and_copy_fullest_preserves_committed_prefill(
         "sent_ttl_ms=30 must cap active prefill window at 30 ms: {scores:?}"
     );
 
-    // copy_fullest across spec reload must preserve committed prefill_done.
+    // copy_fullest across spec reload must preserve committed prefill_done and
+    // re-apply a shorter destination sent_ttl_ms from the original send start time.
     let src = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let _src_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&src));
     src.dispatched(&lease, &target_of(&pool[0]), Side::Single, 0, || true);
     let dst = Arc::new(DispatchCredit::new(SentSettings::default()));
-    dst.copy_fullest(&[src]);
-    let reloaded = LeastLoad::of_profile(0.0, 1024, 2000.0, dst);
+    let reloaded = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&dst));
+    dst.copy_fullest(&[Arc::clone(&src)]);
     reloaded.score(
         &RequestFacts {
             now_micros: 1_015_000,
@@ -1720,9 +1763,30 @@ fn sent_ttl_ms_caps_prefill_window_and_copy_fullest_preserves_committed_prefill(
         scores[1] > scores[0],
         "reloaded tally via copy_fullest must preserve active prefill window: {scores:?}"
     );
+
+    let shorter = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: Some(17),
+        ..SentSettings::default()
+    }));
+    let shorter_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&shorter));
+    shorter.copy_fullest(&[src]);
+    // At +40 ms (past the destination's 17 ms TTL, well inside the 140 ms source window),
+    // the copied prefill window must have expired.
+    shorter_ll.score(
+        &RequestFacts {
+            now_micros: 1_040_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        scores[0] > scores[1],
+        "reloading to a shorter sent_ttl_ms=17 must expire the copied window at +40 ms: {scores:?}"
+    );
 }
 
-#[cfg(feature = "in-process")]
 #[test]
 fn provisional_prefill_steers_before_dispatch_and_retires_per_lease() {
     let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -1737,8 +1801,8 @@ fn provisional_prefill_steers_before_dispatch_and_retires_per_lease() {
 
     let rank = (pool[0].id, 0);
     // Two concurrent issued leases reserve provisional prefill on rank 0.
-    sent.reserve_prefill(rank, 101, 1_000_000, 1_024, || true);
-    sent.reserve_prefill(rank, 102, 1_005_000, 1_024, || true);
+    sent.reserve_prefill(rank, 101, 1_000_000, 1_024, 0, || true);
+    sent.reserve_prefill(rank, 102, 1_005_000, 1_024, 0, || true);
     let mut scores = [0.0f32; 2];
     let now = RequestFacts {
         now_micros: 1_015_000,
@@ -1748,6 +1812,27 @@ fn provisional_prefill_steers_before_dispatch_and_retires_per_lease() {
     assert!(
         scores[1] > scores[0],
         "provisional reservation must steer away before dispatch arrives: {scores:?}"
+    );
+
+    // Reloading to a shorter sent_ttl_ms=17 must also cap copied provisional windows.
+    let short_dst = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: Some(17),
+        ..SentSettings::default()
+    }));
+    let short_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&short_dst));
+    short_dst.copy_fullest(&[Arc::clone(&sent)]);
+    short_ll.score(
+        &RequestFacts {
+            now_micros: 1_030_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        scores[0] > scores[1],
+        "shorter sent_ttl_ms reload must expire copied provisional reservations at +25 ms: {scores:?}"
     );
 
     // Retiring lease 101 (e.g., abandoned or redirected) leaves lease 102 active.

@@ -102,10 +102,10 @@ fn least_load_prices_a_send_of_no_stated_size_at_its_mean() {
             ..one(0)
         }
     );
-    let [unsized_send, stated] = scores(&engine, &rows, START + 700);
+    let [unsized_send, stated] = scores(&engine, &rows, START + 200_000);
     assert_eq!(unsized_send, stated);
     send(&engine, &rows[1], START, 1);
-    let [unsized_send, stated] = scores(&engine, &rows, START + 700);
+    let [unsized_send, stated] = scores(&engine, &rows, START + 200_000);
     assert!(stated < unsized_send, "{stated} against {unsized_send}");
 }
 
@@ -138,7 +138,7 @@ fn least_load_prices_a_send_of_text_alone_at_its_mean() {
             ..one(0)
         }
     );
-    let [text_send, stated] = scores(&engine, &rows, START + 700);
+    let [text_send, stated] = scores(&engine, &rows, START + 200_000);
     assert_eq!(text_send, stated);
 }
 
@@ -185,7 +185,7 @@ fn the_profiles_report_delay_keeps_least_loads_credit_past_a_report_sampled_soon
     for engine in [&delayed, &plain] {
         send(engine, &rows[0], START, TOKENS);
     }
-    let now = START + u64::from(DELAY) + 9_000;
+    let now = START + u64::from(DELAY) + 200_000;
     // A report three milliseconds behind the send reflects it where the
     // profile sets no delay, and leaves the credit under a delay of five.
     let [sent_to, other] = scores(&plain, &sampled(3_000), now);

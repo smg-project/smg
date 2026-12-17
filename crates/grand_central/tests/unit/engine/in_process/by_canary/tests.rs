@@ -564,18 +564,22 @@ fn a_bindings_needs_hold_its_own_its_shadows_and_its_canarys() {
         let spec = AppliedSpec::validate(&preset(name)).expect("the preset validates");
         spec.engine().needs_for(MODEL, Phase::Single)
     };
-    let (own, shadows, canarys) = (needs("round_robin"), needs("least_load"), needs("bucket"));
+    let (own, shadows, canarys) = (
+        needs("round_robin"),
+        needs("least_load"),
+        needs("consistent_hashing"),
+    );
     let all = own.or(shadows).or(canarys);
     assert!(all != own.or(shadows) && all != own.or(canarys));
 
     let mut document = preset("round_robin");
-    document.view = preset("bucket").view;
-    for name in ["least_load", "bucket"] {
+    document.view = preset("consistent_hashing").view;
+    for name in ["least_load", "consistent_hashing"] {
         document.profiles.extend(preset(name).profiles);
     }
     let binding = &mut document.bindings[0];
     binding.shadow = serde_json::from_value(serde_json::json!("least_load")).ok();
-    let share = serde_json::json!({ "profile": "bucket", "percent": 5 });
+    let share = serde_json::json!({ "profile": "consistent_hashing", "percent": 5 });
     binding.canary = serde_json::from_value(share).ok();
     assert!(binding.shadow.is_some() && binding.canary.is_some());
     document.generation = 1;

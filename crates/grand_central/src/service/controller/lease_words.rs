@@ -104,6 +104,10 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     if let Some(at) = found.filed_again_by(said) {
         return tell_again(world, found, said, at, listed);
     }
+    let prefill_ceiling = match said {
+        Said::Dispatched(_, at) => world.micros(at).max(found.record.lease.issued_micros),
+        Said::Completed(_) | Said::Released(..) => u64::MAX,
+    };
     let hearers = Hearers {
         issuing: issuing(world, &found.record.lease),
         sends: world.spec().engine(),
@@ -118,6 +122,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
             };
             !untaken && found.side(side).is_none_or(|(_, state)| !state.is_issued())
         },
+        prefill_ceiling,
     };
     // A request that booked its part on an admission's load limits: its booking
     // ends behind the word, at the drop of the value made below.
@@ -144,7 +149,16 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         let outs = booked && hearers.sends.puts_out();
         let _out = outs.then(|| OutWord(world, found, said));
         let _ends = ends.then(|| Unbooks(world, lease, pools, settles));
-        found.with_held_single(said, |held| lease_events::single(&hearers, held, said));
+        found.with_held_single(said, |held| {
+            lease_events::single(&hearers, held, said);
+            if !found.record.untold {
+                if let Some(first) = found.record.target_at(0) {
+                    hearers
+                        .sends
+                        .prefill_retired(first, found.record.lease.id.0);
+                }
+            }
+        });
         return;
     }
     // Under a document that states a limit of tokens, a pair's words also move or end the word
@@ -158,6 +172,18 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     let micros = |at| world.micros(at);
     found.with_held_pair(said, |held, said| {
         lease_events::pair(&hearers, held, said, micros);
+        let retires_prefill = match said {
+            Said::Dispatched(dispatch, _) => dispatch.side != Side::Decode,
+            Said::Completed(outcome) => outcome.side != Side::Decode,
+            Said::Released(side, _) => matches!(side, None | Some(Side::Prefill)),
+        };
+        if retires_prefill && !found.record.untold {
+            if let Some(first) = found.record.target_at(0) {
+                hearers
+                    .sends
+                    .prefill_retired(first, found.record.lease.id.0);
+            }
+        }
     });
 }
 

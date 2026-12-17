@@ -59,7 +59,7 @@ fn record_of(
         chars: 0,
         bytes: 0,
     };
-    let stated = if front.credits_a_remainder() {
+    let stated = if front.credits_a_remainder() || front.tracks_prefill() {
         pick.overlap()
     } else {
         Overlap::NONE
@@ -148,7 +148,8 @@ pub(crate) fn issue(
                 (first.id, first.dp_rank),
                 lease.id.0,
                 lease.issued_micros,
-                tokens.saturating_sub(cached),
+                tokens,
+                cached,
                 || store.lists(first.id),
             );
             stages.on_decision_issued(lease, decision);
@@ -395,7 +396,8 @@ pub(crate) fn issue_pair(
                 (first.id, first.dp_rank),
                 lease.id.0,
                 lease.issued_micros,
-                tokens.saturating_sub(cached),
+                tokens,
+                cached,
                 || store.lists(first.id),
             );
         }

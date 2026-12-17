@@ -165,29 +165,29 @@ impl Engine {
     }
 
     /// Record a provisional active prefill window for controller lease `lease_id` onto `rank`
-    /// across every send tally held by this engine. Retired on dispatch, redirection, or release
-    /// ([`Self::prefill_retired`]).
-    #[cfg(feature = "in-process")]
+    /// across every send tally held by this engine that tracks prefill windows. Retired on
+    /// dispatch, redirection, or release ([`Self::prefill_retired`]).
+    #[cfg(feature = "controller")]
     #[inline]
     pub(crate) fn prefill_reserved(
         &self,
         rank: (WorkerId, u16),
         lease_id: u64,
         at_micros: u64,
-        uncached_tokens: u32,
+        prompt_tokens: u32,
+        held: u32,
         present: impl Fn() -> bool,
     ) {
         if self.sent_credits.is_empty() || at_micros == 0 {
             return;
         }
         for credit in &self.sent_credits {
-            credit.reserve_prefill(rank, lease_id, at_micros, uncached_tokens, &present);
+            credit.reserve_prefill(rank, lease_id, at_micros, prompt_tokens, held, &present);
         }
     }
 
     /// Retire the provisional prefill reservation for controller lease `lease_id` on `rank`.
-    /// Zero lock traffic when no provisional reservations exist (always true for in-process hosts).
-    #[cfg(feature = "in-process")]
+    #[cfg(feature = "controller")]
     #[inline]
     pub(crate) fn prefill_retired(&self, rank: (WorkerId, u16), lease_id: u64) {
         if self.sent_credits.is_empty() {
@@ -203,7 +203,7 @@ impl Engine {
     /// worker holds by that decision's statement, and none where it
     /// states none ([`Stated::holding`]). A tally whose profile credits a
     /// send's remainder counts the send less those
-    /// ([`DispatchCredit::dispatched_holding`]). The word is asked once,
+    /// ([`DispatchCredit::dispatched_holding_capped`]). The word is asked once,
     /// and only by an engine that holds such a tally: under any other
     /// document no instruction of it runs. So is the word of a part the
     /// send's request booked on an admission's load limits
@@ -231,11 +231,12 @@ impl Engine {
                 self.sent_credits.len() == 1 && !first.credits_remainder(),
                 "one count, and it counts every send whole"
             );
-            let prefill_held = if side != Side::Decode && lease.issued_micros != 0 {
-                stated.holding()
-            } else {
-                0
-            };
+            let prefill_held =
+                if first.tracks_prefill() && side != Side::Decode && lease.issued_micros != 0 {
+                    stated.holding()
+                } else {
+                    0
+                };
             first.dispatched_whole(
                 lease,
                 target,
@@ -243,6 +244,7 @@ impl Engine {
                 since_decision_micros,
                 present,
                 prefill_held,
+                stated.prefill_ceiling(),
             );
         } else {
             self.credit_dispatch(lease, target, side, since_decision_micros, present, stated);
@@ -287,19 +289,22 @@ impl Engine {
         stated: impl Stated,
     ) {
         let tells = self.tells;
+        let ceiling = stated.prefill_ceiling();
         if tells == Tells::Holding {
             // The holding is read once, for every count that credits by it.
             let held = stated.holding();
             for credit in &self.sent_credits {
                 let since = since_decision_micros;
-                credit.dispatched_holding(lease, target, side, since, &present, held);
+                credit
+                    .dispatched_holding_capped(lease, target, side, since, &present, held, ceiling);
             }
         } else if tells == Tells::Whole {
-            let prefill_held = if side != Side::Decode && lease.issued_micros != 0 {
-                stated.holding()
-            } else {
-                0
-            };
+            let prefill_held =
+                if side != Side::Decode && lease.issued_micros != 0 && self.tracks_prefill() {
+                    stated.holding()
+                } else {
+                    0
+                };
             for credit in &self.sent_credits {
                 credit.dispatched_whole(
                     lease,
@@ -308,6 +313,7 @@ impl Engine {
                     since_decision_micros,
                     &present,
                     prefill_held,
+                    ceiling,
                 );
             }
         } else {
@@ -341,26 +347,41 @@ impl Engine {
         // in that count (`ahead`): its end takes nothing. The holding is read once, for the load
         // limits too (they may read tokens left to prefill); each branch states their part alone.
         let since = since_decision_micros;
+        let ceiling = stated.prefill_ceiling();
         if self.tells == Tells::LoadLimitsHolding {
             let held = stated.holding();
             let told = (self.generation, held);
             for credit in &self.sent_credits {
                 if credit.ahead(lease) {
-                    credit.dispatched_from::<true>(told, lease, target, side, since, present);
+                    credit.dispatched_from_capped::<true>(
+                        told, lease, target, side, since, present, ceiling,
+                    );
                 } else {
-                    credit.dispatched_from::<false>(told, lease, target, side, since, present);
+                    credit.dispatched_from_capped::<false>(
+                        told, lease, target, side, since, present, ceiling,
+                    );
                 }
             }
             if let Some(admitted) = &self.admitted {
                 Self::load_limits_take(admitted, lease, target, side, stated, Some(held));
             }
         } else {
-            let told = (self.generation, 0);
+            let prefill_held =
+                if side != Side::Decode && lease.issued_micros != 0 && self.tracks_prefill() {
+                    stated.holding()
+                } else {
+                    0
+                };
+            let told = (self.generation, prefill_held);
             for credit in &self.sent_credits {
                 if credit.ahead(lease) {
-                    credit.dispatched_from::<true>(told, lease, target, side, since, present);
+                    credit.dispatched_from_capped::<true>(
+                        told, lease, target, side, since, present, ceiling,
+                    );
                 } else {
-                    credit.dispatched_from::<false>(told, lease, target, side, since, present);
+                    credit.dispatched_from_capped::<false>(
+                        told, lease, target, side, since, present, ceiling,
+                    );
                 }
             }
             if let Some(admitted) = &self.admitted {
@@ -808,6 +829,13 @@ pub(crate) trait Stated {
     #[inline(always)]
     fn booked(&self) -> Option<super::admission::booked::Key> {
         None
+    }
+
+    /// Upper bound on the prefill-window anchor timestamp (`u64::MAX` for trusted
+    /// local clocks; controller receipt time for wire `Dispatched` frames).
+    #[inline(always)]
+    fn prefill_ceiling(&self) -> u64 {
+        u64::MAX
     }
 }
 

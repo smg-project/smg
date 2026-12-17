@@ -9610,6 +9610,7 @@ impl Engine {
         // of a place's filters, where the table is read.
         let fed = Needs {
             loads: true,
+            prompt_size: true,
             ..Needs::default()
         };
         let unread = |((profile, marks), needs): ((&Profile, &Marks), &Needs)| {
@@ -12957,6 +12958,13 @@ impl Engine {
         self.sent_credits
             .iter()
             .any(|count| count.credits_remainder())
+    }
+
+    /// Whether any count of sends held by this engine tracks active prefill windows
+    /// (i.e. backs a `least-load` scorer).
+    #[inline]
+    pub(crate) fn tracks_prefill(&self) -> bool {
+        self.sent_credits.iter().any(|count| count.tracks_prefill())
     }
 
     /// Whether the requests of `model` at `phase` are named their holders

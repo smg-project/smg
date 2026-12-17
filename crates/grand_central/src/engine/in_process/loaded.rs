@@ -68,6 +68,15 @@ impl<'d> Loaded<'_, 'd> {
         self.document.spec.engine().credits_a_remainder()
     }
 
+    /// Whether any send count in the standing spec tracks active prefill windows
+    /// (`least-load`), so the controller retains the pick's first-target cache
+    /// overlap to size committed prefill windows accurately at dispatch.
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn tracks_prefill(self) -> bool {
+        self.document.spec.engine().tracks_prefill()
+    }
+
     /// After a lease event ends a booking, wake ticket orders if this document owes
     /// a wakeup, as the in-process host does ([`InProcess::wake_owed`]).
     #[cfg(feature = "controller")]

@@ -24,7 +24,9 @@ use crate::{
         decision::{Decision, Pair, Target, Targets},
         framework::{Picker, TieBand},
         sticky_sessions::{Claim, SessionRule, SessionSides, SessionVerdict},
-        view::{Candidate, Health, Phase, RequestFacts, Role, Session, WireModes, WorkerId},
+        view::{
+            Candidate, Health, LoadRow, Phase, RequestFacts, Role, Session, WireModes, WorkerId,
+        },
         Constraints, PoolFacts, Scratch,
     },
     policies::random::Random,
@@ -49,6 +51,7 @@ use crate::{
             Dispatch, EventKind, EventSet, Lease, LeaseId, Outcome, ReleaseReason, Side,
             TransportClass,
         },
+        rank_credit::MAX_PREFILL_WINDOW_MICROS,
         DispatchCredit,
     },
     worker_host::Objects,
@@ -1566,4 +1569,100 @@ fn a_hosts_word_of_a_request_it_placed_itself_reads_whole() {
         }
     }
     assert_eq!(state(&store, A, own.0), None, "no lease is found");
+}
+
+/// Controller wire `Dispatched` frames bound their prefill anchor at controller receipt
+/// time (blocking `u32::MAX` future pinning), and releasing a single lease retires its
+/// provisional prefill reservation on `target_at(0)` even without stored fallback targets.
+#[test]
+fn a_prefill_window_retires_provisional_on_release_and_clamps_wire_dispatch_skew() {
+    use crate::tracking::dispatch_credit::ReportedSends;
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let t0 = Instant::now();
+    let w0 = ready(
+        &store,
+        &objects,
+        "a",
+        COUNTED,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let w1 = ready(
+        &store,
+        &objects,
+        "b",
+        COUNTED,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let count = counting(&store, 1);
+    let hand = open(&store, A);
+    let prefill_done = |w: WorkerId| {
+        let row = Candidate {
+            id: w,
+            load: Some(LoadRow::default()),
+            ..Candidate::default()
+        };
+        count.reads_unlimited().rows().reported_with_prefill(&row).1
+    };
+
+    // 1. Provisional prefill on `w0` is retired when a targetless single lease is released.
+    let now_us = store.with_snapshot(|world| world.micros(t0));
+    let mut targetless = lease(A, 1, t0);
+    targetless.lease.generation = 1;
+    targetless.lease.issued_micros = now_us;
+    targetless.lease.tokens = 8_192;
+    targetless.target = w0;
+    targetless.picked = PickRecord::default();
+    store.issue(targetless).expect("targetless lease");
+    store.with_snapshot(|world| {
+        world
+            .spec()
+            .engine()
+            .prefill_reserved((w0, 0), 1, now_us, 8_192, 0, || true);
+    });
+    assert!(
+        prefill_done(w0) > now_us,
+        "provisional prefill should be visible before release"
+    );
+    released(&store, &hand, &a_released(1)).expect("release targetless");
+    assert_eq!(
+        prefill_done(w0),
+        0,
+        "releasing a targetless single must retire its provisional prefill on target_at(0)"
+    );
+
+    // 2. Wire `Dispatched` with `since_decision_micros = u32::MAX` (~71 min) is clamped
+    // to controller receipt time so it cannot future-pin `w1`.
+    let mut skewed = lease(A, 2, t0);
+    skewed.lease.generation = 1;
+    skewed.lease.issued_micros = now_us;
+    skewed.lease.tokens = 8_192;
+    skewed.target = w1;
+    let mut targets = Targets::new();
+    targets.push(Target {
+        id: w1,
+        dp_rank: 0,
+        ..Target::default()
+    });
+    skewed.picked = PickRecord::of(&targets);
+    store.issue(skewed).expect("skewed lease");
+    let frame = proto::Dispatched {
+        since_decision_micros: u32::MAX,
+        ..a_dispatched(2)
+    };
+    let receipt = t0 + Duration::from_millis(5);
+    let receipt_us = store.with_snapshot(|world| world.micros(receipt));
+    dispatched(&store, &hand, &frame, receipt).expect("skewed dispatch reads");
+    let done = prefill_done(w1);
+    assert!(
+        done > receipt_us,
+        "clamped dispatch still opens a prefill window"
+    );
+    assert!(
+        done <= receipt_us + MAX_PREFILL_WINDOW_MICROS,
+        "wire u32::MAX skew must be clamped to controller receipt time (done={done}, receipt={receipt_us})"
+    );
 }

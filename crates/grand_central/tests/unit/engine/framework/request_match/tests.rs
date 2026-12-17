@@ -419,8 +419,8 @@ fn a_binding_takes_the_requests_of_its_tenant() {
     }
     assert_eq!(engine.binding_position("m", Phase::Single), None);
     let needs = engine.needs_for("m", Phase::Single);
-    assert!(!needs.prompt_size && !needs.headers, "{needs:?}");
-    assert!(!engine.needs().prompt_size);
+    assert!(needs.prompt_size && !needs.headers, "{needs:?}");
+    assert!(engine.needs().prompt_size);
 }
 
 /// An unstated priority defaults to zero here.
@@ -691,7 +691,7 @@ fn a_question_of_a_model_alone_is_answered_where_one_binding_takes_its_every_req
         r#"{"match":{"model":"chat-*"},"profile":"second"},
            {"match":{"model":"*"},"profile":"third"}"#,
     );
-    assert!(!plain.needs().prompt_size);
+    assert!(!plain.needs_for_phase(Phase::Single).prompt_size);
     assert_eq!(plain.binding_position("chat-1", Phase::Single), Some(0));
 }
 

@@ -126,6 +126,7 @@ impl LeastLoad {
         default_throughput: f32,
         sent: Arc<DispatchCredit>,
     ) -> Self {
+        sent.enable_prefill_window();
         Self {
             kv_pressure_weight,
             mean_prefill_tokens: mean_prefill_tokens.max(1),
