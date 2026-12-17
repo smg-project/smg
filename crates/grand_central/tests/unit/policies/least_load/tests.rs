@@ -1423,51 +1423,9 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
         pool: &[Candidate; 2],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> ([f32; 2], TieBand) {
-        let mut walked = Walked::default();
+        // The general whole-set body: what a pool of three or more rows runs.
         let mut out = [0.0f32; 2];
-        if ll.sent.limited() {
-            let pass = ll.sent.pass(facts);
-            ll.walk::<true>(
-                facts,
-                pool,
-                &[0, 1],
-                &mut out,
-                load,
-                &pass.rows(),
-                &mut walked,
-            );
-        } else {
-            let pass = ll.sent.reads_unlimited();
-            ll.walk::<true>(
-                facts,
-                pool,
-                &[0, 1],
-                &mut out,
-                load,
-                &pass.rows(),
-                &mut walked,
-            );
-        }
-        let mut mean = None;
-        if let Some(places) = &walked.places {
-            let drain = walked.mean(ll.default_throughput);
-            mean = Some(drain);
-            for &at in &places[..walked.waits] {
-                if let Some(r) = load(&pool[at as usize]) {
-                    out[at as usize] = ll.wait_of(r, out[at as usize], drain);
-                }
-            }
-        }
-        if walked.pending > 0 {
-            let fleet_has_loads = walked.pending < 2;
-            let rate = if fleet_has_loads {
-                mean.unwrap_or_else(|| walked.mean(ll.default_throughput))
-            } else {
-                ll.default_throughput
-            };
-            ll.cost_pending(facts, pool, &[0, 1], &mut out, rate, fleet_has_loads);
-        }
-        let band = band_of(normalize_costs(&mut out));
+        let band = ll.costs::<true>(facts, pool, &[0, 1], &[0, 1], &mut out, load);
         (out, band)
     }
 

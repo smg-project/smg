@@ -92,6 +92,9 @@ impl Walked {
         }
     }
 
+    /// Counts a row that holds no report. Cold, so the walk's loop is laid
+    /// out for the rows that report: part of what keeps that loop free of
+    /// spills ([`LeastLoad::walk`]).
     #[cold]
     fn note_pending(&mut self) {
         self.pending += 1;
