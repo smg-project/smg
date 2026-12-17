@@ -993,23 +993,11 @@ fn ranks_past(report: &WorkerLoadResponse, width: usize) -> impl Iterator<Item =
         .filter(move |rank| usize::try_from(*rank).is_ok_and(|rank| rank >= width))
 }
 
-/// Set `worker`'s `smg_engine_*` series to the sentinel, rank by rank: for a
+/// Ranks whose `smg_engine_*` series end with `worker`'s feed: for a
 /// rank-pinned worker, its own rank and each rank `ended` holds; otherwise,
-/// its own width and each rank `ended` holds past it. Covers each rank's load
-/// series under each of the worker's models, and its pair series, which carry
-/// no model. `ended` is the report or the row that ends with the worker's
-/// feed, where there is one. A series a live writer writes is left: the
-/// writer asks `live` whether a live writer holds an entry of the rank
-/// that passes the series' test, under a model's label or, given none,
-/// under any ([`Metrics::remove_engine_rank_metrics`]). Its callers hold
-/// the lock of the reports, under which every series is written.
+/// its own width and each rank `ended` holds past it.
 #[cold]
-fn write_sentinel(
-    worker: &Arc<dyn Worker>,
-    ended: Option<&WorkerLoadResponse>,
-    live: impl Fn(Option<&str>, i32, &LoadTest<'_>) -> bool,
-) {
-    let url = worker.url();
+fn sentinel_ranks(worker: &Arc<dyn Worker>, ended: Option<&WorkerLoadResponse>) -> Vec<i32> {
     let mut ranks: Vec<i32> = if let Some(pinned) = worker.dp_rank() {
         i32::try_from(pinned)
             .into_iter()
@@ -1038,16 +1026,43 @@ fn write_sentinel(
     // An ended row can name a far rank more than once: one pass a rank.
     ranks.sort_unstable();
     ranks.dedup();
+    ranks
+}
+
+/// Set `worker`'s `smg_engine_*` series to the sentinel for each rank in
+/// `ranks`: each rank's load series under each of the worker's models, and its
+/// pair series, which carry no model. A series a live writer writes is left:
+/// the writer asks `live` whether a live writer holds an entry of the rank
+/// that passes the series' test, under a model's label or, given none, under
+/// any ([`Metrics::remove_engine_rank_metrics`]). Its callers hold the lock of
+/// the reports, under which every series is written.
+#[cold]
+fn write_sentinel_ranks(
+    worker: &Arc<dyn Worker>,
+    ranks: &[i32],
+    live: impl Fn(Option<&str>, i32, &LoadTest<'_>) -> bool,
+) {
+    let url = worker.url();
     // A worker can serve multiple models (one load group per model),
     // so sentinel every model's series — not just the primary.
     let models = worker_model_ids(worker);
     // The worker's load series carry the role it is registered in.
     let role = registered_engine_role(*worker.worker_type());
-    for rank in ranks {
+    for &rank in ranks {
         Metrics::remove_engine_rank_metrics(url, &models, rank, role, |label, test| {
             live(label, rank, test)
         });
     }
+}
+
+#[cfg(test)]
+fn write_sentinel(
+    worker: &Arc<dyn Worker>,
+    ended: Option<&WorkerLoadResponse>,
+    live: impl Fn(Option<&str>, i32, &LoadTest<'_>) -> bool,
+) {
+    let ranks = sentinel_ranks(worker, ended);
+    write_sentinel_ranks(worker, &ranks, live);
 }
 
 /// Load monitoring service that subscribes to `WorkerRegistry` events.
@@ -1969,20 +1984,28 @@ impl<G: Generation> WorkerMonitor<G> {
         true
     }
 
-    /// A successor can displace a row ahead of its eviction, and a failed or
-    /// empty poll can retire a `Ready` worker's own row out of scoring. End the
-    /// displaced or expired series here under the reports lock, except those
-    /// another live writer writes ([`Self::clear_ended_series`]), and mark the
-    /// worker's own pushed file so its next live publication restores every
-    /// rank it republishes.
+    /// A successor can displace a row ahead of its eviction, a failed or empty
+    /// poll can retire a `Ready` worker's own row out of scoring, and a
+    /// shrinking report can drop ranks while staying live. End those series
+    /// here under the reports lock, except where a live writer still holds
+    /// them ([`Self::clear_ended_series`], [`Self::clear_dropped_ranks`]), and
+    /// mark a cleared worker's own pushed file so its next live publication
+    /// restores every rank it republishes.
     fn clear_replaced(&self, reports: &mut FxHashMap<String, PushedFile>, replaced: Vec<Replaced>) {
-        for (worker, row) in replaced {
-            self.clear_ended_series(reports, &worker, Some(&row));
-            if let Some(file) = reports
-                .get_mut(worker.url())
-                .filter(|file| file.pushed_by(&worker))
-            {
-                file.series_held = true;
+        for item in replaced {
+            match item {
+                Replaced::Row(worker, row) => {
+                    self.clear_ended_series(reports, &worker, Some(&row));
+                    if let Some(file) = reports
+                        .get_mut(worker.url())
+                        .filter(|file| file.pushed_by(&worker))
+                    {
+                        file.series_held = true;
+                    }
+                }
+                Replaced::DroppedRanks(worker, ranks) => {
+                    self.clear_dropped_ranks(reports, &worker, &ranks);
+                }
             }
         }
     }
@@ -2695,12 +2718,15 @@ impl<G: Generation> WorkerMonitor<G> {
     /// unless another live writer writes the series. Another `Ready` worker
     /// whose row stands at the URL is one for what the row's load carries,
     /// under each of its models: a poll writes a worker's series with the row
-    /// it publishes. Another `Ready` worker whose report stands at the URL
-    /// with no record held is one for what that report carries, under its own
-    /// model. A series is a live writer's where an entry of the rank in its
-    /// load carries the series' figure, and a load can name a rank more than
-    /// once: every entry is asked. The pair series carry the engine's role and
-    /// no model: one is a live writer's under the role such an entry reports,
+    /// it publishes. Another currently registered worker whose report stands
+    /// at the URL with no record held is one for what that report carries,
+    /// under its own model (so a predecessor's delayed eviction does not erase
+    /// its successor's already-written series during a brief `NotReady` flap;
+    /// the successor's own eviction clears them if it actually leaves). A
+    /// series is a live writer's where an entry of the rank in its load
+    /// carries the series' figure, and a load can name a rank more than once:
+    /// every entry is asked. The pair series carry the engine's role and no
+    /// model: one is a live writer's under the role such an entry reports,
     /// whatever its model. A load series carries its model's label, and two
     /// models share one past the label cap: a writer's model is matched by
     /// that label. A report with a held record is no live writer: its worker
@@ -2720,16 +2746,37 @@ impl<G: Generation> WorkerMonitor<G> {
         worker: &Arc<dyn Worker>,
         ended: Option<&WorkerLoadResponse>,
     ) {
-        let row = self
-            .load_state
-            .another_live_workers_row(worker)
-            .map(|(source, load)| {
-                (
-                    worker_model_ids(&source),
-                    registered_engine_role(*source.worker_type()),
-                    load,
-                )
-            });
+        let row = self.load_state.another_live_workers_row(worker);
+        let other = reports.get(worker.url()).filter(|other| {
+            !other.pushed_by(worker)
+                && !other.series_held
+                && self.worker_registry.is_current_handle(&other.pusher)
+        });
+        let ranks = sentinel_ranks(worker, ended);
+        Self::sentinel_ranks_with_writers(worker, &ranks, row, other);
+    }
+
+    /// Clear only the ranks that disappeared when `worker`'s own live report
+    /// shrank, without creating series for unseen peer ranks.
+    fn clear_dropped_ranks(
+        &self,
+        reports: &FxHashMap<String, PushedFile>,
+        worker: &Arc<dyn Worker>,
+        ranks: &[i32],
+    ) {
+        let row = self.load_state.live_workers_row(worker.url());
+        let file = reports.get(worker.url()).filter(|file| {
+            !file.series_held && self.worker_registry.is_current_handle(&file.pusher)
+        });
+        Self::sentinel_ranks_with_writers(worker, ranks, row, file);
+    }
+
+    fn sentinel_ranks_with_writers(
+        worker: &Arc<dyn Worker>,
+        ranks: &[i32],
+        row: Option<(Arc<dyn Worker>, Arc<WorkerLoadResponse>)>,
+        file: Option<&PushedFile>,
+    ) {
         // Each live writer's labels are read once, and the guard compares
         // texts alone. The read is the intern the writers use, so it gives
         // the label a writer's series carry, and it admits at most the
@@ -2737,28 +2784,21 @@ impl<G: Generation> WorkerMonitor<G> {
         // read of the label map would stop the compiler inlining the
         // map's lookup into the intern, a cost to every record that
         // builds its own keys.
-        let row = row.as_ref().map(|(models, registered, load)| {
-            let labels: Vec<Arc<str>> = models
+        let row = row.map(|(source, load)| {
+            let labels: Vec<Arc<str>> = worker_model_ids(&source)
                 .iter()
                 .map(|model| intern_model_label(model))
                 .collect();
-            (labels, *registered, load)
+            (labels, registered_engine_role(*source.worker_type()), load)
         });
-        let other = reports
-            .get(worker.url())
-            .filter(|other| {
-                !other.pushed_by(worker)
-                    && !other.series_held
-                    && self.load_state.is_current_incarnation(&other.pusher)
-            })
-            .map(|other| {
-                (
-                    intern_model_label(other.pusher.model_id()),
-                    registered_engine_role(*other.pusher.worker_type()),
-                    other,
-                )
-            });
-        write_sentinel(worker, ended, |label, rank, carries| {
+        let file = file.map(|other| {
+            (
+                intern_model_label(other.pusher.model_id()),
+                registered_engine_role(*other.pusher.worker_type()),
+                other,
+            )
+        });
+        write_sentinel_ranks(worker, ranks, |label, rank, carries| {
             // An entry is tested with its own writer's registered role,
             // the one that writer's load series carry.
             let holds = |loads: &[SchedulerLoadSnapshot], registered: &'static str| {
@@ -2769,7 +2809,7 @@ impl<G: Generation> WorkerMonitor<G> {
             row.as_ref().is_some_and(|(labels, registered, load)| {
                 label.is_none_or(|label| labels.iter().any(|own| **own == *label))
                     && holds(&load.loads, registered)
-            }) || other.as_ref().is_some_and(|(own, registered, other)| {
+            }) || file.as_ref().is_some_and(|(own, registered, other)| {
                 label.is_none_or(|label| **own == *label) && holds(&other.report.loads, registered)
             })
         });
