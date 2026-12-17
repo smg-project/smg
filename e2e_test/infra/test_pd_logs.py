@@ -226,3 +226,44 @@ def test_pool_survives_losing_one_logs_and_skips_restart_when_victim_outlives_st
 
     assert not started
     assert f"{victim.base_url} outlived stop(); not restarted" in caplog.text
+
+
+def test_pool_survives_losing_one_propagates_keyboard_interrupt_during_restart(monkeypatch):
+    sweep = importlib.import_module("router.test_pd_topologies")
+
+    class _InterruptedOnRestartWorker:
+        def __init__(self, url: str) -> None:
+            self.base_url = url
+            self._alive = True
+
+        def is_alive(self) -> bool:
+            return self._alive
+
+        def stop(self) -> None:
+            self._alive = False
+
+        def start(self, timeout: int = 0) -> None:
+            raise KeyboardInterrupt
+
+    gateway = SimpleNamespace(
+        prefill_workers=[_InterruptedOnRestartWorker("http://127.0.0.1:20000")],
+        decode_workers=[
+            _InterruptedOnRestartWorker("http://127.0.0.1:20001"),
+            _InterruptedOnRestartWorker("http://127.0.0.1:20002"),
+        ],
+    )
+    monkeypatch.setattr(sweep, "_moriio_holds_memory_of", lambda _role: False)
+    monkeypatch.setattr(sweep, "_wait_for_status", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sweep, "_pairs_logged", lambda: [])
+    monkeypatch.setattr(sweep, "_ask", lambda *_a, **_kw: None)
+
+    def _fail_pairs(*_a, **_kw):
+        raise AssertionError("router logged 0 PD pair selections")
+
+    monkeypatch.setattr(sweep, "_wait_for_pairs", _fail_pairs)
+
+    with pytest.raises(KeyboardInterrupt) as exc_info:
+        sweep.TestPDTopology()._pool_survives_losing_one(("pd_http", "m", None, gateway), "decode")
+
+    assert isinstance(exc_info.value.__context__, AssertionError)
+    assert "0 PD pair selections" in str(exc_info.value.__context__)

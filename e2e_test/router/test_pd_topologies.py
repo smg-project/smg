@@ -1025,6 +1025,9 @@ class TestPDTopology:
                     # start() blocked on the worker's own health; the gateway's monitor
                     # notices within a few of its 1 s intervals.
                     _wait_for_status(gateway, victim.base_url, "healthy", timeout=60.0)
+                except KeyboardInterrupt:
+                    # pytest stops the session only on a bare KeyboardInterrupt, not a group.
+                    raise
                 except BaseException as cleanup_exc:
                     if primary is not None:
                         raise BaseExceptionGroup(
