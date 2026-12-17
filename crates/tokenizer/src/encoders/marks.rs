@@ -34,21 +34,103 @@ macro_rules! control {
 }
 pub(crate) use control;
 
-/// Whether `text` carries either mark: one pass over the bytes for the lead
-/// byte the two marks share (`EF B7 90` and `EF B7 91`), which a request's
-/// strings rarely contain, so the many strings of a tool schema cost one
-/// scan each (a `str::contains` per mark would cost two searches each).
+/// Lead byte shared by both marks (`EF B7 90` and `EF B7 91`).
+const LEAD: u8 = 0xEF;
+/// Middle byte shared by both marks (`EF B7 90` and `EF B7 91`).
+const MIDDLE: u8 = 0xB7;
+/// Minimum byte length before `has_marks` dispatches to rotating SIMD.
+const HAS_MARKS_THRESHOLD: usize = 64;
+/// Minimum byte length before `middle` uses `memchr` instead of 8-byte SWAR.
+const MIDDLE_THRESHOLD: usize = 32;
+/// Minimum prompt length before `pieces` enters the SIMD-backed loop.
+const PIECES_THRESHOLD: usize = 80;
+/// False-hit distance below which `next_mark_long` rotates search bytes.
+const DENSE_GAP: usize = 32;
+/// Consecutive close false hits across rotated bytes before backing off scalar.
+const DENSE_ROTATE_MIN_STREAK: u8 = 6;
+/// Initial bounded scalar stretch after dense false hits across all 3 bytes.
+const INIT_SCALAR: usize = 256;
+/// Cap on the exponential backoff scalar stretch.
+const MAX_SCALAR: usize = 2048;
+
+/// Whether `text` carries either control mark (`EF B7 90` or `EF B7 91`).
 pub(crate) fn has_marks(text: &str) -> bool {
     let bytes = text.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    if bytes.len() >= HAS_MARKS_THRESHOLD {
+        return next_mark_long(bytes, 0).is_some();
+    }
+    let scan = &bytes[..bytes.len() - 2];
     let mut from = 0;
-    while let Some(at) = bytes[from..].iter().position(|&b| b == 0xEF) {
-        let at = from + at;
-        if bytes.get(at + 1) == Some(&0xB7) && matches!(bytes.get(at + 2), Some(0x90 | 0x91)) {
+    while let Some(at) = scan[from..].iter().position(|&b| b == LEAD) {
+        let pos = from + at;
+        if bytes[pos + 1] == MIDDLE && matches!(bytes[pos + 2], 0x90 | 0x91) {
             return true;
         }
-        from = at + 1;
+        from = pos + 1;
     }
     false
+}
+
+/// Out-of-line rotating SIMD scan (`0xB7` -> `0xEF` -> `0x90|0x91`) with bounded
+/// scalar fallback when all three mark bytes recur within [`DENSE_GAP`].
+#[inline(never)]
+fn next_mark_long(bytes: &[u8], mut cur: usize) -> Option<(usize, bool)> {
+    if bytes.len() < cur + 3 {
+        return None;
+    }
+    let limit = bytes.len() - 2;
+    let mut mode: u8 = 0;
+    let mut close_streak: u8 = 0;
+    let mut scalar_len = INIT_SCALAR;
+
+    while cur < limit {
+        let hit = match mode {
+            0 => memchr::memchr(MIDDLE, &bytes[cur + 1..limit + 1]),
+            1 => memchr::memchr(LEAD, &bytes[cur..limit]),
+            _ => memchr::memchr2(0x90, 0x91, &bytes[cur + 2..limit + 2]),
+        };
+        let at = hit?;
+        let lead = cur + at;
+        if bytes[lead] == LEAD && bytes[lead + 1] == MIDDLE {
+            match bytes[lead + 2] {
+                0x90 => return Some((lead, true)),
+                0x91 => return Some((lead, false)),
+                _ => {}
+            }
+        }
+        cur = lead + 1;
+        if at >= DENSE_GAP {
+            close_streak = 0;
+            scalar_len = INIT_SCALAR;
+            continue;
+        }
+        close_streak += 1;
+        if close_streak < DENSE_ROTATE_MIN_STREAK {
+            mode = (mode + 1) % 3;
+            continue;
+        }
+        let stop = cur.saturating_add(scalar_len).min(limit);
+        let mut s = cur;
+        while let Some(rel) = bytes[s..stop].iter().position(|&b| b == LEAD) {
+            let pos = s + rel;
+            if bytes[pos + 1] == MIDDLE {
+                match bytes[pos + 2] {
+                    0x90 => return Some((pos, true)),
+                    0x91 => return Some((pos, false)),
+                    _ => {}
+                }
+            }
+            s = pos + 1;
+        }
+        cur = stop;
+        close_streak = 0;
+        mode = 0;
+        scalar_len = (scalar_len << 1).min(MAX_SCALAR);
+    }
+    None
 }
 
 /// `text` without the marks: the flat prompt a marked rendering spells, or
@@ -137,17 +219,9 @@ fn stripped(value: &Value) -> Value {
     }
 }
 
-/// The byte both marks hold in the middle (`EF B7 90` and `EF B7 91`).
-const MIDDLE: u8 = 0xB7;
-
-/// The first place of [`MIDDLE`] in `bytes`, read eight bytes a step: with
-/// every [`MIDDLE`] of a step turned to zero, the step holds a zero byte
-/// exactly when taking one from each byte sets a high bit that was clear.
-/// No ASCII character holds the byte, and no fullwidth bar of a control
-/// spelling does, so most steps of a Latin-script prompt pass. A letter
-/// that holds it (Greek eta, Cyrillic ze, some CJK characters) stops the
-/// scan for one look at that place.
-fn middle(bytes: &[u8]) -> Option<usize> {
+/// 8-byte SWAR scan for [`MIDDLE`] matching `main` on short byte slices.
+#[inline]
+fn middle_swar(bytes: &[u8]) -> Option<usize> {
     const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
     const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
     const MIDDLES: u64 = u64::from_ne_bytes([MIDDLE; 8]);
@@ -166,45 +240,117 @@ fn middle(bytes: &[u8]) -> Option<usize> {
         .map(|at| read + at)
 }
 
-/// Calls `piece` with each stretch of a marked prompt, in order: the
-/// spelling between two marks (`true`) and the text outside them (`false`,
-/// never empty). One scan of the bytes. An error when the marks do not pair
-/// up, which a renderer never produces.
-fn pieces<'a>(marked: &'a str, mut piece: impl FnMut(bool, &'a str)) -> Result<()> {
+/// First index of [`MIDDLE`] in `bytes`, using 8-byte SWAR below [`MIDDLE_THRESHOLD`].
+#[inline]
+fn middle(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() >= MIDDLE_THRESHOLD {
+        return memchr::memchr(MIDDLE, bytes);
+    }
+    middle_swar(bytes)
+}
+
+/// Emits stretches for prompts >= [`PIECES_THRESHOLD`], switching to [`next_mark_long`]
+/// on dense false `0xB7` runs while keeping real-mark fast paths minimal.
+#[inline(never)]
+fn pieces_long<'a>(marked: &'a str, piece: &mut impl FnMut(bool, &'a str)) -> Result<()> {
     let bytes = marked.as_bytes();
-    // Where the stretch being read begins and where the scan goes on;
-    // whether a mark stands open, and whether another opened behind it.
     let (mut cursor, mut from) = (0, 0);
     let (mut open, mut nested) = (false, false);
-    while let Some(at) = middle(&bytes[from..]).map(|at| from + at) {
-        let opens = match at.checked_sub(1).and_then(|lead| bytes.get(lead..at + 2)) {
-            Some([0xEF, MIDDLE, 0x90]) => true,
-            Some([0xEF, MIDDLE, 0x91]) => false,
+    let mut false_streak = 0u8;
+    while let Some(rel) = middle(&bytes[from..]) {
+        let at = from + rel;
+        let (begin, opens) = match at.checked_sub(1).and_then(|lead| bytes.get(lead..at + 2)) {
+            Some([LEAD, MIDDLE, 0x90]) => (at - 1, true),
+            Some([LEAD, MIDDLE, 0x91]) => (at - 1, false),
             _ => {
                 from = at + 1;
+                if rel < DENSE_GAP {
+                    false_streak += 1;
+                    if false_streak >= 4 && bytes.len() - from >= HAS_MARKS_THRESHOLD {
+                        let Some((lead, op)) = next_mark_long(bytes, from) else {
+                            break;
+                        };
+                        false_streak = 0;
+                        let end = lead + 3;
+                        from = end;
+                        if !push_piece(
+                            marked,
+                            &mut cursor,
+                            lead,
+                            end,
+                            &mut open,
+                            &mut nested,
+                            op,
+                            piece,
+                        )? {
+                            continue;
+                        }
+                    }
+                } else {
+                    false_streak = 0;
+                }
                 continue;
             }
         };
-        let (begin, end) = (at - 1, at + 2);
+        false_streak = 0;
+        let end = begin + 3;
         from = end;
-        if open && opens {
-            nested = true;
-            continue;
-        }
-        let stretch = &marked[cursor..begin];
-        if open {
-            if nested || stretch.is_empty() {
-                bail!("a control-token mark holds no single spelling");
-            }
-            piece(true, stretch);
-        } else if !opens {
-            bail!("a control-token mark closes before one opens");
-        } else if !stretch.is_empty() {
-            piece(false, stretch);
-        }
-        open = opens;
-        cursor = end;
+        push_piece(
+            marked,
+            &mut cursor,
+            begin,
+            end,
+            &mut open,
+            &mut nested,
+            opens,
+            piece,
+        )?;
     }
+    finish_pieces(marked, cursor, open, piece)
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal piece-state transition helper"
+)]
+fn push_piece<'a>(
+    marked: &'a str,
+    cursor: &mut usize,
+    begin: usize,
+    end: usize,
+    open: &mut bool,
+    nested: &mut bool,
+    opens: bool,
+    piece: &mut impl FnMut(bool, &'a str),
+) -> Result<bool> {
+    if *open && opens {
+        *nested = true;
+        return Ok(false);
+    }
+    let stretch = &marked[*cursor..begin];
+    if *open {
+        if *nested || stretch.is_empty() {
+            bail!("a control-token mark holds no single spelling");
+        }
+        piece(true, stretch);
+    } else if !opens {
+        bail!("a control-token mark closes before one opens");
+    } else if !stretch.is_empty() {
+        piece(false, stretch);
+    }
+    *open = opens;
+    *cursor = end;
+    Ok(true)
+}
+
+#[inline(always)]
+fn finish_pieces<'a>(
+    marked: &'a str,
+    cursor: usize,
+    open: bool,
+    piece: &mut impl FnMut(bool, &'a str),
+) -> Result<()> {
     if open {
         bail!("a control-token mark opens and never closes");
     }
@@ -212,6 +358,42 @@ fn pieces<'a>(marked: &'a str, mut piece: impl FnMut(bool, &'a str)) -> Result<(
         piece(false, &marked[cursor..]);
     }
     Ok(())
+}
+
+/// Calls `piece` with each stretch of a marked prompt, in order: the
+/// spelling between two marks (`true`) and the text outside them (`false`,
+/// never empty). One scan of the bytes. An error when the marks do not pair
+/// up, which a renderer never produces.
+fn pieces<'a>(marked: &'a str, mut piece: impl FnMut(bool, &'a str)) -> Result<()> {
+    let bytes = marked.as_bytes();
+    if bytes.len() >= PIECES_THRESHOLD {
+        return pieces_long(marked, &mut piece);
+    }
+    let (mut cursor, mut from) = (0, 0);
+    let (mut open, mut nested) = (false, false);
+    while let Some(at) = middle_swar(&bytes[from..]).map(|at| from + at) {
+        let opens = match at.checked_sub(1).and_then(|lead| bytes.get(lead..at + 2)) {
+            Some([LEAD, MIDDLE, 0x90]) => true,
+            Some([LEAD, MIDDLE, 0x91]) => false,
+            _ => {
+                from = at + 1;
+                continue;
+            }
+        };
+        let (begin, end) = (at - 1, at + 2);
+        from = end;
+        push_piece(
+            marked,
+            &mut cursor,
+            begin,
+            end,
+            &mut open,
+            &mut nested,
+            opens,
+            &mut piece,
+        )?;
+    }
+    finish_pieces(marked, cursor, open, &mut piece)
 }
 
 /// The segments of a marked prompt, in order: each marked control token as a
