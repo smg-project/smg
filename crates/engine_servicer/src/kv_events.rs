@@ -88,16 +88,20 @@
 //! or from the replay, ends the unknown stretch: nothing from before it is
 //! live, so the snapshots that follow are whole and say so.
 //!
-//! A publisher restart is read the same way on every wire, from three signs
+//! A publisher restart is read the same way on every wire, from four signs
 //! (vLLM and SGLang count from 0 per process; SGLang's first batch after a
 //! start carries `AllBlocksCleared`, vLLM's does not): the sequence goes
 //! backwards on the same socket; the engine's startup clear arrives under a
 //! sequence the relay already passed; the counter is back at 0 or 1 after a
-//! cursor above them. Each starts a new incarnation of that rank: its window
-//! and its live blocks are cleared, live subscribers end with `DATA_LOSS`, and
-//! the gateway clears and resubscribes from zero, where the new incarnation's
-//! complete history is waiting for it (the other ranks' windows stay). A
-//! repeated sequence without a clear is a duplicate.
+//! cursor above them; or a live batch's payload conflicts with an outstanding
+//! replayed entry at the same sequence. Each starts a new incarnation of that
+//! rank: its window and its live blocks are cleared, live subscribers end with
+//! `DATA_LOSS`, and the gateway clears and resubscribes from zero, where the
+//! new incarnation's complete history is waiting for it (the other ranks'
+//! windows stay). While a replay-overlap window is open, a byte-identical live
+//! batch matching an outstanding replayed entry (or repeating the last live
+//! non-clearing batch during active overlap drain) is suppressed as a duplicate;
+//! outside overlap, a repeated sequence without a clear is a duplicate.
 //!
 //! Every batch a subscriber receives carries the servicer's load record
 //! (`LoadSource`, the figures `GetLoads` answers with, as `KvEventBatch.
@@ -1086,6 +1090,9 @@ pub(crate) enum RestartReason {
     /// The counter is back at 0 or 1 after a cursor above them (the mock
     /// engine's publisher restart, a vLLM process restart).
     CounterRestarted,
+    /// A live batch carried a different payload than an outstanding replayed
+    /// batch at the same sequence number.
+    ReplayConflict,
 }
 
 impl RestartReason {
@@ -1094,6 +1101,7 @@ impl RestartReason {
             Self::SequenceRegression => "sequence_regression",
             Self::StartupClear => "startup_clear",
             Self::CounterRestarted => "counter_restarted",
+            Self::ReplayConflict => "replay_conflict",
         }
     }
 }
@@ -1192,6 +1200,10 @@ impl RankRecord {
                             });
                             return Admission::Duplicate;
                         }
+                        return Admission::Restart {
+                            reason: RestartReason::ReplayConflict,
+                            last,
+                        };
                     }
                     if !startup_clear
                         && self
@@ -2333,7 +2345,10 @@ async fn run(
                 relay.relay_live(sequence, decoded, payload_digest(payload));
                 relay.drain_contiguous_deferred_prime();
             }
-            Admission::Gap { .. } | Admission::Duplicate => {}
+            Admission::Duplicate => {
+                relay.refresh_deferred_prime_deadline();
+            }
+            Admission::Gap { .. } => {}
             Admission::Restart { reason, last } => {
                 relay.clear_deferred_prime();
                 let (generation, counts) = {
@@ -2602,6 +2617,15 @@ impl Relaying<'_> {
         self.deferred_prime_deadline = None;
     }
 
+    /// Extend the bounded deferred-prime wait when live traffic is actively
+    /// making forward progress (including draining matching replay duplicates).
+    fn refresh_deferred_prime_deadline(&mut self) {
+        if !self.deferred_prime.is_empty() {
+            self.deferred_prime_deadline =
+                Some(tokio::time::Instant::now() + self.config.replay_timeout);
+        }
+    }
+
     /// Relay any contiguous head of [`Self::deferred_prime`] immediately after
     /// live traffic fills the hole ahead of it.
     fn drain_contiguous_deferred_prime(&mut self) {
@@ -2624,14 +2648,21 @@ impl Relaying<'_> {
             });
         }
         if !applied.is_empty() {
+            let now = Instant::now();
             let mut shared = lock(self.shared);
             let record = &mut shared.ranks[self.index];
+            if record.replayed_until.is_some_and(|until| now >= until) {
+                record.replayed.clear();
+                record.last_live = None;
+            }
             record.replayed.extend(applied.iter().copied());
-            record.replayed_until = Some(Instant::now() + self.config.replay_timeout);
+            record.replayed_until = Some(now + self.config.replay_timeout);
             shared.counts.primed_batches += applied.len() as u64;
         }
         if self.deferred_prime.is_empty() {
             self.deferred_prime_deadline = None;
+        } else {
+            self.refresh_deferred_prime_deadline();
         }
     }
 
@@ -2640,6 +2671,9 @@ impl Relaying<'_> {
     fn flush_deferred_prime(&mut self) {
         self.deferred_prime_deadline = None;
         let mut applied = Vec::new();
+        let mut lost = 0u64;
+        let mut first_lost = None;
+        let mut last_lost = 0u64;
         while let Some((seq, payload)) = self.deferred_prime.pop_front() {
             let Some(cursor) = lock(self.shared).ranks[self.index].cursor else {
                 break;
@@ -2648,7 +2682,12 @@ impl Relaying<'_> {
                 continue;
             }
             if seq > cursor + 1 {
-                self.lose(cursor + 1, seq - 1);
+                let from = cursor + 1;
+                let to = seq - 1;
+                first_lost.get_or_insert(from);
+                last_lost = to;
+                lost += to - from + 1;
+                self.lose(from, to);
             }
             let digest = payload_digest(&payload);
             self.relay(seq, decode(&payload, seq));
@@ -2658,11 +2697,32 @@ impl Relaying<'_> {
             });
         }
         if !applied.is_empty() {
-            let mut shared = lock(self.shared);
-            let record = &mut shared.ranks[self.index];
-            record.replayed.extend(applied.iter().copied());
-            record.replayed_until = Some(Instant::now() + self.config.replay_timeout);
-            shared.counts.primed_batches += applied.len() as u64;
+            let now = Instant::now();
+            let counts = {
+                let mut shared = lock(self.shared);
+                let record = &mut shared.ranks[self.index];
+                // The prior priming overlap window has elapsed when this timer
+                // fires: drop expired pre-hole entries and `last_live` so a
+                // flushed suffix cannot revive them and mask a restart.
+                record.replayed.clear();
+                record.last_live = None;
+                record.replayed.extend(applied.iter().copied());
+                record.replayed_until = Some(now + self.config.replay_timeout);
+                shared.counts.primed_batches += applied.len() as u64;
+                shared.counts.clone()
+            };
+            if lost > 0 {
+                warn!(
+                    endpoint = %self.source.endpoint,
+                    rank = self.source.rank,
+                    from = first_lost.unwrap_or(0),
+                    to = last_lost,
+                    lost,
+                    applied = applied.len(),
+                    ?counts,
+                    "KV event relay flushed deferred priming suffix after bounded wait; interior holes stay lost"
+                );
+            }
         }
     }
 
@@ -2671,7 +2731,18 @@ impl Relaying<'_> {
     /// itself if its digest matches, plus any contiguous suffix); returns
     /// `true` on a payload conflict at `live_seq`.
     fn reconcile_deferred_prime(&mut self, live_seq: u64, held_live_digest: [u8; 32]) -> bool {
+        if self
+            .deferred_prime
+            .iter()
+            .any(|(seq, payload)| *seq == live_seq && payload_digest(payload) != held_live_digest)
+        {
+            self.clear_deferred_prime();
+            return true;
+        }
         let mut applied = Vec::new();
+        let mut lost = 0u64;
+        let mut first_lost = None;
+        let mut last_lost = 0u64;
         while let Some(&(seq, _)) = self.deferred_prime.front() {
             let Some(cursor) = lock(self.shared).ranks[self.index].cursor else {
                 break;
@@ -2683,18 +2754,16 @@ impl Relaying<'_> {
             if seq > live_seq {
                 break;
             }
-            if seq == live_seq {
-                let front_digest = payload_digest(&self.deferred_prime[0].1);
-                if front_digest != held_live_digest {
-                    self.clear_deferred_prime();
-                    return true;
-                }
-            }
             let Some((seq, payload)) = self.deferred_prime.pop_front() else {
                 break;
             };
             if seq > cursor + 1 {
-                self.lose(cursor + 1, seq - 1);
+                let from = cursor + 1;
+                let to = seq - 1;
+                first_lost.get_or_insert(from);
+                last_lost = to;
+                lost += to - from + 1;
+                self.lose(from, to);
             }
             let digest = payload_digest(&payload);
             self.relay(seq, decode(&payload, seq));
@@ -2707,11 +2776,31 @@ impl Relaying<'_> {
             }
         }
         if !applied.is_empty() {
-            let mut shared = lock(self.shared);
-            let record = &mut shared.ranks[self.index];
-            record.replayed.extend(applied.iter().copied());
-            record.replayed_until = Some(Instant::now() + self.config.replay_timeout);
-            shared.counts.primed_batches += applied.len() as u64;
+            let now = Instant::now();
+            let counts = {
+                let mut shared = lock(self.shared);
+                let record = &mut shared.ranks[self.index];
+                if record.replayed_until.is_some_and(|until| now >= until) {
+                    record.replayed.clear();
+                    record.last_live = None;
+                }
+                record.replayed.extend(applied.iter().copied());
+                record.replayed_until = Some(now + self.config.replay_timeout);
+                shared.counts.primed_batches += applied.len() as u64;
+                shared.counts.clone()
+            };
+            if lost > 0 {
+                warn!(
+                    endpoint = %self.source.endpoint,
+                    rank = self.source.rank,
+                    from = first_lost.unwrap_or(0),
+                    to = last_lost,
+                    lost,
+                    applied = applied.len(),
+                    ?counts,
+                    "KV event relay reconciled deferred priming suffix against live gap; interior holes stay lost"
+                );
+            }
         }
         self.drain_contiguous_deferred_prime();
         false
@@ -2808,6 +2897,7 @@ impl Relaying<'_> {
             shared.counts.primed_batches += taken;
             shared.counts.clone()
         };
+        let deferred_count = self.deferred_prime.len();
         if unknown_before == 0 {
             info!(
                 endpoint = %self.source.endpoint,
@@ -2815,6 +2905,7 @@ impl Relaying<'_> {
                 first,
                 last,
                 batches = taken,
+                deferred = deferred_count,
                 ?counts,
                 "KV event relay primed from the publisher's replay at start"
             );
@@ -2825,6 +2916,7 @@ impl Relaying<'_> {
                 first,
                 last,
                 batches = taken,
+                deferred = deferred_count,
                 unknown_before,
                 ?counts,
                 "KV event relay primed from the publisher's replay at start; the replay no \
@@ -2854,6 +2946,21 @@ impl Relaying<'_> {
             },
             None => Vec::new(),
         };
+        // Pre-validate the held live batch against the replay buffer before
+        // committing any prefix or holes, so a publisher restart across the gap
+        // leaves the rank untouched and ready for immediate re-priming.
+        let held_seq = to.saturating_add(1);
+        if replies
+            .iter()
+            .any(|(seq, payload)| *seq == held_seq && payload_digest(payload) != held_live_digest)
+        {
+            return Filled {
+                recovered: 0,
+                lost: 0,
+                unknown_before: 0,
+                conflict: true,
+            };
+        }
         let mut expected = from;
         let mut filled = Filled {
             recovered: 0,
@@ -2867,20 +2974,13 @@ impl Relaying<'_> {
             if sequence < expected {
                 continue;
             }
-            if sequence > expected.max(to.saturating_add(1)) {
+            if sequence > expected.max(held_seq) {
                 // Allow a rolled-forward buffer starting at the held live batch
                 // (`to + 1`) and any contiguous suffix after it, but never skip
                 // over `to + 1` or across an interior hole past `to`.
                 break;
             }
             let digest = (sequence > to).then(|| payload_digest(&payload));
-            if sequence == to.saturating_add(1) && digest != Some(held_live_digest) {
-                // Replay returned a different payload for the held live
-                // sequence: the publisher restarted across the gap, so abort
-                // recovery and let the caller resynchronize the rank.
-                filled.conflict = true;
-                break;
-            }
             if expected < sequence {
                 filled.lost += sequence - expected;
                 self.lose(expected, sequence - 1);
@@ -2895,7 +2995,7 @@ impl Relaying<'_> {
             filled.recovered += 1;
             expected = sequence + 1;
         }
-        if !filled.conflict && expected <= to {
+        if expected <= to {
             filled.lost += to + 1 - expected;
             self.lose(expected, to);
         }

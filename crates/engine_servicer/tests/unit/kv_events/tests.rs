@@ -1493,7 +1493,7 @@ async fn a_priming_hole_flushes_its_trailing_clear_when_the_publisher_goes_quiet
         topic: "kv".to_string(),
         history_batches: 100,
         history_bytes: 64 << 20,
-        replay_timeout: Duration::from_millis(150),
+        replay_timeout: Duration::from_secs(1),
         load_tick: DEFAULT_LOAD_TICK,
         heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
         heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
@@ -1504,12 +1504,12 @@ async fn a_priming_hole_flushes_its_trailing_clear_when_the_publisher_goes_quiet
         router: Some(router),
         relay,
     };
-    let batch1 = golden::bytes(golden::BATCH1);
-    // Prime with [0: store, 2: AllBlocksCleared] and then go quiet.
-    lab.answer_replay(0, &[(0, batch1), (2, cleared_payload())])
+    let stored0 = store_payload(1.0, &[42], None);
+    // Prime with [0: store block 42, 2: AllBlocksCleared] and then go quiet.
+    lab.answer_replay(0, &[(0, stored0), (2, cleared_payload())])
         .await;
-    // After the bounded wait (150 ms), sequence 1 is recorded lost and sequence 2
-    // (AllBlocksCleared) is applied so subscribers never see the stale store.
+    // After the bounded wait (1 s), sequence 1 is recorded lost and sequence 2
+    // (AllBlocksCleared) is applied so subscribers never see the stale block 42.
     wait_relayed(&lab.relay, 2).await;
     let counts = lab.relay.counts();
     assert_eq!(counts.gap_batches_lost, 1);
@@ -1520,7 +1520,192 @@ async fn a_priming_hole_flushes_its_trailing_clear_when_the_publisher_goes_quiet
     assert_eq!(
         chunk.snapshot.as_ref().map(|s| s.blocks),
         Some(0),
-        "trailing AllBlocksCleared must clear blocks stored at sequence 0"
+        "trailing AllBlocksCleared must clear block 42 stored at sequence 0"
+    );
+}
+
+#[tokio::test]
+async fn a_conflicting_live_batch_at_cursor_after_deferred_drain_restarts_the_rank() {
+    let mut publisher = PubSocket::new();
+    let endpoint = publisher
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("publisher binds")
+        .to_string();
+    let mut router = RouterSocket::new();
+    let replay_endpoint = router
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("router binds")
+        .to_string();
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![RankSource {
+            rank: 0,
+            endpoint,
+            replay_endpoint: Some(replay_endpoint),
+            topic: None,
+        }],
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(2),
+        load_tick: DEFAULT_LOAD_TICK,
+        heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+    });
+    relay.start();
+    let mut lab = Lab {
+        publisher,
+        router: Some(router),
+        relay,
+    };
+    let stored0 = store_payload(1.0, &[10], None);
+    let stored1 = store_payload(2.0, &[11], None);
+    let stored2_a = store_payload(3.0, &[12], None);
+    let stored2_b = store_payload(4.0, &[99], None);
+
+    // Prime [0, 2=A], leaving 2 deferred behind hole 1.
+    lab.answer_replay(0, &[(0, stored0), (2, stored2_a)]).await;
+    wait_relayed(&lab.relay, 1).await;
+    let mut stream = lab.subscribe(0).expect("subscribed");
+    let _ = read(&mut stream).await;
+
+    // Live 1 arrives and triggers contiguous drain of deferred 2=A (cursor=2).
+    lab.publish(1, &stored1).await;
+    let b1 = read(&mut stream).await;
+    let b2 = read(&mut stream).await;
+    assert_eq!((b1.sequence_number, b2.sequence_number), (1, 2));
+
+    // A conflicting non-clearing live 2=B arrives while 2=A is still in the
+    // replay overlap window: must restart the rank with DATA_LOSS rather than
+    // silently discarding B as a duplicate.
+    lab.publish(2, &stored2_b).await;
+    let err = read_error(&mut stream).await;
+    assert_eq!(err.code(), tonic::Code::DataLoss);
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+}
+
+#[tokio::test]
+async fn flushing_deferred_prime_does_not_revive_expired_pre_hole_entries() {
+    let mut publisher = PubSocket::new();
+    let endpoint = publisher
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("publisher binds")
+        .to_string();
+    let mut router = RouterSocket::new();
+    let replay_endpoint = router
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("router binds")
+        .to_string();
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![RankSource {
+            rank: 0,
+            endpoint,
+            replay_endpoint: Some(replay_endpoint),
+            topic: None,
+        }],
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(1),
+        load_tick: DEFAULT_LOAD_TICK,
+        heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+    });
+    relay.start();
+    let mut lab = Lab {
+        publisher,
+        router: Some(router),
+        relay,
+    };
+    let clear = cleared_payload();
+    let stored2 = store_payload(2.0, &[77], None);
+
+    // Prime [0: AllBlocksCleared, 2: store 77] and let the bounded wait flush 2.
+    lab.answer_replay(0, &[(0, clear.clone()), (2, stored2)])
+        .await;
+    wait_relayed(&lab.relay, 2).await;
+    let mut stream = lab.subscribe(2).expect("caught up");
+
+    // A byte-identical restart clear at sequence 0 after the flush must be
+    // treated as a restart (DATA_LOSS), NOT masked as a duplicate of expired 0.
+    lab.publish(0, &clear).await;
+    let err = read_error(&mut stream).await;
+    assert_eq!(err.code(), tonic::Code::DataLoss);
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+}
+
+#[tokio::test]
+async fn a_conflicting_restart_recovery_does_not_commit_stale_prefix_and_reprimes() {
+    let mut publisher = PubSocket::new();
+    let endpoint = publisher
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("publisher binds")
+        .to_string();
+    let mut router = RouterSocket::new();
+    let replay_endpoint = router
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("router binds")
+        .to_string();
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![RankSource {
+            rank: 0,
+            endpoint,
+            replay_endpoint: Some(replay_endpoint),
+            topic: None,
+        }],
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(2),
+        load_tick: DEFAULT_LOAD_TICK,
+        heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+    });
+    relay.start();
+    let mut lab = Lab {
+        publisher,
+        router: Some(router),
+        relay,
+    };
+    let stored = |ts, h| store_payload(ts, &[h], None);
+    lab.answer_replay(
+        0,
+        &[
+            (0, stored(1.0, 1)),
+            (1, stored(2.0, 2)),
+            (2, stored(3.0, 3)),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 3).await;
+    lab.publish(3, &stored(4.0, 4)).await;
+    wait_relayed(&lab.relay, 4).await;
+    let mut stream = lab.subscribe(3).expect("caught up");
+
+    // Sequence regression at 2 triggers restart + recover_start for 0..=1,
+    // holding live 2=A (joined_late(2) == true). Replay answers with
+    // [0: stale block 99, 2: clear] (conflicting at 2!): fill must NOT commit
+    // 0's stale block, and re-prime must succeed from the newer incarnation.
+    lab.publish(2, &stored(5.0, 5)).await;
+    let err = read_error(&mut stream).await;
+    assert_eq!(err.code(), tonic::Code::DataLoss);
+    lab.answer_replay(0, &[(0, stored(6.0, 99)), (2, cleared_payload())])
+        .await;
+    // The scheduled immediate re-prime asks replay from 0 and installs clean state.
+    lab.answer_replay(0, &[(0, stored(7.0, 500))]).await;
+    wait_relayed(&lab.relay, 5).await;
+    let mut fresh = lab.subscribe(0).expect("re-primed history");
+    let chunk = read(&mut fresh).await;
+    assert_eq!(chunk.sequence_number, 0);
+    assert_eq!(
+        stored_hashes(&chunk),
+        vec![(None, vec![500])],
+        "re-prime must carry only the clean incarnation's block 500, not stale block 99"
     );
 }
 
