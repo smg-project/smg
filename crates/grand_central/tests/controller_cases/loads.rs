@@ -43,7 +43,7 @@ use tonic::{codegen::tokio_stream::wrappers::ReceiverStream, Code, Streaming};
 
 use crate::{
     config,
-    engines::polled_engine,
+    engines::{mock_engine, polled_engine},
     net::{http_get, loopback},
     ready, stating,
 };
@@ -122,20 +122,20 @@ fn series(page: &str, name: &str) -> Option<u64> {
 }
 
 /// The serve runs the load monitor while the replica leads, and the admin
-/// page's load series read the monitor's counts. A worker on a connection
-/// that serves no stream of its load records is polled, and a worker with
-/// a gauge page alone is read over HTTP. The monitor publishes a report of
-/// each. The second's states its page's gauges, over the queue bound its
+/// page's load series read the monitor's counts. A gRPC worker's report
+/// comes from the records its stream pushes, and no tick polls it. A worker
+/// with a gauge page alone is read over HTTP. The monitor publishes a report
+/// of each. The second's states its page's gauges, over the queue bound its
 /// row states: one overload verdict moves, once.
 #[tokio::test]
 async fn the_serve_runs_the_load_monitor_and_renders_its_counts() {
     const PATIENCE: Duration = Duration::from_secs(30);
 
-    let (addr, _engine) = polled_engine(1).await.expect("a mock engine");
+    let (addr, _engine) = mock_engine(1).await.expect("a mock engine");
     let (read, _server) = metrics_server(METRICS_TEXT)
         .await
         .expect("a metrics server");
-    let polled = format!("http://{addr}");
+    let pushing = format!("http://{addr}");
     let mut configuration = config();
     configuration.load_poll_interval = Duration::from_secs(1);
     let controller = Controller::bind(configuration)
@@ -144,7 +144,7 @@ async fn the_serve_runs_the_load_monitor_and_renders_its_counts() {
     let admin = controller.addresses().admin;
     let (store, loads) = (controller.store(), controller.loads());
     let holder = controller.workers();
-    ready_row(&holder, &store, &polled, WireModes::GRPC, None).expect("the polled row");
+    ready_row(&holder, &store, &pushing, WireModes::GRPC, None).expect("the pushing row");
     ready_row(&holder, &store, &read, WireModes::HTTP, Some(4)).expect("the read row");
     let (stop, stopped) = oneshot::channel::<()>();
     let serve = controller.serve(async {
@@ -158,12 +158,11 @@ async fn the_serve_runs_the_load_monitor_and_renders_its_counts() {
             assert_eq!(status, 200);
             let reported = {
                 let reports = loads.borrow();
-                reports.report(&polled).is_some() && reports.report(&read).is_some()
+                reports.report(&pushing).is_some() && reports.report(&read).is_some()
             };
             let counted = [
-                ("load_polls_total{mode=\"poll\"}", 1),
                 ("load_scrapes_total", 1),
-                ("load_rows_total", 2),
+                ("load_rows_total", 1),
                 ("overload_flips_total", 1),
             ]
             .iter()
@@ -173,10 +172,15 @@ async fn the_serve_runs_the_load_monitor_and_renders_its_counts() {
             }
             assert!(
                 started.elapsed() < PATIENCE,
-                "the load monitor polls both workers from the serve: {page}"
+                "the load monitor reads both workers from the serve: {page}"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
+        assert_eq!(
+            series(&page, "load_polls_total{mode=\"poll\"}"),
+            Some(0),
+            "{page}"
+        );
         assert_eq!(
             series(&page, "load_scrape_failures_total{reason=\"no_load\"}"),
             Some(0),

@@ -19,7 +19,10 @@ use crate::{
     common_proto::{kv_cache_event, EngineLoad, KvEventBatch, KvSnapshotChunk},
     connection::engine::{EngineConnection, LoadRecordStream},
     health::liveness,
-    identity::{basic::Worker, endpoint::Endpoint},
+    identity::{
+        basic::{ConnectionMode, Worker},
+        endpoint::Endpoint,
+    },
     load::monitor::WorkerMonitor,
     metrics::writers::Metrics,
     registry::Generation,
@@ -61,6 +64,10 @@ pub trait PushedLoadSink: Send + Sync {
         record: &EngineLoad,
         received_at: Instant,
     );
+
+    /// A new stream of `worker` opened: the records before it may be from
+    /// another frontend ([`WorkerMonitor::note_stream_opened`]).
+    fn stream_opened(self: Arc<Self>, worker: &Arc<dyn Worker>);
 }
 
 impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
@@ -72,6 +79,10 @@ impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
         received_at: Instant,
     ) {
         self.apply_pushed_load(worker, dp_rank, record, received_at);
+    }
+
+    fn stream_opened(self: Arc<Self>, worker: &Arc<dyn Worker>) {
+        self.note_stream_opened(worker);
     }
 }
 
@@ -394,9 +405,11 @@ impl Rounds {
     /// worker) it says to the sink what the stream brings and, on exit, that
     /// the worker left; without one it streams the worker's load records
     /// alone. Exits when `shutdown_rx` fires or the backend returns
-    /// `Unimplemented`. A panic inside a round is an exit too: the sink
-    /// hears that the worker left, then the panic goes on to the task that
-    /// runs the loop. This is the one place that ends the task.
+    /// `Unimplemented`; an events subscription refused so goes on to the
+    /// load records alone where the monitor wants them. A panic inside a
+    /// round is an exit too: the sink hears that the worker left, then the
+    /// panic goes on to the task that runs the loop. This is the one place
+    /// that ends the task.
     pub(super) async fn subscription_loop<S>(
         worker: Arc<dyn Worker>,
         worker_url: String,
@@ -443,11 +456,22 @@ impl Rounds {
             // On to the task that runs the loop, which reports it.
             Err(panic) => std::panic::resume_unwind(panic),
         };
-        // The gauge is the events subscription's: a loads-only one a backend
-        // refuses leaves the worker on the poll, which is the designed
-        // fallback.
+        // The gauge is the events subscription's. A servicer that serves no
+        // events still streams the load records, and a gRPC worker's load
+        // comes from no poll: its load stream follows the refusal.
         if unsupported && events {
             Metrics::set_kv_events_unavailable(&worker_url, true);
+            if load_sink.is_some() {
+                let loads = WorkerSubscription::<S> {
+                    worker: &worker,
+                    worker_url: &worker_url,
+                    role: Role::Loads,
+                    model_id: &model_id,
+                    load_sink: load_sink.as_ref(),
+                    wake: wake.as_ref(),
+                };
+                Self::rounds_to_end(&loads, &mut shutdown_rx).await;
+            }
         }
     }
 
@@ -552,6 +576,9 @@ impl Rounds {
                 if let Role::Index { sink, id } = sub.role {
                     sink.reconnected(id);
                 }
+                if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
+                    sink.stream_opened(sub.worker);
+                }
                 liveness::on_contact(sub.worker);
                 stream
             }
@@ -581,6 +608,15 @@ impl Rounds {
                              prefix tree only when no worker of it publishes \
                              events"
                         ),
+                        Role::Loads if *sub.worker.connection_mode() == ConnectionMode::Grpc => {
+                            warn!(
+                                worker_url = %Endpoint::redacted_str(worker_url),
+                                "Backend does not implement SubscribeKvEvents, \
+                                 disabling the load stream for this worker; this host \
+                                 gets no load for it, so load-aware routing and \
+                                 overload protection read it as idle"
+                            );
+                        }
                         Role::Loads => info!(
                             worker_url = %Endpoint::redacted_str(worker_url),
                             "Backend does not implement SubscribeKvEvents, \
@@ -992,6 +1028,7 @@ fn count_snapshot_chunk(
 mod tests {
     use std::sync::Mutex;
 
+    use tokio::sync::mpsc;
     use tonic::Status;
     use tracing_test::traced_test;
 
@@ -999,7 +1036,7 @@ mod tests {
     use crate::{
         common_proto as common,
         connection::engine::{EngineConnector, ZmqLink},
-        identity::basic::{ConnectionMode, StallReason},
+        identity::basic::StallReason,
         test_support::{
             no_health_check, BasicWorkerBuilder, LoadReaders, Script, ScriptedEngine,
             WorkerMonitor, WorkerRegistry,
@@ -1753,6 +1790,164 @@ mod tests {
             .filter(|call| !call.starts_with("cursor"))
             .collect();
         assert_eq!(said, ["reconnected 7", "admit 7 rank 0 seq 1", "removed 7"]);
+    }
+
+    /// A servicer whose engine publishes no events refuses the events
+    /// subscription and still streams the load records: the worker's load
+    /// stream follows the refusal, since its load comes from no poll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_events_refusal_goes_on_to_the_load_records_stream() {
+        let (worker, engine) = connected(Script::RefuseEvents(Status::unimplemented(
+            "the engine publishes no events",
+        )));
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&worker));
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let loads = Arc::downgrade(&monitor);
+        let loads: Weak<dyn PushedLoadSink> = loads;
+        let sink = Arc::new(Said::default());
+        let (leave, leaving) = oneshot::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the case awaits the task to its end"
+        )]
+        let task = tokio::spawn(Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            Some((Arc::clone(&sink), 7)),
+            "m".to_string(),
+            leaving,
+            Some(loads),
+        ));
+
+        let asked = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let asked: Vec<bool> = engine
+                    .calls()
+                    .iter()
+                    .map(|(request, _)| request.loads_only)
+                    .collect();
+                if asked.len() >= 2 {
+                    return asked;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the load records are asked for after the refusal");
+        assert_eq!(asked, [false, true], "the events, then the load records");
+        leave.send(()).expect("the task holds its end");
+        task.await.expect("the task ends at the removal");
+        assert!(
+            sink.calls().iter().any(|call| call == "removed 7"),
+            "the sink hears that the worker left before the load stream"
+        );
+    }
+
+    /// What a stream hands the load sink, sent in order.
+    struct HeardLoads(mpsc::UnboundedSender<String>);
+
+    impl PushedLoadSink for HeardLoads {
+        fn push_load(
+            self: Arc<Self>,
+            _worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            _record: &EngineLoad,
+            _received_at: Instant,
+        ) {
+            self.0
+                .send(format!("rank {dp_rank}"))
+                .expect("the case listens");
+        }
+
+        fn stream_opened(self: Arc<Self>, _worker: &Arc<dyn Worker>) {
+            self.0.send("opened".to_string()).expect("the case listens");
+        }
+    }
+
+    /// Each connect tells the load sink a stream opened before its records.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_connect_tells_the_load_sink_a_stream_opened_before_its_records() {
+        let record = |rank| KvEventBatch {
+            dp_rank: Some(rank),
+            load: Some(EngineLoad {
+                load_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (worker, _engine) = connected(Script::Stream(vec![Ok(record(0)), Ok(record(1))]));
+        let (heard, mut hearing) = mpsc::unbounded_channel();
+        let sink = Arc::new(HeardLoads(heard));
+        let loads = Arc::downgrade(&sink);
+        let loads: Weak<dyn PushedLoadSink> = loads;
+        let (leave, leaving) = oneshot::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the case awaits the task to its end"
+        )]
+        let task = tokio::spawn(Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            None::<KvEventFeed<Said>>,
+            "m".to_string(),
+            leaving,
+            Some(loads),
+        ));
+
+        let mut said = Vec::new();
+        while said.len() < 6 {
+            let next = tokio::time::timeout(Duration::from_secs(5), hearing.recv()).await;
+            said.push(
+                next.expect("the stream reconnects")
+                    .expect("the sink is held"),
+            );
+        }
+        leave.send(()).expect("the task holds its end");
+        task.await.expect("the task ends at the removal");
+        assert_eq!(
+            said,
+            ["opened", "rank 0", "rank 1", "opened", "rank 0", "rank 1"]
+        );
+    }
+
+    #[traced_test]
+    #[tokio::test]
+    async fn a_loads_refusal_keeps_zmq_polled_and_warns_idle_for_grpc() {
+        let run = |url: &'static str, mode: ConnectionMode| async move {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(mode)
+                    .engine_connection(ScriptedEngine::new(Script::Refuse(Status::unimplemented(
+                        "no stream",
+                    ))))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            let (_leave, leaving) = oneshot::channel();
+            Rounds::subscription_loop(
+                Arc::clone(&worker),
+                worker.url().to_string(),
+                None::<KvEventFeed<Said>>,
+                "m".to_string(),
+                leaving,
+                None,
+            )
+            .await;
+        };
+        run("tcp://zmq-w:5555", ConnectionMode::Zmq).await;
+        assert!(logs_contain("its load stays polled"));
+        assert!(!logs_contain("read it as idle"));
+
+        run("grpc://grpc-w:50051", ConnectionMode::Grpc).await;
+        assert!(logs_contain("read it as idle"));
     }
 
     /// A connector whose connect never answers, as a dial does to an address
