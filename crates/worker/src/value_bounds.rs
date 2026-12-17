@@ -1,5 +1,5 @@
 //! The bounds a load report keeps an engine's ranks and named values under, and the read of a
-//! `values` key off the wire. Every path a list arrives by is held to the tests here: a pushed
+//! `values` key off the wire. Every path a list arrives by is held to the one test here: a pushed
 //! record's entries where the record is read, a polled answer's list where the load monitor
 //! takes it.
 

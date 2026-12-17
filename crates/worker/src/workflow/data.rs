@@ -71,8 +71,8 @@ pub struct WorkerRemovalWorkflowData<H> {
     /// window from them. In memory only.
     #[serde(skip, default)]
     pub drained_workers: Vec<Arc<dyn Worker>>,
-    /// The workers the registry step removed at those URLs: a same-URL replacement that landed
-    /// during the drain, rather than the worker found (transient).
+    /// The workers the registry step removed at those URLs, which can be a same-URL replacement
+    /// that landed during the drain rather than the worker found (transient).
     #[serde(skip, default)]
     pub removed_workers: Vec<Arc<dyn Worker>>,
 }

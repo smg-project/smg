@@ -168,10 +168,11 @@ fn plain_worker_warning(url: &str, ranks: usize, read: &str) -> String {
 /// - ZMQ: the spec's shape.
 ///
 /// An HTTP worker of several ranks keeps its shape only where one read of its load route holds a
-/// row for every rank; its rank workers read their loads there alone. Any other outcome of that
-/// read, a failed one too, leaves no shape and is logged, and the plain worker reads the engine's
-/// own gauges. The route is not read where the host keeps its own load source for the worker,
-/// which then serves each rank's load.
+/// row for every rank: its rank workers read their loads there alone, so without those rows none
+/// would report a load or be held back as overloaded. Any other outcome of that read, a failed
+/// one too, leaves no shape and is logged, and the plain worker reads the engine's own gauges.
+/// The route is not read where the host keeps its own load source for the worker, which then
+/// serves each rank's load.
 pub struct DiscoverDpInfoStep;
 
 #[async_trait]
