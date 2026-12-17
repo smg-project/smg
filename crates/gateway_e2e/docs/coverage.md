@@ -2,7 +2,7 @@
 
 `gateway-e2e coverage` counts which parts of the policy spec the cells use.
 It reads the spec's schema, `crates/grand_central/policyspec.schema.json`,
-and the `spec.yaml` of every cell.
+and the `spec.yaml` and accepted replacement specs of every cell.
 
 | Command | What it does |
 |---|---|

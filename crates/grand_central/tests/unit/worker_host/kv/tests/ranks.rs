@@ -1719,3 +1719,72 @@ fn a_take_asks_the_holder_in_the_hold_that_writes_its_row() {
     assert_eq!(outcome, BatchOutcome::Skipped);
     assert_eq!(asks(), (3, 3), "its route, then the take's two reads");
 }
+
+/// `take` hides a transitioning row from `written_view` (both its displaced
+/// owner and its new owner) until `tables.removed(row)` finishes clearing the
+/// lane, and latches `has_other_ranks` on the claiming feed so own-row
+/// admissions publish the summed gauge.
+#[test]
+fn a_take_publishes_its_written_snapshot_only_after_clearing_the_lane() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let store = |hash| Data::Stored(wide_store(hash, 16));
+    // First give `upper` to `other`, then move it back under `lower` so `take`
+    // must displace an existing published owner while clearing the lane.
+    let other = f.other(OTHER);
+    assert_eq!(f.write(rank_facts(UPPER, OTHER, 1)), upper);
+    assert_eq!(
+        f.sink.admit(other, 1, facts(1), &batch([store(99)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        f.sink
+            .written_view
+            .load()
+            .get(&upper)
+            .map(|entry| entry.stream),
+        Some(other)
+    );
+    assert_eq!(f.write(rank_facts(UPPER, URL, 1)), upper);
+
+    let (sink, lower) = (&f.sink, f.lower);
+    let take_call = || {
+        assert_eq!(
+            sink.admit(lower, 1, facts(1), &batch([store(1)])),
+            BatchOutcome::Applied
+        );
+    };
+    let during_clear = || {
+        // Wait briefly once `rows` is locked so `take` is parked inside
+        // `tables.removed(upper)` before checking `written_view`.
+        if sink.rows.try_lock().is_some() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sink.rows.try_lock().is_none().then(|| {
+            sink.written_view
+                .load()
+                .get(&upper)
+                .map(|entry| entry.stream)
+        })
+    };
+    let seen_during_clear = at_its_clear(&f.tables, upper, 1, 2, take_call, during_clear);
+    assert_eq!(
+        seen_during_clear, None,
+        "written_view must hide both displaced and new owners until the lane clear completes"
+    );
+    assert_eq!(
+        sink.written_view
+            .load()
+            .get(&upper)
+            .map(|entry| entry.stream),
+        Some(lower)
+    );
+    // Own-row admission on a stream that writes another rank takes the summed gauge path.
+    assert!(
+        f.feed().has_other_ranks.load(Ordering::Acquire),
+        "take must latch has_other_ranks on the claiming feed"
+    );
+    assert_eq!(f.admit(0, 1, store(2)), BatchOutcome::Applied);
+    assert_eq!(sink.held(lower), 2);
+}

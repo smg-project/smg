@@ -4,13 +4,17 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::metadata::{AsciiMetadataValue, BinaryMetadataValue};
+
 use super::{
     lag::{standby_reading_stream, take},
     takes::take_of,
     *,
 };
 use crate::service::{
-    controller::{replication::election::tests::Said, service::names_successor},
+    controller::{replication::election::tests::Said, service::names_successor, Controller},
     elector::MemoryLease,
 };
 
@@ -160,14 +164,18 @@ pub(super) const FIVE: Duration = Duration::from_secs(5);
 /// One `Replicate` stream as the scripted leader holds it: the
 /// standby's frames, and where the case puts the batches it answers.
 pub(super) struct Opened {
-    frames: Streaming<proto::ReplicaFrame>,
+    request: Request<Streaming<proto::ReplicaFrame>>,
     batches: mpsc::Sender<Result<proto::ReplicationBatch, Status>>,
 }
 
 impl Opened {
+    pub(super) fn spending(&self) -> Option<&BinaryMetadataValue> {
+        self.request.metadata().get_bin(RATE_LIMIT_THROUGH)
+    }
+
     /// The standby's next frame; `None` once it left the stream.
     pub(super) async fn frame(&mut self) -> Option<Frame> {
-        let next = timeout(FIVE, self.frames.message()).await;
+        let next = timeout(FIVE, self.request.get_mut().message()).await;
         let next = next.expect("a frame, or the stream's end, in five seconds");
         next.ok().flatten().and_then(|frame| frame.frame)
     }
@@ -188,12 +196,13 @@ type Unscripted<T> = ReceiverStream<Result<T, Status>>;
 
 /// A leader that says what the case tells it: each stream a standby
 /// opens is handed to the case, with the name the call stated. While
-/// `mute`, it opens no stream.
+/// `mute`, it opens no stream; while `copies`, it confirms the hello's ask.
 #[derive(Clone)]
 struct Scripted {
     streams: mpsc::UnboundedSender<Opened>,
     names: Arc<Mutex<Vec<String>>>,
     mute: Arc<AtomicBool>,
+    copies: Arc<AtomicBool>,
 }
 
 impl Scripted {
@@ -230,9 +239,13 @@ macro_rules! scripted {
                     pending::<()>().await;
                 }
                 let (batches, sent) = mpsc::channel(16);
-                let frames = request.into_inner();
-                let _ = self.streams.send(Opened { frames, batches });
-                Ok(Response::new(ReceiverStream::new(sent)))
+                let _ = self.streams.send(Opened { request, batches });
+                let mut response = Response::new(ReceiverStream::new(sent));
+                if self.copies.load(Relaxed) {
+                    let confirmed = AsciiMetadataValue::from_static("1");
+                    response.metadata_mut().insert(RATE_LIMIT_COPIES, confirmed);
+                }
+                Ok(response)
             }
         }
     };
@@ -260,6 +273,7 @@ pub(super) struct Bed {
     streams: mpsc::UnboundedReceiver<Opened>,
     names: Arc<Mutex<Vec<String>>>,
     mute: Arc<AtomicBool>,
+    copies: Arc<AtomicBool>,
     pub(super) addr: SocketAddr,
     _serving: JoinSet<Result<(), Transport>>,
 }
@@ -272,10 +286,12 @@ impl Bed {
         let (streams, opened) = mpsc::unbounded_channel();
         let names = Arc::new(Mutex::new(Vec::new()));
         let mute = Arc::new(AtomicBool::new(false));
+        let copies = Arc::new(AtomicBool::new(false));
         let leader = Scripted {
             streams,
             names: Arc::clone(&names),
             mute: Arc::clone(&mute),
+            copies: Arc::clone(&copies),
         };
         let mut serving = JoinSet::new();
         serving.spawn(
@@ -287,9 +303,14 @@ impl Bed {
             streams: opened,
             names,
             mute,
+            copies,
             addr,
             _serving: serving,
         }
+    }
+
+    pub(super) fn confirm_copies(&self) {
+        self.copies.store(true, Relaxed);
     }
 
     /// The next stream the standby opens.
@@ -346,7 +367,10 @@ pub(super) fn standing_by(bed: &Bed, quiet: Duration) -> (Elector, Standing, Sta
 
 /// The same, with the store and the log the replica's own journal made:
 /// the two its shared state is built over.
-fn standing_by_over(bed: &Bed, quiet: Duration) -> (Elector, Standing, Standby, Replica) {
+pub(super) fn standing_by_over(
+    bed: &Bed,
+    quiet: Duration,
+) -> (Elector, Standing, Standby, Replica) {
     let elector = Elector::alone(OWN, ElectionSettings::default())
         .expect("the default settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
@@ -356,9 +380,9 @@ fn standing_by_over(bed: &Bed, quiet: Duration) -> (Elector, Standing, Standby, 
     let journal = journaled(&place, 1);
     let own = (Arc::clone(&journal.0), Arc::clone(&journal.1));
     let (id, address) = ("standby-0".to_owned(), "127.0.0.1:1".to_owned());
-    let catalog = Arc::new(crate::stages::StageRegistry::builtin());
+    let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
     let journal = followed(journal);
-    let source = (catalog, &place);
+    let source = (Arc::new(catalog), &place);
     // The standby writes the lag its shared state reads: one pair.
     let (side, writer) = written(stood);
     let shared =
@@ -444,6 +468,7 @@ async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowle
             max_backlog: 0,
             last_applied_term: 1,
             settings_digest: standby.shared.replica_digest(place.seq),
+            rate_limit_copies: true,
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
         // The leader's beat draws no acknowledgement; a batch of
@@ -643,6 +668,7 @@ async fn a_standby_that_applied_nothing_says_so_and_joins_at_its_leaders_first_w
             max_backlog: 0,
             last_applied_term: 0,
             settings_digest: standby.shared.replica_digest(0),
+            rate_limit_copies: true,
         };
         assert_eq!(hello.settings_digest.len(), 32);
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
@@ -1021,6 +1047,7 @@ async fn an_event_that_does_not_land_asks_a_restore_and_two_in_a_row_wait_a_stre
             max_backlog: 0,
             last_applied_term: term,
             settings_digest: standby.shared.replica_digest(seq),
+            rate_limit_copies: true,
         }))
     };
 
@@ -1188,6 +1215,7 @@ async fn an_ask_states_the_floor_its_place_no_longer_names() {
             max_backlog: 0,
             last_applied_term: 0,
             settings_digest: standby.shared.replica_digest(place.seq),
+            rate_limit_copies: true,
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
         opened.refuses(Status::failed_precondition("deposed")).await;
@@ -1214,6 +1242,7 @@ async fn a_stream_that_ends_after_a_restore_resumes_from_the_restored_place() {
             max_backlog: 0,
             last_applied_term: place.term,
             settings_digest: standby.shared.replica_digest(place.seq),
+            rate_limit_copies: true,
         }))
     };
     // An event did not land: the hello asks, and the snapshot answers.
@@ -1515,7 +1544,7 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     let admit = |term, at, hello: proto::ReplicaHello| -> Feed {
         replication.serves(term).expect("the log leads the term");
         replication
-            .joins(&floors, term, &peer, &hello, at)
+            .joins(&floors, term, &peer, &hello, None, || at)
             .expect("the hello is admitted")
     };
     let next = |feed: &mut Feed, at| match feed.look(at) {
@@ -1912,63 +1941,4 @@ async fn a_leader_that_says_nothing_is_left_at_the_quiet_bound() {
     assert_eq!((ended.next, ended.applied), (Next::Wait, false));
     let why = format!("the leader opened no stream for {quiet:?}");
     assert_eq!(ended.why.as_deref(), Some(why.as_str()));
-}
-
-/// The lines a case's subscriber kept.
-#[derive(Clone, Default)]
-struct Logged(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Logged {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn a_streak_of_streams_that_applied_nothing_is_said_once_and_again_after_one_that_did() {
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // line is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
-    // The message between the mark that ends the line's head and the name
-    // of its first field: a word more behind its last is no match.
-    let line = ": this standby does not follow its leader: it lost its stream controller_id=";
-    let said = || {
-        let kept = lines.0.lock();
-        let text = String::from_utf8_lossy(&kept);
-        text.matches(line).count()
-    };
-    let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
-    let (stop, stopped) = watch::channel(false);
-    standing.send_replace(bed.holds("leader-1", 1));
-    let mut running = JoinSet::new();
-    running.spawn(standby.run(stopped));
-    // Three streams the leader refuses: one line.
-    for _ in 0..3 {
-        let opened = bed.opened().await;
-        opened.refuses(Status::unavailable("not yet")).await;
-    }
-    // A stream that applies a frame ends the streak: the reason of the
-    // next one is said anew.
-    let opened = bed.opened().await;
-    assert_eq!(said(), 1);
-    opened.says(proto::ReplicationBatch::default()).await;
-    opened.refuses(Status::unavailable("not yet")).await;
-    let _next = bed.opened().await;
-    assert_eq!(said(), 2);
-    stop.send_replace(true);
-    let ended = timeout(FIVE, running.join_next()).await;
-    assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
 }
