@@ -139,6 +139,21 @@ pub struct HealthAnswer {
     pub message: String,
 }
 
+/// Transport-layer provenance handed to [`PrimaryStatusKind::from_status`] so
+/// every engine adapter maps primary `get_loads` errors through one rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryErrorOrigin {
+    /// Wire-level status with no local error source attached (server or L7
+    /// proxy reply).
+    WireStatus,
+    /// Connection-level transport failure (`GOAWAY`, socket I/O, keep-alive
+    /// timeout, or TCP/DNS dial failure).
+    TransportFailure,
+    /// Non-connection fault (single-stream `RST_STREAM` pushback or local
+    /// client error such as send-policy refusal or protobuf decode failure).
+    Inconclusive,
+}
+
 /// Classification of an error status returned by [`EngineConnection::get_loads`]
 /// when confirming primary-channel reachability after an isolated KV-event
 /// transport failure.
@@ -148,14 +163,34 @@ pub enum PrimaryStatusKind {
     /// though it does not implement `GetLoads` (`Unimplemented` with no
     /// client-side transport error source).
     ServerReply,
-    /// The primary transport itself failed (connect/dial failure, keep-alive
-    /// timeout, or HTTP/2 stream/connection fault such as GOAWAY or I/O reset).
+    /// The primary path itself is unreachable (connect/dial failure, keep-alive
+    /// timeout, connection-level HTTP/2 fault such as GOAWAY or I/O close, or a
+    /// sourceless wire connection-code status such as an L7 proxy's
+    /// `Unavailable`).
     TransportFailure,
-    /// Neither a proven `Unimplemented` server reply nor a proven peer
-    /// transport outage (for example an engine-returned `Unavailable` such as
-    /// missing load-page geometry or a connecting backend, a local send-policy
-    /// refusal, or another client-side error); leave worker liveness unchanged.
+    /// Neither a proven `Unimplemented` server reply nor a primary outage (for
+    /// example a single-stream `RST_STREAM` pushback, an engine application
+    /// `Internal` error, a local send-policy refusal, or a protobuf decode
+    /// failure); leave worker liveness unchanged.
     Inconclusive,
+}
+
+impl PrimaryStatusKind {
+    /// Map a failed primary `get_loads` status and its transport-layer
+    /// provenance into a single liveness verdict.
+    pub fn from_status(status: &tonic::Status, origin: PrimaryErrorOrigin) -> Self {
+        match origin {
+            PrimaryErrorOrigin::TransportFailure => Self::TransportFailure,
+            PrimaryErrorOrigin::Inconclusive => Self::Inconclusive,
+            PrimaryErrorOrigin::WireStatus if status.code() == tonic::Code::Unimplemented => {
+                Self::ServerReply
+            }
+            PrimaryErrorOrigin::WireStatus if liveness::is_connection_code(status.code()) => {
+                Self::TransportFailure
+            }
+            PrimaryErrorOrigin::WireStatus => Self::Inconclusive,
+        }
+    }
 }
 
 /// The label of [`EngineConnection::server_labels`] that carries the KV
@@ -241,18 +276,17 @@ pub trait EngineConnection: Any + Send + Sync {
     /// transport failure.
     ///
     /// gRPC adapters override this using the channel's error source chain so
-    /// transport faults (such as GOAWAY `Internal`, keep-alive timeouts, and
-    /// dial failures) are never mistaken for server replies and application
-    /// statuses (such as `Unimplemented` or engine-reported `Unavailable`) are
-    /// not mistaken for primary outages.
+    /// connection-level faults (such as GOAWAY `Internal`, keep-alive timeouts,
+    /// and dial failures) are never mistaken for server replies, while
+    /// single-stream resets (such as `RST_STREAM(ENHANCE_YOUR_CALM)`) and local
+    /// errors stay inconclusive.
     fn classify_primary_error(&self, status: &tonic::Status) -> PrimaryStatusKind {
-        if status.code() == tonic::Code::Unimplemented && status.source().is_none() {
-            PrimaryStatusKind::ServerReply
-        } else if liveness::is_connection_code(status.code()) {
-            PrimaryStatusKind::TransportFailure
+        let origin = if status.source().is_some() {
+            PrimaryErrorOrigin::Inconclusive
         } else {
-            PrimaryStatusKind::Inconclusive
-        }
+            PrimaryErrorOrigin::WireStatus
+        };
+        PrimaryStatusKind::from_status(status, origin)
     }
 
     /// Subscribe to the engine's KV cache events from `start_seq` on.

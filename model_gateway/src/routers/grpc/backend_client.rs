@@ -42,9 +42,8 @@ use smg_grpc_client::{
 use smg_worker::{
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
-        HealthAnswer, LoadRecordStream, LoadSource, PrimaryStatusKind, ZmqLink,
+        HealthAnswer, LoadRecordStream, LoadSource, PrimaryErrorOrigin, PrimaryStatusKind, ZmqLink,
     },
-    health::liveness,
     identity::{
         basic::{RuntimeType, Worker},
         builder,
@@ -547,26 +546,23 @@ impl EngineConnection for BackendClient {
     }
 
     fn classify_primary_error(&self, status: &tonic::Status) -> PrimaryStatusKind {
-        match self {
+        let origin = match self {
             Self::Grpc(_) => match classify_rpc_error(status) {
-                RpcErrorOrigin::TransportFailure => PrimaryStatusKind::TransportFailure,
-                RpcErrorOrigin::ServerStatus if status.code() == tonic::Code::Unimplemented => {
-                    PrimaryStatusKind::ServerReply
+                RpcErrorOrigin::TransportFailure => PrimaryErrorOrigin::TransportFailure,
+                RpcErrorOrigin::StreamReset | RpcErrorOrigin::LocalError => {
+                    PrimaryErrorOrigin::Inconclusive
                 }
-                RpcErrorOrigin::ServerStatus | RpcErrorOrigin::LocalError => {
-                    PrimaryStatusKind::Inconclusive
-                }
+                RpcErrorOrigin::ServerStatus => PrimaryErrorOrigin::WireStatus,
             },
             Self::Zmq(_) => {
-                if status.code() == tonic::Code::Unimplemented && status.source().is_none() {
-                    PrimaryStatusKind::ServerReply
-                } else if liveness::is_connection_code(status.code()) {
-                    PrimaryStatusKind::TransportFailure
+                if status.source().is_some() {
+                    PrimaryErrorOrigin::Inconclusive
                 } else {
-                    PrimaryStatusKind::Inconclusive
+                    PrimaryErrorOrigin::WireStatus
                 }
             }
-        }
+        };
+        PrimaryStatusKind::from_status(status, origin)
     }
 
     /// Load records over gRPC or from the native output cache.
@@ -2260,20 +2256,22 @@ mod tests {
                 before + 2,
                 "prepare_kv_events_channel({runtime:?}) must open a second TCP connection before subscribing"
             );
-            // Primary error classification uses the gRPC error source chain:
-            // server Unimplemented is a ServerReply, server application
-            // Unavailable (no transport source, e.g. TokenSpeed missing
-            // load-page geometry or a connecting backend) is Inconclusive, and
-            // transport errors (keep-alive timeout, h2 GOAWAY) are
-            // TransportFailure regardless of gRPC status code.
+            // Primary error classification combines the gRPC error source chain
+            // with liveness connection codes: server Unimplemented is a
+            // ServerReply; sourceless wire Unavailable (e.g. L7 proxy / crashed
+            // engine) and connection-level transport faults (keep-alive
+            // timeout, GOAWAY) are TransportFailure; sourceless application
+            // Internal (e.g. TokenSpeed) is Inconclusive.
             assert_eq!(
                 conn.classify_primary_error(&tonic::Status::unimplemented("no GetLoads")),
                 PrimaryStatusKind::ServerReply
             );
             assert_eq!(
-                conn.classify_primary_error(&tonic::Status::unavailable(
-                    "missing load-page geometry"
-                )),
+                conn.classify_primary_error(&tonic::Status::unavailable("proxy upstream closed")),
+                PrimaryStatusKind::TransportFailure
+            );
+            assert_eq!(
+                conn.classify_primary_error(&tonic::Status::internal("application error")),
                 PrimaryStatusKind::Inconclusive
             );
             use smg_grpc_client::{

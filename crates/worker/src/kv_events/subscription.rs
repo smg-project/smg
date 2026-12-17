@@ -806,14 +806,19 @@ impl Rounds {
     ///   `SiblingOnly` so reconnect uses `BackoffQuiet` without blocking on the
     ///   stall window.
     /// - `PrimaryStatusKind::TransportFailure` (connect/dial failure,
-    ///   keep-alive timeout, or HTTP/2 fault such as GOAWAY) confirms the
-    ///   primary is down too: call `on_contact_failed` at once so liveness
-    ///   vetoes on its normal stall threshold, and return `Other` so renewed
-    ///   contact shortens retry.
-    /// - `PrimaryStatusKind::Inconclusive` (such as an engine-reported
-    ///   `Unavailable` for missing load-page geometry or a connecting backend,
-    ///   or a local send-policy refusal) or a timeout leaves worker liveness
-    ///   unchanged and returns `Other`.
+    ///   keep-alive timeout, connection-level HTTP/2 fault such as GOAWAY, or a
+    ///   sourceless wire connection-code status such as an L7 proxy's
+    ///   `Unavailable`) confirms the primary is down too: call
+    ///   `on_contact_failed` at once so liveness vetoes on its normal stall
+    ///   threshold, and return `Other` so renewed contact shortens retry.
+    /// - `PrimaryStatusKind::Inconclusive` (such as a single-stream
+    ///   `RST_STREAM(ENHANCE_YOUR_CALM)` pushback, an application-level
+    ///   `Internal`, a local send-policy refusal, or a decode failure) leaves
+    ///   worker liveness unchanged, returning `SiblingOnly` (quiet exponential
+    ///   backoff) when no transport failure is pending so streaming inference
+    ///   tokens do not defeat backoff, and `Other` while a transport failure is
+    ///   already pending. A timeout leaves liveness unchanged and returns
+    ///   `Other`.
     async fn maybe_report_kv_transport_failure(
         worker: &Arc<dyn Worker>,
         backend_client: &dyn EngineConnection,
@@ -853,7 +858,14 @@ impl Rounds {
                         code = ?status.code(),
                         "Primary get_loads check was inconclusive after isolated KV transport failure; leaving liveness unchanged"
                     );
-                    KvTransportOutcome::Other
+                    let pending_failure = worker
+                        .runtime_state()
+                        .is_some_and(|state| state.transport_failure_pending());
+                    if pending_failure {
+                        KvTransportOutcome::Other
+                    } else {
+                        KvTransportOutcome::SiblingOnly
+                    }
                 }
             },
             Err(_) => {
@@ -2758,7 +2770,8 @@ mod tests {
             Dead,
             SlowTimeout,
             GoAwayInternal,
-            AppUnavailable,
+            AppInternal,
+            StreamPushback,
             InconclusivePolicy,
         }
 
@@ -2787,7 +2800,8 @@ mod tests {
                     x if x == PrimaryMode::GoAwayInternal as u8 => {
                         PrimaryStatusKind::TransportFailure
                     }
-                    x if x == PrimaryMode::AppUnavailable as u8
+                    x if x == PrimaryMode::AppInternal as u8
+                        || x == PrimaryMode::StreamPushback as u8
                         || x == PrimaryMode::InconclusivePolicy as u8 =>
                     {
                         PrimaryStatusKind::Inconclusive
@@ -2822,8 +2836,11 @@ mod tests {
                     x if x == PrimaryMode::GoAwayInternal as u8 => {
                         Err(Status::internal("h2 GOAWAY"))
                     }
-                    x if x == PrimaryMode::AppUnavailable as u8 => {
-                        Err(Status::unavailable("missing load-page geometry"))
+                    x if x == PrimaryMode::AppInternal as u8 => {
+                        Err(Status::internal("tokenspeed scheduler internal error"))
+                    }
+                    x if x == PrimaryMode::StreamPushback as u8 => {
+                        Err(Status::resource_exhausted("RST_STREAM ENHANCE_YOUR_CALM"))
                     }
                     x if x == PrimaryMode::InconclusivePolicy as u8 => {
                         Err(Status::unavailable("plaintext refused by send policy"))
@@ -2957,18 +2974,26 @@ mod tests {
             "GOAWAY Internal transport failure must not clear Unreachable veto"
         );
 
-        // 2c. Engine application `Unavailable` (e.g. TokenSpeed missing
-        //     load-page geometry or a connecting backend) and local
-        //     send-policy refusal are `Inconclusive`: they neither falsely
-        //     clear an existing `Unreachable` veto nor falsely veto a healthy
-        //     worker.
-        mode.store(PrimaryMode::AppUnavailable as u8, Ordering::Relaxed);
+        // 2c. Inconclusive primary errors (application `Internal`, stream-only
+        //     `RST_STREAM(ENHANCE_YOUR_CALM)` pushback, local send-policy
+        //     refusal) neither falsely clear an existing `Unreachable` veto
+        //     (keeping wake-on-contact `Backoff` while a failure is pending)
+        //     nor falsely veto a healthy worker.
+        mode.store(PrimaryMode::AppInternal as u8, Ordering::Relaxed);
         let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
         assert!(matches!(round, Round::Backoff));
         assert_eq!(
             worker.stall_reason(),
             Some(StallReason::Unreachable),
-            "application Unavailable must leave existing Unreachable veto unchanged"
+            "application Internal must leave existing Unreachable veto unchanged"
+        );
+        mode.store(PrimaryMode::StreamPushback as u8, Ordering::Relaxed);
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(matches!(round, Round::Backoff));
+        assert_eq!(
+            worker.stall_reason(),
+            Some(StallReason::Unreachable),
+            "stream-only pushback must leave existing Unreachable veto unchanged"
         );
         mode.store(PrimaryMode::InconclusivePolicy as u8, Ordering::Relaxed);
         let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
@@ -3005,19 +3030,26 @@ mod tests {
             .expect("recovering a demoted Unreachable worker via GetLoads must emit Connected");
         assert_eq!(connected.url, URL);
 
-        // On a healthy Ready worker, TokenSpeed application `Unavailable`
-        // (Inconclusive) must NOT mark `transport_failure_pending` or veto.
+        // On a healthy Ready worker with no transport failure pending,
+        // application `Internal` and stream-only `RST_STREAM` pushback
+        // (Inconclusive) must leave liveness untouched AND use `BackoffQuiet`
+        // so streaming inference tokens do not defeat exponential backoff.
         worker.set_status(WorkerStatus::Ready);
-        mode.store(PrimaryMode::AppUnavailable as u8, Ordering::Relaxed);
-        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
-        assert!(matches!(round, Round::Backoff));
-        assert!(
-            !worker
-                .runtime_state()
-                .expect("runtime state")
-                .transport_failure_pending(),
-            "application Unavailable (Inconclusive) must not taint a healthy worker"
-        );
+        for quiet_mode in [PrimaryMode::AppInternal, PrimaryMode::StreamPushback] {
+            mode.store(quiet_mode as u8, Ordering::Relaxed);
+            let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+            assert!(
+                matches!(round, Round::BackoffQuiet),
+                "inconclusive primary reply with no pending failure must use quiet backoff"
+            );
+            assert!(
+                !worker
+                    .runtime_state()
+                    .expect("runtime state")
+                    .transport_failure_pending(),
+                "inconclusive primary reply must not taint a healthy worker"
+            );
+        }
 
         // Also confirm Unimplemented on a fresh Ready worker returns BackoffQuiet
         // and leaves a wake permit that subscribe_with_deadline drains.

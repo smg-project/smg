@@ -46,7 +46,7 @@
 //! A response is decoded by prost from the frame's own bytes
 //! ([`FrameDecoder`]), not through tonic's view of its receive buffer.
 
-use std::{any::Any, cell::RefCell, marker::PhantomData};
+use std::{any::Any, cell::RefCell, marker::PhantomData, sync::Arc};
 
 use prost::{
     bytes::{Buf, BufMut, BytesMut},
@@ -136,9 +136,11 @@ impl<U: Message + Default> Decoder for FrameDecoder<U> {
         } else {
             U::decode(buf.copy_to_bytes(len))
         };
-        decoded
-            .map(Some)
-            .map_err(|error| Status::internal(error.to_string()))
+        decoded.map(Some).map_err(|error| {
+            let mut status = Status::internal(error.to_string());
+            status.set_source(Arc::new(error));
+            status
+        })
     }
 
     fn buffer_settings(&self) -> BufferSettings {

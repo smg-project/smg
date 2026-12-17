@@ -2644,21 +2644,28 @@ async fn diagnostics_name_the_peer_without_the_url_userinfo() {
     }
 }
 
-/// `classify_rpc_error` separates transport/dial faults (including GOAWAY
-/// `Internal` and keep-alive timeout), inconclusive local failures (such as
-/// send-policy refusals), and server-returned application statuses (including
-/// `Unavailable` for missing load-page geometry and `Unimplemented`).
+/// `classify_rpc_error` separates connection-level transport/dial faults
+/// (including real HTTP/2 GOAWAY and keep-alive timeout), single-stream resets
+/// (real HTTP/2 `RST_STREAM(ENHANCE_YOUR_CALM)` load pushback), local failures
+/// (send-policy refusal and real malformed protobuf responses through
+/// `FrameDecoder`), and sourceless wire/server statuses.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test loopback h2 peers are aborted before the test returns"
+)]
 #[tokio::test]
 async fn classify_rpc_error_distinguishes_transport_policy_and_server_statuses() {
-    // 1. Server application statuses (no client-side source) are ServerStatus,
-    //    even when the gRPC code is `Unavailable` (e.g. TokenSpeed missing
-    //    load-page geometry).
+    // 1. Wire/server statuses (no client-side source) are ServerStatus.
     assert_eq!(
         classify_rpc_error(&tonic::Status::unimplemented("no GetLoads")),
         RpcErrorOrigin::ServerStatus
     );
     assert_eq!(
-        classify_rpc_error(&tonic::Status::unavailable("missing load-page geometry")),
+        classify_rpc_error(&tonic::Status::unavailable("proxy upstream closed")),
+        RpcErrorOrigin::ServerStatus
+    );
+    assert_eq!(
+        classify_rpc_error(&tonic::Status::internal("application error")),
         RpcErrorOrigin::ServerStatus
     );
 
@@ -2668,17 +2675,13 @@ async fn classify_rpc_error_distinguishes_transport_policy_and_server_statuses()
         RpcErrorOrigin::TransportFailure
     );
 
-    // 3. Local send-policy refusal and other unrecognized client-side error
-    //    sources are LocalError (neither peer outage nor server reply).
+    // 3. Local send-policy refusal is LocalError.
     let mut policy_status = tonic::Status::unavailable("plaintext refused");
     policy_status.set_source(Arc::new(PolicyRefusal("plaintext refused")));
     assert_eq!(
         classify_rpc_error(&policy_status),
         RpcErrorOrigin::LocalError
     );
-    let mut local_other = tonic::Status::internal("local decode failure");
-    local_other.set_source(Arc::new(io::Error::other("corrupt local state")));
-    assert_eq!(classify_rpc_error(&local_other), RpcErrorOrigin::LocalError);
 
     // 4. Refused TCP dial through a real Channel is a TransportFailure.
     let refused = testing::refused_endpoint();
@@ -2695,13 +2698,135 @@ async fn classify_rpc_error_distinguishes_transport_policy_and_server_statuses()
         RpcErrorOrigin::TransportFailure
     );
 
-    // 5. Real HTTP/2 GOAWAY (`Internal` with `h2::Error` source) is a
-    //    TransportFailure, never a ServerReply.
-    let goaway_err = tonic::Status::from_error(Box::new(h2::Error::from(h2::Reason::NO_ERROR)));
-    assert_eq!(goaway_err.code(), tonic::Code::Internal);
+    // 5. Real HTTP/2 `RST_STREAM(ENHANCE_YOUR_CALM)` on a live connection is
+    //    StreamReset (connection stayed open), NOT TransportFailure.
+    let reset_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let reset_url = format!("grpc://{}", reset_listener.local_addr().expect("addr"));
+    let reset_peer = tokio::spawn(async move {
+        let (stream, _) = reset_listener.accept().await.expect("accept");
+        let mut conn = h2::server::handshake(stream).await.expect("h2 handshake");
+        while let Some(Ok((_req, mut respond))) = conn.accept().await {
+            respond.send_reset(h2::Reason::ENHANCE_YOUR_CALM);
+        }
+    });
+    let reset_client = TokenSpeedSchedulerClient::connect(&reset_url)
+        .await
+        .expect("connect reset peer");
+    let reset_err = reset_client
+        .get_loads(vec![])
+        .await
+        .expect_err("RST_STREAM must fail RPC");
+    assert_eq!(reset_err.code(), tonic::Code::ResourceExhausted);
+    assert!(is_transport_failure(&reset_err), "{reset_err:?}");
+    assert_eq!(
+        classify_rpc_error(&reset_err),
+        RpcErrorOrigin::StreamReset,
+        "RST_STREAM(ENHANCE_YOUR_CALM) must classify as StreamReset, not TransportFailure: {reset_err:?}"
+    );
+    reset_peer.abort();
+
+    // 6. Real HTTP/2 `GOAWAY(NO_ERROR)` is a connection-level TransportFailure.
+    let goaway_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let goaway_url = format!("grpc://{}", goaway_listener.local_addr().expect("addr"));
+    let goaway_peer = tokio::spawn(async move {
+        let (stream, _) = goaway_listener.accept().await.expect("accept");
+        let mut conn = h2::server::handshake(stream).await.expect("h2 handshake");
+        if let Some(Ok((_req, _respond))) = conn.accept().await {
+            conn.abrupt_shutdown(h2::Reason::NO_ERROR);
+            let _ = poll_fn(|cx| conn.poll_closed(cx)).await;
+        }
+    });
+    let goaway_client = TokenSpeedSchedulerClient::connect(&goaway_url)
+        .await
+        .expect("connect goaway peer");
+    let goaway_err = goaway_client
+        .get_loads(vec![])
+        .await
+        .expect_err("GOAWAY must fail RPC");
     assert!(is_transport_failure(&goaway_err), "{goaway_err:?}");
     assert_eq!(
         classify_rpc_error(&goaway_err),
-        RpcErrorOrigin::TransportFailure
+        RpcErrorOrigin::TransportFailure,
+        "GOAWAY must classify as TransportFailure: {goaway_err:?}"
     );
+    goaway_peer.abort();
+
+    // 7. Real malformed protobuf response decoded by `FrameDecoder` preserves
+    //    the decode error provenance and classifies as LocalError.
+    let bad_proto_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let bad_proto_url = format!("grpc://{}", bad_proto_listener.local_addr().expect("addr"));
+    let bad_proto_peer = tokio::spawn(async move {
+        let (stream, _) = bad_proto_listener.accept().await.expect("accept");
+        let mut conn = h2::server::handshake(stream).await.expect("h2 handshake");
+        while let Some(Ok((_req, mut respond))) = conn.accept().await {
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("headers");
+            let mut body = respond
+                .send_response(response, false)
+                .expect("send headers");
+            // Valid 5-byte gRPC frame header (uncompressed, len=3) + truncated
+            // protobuf varint that prost fails to decode.
+            body.send_data(
+                Bytes::from_static(&[0, 0, 0, 0, 3, 0xff, 0xff, 0xff]),
+                false,
+            )
+            .expect("send frame");
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            body.send_trailers(trailers).expect("send trailers");
+        }
+    });
+    let bad_proto_client = TokenSpeedSchedulerClient::connect(&bad_proto_url)
+        .await
+        .expect("connect bad proto peer");
+    let decode_err = bad_proto_client
+        .get_loads(vec![])
+        .await
+        .expect_err("malformed protobuf frame must fail decoding");
+    assert_eq!(decode_err.code(), tonic::Code::Internal);
+    assert!(
+        std::error::Error::source(&decode_err).is_some(),
+        "FrameDecoder must attach DecodeError source: {decode_err:?}"
+    );
+    assert_eq!(
+        classify_rpc_error(&decode_err),
+        RpcErrorOrigin::LocalError,
+        "malformed protobuf decode failure must classify as LocalError: {decode_err:?}"
+    );
+    bad_proto_peer.abort();
+
+    #[cfg(feature = "engine-port")]
+    {
+        use smg_worker::connection::engine::PrimaryStatusKind;
+
+        use crate::classify_primary_status;
+
+        assert_eq!(
+            classify_primary_status(&reset_err),
+            PrimaryStatusKind::Inconclusive
+        );
+        assert_eq!(
+            classify_primary_status(&goaway_err),
+            PrimaryStatusKind::TransportFailure
+        );
+        assert_eq!(
+            classify_primary_status(&decode_err),
+            PrimaryStatusKind::Inconclusive
+        );
+        assert_eq!(
+            classify_primary_status(&tonic::Status::unimplemented("no GetLoads")),
+            PrimaryStatusKind::ServerReply
+        );
+        assert_eq!(
+            classify_primary_status(&tonic::Status::unavailable("proxy 503")),
+            PrimaryStatusKind::TransportFailure
+        );
+        assert_eq!(
+            classify_primary_status(&tonic::Status::internal("engine internal")),
+            PrimaryStatusKind::Inconclusive
+        );
+    }
 }

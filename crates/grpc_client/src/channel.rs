@@ -256,24 +256,33 @@ pub fn is_connect_failure(status: &tonic::Status) -> bool {
 /// Origin of a failed RPC [`tonic::Status`] produced by [`Channel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcErrorOrigin {
-    /// The remote gRPC server answered in HTTP/2 headers/trailers (`source()`
-    /// is `None`), regardless of gRPC status code (including `Unimplemented`
-    /// and engine-reported `Unavailable` such as missing load-page geometry).
+    /// A wire-level status with no local error source attached — typically a
+    /// remote gRPC server's HTTP/2 headers/trailers, or an L7 proxy / bare HTTP
+    /// status mapped by tonic.
     ServerStatus,
-    /// The primary HTTP/2 or TCP transport failed (`h2::Error` such as GOAWAY
-    /// or I/O reset, `KeepAliveTimeout`, or TCP/DNS `ConnectError` /
-    /// `DialFailure`).
+    /// The peer reset only this HTTP/2 stream (`RST_STREAM`, such as
+    /// `ENHANCE_YOUR_CALM` load pushback) while the underlying HTTP/2
+    /// connection remained open.
+    StreamReset,
+    /// Connection-level HTTP/2 or TCP transport failure (`GOAWAY`, socket I/O
+    /// error, `KeepAliveTimeout`, or TCP/DNS `ConnectError` / `DialFailure`).
     TransportFailure,
-    /// A local client-side failure that is neither a peer transport outage nor
-    /// a server reply (for example a local send-policy refusal or request-body
-    /// error).
+    /// A local client-side failure with an attached error source (for example a
+    /// local send-policy refusal, request-body error, or protobuf decode
+    /// failure).
     LocalError,
 }
 
 /// Classify a failed RPC status from [`Channel`] by inspecting its error source
 /// chain rather than its gRPC status code alone.
 pub fn classify_rpc_error(status: &tonic::Status) -> RpcErrorOrigin {
-    if is_transport_failure(status) || is_keep_alive_timeout(status) || is_connect_failure(status) {
+    if is_keep_alive_timeout(status) || is_connect_failure(status) {
+        return RpcErrorOrigin::TransportFailure;
+    }
+    if let Some(h2_err) = sources(status).find_map(|error| error.downcast_ref::<h2::Error>()) {
+        if h2_err.is_reset() {
+            return RpcErrorOrigin::StreamReset;
+        }
         return RpcErrorOrigin::TransportFailure;
     }
     if std::error::Error::source(status).is_some() {

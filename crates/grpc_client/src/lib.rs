@@ -44,6 +44,8 @@ pub use constraint_failure::{
     constraint_failed_status, constraint_refused_status, is_constraint_failure,
     is_constraint_refusal, CONSTRAINT_FAILED_METADATA_KEY, CONSTRAINT_REFUSED_METADATA_KEY,
 };
+#[cfg(feature = "engine-port")]
+pub use engine_port::classify_primary_status;
 /// The HTTP/2 layer under the channels, re-exported for callers that build
 /// or classify the transport faults [`is_transport_failure`] recognises.
 pub use h2;

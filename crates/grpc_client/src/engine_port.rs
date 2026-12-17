@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use smg_worker::{
     connection::engine::{
         AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream,
-        PrimaryStatusKind, ZmqLink,
+        PrimaryErrorOrigin, PrimaryStatusKind, ZmqLink,
     },
     worker::{EngineDial, ProfileOptions, RuntimeType, WorkerLoadResponse},
 };
@@ -177,16 +177,17 @@ impl EngineConnector for GrpcConnector {
     }
 }
 
-fn classify_primary_status(status: &Status) -> PrimaryStatusKind {
-    match classify_rpc_error(status) {
-        RpcErrorOrigin::TransportFailure => PrimaryStatusKind::TransportFailure,
-        RpcErrorOrigin::ServerStatus if status.code() == tonic::Code::Unimplemented => {
-            PrimaryStatusKind::ServerReply
+/// Classify a failed primary `get_loads` gRPC status using both its error
+/// source chain and its gRPC status code.
+pub fn classify_primary_status(status: &Status) -> PrimaryStatusKind {
+    let origin = match classify_rpc_error(status) {
+        RpcErrorOrigin::TransportFailure => PrimaryErrorOrigin::TransportFailure,
+        RpcErrorOrigin::StreamReset | RpcErrorOrigin::LocalError => {
+            PrimaryErrorOrigin::Inconclusive
         }
-        RpcErrorOrigin::ServerStatus | RpcErrorOrigin::LocalError => {
-            PrimaryStatusKind::Inconclusive
-        }
-    }
+        RpcErrorOrigin::ServerStatus => PrimaryErrorOrigin::WireStatus,
+    };
+    PrimaryStatusKind::from_status(status, origin)
 }
 
 #[async_trait]
