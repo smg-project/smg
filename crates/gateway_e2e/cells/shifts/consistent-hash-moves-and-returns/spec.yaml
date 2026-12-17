@@ -1,0 +1,16 @@
+# A lone ring keyed by a header, written so the overload filter holds for
+# every key. No sessions rule pins a key, so the ring alone places each
+# request.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-session-id }]
+profiles:
+  ring:
+    filter: [healthy, not-overloaded]
+    score:
+      - consistent-hash: { session_key_keeps_overloaded_owner: false }
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: ring
