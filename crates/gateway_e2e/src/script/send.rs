@@ -213,9 +213,16 @@ fn requests(
     client: &Client,
     receipts: &mut Receipts,
 ) -> Result<Vec<(String, RequestBuilder)>> {
-    let target = match &send.to {
-        Some(worker) => bed.worker(worker)?.url.as_str(),
-        None => bed.gateway(send.via.clone().flatten().as_deref())?,
+    let (target, via) = match &send.to {
+        Some(worker) => (bed.worker(worker)?.url.as_str(), None),
+        None => {
+            let requested = send.via.as_ref().and_then(Option::as_deref);
+            let url = bed.gateway(requested)?;
+            let name = requested
+                .map(str::to_string)
+                .or_else(|| bed.gateway_names().into_iter().next());
+            (url, name)
+        }
     };
     let url = format!("{target}{}", send.path.as_deref().unwrap_or(CHAT));
     // A send that names its own content type sends that one alone: the
@@ -234,8 +241,14 @@ fn requests(
         .is_none()
         .then(|| crate::cell::selected_request_id_header(send, id_headers))
         .flatten()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case(REQUEST_ID_HEADER))
-        .map(|(_, value)| value);
+        .and_then(|selected| match selected {
+            crate::cell::SelectedRequestId::Known { name, value }
+                if !name.eq_ignore_ascii_case(REQUEST_ID_HEADER) =>
+            {
+                Some(value)
+            }
+            _ => None,
+        });
     let requests = (0..send.count)
         .map(|number| {
             let body = match &send.body {
@@ -252,6 +265,9 @@ fn requests(
                 filled_id.as_deref(),
                 rid,
             );
+            if let Some(via) = via.as_deref() {
+                receipts.set_via(&send.name, number, Some(via));
+            }
             if let Some(template) = custom_id {
                 let selected = fill(template, Some(number), bed);
                 if crate::receipts::is_acceptable_inbound_id(&selected) {

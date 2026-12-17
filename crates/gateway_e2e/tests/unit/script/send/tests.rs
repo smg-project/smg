@@ -449,3 +449,45 @@ fn open_send_records_selected_custom_request_id_header() {
     assert_eq!(receipts.of_send("hold").next().unwrap().1.len(), 1);
     assert_eq!(receipts.of_send("hold").next().unwrap().1[0].worker, "a");
 }
+
+#[test]
+fn open_send_honors_harness_injected_content_type_over_lower_priority_header() {
+    let bed = bed();
+    let client = http::client().unwrap();
+    let mut receipts = Receipts::default();
+    let id_headers = vec!["content-type".to_string(), "x-correlation-id".to_string()];
+    let open_send: SendStep = serde_yaml::from_str(
+        "{ as: hold, open: true, headers: { x-request-id: application/json, x-correlation-id: alpha } }",
+    )
+    .unwrap();
+    let probe_send: SendStep = serde_yaml::from_str("{ as: probe }").unwrap();
+    requests(&open_send, &id_headers, &bed, &client, &mut receipts).unwrap();
+    requests(&probe_send, &id_headers, &bed, &client, &mut receipts).unwrap();
+
+    assert_eq!(receipts.sent[0].effective_id(), "application/json");
+    assert_eq!(receipts.sent[1].effective_id(), "application/json");
+    let probe_id = receipts.sent[1].id.clone();
+
+    let u1 = "01945a2b-1234-7def-89ab-cdef01234567";
+    let u2 = "01945a2b-1234-7def-89ab-cdef01234568";
+    receipts.ingest([
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: format!("application/json-{u1}"),
+            x_request_id: None,
+        },
+        crate::receipts::Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: format!("application/json-{u2}"),
+            x_request_id: None,
+        },
+    ]);
+    assert!(receipts.ambiguity(&probe_id).is_some());
+    assert_eq!(receipts.attempts(&probe_id), 0);
+}

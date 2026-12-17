@@ -221,3 +221,44 @@ fn of_send_keeps_uniquely_resolved_receipts_separate_when_sent_ids_repeat() {
     assert_eq!(first[0].1[0].worker, "a");
     assert_eq!(second[0].1[0].worker, "b");
 }
+
+#[test]
+fn synthetic_duplicate_bucket_key_does_not_shadow_literal_request_id() {
+    let mut receipts = Receipts::default();
+    receipts.issue("burst", 0, None, false, Some("burst#0"), Some("r-0"));
+    receipts.issue("burst", 1, None, false, Some("burst#0"), Some("r-1"));
+    let refused = receipts.issue("refused", 0, None, false, Some("burst#0@0"), None);
+    receipts.ingest([
+        receipt("a", 1, 100, "r-0", None),
+        receipt("b", 1, 200, "r-1", None),
+    ]);
+    assert_eq!(
+        receipts.attempts(&refused),
+        0,
+        "synthetic bucket key must not credit another request's receipt to literal `{refused}`"
+    );
+    assert!(receipts.of(&refused).is_empty());
+    assert!(receipts.ambiguity(&refused).is_none());
+    assert_eq!(receipts.total_received(), 2);
+}
+
+#[test]
+fn unrelated_duplicate_header_does_not_invalidate_uniquely_matched_http_receipt() {
+    let mut receipts = Receipts::default();
+    receipts.issue("dup", 0, None, false, Some("shared"), None);
+    receipts.issue("dup", 1, None, false, Some("shared"), None);
+    let checked = receipts.issue("checked", 0, None, false, None, Some("shared"));
+    receipts.ingest([
+        receipt("a", 1, 100, "", Some("shared")),
+        receipt("a", 2, 200, "", Some("shared")),
+        receipt("b", 1, 300, "", Some(&checked)),
+    ]);
+    assert_eq!(receipts.attempts(&checked), 1);
+    assert_eq!(receipts.workers_of(&checked), ["b"]);
+    assert_eq!(
+        receipts.ambiguity(&checked),
+        None,
+        "unrelated duplicate header must not invalidate a uniquely matched HTTP receipt"
+    );
+    assert!(receipts.ambiguity("shared").is_some());
+}

@@ -2148,3 +2148,28 @@ expect:
     let msg = format!("{err:#}");
     assert!(msg.contains("alpha"), "{msg}");
 }
+
+#[test]
+fn answers_attempts_honors_harness_injected_headers_in_request_id_precedence() {
+    let err = parse(
+        "
+shows: Harness-injected content-type takes precedence over later custom request-id headers.
+gateway:
+  args: [--request-id-headers, content-type, x-correlation-id]
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: hold
+      open: true
+      headers:
+        x-request-id: application/json
+        x-correlation-id: alpha
+  - send: { as: probe }
+expect:
+  - answers: { of: probe, status: 200, attempts: 1 }
+",
+    )
+    .expect_err("implicit content-type header collision must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("application/json"), "{msg}");
+}

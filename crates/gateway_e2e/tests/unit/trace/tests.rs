@@ -327,3 +327,198 @@ async fn shared_lookup_key_does_not_attribute_one_decision_to_multiple_requests(
     assert_eq!(explained.ambiguous, BTreeSet::from(["shared".to_string()]));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn fallback_expectation_on_one_gateway_does_not_exempt_another_gateway() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{add_gateway, bed_of};
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    add_gateway(
+        &mut bed,
+        "g2",
+        "http://127.0.0.1:7100",
+        "http://127.0.0.1:7101/metrics",
+    );
+    let loaded = Loaded {
+        name: "controller/per-gateway-fallback".to_string(),
+        dir: PathBuf::new(),
+        cell: cell::parse(
+            "
+shows: A fallback expectation on gateway does not exempt g2.
+controller: { replicas: [c1] }
+gateways: [gateway, g2]
+workers: [{ name: a }]
+script:
+  - send: { as: one, via: gateway }
+  - send: { as: two, via: g2 }
+expect:
+  - answers: { of: one, status: 200 }
+  - answers: { of: two, status: 200 }
+  - metric: { name: smg_policy_placed_without_controller_total, of: gateway, min: 1 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+    };
+    let g1_page = metrics::parse("smg_policy_placed_without_controller_total{reason=\"late\"} 1\n");
+    let g2_page = metrics::parse("smg_policy_placed_without_controller_total{reason=\"late\"} 1\n");
+    let client = http::client().unwrap();
+    let (trace, findings) = check(
+        &loaded,
+        &Receipts::default(),
+        &bed,
+        &client,
+        &[("gateway", g1_page.as_slice()), ("g2", g2_page.as_slice())],
+    )
+    .await;
+    assert_eq!(trace.unwrap().placed_locally(), 2);
+    assert!(
+        !findings.is_empty(),
+        "unexpected fallback on g2 must be reported when only gateway is exempted"
+    );
+    assert!(
+        findings.iter().any(|finding| finding.contains("`g2`")),
+        "{findings:?}"
+    );
+    assert!(
+        !findings.iter().any(|finding| finding.contains("`gateway`")),
+        "{findings:?}"
+    );
+    // An `of: each` expectation exempts both gateways.
+    let each = cell::parse(
+        "
+shows: Each gateway is exempted by of each.
+controller: { replicas: [c1] }
+gateways: [gateway, g2]
+workers: [{ name: a }]
+script:
+  - send: { as: one, via: gateway }
+  - send: { as: two, via: g2 }
+expect:
+  - answers: { of: one, status: 200 }
+  - answers: { of: two, status: 200 }
+  - metric: { name: smg_policy_placed_without_controller_total, of: each, min: 1 }
+",
+    )
+    .unwrap();
+    assert!(expects_local_placement_for(&each.expect, "gateway", true));
+    assert!(expects_local_placement_for(&each.expect, "g2", false));
+    // Omitting `of` exempts only the first gateway.
+    let omitted = cell::parse(
+        "
+shows: Omitted of exempts only the first gateway.
+controller: { replicas: [c1] }
+gateways: [gateway, g2]
+workers: [{ name: a }]
+script:
+  - send: { as: one, via: gateway }
+  - send: { as: two, via: g2 }
+expect:
+  - answers: { of: one, status: 200 }
+  - answers: { of: two, status: 200 }
+  - metric: { name: smg_policy_placed_without_controller_total, min: 1 }
+",
+    )
+    .unwrap();
+    assert!(expects_local_placement_for(
+        &omitted.expect,
+        "gateway",
+        true
+    ));
+    assert!(!expects_local_placement_for(&omitted.expect, "g2", false));
+}
+
+#[tokio::test]
+async fn explain_requests_scopes_shared_rid_per_gateway() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        path::PathBuf,
+    };
+
+    use crate::bed::tests::{add_gateway, bed_of, gateway_of};
+
+    let explain_server = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or_default();
+                let reply = if first.starts_with("GET /policy/explain/shared-rid ") {
+                    let body = r#"{"outcome":"pick"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                         connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = r#"{"error":"missing","code":"DECISION_NOT_KEPT"}"#;
+                    format!(
+                        "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                         connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        addr
+    };
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = explain_server();
+    add_gateway(
+        &mut bed,
+        "g2",
+        &explain_server(),
+        "http://127.0.0.1:7101/metrics",
+    );
+    let loaded = Loaded {
+        name: "controller/per-gateway-explain".to_string(),
+        dir: PathBuf::new(),
+        cell: cell::parse(
+            "
+shows: Independent gateways reusing rid stay attributable per gateway.
+gateways: [gateway, g2]
+workers: [{ name: a }]
+script:
+  - send: { as: one, via: gateway, body: { model: mock-model, rid: shared-rid, messages: [] } }
+  - send: { as: two, via: g2, body: { model: mock-model, rid: shared-rid, messages: [] } }
+expect:
+  - answers: { of: one, status: 200 }
+  - answers: { of: two, status: 200 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+    };
+    let mut receipts = Receipts::default();
+    let id1 = receipts.issue("one", 0, None, false, None, Some("shared-rid"));
+    receipts.set_via("one", 0, Some("gateway"));
+    let id2 = receipts.issue("two", 0, None, false, None, Some("shared-rid"));
+    receipts.set_via("two", 0, Some("g2"));
+    let client = http::client().unwrap();
+    let (trace, _) = check(
+        &loaded,
+        &receipts,
+        &bed,
+        &client,
+        &[("gateway", &[]), ("g2", &[])],
+    )
+    .await;
+    let trace = trace.unwrap();
+    assert_eq!(
+        trace.explained_locally,
+        BTreeSet::from([id1, id2]),
+        "shared rid on independent gateways must attribute both local decisions: {trace:?}"
+    );
+    assert!(trace.explained_ambiguous.is_empty(), "{trace:?}");
+}

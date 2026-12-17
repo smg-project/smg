@@ -450,13 +450,20 @@ async fn run_on_bed(
             let (invariant_findings, at_rest) =
                 invariants::check_with_page(cell, &seen, bed, client).await;
             findings.extend(invariant_findings);
-            let pages: Vec<&[crate::metrics::Sample]> = match at_rest.as_deref() {
-                Some(pages) => pages.iter().map(|(_, page)| page.as_slice()).collect(),
-                None if seen.gateways.is_empty() => vec![seen.metrics.as_slice()],
+            let gateway_names = cell.cell.gateway_names();
+            let first_gateway = gateway_names.first().map_or("gateway", String::as_str);
+            let pages: Vec<(&str, &[crate::metrics::Sample])> = match at_rest.as_deref() {
+                Some(pages) => pages
+                    .iter()
+                    .map(|(name, page)| (name.as_str(), page.as_slice()))
+                    .collect(),
+                None if seen.gateways.is_empty() => {
+                    vec![(first_gateway, seen.metrics.as_slice())]
+                }
                 None => seen
                     .gateways
                     .iter()
-                    .filter_map(|name| seen.page(name))
+                    .filter_map(|name| seen.page(name).map(|page| (name.as_str(), page)))
                     .collect(),
             };
             let (trace, trace_findings) =

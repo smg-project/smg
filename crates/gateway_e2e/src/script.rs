@@ -178,8 +178,14 @@ fn reserve_explicit_ids(cell: &Cell, bed: &Bed, receipts: &mut Receipts) {
             .is_none()
             .then(|| crate::cell::selected_request_id_header(send, &id_headers))
             .flatten()
-            .filter(|(name, _)| !name.eq_ignore_ascii_case(REQUEST_ID_HEADER))
-            .map(|(_, value)| value);
+            .and_then(|selected| match selected {
+                crate::cell::SelectedRequestId::Known { name, value }
+                    if !name.eq_ignore_ascii_case(REQUEST_ID_HEADER) =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            });
         let body_rid = send
             .body
             .as_ref()

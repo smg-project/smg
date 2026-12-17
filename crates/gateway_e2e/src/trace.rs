@@ -11,8 +11,8 @@ use crate::{
     bed::Bed,
     cell::{Entry, Expectation, Loaded},
     http,
-    metrics::Sample,
-    receipts::Receipts,
+    metrics::{Sample, EACH_GATEWAY},
+    receipts::{Receipts, Sent},
 };
 
 /// Gateway counter of placements made without its controller, by reason.
@@ -128,6 +128,25 @@ pub fn expects_local_placement(expected: &[Entry]) -> bool {
     })
 }
 
+/// Whether `expected` explicitly expects positive local placements without a controller
+/// on `gateway` (`is_first` marks the cell's first gateway for entries that omit `of`).
+pub fn expects_local_placement_for(expected: &[Entry], gateway: &str, is_first: bool) -> bool {
+    expected.iter().any(|entry| {
+        let Expectation::Metric(metric) = &entry.expectation else {
+            return false;
+        };
+        let applies = match &metric.of {
+            None => is_first,
+            Some(None) => false,
+            Some(Some(of)) => of == EACH_GATEWAY || of == gateway,
+        };
+        applies
+            && metric.name == PLACED_WITHOUT_CONTROLLER
+            && (metric.is.is_some_and(|value| value > 0.0)
+                || metric.min.is_some_and(|value| value > 0.0))
+    })
+}
+
 /// Checks decision origin for a controller cell.
 pub fn check_controller(trace: &Trace, allow_local: bool) -> Vec<String> {
     if allow_local {
@@ -167,7 +186,7 @@ pub fn check_controller(trace: &Trace, allow_local: bool) -> Vec<String> {
     findings
 }
 
-/// Queries `GET /policy/explain/{id}` on the gateway for each request sent to it,
+/// Queries `GET /policy/explain/{id}` on the gateway for each request sent to a gateway,
 /// recording shared lookup keys as ambiguous instead of attributing one decision
 /// to multiple requests.
 pub async fn explain_requests(
@@ -175,9 +194,28 @@ pub async fn explain_requests(
     client: &Client,
     receipts: &Receipts,
 ) -> Result<Explained> {
+    explain_sent(gateway, client, receipts.gateway_sent()).await
+}
+
+/// Queries `GET /policy/explain/{id}` on `gateway` only for requests sent through `via`.
+pub async fn explain_requests_via(
+    gateway: &str,
+    via: &str,
+    is_first: bool,
+    client: &Client,
+    receipts: &Receipts,
+) -> Result<Explained> {
+    explain_sent(gateway, client, receipts.gateway_sent_via(via, is_first)).await
+}
+
+async fn explain_sent<'a>(
+    gateway: &str,
+    client: &Client,
+    sent: impl Iterator<Item = &'a Sent>,
+) -> Result<Explained> {
     let mut keys: Vec<(&str, Vec<(usize, &str)>)> = Vec::new();
     let mut index_of: HashMap<&str, usize> = HashMap::new();
-    for (idx, sent) in receipts.gateway_sent().enumerate() {
+    for (idx, sent) in sent.enumerate() {
         let effective = sent.effective_id();
         let rid = sent
             .rid
@@ -244,64 +282,75 @@ async fn explain_one(gateway: &str, client: &Client, id: &str) -> Result<bool> {
     }
 }
 
-/// Collects decision-origin evidence and checks controller origin rules.
+/// Collects decision-origin evidence and checks controller origin rules per gateway.
 pub async fn check(
     cell: &Loaded,
     receipts: &Receipts,
     bed: &Bed,
     client: &Client,
-    at_rest: &[&[Sample]],
+    at_rest: &[(&str, &[Sample])],
 ) -> (Option<Trace>, Vec<String>) {
     let under_controller = cell.cell.states_controller();
     let sample = spec_explain_sample(&cell.spec_text);
     if !under_controller && sample.is_none() {
         return (None, Vec::new());
     }
-    let mut trace = Trace::default();
-    for page in at_rest {
-        trace.merge(Trace::from_metrics(page));
-    }
-    if sample.is_some() {
-        let names = bed.gateway_names();
-        let targets: Result<Vec<&str>> = if names.is_empty() {
-            bed.gateway(None).map(|url| vec![url])
+    let many = at_rest.len() > 1;
+    let label = |name: &str, finding: String| {
+        if many {
+            format!("`{name}`: {finding}")
         } else {
-            names.iter().map(|name| bed.gateway(Some(name))).collect()
-        };
-        let gateways = match targets {
-            Ok(gateways) => gateways,
-            Err(error) => {
-                return (
-                    Some(trace),
-                    vec![format!(
-                        "decision origin: could not find gateway for explain check: {error:#}"
-                    )],
-                )
-            }
-        };
-        for gateway in gateways {
-            match explain_requests(gateway, client, receipts).await {
+            finding
+        }
+    };
+    let mut trace = Trace::default();
+    let mut findings = Vec::new();
+    let bed_names = bed.gateway_names();
+    for (index, &(name, page)) in at_rest.iter().enumerate() {
+        let is_first = index == 0;
+        let mut gw_trace = Trace::from_metrics(page);
+        if sample.is_some() {
+            let target = if bed_names.is_empty() {
+                bed.gateway(None)
+            } else {
+                bed.gateway(Some(name))
+            };
+            let url = match target {
+                Ok(url) => url,
+                Err(error) => {
+                    trace.merge(gw_trace);
+                    findings.push(label(
+                        name,
+                        format!(
+                            "decision origin: could not find gateway for explain check: {error:#}"
+                        ),
+                    ));
+                    return (Some(trace), findings);
+                }
+            };
+            match explain_requests_via(url, name, is_first, client, receipts).await {
                 Ok(explained) => {
-                    trace.explained_locally.extend(explained.locally);
-                    trace.explained_ambiguous.extend(explained.ambiguous);
+                    gw_trace.explained_locally = explained.locally;
+                    gw_trace.explained_ambiguous = explained.ambiguous;
                 }
                 Err(error) => {
-                    return (
-                        Some(trace),
-                        vec![format!(
-                            "decision origin: could not read explain records: {error:#}"
-                        )],
-                    );
+                    trace.merge(gw_trace);
+                    findings.push(label(
+                        name,
+                        format!("decision origin: could not read explain records: {error:#}"),
+                    ));
+                    return (Some(trace), findings);
                 }
             }
         }
+        if under_controller {
+            let allow_local = expects_local_placement_for(&cell.cell.expect, name, is_first);
+            for finding in check_controller(&gw_trace, allow_local) {
+                findings.push(label(name, finding));
+            }
+        }
+        trace.merge(gw_trace);
     }
-    let findings = if under_controller {
-        let allow_local = expects_local_placement(&cell.cell.expect);
-        check_controller(&trace, allow_local)
-    } else {
-        Vec::new()
-    };
     (Some(trace), findings)
 }
 

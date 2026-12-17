@@ -815,8 +815,10 @@ impl Cell {
                 }
             }
             if send.to.is_none() {
-                if let Some((name, value)) = selected_request_id_header(send, &id_headers) {
-                    if !name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) {
+                match selected_request_id_header(send, &id_headers) {
+                    Some(SelectedRequestId::Known { name, value })
+                        if !name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) =>
+                    {
                         ids.push(IdTemplate {
                             send: &send.name,
                             template: value,
@@ -824,6 +826,16 @@ impl Cell {
                             kind: "configured request-id header",
                         });
                     }
+                    Some(SelectedRequestId::Transport(name)) => {
+                        bail!(
+                            "{}: the gateway selects HTTP transport header `{name}` as its \
+                             request ID for send `{}`, so `attempts` cannot guarantee unique IDs \
+                             across requests",
+                            at(),
+                            send.name
+                        );
+                    }
+                    _ => {}
                 }
             }
             if has_grpc {
@@ -923,26 +935,54 @@ const DEFAULT_REQUEST_ID_HEADERS: [&str; 4] = [
     "request-id",
 ];
 
-/// The first header in `id_headers` that `send` carries explicitly, stopping at
-/// `x-request-id` because the harness always supplies `x-request-id`.
+/// Header selected by the gateway's `--request-id-headers` precedence for a send.
+pub(crate) enum SelectedRequestId<'a> {
+    /// A header with a known template/value (explicit in `send.headers` or
+    /// injected by the harness such as `content-type: application/json`).
+    Known { name: &'a str, value: &'a str },
+    /// An HTTP transport header injected by the client (`host`, `content-length`)
+    /// whose value is chosen at send time, overriding any later configured header.
+    Transport(&'a str),
+}
+
+/// The first header in `id_headers` that the request will carry on the wire
+/// (including harness-injected `x-request-id`, `content-type`, `accept`, and
+/// client transport headers), returning `None` when the harness's generated
+/// `x-request-id` wins or no configured header is present.
 pub(crate) fn selected_request_id_header<'a>(
     send: &'a SendStep,
-    id_headers: &[String],
-) -> Option<(&'a str, &'a str)> {
+    id_headers: &'a [String],
+) -> Option<SelectedRequestId<'a>> {
     for configured in id_headers {
-        if configured.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) {
-            return send
-                .headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER))
-                .map(|(name, value)| (name.as_str(), value.as_str()));
-        }
         if let Some((name, value)) = send
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(configured))
         {
-            return Some((name.as_str(), value.as_str()));
+            return Some(SelectedRequestId::Known {
+                name: name.as_str(),
+                value: value.as_str(),
+            });
+        }
+        if configured.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) {
+            return None;
+        }
+        if configured.eq_ignore_ascii_case("content-type") {
+            return Some(SelectedRequestId::Known {
+                name: "content-type",
+                value: "application/json",
+            });
+        }
+        if configured.eq_ignore_ascii_case("accept") {
+            return Some(SelectedRequestId::Known {
+                name: "accept",
+                value: "*/*",
+            });
+        }
+        if configured.eq_ignore_ascii_case("host")
+            || configured.eq_ignore_ascii_case("content-length")
+        {
+            return Some(SelectedRequestId::Transport(configured.as_str()));
         }
     }
     None
