@@ -55,7 +55,7 @@ pub use super::deepseek_v32::ThinkingMode;
 use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages, encode_arguments_to_dsml,
-        find_last_user_index, has_tools, merge_tool_messages, push_tools_and_response_format,
+        find_last_user_index, merge_tool_messages, push_tools_and_response_format,
         render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
         task_sp_token, text, to_json, tool_schemas, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
     },
@@ -488,7 +488,14 @@ fn opens_a_turn(turn: &Turn<'_>, next_role: Option<&str>, add_generation_prompt:
 ///
 /// A conversation keeps its order where:
 /// - a system message is more than text: a list of parts (which may carry
-///   media), a task, or tools or a response format on one after the first;
+///   media), a task, or, on one after the first, a response format or any
+///   `tools` that is not `null` (an empty list too keeps the thinking history,
+///   see [`declares_tools`]);
+/// - a message that names a task stands next to a system message that leaves
+///   its place: the message after a task decides whether its token is
+///   written, an assistant message right after it is its output, and the
+///   merge of the turns takes a user message into the user message before it,
+///   its task lost;
 /// - a tool message follows a system message that leaves its place, with
 ///   only user and system messages between them: the move would put its
 ///   result in one turn with the results before the system message, and this
@@ -569,48 +576,73 @@ fn reorders(messages: &[Value], headerless_prefix: bool) -> bool {
 /// rules [`system_messages_first`] lists.
 fn keeps_its_order(messages: &[Value], headerless_prefix: bool) -> bool {
     let mut system_seen = false;
-    // The role of the last message that stays, and whether a system message
-    // left its place after it with only user messages since.
-    let mut previous_role: Option<&str> = None;
+    // The last message that stays and its role, whether a system message left
+    // its place since it, and whether one left its place with only user
+    // messages since (the turn a tool result would join).
+    let mut previous: Option<(&Value, &str)> = None;
+    let mut left_since_previous = false;
     let mut system_left = false;
     for message in messages {
         let role = text(message, "role");
-        match role {
-            "system" => {
-                let more_than_text = text_content(message).is_none()
-                    || message.get("task").is_some_and(|task| !task.is_null())
-                    || (system_seen
-                        && (has_tools(message)
-                            || message.get("response_format").is_some_and(truthy)));
-                if more_than_text {
-                    return true;
-                }
-                system_seen = true;
-                system_left |= previous_role.is_some();
-                continue;
+        if role == "system" {
+            let more_than_text = text_content(message).is_none()
+                || names_a_task(message)
+                || (system_seen
+                    && (declares_tools(message)
+                        || message.get("response_format").is_some_and(truthy)));
+            if more_than_text {
+                return true;
             }
+            system_seen = true;
+            left_since_previous |= previous.is_some();
+            system_left |= previous.is_some();
+            continue;
+        }
+        let a_task_beside_the_move = left_since_previous
+            && (names_a_task(message)
+                || previous.is_some_and(|(previous, _)| names_a_task(previous)));
+        if a_task_beside_the_move {
+            return true;
+        }
+        match role {
             "tool" if system_left => return true,
             "user" => {}
             _ => system_left = false,
         }
-        previous_role = Some(role);
+        previous = Some((message, role));
+        left_since_previous = false;
     }
-    // The move would leave an assistant message last.
-    headerless_prefix
-        && previous_role == Some("assistant")
-        && messages
-            .last()
-            .is_some_and(|last| text(last, "role") == "system")
+    // System messages that leave their place end the conversation: the move
+    // would leave the message before them last, a task's message, or an
+    // assistant message the caller's prefix would follow with no header.
+    left_since_previous
+        && previous.is_some_and(|(previous, role)| {
+            names_a_task(previous) || (headerless_prefix && role == "assistant")
+        })
 }
 
 /// Whether `message` joins `previous`, the message that stays before it: two
-/// user messages of text, the first naming no task (the merge of the turns
-/// keeps a user message after one that names a task apart, as the script
-/// does).
+/// user messages of text that name no task (the merge of the turns keeps a
+/// user message after one that names a task apart, as the script does, and
+/// the join would lose the second one's).
 fn joins(previous: &Value, message: &Value) -> bool {
-    let text_user =
-        |message: &Value| text(message, "role") == "user" && text_content(message).is_some();
-    text_user(message) && text_user(previous) && previous.get("task").is_none_or(Value::is_null)
+    let text_user = |message: &Value| {
+        text(message, "role") == "user" && text_content(message).is_some() && !names_a_task(message)
+    };
+    text_user(message) && text_user(previous)
+}
+
+/// Whether `message` names a task: any `task` that is not `null`, as the
+/// merge of the turns and an assistant message after it read one.
+fn names_a_task(message: &Value) -> bool {
+    message.get("task").is_some_and(|task| !task.is_null())
+}
+
+/// Whether `message` declares tools for the thinking history: any `tools`
+/// that is not `null`, an empty list too, keeps the thinking of every
+/// message (`render_messages`), whether or not the turn writes a tools block.
+fn declares_tools(message: &Value) -> bool {
+    message.get("tools").is_some_and(|tools| !tools.is_null())
 }
 
 /// A message's text as the API reads it: its content string, empty when the
@@ -737,10 +769,7 @@ pub(crate) fn render_messages(
     };
     // Resolve drop_thinking: if any message has tools defined, never drop.
     let mut effective_drop_thinking = params.drop_thinking;
-    if full_messages
-        .iter()
-        .any(|m| m.get("tools").is_some_and(|v| !v.is_null()))
-    {
+    if full_messages.iter().any(declares_tools) {
         effective_drop_thinking = false;
     }
     if thinking_mode == ThinkingMode::Thinking && effective_drop_thinking {
@@ -2031,6 +2060,109 @@ mod tests {
                 assistant("a"),
                 user("q2\n\nq3")
             ]
+        );
+    }
+
+    fn user_with_task(text: &str, task: &str) -> Value {
+        json!({ "role": "user", "content": text, "task": task })
+    }
+
+    /// A user message that names a task keeps it where the move would set it
+    /// beside another user message: the conversation keeps its order, so the
+    /// task's token ends the prompt, where the join or the merge of the turns
+    /// would take the message into the one before it and lose its task, and a
+    /// task this encoder does not know is still refused. The same holds with
+    /// the task on the first of the two.
+    #[test]
+    fn a_task_the_move_would_join_to_another_user_message_keeps_the_order() {
+        for (mode, think) in [
+            (ThinkingMode::Thinking, THINKING_START_TOKEN),
+            (ThinkingMode::Chat, THINKING_END_TOKEN),
+        ] {
+            let params = EncodeParams::default();
+            let named_last = [user("A"), system("S"), user_with_task("B", "query")];
+            assert!(!reorders(&named_last, false));
+            assert_eq!(
+                render(&named_last, mode, params),
+                format!("{BOS_TOKEN}{USER_SP_TOKEN}AS{USER_SP_TOKEN}B{TASK_QUERY}")
+            );
+            let named_first = [user_with_task("A", "query"), system("S"), user("B")];
+            assert!(!reorders(&named_first, false));
+            assert_eq!(
+                render(&named_first, mode, params),
+                format!("{BOS_TOKEN}{USER_SP_TOKEN}AS{USER_SP_TOKEN}B{ASSISTANT_SP_TOKEN}{think}")
+            );
+            let unknown = [user("A"), system("S"), user_with_task("B", "bogus")];
+            let err = encode_messages(&unknown, mode, &params).unwrap_err();
+            assert!(
+                matches!(err, DsEncodingError::InvalidTask(ref task) if task == "bogus"),
+                "{err}"
+            );
+        }
+    }
+
+    /// A message that names a task keeps the conversation in its order where
+    /// a system message after it leaves its place: the message after a task
+    /// decides whether its token is written, and an assistant message right
+    /// after it is its output, so the move would write a token the
+    /// conversation as sent does not take (a query's before the assistant's
+    /// answer, an action's at the end).
+    #[test]
+    fn a_task_before_a_system_message_that_leaves_its_place_keeps_the_order() {
+        let params = EncodeParams::default();
+        let answered = [user_with_task("Q", "query"), system("S"), assistant("X")];
+        assert!(!reorders(&answered, false));
+        assert_eq!(
+            render(&answered, ThinkingMode::Chat, params),
+            format!(
+                "{BOS_TOKEN}{USER_SP_TOKEN}QS{ASSISTANT_SP_TOKEN}{THINKING_END_TOKEN}X{EOS_TOKEN}\
+                 {ASSISTANT_SP_TOKEN}{THINKING_END_TOKEN}"
+            )
+        );
+        let last = [user_with_task("Q", "action"), system("S")];
+        assert!(!reorders(&last, false));
+        assert_eq!(
+            render(&last, ThinkingMode::Chat, params),
+            format!("{BOS_TOKEN}{USER_SP_TOKEN}QS{ASSISTANT_SP_TOKEN}{THINKING_END_TOKEN}")
+        );
+    }
+
+    /// A system message after the first that declares tools keeps the
+    /// conversation in its order whatever its list holds: any `tools` that is
+    /// not `null`, an empty list too, keeps the thinking history, so a
+    /// developer message before the last user turn stays in thinking mode.
+    /// Joined into the first system message, the declaration would be lost
+    /// and the developer message dropped with the thinking, as it is with no
+    /// declaration. The first system message moves with its own declaration.
+    #[test]
+    fn a_system_message_that_declares_tools_keeps_the_thinking_history() {
+        let declaring = |text: &str, tools: &Value| json!({ "role": "system", "content": text, "tools": tools });
+        let params = EncodeParams::default();
+        for tools in [json!([]), json!({})] {
+            for (note, written) in [(declaring("N", &tools), "N"), (declaring("", &tools), "")] {
+                let msgs = [system("S"), developer("D"), note, user("Q")];
+                assert!(!reorders(&msgs, false), "{msgs:?}");
+                assert_eq!(
+                    render(&msgs, ThinkingMode::Thinking, params),
+                    format!(
+                        "{BOS_TOKEN}S{USER_SP_TOKEN}D{written}{USER_SP_TOKEN}Q{ASSISTANT_SP_TOKEN}\
+                         {THINKING_START_TOKEN}"
+                    )
+                );
+            }
+            let first = [developer("D"), declaring("S", &tools), user("Q")];
+            assert_eq!(
+                render(&first, ThinkingMode::Thinking, params),
+                format!(
+                    "{BOS_TOKEN}S{USER_SP_TOKEN}D{USER_SP_TOKEN}Q{ASSISTANT_SP_TOKEN}\
+                     {THINKING_START_TOKEN}"
+                )
+            );
+        }
+        let undeclared = [system("S"), developer("D"), system("N"), user("Q")];
+        assert_eq!(
+            render(&undeclared, ThinkingMode::Thinking, params),
+            format!("{BOS_TOKEN}S\n\nN{USER_SP_TOKEN}Q{ASSISTANT_SP_TOKEN}{THINKING_START_TOKEN}")
         );
     }
 }

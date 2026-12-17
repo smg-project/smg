@@ -1152,11 +1152,11 @@ async fn symphony_message_stop_reasons_follow_the_finish_and_the_matched_stop() 
 }
 
 /// The Messages body a coding agent's client sends, as recorded: its environment notes as a
-/// system-role message after the user turn, rendered in place. The family's reference opens the
-/// assistant turn after a system message that ends the conversation, so the prompt ends with the
-/// turn opener and the open thought, and the model starts inside its thought: the thought and its
-/// close are a thinking block (none when the thought is empty), never a text block, on the
-/// Messages API and on chat completions alike.
+/// system-role message after the user turn. The V4 encoder moves the notes to the start, joined to
+/// the system prompt, as DeepSeek's API renders the conversation, so the prompt ends with the
+/// user's text, the turn opener and the open thought, and the model starts inside its thought: the
+/// thought and its close are a thinking block (none when the thought is empty), never a text
+/// block, on the Messages API and on chat completions alike.
 #[tokio::test]
 async fn a_conversation_that_ends_with_a_system_turn_keeps_the_thought_out_of_the_text() {
     let messages = json!([
@@ -1184,10 +1184,15 @@ async fn a_conversation_that_ends_with_a_system_turn_keeps_the_thought_out_of_th
         &EncodeParams::default(),
     )
     .expect("the rendered prompt");
-    // The reference opens the turn after the trailing system message: the system text bare, then
-    // the opener and the open thought end the prompt.
+    // DeepSeek's API's order: the notes stand before the user turn, joined to the system prompt by
+    // a blank line, and the user's text, the opener and the open thought end the prompt.
     assert!(
-        prompt.ends_with("Today's date is 2026-10-16.<｜Assistant｜><think>"),
+        prompt.contains("Be brief.\n\n# Environment\n")
+            && prompt.contains("Today's date is 2026-10-16.<｜User｜>The test suite"),
+        "{prompt:?}"
+    );
+    assert!(
+        prompt.ends_with("Do not modify anything under tests/.<｜Assistant｜><think>"),
         "{prompt:?}"
     );
     let call = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"lookup\">\n\n</｜DSML｜invoke>\n\
