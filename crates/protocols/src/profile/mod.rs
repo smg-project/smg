@@ -32,31 +32,48 @@ use crate::{
     responses::{ReasoningEffort, ResponsesRequest},
 };
 
-/// What the configured model aliases record for a name. An alias is resolved
-/// into the request's model id before the response side reads it, so the
-/// served name has to select the profile its vendor-named alias does, or a
-/// request that entered under the vendor name loses the profile half-way; and
-/// a profile's reading of a version from the model name (Kimi K3, the Z.ai
-/// GLM-5.3 series) goes through the same record ([`served_under`]), so a
-/// request under an opaque alias of a versioned model is read as that model.
-struct AliasEntry {
-    served: Arc<str>,
-    profile: ProviderProfile,
-    own_contract: bool,
+/// What the configured model aliases record. An alias is resolved into the
+/// request's model id before the response side reads it, so the served name
+/// has to select the profile its vendor-named alias does, or a request that
+/// entered under the vendor name loses the profile half-way; and a profile's
+/// reading of a version from the model name (Kimi K3, the Z.ai GLM-5.3
+/// series) goes through the same record ([`served_under`]), so a request
+/// under an opaque alias of a versioned model is read as that model.
+enum Registered {
+    /// A configured alias: the served model id it resolves to, that model's
+    /// profile, recorded so a request under the alias finds it in one step,
+    /// and whether the alias's own name names the vendor whose contract it
+    /// resolves to (such an alias is read as its own name, the way a request
+    /// naming it always was; an opaque alias, and one vendor's name for
+    /// another vendor's model, are read as the served model).
+    Alias {
+        served: Arc<str>,
+        profile: ProviderProfile,
+        own_contract: bool,
+    },
+    /// A served model whose own name selects no vendor contract and which
+    /// takes one from the vendor-named aliases it is served under: the
+    /// profile, and every alias of that vendor. A version read from the name
+    /// consults them all and holds only when they agree, so the reading does
+    /// not depend on the order the aliases were configured in, and an
+    /// ambiguous configuration (one checkpoint under the names of two
+    /// versions) leaves the opaque name the reading it had before any alias.
+    Contract {
+        profile: ProviderProfile,
+        vendor_names: Vec<Arc<str>>,
+    },
 }
 
-struct ContractEntry {
-    profile: ProviderProfile,
-    vendor_names: Vec<Arc<str>>,
-}
-
-/// Configured aliases and canonical served-model contracts kept separately so
-/// an alias whose name coincides with a served model id never overwrites that
-/// served model's vendor contract.
+/// The registered alias table plus a side index of canonical served-model
+/// contracts. Keeping `entries` unchanged preserves existing [`ProviderProfile::for_model`]
+/// and [`served_under`] semantics, while `canonical_contracts` ensures
+/// [`ProviderProfile::for_canonical_model`] does not lose a served model's
+/// vendor contract when an alias of the same name overwrites its entry in
+/// `entries`.
 #[derive(Default)]
 struct AliasRegistry {
-    aliases: HashMap<String, AliasEntry>,
-    contracts: HashMap<String, ContractEntry>,
+    entries: HashMap<String, Registered>,
+    canonical_contracts: HashMap<String, ProviderProfile>,
 }
 
 /// The registered names, recorded once at startup from the configured model
@@ -79,18 +96,16 @@ fn registry() -> &'static RwLock<AliasRegistry> {
 fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
     let registry = registry().read().unwrap_or_else(|e| e.into_inner());
     let agree = |vendor_names: &[Arc<str>]| vendor_names.iter().all(|name| names(name));
-    match registry.aliases.get(model) {
-        Some(AliasEntry {
+    match registry.entries.get(model) {
+        None
+        | Some(Registered::Alias {
             own_contract: true, ..
         }) => names(model),
-        Some(AliasEntry { served, .. }) => match registry.contracts.get(served.as_ref()) {
-            Some(ContractEntry { vendor_names, .. }) => agree(vendor_names),
-            None => names(served),
+        Some(Registered::Alias { served, .. }) => match registry.entries.get(served.as_ref()) {
+            Some(Registered::Contract { vendor_names, .. }) => agree(vendor_names),
+            _ => names(served),
         },
-        None => match registry.contracts.get(model) {
-            Some(ContractEntry { vendor_names, .. }) => agree(vendor_names),
-            None => names(model),
-        },
+        Some(Registered::Contract { vendor_names, .. }) => agree(vendor_names),
     }
 }
 
@@ -165,12 +180,16 @@ impl ProviderProfile {
     /// `deepseek-flash` alias select its profile; older versions and
     /// unrecognized suffixes keep the default.
     pub fn for_model(model: &str) -> Self {
-        let registry = registry().read().unwrap_or_else(|e| e.into_inner());
-        let registered = registry
-            .aliases
+        let registered = registry()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
             .get(model)
-            .map(|entry| entry.profile)
-            .or_else(|| registry.contracts.get(model).map(|entry| entry.profile));
+            .map(|registered| match registered {
+                Registered::Alias { profile, .. } | Registered::Contract { profile, .. } => {
+                    *profile
+                }
+            });
         registered.unwrap_or_else(|| Self::from_model_segments(model))
     }
 
@@ -182,9 +201,9 @@ impl ProviderProfile {
         let contract = registry()
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .contracts
+            .canonical_contracts
             .get(model)
-            .map(|entry| entry.profile);
+            .copied();
         contract.unwrap_or_else(|| Self::from_model_segments(model))
     }
 
@@ -320,13 +339,8 @@ impl ProviderProfile {
             if !profile.is_vendor_contract() {
                 continue;
             }
-            // An alias of a previously registered alias names no served model:
-            // it binds nothing.
-            if reg.aliases.contains_key(*canonical) && !reg.contracts.contains_key(*canonical) {
-                continue;
-            }
-            match reg.contracts.get_mut(*canonical) {
-                Some(ContractEntry {
+            match reg.entries.get_mut(*canonical) {
+                Some(Registered::Contract {
                     profile: existing,
                     vendor_names,
                 }) => {
@@ -342,32 +356,37 @@ impl ProviderProfile {
                         vendor_names.push(Arc::from(*alias));
                     }
                 }
+                // An alias of an alias names no served model: it binds
+                // nothing.
+                Some(Registered::Alias { .. }) => {}
                 None => {
-                    reg.contracts.insert(
+                    reg.entries.insert(
                         (*canonical).to_string(),
-                        ContractEntry {
+                        Registered::Contract {
                             profile,
                             vendor_names: vec![Arc::from(*alias)],
                         },
                     );
+                    reg.canonical_contracts
+                        .entry((*canonical).to_string())
+                        .or_insert(profile);
                 }
             }
         }
-        // ... then every alias resolves to its served model's profile without
-        // overwriting any canonical contract recorded for the same name.
+        // ... then every alias resolves to its served model's profile.
         for (alias, canonical) in &aliases {
-            let profile = reg
-                .contracts
-                .get(*canonical)
-                .map(|entry| entry.profile)
-                .or_else(|| reg.aliases.get(*canonical).map(|entry| entry.profile))
-                .unwrap_or_else(|| Self::from_model_segments(canonical));
+            let profile = match reg.entries.get(*canonical) {
+                Some(Registered::Alias { profile, .. } | Registered::Contract { profile, .. }) => {
+                    *profile
+                }
+                None => Self::from_model_segments(canonical),
+            };
             // The alias's own name carries the contract only when it names
             // the vendor the alias resolves to.
             let own = Self::from_model_segments(alias);
-            reg.aliases.insert(
+            reg.entries.insert(
                 (*alias).to_string(),
-                AliasEntry {
+                Registered::Alias {
                     served: Arc::from(*canonical),
                     profile,
                     own_contract: own.is_vendor_contract() && own == profile,
@@ -1526,13 +1545,16 @@ mod tests {
         }
 
         // An opaque alias whose canonical model id also shadows another
-        // configured alias must retain its canonical vendor contract.
+        // configured alias must retain its canonical vendor contract without
+        // disturbing `for_model` or `served_under` semantics. The shadowed
+        // alias names another vendor and comes first, so a lookup that read
+        // the alias entry instead of `canonical_contracts` would return Zai.
         let overlap_local = "resolved-model-test/overlap-local";
         let overlap_fast = "resolved-model-test/overlap-fast";
         ProviderProfile::register_model_aliases([
+            (overlap_local, "zai-org/GLM-5.3"),
             ("resolved-model-test/deepseek-v4-pro", overlap_local),
             (overlap_fast, overlap_local),
-            (overlap_local, "deepseek-v4-flash"),
         ]);
         assert_eq!(
             ProviderProfile::for_canonical_model(overlap_local),
@@ -1543,6 +1565,34 @@ mod tests {
             ProviderProfile::for_resolved_model(overlap_local, overlap_fast),
             ProviderProfile::DeepSeek,
             "opaque alias over a canonical model with an overlapping alias must keep DeepSeek"
+        );
+        assert_eq!(
+            ProviderProfile::for_model(overlap_local),
+            ProviderProfile::Zai,
+            "for_model keeps existing alias resolution for overlapping alias names"
+        );
+        assert!(
+            served_under(overlap_local, |name| name.contains("GLM-5.3")),
+            "served_under keeps reading the alias target when an alias overwrites a contract entry"
+        );
+
+        // Chained alias where the target is an opaque non-vendor model keeps
+        // existing `for_model` behavior (the alias entry overwrites the
+        // intermediate contract rather than leaving `for_model` split).
+        let chain_local = "resolved-model-test/chain-local";
+        let chain_other = "resolved-model-test/chain-other";
+        let chain_kimi = "resolved-model-test/kimi-k3";
+        ProviderProfile::register_model_aliases([
+            (chain_local, chain_other),
+            (chain_kimi, chain_local),
+        ]);
+        assert_eq!(
+            ProviderProfile::for_model(chain_local),
+            ProviderProfile::Generic
+        );
+        assert_eq!(
+            ProviderProfile::for_model(chain_kimi),
+            ProviderProfile::Generic
         );
     }
 }
