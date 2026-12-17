@@ -3349,4 +3349,188 @@ mod tests {
         );
         assert_eq!(got_mixed, want_mixed);
     }
+
+    /// Unfilled pooled video buffers overwrite every byte across 1, 2, 3, and 33 frames
+    /// and odd sizes; no pattern or sentinel byte reaches output, and mid-clip errors clear it.
+    #[test]
+    fn video_unfilled_buffer_leaves_no_pattern_byte_and_clears_on_error() {
+        use crate::buffer_pool::{self, BufferPool, SENTINEL};
+
+        static POOL: BufferPool = BufferPool::new();
+        const PATTERN: u8 = 0x5A;
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let proc =
+            Glm53FlashProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+                .unwrap();
+        let params = proc.params_for(Modality::Video).unwrap();
+
+        for (w, h) in [(255usize, 197usize), (33, 31)] {
+            // Keep source pixels distinct from both `PATTERN` and `SENTINEL`.
+            let stride = w * h * 3;
+            let raw: Vec<u8> = (0..stride + 33 * 19)
+                .map(|i| ((i * 37 + 11) % 64) as u8)
+                .collect();
+            for nf in [1usize, 2, 3, 33] {
+                let frames: Vec<RgbFrameRef<'_>> = (0..nf)
+                    .map(|k| RgbFrameRef {
+                        width: w as u32,
+                        height: h as u32,
+                        data: &raw[k * 19..k * 19 + stride],
+                    })
+                    .collect();
+                let geom = params.input_geometry(true, nf, true, h, w).unwrap();
+                let (gh, gw) = params.patch_grid(geom);
+                let expected = nf.div_ceil(params.temporal) * gh * gw * params.features();
+                let cap = buffer_pool::allocation_capacity(expected);
+                let poisoned = vec![PATTERN; cap];
+                POOL.recycle(poisoned);
+
+                let out = buffer_pool::with_pool(&POOL, || {
+                    proc.preprocess_video_rgb(&frames, &clip).unwrap()
+                });
+                let got = out.encoder_input.write_as(EncoderDtype::Uint8);
+                assert_eq!(got.len(), expected, "{w}x{h} nf={nf}");
+                assert!(
+                    !got.contains(&PATTERN) && !got.contains(&SENTINEL),
+                    "unwritten pattern/sentinel byte leaked at {w}x{h} nf={nf}"
+                );
+                // Compare against an independent zero-initialized non-video reference encode.
+                let mut ref_vals = vec![0u8; 1];
+                encode::<false, _>(&frames, nf, params, &proc.pixels, &mut ref_vals).unwrap();
+                assert_eq!(got, &ref_vals[1..], "byte mismatch at {w}x{h} nf={nf}");
+            }
+        }
+
+        // A mid-clip error after frame group 0 clears the unfilled buffer before returning Err.
+        let good = vec![17u8; 28 * 28 * 3];
+        let bad = vec![17u8; 28 * 28 * 3 - 3];
+        let frames = [
+            RgbFrameRef {
+                width: 28,
+                height: 28,
+                data: &good,
+            },
+            RgbFrameRef {
+                width: 28,
+                height: 28,
+                data: &good,
+            },
+            RgbFrameRef {
+                width: 28,
+                height: 28,
+                data: &bad,
+            },
+        ];
+        let mut values = Vec::new();
+        let err = encode::<true, _>(&frames, 3, params, &proc.pixels, &mut values);
+        assert!(err.is_err());
+        assert!(values.is_empty(), "mid-clip error left stale bytes exposed");
+    }
+
+    /// Shared bicubic kernels decline mismatched source/target sizes and non-bicubic filters,
+    /// and match one-off resizing across multi-size resized clips.
+    #[test]
+    fn video_shared_bicubic_declines_wrong_sizes_and_matches_reference() {
+        assert!(ClipResize::new(4, (64, 64), (28, 28), true, FilterType::Triangle).is_none());
+        assert!(ClipResize::new(4, (64, 64), (28, 28), false, FilterType::CatmullRom).is_none());
+        let kernels = ClipResize::new(4, (64, 64), (28, 28), true, FilterType::CatmullRom);
+        #[cfg(target_arch = "x86_64")]
+        assert!(kernels.is_some());
+
+        if let Some(kernels) = kernels {
+            // Mismatched target size must fall back to one-off resize instead of reusing (28, 28).
+            let img64 = crate::test_support::lcg_rgb_image(64, 64, 7);
+            let geom_other_dst = Geometry {
+                target: (56, 56),
+                content: (56, 56),
+            };
+            let got_dst = prepare_shared(
+                &img64,
+                geom_other_dst,
+                FilterType::CatmullRom,
+                true,
+                Some(&kernels),
+            )
+            .unwrap();
+            let want_dst = prepare(&img64, geom_other_dst, FilterType::CatmullRom, true).unwrap();
+            assert_eq!(got_dst.len(), 56 * 56 * 3);
+            assert_eq!(got_dst.as_ref(), want_dst.as_ref());
+
+            // Mismatched source size must fall back instead of reusing (64, 64) kernels.
+            let img56 = crate::test_support::lcg_rgb_image(56, 56, 13);
+            let geom_dst28 = Geometry {
+                target: (28, 28),
+                content: (28, 28),
+            };
+            let got_src = prepare_shared(
+                &img56,
+                geom_dst28,
+                FilterType::CatmullRom,
+                true,
+                Some(&kernels),
+            )
+            .unwrap();
+            let want_src = prepare(&img56, geom_dst28, FilterType::CatmullRom, true).unwrap();
+            assert_eq!(got_src.as_ref(), want_src.as_ref());
+        }
+
+        // Two resized clips of different sizes and a bilinear resized clip match one-off encode.
+        for (resampling, seed) in [(3u32, 19u32), (2u32, 29u32)] {
+            let cfg = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":true,"resampling":{resampling},"patch_size":14,"merge_size":2,
+                "temporal_patch_size":2,"patch_expand_factor":1,"min_video_tokens":4,"max_video_tokens":8}}"#
+            ))
+            .unwrap();
+            let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Video).unwrap();
+            let params = proc.params_for(Modality::Video).unwrap();
+            let clip = VideoClipOptions::sampled_at(2.0);
+            for (w, h) in [(120u32, 80u32), (96u32, 64u32)] {
+                let imgs: Vec<DynamicImage> = (0..4)
+                    .map(|k| crate::test_support::lcg_rgb_image(w, h, seed + k))
+                    .collect();
+                let got = proc
+                    .preprocess_video(&imgs, &clip)
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::Uint8);
+                let mut want = vec![0u8; 1];
+                encode::<false, _>(&imgs, imgs.len(), params, &proc.pixels, &mut want).unwrap();
+                assert_eq!(got, &want[1..], "resampling={resampling} {w}x{h}");
+            }
+        }
+    }
+
+    /// Video full sub-patches take `split_rows_short` at patch 14 and `split_rows` at patch 16.
+    #[test]
+    fn video_full_subpatches_take_row_splitters() {
+        use crate::vision::rgb_runs::split_counts;
+
+        let clip = VideoClipOptions::sampled_at(2.0);
+        for (patch, expect_short, expect_whole) in [(14usize, true, false), (16, false, true)] {
+            let cfg = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":false,"patch_size":{patch},"merge_size":2,
+                "temporal_patch_size":2,"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}}"#
+            ))
+            .unwrap();
+            let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Video).unwrap();
+            let side = (4 * patch) as u32;
+            let imgs = [
+                crate::test_support::lcg_rgb_image(side, side, 3),
+                crate::test_support::lcg_rgb_image(side, side, 5),
+            ];
+            let before = split_counts();
+            let got = proc
+                .preprocess_video(&imgs, &clip)
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Uint8);
+            let after = split_counts();
+            assert_eq!(after.short > before.short, expect_short, "patch {patch}");
+            assert_eq!(after.whole > before.whole, expect_whole, "patch {patch}");
+            let mut want = vec![0u8; 1];
+            let params = proc.params_for(Modality::Video).unwrap();
+            encode::<false, _>(&imgs, 2, params, &proc.pixels, &mut want).unwrap();
+            assert_eq!(got, &want[1..], "patch {patch} bytes");
+        }
+    }
 }
