@@ -27,15 +27,12 @@ plugins
 plugins.{}.failure
 plugins.{}.failure = closed
 plugins.{}.failure = open
-profiles.{}.score[] = session-affinity
 profiles.{}.score[].bucket.weight
 profiles.{}.score[].consistent-hash.weight
 profiles.{}.score[].prefix-affinity.decay
 profiles.{}.score[].prefix-affinity.proportional
 profiles.{}.score[].prefix-affinity.spill.uncached_credit
 profiles.{}.score[].prefix-affinity.temperature
-profiles.{}.score[].session-affinity
-profiles.{}.score[].session-affinity.weight
 sessions.{}.sides
 sessions.{}.sides[] = decode
 sessions.{}.sides[] = prefill

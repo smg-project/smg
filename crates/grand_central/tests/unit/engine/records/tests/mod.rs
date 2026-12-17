@@ -32,6 +32,7 @@ mod draw_reads;
 mod draws;
 mod kinds;
 mod retries;
+mod session_hit;
 mod standing_rows;
 mod taken_up;
 mod turns;

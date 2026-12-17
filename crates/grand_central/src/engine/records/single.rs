@@ -14,11 +14,11 @@ use std::{ops::ControlFlow, sync::Arc};
 
 use smg_worker::{identity::basic::Worker, runtime::published_word};
 
-use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
+use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, SessionHitGuard, Singly};
 use crate::engine::{
     decision::{Decision, Target},
     framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch},
-    view::{Candidate, Constraints, PoolFacts, RequestFacts},
+    view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
 };
 
 /// The first target of [`decide`]'s plain draw under `profile`, for a plain
@@ -123,7 +123,7 @@ impl PoolRecords {
         clippy::too_many_arguments,
         reason = "one decision's inputs and the calling thread's two buffers"
     )]
-    fn draw<const AGAIN: bool>(
+    fn draw<const AGAIN: bool, const HIT: bool>(
         &self,
         engine: &Engine,
         drawn: Drawn,
@@ -140,8 +140,52 @@ impl PoolRecords {
         }
         let rows = &mut rows[..self.len()];
         let singly = Singly::new(self, workers, live);
-        let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
-        let decision = engine.decide_drawn::<AGAIN>(
+        let decision = if HIT {
+            self.draw_with_session_hit::<AGAIN>(
+                engine, drawn, facts, unsaid, rows, &singly, cx, scratch,
+            )
+        } else {
+            let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
+            engine.decide_drawn::<AGAIN>(
+                drawn,
+                facts,
+                unsaid,
+                &self.fixed,
+                rows,
+                &mut write,
+                cx,
+                scratch,
+            )
+        };
+        self.paid(&singly);
+        decision
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one drawn decision's inputs with session hit stamping"
+    )]
+    fn draw_with_session_hit<const AGAIN: bool>(
+        &self,
+        engine: &Engine,
+        drawn: Drawn,
+        facts: &RequestFacts<'_>,
+        unsaid: &PoolFacts<'_>,
+        rows: &mut [Candidate],
+        singly: &Singly<'_>,
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        let hit = self.drawn_session_hit(engine, facts);
+        let mut write = |fixed: &Candidate, row: &mut Candidate| {
+            singly.write(fixed, row);
+            if hit != WorkerId(0) && row.id == hit {
+                row.session_hit = true;
+            }
+        };
+        engine.decide_drawn::<AGAIN>(
             drawn,
             facts,
             unsaid,
@@ -150,9 +194,7 @@ impl PoolRecords {
             &mut write,
             cx,
             scratch,
-        );
-        self.paid(&singly);
-        decision
+        )
     }
 
     /// [`decide`]'s draw for a key with no pin under a sessions rule ([`Engine::decide_claimed`]),
@@ -205,7 +247,7 @@ impl PoolRecords {
     /// row at no place, and [`Self::pass`] decides. It reads the places itself: held to none, the
     /// request is written whole.
     #[inline(never)]
-    fn held<const ASKED: bool>(
+    fn held<const ASKED: bool, const HIT: bool>(
         &self,
         engine: &Engine,
         workers: &[Arc<dyn Worker>],
@@ -224,6 +266,11 @@ impl PoolRecords {
             Some(places) => self.write_held(workers, live, whole, stands, places),
             None => self.write_over::<true, false>(workers, live, whole, stands),
         };
+        if HIT {
+            let mut stamped =
+                SessionHitGuard::stamp(self, engine, facts, facts.phase, cx.stalled, rows);
+            return self.pass::<ASKED>(engine, facts, &pool_facts, stamped.rows_mut(), cx, scratch);
+        }
         self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     }
 
@@ -452,6 +499,34 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
 ) -> Decision {
     facts.now_micros = live.now_micros;
     let facts = &*facts;
+    if engine.reads_session_hit() && !facts.session_key.is_none() {
+        return decide_hit::<ASKED, RETRY, AGAIN>(engine, pool, workers, live, facts, cx);
+    }
+    decide_body::<ASKED, RETRY, AGAIN, false>(engine, pool, workers, live, facts, cx)
+}
+
+#[cold]
+#[inline(never)]
+fn decide_hit<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    decide_body::<ASKED, RETRY, AGAIN, true>(engine, pool, workers, live, facts, cx)
+}
+
+#[inline(always)]
+fn decide_body<const ASKED: bool, const RETRY: bool, const AGAIN: bool, const HIT: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
     // The closure takes its captures by value, and each is a reference. A
     // borrow of `cx` would be the address of this body's own copy of it:
     // one more write a decision in each entry.
@@ -489,9 +564,8 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             None
         } else if ASKED {
             engine.drawn_by_request(facts, &unsaid, pool.len())
-        } else if AGAIN {
-            // The same question by an entry of this form's own: the plain
-            // form's stays the one caller of its entry.
+        } else if AGAIN || HIT {
+            // Keep `drawn_for` at its single caller so it stays inlined on the plain road.
             engine.drawn_or_again(facts, &unsaid, pool.len())
         } else {
             engine.drawn_for(facts, &unsaid, pool.len())
@@ -511,7 +585,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             // places, so no draw answers it, and the draw would write every record one by one on
             // its way there. `Engine::decide_drawn` asks no such test of its own.
             if cx.places.is_none() {
-                return pool.draw::<AGAIN>(
+                return pool.draw::<AGAIN, HIT>(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                 );
             }
@@ -519,7 +593,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             // rows at the places, so where the engine folds the profile's filters their records
             // alone are written (`PoolRecords::held`). Else the request is written whole below.
             if engine.folds(drawn) {
-                return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
+                return pool.held::<ASKED, HIT>(engine, workers, live, facts, cx, buffers);
             }
         } else if let Some(decision) = drawn.and_then(|drawn| {
             // A key with no pin takes the list's turn, and the turn's
@@ -532,6 +606,11 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             return decision;
         }
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
+        if HIT {
+            let mut stamped =
+                SessionHitGuard::stamp(pool, engine, facts, facts.phase, cx.stalled, rows);
+            return pool.pass::<ASKED>(engine, facts, &pool_facts, stamped.rows_mut(), cx, scratch);
+        }
         pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     };
     with_buffers(decide)
@@ -593,6 +672,34 @@ fn by_canary_as<const VETOED: bool>(
     facts: &RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
+    if engine.reads_session_hit() && !facts.session_key.is_none() {
+        return by_canary_hit::<VETOED>(engine, pool, workers, live, facts, cx);
+    }
+    by_canary_body::<VETOED, false>(engine, pool, workers, live, facts, cx)
+}
+
+#[cold]
+#[inline(never)]
+fn by_canary_hit<const VETOED: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    by_canary_body::<VETOED, true>(engine, pool, workers, live, facts, cx)
+}
+
+#[inline(always)]
+fn by_canary_body<const VETOED: bool, const HIT: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
     // The closure takes its captures by value, as [`decide`]'s does: a
     // borrow of `cx` would be the address of this body's own copy of it.
     with_buffers(move |buffers: &mut Buffers| {
@@ -601,6 +708,21 @@ fn by_canary_as<const VETOED: bool>(
         }
         let (whole, stands) = (&mut buffers.whole, &mut buffers.stands);
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
+        let mut hit_guard = None;
+        let rows = if HIT {
+            hit_guard
+                .insert(SessionHitGuard::stamp(
+                    pool,
+                    engine,
+                    facts,
+                    facts.phase,
+                    cx.stalled,
+                    rows,
+                ))
+                .rows_mut()
+        } else {
+            rows
+        };
         if engine.turns_a_set() {
             pool.say_whole(rows, &mut buffers.scratch);
         }

@@ -40,8 +40,9 @@ use super::{
     made::Made,
     overlap,
     pair::{
-        listed, said_apart, sides_under, stamp, tried_engines, unanswered, undecided, Buffers,
-        NoStep, PairLists, PairStep, Room, StepBy, BUFFERS,
+        clearing_session_hits, listed, said_apart, sides_under, stamp, stamp_pair_hits,
+        tried_engines, unanswered, undecided, Buffers, NoStep, PairLists, PairStep, Room, StepBy,
+        BUFFERS,
     },
     signals, single, InProcess, LendsLists, Loaded, PoolMembers, WorkerLists,
 };
@@ -720,6 +721,24 @@ impl EncodeLists<'_> {
             // word of an encoder reads them behind the pick: one at a time,
             // so the two hold the list by a cell.
             let placed = RefCell::new(&mut *placed);
+            if spec.engine().reads_session_hit() && !facts.session_key.is_none() {
+                let _ = records.stamp_session_hit_fresh(
+                    spec.engine(),
+                    facts,
+                    Phase::Encode,
+                    encode_cx.stalled,
+                    rows,
+                );
+                buffers.session_hits = stamp_pair_hits(
+                    spec.engine(),
+                    facts,
+                    Some((prefill_records, prefill_cx.stalled)),
+                    (decode_records, decode_cx.stalled),
+                    prefills,
+                    decodes,
+                );
+            }
+            let (prefills, decodes, rows) = (&*prefills, &*decodes, &*rows);
             // The decision over the two columns of who holds the prompt, on the scratch its road
             // hands it, written into `answer`. The engine keeps a column's entries beside the
             // rows it admits.
@@ -855,7 +874,11 @@ impl EncodeLists<'_> {
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
                 buffers.scratch.no_whole_sides();
-                decide(&mut buffers, into);
+                if spec.engine().reads_session_hit() && !facts.session_key.is_none() {
+                    clearing_session_hits(&mut buffers, |b| decide(b, into));
+                } else {
+                    decide(&mut buffers, into);
+                }
                 // The word that a decision's picks take no turn of a list
                 // goes back with the buffers, as a pair's does
                 // ([`pair::Turnless`]).

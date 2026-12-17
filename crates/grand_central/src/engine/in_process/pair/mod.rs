@@ -27,6 +27,8 @@
 use std::{
     cell::{Cell, RefCell},
     fmt,
+    num::NonZeroU32,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{atomic::Ordering, Arc},
     time::Instant,
 };
@@ -1024,6 +1026,27 @@ impl<'a> PairLists<'a> {
                 }
             };
             let unmet = [prefill_side.unmet, decode_side.unmet];
+            if engine.reads_session_hit() && !facts.session_key.is_none() {
+                let prefill_stalled = if prefill_side.stalled.is_empty() {
+                    cx.stalled
+                } else {
+                    prefill_side.stalled
+                };
+                let decode_stalled = if decode_side.stalled.is_empty() {
+                    cx.stalled
+                } else {
+                    decode_side.stalled
+                };
+                let prefill_arg = held.is_none().then_some((prefill_records, prefill_stalled));
+                buffers.session_hits = stamp_pair_hits(
+                    engine,
+                    facts,
+                    prefill_arg,
+                    (decode_records, decode_stalled),
+                    prefills,
+                    decodes,
+                );
+            }
             // Read class tables separately for the live decision and shadows
             // to avoid retaining them across the decision.
             let lists = PairPools {
@@ -1152,7 +1175,11 @@ impl<'a> PairLists<'a> {
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
                 buffers.scratch.no_whole_sides();
-                decide(&mut buffers, room);
+                if spec.engine().reads_session_hit() && !facts.session_key.is_none() {
+                    clearing_session_hits(&mut buffers, |b| decide(b, room));
+                } else {
+                    decide(&mut buffers, room);
+                }
                 // Clear `Turnless` before issue. An issue stage may place another request here.
                 buffers.scratch.turnless([false; 2]);
             }
@@ -1289,6 +1316,42 @@ pub(super) struct Buffers {
     pub(super) meeting: [Vec<u32>; 2],
     pub(super) columns: [overlap::Column; 2],
     pub(super) carrying: [Vec<u32>; 3],
+    pub(super) session_hits: [Option<NonZeroU32>; 2],
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn stamp_pair_hits(
+    engine: &Engine,
+    facts: &RequestFacts<'_>,
+    prefill_side: Option<(&PoolRecords, &[u32])>,
+    (decode_records, decode_stalled): (&PoolRecords, &[u32]),
+    prefills: &mut [Candidate],
+    decodes: &mut [Candidate],
+) -> [Option<NonZeroU32>; 2] {
+    let prefill_hit = prefill_side
+        .and_then(|(pool, stalled)| {
+            pool.stamp_session_hit_fresh(engine, facts, Phase::Prefill, stalled, prefills)
+        })
+        .and_then(|place| NonZeroU32::new(place.saturating_add(1)));
+    let decode_hit = decode_records
+        .stamp_session_hit_fresh(engine, facts, Phase::Decode, decode_stalled, decodes)
+        .and_then(|place| NonZeroU32::new(place.saturating_add(1)));
+    [prefill_hit, decode_hit]
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn clearing_session_hits(buffers: &mut Buffers, run: impl FnOnce(&mut Buffers)) {
+    let result = catch_unwind(AssertUnwindSafe(|| run(buffers)));
+    for (rows, hit) in buffers.rows.iter_mut().zip(&mut buffers.session_hits) {
+        if let Some(place) = hit.take() {
+            rows.clear_session_hit(place.get() - 1);
+        }
+    }
+    if let Err(payload) = result {
+        resume_unwind(payload);
+    }
 }
 
 thread_local! {

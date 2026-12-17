@@ -19,7 +19,7 @@ use std::{
 
 use smg_worker::identity::basic::Worker;
 
-use super::{with_buffers, Buffers, DecisionClock, Live, PoolRecords};
+use super::{with_buffers, Buffers, DecisionClock, Live, PoolRecords, SessionHitGuard};
 use crate::{
     engine::{
         decision::{Decision, ShadowKind},
@@ -126,6 +126,36 @@ fn decide_as<const APART: bool, const FOUND: bool>(
     cx: &Constraints<'_>,
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
+    if engine.reads_session_hit() && !facts.session_key.is_none() {
+        return decide_hit::<APART, FOUND>(engine, pool, workers, live, facts, cx, shadow);
+    }
+    decide_body::<APART, FOUND, false>(engine, pool, workers, live, facts, cx, shadow)
+}
+
+#[cold]
+#[inline(never)]
+fn decide_hit<const APART: bool, const FOUND: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    shadow: (u32, ShadowRows, Lends<'_>),
+) -> (Decision, Shadow) {
+    decide_body::<APART, FOUND, true>(engine, pool, workers, live, facts, cx, shadow)
+}
+
+#[inline(always)]
+fn decide_body<const APART: bool, const FOUND: bool, const HIT: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    shadow: (u32, ShadowRows, Lends<'_>),
+) -> (Decision, Shadow) {
     let (binding, reads, lends) = shadow;
     // The closure takes its captures by value, as [`super::decide`]'s does:
     // a borrow of one would be the address of this body's own copy of it.
@@ -140,6 +170,21 @@ fn decide_as<const APART: bool, const FOUND: bool>(
             ..
         } = buffers;
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
+        let mut hit_guard = None;
+        let rows = if HIT {
+            hit_guard
+                .insert(SessionHitGuard::stamp(
+                    pool,
+                    engine,
+                    facts,
+                    facts.phase,
+                    cx.stalled,
+                    rows,
+                ))
+                .rows_mut()
+        } else {
+            rows
+        };
         if engine.turns_a_set() {
             pool.say_whole(rows, scratch);
         }

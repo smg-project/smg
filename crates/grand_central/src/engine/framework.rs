@@ -36,6 +36,8 @@ use super::{
     records::{PoolRecords, RowWords},
     RefusedPlaces,
 };
+#[cfg(feature = "in-process")]
+use crate::stages::scorers::SessionAffinity;
 // `Membership` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::tracking::lease::Membership;
@@ -1479,6 +1481,15 @@ impl Profile {
     /// Whether any stage holds a [`DecisionScope`].
     pub fn scoped(&self) -> bool {
         self.scopes().next().is_some()
+    }
+
+    #[cfg(feature = "in-process")]
+    fn reads_session_hit(&self) -> bool {
+        self.scoped()
+            || self
+                .scorers
+                .iter()
+                .any(|w| w.scorer.name() == SessionAffinity.name())
     }
 
     fn scopes(&self) -> impl Iterator<Item = &dyn DecisionScope> {
@@ -10254,7 +10265,7 @@ impl Engine {
             #[cfg(feature = "in-process")]
             stage_table: None,
             #[cfg(feature = "in-process")]
-            front_rows: RowWords::said(needs.active_sessions, true),
+            front_rows: RowWords::said(needs.active_sessions, true).with_session_hit(true),
             hears,
             stages_hear,
         }
@@ -11087,6 +11098,12 @@ impl Engine {
         self.front_rows.aged()
     }
 
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn reads_session_hit(&self) -> bool {
+        self.front_rows.session_hit()
+    }
+
     /// The two words a front's own decision keeps of a row, as the engine
     /// holds them ready: one load where its reads are made
     /// (`Live::of_front`), in the place of the load of the needs' word.
@@ -11096,13 +11113,16 @@ impl Engine {
         self.front_rows
     }
 
-    /// Says a front's two words on a row again: the needs' word of a count
-    /// of session keys as it stands now, and a row stamped the age of its
-    /// report where `aged`. Called behind each write of the needs, so the
-    /// byte a front loads never lags them.
+    /// Says a front's words on a row again behind each write of the needs.
     #[cfg(feature = "in-process")]
     fn rows_said(&mut self, aged: bool) {
-        self.front_rows = RowWords::said(self.needs.active_sessions, aged);
+        let session_hit = aged
+            || self
+                .profiles
+                .iter()
+                .any(|profile| profile.reads_session_hit());
+        self.front_rows =
+            RowWords::said(self.needs.active_sessions, aged).with_session_hit(session_hit);
     }
 
     /// [`Self::rows_stand_under`] by the lookup of the decision's pair

@@ -1,0 +1,55 @@
+shows: Session-affinity favors the pinned worker over a loaded-versus-idle split when its weight outweighs least-requests, yields at a lower weight, and ignores unpinned keys.
+
+workers:
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # Pin `talk-1` to `a`.
+  - send:
+      as: pin
+      headers: { x-mode: pin, x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Keep one request open on `a` while `b` stays idle.
+  - send:
+      as: hold
+      open: true
+      headers: { x-mode: hold }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # Bare `session-affinity` (weight 1) outweighs `least-requests` (weight 0.5).
+  - send:
+      as: bare
+      count: 3
+      headers: { x-mode: bare, x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Weight 3 outweighs `least-requests` (weight 1).
+  - send:
+      as: heavy
+      count: 3
+      headers: { x-mode: heavy, x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Weight 0.2 yields to `least-requests` (weight 1).
+  - send:
+      as: light
+      count: 3
+      headers: { x-mode: light, x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # An unpinned key gets no session hit even under weight 3.
+  - send:
+      as: unpinned
+      count: 3
+      headers: { x-mode: heavy, x-session-id: talk-2 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: pin, status: 200, worker: { a: 1 } }
+  - answers: { of: bare, status: 200, worker: { a: 3 } }
+  - answers: { of: heavy, status: 200, worker: { a: 3 } }
+  - answers: { of: light, status: 200, worker: { b: 3 } }
+  - answers: { of: unpinned, status: 200, worker: { b: 3 } }
+  - received: { a: 8, b: 6 }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1

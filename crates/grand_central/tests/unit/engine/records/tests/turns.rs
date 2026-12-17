@@ -195,8 +195,13 @@ fn an_engine_built_in_code_stamps_a_reports_age() {
 fn the_two_words_on_a_row_read_back_as_they_were_said() {
     for sessions in [false, true] {
         for aged in [false, true] {
-            let words = RowWords::said(sessions, aged);
-            assert_eq!((words.sessions(), words.aged()), (sessions, aged));
+            for hit in [false, true] {
+                let words = RowWords::said(sessions, aged).with_session_hit(hit);
+                assert_eq!(
+                    (words.sessions(), words.aged(), words.session_hit()),
+                    (sessions, aged, hit)
+                );
+            }
         }
     }
     assert_eq!(size_of::<RowWords>(), size_of::<bool>());
