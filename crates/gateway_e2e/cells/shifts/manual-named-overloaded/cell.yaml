@@ -5,12 +5,17 @@ workers:
   - name: b
 
 script:
+  # The setup binding rotates, so each worker answers one prime and the
+  # load limit's gauges gain their row before the first pin.
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load }, is: 2 }
   # `b` states it is overloaded, so the key is pinned to `a`.
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
       report_read: { worker: b, running: 1, waiting: 8 }
-  # Decisions read a report a moment after the worker list shows it.
-  - wait: { ms: 200 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0.5 }
   - send: { as: pinned, count: 4, headers: { x-session-id: talk-1 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   # Nine waiting, so the use ratio tells this phase from the last: 9 of 16.
@@ -30,10 +35,11 @@ script:
   - send: { as: cleared, count: 4, headers: { x-session-id: talk-1 } }
 
 expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
   - answers: { of: pinned, status: 200, worker: { a: 4 } }
   - answers: { of: pin-over, status: 200, worker: { b: 4 } }
   - answers: { of: cleared, status: 200, worker: { a: 4 } }
-  - received: { a: 8, b: 4 }
+  - received: { a: 9, b: 5 }
   - metric:
       name: smg_worker_selection_total
       labels: { policy: by-rule }
