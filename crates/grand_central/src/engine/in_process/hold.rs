@@ -149,7 +149,7 @@ pub(super) struct Booking<'m> {
     /// Whether the request took its ticket's turn up: that turn is out on
     /// `pools` until this value's drop.
     turn: bool,
-    /// Whether the ticket's turn came starved (`Counts::Aged`) on `load_limits`.
+    /// Whether the ticket's turn booked starved on `load_limits`.
     aged: bool,
 }
 
@@ -1425,9 +1425,8 @@ fn single_sized<'a>(
         _ => own,
     };
     let mut taken = None;
-    let mut rejudge = false;
     let stepped = single::SteppedBy(|facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
-        once(&mut taken, || {
+        if let Some(answer) = once(&mut taken, || {
             let share = holders_share(own, facts, cx, owing.is_some());
             match (owing, load_limits) {
                 (None, Some(load_limits)) => {
@@ -1438,33 +1437,20 @@ fn single_sized<'a>(
                     owing_step(own, load_limits, owing, facts, late, asker, now, share)
                 }
             }
-        })
-        .or_else(|| {
-            let Some(Step::Booked(booking)) = &taken else {
-                return None;
-            };
-            // An aged turn granted after `worker_verdicts` ran must be judged at reserved level.
+        }) {
+            return single::StepResult::Answer(answer);
+        }
+        // An aged turn granted after `worker_verdicts` ran lifts only the verdict level.
+        if let Some(Step::Booked(booking)) = &taken {
             if booking.turn && booking.aged && !own.reserved(booking.load_limits.number()) {
-                rejudge = true;
-                return Some(Decision::Queue(Queue {
-                    ticket: 0,
-                    max_wait_micros: 0,
-                    trace: Trace::default(),
-                }));
+                return single::StepResult::LiftVerdicts(booking.load_limits);
             }
-            None
-        })
+        }
+        single::StepResult::Proceed
     });
     let mut decision = binding_labels::decide(
         own, request, members, maker, late, loads, now, said, stepped,
     );
-    if let Some(Step::Booked(booking)) = taken.as_ref().filter(|_| rejudge) {
-        *said = None;
-        let (own, unstepped) = (booking.loaded(own), single::Unstepped);
-        decision = binding_labels::decide(
-            own, request, members, maker, late, loads, now, said, unstepped,
-        );
-    }
     let facts = &request.facts;
     let unnamed = || match (owing, load_limits) {
         (None, Some(load_limits)) => {

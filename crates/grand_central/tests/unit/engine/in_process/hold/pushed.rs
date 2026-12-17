@@ -757,3 +757,293 @@ fn staffing_an_empty_replacement_list_wakes_asked_tickets_to_shed() {
         })
     ));
 }
+
+/// Closing admission after an aged turn was granted must not strip that booking's
+/// reserved-headroom entitlement when the request takes it up.
+#[test]
+fn closing_admission_preserves_an_aged_turns_reserved_headroom() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::engine::{
+        decision::Decision,
+        framework::admission::Part,
+        in_process::tickets::{tests::at_the_file, Asked, Rooms},
+    };
+
+    let snapshot = |runs: &[i32], at: Instant| {
+        let mut map = HashMap::new();
+        for (i, &r) in runs.iter().enumerate() {
+            let mut report = WorkerLoadResponse {
+                sampled_at: Some(at),
+                ..one_rank_load_reqs_only(0, 0.0, 0.0)
+            };
+            report.loads[0].num_running_reqs = r;
+            map.insert(url(i), report);
+        }
+        LoadSnapshot::from_loads_for_test(map.into_iter().collect())
+    };
+
+    let spec_for = |sized: bool| {
+        let load_limits = if sized {
+            json!({
+                "single": [{
+                    "limit": 200,
+                    "metrics": [
+                        { "name": "load.running", "multiplier": 100.0 },
+                        { "name": "sent.uncached_tokens" }
+                    ]
+                }]
+            })
+        } else {
+            json!({
+                "single": [{
+                    "limit": 2,
+                    "metrics": [
+                        { "name": "load.running" },
+                        { "name": "sent.requests" }
+                    ]
+                }]
+            })
+        };
+        let queues = json!([
+            { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
+            { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+        ]);
+        let mut doc = fresh(queued(
+            holding(stock("round_robin"), 1, load_limits, 4),
+            queues,
+        ));
+        doc.bindings[0]
+            .overload
+            .get_or_insert_default()
+            .shed_when_all_vetoed = true;
+        doc
+    };
+
+    for sized in [false, true] {
+        let engine = hosted(&spec_for(sized));
+        let members = PublishedList::new(pool(1));
+        let t0 = Instant::now();
+        let loads = snapshot(&[1], t0);
+        engine.reported(&loads, t0);
+
+        let ask = |ticket: Option<u64>, at: Instant| {
+            let mut asks = Asks::of(stated(), Some(&members));
+            asks.request.facts.priority = -100;
+            asks.request.facts.prompt_tokens = 10;
+            asks.loads = Some(Arc::clone(&loads));
+            let asker = Asker {
+                ticket,
+                wait_left: None,
+                minted_under: LeaseId::OWN,
+                holds: true,
+                gateway: GatewayId::LOCAL,
+                body_tokens: 0,
+            };
+            let doc = engine.in_force();
+            let own = engine.under(&doc).for_ticket(ticket, GatewayId::LOCAL);
+            own.decide_without_lease_beside(&asks, Some(&asker), at, None)
+                .expect("decision succeeds")
+                .0
+        };
+
+        let Decision::Queue(queued) = ask(None, t0) else {
+            panic!("sized={sized}: band -100 must be held at load 1");
+        };
+        let id = queued.ticket;
+
+        let t51 = t0 + Duration::from_millis(51);
+        engine.sweep(t51);
+
+        // Close races between `for_ticket` and taking the ticket up at the file lock.
+        at_the_file(move || {
+            let doc = engine.in_force();
+            engine.tickets.close(&*doc, t51);
+            assert!(
+                engine.tickets.reserved_room(id, GatewayId::LOCAL).is_some(),
+                "sized={sized}: reserved_room must preserve aged booking after close"
+            );
+        });
+        let decision = ask(Some(id), t51);
+        assert!(
+            matches!(decision, Decision::Pick(_)),
+            "sized={sized}: aged turn must keep reserved headroom across close, got {decision:?}"
+        );
+    }
+
+    // Also verify `take_ticket` (used by sized pair and encode roads) preserves `aged = true`
+    // after `close` resets `ticket.counts` to `Nothing`.
+    let engine = hosted(&spec_for(true));
+    let members = PublishedList::new(pool(1));
+    let t0 = Instant::now();
+    let loads = snapshot(&[1], t0);
+    engine.reported(&loads, t0);
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    asks.request.facts.prompt_tokens = 10;
+    asks.loads = Some(Arc::clone(&loads));
+    let asker = Asker {
+        ticket: None,
+        wait_left: None,
+        minted_under: LeaseId::OWN,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        body_tokens: 0,
+    };
+    let doc = engine.in_force();
+    let Decision::Queue(queued) = engine
+        .under(&doc)
+        .for_ticket(None, GatewayId::LOCAL)
+        .decide_without_lease_beside(&asks, Some(&asker), t0, None)
+        .expect("decision succeeds")
+        .0
+    else {
+        panic!("band -100 must be held at load 1");
+    };
+    let t51 = t0 + Duration::from_millis(51);
+    engine.sweep(t51);
+    engine.tickets.close(&*doc, t51);
+    let room =
+        Rooms::room(&*doc, "batch", asks.request.facts.model, FIRST).expect("holding limits");
+    let asked = Asked {
+        admission: room.name(),
+        model: asks.request.facts.model,
+        band: asks.request.facts.priority,
+        part: Part::of(&asks.request.facts),
+        pools: FIRST,
+        seed: asks.request.facts.seed,
+        tenant: asks.request.facts.tenant.hash,
+        ticket: Some(queued.ticket),
+        wait_left: None,
+        minted_under: LeaseId::OWN,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        held_blocks: 0,
+    };
+    let (_, aged) = engine
+        .tickets
+        .take_ticket(&asked, &*room, &*doc, t51)
+        .expect("closed aged turn still takes up its booking");
+    assert!(aged, "take_ticket must preserve aged=true across close");
+}
+
+/// A sized single retry whose ticket receives a late aged turn reuses the narrowed candidates
+/// and lifts only the verdict level so the decision runs once instead of repeating its scan.
+#[test]
+fn a_sized_single_with_late_aged_turn_runs_one_decision_pass() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::engine::{
+        decision::Decision,
+        in_process::{single::tests::lending, tickets::tests::at_the_file},
+    };
+
+    let snapshot = |runs: &[i32], at: Instant| {
+        let mut map = HashMap::new();
+        for (i, &r) in runs.iter().enumerate() {
+            let mut report = WorkerLoadResponse {
+                sampled_at: Some(at),
+                ..one_rank_load_reqs_only(0, 0.0, 0.0)
+            };
+            report.loads[0].num_running_reqs = r;
+            map.insert(url(i), report);
+        }
+        LoadSnapshot::from_loads_for_test(map.into_iter().collect())
+    };
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 200,
+            "metrics": [
+                { "name": "load.running", "multiplier": 100.0 },
+                { "name": "sent.uncached_tokens" }
+            ]
+        }]
+    });
+    let queues = json!([
+        { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+    ]);
+    let spec_for = |generation: u64| {
+        let mut doc = fresh(queued(
+            holding(stock("cache_aware"), generation, load_limits.clone(), 4),
+            queues.clone(),
+        ));
+        doc.bindings[0]
+            .overload
+            .get_or_insert_default()
+            .shed_when_all_vetoed = true;
+        doc
+    };
+
+    let (engine, _tree) = lending(validated(&spec_for(1)));
+    let engine: &'static InProcess = Box::leak(Box::new(engine));
+    let members = PublishedList::new(pool(1));
+    let t0 = Instant::now();
+    let loads = snapshot(&[1], t0);
+    engine.reported(&loads, t0);
+
+    let tokens = [1_u32; 64];
+    let places = [0_u32];
+    let make_asks = || {
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.request.facts.priority = -100;
+        asks.request.facts.prompt_tokens = 10;
+        asks.request.constraints.places = Some(&places);
+        asks.key = Some(&tokens);
+        asks.loads = Some(Arc::clone(&loads));
+        asks
+    };
+    let asker_of = |ticket: Option<u64>| Asker {
+        ticket,
+        wait_left: None,
+        minted_under: LeaseId::OWN,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        body_tokens: 0,
+    };
+
+    let first = make_asks();
+    let doc = engine.in_force();
+    let Decision::Queue(queued) = engine
+        .under(&doc)
+        .for_ticket(None, GatewayId::LOCAL)
+        .decide_without_lease_beside(&first, Some(&asker_of(None)), t0, None)
+        .expect("decision succeeds")
+        .0
+    else {
+        panic!("band -100 must be held at load 1");
+    };
+    let id = queued.ticket;
+
+    engine
+        .apply(validated(&spec_for(2)))
+        .expect("gen 2 applies");
+    let t49 = t0 + Duration::from_millis(49);
+    let t51 = t0 + Duration::from_millis(51);
+    engine.sweep(t49);
+
+    at_the_file(move || {
+        at_the_file(move || {
+            engine.sweep(t51);
+        });
+    });
+
+    let retry = make_asks();
+    let doc = engine.in_force();
+    let decision = engine
+        .under(&doc)
+        .for_ticket(Some(id), GatewayId::LOCAL)
+        .decide_without_lease_beside(&retry, Some(&asker_of(Some(id))), t49, None)
+        .expect("decision succeeds")
+        .0;
+    assert!(
+        matches!(decision, Decision::Pick(_)),
+        "sized ticket swept aged at the file must pick reserved headroom, got {decision:?}"
+    );
+    assert_eq!(
+        retry.keyed.get(),
+        1,
+        "sized single with late aged turn must run one decision pass, not repeat candidate work"
+    );
+}

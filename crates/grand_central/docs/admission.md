@@ -815,7 +815,8 @@ This section is a host's own process.
   Behind the close a request that would take a ticket is shed `PolicyDeclined` under the name `admission-closed`, with the retry hint.
 
 - **A request that had its turn** is not held again; a list-ask wake still returns the same ticket if no room exists.
-  A decision with `attempt` above zero passes the step, as does a pair's decode or a host retry with no ticket.
+  A decision with `attempt` above zero passes the step, and so does a pair's decode decided again.
+  So does an ask that its host states as made again inside one attempt, with no ticket.
 
 **A pushed spec.**
 A ticket lives under the spec in force.

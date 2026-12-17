@@ -900,7 +900,7 @@ fn a_take_of_the_lead_records_an_asked_ticket_as_waiting_under_its_admission() {
     assert!(tickets.lead_taken(&before, led(3), asked_at));
     assert_eq!(
         tickets.own_under(id, NORTH, ADMISSION, MODEL, 1),
-        Some(before.number())
+        Some((before.number(), led(1)))
     );
     // An un-turned ticket matches only its own admission, unlike a granted turn.
     assert_eq!(tickets.own_under(id, NORTH, "other", MODEL, 1), None);
@@ -909,7 +909,7 @@ fn a_take_of_the_lead_records_an_asked_ticket_as_waiting_under_its_admission() {
     tickets.sweep(&before, asked_at + DISPATCH_TTL);
     assert_eq!(
         tickets.own_under(id, NORTH, ADMISSION, MODEL, 1),
-        Some(before.number())
+        Some((before.number(), led(1)))
     );
     let end = now + TERMS.queue_timeout + DISPATCH_TTL;
     tickets.sweep(&before, end);
