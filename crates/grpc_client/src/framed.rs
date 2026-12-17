@@ -13,14 +13,16 @@
 //!
 //! The paths hand-mirror the protos' field numbers (the tags in the code below). The payload is
 //! the last field of TokenSpeed's `TensorData` (a oneof), the first of vLLM's (a oneof) and of
-//! SGLang's (a plain bytes field), so it trails or leads the shape and dtype. Only a TokenSpeed
-//! item's primary encoder input rides as a frame.
+//! SGLang's (a plain bytes field), so it trails or leads the shape and dtype. Of a TokenSpeed
+//! item, only the primary encoder input rides as a frame.
 //!
 //! Every message on any path is taken apart by an exhaustive pattern, so a field added to any of
 //! them stops this module from compiling until the layout names it. A request without a large
 //! inline payload is one frame of the plain encoding, written once behind a reserved prefix with
 //! the length taken from the buffer, as the crate's codec writes it. The request is consumed: its
-//! fields move into the partial messages prost encodes.
+//! fields move into the partial messages prost encodes, so the caller keeps no tensor once the
+//! frames exist. Nothing in this module is `unsafe`, and nothing in it is public: the
+//! hand-mirrored layouts stay inside the crate.
 
 use std::future::poll_fn;
 
