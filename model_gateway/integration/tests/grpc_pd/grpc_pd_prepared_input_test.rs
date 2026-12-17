@@ -219,7 +219,8 @@ async fn streamed_chat(router: &dyn RouterTrait, content: Value) -> (http::Statu
 }
 
 /// A text turn is served by the pair alone, image turns (one, two, streamed) by the prepared-input
-/// road; an image turn naming a LoRA adapter is refused before any worker: a prepared one has none.
+/// road; an image turn naming a LoRA adapter is refused before any worker: a prepared request
+/// holds none.
 #[tokio::test]
 async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_alone() {
     // The prefill worker's bootstrap port, bound ahead of every worker and of the gateway and

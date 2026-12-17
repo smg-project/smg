@@ -149,9 +149,9 @@ pub struct PausedRead {
 /// `silence` (which started at the request, up to the slack before the arrival clock) and resumed
 /// [`RESUME_MARGIN`] before it ends: the gateway's timers in the silence are read as exact
 /// instants with no wall time spent, the engine's frames on the wall clock. The frames cross a
-/// real socket, which a paused clock's auto-advance walks past (it polls I/O once, then moves on
-/// to the next timer): a frame written at the silence's end would be read at whatever timer comes
-/// next. Needs a current-thread runtime, as `tokio::time::pause` does.
+/// real socket, which a paused clock's auto-advance walks past (it polls I/O once and, with
+/// nothing ready yet, moves on to the next timer): a frame written at the silence's end would be
+/// read at whatever timer comes next. Needs a current-thread runtime, as `tokio::time::pause` does.
 #[expect(
     clippy::disallowed_methods,
     reason = "test helper: the resume task is done or aborted before the helper returns"
