@@ -454,33 +454,280 @@ fn convolve_blocks(
     Ok(())
 }
 
-/// Blocks of output whose chains [`convolve_rows`] steps together.
+/// Register-tile width in output blocks for [`convolve_rows`]: eight 8-lane
+/// AVX2 accumulators stay live in `ymm` registers across every tap.
+#[cfg(target_arch = "x86_64")]
+const RESAMPLE_TILE_BLOCKS: usize = 64;
+
+/// Maximum output blocks gathered per row when `orig_freq` is small enough for
+/// the transposed input strands to fit in L1 cache.
 #[cfg(target_arch = "x86_64")]
 const RESAMPLE_ROW_BLOCKS: usize = 128;
 
-/// The running values of a row's chains on a 64-byte boundary, which keeps
-/// each group of eight consecutive values that starts at index 0, 8 and so
-/// on inside one cache line. The taps store and reload them up to eight at a
-/// time. On a plain array the processor counted 3.12 million blocked
-/// store-to-load forwards a call in the gateway instead of 0.53 million, on a
-/// 30 s clip at 44.1 kHz, and a 30 s clip at 22.05 kHz cost the gateway
-/// 59.1 ms of CPU instead of 41.5 ms.
+/// `orig_freq` threshold at or below which [`convolve_rows`] gathers
+/// [`RESAMPLE_ROW_BLOCKS`] blocks per row instead of [`RESAMPLE_TILE_BLOCKS`].
 #[cfg(target_arch = "x86_64")]
-#[repr(align(64))]
-struct RowValues([f32; RESAMPLE_ROW_BLOCKS]);
+const RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ: usize = 16;
+
+/// Convolves `VECS * 8` consecutive output blocks for one phase in registers,
+/// applying the exact per-lane `mul_add` tap chain of [`convolve_blocks`].
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn convolve_tile<const VECS: usize>(
+    taps: &[f32],
+    strands: &[f32],
+    strand_len: usize,
+    orig_freq: usize,
+    mut strand: usize,
+    mut shift: usize,
+) -> [[f32; 8]; VECS] {
+    let mut acc = [[0.0_f32; 8]; VECS];
+    let mut row_off = strand * strand_len + shift;
+    for &coefficient in taps {
+        let row = &strands[row_off..row_off + VECS * 8];
+        for (vec_idx, lane_acc) in acc.iter_mut().enumerate() {
+            let chunk = &row[vec_idx * 8..vec_idx * 8 + 8];
+            for k in 0..8 {
+                lane_acc[k] = chunk[k].mul_add(coefficient, lane_acc[k]);
+            }
+        }
+        strand += 1;
+        row_off += strand_len;
+        if strand == orig_freq {
+            strand = 0;
+            shift += 1;
+            row_off = shift;
+        }
+    }
+    acc
+}
+
+/// Convolves `len` (`1..8`) trailing output blocks for one phase in the exact
+/// per-lane `mul_add` tap order of [`convolve_blocks`].
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn convolve_tail_8(
+    taps: &[f32],
+    strands: &[f32],
+    strand_len: usize,
+    orig_freq: usize,
+    mut strand: usize,
+    mut shift: usize,
+    len: usize,
+) -> [f32; 8] {
+    let mut acc = [0.0_f32; 8];
+    let out = &mut acc[..len];
+    let mut row_off = strand * strand_len + shift;
+    for &coefficient in taps {
+        for (a, &s) in out.iter_mut().zip(&strands[row_off..row_off + len]) {
+            *a = s.mul_add(coefficient, *a);
+        }
+        strand += 1;
+        row_off += strand_len;
+        if strand == orig_freq {
+            strand = 0;
+            shift += 1;
+            row_off = shift;
+        }
+    }
+    acc
+}
+
+/// Populates `strands` on row 0 without a prior full-buffer zero fill, writing
+/// zeros only in uncovered leading (`< width`) and trailing slots.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn fill_strands_initial(
+    strands: &mut Vec<f32>,
+    samples: &[f32],
+    orig_freq: usize,
+    width: usize,
+    strand_len: usize,
+) {
+    for strand in 0..orig_freq {
+        let lead = width
+            .saturating_sub(strand)
+            .div_ceil(orig_freq)
+            .min(strand_len);
+        if lead > 0 {
+            strands.resize(strands.len() + lead, 0.0);
+        }
+        let rem = strand_len - lead;
+        let copied = if rem > 0 {
+            let src_start = strand + lead * orig_freq - width;
+            if src_start < samples.len() {
+                let count = (samples.len() - src_start).div_ceil(orig_freq).min(rem);
+                if orig_freq == 1 {
+                    strands.extend_from_slice(&samples[src_start..src_start + count]);
+                } else {
+                    strands.extend(
+                        samples[src_start..]
+                            .iter()
+                            .step_by(orig_freq)
+                            .take(count)
+                            .copied(),
+                    );
+                }
+                count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let trail = rem - copied;
+        if trail > 0 {
+            strands.resize(strands.len() + trail, 0.0);
+        }
+    }
+}
+
+/// Overwrites `strands` in place for `first_block > 0`, zeroing only uncovered
+/// boundary slots (`..lead` and `lead + copied..`) so interior rows skip fills.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn fill_strands_reuse(
+    strands: &mut [f32],
+    samples: &[f32],
+    orig_freq: usize,
+    width: usize,
+    strand_len: usize,
+    first_block: usize,
+) {
+    for (strand, positions) in strands.chunks_exact_mut(strand_len).enumerate() {
+        let start = first_block * orig_freq + strand;
+        let lead = width
+            .saturating_sub(start)
+            .div_ceil(orig_freq)
+            .min(strand_len);
+        if lead > 0 {
+            positions[..lead].fill(0.0);
+        }
+        let rem = strand_len - lead;
+        let copied = if rem > 0 {
+            let src_start = start + lead * orig_freq - width;
+            if src_start < samples.len() {
+                let count = (samples.len() - src_start).div_ceil(orig_freq).min(rem);
+                let dst = &mut positions[lead..lead + count];
+                if orig_freq == 1 {
+                    dst.copy_from_slice(&samples[src_start..src_start + count]);
+                } else {
+                    for (slot, &sample) in dst
+                        .iter_mut()
+                        .zip(samples[src_start..].iter().step_by(orig_freq))
+                    {
+                        *slot = sample;
+                    }
+                }
+                count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if lead + copied < strand_len {
+            positions[lead + copied..].fill(0.0);
+        }
+    }
+}
+
+/// Runs all phases over one `VECS * 8`-block register tile starting at `tile_start`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn emit_fixed_tile<const VECS: usize>(
+    strands: &[f32],
+    strand_len: usize,
+    kernel: &PolyphaseKernel<f32>,
+    orig_freq: usize,
+    tile_start: usize,
+    on_tile: &mut impl FnMut(usize, usize, &[f32]),
+) {
+    for (phase, span) in kernel.phases.iter().enumerate() {
+        let (ts, len) = (span.tap_start as usize, span.tap_len as usize);
+        let shift = span.window_offset as usize / orig_freq + tile_start;
+        let strand = span.window_offset as usize % orig_freq;
+        let acc = convolve_tile::<VECS>(
+            &kernel.taps[ts..ts + len],
+            strands,
+            strand_len,
+            orig_freq,
+            strand,
+            shift,
+        );
+        on_tile(tile_start, phase, acc.as_flattened());
+    }
+}
+
+/// Steps all phases of a row in 64-, 32-, and 8-lane register tiles plus any
+/// trailing `1..7` blocks, passing each tile's outputs to `on_tile`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn emit_row_tiles(
+    strands: &[f32],
+    strand_len: usize,
+    kernel: &PolyphaseKernel<f32>,
+    orig_freq: usize,
+    row_blocks: usize,
+    mut on_tile: impl FnMut(usize, usize, &[f32]),
+) {
+    let mut tile_start = 0_usize;
+    while row_blocks - tile_start >= RESAMPLE_TILE_BLOCKS {
+        emit_fixed_tile::<8>(
+            strands,
+            strand_len,
+            kernel,
+            orig_freq,
+            tile_start,
+            &mut on_tile,
+        );
+        tile_start += RESAMPLE_TILE_BLOCKS;
+    }
+    if row_blocks - tile_start >= 32 {
+        emit_fixed_tile::<4>(
+            strands,
+            strand_len,
+            kernel,
+            orig_freq,
+            tile_start,
+            &mut on_tile,
+        );
+        tile_start += 32;
+    }
+    while row_blocks - tile_start >= 8 {
+        emit_fixed_tile::<1>(
+            strands,
+            strand_len,
+            kernel,
+            orig_freq,
+            tile_start,
+            &mut on_tile,
+        );
+        tile_start += 8;
+    }
+    let tail = row_blocks - tile_start;
+    if tail > 0 {
+        for (phase, span) in kernel.phases.iter().enumerate() {
+            let (ts, len) = (span.tap_start as usize, span.tap_len as usize);
+            let shift = span.window_offset as usize / orig_freq + tile_start;
+            let strand = span.window_offset as usize % orig_freq;
+            let acc = convolve_tail_8(
+                &kernel.taps[ts..ts + len],
+                strands,
+                strand_len,
+                orig_freq,
+                strand,
+                shift,
+                tail,
+            );
+            on_tile(tile_start, phase, &acc[..tail]);
+        }
+    }
+}
 
 /// [`bandlimited_resample`]'s convolution on a processor with AVX2 and FMA:
-/// fills `output` and returns `true`. On any other processor it returns
-/// `false` and [`convolve_blocks`] runs.
-///
-/// Every output sample stays the chain `value = sample.mul_add(coefficient,
-/// value)` over its taps in order from `+0.0`, as [`convolve_blocks`] runs it;
-/// only which chain steps next differs, so no bit does. The chains of one
-/// phase over a row of blocks take each tap together, eight to an
-/// instruction. Their samples lie `orig_freq` apart, so the row's input is
-/// laid out by input phase first: `strands[strand * strand_len + position]`
-/// is sample `(first_block + position) * orig_freq + strand` of the input
-/// with `width` zeros in front and zeros behind.
+/// fills `output` and returns `true`, or returns `false` so [`convolve_blocks`]
+/// runs. Keeps the exact per-lane `mul_add` tap chain in 64-lane register tiles.
 #[cfg(target_arch = "x86_64")]
 #[multiversion::multiversion(targets("x86_64+avx2+fma"))]
 fn convolve_rows(
@@ -498,53 +745,78 @@ fn convolve_rows(
     let (_, new_freq) = kernel.key;
     let kernel_len = kernel.kernel_len;
     let blocks = samples.len().div_ceil(orig_freq);
-    let strand_len = blocks.min(RESAMPLE_ROW_BLOCKS) + (kernel_len - 1) / orig_freq;
+    let row_limit = if orig_freq <= RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ {
+        RESAMPLE_ROW_BLOCKS
+    } else {
+        RESAMPLE_TILE_BLOCKS
+    };
+    let strand_len = blocks.min(row_limit) + (kernel_len - 1) / orig_freq;
+    let total_strands = orig_freq.checked_mul(strand_len).ok_or_else(|| {
+        TransformError::ShapeError("resample strand buffer size overflow".to_string())
+    })?;
     let mut strands: Vec<f32> = Vec::new();
     strands
-        .try_reserve_exact(orig_freq * strand_len)
+        .try_reserve_exact(total_strands)
         .map_err(|error| reserve_refused("failed to allocate resample input rows", error))?;
-    strands.resize(orig_freq * strand_len, 0.0);
-    output.resize(target_len, 0.0);
-    let mut values = RowValues([0.0; RESAMPLE_ROW_BLOCKS]);
-    for first_block in (0..blocks).step_by(RESAMPLE_ROW_BLOCKS) {
-        let values = &mut values.0[..(blocks - first_block).min(RESAMPLE_ROW_BLOCKS)];
-        strands.fill(0.0);
-        for (strand, positions) in strands.chunks_exact_mut(strand_len).enumerate() {
-            let start = first_block * orig_freq + strand;
-            let lead = width.saturating_sub(start).div_ceil(orig_freq);
-            let source = samples
-                .iter()
-                .skip(start + lead * orig_freq - width)
-                .step_by(orig_freq);
-            for (position, &sample) in positions.iter_mut().skip(lead).zip(source) {
-                *position = sample;
-            }
+    if new_freq > 1 {
+        output.resize(target_len, 0.0);
+    }
+
+    for first_block in (0..blocks).step_by(row_limit) {
+        let row_blocks = (blocks - first_block).min(row_limit);
+        if first_block == 0 {
+            fill_strands_initial(&mut strands, samples, orig_freq, width, strand_len);
+            debug_assert_eq!(
+                strands.len(),
+                total_strands,
+                "initial strand fill must cover every strand position"
+            );
+        } else {
+            fill_strands_reuse(
+                &mut strands,
+                samples,
+                orig_freq,
+                width,
+                strand_len,
+                first_block,
+            );
         }
-        for (phase, span) in kernel.phases.iter().enumerate() {
-            values.fill(0.0);
-            let (ts, len) = (span.tap_start as usize, span.tap_len as usize);
-            let mut shift = span.window_offset as usize / orig_freq;
-            let mut strand = span.window_offset as usize % orig_freq;
-            for &coefficient in &kernel.taps[ts..ts + len] {
-                let row = &strands[strand * strand_len..(strand + 1) * strand_len];
-                for (value, &sample) in values.iter_mut().zip(&row[shift..]) {
-                    *value = sample.mul_add(coefficient, *value);
-                }
-                strand += 1;
-                if strand == orig_freq {
-                    strand = 0;
-                    shift += 1;
-                }
-            }
-            let slots = output
-                .iter_mut()
-                .skip(first_block * new_freq + phase)
-                .step_by(new_freq);
-            for (slot, &value) in slots.zip(values.iter()) {
-                *slot = value;
-            }
+        if new_freq == 1 {
+            emit_row_tiles(
+                &strands,
+                strand_len,
+                kernel,
+                orig_freq,
+                row_blocks,
+                |_, _, vals| {
+                    let take = vals.len().min(target_len - output.len());
+                    output.extend_from_slice(&vals[..take]);
+                },
+            );
+        } else {
+            let row_out = &mut output[first_block * new_freq..];
+            emit_row_tiles(
+                &strands,
+                strand_len,
+                kernel,
+                orig_freq,
+                row_blocks,
+                |tile_start, phase, vals| {
+                    let Some(tail) = row_out.get_mut(tile_start * new_freq + phase..) else {
+                        return;
+                    };
+                    for (slot, &value) in tail.iter_mut().step_by(new_freq).zip(vals.iter()) {
+                        *slot = value;
+                    }
+                },
+            );
         }
     }
+    debug_assert_eq!(
+        output.len(),
+        target_len,
+        "convolve_rows must write target_len output samples"
+    );
     Ok(true)
 }
 
