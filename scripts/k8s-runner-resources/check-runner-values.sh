@@ -19,6 +19,9 @@ if [ ${#sets[@]} -eq 0 ]; then  # every overlay beside the base: not the base, t
     f=${f##*/runner-values-}; sets+=("${f%.yaml}")
   done
 fi
+for set in "${sets[@]}"; do  # organization sets install over a live repository release
+  case "$set" in smg-org-*) echo "$set: an organization set has no render of its own" >&2; exit 2 ;; esac
+done
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 version_flag=(); case "$chart" in oci://*) version_flag=(--version "$version");; esac
 render() { helm template "$1" "$chart" ${version_flag[@]+"${version_flag[@]}"} --namespace actions-runner-system "${@:2}"; }

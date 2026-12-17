@@ -41,9 +41,7 @@ ISSUE_LABEL = "ci-node-health"
 REPOSITORY_H100_LABELS = ("1-gpu-h100", "2-gpu-h100", "4-gpu-h100")
 ORGANIZATION_H100_LABELS = tuple(f"smg-org-{label}" for label in REPOSITORY_H100_LABELS)
 H100_LABELS = (*REPOSITORY_H100_LABELS, *ORGANIZATION_H100_LABELS)
-# The trigger before the organization sets sends only these four pools.
-LEGACY_RUNNER_POOLS = (*REPOSITORY_H100_LABELS, "k8s-runner-cpu")
-REPOSITORY_RUNNER_POOLS = (*LEGACY_RUNNER_POOLS, "k8s-runner-review")
+REPOSITORY_RUNNER_POOLS = (*REPOSITORY_H100_LABELS, "k8s-runner-cpu", "k8s-runner-review")
 # Organization pools can serve other repositories, so they report counts without examples.
 ORGANIZATION_RUNNER_POOLS = (*ORGANIZATION_H100_LABELS, "smg-org-ci-cpu", "smg-org-review")
 RUNNER_POOLS = (*REPOSITORY_RUNNER_POOLS, *ORGANIZATION_RUNNER_POOLS)
@@ -354,6 +352,7 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
             raise ValueError("snapshot must be an object")
         if data.get("error"):
             raise ValueError(str(data["error"])[:200])
+        # Snapshots run in collection order (workflow concurrency group), so age is the only check.
         checked_at = datetime.fromisoformat(data["checked_at"])
         if checked_at.tzinfo is None or not -timedelta(minutes=5) <= now - checked_at <= timedelta(
             hours=2
@@ -362,8 +361,7 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
         pools = data["pools"]
         if not isinstance(pools, list):
             raise ValueError("runner snapshot pools must be a list")
-        names = [p["name"] for p in pools]
-        if sorted(names) not in (sorted(RUNNER_POOLS), sorted(LEGACY_RUNNER_POOLS)):
+        if sorted(p["name"] for p in pools) != sorted(RUNNER_POOLS):
             raise ValueError("runner snapshot contains missing, duplicate, or unknown pools")
         findings = []
         for pool in pools:
@@ -395,8 +393,6 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
                         "; ".join([f"{count} Failed runner(s) occupy pool slots", *details]),
                     )
                 )
-        if len(names) == len(LEGACY_RUNNER_POOLS):
-            print("::warning::Runner snapshot from the old trigger: apply the current manifest")
         return findings, RUNNER_FAILURE_CHECKS.copy()
     except (ValueError, KeyError, TypeError) as exc:
         return [Finding(CHECKS["runner_monitor_blind"], "runner-status", str(exc)[:200])], {

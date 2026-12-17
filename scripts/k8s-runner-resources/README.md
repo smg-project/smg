@@ -258,7 +258,10 @@ on demand when a workflow uses the corresponding `runnerScaleSetName` as its
 Five organization-level sets run beside the repository sets. They register at
 `https://github.com/smg-project` in the runner group `smg-cpu`. Each
 `runner-values-smg-org-<set>.yaml` sets only the registration and the bounds. Install it
-over the live values of the matching repository release, so the pod template stays the same:
+over the live values of the matching repository release, so the pod template stays the same.
+The organization set copies those values only when this command runs. Run it again after
+every step 4 upgrade of the matching repository release, such as a runner image bump or a
+proxy change, or the set that serves the jobs keeps the old pod template:
 
 ```bash
 helm get values 2-gpu-h100 --namespace actions-runner-system -o yaml \
@@ -320,7 +323,8 @@ For a future runner release, substitute its version in the commands above and
 update the image references in the six files: the runner image in the three accelerator
 overlays, the runner and dind images in `runner-values-gpu-base.yaml`, both in
 `runner-values-cpu.yaml`, and the runner image in `runner-values-bellwether-record.yaml`
-after publishing the image. Redeploy the scale sets using step 4.
+after publishing the image. Redeploy the scale sets using step 4, then reinstall the
+organization sets as "Move to organization-level runner sets" shows.
 
 If runners report `Runner version ... is deprecated and cannot receive messages`,
 refresh the image and redeploy the scale sets. If GPU pods remain pending despite
@@ -405,10 +409,10 @@ the workflow, and revokes the token. No personal access token is needed. The App
 is mounted read-only; neither it nor the generated token is printed in logs.
 
 The workflow extension must be present at `WORKFLOW_REF` before applying this trigger.
-It defaults to `main`. Merge the monitor first, then apply this trigger. The monitor accepts
-both this trigger's ten-set snapshot and the four-set snapshot of the trigger before it, and
-warns in the run log while it gets the old one. For validation before merge, set it to the
-feature branch:
+It defaults to `main`. Merge the monitor first, then apply this trigger at once. The monitor
+accepts only this trigger's ten-set snapshot: until the trigger is applied, it refuses the
+four-set snapshot of the trigger before it and reports the runner check blind. For validation
+before merge, set it to the feature branch:
 `kubectl set env cronjob/ci-node-health-trigger -n actions-runner-system WORKFLOW_REF=codex/runner-failure-alerts`.
 After merging, set `WORKFLOW_REF=main` again; keep the branch until then.
 

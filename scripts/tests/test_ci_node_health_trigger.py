@@ -13,6 +13,7 @@ import pytest
 import yaml
 
 MANIFEST = Path(__file__).resolve().parents[1] / "k8s-runner-resources/ci-node-health-trigger.yaml"
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci-node-health.yml"
 _spec = importlib.util.spec_from_file_location(
     "ci_node_health_for_trigger", MANIFEST.parents[1] / "ci_node_health.py"
 )
@@ -270,3 +271,10 @@ def test_shared_api_requests_json_and_verifies_tls_without_retries(trigger):
     assert [r["retries"] for r in result] == [0, 0]
     assert result[0]["options"]["ca_file"] == "/ca.crt"
     assert all(r["options"]["verify_mode"] == 1 for r in result)
+
+
+def test_snapshots_reach_the_monitor_in_the_order_they_were_collected():
+    cron = next(d for d in yaml.safe_load_all(MANIFEST.read_text()) if d["kind"] == "CronJob")
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    assert cron["spec"]["concurrencyPolicy"] == "Forbid"
+    assert workflow["concurrency"] == {"group": "ci-node-health", "cancel-in-progress": False}

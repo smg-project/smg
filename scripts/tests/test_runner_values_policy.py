@@ -264,6 +264,10 @@ def test_the_gpu_render_check_renders_only_the_repository_gpu_overlays(tmp_path,
         "2-gpu-h100",
         "4-gpu-h100",
     ]
+    refused = subprocess.run(
+        [RESOURCES / "check-runner-values.sh", "smg-org-2-gpu-h100"], capture_output=True, text=True
+    )
+    assert refused.returncode == 2 and refused.stdout == ""
 
 
 # Organization sets: the matching repository set's values plus an overlay with both bounds.

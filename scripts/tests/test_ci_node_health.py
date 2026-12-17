@@ -763,13 +763,11 @@ def _runner_snapshot(pools=None, checked_at=None):
 
 def test_snapshot_pools_match_the_trigger_contract(mod):
     assert mod.RUNNER_POOLS == ALL_POOLS
-    assert mod.LEGACY_RUNNER_POOLS == LEGACY_POOLS
     assert mod.ORGANIZATION_RUNNER_POOLS == ORGANIZATION_POOLS
 
 
-@pytest.mark.parametrize("names", [LEGACY_POOLS, ALL_POOLS], ids=["old trigger", "new trigger"])
-def test_snapshot_of_either_trigger_reports_its_failures(mod, capsys, names):
-    pools = _clean_pools(names)
+def test_snapshot_reports_the_failures_of_its_pools(mod):
+    pools = _clean_pools()
     pools[1] = {
         "name": "2-gpu-h100",
         "failed": 1,
@@ -778,8 +776,6 @@ def test_snapshot_of_either_trigger_reports_its_failures(mod, capsys, names):
     findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
     assert [(f.check.key, f.scope) for f in findings] == [("runner_failed", "2-gpu-h100")]
     assert evaluated == {"runner_failed", "runner_monitor_blind"}
-    warned = "Runner snapshot from the old trigger" in capsys.readouterr().out
-    assert warned == (names == LEGACY_POOLS)
 
 
 def test_organization_pool_failure_is_reported_without_examples(mod):
@@ -833,6 +829,17 @@ def test_missing_snapshot_does_not_treat_unchecked_pools_as_healthy(mod):
         ),
         _runner_snapshot(pools=_clean_pools(ALL_POOLS[:-1])),
         _runner_snapshot(pools=_clean_pools((*ALL_POOLS[:-1], ALL_POOLS[0]))),
+        _runner_snapshot(pools=_clean_pools(LEGACY_POOLS)),
+        _runner_snapshot(
+            pools=[
+                *_clean_pools(LEGACY_POOLS[:-1]),
+                {
+                    "name": "k8s-runner-cpu",
+                    "failed": 1,
+                    "examples": [{"name": "r", "reason": "Failed", "message": "evicted"}],
+                },
+            ]
+        ),
         _runner_snapshot(pools=_clean_pools((*LEGACY_POOLS, "smg-org-review"))),
         _runner_snapshot(pools=_clean_pools((*ALL_POOLS, "smg-org-runner-cpu"))),
         _runner_snapshot(
@@ -853,7 +860,7 @@ def test_missing_snapshot_does_not_treat_unchecked_pools_as_healthy(mod):
         ),
     ],
 )
-def test_invalid_snapshot_alerts_and_cannot_close_failed_runner_issue(mod, snapshot):
+def test_refused_snapshot_alerts_and_leaves_the_failed_runner_issue_alone(mod, snapshot):
     findings, evaluated = mod.runner_failure_findings(snapshot, NOW)
     assert [f.check.key for f in findings] == ["runner_monitor_blind"]
     assert evaluated == {"runner_monitor_blind"}
@@ -863,10 +870,10 @@ def test_invalid_snapshot_alerts_and_cannot_close_failed_runner_issue(mod, snaps
         NOW - timedelta(hours=5),
         NOW - timedelta(hours=5),
         None,
-        {"1-gpu-h100": NOW - timedelta(hours=5)},
+        {"k8s-runner-cpu": NOW - timedelta(hours=5), "smg-org-review": NOW - timedelta(hours=5)},
     )
     ops = mod.plan_ops([old], mod.group_by_check(findings), NOW, "run", evaluated=evaluated)
-    assert not any(op.kind == "close" and op.number == 99 for op in ops)
+    assert not any(op.number == 99 for op in ops)
 
 
 @pytest.mark.parametrize("github_summary", [False, True])
