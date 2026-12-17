@@ -1,11 +1,11 @@
 //! Slurm worker discovery: a worker on every node of each running job with a mapped name.
 //!
-//! Each poll runs, without a shell and each within [`COMMAND_TIMEOUT`], `squeue --json`
-//! (scoped to one user, `--me` unless one is configured, and to the configured account and
-//! partition), `scontrol show hostnames` per job (Slurm's own grammar expands `gpu[01-04]`)
-//! and one `scontrol --json show nodes`. `squeue`'s answer is filtered again here, by
-//! cluster, state, name, user, account and partition: under `--json`, Slurm 23.11 ignores
-//! every one of those filters but `--user`.
+//! Each poll runs three commands, without a shell, each within [`COMMAND_TIMEOUT`].
+//! `squeue --json` is scoped to one user (`--me` unless one is configured) and to the
+//! configured account and partition. `scontrol show hostnames` runs per job, so Slurm's own
+//! grammar expands `gpu[01-04]`. One `scontrol --json show nodes` reads every node named.
+//! `squeue`'s answer is filtered again here, by cluster, state, name, user, account and
+//! partition: under `--json`, Slurm 23.11 ignores every one of those filters but `--user`.
 //!
 //! A node's worker listens on the configured port at the node's `NodeAddr` (Slurm defaults it
 //! to `NodeHostname`, then the node's name). Every selected job's nodes run one server each
@@ -21,8 +21,8 @@
 //! Discovery stays within the local cluster, the one `squeue` reports running in: a federation
 //! can list other clusters' jobs, but `scontrol` resolves node names locally only, so a remote
 //! job's `gpu01` would take the local `gpu01`'s address. Releases older than 23.11 are refused
-//! (21.08 has no `scontrol --json`). A worker's id includes its job's start time and restart
-//! count: a requeued job keeps its id but starts again, so its workers are new instances.
+//! (21.08, for one, has no `scontrol --json`). A worker's id includes its job's start time and
+//! restart count: a requeued job keeps its id but starts again, so its workers are new instances.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},

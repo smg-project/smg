@@ -41,8 +41,8 @@ impl DiscoveryKind {
     /// The value written to the provider label on every worker this provider registers, and
     /// matched to decide which workers it owns.
     ///
-    /// A literal, not the metric label (the two agree today): renaming a metric must not
-    /// silently orphan registered workers.
+    /// Its own value, not the metric label (they already differ for `InferencePool`):
+    /// renaming a metric must not silently orphan registered workers.
     pub(super) fn as_label(self) -> &'static str {
         match self {
             #[cfg(any(test, feature = "kubernetes"))]
