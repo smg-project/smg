@@ -57,6 +57,17 @@ pub trait KvEventHost: Send + Sync + 'static {
         model: &str,
     ) -> Option<KvEventFeed<Self::Sink>>;
 
+    /// Another `Events` worker of `engine` joined an active `Events` stream.
+    /// Called under the slot lock: must not wait or call the collector.
+    /// Returns `true` when the host needs the engine stream restarted to resync.
+    fn enroll_member(&self, _engine: &str, _worker: &Arc<dyn Worker>, _model: &str) -> bool {
+        false
+    }
+
+    /// An `Events` member of `engine` left while other members keep the stream alive.
+    /// Runs on the blocking pool under the sink removal concurrency bound.
+    fn remove_member(&self, _engine: &str, _worker_url: &str) {}
+
     /// The model's last events subscription is gone: no slot of the model
     /// is left, active or held by a removal still under way. Told once each
     /// time the model's slots go to none.

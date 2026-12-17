@@ -341,6 +341,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconcile_tells_rank_zero_before_upper_ranks() {
+        let f = Fixture::new();
+        let engine = FIRST;
+        for rank in [3_u16, 2, 1, 0] {
+            let key = format!("{engine}@{rank}");
+            f.lay(WorkerFacts {
+                key,
+                engine: engine.to_owned(),
+                dp_rank: rank,
+                dp_size: 4,
+                ..facts(engine, WireModes::GRPC, true)
+            });
+        }
+        let rank0 = format!("{engine}@0");
+        f.check(async {
+            f.new_slot(&rank0, None).await;
+        })
+        .await
+        .expect("reconcile opens rank 0's events slot");
+    }
+
+    #[tokio::test]
     async fn a_worker_replaced_in_place_is_told_again_for_its_new_object() {
         let f = Fixture::new();
         let row = f.lay(facts(FIRST, WireModes::GRPC, true));

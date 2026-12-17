@@ -253,3 +253,113 @@ fn a_registrations_block_size_is_provisional() {
     sink.set_block_size("m", 64);
     assert_eq!(sink.block_size("m"), Some(16));
 }
+
+/// One engine row indexes all four attached DP ranks with zero `other_rank` drops,
+/// isolates per-rank resyncs and member removals, and flags late-joining ranks for resync.
+#[test]
+fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let engine = "grpc://dp-engine:9000";
+        let urls: Vec<String> = (0..4).map(|r| format!("{engine}@{r}")).collect();
+        let index = Arc::new(KvIndex::chain());
+        let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+        sink.prepare_engine(engine);
+        // Rank 1 enrolled while engine row is pending; ranks 2 & 3 enrolled after open.
+        assert!(!sink.enroll_member(engine, &urls[1], Some(1)));
+        let _row = sink
+            .open_engine(Arc::clone(&index), "m", engine, &urls[0], Some(0))
+            .expect("intern rank 0");
+        let id = _row.id;
+        assert!(!sink.enroll_member(engine, &urls[2], Some(2)));
+        assert!(!sink.enroll_member(engine, &urls[3], Some(3)));
+
+        for rank in 0..4_i32 {
+            let token_base = (rank as u32 + 1) * 1_000;
+            assert_eq!(
+                admit(&sink, id, &stored(1, token_base, Some(rank))),
+                BatchOutcome::Applied
+            );
+        }
+        for url in &urls {
+            let wid = index.worker_id(url).expect("rank interned");
+            assert_eq!(index.worker_block_count(wid), 1, "{url}");
+        }
+        assert!(
+            !handle.render().contains("disposition=\"other_rank\""),
+            "no other_rank drops across four attached ranks"
+        );
+
+        // Per-rank resync clears only rank 1.
+        sink.resync(id, Some(1), ResyncReason::DataLoss);
+        assert_eq!(
+            index.worker_block_count(index.worker_id(&urls[1]).unwrap()),
+            0
+        );
+        for rank in [0, 2, 3] {
+            let wid = index.worker_id(&urls[rank]).unwrap();
+            assert_eq!(index.worker_block_count(wid), 1, "rank {rank} kept");
+        }
+
+        // Snapshot chunk 0 clears all ranks, then chunk 0 & 1 populate ranks 0 and 2.
+        let chunk0 = KvEventBatch {
+            snapshot: Some(KvSnapshotChunk {
+                index: 0,
+                count: 2,
+                blocks: 2,
+                ..Default::default()
+            }),
+            ..stored(10, 5_000, Some(0))
+        };
+        let chunk1 = KvEventBatch {
+            snapshot: Some(KvSnapshotChunk {
+                index: 1,
+                count: 2,
+                blocks: 2,
+                ..Default::default()
+            }),
+            ..stored(11, 6_000, Some(2))
+        };
+        assert_eq!(admit(&sink, id, &chunk0), BatchOutcome::Applied);
+        assert_eq!(admit(&sink, id, &chunk1), BatchOutcome::Applied);
+        assert_eq!(
+            index.worker_block_count(index.worker_id(&urls[0]).unwrap()),
+            1
+        );
+        assert_eq!(
+            index.worker_block_count(index.worker_id(&urls[2]).unwrap()),
+            1
+        );
+        assert_eq!(
+            index.worker_block_count(index.worker_id(&urls[3]).unwrap()),
+            0
+        );
+
+        // Removing rank 2 evicts only rank 2; a later batch for rank 2 moves its cursor
+        // so re-enrolling rank 2 asks the collector to resync (`true`).
+        sink.remove_member(engine, &urls[2]);
+        assert!(index.worker_id(&urls[2]).is_none());
+        assert_eq!(
+            index.worker_block_count(index.worker_id(&urls[0]).unwrap()),
+            1
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(12, 7_000, Some(2))),
+            BatchOutcome::Applied
+        );
+        assert!(
+            sink.enroll_member(engine, &urls[2], Some(2)),
+            "late re-join after rank 2 batches arrived requests resync"
+        );
+
+        sink.removed(id);
+        assert_eq!(index.current_size(), 0);
+        for url in &urls {
+            assert!(index.worker_id(url).is_none(), "{url} purged");
+        }
+    });
+}
