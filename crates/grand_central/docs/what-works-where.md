@@ -114,8 +114,8 @@ This list adds the limits that no table row holds.
 - HTTP/2 over clear text to a worker the controller told the gateway about, even under `--upstream-http2`.
   The exception is a worker that the controller's [discovery](service.md#worker-discovery) found at an `http://` address.
 - A worker's count of failed health probes, kept when another controller replica becomes the leader.
-- A rate limit's counts, kept when another controller replica becomes the leader.
-  The new leader does not have the old leader's counts.
+- An exact rate limit across a leader change.
+  A standby keeps [sampled spending](guarantees.md#replication) and can miss charges since the last sample.
 - The record of sent prefixes, kept when another controller replica becomes the leader.
   A standby that takes the lead starts with an empty record.
 - A spec store with more than one controller.
