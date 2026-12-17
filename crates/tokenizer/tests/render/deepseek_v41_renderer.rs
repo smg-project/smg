@@ -235,8 +235,10 @@ fn load(dir: &Path) -> HuggingFaceTokenizer {
 /// Byte-level and token-id parity with the reference encoder, case by case:
 /// the rendered text equals the fixture text with its tool lines as
 /// DeepSeek's API writes them (`with_the_apis_tool_lines`), the renderer
-/// reports a flat encode, and encoding the fixture text yields the recorded
-/// ids. Each case renders
+/// reports a flat encode, and encoding the rendered text yields the recorded
+/// ids. Where the API's tool lines change the text, the recorded ids stay
+/// pinned on the recorded text, and the rendered text encodes to the flat
+/// encode of the recording with the API's tool lines. Each case renders
 /// through the tokenizer files beside the encoder table of the revision that
 /// recorded it. Thinking-mode cases with a native effort name render again
 /// without the `thinking` kwarg and must reproduce the text. A case recorded
@@ -382,14 +384,26 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
             effort_name_second_renders += 1;
         }
 
-        // The recorded ids are those of the recorded text, which the render
-        // equals but for the tool lines.
-        let encoded = tok
-            .encode(&case.text, false)
-            .unwrap_or_else(|e| panic!("case {name}: encode failed: {e}"));
+        let flat = |text: &str| {
+            tok.encode(text, false)
+                .unwrap_or_else(|e| panic!("case {name}: encode failed: {e}"))
+                .token_ids()
+                .to_vec()
+        };
+        let expected_ids = if expected_text == case.text {
+            expected.ids.clone()
+        } else {
+            assert_eq!(
+                flat(&case.text),
+                expected.ids,
+                "case {name}: the recorded text's ids differ from the reference (recorded with tokenizer.json sha256 {})",
+                id_fixtures.tokenizer_sha256
+            );
+            flat(&expected_text)
+        };
         assert_eq!(
-            encoded.token_ids(),
-            expected.ids.as_slice(),
+            flat(&rendered.text),
+            expected_ids,
             "case {name}: token ids differ from the reference (recorded with tokenizer.json sha256 {})",
             id_fixtures.tokenizer_sha256
         );
