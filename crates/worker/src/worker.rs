@@ -1324,6 +1324,13 @@ pub struct WorkerInfo {
 
     /// Job status for async operations (if available).
     pub job_status: Option<JobStatus>,
+
+    /// Operator-owned bootstrap port (explicit `spec.bootstrap_port` or an
+    /// operator-supplied `disaggregation_bootstrap_port` label override), used
+    /// by manifest export without pinning engine-discovered ports or changing
+    /// the public `/workers` JSON shape.
+    #[serde(skip)]
+    pub operator_bootstrap_port: Option<u16>,
 }
 
 impl WorkerInfo {
@@ -1341,6 +1348,7 @@ impl WorkerInfo {
             stalled: None,
             engine_load: None,
             job_status,
+            operator_bootstrap_port: None,
         }
     }
 }
