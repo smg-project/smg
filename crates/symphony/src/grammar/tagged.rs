@@ -6,21 +6,21 @@
 //! A call is the call's opener, a newline, `<function=NAME>` and a newline; then one parameter per
 //! property of the tool's schema, in the schema's order, each optional unless the schema requires
 //! it: `<parameter=KEY>`, the value, `</parameter>` and a newline; then `</function>`, a newline
-//! and the call's close. A newline may stand on either side of a pinned value: Qwen 3.5's template
-//! puts the value on a line of its own, Seed-OSS's and MiMo's write it between the tags directly,
-//! and the grammar admits both; a value written as text takes those newlines into the text. Which
-//! newlines are the template's is the table's [`Placement`](crate::tagged::Placement), and the
-//! assembler takes them away by it, not the grammar.
+//! and the call's close. A newline may stand on either side of a pinned value (Qwen 3.5 puts the
+//! value on a line of its own; Seed-OSS and MiMo write it between the tags directly) and the
+//! grammar admits both; a value written as text takes those newlines into the text. The assembler
+//! takes the template's newlines away by the table's [`Placement`](crate::tagged::Placement), not
+//! the grammar.
 //!
 //! The value follows the property's type. A string is written as it is, any text up to the
 //! parameter's close, the word that opens another parameter or a terminal the table leaves the
 //! call on: a value cannot go on over the next parameter's tag. A number is JSON. A boolean or null
-//! is JSON or Python's word (`True`, `False`, `None`), both of which the templates write and the
-//! assembler reads. An object or a list is JSON the property's schema accepts where the template
-//! writes JSON (Qwen's `tojson`), and any text where the template writes Python's repr (Seed-OSS's
-//! `str`), which the assembler reads as the JSON it stands for ([`Spelling`]). A property without a
-//! type, or a schema without properties, takes any text. When the calls sit in a block, the block's
-//! ways in frame one or more calls, as Kimi K3's do.
+//! is JSON or Python's word (`True`, `False`, `None`). An object or a list is JSON the property's
+//! schema accepts where the template writes JSON (Qwen's `tojson`), and any text where the
+//! template writes Python's repr (Seed-OSS's `str`), which the assembler reads as the JSON it
+//! stands for ([`Spelling`]). A property without a type, or a schema without properties, takes
+//! any text. When the calls sit in a block, the block's ways in frame one or more calls, as Kimi
+//! K3's do.
 
 use std::sync::Arc;
 
@@ -102,7 +102,6 @@ impl Values<'_> {
         }
     }
 
-    /// The value of a property, by the type its schema pins and the family's spelling.
     fn of(&self, property: &Value, definitions: Definitions<'_>) -> Slot {
         let pinned = |value| Slot {
             value,
@@ -195,7 +194,6 @@ fn argument(key: Grammar, slot: Slot) -> Grammar {
     Grammar::Sequence(elements)
 }
 
-/// A parameter with any key and any value.
 fn any_argument(values: &Values<'_>) -> Grammar {
     let key = Grammar::AnyText {
         excludes: vec![">".to_string()],
@@ -248,12 +246,11 @@ mod tests {
 
     #[test]
     fn qwen_3_5_writes_each_parameter_with_a_newline_allowed_on_either_side_of_the_value() {
-        // Qwen 3.5's template: `<tool_call>`, a newline, `<function=` and the name, `>` and a
-        // newline; per argument `<parameter=` and the key, `>`, the value on a line of its own,
-        // `</parameter>` and a newline; then `</function>`, a newline and `</tool_call>`. MiMo,
-        // on the same table with the direct placement, writes the value between the tags
-        // directly, so the newlines are allowed, not required. A string as it is; a boolean as
-        // JSON or Python's word; an object as the JSON Qwen's `tojson` writes.
+        // Qwen 3.5's template: `<tool_call>`, a newline, `<function=NAME>`, a newline; per
+        // argument `<parameter=KEY>`, the value on a line of its own, `</parameter>`, a newline;
+        // then `</function>`, a newline, `</tool_call>`. MiMo, on the same table with the direct
+        // placement, writes the value between the tags directly, so the newlines are allowed,
+        // not required.
         let payload = formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::OwnLine))
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")

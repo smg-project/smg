@@ -404,9 +404,20 @@ pub(super) const KEPT_ROLES: &[&str] = &[
 /// roles and drops such a message before the last user turn. The rest of the
 /// filtering is the same for every revision.
 pub(super) fn drop_thinking_messages(
+    messages: Vec<Value>,
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+) -> Vec<Value> {
+    drop_thinking_messages_keeping(messages, last_user_idx, kept_roles, |_| false)
+}
+
+/// [`drop_thinking_messages`], keeping besides every message of another role
+/// that `keep` holds to.
+pub(super) fn drop_thinking_messages_keeping(
     mut messages: Vec<Value>,
     last_user_idx: Option<usize>,
     kept_roles: &[&str],
+    keep: impl Fn(&Value) -> bool,
 ) -> Vec<Value> {
     let mut idx = 0;
     messages.retain_mut(|msg| {
@@ -422,8 +433,9 @@ pub(super) fn drop_thinking_messages(
             }
             return true;
         }
-        // developer + other roles before last_user_idx are dropped.
-        false
+        // developer + other roles before last_user_idx are dropped, unless
+        // `keep` holds to them.
+        keep(msg)
     });
     messages
 }

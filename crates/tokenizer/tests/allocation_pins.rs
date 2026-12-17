@@ -305,6 +305,50 @@ fn a_decode_step_on_a_byte_fallback_vocabulary_allocates_nothing_across_a_byte_r
     );
 }
 
+#[test]
+fn a_seeded_byte_fallback_stream_keeps_bounded_state_for_100k_ids() {
+    let tokenizer = byte_fallback();
+    // 100,000-id plain-tail seed: only the 48-byte boxed stream allocates (1 call,
+    // zero copy of the seed vector), and 33 fast steps allocate nothing.
+    let plain_seed = vec![3u32; 100_000];
+    let (mut seq, ctor_calls) = allocations_during(|| {
+        Sequence::with_tokens_and_options(Arc::clone(&tokenizer), plain_seed, true)
+    });
+    assert_eq!(
+        ctor_calls, 1,
+        "a 100,000-id plain-tail seed on a byte-fallback vocabulary should allocate only the \
+         48-byte stream (1 call), never copying the seed ids"
+    );
+    let mut out = String::with_capacity(256);
+    for i in 0..33u32 {
+        let (_, step_calls) = allocations_during(|| {
+            seq.append_token_into(3 + (i % 4), &mut out)
+                .expect("a fast step")
+        });
+        assert_eq!(
+            step_calls, 0,
+            "fast step {i} after a 100,000-id plain-tail seed must allocate nothing"
+        );
+    }
+
+    // 100,000-id byte-tail seed (17 trailing byte tokens): refuses direct stream
+    // before any allocation (0 calls) and stays on Sequence's own window road.
+    let mut byte_seed = vec![3u32; 99_983];
+    byte_seed.extend([14u32, 15, 16].into_iter().cycle().take(17));
+    let (mut byte_seq, byte_ctor_calls) = allocations_during(|| {
+        Sequence::with_tokens_and_options(Arc::clone(&tokenizer), byte_seed, true)
+    });
+    assert_eq!(
+        byte_ctor_calls, 0,
+        "a 100,000-id byte-tail seed must fall straight to the window road with 0 allocations"
+    );
+    out.clear();
+    let _ = byte_seq
+        .append_token_into(16, &mut out)
+        .expect("window step completing cut UTF-8 run across seed boundary");
+    assert_eq!(out, "中中中中中中");
+}
+
 /// A byte-level tiktoken vocabulary (one token per byte) with the four control
 /// tokens the segmented renderer writes, under a configuration that selects
 /// that renderer and the checkpoint's own piece cuts, as the served

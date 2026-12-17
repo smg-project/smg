@@ -1,28 +1,17 @@
-//! The policy document a gateway runs: made from its configuration, or
-//! supplied and checked here.
+//! The policy document a gateway runs: made from its configuration, or supplied and checked here.
 //!
-//! The Grand Central crate converts routing settings into a policy
-//! document: [`RoutingSettings`] says where a setting lands, what is refused
-//! and what is left out. This module maps the gateway's configuration onto
-//! that type, hands the gateway's own defaults to the comparison with a
-//! supplied document, and validates a document against a table of stages
-//! with the gateway's tenant header denied to it. One request path calls
-//! it: under a controller, `PolicyRegistry::pd_pairing_mode` reads the
-//! pairing word of the spec in force through `RouterConfig::pd_pairing_of`.
+//! - Maps the gateway's configuration onto Grand Central's [`RoutingSettings`], which says where a
+//!   setting lands, what is refused and what is left out.
+//! - Hands the gateway's own defaults to the comparison with a supplied document.
+//! - Validates a document over [`RouterConfig::stage_table`], with the gateway's tenant header
+//!   denied.
+//! - One request path calls it: under a controller, `PolicyRegistry::pd_pairing_mode` reads the
+//!   pairing word of the spec in force through `RouterConfig::pd_pairing_of`.
 //!
-//! The table of stages is made here too (`RouterConfig::stage_table`),
-//! with the gateway's words: it lends its ring to the engine, it asks the
-//! engine by its placing calls alone, it holds a binding's requests to its
-//! labels, and it states a request's caller and says what a caller can be.
-//! The settings are asked over that table, and the document is validated
-//! over it.
-//!
-//! The routing settings are described twice: by this crate's configuration
-//! types, which the flags, the configuration file and the bindings fill, and
-//! by the Grand Central crate's input type. The map below ties the two. It takes
-//! each policy, each mode and the sticky override apart field by field, with
-//! no `..`, so a setting added to one of them does not build until the map
-//! carries it.
+//! The routing settings are described twice: by this crate's configuration types (filled by the
+//! flags, the configuration file and the bindings) and by the Grand Central crate's input type. The
+//! map below ties the two. It takes each policy, each mode and the sticky override apart field by
+//! field, with no `..`, so a setting added to one does not build until the map carries it.
 
 use std::collections::BTreeMap;
 
@@ -68,22 +57,14 @@ const HOLDS_REACH_IN_FLIGHT: &str = "a cap that max_concurrent_requests leaves r
 /// `issue_session_id`: hand an id out under `x-request-id`.
 const ISSUED_UNDER_REQUEST_ID: &str = "issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it)";
 
-/// What this gateway says of its requests' callers, under its one
-/// setting ([`RouterConfig::stage_table`]). The crate's validator asks it
-/// at each place a spec names a caller, and refuses a binding that would be
-/// taken and take no request, by the field's path, its value and the
-/// reason.
+/// What this gateway says of its requests' callers ([`RouterConfig::stage_table`]). The crate's
+/// validator asks it wherever a spec names a caller (a pair binding's tenants too), and refuses a
+/// binding that would be taken and take no request, by the field's path, value and reason:
+/// - a tenant that is none of the four forms of a tenant key ([`is_canonical_serving_tenant_key`]);
+/// - a `header:` key while the tenant header is not trusted, as the rate limit does for a key of
+///   its file ([`is_header_tenant_key`]).
 ///
-/// - A tenant that is none of the four forms of a tenant key
-///   ([`is_canonical_serving_tenant_key`]).
-/// - A `header:` key while the tenant header is not trusted: the rate
-///   limit's own rule for a key of its file ([`is_header_tenant_key`]).
-///
-/// A range of priorities is the spec's own: the engine makes a request's
-/// priority by the spec's table, so the gateway refuses no range.
-///
-/// A pair binding's tenants are held to the two as a single's are:
-/// the pair routes state their request's caller too.
+/// The gateway refuses no range of priorities: it is the spec's own.
 struct GatewayCallers {
     /// Whether the tenant header is trusted.
     trusted: bool,
@@ -99,51 +80,35 @@ impl Callers for GatewayCallers {
 }
 
 impl RouterConfig {
-    /// The policy document this configuration says, or the first of its
-    /// settings that no document says.
+    /// The policy document this configuration says, or the first of its settings that no document
+    /// says.
     ///
-    /// A function of the configuration and of the priority scheduler's
-    /// file, where the configuration names one (`capped`). The
-    /// controller validates a
-    /// document where it is applied, and names there a stage its build
-    /// does not run yet. What the settings check ahead of that is said at
+    /// A function of the configuration and of the priority scheduler's file, where the
+    /// configuration names one (`capped`). Not validated here: the controller validates a document
+    /// where it is applied. What the settings check ahead of that is said at
     /// [`RoutingSettings::policy_document`].
     ///
-    /// The settings are asked as a gateway's own process says them: over
-    /// its stock table of stages ([`Self::stage_table`]), which says that
-    /// the gateway lends its ring. A prefix ring then stands beside any
-    /// block size. A standalone controller keeps its own ring and counts
-    /// it in blocks: its check refuses a ring whose depth holds no whole
-    /// block of the size, and it keys short a ring whose depth ends on
-    /// none.
+    /// The settings are asked over the stock stage table ([`Self::stage_table`]), which says the
+    /// gateway lends its ring: a prefix ring then stands beside any block size. A standalone
+    /// controller counts its ring in blocks: its check refuses a ring whose depth holds no whole
+    /// block of the size, and it keys short a ring whose depth ends on none.
     pub fn policy_document(&self) -> Result<PolicySpec, RoutingSettingsError> {
         let document = self.routing_settings();
         let document = document.policy_document_in(&self.stage_table(None))?;
         Ok(self.capped(document))
     }
 
-    /// `document`, a spec that the routing settings mean, with the caps of
-    /// the gateway's priority scheduler written into its `tenants`: the
-    /// spec then cuts a request's priority where the scheduler's settings
-    /// cut its class, with the scheduler on or off.
-    ///
-    /// The entry `"*"` takes the class of `priority_scheduler_default_max_class`
-    /// as its `max_priority`, by the class's number ([`Class::band`]), where
-    /// that class is not `default`: a spec that writes no cap holds a
-    /// request at 0, the number of `default`. Each tenant of the scheduler's
-    /// file takes an entry with its own class. A tenant that no request of
-    /// this gateway resolves to is left out, as the spec's check would
-    /// refuse it. A supplied spec states its own caps and takes none of
-    /// these.
-    ///
-    /// The scheduler's settings are read here, once for the spec.
+    /// `document` with the priority scheduler's caps in its `tenants`, so the spec cuts a request's
+    /// priority where the scheduler cuts its class. `"*"` takes
+    /// `priority_scheduler_default_max_class` (by [`Class::band`]) unless it is `default` (0, the
+    /// number of a spec with no cap). Each tenant of the scheduler's file takes its own class,
+    /// unless no request of this gateway resolves to it. A supplied spec takes none.
     fn capped(&self, document: PolicySpec) -> PolicySpec {
         Self::capped_with(document, self.scheduler_caps().as_ref())
     }
 
-    /// `document` with the caps of `caps`, the scheduler's settings as a
-    /// caller read them ([`Self::scheduler_caps`]); with none where they
-    /// were not read.
+    /// `document` with the caps of `caps` ([`Self::scheduler_caps`]); unchanged where none were
+    /// read.
     fn capped_with(document: PolicySpec, caps: Option<&SchedulerSettings>) -> PolicySpec {
         match caps {
             Some(settings) => Self::capped_by(document, settings),
@@ -151,16 +116,14 @@ impl RouterConfig {
         }
     }
 
-    /// The priority scheduler's settings, read once: a start reads them
-    /// for its own spec, the maker of later specs and the watch of the
-    /// spec's file ([`Self::hosted_policy_with_caps`]), so an edit of the
-    /// scheduler's file takes a restart. `None` where they cannot be read,
-    /// said in one warning where the spec in force is the routing
-    /// settings' own: it then takes no cap.
+    /// The priority scheduler's settings, read once at start for its spec, the maker of later specs
+    /// and the watch of the spec's file ([`Self::hosted_policy_with_caps`]), so an edit of the
+    /// scheduler's file takes a restart. `None` where they cannot be read, with one warning where
+    /// the spec in force is the routing settings' own: it then takes no cap.
     pub(crate) fn scheduler_caps(&self) -> Option<SchedulerSettings> {
         if self.policy_spec.is_some() {
-            // Only the comparison with a printed spec uses these settings:
-            // they are read as the spec built from the routing settings reads them.
+            // Only the comparison with a printed spec uses these settings: read as the spec built
+            // from the routing settings reads them.
             return settings_skipping_unreachable_keys(self).ok();
         }
         match settings_for_runtime(self) {
@@ -174,11 +137,10 @@ impl RouterConfig {
         }
     }
 
-    /// [`Self::policy_document`] for the print of a command line
-    /// (`--print-policy-spec`), which shows no document without its caps.
-    /// Where the priority scheduler's settings cannot be read, their
-    /// refusal is answered in the document's place. The settings are read
-    /// once, so the caps are those of the settings that were checked.
+    /// [`Self::policy_document`] for the print of a command line (`--print-policy-spec`), which
+    /// shows no document without its caps. Where the scheduler's settings cannot be read, their
+    /// refusal is answered in the document's place. They are read once, so the caps are those that
+    /// were checked.
     pub(crate) fn policy_document_or_unread(
         &self,
     ) -> Result<Result<PolicySpec, RoutingSettingsError>, SchedulerConfigError> {
@@ -188,8 +150,7 @@ impl RouterConfig {
         Ok(document.map(|document| Self::capped_by(document, &settings)))
     }
 
-    /// `document` with the caps that `settings` state, the priority
-    /// scheduler's as they were read ([`Self::capped`]).
+    /// `document` with the caps that `settings` state, as they were read ([`Self::capped`]).
     fn capped_by(mut document: PolicySpec, settings: &SchedulerSettings) -> PolicySpec {
         let cap = |class: Class| {
             let mut entry = TenantSpec::default();
@@ -207,18 +168,14 @@ impl RouterConfig {
         document
     }
 
-    /// The policy document this configuration says, with a policy of its
-    /// own for each model a worker's `policy` label named one for
-    /// ([`RoutingSettings::policy_document_with_labels`]): `labels` maps a
-    /// model's exact id to the name of a policy's preset. With no label it
-    /// is [`Self::policy_document`]. A label the document has no binding
-    /// for is refused by its model and its policy, and no document is
-    /// answered: the caller leaves that label out and asks again.
+    /// The policy document this configuration says, with a policy of its own for each model a
+    /// worker's `policy` label named one for ([`RoutingSettings::policy_document_with_labels`]):
+    /// `labels` maps a model's exact id to a policy preset's name. With no label it is
+    /// [`Self::policy_document`]. A label the document has no binding for is refused by its model
+    /// and policy, and no document is answered: the caller leaves that label out and asks again.
     ///
-    /// A function of the configuration, the labels and the priority
-    /// scheduler's file (`capped`), and not
-    /// validated here. It reads no supplied document: beside one no label
-    /// is read.
+    /// A function of the configuration, the labels and the scheduler's file (`capped`); not
+    /// validated here. It reads no supplied document: beside one no label is read.
     pub fn policy_document_with_labels(
         &self,
         labels: &BTreeMap<String, String>,
@@ -228,26 +185,20 @@ impl RouterConfig {
         Ok(self.capped(document))
     }
 
-    /// The document this gateway runs. Without a supplied document, it is
-    /// the one the routing settings mean, with the priority scheduler's
-    /// caps (`capped`). A supplied document takes effect
-    /// if the settings describe the same document or the default
-    /// configuration's document for this mode. The same document is the
-    /// settings' own with those caps or without them: a document that
-    /// this configuration printed is taken beside the settings that
-    /// printed it. A conflict names the first difference and the two
-    /// values.
+    /// The document this gateway runs. Without a supplied document, the one the routing settings
+    /// mean, with the priority scheduler's caps (`capped`). A supplied document takes effect if the
+    /// settings describe the same document, or the default configuration's document for this mode,
+    /// with those caps or without: a document this configuration printed is taken beside the
+    /// settings that printed it. A conflict names the first difference and the two values.
     pub fn policy_document_in_force(&self) -> Result<PolicySpec, RoutingSettingsError> {
         let caps = self.scheduler_caps();
         self.policy_document_in_force_over(&self.stage_table(None), caps.as_ref())
     }
 
-    /// [`Self::policy_document_in_force`] with the settings asked over
-    /// `stages`, a table of [`Self::stage_table`], and the priority
-    /// scheduler's caps as the start read them (`caps`). The start asks
-    /// over the table it validates the document over, so the settings'
-    /// planner and the check read one table, and the watch of the spec's
-    /// file asks with the start's caps.
+    /// [`Self::policy_document_in_force`] over `stages`, a table of [`Self::stage_table`], and the
+    /// scheduler's caps as the start read them (`caps`). The start asks over the table it validates
+    /// the document over, so the planner and the check read one table; the watch of the spec's file
+    /// asks with the start's caps.
     pub(crate) fn policy_document_in_force_over(
         &self,
         stages: &StageRegistry,
@@ -259,12 +210,10 @@ impl RouterConfig {
             let document = settings.policy_document_in_force_in(&defaults, stages)?;
             return Ok(Self::capped_with(document, caps));
         };
-        // A supplied document may be the settings' own as this gateway
-        // prints it: with the priority scheduler's caps under `tenants`.
-        // The settings' document is compared without them. So where the
-        // supplied `tenants` is what this configuration writes, the
-        // comparison reads the supplied document without it, and the
-        // document in force holds it again.
+        // A supplied document may be the settings' own as this gateway prints it, with the
+        // scheduler's caps under `tenants`; the settings' document is compared without them. So
+        // where the supplied `tenants` is what this configuration writes, compare the supplied
+        // document without it, and put it back in the document in force.
         let mut plain = given.clone();
         let tenants = std::mem::take(&mut plain.tenants);
         let printed =
@@ -279,10 +228,9 @@ impl RouterConfig {
         Ok(document)
     }
 
-    /// The families of requests this gateway serves that `document`, its
-    /// document in force, binds no plan for, each with the settings' own
-    /// refusal where they have one ([`RoutingSettings::left_out_in`]). The
-    /// settings are asked over `stages`, the table the document was
+    /// The families of requests this gateway serves that `document`, the document in force, binds
+    /// no plan for, each with the settings' own refusal where they have one
+    /// ([`RoutingSettings::left_out_in`]), asked over `stages`, the table the document was
     /// validated over. The start says the families in one line.
     pub(crate) fn left_out(
         &self,
@@ -292,22 +240,17 @@ impl RouterConfig {
         self.routing_settings().left_out_in(document, stages)
     }
 
-    /// Whether Grand Central places this process's requests. It does
-    /// where Grand Central is on, with one exception: a gateway
-    /// whose every router is one provider's
-    /// ([`RoutingSettings::provider_alone`]) places its requests by no
-    /// routing policy. There the option moves nothing: no engine runs, the
-    /// classic policies stay, and the start says so in one log line.
+    /// Whether Grand Central places this process's requests: where it is on, except for a gateway
+    /// whose every router is one provider's ([`RoutingSettings::provider_alone`]), which places by
+    /// no routing policy. There the option moves nothing: no engine runs, the classic policies
+    /// stay, and the start says so in one log line.
     ///
-    /// Every reader of the option asks here: the start, the policy
-    /// registry, the pairing mode in force and the validator's refusal of
-    /// a document.
+    /// Every reader of the option asks here: the start, the policy registry, the pairing mode in
+    /// force and the validator's refusal of a document.
     ///
-    /// A supplied document is never dropped in silence. Beside one the
-    /// answer is yes under a provider's mode alone too, and the start then
-    /// refuses the document by the mode's name
-    /// ([`Self::policy_document_in_force`]). So a yes may still end in a
-    /// refused start.
+    /// A supplied document is never dropped in silence: beside one the answer is yes under a
+    /// provider's mode too, and the start then refuses the document by the mode's name
+    /// ([`Self::policy_document_in_force`]). So a yes may still end in a refused start.
     pub(crate) fn engine_decides(&self) -> bool {
         self.grand_central
             && (self.policy_spec.is_some()
@@ -315,15 +258,12 @@ impl RouterConfig {
                 || self.routing_settings().provider_alone().is_none())
     }
 
-    /// How strictly this gateway pairs a prefill with a decode. Where
-    /// Grand Central runs a supplied document, it is that document's
-    /// `plans.pd-pair.pairing`: the engine pairs within the classes the
-    /// gateway derives and derives none itself, so the document's word is
-    /// the mode they are derived under. Everywhere else it is the
-    /// configuration's own mode. The document the routing settings mean
-    /// states that mode too where its bindings plan a pair. A regular
-    /// gateway of one router plans none, and its document says the plan's
-    /// default.
+    /// How strictly this gateway pairs a prefill with a decode. Where Grand Central runs a supplied
+    /// document, that document's `plans.pd-pair.pairing`: the engine pairs within the classes the
+    /// gateway derives and derives none itself, so the document's word is the mode they are derived
+    /// under. Elsewhere, the configuration's own mode. The document the routing settings mean
+    /// states that mode too where its bindings plan a pair; a regular gateway of one router plans
+    /// none, and its document says the plan's default.
     pub(crate) fn pd_pairing_in_force(&self) -> PdPairingMode {
         match &self.policy_spec {
             Some(document) if self.engine_decides() => {
@@ -333,12 +273,10 @@ impl RouterConfig {
         }
     }
 
-    /// A document's pairing word in this gateway's form: `pairing` is its
-    /// `plans.pd-pair.pairing`, which a document with no pair plan says by
-    /// the plan's default. No setting of a configuration is read. A start
-    /// reads its supplied document's word here
-    /// ([`Self::pd_pairing_in_force`]). A gateway under a controller reads
-    /// here the word its engine answers of the spec in force
+    /// A document's pairing word in this gateway's form: `pairing` is its `plans.pd-pair.pairing`,
+    /// which a document with no pair plan says by the plan's default. No setting of a configuration
+    /// is read. A start reads its supplied document's word here ([`Self::pd_pairing_in_force`]); a
+    /// gateway under a controller reads the word its engine answers of the spec in force
     /// (`InProcess::pairing`), which each pushed document turns.
     pub(crate) fn pd_pairing_of(pairing: Pairing) -> PdPairingMode {
         match pairing {
@@ -348,19 +286,17 @@ impl RouterConfig {
         }
     }
 
-    /// The shed word `document`'s `overload` blocks say to this gateway's
-    /// routes, which read one word for the process: the document's own
-    /// answer (`PolicySpec::shed_word`). A binding with no block says the
-    /// block's default, and so does a document with no binding. No setting
-    /// of a configuration is read.
+    /// The shed word `document`'s `overload` blocks say to this gateway's routes, which read one
+    /// word for the process: the document's own answer (`PolicySpec::shed_word`). A binding with no
+    /// block says the block's default, and so does a document with no binding. No setting of a
+    /// configuration is read.
     ///
-    /// A document whose bindings differ on the word says no one word. It
-    /// is answered in the words a start refuses it with
-    /// ([`Self::supplied_shed_word`]): the path of the first binding
-    /// that differs from the first, with both values.
+    /// A document whose bindings differ on the word says no one word. It is answered in the words a
+    /// start refuses it with ([`Self::supplied_shed_word`]): the path of the first binding that
+    /// differs from the first, with both values.
     ///
-    /// A gateway under a controller reads here the word of each document
-    /// that controller pushes, where the document takes force.
+    /// A gateway under a controller reads here the word of each document that controller pushes,
+    /// where the document takes force.
     pub(crate) fn shed_word_of(document: &PolicySpec) -> Result<bool, String> {
         document.shed_word().map_err(|differs| {
             overload_word_differs(
@@ -372,21 +308,18 @@ impl RouterConfig {
         })
     }
 
-    /// Whether a request is shed where every worker it could use is
-    /// overloaded. Where Grand Central runs a supplied document it is that
-    /// document's word ([`Self::supplied_shed_word`]): the routes read one
-    /// shed word for the process. Everywhere else it is the configuration's
-    /// own setting, and so for a document whose word this gateway refuses,
-    /// which no start runs.
+    /// Whether a request is shed where every worker it could use is overloaded. Where Grand Central
+    /// runs a supplied document, that document's word ([`Self::supplied_shed_word`]): the routes
+    /// read one shed word for the process. Elsewhere, the configuration's own setting, also for a
+    /// document whose word this gateway refuses, which no start runs.
     pub(crate) fn shed_word_in_force(&self) -> bool {
         let own = self.worker_overload_shed;
         self.supplied_shed_word().ok().flatten().unwrap_or(own)
     }
 
-    /// The shed word of the supplied document Grand Central runs
-    /// ([`Self::shed_word_of`]), and `None` where it runs none. A document
-    /// whose bindings differ on the word is refused, in words a start ends
-    /// on.
+    /// The shed word of the supplied document Grand Central runs ([`Self::shed_word_of`]); `None`
+    /// where it runs none. A document whose bindings differ on the word is refused, in words a
+    /// start ends on.
     pub(crate) fn supplied_shed_word(&self) -> Result<Option<bool>, String> {
         match &self.policy_spec {
             Some(document) if self.grand_central => Self::shed_word_of(document).map(Some),
@@ -394,51 +327,25 @@ impl RouterConfig {
         }
     }
 
-    /// `own`, the table a build of the host's own handed in, or the stock
-    /// one, with the gateway's four words: that it lends its ring
-    /// ([`StageRegistry::lending_rings`]), that it asks the engine by its
-    /// placing calls alone ([`StageRegistry::asking_by_placing_calls`]),
-    /// that it holds a binding's requests to its labels
-    /// ([`StageRegistry::holding_labels`]), and that it issues session ids
-    /// ([`StageRegistry::issuing_session_ids`]).
-    ///
-    /// The first word is the gateway's to say. It hands the engine the model's
-    /// hash ring with every request whose decision places by a ring (the
-    /// placement's `ModelRing`): a single request's, a pair's and three
-    /// sides', a later attempt's too. A prefix ring of its document then
-    /// keys a prompt by its head in tokens, as the classic policy does,
-    /// and reads no block. So the check holds such a ring's depth to no
-    /// block size, in a profile the lent ring places
-    /// ([`StageRegistry::lending_rings`]).
-    ///
-    /// The second word is the gateway's to say too. A request it asks the
-    /// engine for goes through the engine's own placing calls, in its own
-    /// process and where it asks a controller, and no maker of the
-    /// gateway's makes one. The crate sums the words those calls keep by
-    /// themselves, so this table gains no call for such a word. The sum
-    /// opens a routing key and a sessions rule in a document that matches
-    /// on a fact of the request: the call reads a request's key off its
-    /// own binding. It opens a canary on a `pd-pair` or an `epd` binding
-    /// too: the decode of a pair decided again, an encode request's pair
-    /// among them, is asked of the placement its first call answered,
-    /// which holds the pair's first decision.
-    ///
-    /// The third word is a host's own to say, and no sum says it. The
-    /// gateway asks the engine over worker lists, which holds a labelled
-    /// binding's request to the workers that carry its labels itself: a
-    /// typed request, a retry, a streamed body under its fleet's one
-    /// model, a request under a controller, a realtime session's set-up.
-    ///
-    /// The fourth word is a host's own to say too. Under a spec whose
-    /// sessions rule says `issue_session_id` the gateway lends each
-    /// request the crate's value for an issued id, over its own id of the
-    /// request, and writes the issued id on its response under the header
-    /// the binding reads it from (the placement's `with_single_request`,
-    /// `with_pair_request` and `insert_issued_session`).
-    ///
-    /// The table this gateway checks a document over is
-    /// [`Self::stage_table`]'s, which says these four words first. This
-    /// form is kept, with its answer, for a caller outside this package.
+    /// `own`, a host's own table or the stock one, with four words of the gateway
+    /// ([`Self::stage_table`] says them first; this form is kept for callers outside this package):
+    /// - it lends its ring ([`StageRegistry::lending_rings`]): every request whose decision places
+    ///   by a ring gets the model's hash ring, so a prefix ring keys a prompt by its head in tokens
+    ///   and reads no block; the check holds such a ring's depth to no block size in a profile the
+    ///   lent ring places;
+    /// - it asks the engine by its placing calls alone
+    ///   ([`StageRegistry::asking_by_placing_calls`]): no maker of the gateway's makes a request,
+    ///   so the table gains no call for a word those calls keep by themselves. That opens a routing
+    ///   key, a sessions rule in a document matching on a request fact, and a canary on a `pd-pair`
+    ///   or `epd` binding (a pair's decode decided again is asked of the placement its first call
+    ///   answered);
+    /// - it holds a binding's requests to its labels ([`StageRegistry::holding_labels`]): asked
+    ///   over worker lists, the engine itself holds a labelled binding's request to the workers
+    ///   that carry its labels (typed requests, retries, requests under a controller, a realtime
+    ///   session's set-up);
+    /// - it issues session ids ([`StageRegistry::issuing_session_ids`]): under `issue_session_id`
+    ///   it lends each request the crate's issued-id value over its own request id and writes the
+    ///   issued id on the response under the header the binding reads it from.
     pub fn hosted_stages(own: Option<StageRegistry>) -> StageRegistry {
         own.unwrap_or_else(StageRegistry::builtin)
             .lending_rings()
@@ -447,46 +354,17 @@ impl RouterConfig {
             .issuing_session_ids()
     }
 
-    /// The table of stages this gateway checks a policy document over:
-    /// `own`, the table a build of the host's own handed in, or the stock
-    /// one, with the gateway's words. It lends its ring, asks the engine by
-    /// its placing calls alone, holds a binding's requests to its labels and
-    /// issues session ids ([`Self::hosted_stages`]). It states a request's
-    /// caller and says what a caller can be, and it hands the engine the
-    /// profile a request names. It holds a request on an admission's ticket
-    /// where its priority scheduler is off, and it judges a hold's fit.
+    /// The table of stages this gateway checks a policy document over: `own`, a host's own table or
+    /// the stock one, with the gateway's words: the four of [`Self::hosted_stages`]; every
+    /// request's tenant, the key its own caller check resolves
+    /// ([`StageRegistry::stating_tenants`]), but no priority (the engine reads the priority header
+    /// through the document's table, `view.priority`); and the profile a request names
+    /// ([`StageRegistry::naming_profiles`]): the value of the header `x-smg-policy-profile`, read
+    /// only under a document that lets a request name its profile (`override: allowed` is checked
+    /// over it).
     ///
-    /// The gateway hands the engine the profile a request names
-    /// ([`StageRegistry::naming_profiles`]): the value of the request
-    /// header `x-smg-policy-profile`, in its own process and where it asks
-    /// a controller. It reads the header under a document that lets a
-    /// request name its profile, and under no other. A document's
-    /// `override: allowed` is checked over the word.
-    ///
-    /// When deciding in its own process (`grand_central_address` unset),
-    /// every route holds a worker load guard for the life of each request,
-    /// so the table says [`StageRegistry::counting_worker_load`] and clears
-    /// [`StageRegistry::asking_controller`]. Under a controller address it
-    /// clears worker load counting via [`StageRegistry::counting_no_worker_load`]
-    /// and sets [`StageRegistry::asking_controller`].
-    ///
-    /// The gateway states every request's tenant, the key its own check of
-    /// the caller resolves ([`StageRegistry::stating_tenants`]). A
-    /// document's `match.tenant`, a canary's `tenants` and the tenants its
-    /// own `tenants` names are checked over that word. The gateway states
-    /// no priority: the engine reads a request's priority header through
-    /// the document's own table (`view.priority`).
-    ///
-    /// The gateway checks holds, issued IDs and refusal headers after the
-    /// host's judge. Its caller resolver replaces the one supplied by `own`.
-    /// The priority scheduler already queues requests, so it rules out policy holds.
-    ///
-    /// Every table this process checks a document over is made here: the
-    /// start's, the one the maker of later specs keeps, the one a
-    /// controller's pushed spec is checked over and the one the launcher's
-    /// print reads. The routing settings are asked over the same table, so
-    /// the planner and the check read the same words. The test harness
-    /// makes the table a test lends here too, under the default settings.
+    /// Every table this process checks a document over is made here, and the settings are asked
+    /// over the same one, so the planner and the check read the same words.
     pub fn stage_table(&self, own: Option<StageRegistry>) -> StageRegistry {
         let trusted = self.tenant_resolution.trust_tenant_header;
         let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
@@ -498,18 +376,26 @@ impl RouterConfig {
             effective_max_concurrent_requests(self.max_concurrent_requests)
         };
         let stages = Self::hosted_stages(own).stating_tenants().naming_profiles();
+        // Own process: every route holds a worker load guard for the life of each request, so the
+        // table counts worker load and asks no controller. Under a controller's address, the
+        // reverse.
         let stages = if self.grand_central_address.is_none() {
             stages.counting_worker_load().asking_no_controller()
         } else {
             stages.counting_no_worker_load().asking_controller()
         };
+        // Beside the priority scheduler a request is already held for its class: it rules out
+        // policy holds. Otherwise a request is held on an admission's ticket.
         let stages = if scheduler.is_none() {
             stages.holding_requests()
         } else {
             stages
         };
         let stages = stages.answering_refusal_blocks();
+        // `GatewayCallers` replaces the caller resolver of `own`. A document's `match.tenant`, a
+        // canary's `tenants` and its `tenants` keys are checked over the tenant word.
         let stages = stages.resolving_callers(GatewayCallers { trusted });
+        // The judge of holds, issued ids and refusal headers runs after the host's.
         stages.judged_also_by(move |document| {
             Self::holds_fit(document, scheduler, in_flight)?;
             Self::issued_ids_return(document)?;
@@ -517,21 +403,20 @@ impl RouterConfig {
         })
     }
 
-    /// The watch of router pods that the router settings name: Kubernetes
-    /// discovery with a router selector. None under a controller's address,
-    /// which runs no discovery.
+    /// The watch of router pods that the router settings name: Kubernetes discovery with a router
+    /// selector. `None` under a controller's address, which runs no discovery.
     pub(crate) fn router_watch(&self) -> Option<MeshDiscoveryConfig> {
         let named = self.discovery.as_ref();
         named.and_then(MeshDiscoveryConfig::from_discovery)
     }
 
-    /// Validates the document over `stages`, with the gateway's own
-    /// headers denied to the view: the form an engine is built from.
+    /// Validates `document` over `stages`, with the gateway's own headers denied to the view: the
+    /// form an engine is built from.
     ///
-    /// The gateway and controller first reject `audit/` profiles by name
-    /// ([`PolicySpec::writes_no_audit_profile`]). Controller pushes bypass this method.
-    /// The validator names missing stock or host stages. With [`Self::stage_table`], a caller or
-    /// canary tenant mismatch names the field path, value and reason before the spec's own checks.
+    /// The gateway and the controller first reject `audit/` profiles by name
+    /// ([`PolicySpec::writes_no_audit_profile`]); a controller's pushes bypass this method. The
+    /// validator names missing stock or host stages. Over [`Self::stage_table`], a caller or canary
+    /// tenant mismatch names the field path, value and reason before the spec's own checks.
     pub fn hosted_policy(
         &self,
         document: &PolicySpec,
@@ -587,9 +472,8 @@ impl RouterConfig {
 
         use crate::middleware::request_id::REQUEST_ID;
 
-        // Every `x-smg-` name is the gateway's own: the error code, the
-        // preemption mark, the routed worker, the parser and the cache
-        // trace, and any it adds later. A refused request reached no
+        // Every `x-smg-` name is the gateway's own: the error code, the preemption mark, the routed
+        // worker, the parser, the cache trace, and any it adds later. A refused request reached no
         // worker, so a block may not claim one of them.
         fn reserved(block: &RefusalSpec) -> Option<&str> {
             block.headers.keys().map(String::as_str).find(|&name| {
@@ -623,26 +507,11 @@ impl RouterConfig {
         Ok(())
     }
 
-    /// Refuses an admission under `enforce` whose hold this gateway cannot
-    /// keep: the table's judge ([`Self::stage_table`]).
-    /// An admission that only logs holds no request and is never counted.
-    /// `no_hold` is why this gateway keeps no hold at all, where it keeps
-    /// none, and `in_flight` is the bound on requests in flight where one
-    /// is on (`max_concurrent_requests`) and the gateway follows no
-    /// controller.
-    ///
-    /// - Any such admission where the gateway keeps no hold, at its
-    ///   scheduler's `mode`. Beside the priority scheduler a request is
-    ///   held for its class already, and it waits for its class in one
-    ///   hold alone.
-    /// - The admission at which the caps of such admissions reach the
-    ///   bound on requests in flight, at its scheduler's `size`. A held
-    ///   request keeps its place in flight, so full holds would leave no
-    ///   place to the requests that end a wait. A cap the document leaves
-    ///   out is the sum of its queues' sizes: the refusal then says
-    ///   `unset`, and that sum.
-    ///
-    /// An admission that no binding names is off, and is never counted.
+    /// Refuses an `enforce` admission whose hold this gateway cannot keep ([`Self::stage_table`]'s
+    /// judge); one that only logs, or that no binding names, holds nothing and is not counted.
+    /// `no_hold` is why the gateway keeps no hold, where it keeps none; `in_flight` is the bound on
+    /// requests in flight where one is on and no controller is followed: caps reaching it are
+    /// refused at `size`, as a held request keeps its place in flight.
     fn holds_fit(
         document: &PolicySpec,
         no_hold: Option<&'static str>,
@@ -665,8 +534,8 @@ impl RouterConfig {
             let cap = scheduler.cap();
             held = held.saturating_add(usize::try_from(cap).unwrap_or(usize::MAX));
             if in_flight.is_some_and(|bound| held >= bound) {
-                // A cap the document leaves out is no word of its file: the
-                // value says so, and where the number comes from.
+                // A cap the document leaves out is no word of its file: the value says so, with the
+                // sum it uses.
                 let cap = match scheduler.size {
                     Some(size) => size.to_string(),
                     None => format!("unset (its queues' sizes sum to {cap})"),
@@ -677,16 +546,12 @@ impl RouterConfig {
         Ok(())
     }
 
-    /// The most requests this gateway holds on a ticket at one time under
-    /// a controller's address: what its routes count a held request
-    /// against at its first wait. There the spec's cap is the fleet's and
-    /// the judge holds no cap against this gateway's bound
-    /// ([`Self::stage_table`]), so the gateway keeps the bound by its own
-    /// count: one fewer than the bound on requests in flight, and none
-    /// beside the priority scheduler, which holds a request for its class
-    /// already. `None` where nothing is counted against: with no
-    /// controller, where the judge holds the caps under the bound, and
-    /// with the bound off.
+    /// The most requests this gateway holds on a ticket at one time under a controller's address:
+    /// what its routes count a held request against at its first wait. There the spec's cap is the
+    /// fleet's and the judge holds no cap against this gateway's bound ([`Self::stage_table`]), so
+    /// the gateway keeps the bound by its own count: one fewer than the bound on requests in
+    /// flight, and none beside the priority scheduler. `None` with no controller (the judge holds
+    /// the caps under the bound) and with the bound off.
     pub(crate) fn hold_room(&self) -> Option<usize> {
         self.grand_central_address.as_ref()?;
         if self.priority_scheduler_enabled {
@@ -696,27 +561,18 @@ impl RouterConfig {
         Some(bound.saturating_sub(1))
     }
 
-    /// The checked spec this gateway hosts with a set of labels, numbered
-    /// `generation`: the document of [`Self::policy_document_with_labels`]
-    /// under that number, asked over `stages` and validated over it as the
-    /// start validates its own ([`Self::hosted_policy`]). `stages` is the
-    /// table the start was handed, or the stock one: an engine keeps a
-    /// profile's stages from one spec to the next only where both were
-    /// validated over the stock table or over one table of the host's own.
+    /// The checked spec this gateway hosts with a set of labels, numbered `generation`, beside its
+    /// document ([`Self::policy_document_with_labels`] under that number), asked over `stages` and
+    /// validated over it as the start validates its own ([`Self::hosted_policy`]). `stages` is the
+    /// start's table or the stock one: an engine keeps a profile's stages from one spec to the next
+    /// only where both were validated over the stock table or over one table of the host's own.
+    /// Both are answered so a caller that reads both builds the document once. A refusal is
+    /// answered in its own words and no spec; a label's by its reason alone (the caller names the
+    /// model and the policy).
     ///
-    /// The document is answered beside its checked spec, so a caller that
-    /// reads both builds it once. The trees the engine is lent are sized by
-    /// that document.
-    ///
-    /// A refusal is answered in its own words and no spec. A label's
-    /// refusal is answered by its reason alone: the caller names the model
-    /// and the policy.
-    ///
-    /// `caps` are the priority scheduler's settings as the start read them,
-    /// once ([`Self::scheduler_caps`]). The spec holds
-    /// those caps, and nothing here reads a file: a file that was edited
-    /// or lost since turns no rebuilt spec, as it turns no scheduler that
-    /// runs. An edit of the file takes a restart.
+    /// `caps` are the scheduler's settings as the start read them ([`Self::scheduler_caps`]).
+    /// Nothing here reads a file: a file edited or lost since turns no rebuilt spec, as it turns no
+    /// running scheduler.
     pub(crate) fn hosted_policy_with_caps(
         &self,
         labels: &BTreeMap<String, String>,
@@ -730,10 +586,9 @@ impl RouterConfig {
             Err(RoutingSettingsError::Label { reason, .. }) => return Err(reason),
             Err(refused) => return Err(refused.to_string()),
         };
-        // The caps that the maker read once, as the start's own document
-        // takes them: a label rebuilds the spec and lifts no tenant's cap.
-        // Where the settings could not be read the start's document took
-        // no cap and said so, and neither does this one.
+        // The caps the maker read once, as the start's own document takes them: a label rebuilds
+        // the spec and lifts no tenant's cap. Where the settings could not be read the start's
+        // document took no cap and said so, and so does this one.
         let mut document = Self::capped_with(document, caps);
         document.generation = generation;
         let spec = self
@@ -896,9 +751,8 @@ fn policy_settings(policy: &PolicyConfig) -> PolicySettings {
             },
             cache_ttl_secs,
             cache_boundaries,
-            // The Grand Central crate takes a selection policy other than the
-            // default one, which no document says. The default's own name
-            // is the default.
+            // A selection policy other than the default, which no document says: the default's own
+            // name is the default.
             selection_policy: selection_policy.filter(|named| named != DEFAULT_SELECTION_POLICY),
             selection_accounting_ttl_ms,
         },
@@ -990,8 +844,7 @@ mod tests {
         }
     }
 
-    /// The policy of a preset's name with every setting at its flag's
-    /// default.
+    /// The policy of a preset's name with every setting at its flag's default.
     fn at_flag_defaults(name: &str) -> PolicyConfig {
         match name {
             "random" => PolicyConfig::Random,
@@ -1050,12 +903,10 @@ mod tests {
         }
     }
 
-    /// The policy a classic registry builds from a name alone, as a
-    /// configuration: each policy's type at the settings it builds itself
-    /// with (`PolicyFactory::create_by_name`). A worker's `policy` label
-    /// carries a name and no setting, so a labelled model runs these.
-    /// Each record is taken apart with no `..`: a setting added to a type
-    /// does not build until this case carries it.
+    /// The policy a classic registry builds from a name alone (`PolicyFactory::create_by_name`), as
+    /// a configuration: each type at the settings it builds itself with. A worker's `policy` label
+    /// carries a name and no setting, so a labelled model runs these. Each record is taken apart
+    /// with no `..`: a setting added to a type does not build until this case carries it.
     fn built_by_name(name: &str) -> PolicyConfig {
         use crate::policies::{
             expected_wait::{
@@ -1159,14 +1010,10 @@ mod tests {
         }
     }
 
-    /// A worker's `policy` label names a policy and carries no setting. A
-    /// classic registry builds that policy from the name alone, at its
-    /// type's own settings. The Grand Central crate's table of labels
-    /// (`PolicySettings::of_label`) says each of the ten names at those
-    /// settings, number for number: this case is red where the two part.
-    /// For eight names they are the name's preset, and for `cache_aware`
-    /// and `bucket` they are not, since those flags' defaults are other
-    /// numbers than their types'.
+    /// `PolicySettings::of_label` says each of the ten names of a worker's `policy` label at the
+    /// settings a classic registry builds it with, number for number: red where they part. For
+    /// `cache_aware` and `bucket` these are not the name's preset: the flags' defaults are other
+    /// numbers.
     #[tokio::test]
     async fn a_label_of_each_name_says_the_policy_a_classic_registry_builds_by_that_name() {
         use crate::policies::PolicyFactory;
@@ -1188,12 +1035,9 @@ mod tests {
         assert_eq!(parted, ["cache_aware", "bucket"]);
     }
 
-    /// The settings' document with labels: each label's model is placed by
-    /// a profile of its own, named for the policy its label names, right
-    /// ahead of every model's binding. Every other model is placed by the
-    /// settings' own. With no label it is the settings' document. A refused
-    /// label answers its reason, the caller having named its model and
-    /// policy, and no spec.
+    /// With labels, each label's model is placed by a profile named for its policy, ahead of every
+    /// model's binding; every other model by the settings' own. A refused label answers its reason
+    /// and no spec.
     #[test]
     fn a_label_places_its_model_by_the_profile_of_its_policy() {
         let labels = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
@@ -1227,9 +1071,8 @@ mod tests {
         assert!(!refused.contains("llama"), "{refused}");
     }
 
-    /// The document answered beside a checked spec is the one the spec was
-    /// checked from: the builder's own with the same labels, under the
-    /// spec's number. A caller that reads both builds it once.
+    /// The document answered beside a checked spec is the one the spec was checked from: the
+    /// builder's own with the same labels, under the spec's number.
     #[test]
     fn a_checked_spec_is_answered_with_the_document_it_was_checked_from() {
         let labels = BTreeMap::from([("llama".to_owned(), "cache_aware".to_owned())]);
@@ -1245,8 +1088,7 @@ mod tests {
         assert_eq!(checked.generation(), document.generation);
     }
 
-    /// The comparison with a supplied document reads the gateway's own
-    /// default configuration.
+    /// The comparison with a supplied document reads the gateway's own default configuration.
     #[test]
     fn a_given_document_wins_where_no_routing_setting_is_set() {
         for (mode, document) in [
@@ -1278,9 +1120,8 @@ mod tests {
         overload
     }
 
-    /// The stock document with one binding for each of `blocks`, under that
-    /// `overload` block or under none: the last binding is the stock one,
-    /// and each binding ahead of it matches a model of its own.
+    /// The stock document with one binding for each of `blocks`, under that `overload` block or
+    /// none: the last binding is the stock one, and each before it matches a model of its own.
     fn bound(blocks: &[Option<OverloadSpec>]) -> PolicySpec {
         let mut document = preset("round_robin");
         let stock = document.bindings.remove(0);
@@ -1300,8 +1141,7 @@ mod tests {
         document
     }
 
-    /// A gateway that runs `document` under Grand Central, with
-    /// every routing setting at its default.
+    /// A gateway that runs `document` under Grand Central, every routing setting at its default.
     fn supplied(document: PolicySpec) -> RouterConfig {
         RouterConfig {
             grand_central: true,
@@ -1310,10 +1150,9 @@ mod tests {
         }
     }
 
-    /// Where Grand Central runs a supplied document, the shed word is the
-    /// one its bindings say, a binding with no block saying the block's
-    /// default. With the option off, and with no document supplied, it is
-    /// the configuration's own setting. The block's switch is not read.
+    /// The shed word of a supplied document Grand Central runs is its bindings' (no block: the
+    /// block's default); with the option off or no document, the configuration's own. The block's
+    /// switch is not read.
     #[test]
     fn a_supplied_documents_shed_word_is_the_one_in_force() {
         let own = RouterConfig {
@@ -1361,9 +1200,7 @@ mod tests {
         assert!(differs.shed_word_in_force());
     }
 
-    /// The walk this gateway made of a pushed document's shed word before
-    /// the document answered the question itself: the reference of the
-    /// case below.
+    /// The reference walk of a pushed document's shed word, for the case below.
     fn walked(document: &PolicySpec) -> Result<bool, String> {
         let stock = OverloadSpec::default().shed_when_all_vetoed;
         let mut words = document.bindings.iter().map(|binding| {
@@ -1384,11 +1221,9 @@ mod tests {
         }
     }
 
-    /// A pushed document's shed word is the document's own answer
-    /// (`PolicySpec::shed_word`), said in this gateway's words where the
-    /// bindings differ. It is the answer this gateway's own walk gave: over
-    /// the documents of the two cases above, bindings that differ on the
-    /// shed word alone, and a document with no binding.
+    /// A pushed document's shed word is its own answer (`PolicySpec::shed_word`), in this gateway's
+    /// words where bindings differ, and equals `walked`'s over the two cases above and a document
+    /// with no binding.
     #[test]
     fn a_pushed_documents_shed_word_is_the_one_the_gateways_walk_gave() {
         let mut bare = preset("round_robin");
@@ -1429,11 +1264,8 @@ mod tests {
         );
     }
 
-    /// The overload thresholds are load limits of the document. Beside a
-    /// supplied document one off its default is refused by its name, as the
-    /// document states its own limits. At their defaults they
-    /// say the document of a gateway that sets none, so the supplied one
-    /// is in force.
+    /// A supplied document's overload thresholds off their default are refused by name; at their
+    /// defaults they say the document of a gateway that sets none, so the supplied one is in force.
     #[test]
     fn an_overload_threshold_off_its_default_beside_a_document_is_refused() {
         let given = preset("round_robin");
@@ -1566,14 +1398,11 @@ mod tests {
         }
     }
 
-    /// The Grand Central crate says the settings of a gateway whose configuration
-    /// sets none ([`RoutingSettings::default`]). Its tests of the
-    /// translation run over them, and over a literal of the cache-aware
-    /// policy at its flags' defaults: `cache_aware()` in its
-    /// `document/routing_settings.rs`. This gateway's default configuration
-    /// means the first, and the literal below is the second. A default that
-    /// moves on either side fails this case. The usage threshold is
-    /// compared in 64 bits here: the crate's own cases compare it in 32.
+    /// The crate's translation tests run over [`RoutingSettings::default`] and a cache-aware
+    /// literal at its flags' defaults (`cache_aware()` in its `document/routing_settings.rs`); this
+    /// gateway's default configuration means the first, the literal below the second. A default
+    /// that moves on either side fails this; the usage threshold is compared in 64 bits here, 32
+    /// there.
     #[test]
     fn the_gateways_defaults_are_the_grand_central_crates_fixtures_of_them() {
         assert_eq!(
@@ -1781,9 +1610,9 @@ mod tests {
             }
         );
 
-        // A provider mode goes by its name in the configuration. Alone it
-        // places by no policy and is refused by that name. Beside the
-        // routers of self-hosted workers it reads as the regular mode.
+        // A provider mode goes by its name in the configuration: alone it places by no policy and
+        // is refused by that name; beside the routers of self-hosted workers it reads as the
+        // regular mode.
         let regular = RouterConfig {
             enable_igw: true,
             ..RouterConfig::default()
@@ -1831,11 +1660,8 @@ mod tests {
         }
     }
 
-    /// The one test every reader of the option asks. Grand Central
-    /// places the requests of every configuration that turns Grand
-    /// Central on, a provider's mode alone apart: under the multi-router
-    /// setting that mode has the regular document. With the option off the
-    /// engine decides nowhere.
+    /// What every reader of the option asks: Grand Central places a configuration's requests unless
+    /// a provider's mode stands alone (multi-router: the regular document); option off, nowhere.
     #[test]
     fn the_engine_decides_under_the_option_save_in_a_providers_mode_alone() {
         let modes = [
@@ -1890,10 +1716,9 @@ mod tests {
         }
     }
 
-    /// A supplied document is never dropped in silence. Beside one the
-    /// answer is yes under a provider's mode alone too, and the document in
-    /// force is refused there by the mode's name. The path of a document
-    /// that was never loaded stands for a document.
+    /// A supplied document is never dropped in silence: beside one a provider's mode alone answers
+    /// yes too, and the document in force is refused by the mode's name (a path never loaded counts
+    /// as one).
     #[test]
     fn a_supplied_document_keeps_the_option_in_force_in_a_providers_mode_alone() {
         let alone = RouterConfig {
@@ -1921,10 +1746,9 @@ mod tests {
         assert!(named.engine_decides());
     }
 
-    /// A pair gateway counts tokens on a prefill worker over HTTP alone: its
-    /// document binds that single request there, behind the pair, and plans
-    /// the pair alone over gRPC and over ZMQ, where no request would reach
-    /// the binding.
+    /// A pair gateway counts tokens on a prefill worker over HTTP alone: its document binds that
+    /// single request behind the pair there, and plans the pair alone over gRPC and ZMQ, where none
+    /// would reach it.
     #[test]
     fn a_pair_gateways_document_binds_a_single_request_over_http_alone() {
         for (connection_mode, bindings) in [
@@ -1946,13 +1770,9 @@ mod tests {
         }
     }
 
-    /// A gateway starts with the manual policy on one side of its pair,
-    /// as it starts with Grand Central off: its own routing builds a
-    /// policy for each side (`PolicyRegistry::set_side_policy`). The
-    /// validator takes the configuration, the settings say a document
-    /// whose manual rule names that side, and the gateway hosts it. It
-    /// does in the pair mode and in the mode with an encode side, as one
-    /// router and as one of many.
+    /// A manual policy on one side of a pair, as with Grand Central off
+    /// (`PolicyRegistry::set_side_policy`), is said as a document the gateway hosts, in the pair
+    /// and encode-side modes, as one router or many.
     #[test]
     fn a_gateway_starts_with_the_manual_policy_on_one_side_of_its_pair() {
         use crate::config::validation::ConfigValidator;
@@ -2006,16 +1826,9 @@ mod tests {
         }
     }
 
-    /// A gateway of many routers in the encode mode binds a single request
-    /// under every main policy its check takes, behind the mode's three
-    /// sides. Each cache-aware setting is such a policy: the uncached
-    /// credit too, under the tree index and beside a hash index. So is a
-    /// main prefix ring of any depth and over any boundary, which the stock
-    /// check holds to the view's blocks: the gateway lends its ring, and
-    /// its own table of stages says so (`RouterConfig::stage_table`).
-    /// The validator takes each configuration, and the document is checked
-    /// as the start checks it, over that table. Under a main policy the
-    /// check refused, the document would be the mode's three sides alone.
+    /// In the encode mode with many routers, every main policy the check takes (each cache-aware
+    /// setting and any main prefix ring: the gateway's `stage_table` lends its ring) gets a
+    /// single-request binding behind the mode's three sides.
     #[test]
     fn an_encode_gateway_of_many_routers_binds_a_single_request_under_its_main_policy() {
         use crate::config::validation::ConfigValidator;
@@ -2112,17 +1925,10 @@ mod tests {
         }
     }
 
-    /// A gateway of many routers starts under the sticky routing-key
-    /// override. Its routers share one sticky map (`create_igw_routers` in
-    /// `routers/factory.rs`), which pins a key a role at a time. So under
-    /// every policy the override places, the validator takes the
-    /// configuration, the settings say the binding of three sides ahead
-    /// of the binding of every other request, each with the override's
-    /// rule, and the gateway hosts that document. A regular configuration
-    /// says it as a pair configuration does. A pair under `bucket` stays
-    /// the validator's own refusal. The mode with an encode side says its
-    /// own three sides with the rule, and the gateway hosts that document
-    /// too: the rule places the pair's two sides and no item.
+    /// A many-router gateway under the sticky routing-key override (its routers share one sticky
+    /// map, which pins a key a role at a time) says the three-sides binding with the override's
+    /// rule ahead of every other binding and hosts it. A pair under `bucket` stays refused; the
+    /// encode-side mode's rule places the pair's two sides and no item.
     #[test]
     fn a_gateway_of_many_routers_starts_under_the_sticky_override() {
         use crate::config::validation::ConfigValidator;
@@ -2159,8 +1965,8 @@ mod tests {
                 let row = format!("{name}, {kind}");
                 let config = overridden(at_flag_defaults(name), mode);
                 let checked = ConfigValidator::validate(&config);
-                // The validator takes no bucket on a decode side, with
-                // the override or without it.
+                // The validator takes no `bucket` on a decode side, with the override or without
+                // it.
                 if (name, kind) == ("bucket", "pair") {
                     assert!(checked.is_err(), "{row}");
                     continue;
@@ -2171,9 +1977,8 @@ mod tests {
                     .expect("the settings' document");
                 let hosted = config.hosted_policy(&document, &StageRegistry::builtin());
                 assert!(hosted.is_ok(), "{row}: {:?}", hosted.err());
-                // The first binding is the one of three sides: a document
-                // of the pair's plan and a single request's holds two
-                // rules too.
+                // The first binding is the one of three sides; a document of the pair's plan and a
+                // single request's holds two rules too.
                 assert_eq!(document.bindings[0].plan, Some(PlanName::Epd), "{row}");
                 let rules: Vec<bool> = document
                     .bindings
@@ -2207,9 +2012,8 @@ mod tests {
         assert_eq!(rules, [true, true], "the encode mode");
     }
 
-    /// The gateway keeps its tenant header to itself: a document that reads
-    /// it is refused by the header's name, and the same document under
-    /// another tenant header validates.
+    /// The gateway keeps its tenant header to itself: a document that reads it is refused by the
+    /// header's name, and the same document under another tenant header validates.
     #[test]
     fn a_document_that_reads_the_tenant_header_is_refused_by_its_name() {
         let mut keyed = config(at_flag_defaults("manual"));
@@ -2240,9 +2044,8 @@ mod tests {
         }
     }
 
-    /// A document is validated against the table handed in: one that names
-    /// a stage a host's own build added is taken over that build's table,
-    /// and refused by the stage's name over the stock one.
+    /// A document that names a stage a host's own build added is taken over that build's table, and
+    /// refused by the stage's name over the stock one.
     #[test]
     fn a_document_is_validated_against_the_table_of_stages_handed_in() {
         let mut stages = StageRegistry::builtin();
@@ -2261,12 +2064,9 @@ mod tests {
         ));
     }
 
-    /// The gateway's table says that it holds a binding's labels
-    /// (`RouterConfig::hosted_stages`): a document that lists labels is
-    /// taken over the stock table and over one a host's own build handed
-    /// in. The crate's stock table says no such word, and the field is not
-    /// in that build. The gateway's table takes the labels beside a
-    /// sessions rule beside a match on a fact of the request too.
+    /// A document that lists labels is taken over the gateway's table
+    /// (`RouterConfig::hosted_stages`) and a host's own, not the crate's stock table, which has no
+    /// such word; also beside a sessions rule and a match on a fact of the request.
     #[test]
     fn a_document_that_lists_labels_is_taken_over_the_gateways_table() {
         let mut document = preset("round_robin");
@@ -2286,9 +2086,8 @@ mod tests {
                 if what == "holding a binding's workers to labels"
         ));
 
-        // Labels beside a sessions rule beside a match on a fact of the
-        // request: the table says the word for that rule too, in the sum
-        // of the placing calls.
+        // Labels beside a sessions rule beside a match on a fact of the request: the table says the
+        // word for that rule too, in the sum of the placing calls.
         let beside = r#"{"apiVersion":"smg.policy/v1","generation":1,
             "view":{"headers":["x-talk"],"labels":["tier=gold"]},
             "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
@@ -2301,17 +2100,10 @@ mod tests {
         assert!(taken.is_ok(), "{:?}", taken.err());
     }
 
-    /// A sessions rule that issues ids hands each out under the first of
-    /// its headers. Under `x-request-id` the gateway refuses the word by
-    /// its path: the request-id layer states the gateway's own id of the
-    /// request under that header on every response, over the issued one.
-    /// The start's check says so, and so does the table alone, which a
-    /// controller's push is checked over: the table's judge refuses it. The
-    /// refusal is of the kind a host that issues no id refuses the word by.
-    /// The rule without the word is taken, and so is the word where that
-    /// header stands behind the one the id comes back under. A document
-    /// that holds a fault of the validator's own check too, a wrong
-    /// `apiVersion` here, is refused for the rule first.
+    /// A sessions rule's `issue_session_id` under `x-request-id` is refused by its path, by the
+    /// start's check and by the table's judge alone (a controller's push), since the request-id
+    /// layer overwrites that header on every response. The rule without it is taken, as is that
+    /// header behind the one the id returns under.
     #[test]
     fn a_rule_whose_issued_id_comes_back_under_x_request_id_is_refused_by_the_words_path() {
         let spec = |rule: &str| {
@@ -2345,9 +2137,8 @@ mod tests {
             "issue_session_id":true"#;
         assert_eq!(hosted(behind), None, "that header behind the id's own");
 
-        // A document that holds a fault of the crate's own check too reads
-        // this refusal first: the validator asks the judge ahead of every
-        // check. A host that issues no id reads the document's fault.
+        // A document that holds a fault of the crate's own check too reads this refusal first: the
+        // validator asks the judge ahead of every check. A host that issues no id reads the fault.
         let mut both = spec(&word);
         both.api_version = "smg.policy/v0".to_owned();
         assert_eq!(config.hosted_policy(&both, table).err(), refused);
@@ -2356,12 +2147,9 @@ mod tests {
         assert!(matches!(stock, Some(SpecError::ApiVersion(_))), "{stock:?}");
     }
 
-    /// One model's single binding with a shadow stands ahead of a pair's
-    /// binding. The single binding's shadow loads, and so do the shadows
-    /// by side of the pair's binding.
-    ///
-    /// The classic router reads no policy document and runs no second
-    /// policy beside a request: the load is the engine's own.
+    /// One model's single binding with a shadow, ahead of a pair's binding, loads its shadow, as do
+    /// the pair binding's shadows by side. The classic router reads no policy document and runs no
+    /// second policy beside a request: the load is the engine's own.
     #[test]
     fn a_pair_bindings_shadows_load_beside_a_single_bindings() {
         let pairs = PolicySpec::pair_presets("round_robin", "round_robin");

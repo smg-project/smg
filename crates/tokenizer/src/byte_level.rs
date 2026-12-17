@@ -1227,6 +1227,41 @@ impl ByteLevelIncremental {
         out.push_str(&self.table.text[span]);
     }
 
+    /// Handles a first withheld token (`fast_limit != 0`) that is not a packed
+    /// non-special `BYTES` entry (`SPECIAL_BYTES` or `OVERFLOW_*`; `TEXT` and
+    /// `SPECIAL_TEXT` already took the fast or skip road in the caller when
+    /// `fast_limit != 0`).
+    #[cold]
+    #[inline(never)]
+    fn step_first_other(&mut self, entry: Entry, out: &mut String) -> bool {
+        let flag = entry.flag();
+        let bytes = if flag == SPECIAL_BYTES {
+            &self.table.bytes[entry.span()]
+        } else if flag.wrapping_sub(TEXT) < 2 {
+            &self.table.text.as_bytes()[entry.span()]
+        } else {
+            if entry.is_text() {
+                self.push_overflow_text(entry, out);
+                return true;
+            }
+            self.table.overflow_bytes(entry)
+        };
+        let emitted = withhold_into(
+            &mut self.pending,
+            &mut self.reported,
+            self.fed,
+            || false,
+            bytes,
+            out,
+        );
+        if emitted {
+            self.fast_limit = active_limit(self.skip_special_tokens);
+        } else if !self.pending.bytes.is_empty() {
+            self.fast_limit = 0;
+        }
+        emitted
+    }
+
     /// Handles byte pieces, tokens arriving while bytes are withheld, and every
     /// `OVERFLOW_*` entry, withheld or not (none passes the `fast_limit`
     /// compare). Absent ids and skipped special tokens are filtered in the
@@ -1238,41 +1273,50 @@ impl ByteLevelIncremental {
             !entry.is_absent() && !(entry.is_special() && self.skip_special_tokens),
             "step_withheld expects an active token entry"
         );
-        let bytes = if entry.flag() == BYTES {
-            let span = entry.span();
-            let bytes = &self.table.bytes[span.clone()];
-            if self.fast_limit != 0 && span.start < self.table.incomplete_end {
-                self.pending.bytes.extend_from_slice(bytes);
-                self.fast_limit = 0;
-                return false;
+        let flag = entry.flag();
+        if self.fast_limit != 0 {
+            if flag == BYTES {
+                let span = entry.span();
+                let bytes = &self.table.bytes[span.clone()];
+                if span.start < self.table.incomplete_end {
+                    self.pending.bytes.extend_from_slice(bytes);
+                    self.fast_limit = 0;
+                    return false;
+                }
+                let emitted = withhold_into(
+                    &mut self.pending,
+                    &mut self.reported,
+                    self.fed,
+                    || false,
+                    bytes,
+                    out,
+                );
+                if !emitted && !self.pending.bytes.is_empty() {
+                    self.fast_limit = 0;
+                }
+                return emitted;
             }
-            bytes
-        } else if entry.flag().wrapping_sub(BYTES) < 4 {
-            let store = if entry.flag().wrapping_sub(TEXT) < 2 {
-                self.table.text.as_bytes()
-            } else {
-                self.table.bytes.as_slice()
-            };
-            &store[entry.span()]
+            return self.step_first_other(entry, out);
+        }
+        let bytes = if flag == BYTES {
+            &self.table.bytes[entry.span()]
+        } else if flag.wrapping_sub(TEXT) < 2 {
+            &self.table.text.as_bytes()[entry.span()]
+        } else if flag == SPECIAL_BYTES {
+            &self.table.bytes[entry.span()]
         } else {
-            if self.pending.bytes.is_empty() && entry.is_text() {
-                self.push_overflow_text(entry, out);
-                return true;
-            }
             self.table.overflow_bytes(entry)
         };
         let emitted = withhold_into(
             &mut self.pending,
             &mut self.reported,
             self.fed,
-            || self.fast_limit == 0,
+            || true,
             bytes,
             out,
         );
         if emitted {
             self.fast_limit = active_limit(self.skip_special_tokens);
-        } else if !self.pending.bytes.is_empty() {
-            self.fast_limit = 0;
         }
         emitted
     }
@@ -4162,5 +4206,108 @@ pub(crate) mod tests {
         let at_bound = seeded(2);
         assert_eq!(at_bound, (1, vec![0x80], 1, "\u{FFFD}a".to_string()));
         assert_eq!(at_bound, seeded(3), "the first piece at incomplete_end");
+    }
+
+    /// The split `step_withheld` roads preserve both validation invariants:
+    /// a first incomplete `BYTES` token validates 0 bytes, invalid continuation
+    /// runs (1, 2, 8, 40, 400 of lead, continuation, and alternating bytes)
+    /// validate each byte once plus one lossy completion pass,
+    /// `step_first_other` handles `SPECIAL_BYTES` and `OVERFLOW_*` first
+    /// tokens, the continuation road takes `SPECIAL_BYTES` and `OVERFLOW_TEXT`
+    /// after withheld bytes, and a first `BYTES` token that settles on its own
+    /// leaves the fast road open.
+    #[test]
+    fn step_withheld_first_other_and_continuation_validate_exact_bytes() {
+        let mut b = ByteLevelTableBuilder::with_limits(10, 1024, 4);
+        b.push(&[0xC3], false); // 0: incomplete BYTES (< incomplete_end)
+        b.push(&[0xFF], false); // 1: invalid lead BYTES
+        b.push(&[0x80], false); // 2: stray continuation BYTES
+        b.push(b"a", false); // 3: plain TEXT
+        b.push(&[0xFF], true); // 4: SPECIAL_BYTES (step_first_other)
+        b.push(b"hello!", false); // 5: OVERFLOW_TEXT (len 6 > max_len 4)
+        b.push(b"<spec>", true); // 6: OVERFLOW_SPECIAL_TEXT
+        b.push(&[0xFF, 0xFE, 0xFD, 0xFC, 0xFB], false); // 7: OVERFLOW_BYTES
+        b.push(&[0x80, 0x81, 0x82, 0x83, 0x84], true); // 8: OVERFLOW_SPECIAL_BYTES
+        b.push(&[0xFF, b'a'], false); // 9: BYTES that settles on its own
+        let table = b.finish();
+        assert_eq!(table.entries[9].flag(), BYTES);
+        assert!(table.entries[9].span().start >= table.incomplete_end);
+        assert_eq!(table.entries[4].flag(), SPECIAL_BYTES);
+        assert_eq!(table.entries[5].flag(), OVERFLOW_TEXT);
+        assert_eq!(table.entries[6].flag(), OVERFLOW_SPECIAL_TEXT);
+        assert_eq!(table.entries[7].flag(), OVERFLOW_BYTES);
+        assert_eq!(table.entries[8].flag(), OVERFLOW_SPECIAL_BYTES);
+
+        // 1. First incomplete token still validates 0 bytes.
+        let mut dec = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
+        let mut out = String::new();
+        let before = validated_bytes();
+        assert!(!dec.step_into(0, &mut out).expect("incomplete"));
+        assert_eq!(validated_bytes() - before, 0);
+        dec.reset();
+
+        // 2. Invalid continuation runs (lead, cont, alt) of lengths 1, 2, 8, 40, 400:
+        //    each 1-byte invalid token validates 1 byte, completing "a" validates 1 byte
+        //    plus one `from_utf8_lossy` pass over `n + 1` bytes -> `2 * (n + 1)`.
+        for kind in 0..3 {
+            for &n in &[1usize, 2, 8, 40, 400] {
+                dec.reset();
+                out.clear();
+                let before = validated_bytes();
+                for i in 0..n {
+                    let id = match kind {
+                        0 => 1,
+                        1 => 2,
+                        _ => {
+                            if i % 2 == 0 {
+                                1
+                            } else {
+                                2
+                            }
+                        }
+                    };
+                    assert!(!dec.step_into(id, &mut out).expect("inv step"));
+                }
+                assert!(dec.step_into(3, &mut out).expect("settle"));
+                let work = validated_bytes() - before;
+                assert_eq!(work, 2 * (n + 1) as u64, "kind={kind} n={n}");
+                assert_eq!(out, format!("{}a", "\u{FFFD}".repeat(n)));
+                assert!(dec.pending().is_empty());
+            }
+        }
+
+        // 3. `step_first_other` paths (fast_limit != 0) and continuation paths (fast_limit == 0).
+        for &(id, expected) in &[
+            (5u32, "hello!"),
+            (6, "<spec>"),
+            (4, "\u{FFFD}a"),
+            (7, "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}a"),
+            (8, "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}a"),
+        ] {
+            dec.reset();
+            out.clear();
+            let emitted = dec.step_into(id, &mut out).expect("first_other");
+            if !emitted {
+                assert!(dec.step_into(3, &mut out).expect("settle first_other"));
+            }
+            assert_eq!(out, expected, "first_other id={id}");
+        }
+        // Overflow text and special bytes arriving while bytes are withheld.
+        dec.reset();
+        out.clear();
+        assert!(!dec.step_into(1, &mut out).expect("inv"));
+        assert!(!dec.step_into(4, &mut out).expect("spec_bytes cont"));
+        assert!(dec.step_into(5, &mut out).expect("ov_text cont"));
+        assert_eq!(out, "\u{FFFD}\u{FFFD}hello!");
+
+        // 4. A first `BYTES` token that settles on its own leaves the fast
+        //    road open: the next `TEXT` token validates nothing.
+        dec.reset();
+        out.clear();
+        assert!(dec.step_into(9, &mut out).expect("settles alone"));
+        let before = validated_bytes();
+        assert!(dec.step_into(3, &mut out).expect("fast road stays open"));
+        assert_eq!(validated_bytes() - before, 0);
+        assert_eq!(out, "\u{FFFD}aa");
     }
 }

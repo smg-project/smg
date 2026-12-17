@@ -1295,8 +1295,9 @@ mod in_process {
     /// the limit to the chosen worker before measuring so its send buffer has finished growing.
     const SENDS_KEPT: usize = 8_192;
 
-    /// One allocation for the send held by `tracking::Encoders` without a lease, as for a guard.
-    const OWED_SEND: usize = 1;
+    /// Unleased owed sends recycle their room behind `tracking::Encoders`, so steady-state
+    /// decisions allocate nothing.
+    const OWED_SEND: usize = 0;
 
     /// These presets count dispatches but require no other lease events. The placement
     /// owes its send ([`OWED_SEND`]) without holding a lease.
@@ -1331,6 +1332,134 @@ mod in_process {
         let bound = "a table's read fell into more than 64 of 256 runs";
         assert!(counted.len() >= 192, "{bound}");
         counted
+    }
+
+    /// Unleased owed sends (`SendOwed` and `PinOwed`) allocate nothing in steady state across
+    /// profiles, after a thread-local slot overflow burst, and after a cross-thread drop refills
+    /// the receiving thread's slot.
+    #[test]
+    fn an_unleased_owed_send_allocates_nothing_across_profiles_and_threads() {
+        use smg_grand_central::document::MANUAL_SESSION_HEADER;
+
+        let ok = || Outcome::reported(200, TransportClass::Ok);
+        for preset in ["power_of_two", "least_load"] {
+            let document = PolicySpec::preset(preset).expect("a preset of this build");
+            let engine = engine_under(document, preset, None);
+            let list = ready_list(1);
+            let cell = ListCell::default();
+            let lent = LentList::of(&list, &cell);
+            let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+            for _ in 0..=SENDS_KEPT {
+                served(engine, &request, &list);
+            }
+            for _ in 0..256 {
+                let freed = frees();
+                let (_, allocations) = allocations_during(|| served(engine, &request, &list));
+                assert_eq!(
+                    (allocations, frees() - freed),
+                    (0, 0),
+                    "{preset}: steady-state owed send"
+                );
+            }
+            // A burst of concurrent placements overflows the thread-local slot; dropping it leaves
+            // one room in the slot so subsequent steady-state decisions allocate nothing again.
+            let mut held = [(); 4].map(|()| {
+                let placement = engine.place(&request).expect("a worker of the list");
+                assert!(placement.owes_events(), "{preset}: owed send");
+                placement
+            });
+            for placement in &mut held {
+                placement.sent(Side::Single);
+                placement.ended(Side::Single, ok());
+            }
+            drop(held);
+            for _ in 0..64 {
+                let freed = frees();
+                let (_, allocations) = allocations_during(|| served(engine, &request, &list));
+                assert_eq!(
+                    (allocations, frees() - freed),
+                    (0, 0),
+                    "{preset}: steady-state after burst"
+                );
+            }
+        }
+
+        // Settled session pin followed under no lease (`Owed::Table`).
+        let manual = PolicySpec::preset("manual").expect("a preset of this build");
+        let manual = engine_under(manual, "manual", None);
+        let list = ready_list(8);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let headers = [(MANUAL_SESSION_HEADER, "pin-1")];
+        let mut keyed = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        keyed.headers = &headers;
+        // First request claims and settles the pin.
+        let mut first = manual.place(&keyed).expect("a worker of the list");
+        first.sent(Side::Single);
+        first.ended(Side::Single, ok());
+        drop(first);
+        for _ in 0..16 {
+            let mut next = manual.place(&keyed).expect("a worker of the list");
+            assert!(next.owes_events(), "settled pin owes its send");
+            next.sent(Side::Single);
+            next.ended(Side::Single, ok());
+        }
+        for _ in 0..256 {
+            let freed = frees();
+            let ((), allocations) = allocations_during(|| {
+                let mut next = manual.place(&keyed).expect("a worker of the list");
+                assert!(next.owes_events(), "settled pin owes its send");
+                next.sent(Side::Single);
+                next.ended(Side::Single, ok());
+            });
+            assert_eq!(
+                (allocations, frees() - freed),
+                (0, 0),
+                "manual settled pin: steady-state owed send"
+            );
+        }
+
+        // Cross-thread drop refills the receiving thread's slot so its own next owed send
+        // allocates nothing, without any process-wide pool.
+        let document = PolicySpec::preset("power_of_two").expect("a preset of this build");
+        let engine = engine_under(document, "power_of_two", None);
+        let list = ready_list(1);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        for _ in 0..=SENDS_KEPT {
+            served(engine, &request, &list);
+        }
+        let handed = engine.place(&request).expect("a worker").kept();
+        let list_for_thread = Arc::clone(&list);
+        std::thread::spawn(move || {
+            let cell = ListCell::default();
+            let lent = LentList::of(&list_for_thread, &cell);
+            let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+            // Warm thread-local decision scratch, then drain this thread's slot.
+            let _ = served(engine, &request, &list_for_thread);
+            let mut drain = engine.place(&request).expect("a worker");
+
+            // Dropping the cross-thread placement refills the empty slot.
+            let mut handed = handed;
+            handed.sent(Side::Single);
+            handed.ended(Side::Single, ok());
+            drop(handed);
+
+            let freed = frees();
+            let (_, allocations) =
+                allocations_during(|| served(engine, &request, &list_for_thread));
+            assert_eq!(
+                (allocations, frees() - freed),
+                (0, 0),
+                "receiver thread steady-state after cross-thread drop"
+            );
+
+            drain.sent(Side::Single);
+            drain.ended(Side::Single, ok());
+        })
+        .join()
+        .expect("receiver joined");
     }
 
     /// The first-attempt path under `power_of_two` frees the owed send at completion.
