@@ -127,7 +127,10 @@ impl<'a> Tracker<'a> {
                     );
                 }
                 Condition::Metric(metric) => {
-                    metric.check(&|text, of_req| self.require_placeholders(text, of_req))?;
+                    metric.check(
+                        &|text, of_req| self.require_placeholders(text, of_req),
+                        &|_| Ok(()),
+                    )?;
                 }
                 _ => {}
             },

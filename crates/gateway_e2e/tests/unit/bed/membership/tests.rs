@@ -431,10 +431,20 @@ async fn multi_gateway_join_and_leave_submit_to_every_gateway_before_polling() {
         .unwrap()
         + g1_del
         + 1;
+    let g2_poll = leave_log[g2_del + 1..]
+        .iter()
+        .position(|e| e == "g2 GET /workers")
+        .unwrap()
+        + g2_del
+        + 1;
     assert!(
-        g2_del < g1_poll,
-        "leave polled g1 before deleting on g2: {leave_log:?}"
+        g1_del.max(g2_del) < g1_poll.min(g2_poll),
+        "leave polled before deleting on every gateway: {leave_log:?}"
     );
+    let g1_post = join_log
+        .iter()
+        .position(|e| e == "g1 POST /workers")
+        .unwrap();
     let g2_post = join_log
         .iter()
         .position(|e| e == "g2 POST /workers")
@@ -444,8 +454,8 @@ async fn multi_gateway_join_and_leave_submit_to_every_gateway_before_polling() {
         .position(|e| e.ends_with("GET /workers"))
         .unwrap();
     assert!(
-        g2_post < first_poll,
-        "join polled before posting to g2: {join_log:?}"
+        g1_post.max(g2_post) < first_poll,
+        "join polled before posting to every gateway: {join_log:?}"
     );
 }
 
