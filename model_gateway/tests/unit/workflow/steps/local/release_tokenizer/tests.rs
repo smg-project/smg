@@ -645,3 +645,102 @@ async fn a_release_under_a_put_backs_load_of_the_same_entry_takes_nothing() {
     );
     assert_eq!(app_context.tokenizer_registry.len(), 1);
 }
+
+/// An HTTP worker whose model list refreshes from `[a]` to `[b]` stays indexed under `a`
+/// (`WorkerRegistry::refresh_models`). Removing it empties `a` from the index, so
+/// `ReleaseTokenizerStep` must release `a`'s worker-loaded tokenizer too.
+#[tokio::test]
+async fn removing_a_refreshed_worker_releases_its_registered_models_tokenizer() {
+    let app_context = app_context();
+    let grpc = worker(&app_context, "grpc://w1:30000", "a", "/tok/a");
+    let http = bare_http_worker(&app_context, "http://w2:8000", "a");
+    worker_tokenizer(&app_context, "a", "/tok/a").await;
+
+    remove(&app_context, grpc).await;
+    assert!(
+        app_context.tokenizer_registry.contains("a"),
+        "the HTTP worker still keeps model a indexed"
+    );
+
+    assert!(app_context
+        .worker_registry
+        .refresh_models(&http, vec![ModelCard::new("b")]));
+    assert!(app_context.worker_registry.contains_model("a"));
+
+    remove(&app_context, http).await;
+    assert!(!app_context.worker_registry.contains_model("a"));
+    assert!(
+        !app_context.tokenizer_registry.contains("a"),
+        "removing the refreshed worker must release its registered model's tokenizer"
+    );
+}
+
+/// Both `WorkerEvent::Removed` and `WorkerEvent::Replaced` must release the worker-loaded
+/// tokenizer of a registered model that a `refresh_models` call dropped from the worker's
+/// live list.
+#[tokio::test]
+async fn worker_events_release_registered_model_tokenizer_after_refresh() {
+    use std::time::Duration;
+
+    use crate::workflow::worker_events::spawn_worker_event_reactions;
+
+    let app_context = app_context();
+    spawn_worker_event_reactions(&app_context);
+    settle().await;
+
+    // Removed path: registered with [a], refreshed to [b], then removed.
+    let removed_worker = bare_http_worker(&app_context, "http://w-rem:8000", "a");
+    worker_tokenizer(&app_context, "a", "/tok/a").await;
+    assert!(app_context
+        .worker_registry
+        .refresh_models(&removed_worker, vec![ModelCard::new("b")]));
+    app_context
+        .worker_registry
+        .remove_by_url(removed_worker.url());
+
+    let released_on_remove = tokio::time::timeout(Duration::from_millis(500), async {
+        while app_context.tokenizer_registry.contains("a") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        released_on_remove.is_ok(),
+        "WorkerEvent::Removed must release refreshed-away model a's tokenizer"
+    );
+
+    // Replaced path: registered with [c], refreshed to [d], then replaced by [e].
+    let old_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w-rep:8000")
+            .model(ModelCard::new("c"))
+            .connection_mode(ConnectionMode::Http)
+            .build(),
+    );
+    let id = app_context
+        .worker_registry
+        .register(Arc::clone(&old_worker))
+        .expect("register old worker");
+    worker_tokenizer(&app_context, "c", "/tok/c").await;
+    assert!(app_context
+        .worker_registry
+        .refresh_models(&old_worker, vec![ModelCard::new("d")]));
+
+    let new_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w-rep:8000")
+            .model(ModelCard::new("e"))
+            .connection_mode(ConnectionMode::Http)
+            .build(),
+    );
+    assert!(app_context.worker_registry.replace(&id, new_worker));
+
+    let released_on_replace = tokio::time::timeout(Duration::from_millis(500), async {
+        while app_context.tokenizer_registry.contains("c") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        released_on_replace.is_ok(),
+        "WorkerEvent::Replaced must release refreshed-away model c's tokenizer"
+    );
+}

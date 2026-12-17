@@ -258,31 +258,19 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let id = config.id.clone();
         let name = config.name.clone();
         let source = config.source.clone();
-        let chat_template = config.chat_template_path.clone();
-        let cache_config = config.cache_config.clone();
         let for_worker = config.for_worker;
-        let inferred_from_model_id = config.inferred_from_model_id;
+        let load_config = config.clone();
 
         let result = app_context
             .tokenizer_registry
             .load(&id, &name, &source, || {
-                let source = source.clone();
-                let chat_template = chat_template.clone();
-                let cache_cfg = cache_config.clone();
                 let app_context = app_context.clone();
-                let name = name.clone();
+                let load_config = load_config.clone();
                 let id = id.clone();
                 async move {
-                    let tokenizer = load_tokenizer(
-                        &app_context,
-                        &id,
-                        &name,
-                        &source,
-                        chat_template.as_deref(),
-                        cache_cfg,
-                        inferred_from_model_id,
-                    )
-                    .await?;
+                    let tokenizer =
+                        load_tokenizer(&app_context, &load_config, INFERRED_WORKER_FETCH_BUDGET)
+                            .await?;
                     // Record ownership under the per-name lock before publication so readers
                     // can identify worker-loaded entries as soon as they appear.
                     if for_worker {
@@ -323,31 +311,49 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     }
 }
 
+/// Per-attempt timeout for the tokenizer registration step (5 min for HuggingFace downloads).
+const TOKENIZER_STEP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Upper bound on the worker-first `GetTokenizer` phase for inferred model IDs so stalled
+/// worker RPCs cannot exhaust [`TOKENIZER_STEP_TIMEOUT`] before checkpoint fallback runs.
+const INFERRED_WORKER_FETCH_BUDGET: Duration = Duration::from_secs(60);
+
+const _: () = assert!(INFERRED_WORKER_FETCH_BUDGET.as_secs() < TOKENIZER_STEP_TIMEOUT.as_secs());
+
 /// For explicit sources, try a local path or Hugging Face first, then a gRPC worker bundle on
 /// failure (with remote code enabled, a `ChatTemplateLoadError` skips the fallback).
-/// For sources inferred from a worker's model ID, ask the gRPC worker first and fall back to a
-/// local path or Hub checkpoint without the built-in OpenAI name heuristic.
+/// For sources inferred from a worker's model ID, ask the gRPC worker first within
+/// `inferred_worker_fetch_budget` and fall back to a local path or Hub checkpoint without the
+/// built-in OpenAI name heuristic.
 async fn load_tokenizer(
     app_context: &AppContext,
-    tokenizer_id: &str,
-    model_id: &str,
-    source: &str,
-    chat_template: Option<&str>,
-    cache_cfg: Option<TokenizerCacheConfig>,
-    inferred_from_model_id: bool,
+    config: &TokenizerConfigRequest,
+    inferred_worker_fetch_budget: Duration,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let config = &app_context.router_config;
+    let router_config = &app_context.router_config;
+    let source = config.source.as_str();
+    let chat_template = config.chat_template_path.as_deref();
     // Only the source selected at startup may execute checkpoint code.
-    let trust_remote_code = config.trust_remote_code.then(|| {
-        config
+    let trust_remote_code = router_config.trust_remote_code.then(|| {
+        router_config
             .tokenizer_path
             .as_deref()
-            .or(config.model_path.as_deref())
+            .or(router_config.model_path.as_deref())
             == Some(source)
     });
-    let base_tokenizer = if inferred_from_model_id {
-        match fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template).await
-        {
+    let base_tokenizer = if config.inferred_from_model_id {
+        let worker_result = tokio::time::timeout(
+            inferred_worker_fetch_budget,
+            fetch_tokenizer_from_worker(app_context, &config.id, &config.name, chat_template),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "worker tokenizer fetch for model '{}' exceeded budget ({inferred_worker_fetch_budget:?})",
+                config.name
+            ))
+        });
+        match worker_result {
             Ok(tok) => tok,
             Err(worker_err) => {
                 debug!(
@@ -375,7 +381,7 @@ async fn load_tokenizer(
                     source, local_err
                 );
 
-                fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template)
+                fetch_tokenizer_from_worker(app_context, &config.id, &config.name, chat_template)
                     .await
                     .map_err(|worker_err| {
                         format!(
@@ -386,7 +392,10 @@ async fn load_tokenizer(
         }
     };
 
-    Ok(with_optional_cache(base_tokenizer, cache_cfg))
+    Ok(with_optional_cache(
+        base_tokenizer,
+        config.cache_config.clone(),
+    ))
 }
 
 /// [`tokenizer_shares`] rereads files to check for reuse, avoiding a second parse on a hit.
@@ -769,7 +778,7 @@ pub fn create_tokenizer_registration_workflow() -> WorkflowDefinition<TokenizerW
             max_attempts: 3,
             backoff: BackoffStrategy::Fixed(Duration::from_secs(2)),
         })
-        .with_timeout(Duration::from_secs(300)) // 5 min for HuggingFace downloads
+        .with_timeout(TOKENIZER_STEP_TIMEOUT)
         .with_failure_action(FailureAction::FailWorkflow),
     )
 }

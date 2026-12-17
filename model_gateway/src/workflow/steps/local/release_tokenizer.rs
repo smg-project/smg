@@ -2,12 +2,13 @@ use std::{collections::HashSet, sync::Arc};
 
 use async_trait::async_trait;
 use llm_tokenizer::{registry::TokenizerEntry, LoadOutcome};
-use smg_worker::{identity::basic::Worker, registry::worker_model_ids};
+use smg_worker::identity::basic::Worker;
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
     app_context::AppContext,
+    routers::common::snapshot::WorkerRegistry,
     workflow::data::{require_app_context, WorkerRemovalWorkflowData},
 };
 
@@ -61,7 +62,7 @@ impl ReleaseTokenizerStep {
         let mut asked: HashSet<String> = HashSet::new();
         let mut candidates = Vec::new();
         for worker in removed {
-            for model_id in worker_model_ids(worker) {
+            for model_id in WorkerRegistry::policy_model_ids(worker) {
                 if !asked.insert(model_id.clone())
                     || app_context.worker_registry.contains_model(&model_id)
                 {

@@ -13,7 +13,7 @@ use tokio::sync::broadcast::error::RecvError;
 use super::steps::local::{
     submit_tokenizer_job::submit_tokenizer_job, ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
 };
-use crate::app_context::AppContext;
+use crate::{app_context::AppContext, routers::common::snapshot::WorkerRegistry};
 
 /// Spawns the task that follows the registry's events. With tokenizer
 /// autoload on it also walks the registry at its start and after a lag, when
@@ -63,14 +63,14 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     new,
                 }) => {
                     load_tokenizer_of_import(&context, &worker_id, &new).await;
-                    for model_id in worker_model_ids(&old) {
+                    for model_id in WorkerRegistry::policy_model_ids(&old) {
                         ReleaseTokenizerStep::release_if_unserved(&context, &model_id);
                     }
                 }
                 // A peer's tombstone runs no removal workflow, and the origin
                 // went with the worker: every removal asks as that workflow does.
                 Some(WorkerEvent::Removed { worker, .. }) => {
-                    for model_id in worker_model_ids(&worker) {
+                    for model_id in WorkerRegistry::policy_model_ids(&worker) {
                         ReleaseTokenizerStep::release_if_unserved(&context, &model_id);
                     }
                 }

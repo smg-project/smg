@@ -1048,3 +1048,190 @@ fn a_tiktoken_bundle_beside_a_template_that_does_not_load_registers_without_remo
     assert!(released.is_ok(), "{:?}", released.err());
     assert!(load_tokenizer_from_bundle(&bundle, None, true).is_err());
 }
+
+/// Three gRPC workers whose `GetTokenizer` RPC stalls must not exhaust the step timeout and
+/// block an inferred model ID from falling back to an available local checkpoint.
+#[tokio::test]
+async fn stalled_worker_rpcs_fall_back_to_local_checkpoint_within_budget() {
+    use std::pin::Pin;
+
+    use futures::Stream;
+    use openai_protocol::worker::RuntimeType;
+    use smg_grpc_client::{
+        common_proto as common,
+        tokenspeed_proto::{
+            self as ts,
+            token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
+        },
+    };
+    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{transport::Server, Request, Response, Status};
+
+    type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+    #[derive(Clone)]
+    struct StallingEngine {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for StallingEngine {
+        type GenerateStream = BoxStream<ts::GenerateResponse>;
+        type SubscribeKvEventsStream = BoxStream<common::KvEventBatch>;
+        type GetTokenizerStream = BoxStream<common::GetTokenizerChunk>;
+
+        async fn generate(
+            &self,
+            _: Request<ts::GenerateRequest>,
+        ) -> Result<Response<Self::GenerateStream>, Status> {
+            Err(Status::unimplemented("stalling engine"))
+        }
+
+        async fn health_check(
+            &self,
+            _: Request<ts::HealthCheckRequest>,
+        ) -> Result<Response<ts::HealthCheckResponse>, Status> {
+            Ok(Response::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: "ok".to_string(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: Request<ts::AbortRequest>,
+        ) -> Result<Response<ts::AbortResponse>, Status> {
+            Err(Status::unimplemented("stalling engine"))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: Request<ts::GetModelInfoRequest>,
+        ) -> Result<Response<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("stalling engine"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: Request<ts::GetServerInfoRequest>,
+        ) -> Result<Response<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("stalling engine"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: Request<ts::GetLoadsRequest>,
+        ) -> Result<Response<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("stalling engine"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: Request<common::SubscribeKvEventsRequest>,
+        ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("stalling engine"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: Request<common::FlushCacheRequest>,
+        ) -> Result<Response<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("stalling engine"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: Request<common::StartProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("stalling engine"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: Request<common::StopProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("stalling engine"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: Request<common::GetTokenizerRequest>,
+        ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    let dir = test_support::tokenizer_dir();
+    let model_id = dir.path().to_str().unwrap().to_owned();
+    let workers = WorkerRegistry::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut stops = Vec::new();
+    let mut handles = Vec::new();
+
+    for _ in 0..3 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let engine = StallingEngine {
+            calls: Arc::clone(&calls),
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test stops and awaits the mock gRPC server"
+        )]
+        let handle = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(TokenSpeedSchedulerServer::new(engine))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        stops.push(tx);
+        handles.push(handle);
+
+        let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(&model_id))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    assert!(
+        INFERRED_WORKER_FETCH_BUDGET < TOKENIZER_STEP_TIMEOUT,
+        "worker-fetch budget must leave room inside the step timeout for checkpoint fallback"
+    );
+
+    let app_context = app_context(workers);
+    let mut req = request(&model_id, dir.path());
+    req.for_worker = true;
+    req.inferred_from_model_id = true;
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        load_tokenizer(&app_context, &req, Duration::from_millis(150)),
+    )
+    .await;
+
+    for tx in stops {
+        let _ = tx.send(());
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
+
+    assert!(
+        calls.load(Ordering::SeqCst) >= 1,
+        "at least one worker should have received GetTokenizer before fallback"
+    );
+    let tokenizer = outcome
+        .expect("worker-fetch budget should expire well within the test deadline")
+        .expect("checkpoint fallback should succeed after worker-fetch budget expires");
+    assert!(tokenizer.vocab_size() > 0);
+}
