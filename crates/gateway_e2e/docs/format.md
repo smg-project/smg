@@ -119,17 +119,17 @@ The `load` is the body of the mock worker's `POST /admin/load/{name}`, which its
 The harness fills `{name}` with the name the worker's process goes by, which is not the cell's name of the worker.
 A `rank` beside the `load`, the rank of a worker with data-parallel ranks, is not supported yet.
 
-**`join`** starts a worker declared `joins: later` and registers it on the gateway via `POST /workers`, waiting until the gateway lists it as healthy: `join: b`.
+**`join`** starts a worker declared `joins: later` and registers it on every gateway via `POST /workers`, waiting until every gateway lists it as healthy: `join: b`.
 At least one worker must start at the start, every `joins: later` worker must be joined once, and no earlier step may reference it.
 Refused under `controller` and over gRPC.
 
-**`leave`** removes a worker from the gateway via `DELETE /workers/{id}` and waits until the gateway no longer lists it: `leave: b`.
+**`leave`** removes a worker from every gateway via `DELETE /workers/{id}` and waits until none lists it: `leave: b`.
 The worker's process keeps running so its received count stays readable.
 A worker leaves once, and no later `until.report_read` may name it.
 Refused under `controller` and over gRPC.
 
 **`restart`** ends a running worker process and starts it again on the same ports, preserving its earlier received count: `restart: a`.
-If the worker is listed on the gateway, the step waits until the gateway lists it as healthy.
+If the worker is listed, the step waits until every gateway lists it as healthy.
 Restarting a gateway or controller, or restarting under `controller` or over gRPC, is not supported yet.
 
 **These steps are not supported yet.**

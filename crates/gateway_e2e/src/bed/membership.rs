@@ -96,7 +96,7 @@ impl Bed {
                 &worker.place.spec,
                 worker.place.ports,
             );
-            self.spawn(program.clone(), command, &dir)?;
+            self.spawn(program.clone(), command, &dir).await?;
             match self.wait_worker(&worker, deadline).await {
                 Ok(()) => break,
                 Err(error) if try_again(&error, tries, deadline) => {

@@ -21,7 +21,7 @@ Once every request has ended, the gateway books no request on a worker and holds
 | `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding names and whose scheduler is `enforce`. An admission no binding names is off and shows none. |
 
 A worker counts a request only after a gateway booked it, so its row is on that gateway's page read next.
-With more than one gateway, each worker that counted a request of the gateways appears on at least one gateway's page, and every gateway's bookings and holds read 0.
+With more than one gateway, each listed worker that counted a request of the gateways appears on at least one gateway's page, and every gateway's bookings and holds read 0.
 Under a controller, the leader's holds read 0 as well.
 A send that names a worker raises its count too, by as many of the send's requests as it counted.
 Its row is due once its count passes those, so a request it refused hides no row.

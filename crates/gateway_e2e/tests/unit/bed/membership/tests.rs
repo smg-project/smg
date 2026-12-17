@@ -280,6 +280,7 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
         tokio::process::Command::new(&mock),
         root.path(),
     )
+    .await
     .unwrap();
 
     // Wait for the first stand-in to append its start line before restarting.
