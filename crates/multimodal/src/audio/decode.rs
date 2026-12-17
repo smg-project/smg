@@ -138,6 +138,18 @@ fn decode_audio_mono_f32_symphonia_with_limits(
     timeout: Duration,
 ) -> Result<DecodedAudio, TransformError> {
     let started = Instant::now();
+    if let Some(result) = try_decode_wav_pcm_mono_f32(&bytes, max_decoded_bytes, started, timeout) {
+        return result;
+    }
+    decode_audio_mono_f32_symphonia_only(bytes, max_decoded_bytes, started, timeout)
+}
+
+fn decode_audio_mono_f32_symphonia_only(
+    bytes: Bytes,
+    max_decoded_bytes: usize,
+    started: Instant,
+    timeout: Duration,
+) -> Result<DecodedAudio, TransformError> {
     let mut hint = Hint::new();
     if let Some(ext) = audio_extension_hint(&bytes) {
         hint.with_extension(ext);
@@ -277,10 +289,249 @@ fn decode_audio_mono_f32_symphonia_with_limits(
     finish_decoded_audio(mono, sample_rate)
 }
 
+/// RIFF/WAVE packet size used by Symphonia (`symphonia-format-riff/src/common.rs`).
+const SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET: usize = 1_152;
+
+#[cfg(test)]
+thread_local! {
+    static DIRECT_WAV_DEADLINE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn check_direct_wav_deadline(started: Instant, timeout: Duration) -> Result<(), TransformError> {
+    #[cfg(test)]
+    DIRECT_WAV_DEADLINE_CHECKS.with(|c| c.set(c.get() + 1));
+    ensure_symphonia_deadline(started, timeout)
+}
+
+#[derive(Copy, Clone)]
+enum DirectWavLayout {
+    Pcm16Mono,
+    Pcm16Stereo,
+    Float32Mono,
+    Float32Stereo,
+}
+
+/// Direct decode for plain `RIFF`/`WAVE` PCM16 (`fmt `=16) and IEEE float32 (`fmt `=16 or 18 with
+/// `cbSize`=0) mono/stereo clips with optional `fact`(4) matching frame count and one exact `data`
+/// chunk ending at `riff_size + 8 == bytes.len()`. Any other format, channel count, chunk, rate 0,
+/// mismatch, partial frame, or trailing data returns `None` for Symphonia.
+fn try_decode_wav_pcm_mono_f32(
+    bytes: &[u8],
+    max_decoded_bytes: usize,
+    started: Instant,
+    timeout: Duration,
+) -> Option<Result<DecodedAudio, TransformError>> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let riff_end = riff_size.checked_add(8)?;
+    if riff_size < 36 || riff_end != bytes.len() {
+        return None;
+    }
+
+    let mut fmt: Option<(DirectWavLayout, usize, usize, usize)> = None;
+    let mut fact_frames: Option<usize> = None;
+    let mut data_span: Option<(usize, usize)> = None;
+    let mut pos = 12_usize;
+    while pos + 8 <= riff_end {
+        if data_span.is_some() {
+            return None;
+        }
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body = pos + 8;
+        let body_end = body.checked_add(size)?;
+        if body_end > riff_end {
+            return None;
+        }
+        match id {
+            b"fmt " => {
+                if fmt.is_some() || size < 16 {
+                    return None;
+                }
+                let audio_format = u16::from_le_bytes(bytes[body..body + 2].try_into().ok()?);
+                let channels =
+                    u16::from_le_bytes(bytes[body + 2..body + 4].try_into().ok()?) as usize;
+                let sample_rate =
+                    u32::from_le_bytes(bytes[body + 4..body + 8].try_into().ok()?) as usize;
+                let byte_rate =
+                    u32::from_le_bytes(bytes[body + 8..body + 12].try_into().ok()?) as usize;
+                let block_align =
+                    u16::from_le_bytes(bytes[body + 12..body + 14].try_into().ok()?) as usize;
+                let bits = u16::from_le_bytes(bytes[body + 14..body + 16].try_into().ok()?);
+                let (layout, bytes_per_sample) = match (audio_format, bits, size, channels) {
+                    (1, 16, 16, 1) => (DirectWavLayout::Pcm16Mono, 2_usize),
+                    (1, 16, 16, 2) => (DirectWavLayout::Pcm16Stereo, 2_usize),
+                    (3, 32, 16, 1) => (DirectWavLayout::Float32Mono, 4_usize),
+                    (3, 32, 16, 2) => (DirectWavLayout::Float32Stereo, 4_usize),
+                    (3, 32, 18, 1) if bytes[body + 16] == 0 && bytes[body + 17] == 0 => {
+                        (DirectWavLayout::Float32Mono, 4_usize)
+                    }
+                    (3, 32, 18, 2) if bytes[body + 16] == 0 && bytes[body + 17] == 0 => {
+                        (DirectWavLayout::Float32Stereo, 4_usize)
+                    }
+                    _ => return None,
+                };
+                if sample_rate == 0 || block_align != channels * bytes_per_sample {
+                    return None;
+                }
+                let expected_byte_rate = sample_rate.checked_mul(block_align)?;
+                if expected_byte_rate > u32::MAX as usize || byte_rate != expected_byte_rate {
+                    return None;
+                }
+                fmt = Some((layout, channels, sample_rate, block_align));
+            }
+            b"fact" => {
+                if fmt.is_none() || fact_frames.is_some() || size != 4 {
+                    return None;
+                }
+                fact_frames =
+                    Some(u32::from_le_bytes(bytes[body..body + 4].try_into().ok()?) as usize);
+            }
+            b"data" => {
+                if fmt.is_none() || size == 0 || size == u32::MAX as usize {
+                    return None;
+                }
+                data_span = Some((body, size));
+            }
+            _ => return None,
+        }
+        // RIFF chunks pad odd sizes by one byte; reject if the pad exceeds riff_end.
+        pos = body_end.checked_add(size & 1)?;
+    }
+    if pos != riff_end {
+        return None;
+    }
+
+    let (layout, channels, sample_rate, block_align) = fmt?;
+    let (data_start, data_len) = data_span?;
+    if !data_len.is_multiple_of(block_align) {
+        return None;
+    }
+    let data = bytes.get(data_start..data_start + data_len)?;
+    let num_frames = data.len() / block_align;
+    if let Some(stated) = fact_frames {
+        if stated != num_frames {
+            return None;
+        }
+    }
+    if let Err(err) = ensure_sample_rate_within_bounds(sample_rate) {
+        return Some(Err(err));
+    }
+    // Match Symphonia's refusal order before reserving `mono`: rate bound,
+    // upfront packet buffer cap, pre-loop deadline, then running byte cap.
+    let packet_bytes = SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET
+        .saturating_mul(channels)
+        .saturating_mul(size_of::<f32>());
+    if let Err(err) = ensure_decoded_byte_limit(packet_bytes, max_decoded_bytes) {
+        return Some(Err(err));
+    }
+    if let Err(err) = check_direct_wav_deadline(started, timeout) {
+        return Some(Err(err));
+    }
+    let max_frames = max_decoded_bytes / size_of::<f32>();
+    if num_frames > max_frames {
+        let fail_frames = (max_frames / SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET)
+            .saturating_add(1)
+            .saturating_mul(SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET)
+            .min(num_frames);
+        if let Err(err) = ensure_decoded_sample_limit(0, fail_frames, max_decoded_bytes) {
+            return Some(Err(err));
+        }
+    }
+
+    let mut mono = Vec::new();
+    if let Err(error) = mono.try_reserve_exact(num_frames) {
+        return Some(Err(reserve_refused(
+            format_args!("failed to reserve {num_frames} decoded audio samples"),
+            error,
+        )));
+    }
+    let chunk_bytes = SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET * block_align;
+    for chunk in data.chunks(chunk_bytes) {
+        if let Err(err) = check_direct_wav_deadline(started, timeout) {
+            return Some(Err(err));
+        }
+        match layout {
+            DirectWavLayout::Pcm16Mono => decode_pcm16_mono_chunk(chunk, &mut mono),
+            DirectWavLayout::Pcm16Stereo => decode_pcm16_stereo_chunk(chunk, &mut mono),
+            DirectWavLayout::Float32Mono => decode_f32_mono_chunk(chunk, &mut mono),
+            DirectWavLayout::Float32Stereo => decode_f32_stereo_chunk(chunk, &mut mono),
+        }
+    }
+    Some(finish_decoded_audio(mono, sample_rate))
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn decode_pcm16_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
+    const SCALE: f32 = 1.0 / 32768.0;
+    let (chunks, rem) = data.as_chunks::<16>();
+    for chunk in chunks {
+        let mut buf = [0.0_f32; 8];
+        for (slot, pair) in buf.iter_mut().zip(chunk.as_chunks::<2>().0) {
+            *slot = f32::from(i16::from_le_bytes(*pair)) * SCALE;
+        }
+        out.extend_from_slice(&buf);
+    }
+    for pair in rem.as_chunks::<2>().0 {
+        out.push(f32::from(i16::from_le_bytes(*pair)) * SCALE);
+    }
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn decode_pcm16_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
+    // Exact power-of-two scale: `(i16 * 2^-15 + i16 * 2^-15) * 0.5 == (i32(l) + i32(r)) * 2^-16`.
+    const STEREO_SCALE: f32 = 1.0 / 65536.0;
+    let (chunks, rem) = data.as_chunks::<32>();
+    for chunk in chunks {
+        let mut buf = [0.0_f32; 8];
+        for (slot, quad) in buf.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            let l = i16::from_le_bytes([quad[0], quad[1]]);
+            let r = i16::from_le_bytes([quad[2], quad[3]]);
+            *slot = (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE;
+        }
+        out.extend_from_slice(&buf);
+    }
+    for quad in rem.as_chunks::<4>().0 {
+        let l = i16::from_le_bytes([quad[0], quad[1]]);
+        let r = i16::from_le_bytes([quad[2], quad[3]]);
+        out.push((i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE);
+    }
+}
+
+fn decode_f32_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
+    out.extend(
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b)),
+    );
+}
+
+fn decode_f32_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
+    // Route through `mix_to_mono` so two-NaN stereo frames keep Symphonia's exact NaN operand bits.
+    let mut buf = [0.0_f32; 256];
+    for block in data.chunks(buf.len() * size_of::<f32>()) {
+        let pairs = block.as_chunks::<4>().0;
+        for (slot, bytes) in buf[..pairs.len()].iter_mut().zip(pairs) {
+            *slot = f32::from_le_bytes(*bytes);
+        }
+        mix_to_mono(out, &buf[..pairs.len()], 2);
+    }
+}
+
 /// Appends the mean of each frame of `interleaved` to `mono`, in one pass. Two
 /// channels take their halved sum, the value the sum over the count gives
 /// (one half is exact, so both forms round the same quotient); a frame of
 /// more channels divides its sum by the count.
+#[inline(never)]
 fn mix_to_mono(mono: &mut Vec<f32>, interleaved: &[f32], channels: usize) {
     if channels == 2 {
         let (frames, _) = interleaved.as_chunks::<2>();
