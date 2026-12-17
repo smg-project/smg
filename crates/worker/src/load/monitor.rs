@@ -1951,12 +1951,13 @@ impl<G: Generation> WorkerMonitor<G> {
         true
     }
 
-    /// A successor can displace a row ahead of its eviction. End the old
-    /// series here while the row still names all its ranks, except those
-    /// a live writer writes ([`Self::clear_series`]).
+    /// A successor can displace a row ahead of its eviction, and a failed or
+    /// empty poll can retire a `Ready` worker's own row out of scoring. End the
+    /// displaced or expired series here under the reports lock, except those
+    /// another live writer writes ([`Self::clear_ended_series`]).
     fn clear_replaced(&self, reports: &FxHashMap<String, PushedFile>, replaced: Vec<Replaced>) {
         for (worker, row) in replaced {
-            self.clear_series(reports, &worker, Some(&row));
+            self.clear_ended_series(reports, &worker, Some(&row));
         }
     }
 
@@ -2679,6 +2680,15 @@ impl<G: Generation> WorkerMonitor<G> {
         if self.load_state.is_current_incarnation(worker) {
             return;
         }
+        self.clear_ended_series(reports, worker, ended);
+    }
+
+    fn clear_ended_series(
+        &self,
+        reports: &FxHashMap<String, PushedFile>,
+        worker: &Arc<dyn Worker>,
+        ended: Option<&WorkerLoadResponse>,
+    ) {
         let row = self
             .load_state
             .another_live_workers_row(worker)

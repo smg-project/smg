@@ -68,8 +68,8 @@ pub type LoadReceiver = watch::Receiver<Arc<LoadSnapshot>>;
 /// entry where the batch removed it.
 pub(crate) type Evicted = (Arc<dyn Worker>, Option<Arc<WorkerLoadResponse>>);
 
-/// A row a publish took away where no fresh row of the same worker stands
-/// at the URL behind it, with that worker.
+/// A row a publish retired from scoring or displaced where no fresh scored
+/// row of the same worker stands at the URL behind it, with that worker.
 pub(crate) type Replaced = (Arc<dyn Worker>, Arc<WorkerLoadResponse>);
 
 #[cfg_attr(test, derive(Clone, Debug))]
@@ -619,7 +619,14 @@ impl<G: Generation> LoadState<G> {
                         continue;
                     };
                     if old.came_from(&worker) {
-                        changed |= old.sample.as_mut().is_some_and(|s| s.retain(Some(now)));
+                        if let Some(sample) = old.sample.as_mut() {
+                            if sample.retain(Some(now)) {
+                                changed = true;
+                                if !sample.scored() {
+                                    replaced.push((worker, Arc::clone(&sample.load)));
+                                }
+                            }
+                        }
                     } else {
                         replaced.extend(old.engine_row());
                         snapshot.entries.remove(url);
@@ -629,13 +636,23 @@ impl<G: Generation> LoadState<G> {
                 }
             };
             let withdrawn = sample.is_none();
+            let retired_unscored = sample
+                .as_ref()
+                .is_some_and(|s| s.state == SampleState::AdmissionOnly);
             let entry = LoadEntry {
                 source: Arc::downgrade(&worker),
                 publication,
                 sample,
             };
+            if retired_unscored {
+                replaced.extend(entry.engine_row());
+            }
             let old = snapshot.entries.insert(Arc::from(url), entry);
-            if let Some(old) = old.filter(|old| withdrawn || !old.came_from(&worker)) {
+            if let Some(old) = old.filter(|old| {
+                withdrawn
+                    || !old.came_from(&worker)
+                    || (retired_unscored && old.sample.as_ref().is_some_and(Reading::scored))
+            }) {
                 replaced.extend(old.engine_row());
             }
             changed = true;
@@ -1838,5 +1855,79 @@ mod tests {
             Some(Some(0)),
             "zero local load at every busy rank preserves 0 across transient request"
         );
+    }
+
+    #[test]
+    fn a_failed_poll_hands_back_a_report_when_scoring_drops_it() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+
+        // An idle report leaves scoring on the first failed poll.
+        let mut idle = one_rank_load_reqs_only(0, 0.5, 0.0);
+        idle.loads[0].num_running_reqs = 0;
+        assert!(state
+            .publish(vec![(
+                Arc::clone(&worker),
+                LoadOutcome::report(Arc::new(idle)),
+            )])
+            .is_empty());
+        let expired = state.publish(vec![(Arc::clone(&worker), Failed)]);
+        assert!(expired.len() == 1 && Arc::ptr_eq(&expired[0].0, &worker));
+        assert!(
+            state
+                .publish(vec![(Arc::clone(&worker), Failed)])
+                .is_empty(),
+            "already retired; a second failure clears nothing again"
+        );
+
+        // A busy report stays kept for scoring while recent, then hands back on expiry.
+        let busy = one_rank_load_reqs_only(2, 0.25, 10.0);
+        assert!(state
+            .publish(vec![(
+                Arc::clone(&worker),
+                LoadOutcome::report(Arc::new(busy)),
+            )])
+            .is_empty());
+        assert!(
+            state
+                .publish(vec![(Arc::clone(&worker), Failed)])
+                .is_empty(),
+            "recent busy report stays kept for scoring"
+        );
+        assert!(state.snapshot().report_or_kept(worker.url()).is_some());
+
+        // Age the kept report past KEPT_REPORT_LIFE without sleeping.
+        let aged_at = Instant::now()
+            .checked_sub(KEPT_REPORT_LIFE)
+            .expect("clock is older than KEPT_REPORT_LIFE");
+        state.rebuild(|snapshot| {
+            snapshot
+                .entries
+                .get_mut(worker.url())
+                .and_then(|entry| entry.sample.as_mut())
+                .expect("kept entry")
+                .sampled_at = aged_at;
+            true
+        });
+        let expired = state.publish(vec![(Arc::clone(&worker), Failed)]);
+        assert!(expired.len() == 1 && Arc::ptr_eq(&expired[0].0, &worker));
+        assert!(state.snapshot().report_or_kept(worker.url()).is_none());
+        assert!(
+            state
+                .publish(vec![(Arc::clone(&worker), Failed)])
+                .is_empty(),
+            "already expired; a subsequent failure clears nothing again"
+        );
+
+        // A buffered idle report retired by a failure also leaves scoring immediately.
+        let mut retired_idle = one_rank_load_reqs_only(0, 0.4, 0.0);
+        retired_idle.loads[0].num_running_reqs = 0;
+        let expired = state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(retired_idle)).retired(),
+        )]);
+        assert!(expired.len() == 1 && Arc::ptr_eq(&expired[0].0, &worker));
+        assert!(state.snapshot().report_or_kept(worker.url()).is_none());
     }
 }

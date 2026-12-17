@@ -4819,3 +4819,153 @@ async fn a_reset_says_forget_for_a_lost_pusher_and_then_the_reset() {
         vec![Said::Forget("http://w:1".to_string(), true), Said::Reset]
     );
 }
+
+fn failed_poll(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>) {
+    let run = monitor.polls.lock().run;
+    let engine = vec![(Arc::clone(worker), None)];
+    assert!(monitor.publish_polled(
+        run,
+        worker.model_id(),
+        std::slice::from_ref(worker),
+        vec![PollAnswer::new(Instant::now(), None, engine)]
+    ));
+}
+
+/// A failed poll keeps a recent busy report's gauges, then writes `-1` to
+/// every rank once the kept report expires past `KEPT_REPORT_LIFE` while
+/// the worker is still `Ready`. A later report restores the live values.
+#[tokio::test]
+async fn a_failed_poll_clears_engine_gauges_once_a_kept_report_expires() {
+    let (registry, monitor) = build_monitor();
+    let worker = ready_worker("http://w:1", "m");
+    registry.register(Arc::clone(&worker)).unwrap();
+    let busy = PushedRecord {
+        snapshot: SchedulerLoadSnapshot {
+            cache_hit_rate: 0.75,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .with_requests(4, 2)
+    .token_usage(0.25);
+
+    // Recent busy report: a failed poll keeps it for scoring and keeps its gauges.
+    let recent = render_with_recorder(|| {
+        let now = Instant::now();
+        monitor.apply_pushed_load(&worker, 0, &busy, now);
+        monitor.apply_pushed_load(&worker, 3, &pushed(1), now);
+        monitor.flush_pushed();
+        failed_poll(&monitor, &worker);
+    });
+    assert!(monitor
+        .load_snapshot()
+        .report_or_kept("http://w:1")
+        .is_some());
+    assert!(running_series(&recent).ends_with(" 4"), "{recent}");
+    assert!(
+        series_with(&recent, "smg_engine_waiting_requests", "model=\"m\"").ends_with(" 2"),
+        "{recent}"
+    );
+    assert!(
+        series_with(&recent, "smg_engine_token_usage", "model=\"m\"").ends_with(" 0.25"),
+        "{recent}"
+    );
+    assert!(
+        series_with(&recent, "smg_engine_cache_hit_rate", "model=\"m\"").ends_with(" 0.75"),
+        "{recent}"
+    );
+    assert!(running_series_of(&recent, 3).ends_with(" 1"), "{recent}");
+
+    // Aged busy report: a failed poll expires it while still Ready and writes `-1`.
+    let expired = render_with_recorder(|| {
+        let aged = Instant::now()
+            .checked_sub(KEPT_REPORT_LIFE)
+            .expect("clock is older than KEPT_REPORT_LIFE");
+        monitor.apply_pushed_load(&worker, 0, &busy, aged);
+        monitor.apply_pushed_load(&worker, 3, &pushed(1), aged);
+        monitor.flush_pushed();
+        failed_poll(&monitor, &worker);
+    });
+    assert_eq!(worker.status(), WorkerStatus::Ready);
+    assert!(monitor
+        .load_snapshot()
+        .report_or_kept("http://w:1")
+        .is_none());
+    assert!(running_series(&expired).ends_with(" -1"), "{expired}");
+    assert!(
+        series_with(&expired, "smg_engine_waiting_requests", "model=\"m\"").ends_with(" -1"),
+        "{expired}"
+    );
+    assert!(
+        series_with(&expired, "smg_engine_token_usage", "model=\"m\"").ends_with(" -1"),
+        "{expired}"
+    );
+    assert!(
+        series_with(&expired, "smg_engine_cache_hit_rate", "model=\"m\"").ends_with(" -1"),
+        "{expired}"
+    );
+    assert!(running_series_of(&expired, 3).ends_with(" -1"), "{expired}");
+
+    // A fresh report after expiry restores live gauge values.
+    let recovered = render_with_recorder(|| {
+        monitor.apply_pushed_load(&worker, 0, &pushed(6), Instant::now());
+        monitor.flush_pushed();
+    });
+    assert!(running_series(&recovered).ends_with(" 6"), "{recovered}");
+}
+
+/// A failed poll on an idle report drops it from scoring immediately and
+/// writes `-1` to the worker's gauges while the worker stays `Ready`.
+#[tokio::test]
+async fn a_failed_poll_clears_an_idle_workers_engine_gauges_at_once() {
+    let rendered = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let worker = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        let idle = WorkerLoadResponse {
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                token_usage: 0.4,
+                cache_hit_rate: 0.6,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        polled(&monitor, &worker, idle);
+        failed_poll(&monitor, &worker);
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+        assert!(monitor
+            .load_snapshot()
+            .report_or_kept("http://w:1")
+            .is_none());
+    });
+    assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
+    assert!(
+        series_with(&rendered, "smg_engine_token_usage", "model=\"m\"").ends_with(" -1"),
+        "{rendered}"
+    );
+    assert!(
+        series_with(&rendered, "smg_engine_cache_hit_rate", "model=\"m\"").ends_with(" -1"),
+        "{rendered}"
+    );
+}
+
+/// An empty poll withdraws a `Ready` worker's load row and clears its gauges.
+#[tokio::test]
+async fn an_empty_poll_clears_a_ready_workers_engine_gauges() {
+    let rendered = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let worker = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        polled(&monitor, &worker, answer_of(0, 5));
+        polled(&monitor, &worker, WorkerLoadResponse::default());
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+        assert!(monitor
+            .load_snapshot()
+            .report_or_kept("http://w:1")
+            .is_none());
+    });
+    assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
+}
