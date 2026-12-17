@@ -29,10 +29,9 @@ use crate::{
     worker::WorkerSpec,
 };
 
-/// Wrapper for worker list that can be serialized
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkerList {
-    /// Worker URLs (we can't serialize `Arc<dyn Worker>`, so we store URLs)
+    /// Worker URLs: `Arc<dyn Worker>` does not serialize.
     pub worker_urls: Vec<String>,
 }
 
@@ -58,24 +57,22 @@ pub struct WorkerRemovalWorkflowData<H> {
     /// Who asked for the removal. A host's own step reads it.
     pub asker: WorkerJobAsker,
     pub workers_to_remove: Option<WorkerList>,
-    /// URLs of workers being removed
     pub worker_urls: Vec<String>,
     /// Model IDs affected by the removal. The selection writes it; no step of
     /// this crate reads it.
     pub affected_models: HashSet<String>,
-    /// The host (transient, must be re-initialized after deserialization)
+    /// The host. Transient: must be set again after deserialization.
     #[serde(skip, default)]
     pub host: Option<Arc<H>>,
-    /// Actual worker objects to remove (transient, not serialized)
+    /// The worker objects to remove (transient).
     #[serde(skip, default)]
     pub actual_workers_to_remove: Option<Vec<Arc<dyn Worker>>>,
-    /// The workers marked `Draining` by the registry drain or the host's
-    /// drain. The settle reads its window from them. The list stays in memory.
+    /// Workers marked `Draining` by the registry drain or the host's drain; the settle reads its
+    /// window from them. In memory only.
     #[serde(skip, default)]
     pub drained_workers: Vec<Arc<dyn Worker>>,
-    /// The workers the registry step removed at those URLs, a same-URL
-    /// replacement that landed during the drain rather than the worker found
-    /// (transient, not serialized)
+    /// The workers the registry step removed at those URLs: a same-URL replacement that landed
+    /// during the drain, rather than the worker found (transient).
     #[serde(skip, default)]
     pub removed_workers: Vec<Arc<dyn Worker>>,
 }
@@ -98,11 +95,10 @@ impl<H> Clone for WorkerRemovalWorkflowData<H> {
 }
 
 impl<H> WorkerRemovalWorkflowData<H> {
-    /// Narrows the job to `kept`, the workers it still holds: the selection's
-    /// result, or what a step left after it found some of them standing on
-    /// their own (a pin that moved, a registration under the URL since the
-    /// selection). The worker list, the URLs and the affected models move
-    /// together, so the steps after it touch nothing of the others.
+    /// Narrows the job to `kept`, the workers it still holds: the selection's result, or what a
+    /// step left after finding some of them standing on their own (a pin that moved, a
+    /// registration under the URL since the selection). The worker list, the URLs and the
+    /// affected models move together.
     pub fn keep_only(&mut self, kept: Vec<Arc<dyn Worker>>) {
         self.worker_urls = kept.iter().map(|worker| worker.url().to_string()).collect();
         self.affected_models = kept
@@ -120,8 +116,7 @@ impl<H: Send + Sync + 'static> WorkflowData for WorkerRemovalWorkflowData<H> {
     }
 }
 
-/// What a registration adds: a worker this deployment runs, or an API another
-/// party serves.
+/// What a registration adds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerKind {
     /// An inference engine this deployment runs.
@@ -145,8 +140,8 @@ pub struct DpInfo {
 #[serde(bound = "")]
 pub struct WorkerRegistrationWorkflowData<H: WorkflowHost> {
     pub config: WorkerSpec,
-    /// Defaults to upsert so persisted workflows from older versions preserve
-    /// their historical registration behavior when deserialized.
+    /// Defaults to upsert, so a persisted workflow from an older version keeps its registration
+    /// behavior when deserialized.
     #[serde(default)]
     pub registration_mode: WorkerRegistrationMode,
     /// Who asked for the registration. A host's own step reads it.
@@ -159,24 +154,20 @@ pub struct WorkerRegistrationWorkflowData<H: WorkflowHost> {
     /// the worker, resolved by the connection detection.
     #[serde(default)]
     pub http2: Option<bool>,
-    /// The worker-directed client for `http2` (transient; see
-    /// [`Self::http_client`]).
+    /// The worker-directed client for `http2` (transient; see [`Self::http_client`]).
     #[serde(skip, default)]
     pub http_client_handle: Option<Arc<reqwest::Client>>,
-    /// Transient HTTP dial base URL (e.g. `https://<sni>:<port>` for a
-    /// Pod-IP-pinned TLS client), never serialized and distinct from
-    /// [`WorkerSpec::url`].
+    /// Transient HTTP dial base URL (e.g. `https://<sni>:<port>` for a Pod-IP-pinned TLS
+    /// client), distinct from [`WorkerSpec::url`].
     #[serde(skip, default)]
     pub http_request_base_url: Option<String>,
-    /// Expected `BackendTlsPolicyConfig` BLAKE3 digest for a discovery-queued
-    /// `https://` `InferencePool` registration (kept process-local and outside
-    /// [`WorkerSpec`]). Verified when acquiring the TLS client and before
-    /// committing the worker so a policy rotation/rollback never installs a
-    /// client that disagrees with the recorded discovery fingerprint.
+    /// Expected `BackendTlsPolicyConfig` BLAKE3 digest for a discovery-queued `https://`
+    /// `InferencePool` registration (process-local, outside [`WorkerSpec`]). Verified when the TLS
+    /// client is acquired and before the worker is committed, so a policy rotation or rollback
+    /// never installs a client that disagrees with the recorded discovery fingerprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_pool_tls_digest: Option<[u8; 32]>,
-    /// Live `InferencePool` TLS policy guard captured when the TLS client was
-    /// acquired (transient, never serialized).
+    /// Live `InferencePool` TLS policy guard captured when the TLS client was acquired (transient).
     #[serde(skip, default)]
     pub pool_tls_policy_guard: Option<PoolTlsPolicyGuard>,
     /// Hot-reloadable cache-backed HTTP client slot for `http2` (transient;
@@ -184,9 +175,8 @@ pub struct WorkerRegistrationWorkflowData<H: WorkflowHost> {
     #[serde(skip, default)]
     pub http_client_slot: Option<Arc<LazyHttpClient>>,
     pub detected_runtime_type: Option<String>,
-    /// What the worker's engine reports about itself, as labels. The metadata
-    /// read writes it. For a worker whose engine reports nothing ahead of its
-    /// handshake, a step of the host's own writes what the host knows.
+    /// What the worker's engine reports about itself, as labels; the metadata read writes it. For
+    /// an engine that reports nothing ahead of its handshake, a host step writes what it knows.
     pub discovered_labels: HashMap<String, String>,
     /// The worker's data-parallel shape. The DP read writes it, where the
     /// worker reports a shape.
@@ -200,10 +190,10 @@ pub struct WorkerRegistrationWorkflowData<H: WorkflowHost> {
     // -- Shared fields --
     pub workers: Option<WorkerList>,
     pub final_labels: HashMap<String, String>,
-    /// The host (transient, must be re-initialized after deserialization)
+    /// The host. Transient: must be set again after deserialization.
     #[serde(skip, default)]
     pub host: Option<Arc<H>>,
-    /// Actual worker objects (transient, not serialized)
+    /// The worker objects (transient).
     #[serde(skip, default)]
     pub actual_workers: Option<Vec<Arc<dyn Worker>>>,
 }
@@ -237,9 +227,8 @@ impl<H: WorkflowHost> Clone for WorkerRegistrationWorkflowData<H> {
 }
 
 impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
-    /// A registration of `config` as it enters the workflow, asked by
-    /// `asker`: nothing found out about the worker yet, and the host's notes
-    /// at their default.
+    /// A registration of `config` as it enters the workflow, asked by `asker`: nothing found out
+    /// about the worker yet, the host's notes at their default.
     pub fn new(
         config: WorkerSpec,
         registration_mode: WorkerRegistrationMode,
@@ -270,11 +259,10 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         }
     }
 
-    /// Verify that any attached (or deserialized plaintext `InferencePool`)
+    /// Verifies that any attached (or deserialized plaintext `InferencePool`)
     /// [`PoolTlsPolicyGuard`] is still current in the host's
-    /// [`PoolBackendTlsRegistry`](crate::connection::backend_tls::PoolBackendTlsRegistry),
-    /// failing closed with [`POOL_TLS_SUPERSEDED`] so the workflow terminates
-    /// immediately without retrying.
+    /// [`PoolBackendTlsRegistry`](crate::connection::backend_tls::PoolBackendTlsRegistry), failing
+    /// closed with [`POOL_TLS_SUPERSEDED`] so the workflow ends without retrying.
     pub(crate) fn check_pool_tls_guard(
         &self,
         step_id: &str,
