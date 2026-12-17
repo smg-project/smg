@@ -99,7 +99,7 @@ impl Bed {
 }
 
 /// Whether a mock worker's admin API lists the listener called `listener`.
-fn lists(ops: &str, listener: &str) -> bool {
+pub(crate) fn lists(ops: &str, listener: &str) -> bool {
     serde_json::from_str::<Value>(ops)
         .is_ok_and(|ops| rows(&ops).any(|row| row["worker"] == listener))
 }

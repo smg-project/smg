@@ -8,3 +8,13 @@ flags:
   - --cache-ttl-secs
   - "90"
 expected: spec.yaml
+decisions:
+  workers:
+    - name: light
+      load: { num_running_reqs: 0, num_waiting_reqs: 0, token_usage: 0.1 }
+    - name: heavy
+      load: { num_running_reqs: 5, num_waiting_reqs: 5, token_usage: 0.7 }
+  requests:
+    - count: 4
+      prompt: "repeated prompt prefix for hash index decision parity test"
+      worker: light
