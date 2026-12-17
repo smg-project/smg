@@ -18,7 +18,7 @@
 //!   the reference pads such a batch to its largest image after normalizing,
 //!   with 0.0, a value no byte maps to
 
-use std::{borrow::Cow, cell::RefCell, sync::Arc};
+use std::{alloc::Layout, borrow::Cow, cell::RefCell, sync::Arc};
 
 use image::DynamicImage;
 use ndarray::Array4;
@@ -76,6 +76,8 @@ fn with_strip_scratch<R>(need: usize, f: impl FnOnce(&mut [u8], &mut [u8], &mut 
     WIRE_STRIP_SCRATCH.with(|cell| {
         if let Ok(mut buf) = cell.try_borrow_mut() {
             if buf.len() < total {
+                let add = total - buf.len();
+                buf.reserve_exact(add);
                 buf.resize(total, 0);
             }
             let (r, rest) = buf[..total].split_at_mut(need);
@@ -300,8 +302,9 @@ impl PixtralProcessor {
     /// Writes a same-size batch directly into a pooled `[B, 3, H, W]` wire
     /// buffer in `bfloat16` or `float32` without allocating or zero-filling an
     /// intermediate planar byte buffer. Returns `None` for `uint8`, `float16`,
-    /// or mixed-size batches (which fall back to
-    /// [`VisionPreProcessor::preprocess`]).
+    /// mixed-size batches, and multi-image batches where a trailing image needs
+    /// RGB conversion or resizing (`batch_tail_allocates`); all of these fall
+    /// back to [`VisionPreProcessor::preprocess`].
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
@@ -320,13 +323,23 @@ impl PixtralProcessor {
         {
             return None;
         }
+        // Refuse empty inputs ahead of the batch guard and any storage
+        // reservation, delegating to `self.resized` so the error matches
+        // `preprocess`.
+        if let Some(empty) = images
+            .iter()
+            .find(|image| image.width() == 0 || image.height() == 0)
+        {
+            if let Err(err) = self.resized(empty) {
+                return Some(Err(err));
+            }
+        }
         // On a multi-image batch, `write_same_size_wire` holds the whole batch
-        // wire live while converting/resizing `images[1..]`, whereas the
-        // two-pass road holds only the smaller byte planes (`B * 3 * H * W`)
-        // during conversion and allocates the wire behind it. Decline to the
-        // two-pass road whenever any trailing image's RGB conversion + resize
-        // scratch exceeds `B * 3 * H * W` so one-pass peak never exceeds `main`.
-        if batch_tail_exceeds_planes(images, max_height, max_width) {
+        // wire live while walking `images[1..]`. Decline to the two-pass road
+        // whenever any trailing image needs RGB conversion or resizing so zero
+        // trailing-image allocations occur while the wire is held, on any
+        // target and under any parallelism.
+        if batch_tail_allocates(images, max_height, max_width) {
             return None;
         }
         Some(self.write_same_size_wire(images, (max_height, max_width), dtype))
@@ -338,14 +351,6 @@ impl PixtralProcessor {
         (height, width): (usize, usize),
         dtype: EncoderDtype,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        // Refuse empty inputs ahead of reserving wire storage, delegating to
-        // `self.resized` so the error variant and message match `preprocess`.
-        if let Some(empty) = images
-            .iter()
-            .find(|image| image.width() == 0 || image.height() == 0)
-        {
-            self.resized(empty)?;
-        }
         let batch_size = images.len();
         let plane = height.checked_mul(width).ok_or_else(|| {
             TransformError::ReserveRefused("pixtral wire plane overflow".to_string())
@@ -360,6 +365,14 @@ impl PixtralProcessor {
         let total = batch_size.checked_mul(image_bytes).ok_or_else(|| {
             TransformError::ReserveRefused("pixtral wire length overflow".to_string())
         })?;
+        // Validate the wire layout ahead of resizing `images[0]` so an
+        // unrepresentable wire returns `ReserveRefused` instead of aborting
+        // inside an infallible resize allocation.
+        if Layout::array::<u8>(total).is_err() {
+            return Err(TransformError::ReserveRefused(format!(
+                "pixtral wire layout overflow ({total} bytes)"
+            )));
+        }
         let norm = PixelNorm {
             channel_block: plane,
             ..self.norm
@@ -569,37 +582,16 @@ impl PixtralProcessor {
     }
 }
 
-/// Returns `true` when `images.len() >= 2` and some trailing image (`images[1..]`)
-/// has a source RGB conversion + resize peak larger than the batch's planar byte
-/// budget (`images.len() * 3 * height * width`). Declining such batches to the
-/// two-pass road keeps one-pass peak memory at or below `main` (`wire_cap +
-/// tail_peak <= wire_cap + planes_cap <= main_peak`).
-fn batch_tail_exceeds_planes(images: &[&DynamicImage], height: usize, width: usize) -> bool {
-    if images.len() < 2 {
-        return false;
-    }
-    let plane_bytes = height.saturating_mul(width).saturating_mul(3);
-    let batch_planes = images.len().saturating_mul(plane_bytes);
-    images[1..].iter().any(|image| {
-        let (w, h) = (image.width() as usize, image.height() as usize);
-        let conv = if matches!(image, DynamicImage::ImageRgb8(_)) {
-            0
-        } else {
-            w.saturating_mul(h).saturating_mul(3)
-        };
-        let resize = if (w, h) == (width, height) {
-            0
-        } else {
-            // x86-64 runs the 64-row banded resize (`3 * w * 64` scratch);
-            // portable targets materialize the whole `h x width` horizontal pass.
-            #[cfg(target_arch = "x86_64")]
-            let scratch = w.saturating_mul(3).saturating_mul(64);
-            #[cfg(not(target_arch = "x86_64"))]
-            let scratch = width.saturating_mul(h).saturating_mul(3);
-            plane_bytes.saturating_add(scratch)
-        };
-        conv.saturating_add(resize) > batch_planes
-    })
+/// Returns `true` when `images.len() >= 2` and any trailing image
+/// (`images[1..]`) needs RGB conversion or resizing. Declining those batches
+/// to the two-pass road guarantees zero trailing-image allocations while the
+/// batch wire is live, on every target and under any parallelism.
+fn batch_tail_allocates(images: &[&DynamicImage], height: usize, width: usize) -> bool {
+    images.len() >= 2
+        && images[1..].iter().any(|image| {
+            !matches!(image, DynamicImage::ImageRgb8(_))
+                || (image.width() as usize, image.height() as usize) != (width, height)
+        })
 }
 
 /// Interleaved RGB bytes as their R, G and B planes back to back in `planes`.
