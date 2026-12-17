@@ -76,6 +76,7 @@ async fn the_prefix_ring_places_a_frame_by_its_prompt_where_its_id_handed_the_ke
             enabled: true,
             ..RoutingKeyOverrideSettings::default()
         },
+        worker_overload_protection: false, // no load reports here
         ..RoutingSettings::default()
     };
     let mut document = settings.policy_document().expect("the settings' document");

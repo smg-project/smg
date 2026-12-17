@@ -1,9 +1,7 @@
-//! The in-process gRPC harness the gateway's integration binaries share: the
-//! mock-worker crate's engine (or a binary's own tonic engine) served on an
-//! ephemeral loopback port, the gateway's record of such a worker with its
-//! health checks off, and a gRPC router over those records with the mock
-//! tokenizer loaded for the model. A binary keeps only what its cases set
-//! differently.
+//! The in-process gRPC harness the gateway's integration binaries share: the mock-worker crate's
+//! engine (or a binary's own tonic engine) served on an ephemeral loopback port, the gateway's
+//! record of such a worker with its health checks off, and a gRPC router over those records with
+//! the mock tokenizer loaded for the model. A binary keeps only what its cases set differently.
 
 use std::{convert::Infallible, future::Future, pin::Pin, sync::Arc, time::Duration};
 
@@ -29,9 +27,8 @@ pub struct Canned {
     pub output_tokens: u32,
 }
 
-/// An ephemeral loopback port, bound, with the port it got. Bound first and
-/// the port read back: picking a free port and binding it later would race
-/// the other tests of the binary doing the same.
+/// An ephemeral loopback port, bound, with the port it got. Bound first and the port read back:
+/// picking a free port and binding it later would race other tests of the binary doing the same.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -47,9 +44,9 @@ async fn ephemeral_listener() -> (TcpListener, u16) {
     (listener, port)
 }
 
-/// Serve the mock-worker crate's gRPC engine in-process, configured by
-/// `configure` from the ephemeral port it was given; returns the port. The
-/// server task runs for the test process's lifetime.
+/// Serve the mock-worker crate's gRPC engine in-process, configured by `configure` from the
+/// ephemeral port it was given; returns the port. The server task runs for the test process's
+/// lifetime.
 #[expect(
     clippy::disallowed_methods,
     reason = "test helper - the spawned mock server task is fire-and-forget for the test \
@@ -69,9 +66,9 @@ pub async fn serve_mock_worker_with(
     port
 }
 
-/// [`serve_mock_worker_with`] for a worker that answers a bootstrap port:
-/// `bootstrap` is handed over bound, on the port `configure` numbers for the
-/// worker, so the number stays taken from the caller's bind on.
+/// [`serve_mock_worker_with`] for a worker that answers a bootstrap port: `bootstrap` is handed
+/// over bound, on the port `configure` numbers for the worker, so the number stays taken from the
+/// caller's bind on.
 #[expect(
     clippy::disallowed_methods,
     reason = "test helper - the spawned mock server task is fire-and-forget for the test \
@@ -187,11 +184,10 @@ pub fn grpc_router_config() -> RouterConfigBuilder {
         .max_payload_size(1024 * 1024)
 }
 
-/// The test context a gRPC router is built from: `config` with its health
-/// checks off, and `tokenizer` loaded for `model` through `common`'s one
-/// registry load. Boxed, as the context builders of `common` are: a
-/// `RouterConfig` held across an await would put the caller's future over
-/// the crate's size limit.
+/// The test context a gRPC router is built from: `config` with its health checks off, and
+/// `tokenizer` loaded for `model` through `common`'s one registry load. Boxed, as the context
+/// builders of `common` are: a `RouterConfig` held across an await would put the caller's future
+/// over the crate's size limit.
 pub fn grpc_test_context_with_tokenizer(
     mut config: RouterConfig,
     model: &str,
