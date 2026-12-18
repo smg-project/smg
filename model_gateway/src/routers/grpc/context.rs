@@ -876,6 +876,21 @@ impl ExecutionPlan {
         }
     }
 
+    /// The body's size in tokens: every prompt's ids, where
+    /// `routing_token_ids` reads a batch's first alone, and zero for a prompt
+    /// that went as text. A regular retry states it under a limit of tokens,
+    /// as the first attempt states `PreparationOutput::total_input_token_count`.
+    pub(crate) fn total_input_token_count(&self) -> usize {
+        match self {
+            Self::Single(request) => request.token_ids().len(),
+            Self::PrefillDecode(request) | Self::EncodePrefillDecode { request } => {
+                request.token_ids().len()
+            }
+            Self::Batch { requests, .. } => requests.iter().map(|r| r.token_ids().len()).sum(),
+            Self::EmbedBatch { requests, .. } => requests.iter().map(|r| r.token_ids().len()).sum(),
+        }
+    }
+
     /// Every generate request in the plan, for per-attempt re-stamping.
     pub(crate) fn generate_requests_mut(
         &mut self,
