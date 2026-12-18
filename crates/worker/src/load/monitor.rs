@@ -1445,7 +1445,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 let ranks = if pinned {
                     1
                 } else {
-                    stated.grpc_width(at_sample, width)
+                    stated.grpc_width(at_sample, width, report.loads.len())
                 };
                 stated.note_limit(at_sample, ranks, report.loads[at].max_running_requests);
             }
@@ -1745,6 +1745,8 @@ impl<G: Generation> WorkerMonitor<G> {
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut excluded = false;
+        let mut discarded = 0;
+        let mut pending_change = 0;
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
             let (newer, leaving) = match host {
@@ -1763,10 +1765,13 @@ impl<G: Generation> WorkerMonitor<G> {
                 if let Some(i) = slot {
                     let polled = &load.loads[i];
                     if !polled.is_placeholder {
-                        sample.note_limit(asked, width.polled, polled.max_running_requests);
+                        sample.poll_limit(asked, width.polled, polled.max_running_requests);
                     }
-                } else if !newer && sample.unpublished {
-                    sample.discard_increase();
+                } else if !newer && !leaving && sample.unpublished {
+                    if let Some(limit) = &mut sample.pushed_limit {
+                        pending_change += limit.discard();
+                        discarded |= rank_bit(*rank);
+                    }
                 }
             }
             if !sample.keeps_rank(version, newer) {
@@ -1813,6 +1818,11 @@ impl<G: Generation> WorkerMonitor<G> {
             pushed += 1;
             true
         });
+        // A poll cannot authorize a pending increase. A transfer or a
+        // reduction needs no rollback.
+        if pending_change > 0 {
+            file.restore_pending(discarded);
+        }
         self.unqueue(file);
         file.queued = false;
         // A concurrent push can add a rank to the membership seen by

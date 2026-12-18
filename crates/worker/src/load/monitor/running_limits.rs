@@ -9,7 +9,7 @@ use crate::{
     worker::{ConnectionMode, SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Limit {
     at: Instant,
     width: usize,
@@ -22,12 +22,14 @@ struct Limit {
 pub(super) struct RankLimit {
     latest: Limit,
     narrower: Option<Limit>,
-    /// Width and contribution selected for the last complete window.
-    published: Option<(usize, i32)>,
-    /// The wider sample seen in a partial publication.
+    /// Last complete contribution, dated by the observation it covered.
+    published: Option<Limit>,
+    /// Last visible contribution while the wider group was incomplete.
     pending: Option<Limit>,
     /// The latest sample has yet to contribute to a complete window.
     fresh: bool,
+    /// A poll agreed with the latest sample while an older push won by receipt.
+    confirmed: bool,
 }
 
 impl RankLimit {
@@ -39,6 +41,7 @@ impl RankLimit {
             published: None,
             pending: None,
             fresh: true,
+            confirmed: false,
         }
     }
 
@@ -53,9 +56,35 @@ impl RankLimit {
             }
             self.latest = new;
             self.fresh = true;
+            self.confirmed = false;
+        } else if self.confirmed && new == self.latest {
+            self.fresh = true;
+            self.confirmed = false;
         } else if new.width < self.latest.width && self.narrower.is_none_or(|old| new.at > old.at) {
             self.narrower = Some(new);
         }
+    }
+
+    /// Keep the watermark of an omitted push and report its change to the
+    /// pending distribution. A real zero always invalidates its own limit.
+    pub(super) fn discard(&mut self) -> i64 {
+        self.fresh = false;
+        self.confirmed = false;
+        self.previous_pending()
+            .map_or(0, |old| i64::from(self.latest.value) - i64::from(old))
+    }
+
+    /// Only compare pending samples from the same group.
+    fn previous_pending(&self) -> Option<i32> {
+        self.pending
+            .filter(|old| old.width == self.latest.width && self.latest.value > 0)
+            .map(|old| old.value)
+    }
+
+    /// A partial contribution becomes eligible when the missing ranks arrive.
+    fn joining(&self, width: usize) -> Option<Limit> {
+        self.pending
+            .filter(|s| s.width == width && s.at == self.latest.at)
     }
 
     /// The advertised width still names the larger, incomplete set.
@@ -72,25 +101,47 @@ impl RankLimit {
         }
     }
 
+    /// Include the visible part of a wider report in its subtotal.
+    fn visible(&self, advertised: usize, width: usize) -> Option<Limit> {
+        if self.partial(advertised, width) {
+            Some(self.latest)
+        } else {
+            self.covered(width)
+        }
+    }
+
     /// Only a new observation can update a rank's share of the window.
-    fn bound(&self, width: usize) -> Option<i32> {
-        let (published, value) = self.published?;
-        if width != published {
+    fn bound(&self, advertised: usize, width: usize) -> Option<i32> {
+        if self.partial(advertised, width) {
+            let prior = self.pending.filter(|s| s.width == advertised)?;
+            return Some(if self.latest.at > prior.at {
+                self.latest.value
+            } else {
+                prior.value
+            });
+        }
+        let published = self.published?;
+        if width != published.width {
             return None;
         }
         if self.fresh {
-            if let Some(s) = self.covered(width).filter(|s| s.width == width) {
+            // A wider observation can be new while the smaller one it
+            // retained has already been capped at the last publication.
+            if let Some(s) = self
+                .covered(width)
+                .filter(|s| s.width == width && (self.latest.width == width || s.at > published.at))
+            {
                 return Some(s.value);
             }
         }
-        Some(value)
+        Some(published.value)
     }
 }
 
 impl RankSample {
     /// A delayed width belongs to its own report. It cannot replace the
     /// width a later legacy record inherits from a newer advertisement.
-    pub(super) fn grpc_width(&mut self, at: Instant, width: Option<u32>) -> usize {
+    pub(super) fn grpc_width(&mut self, at: Instant, width: Option<u32>, rows: usize) -> usize {
         if let Some(width) = width {
             if self.legacy_width.is_none_or(|(last, _)| at > last) {
                 self.legacy_width = Some((at, width as usize));
@@ -100,7 +151,9 @@ impl RankSample {
         if let Some((_, width)) = self.legacy_width {
             self.pushed_width = width;
         }
-        self.pushed_width.max(1)
+        // A legacy servicer may never advertise a width. Its observed
+        // ranks still form one group, including the rank just inserted.
+        self.pushed_width.max(rows)
     }
 
     /// A real zero is a dated observation of an unknown limit.
@@ -112,14 +165,14 @@ impl RankSample {
         }
     }
 
-    /// A poll that omits a queued rank cannot confirm a new increase.
-    /// Preserve the watermark so replaying the discarded push is harmless.
-    pub(super) fn discard_increase(&mut self) {
+    /// A real poll can corroborate a sample even when its routing row loses
+    /// to a replay. Only a resend of that exact sample may use the confirmation.
+    pub(super) fn poll_limit(&mut self, asked: Instant, width: usize, value: i32) {
+        self.note_limit(asked, width, value);
         if let Some(limit) = &mut self.pushed_limit {
-            limit.fresh = false;
-            if let Some(previous) = limit.pending.filter(|s| s.width == limit.latest.width) {
-                limit.latest.value = previous.value;
-            }
+            limit.confirmed = limit.latest.at > asked
+                && limit.latest.width == width
+                && limit.latest.value == value;
         }
     }
 }
@@ -161,6 +214,21 @@ impl RankCoverage {
 }
 
 impl PushedFile {
+    /// Revert a net increase as a unit. Keep the sample times so the
+    /// discarded batch cannot qualify as a new observation on replay.
+    pub(super) fn restore_pending(&mut self, discarded: u64) {
+        for (row, sample) in self.report.loads.iter().zip(&mut self.samples) {
+            if discarded & super::rank_bit(row.dp_rank) == 0 {
+                continue;
+            }
+            if let Some(limit) = &mut sample.pushed_limit {
+                if let Some(old) = limit.previous_pending() {
+                    limit.latest.value = old;
+                }
+            }
+        }
+    }
+
     /// A real sample taken during the poll can fill a placeholder.
     pub(super) fn placeholders_confirmed(&self, load: &WorkerLoadResponse, asked: Instant) -> bool {
         load.loads
@@ -200,9 +268,10 @@ impl PushedFile {
                 rows.binary_search_by_key(&rank, |r| r.dp_rank).ok()
             }
         };
-        let mut complete = load.lists_every_rank() && rows.len() == width;
+        let expected = usize::try_from(load.dp_rank_count).unwrap_or(0).max(width);
+        let mut comparable = rows.len() == width;
         let mut excluded = false;
-        let mut expanded = false;
+        let mut expansion = None;
         let mut established = true;
         let mut matching = true;
         let mut incoming = 0_i64;
@@ -210,56 +279,53 @@ impl PushedFile {
         let mut bound = Some(0_i64);
         for (i, row) in load.loads.iter_mut().enumerate() {
             let Some(j) = index(i, row.dp_rank) else {
-                complete = false;
+                comparable = false;
                 continue;
             };
-            let sample = &mut self.samples[j];
-            let Some(limit) = sample.pushed_limit.as_mut().filter(|_| !row.is_placeholder) else {
-                complete = false;
+            let sample = &self.samples[j];
+            let Some(limit) = sample.pushed_limit.as_ref().filter(|_| !row.is_placeholder) else {
+                comparable = false;
                 continue;
             };
             let value = &mut row.max_running_requests;
             let advertised = sample.pushed_width;
-            if limit.partial(advertised, width) {
-                if !row.verdict_excluded {
-                    limit.pending = Some(limit.latest);
-                }
-                *value = limit.latest.value.min(*value);
-                complete = false;
-                continue;
-            }
-            let joined = limit
-                .pending
-                .is_some_and(|s| s.width == width && s.at == limit.latest.at);
-            expanded |= joined;
+            let joined = limit.joining(width);
             excluded |= row.verdict_excluded;
-            let covered = limit.covered(width);
-            if let Some(s) = covered.filter(|s| s.width == width && (s.value == 0 || *value == 0)) {
+            let covered = limit.visible(advertised, width);
+            if let Some(s) = covered.filter(|s| s.width >= width && (s.value == 0 || *value == 0)) {
                 *value = s.value;
             }
             if *value == 0 {
-                complete = false;
+                comparable = false;
                 continue;
             }
-            matching &=
-                limit.latest.width == width && (pinned || advertised == 0 || advertised == width);
+            matching &= limit.latest.width == expected
+                && (pinned || advertised == 0 || advertised == expected);
             let ordered = covered.map_or(*value, |s| s.value);
-            established &=
-                ordered <= *value || joined || limit.published.is_some_and(|(_, n)| n >= ordered);
+            if let Some(prior) = joined {
+                *expansion.get_or_insert(0_i64) += i64::from(prior.value) - i64::from(ordered);
+            } else {
+                established &=
+                    ordered <= *value || limit.published.is_some_and(|s| s.value >= ordered);
+            }
             newest += i64::from(ordered);
             incoming += i64::from(*value);
             bound = bound
-                .zip(limit.bound(width))
+                .zip(limit.bound(sample.pushed_width, width))
                 .map(|(sum, n)| sum + i64::from(n));
         }
         // A mixed or narrower report can reduce a window. Only matching
         // pushes may restore more than the incoming total from a prior one.
-        let ceiling = bound
-            .filter(|&total| (matching && complete && !from_poll && !excluded) || total < incoming);
+        let ceiling = bound.filter(|&total| {
+            (matching && comparable && !from_poll && !excluded) || total < incoming
+        });
+        let complete = comparable && load.lists_every_rank();
         // On expansion a larger share needs its own evidence, either a
         // previously published contribution or the newly covered sample.
-        let use_newest = newest <= ceiling.unwrap_or(incoming)
-            || (complete && bound.is_none() && expanded && established);
+        let expansion = expansion.filter(|_| complete && bound.is_none() && established);
+        let use_newest = newest <= ceiling.unwrap_or(incoming) || expansion.is_some();
+        // Preserve a lower subtotal as a unit when the group fills in.
+        let keep_pending = expansion.is_some_and(|delta| delta < 0);
         let publish = complete && !excluded && (matching || bound.is_some() || use_newest);
         for (i, row) in load.loads.iter_mut().enumerate() {
             let Some(j) = index(i, row.dp_rank) else {
@@ -269,23 +335,37 @@ impl PushedFile {
             let Some(limit) = &mut sample.pushed_limit else {
                 continue;
             };
-            if row.is_placeholder || limit.partial(sample.pushed_width, width) {
+            if row.is_placeholder {
                 continue;
             }
             let value = &mut row.max_running_requests;
             if *value != 0 {
                 if use_newest {
-                    if let Some(s) = limit.covered(width) {
-                        *value = s.value;
+                    if let Some(s) = limit.visible(sample.pushed_width, width) {
+                        *value = if keep_pending {
+                            limit.joining(width).unwrap_or(s)
+                        } else {
+                            s
+                        }
+                        .value;
                     }
                 } else if ceiling.is_some() {
-                    if let Some(cap) = limit.bound(width) {
+                    if let Some(cap) = limit.bound(sample.pushed_width, width) {
                         *value = if excluded { cap.min(*value) } else { cap };
                     }
                 }
             }
-            if publish {
-                limit.published = Some((width, *value));
+            if limit.partial(sample.pushed_width, width) && !row.verdict_excluded {
+                limit.pending = Some(Limit {
+                    value: *value,
+                    ..limit.latest
+                });
+            } else if publish {
+                limit.published = Some(Limit {
+                    at: limit.covered(width).unwrap_or(limit.latest).at,
+                    width,
+                    value: *value,
+                });
                 limit.fresh = false;
                 if limit.latest.width <= width {
                     limit.pending = None;
