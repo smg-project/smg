@@ -1033,6 +1033,10 @@ pub(super) fn decide_pin(
     } else {
         None
     };
+    // `placed_pin` bails when admissions apply (`worker_verdicts` is `None`), and ruled requests
+    // never read the first target alone (`first_alone` is false).
+    debug_assert!(!(own.document.admits && members.admits_ahead(spec, facts.model, facts.phase)));
+    debug_assert!(late.is_none_or(|m| !m.reads_first_target_alone()));
     let unread = late.is_some() && !own.document.reads_best_rows();
     let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
         .turning(&members.rotation.0)

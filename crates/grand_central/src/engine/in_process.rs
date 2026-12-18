@@ -2877,11 +2877,14 @@ impl Loaded<'_, '_> {
         {
             return None;
         }
-        let held;
-        let mut request = self.made(made, true, true);
-        if request.facts.session_key.is_none() {
+        // Check for a sticky-session binding and key before building `Request` so keyless
+        // requests and non-session bindings skip an extra making on fallback.
+        if !made.states_pin_key(spec) {
             return None;
         }
+        let held;
+        let mut request = self.made(made, true, true);
+        debug_assert!(!request.facts.session_key.is_none());
         let mut lending = None;
         if self.document.holds_labels && members.asks_ahead(spec, model, phase) {
             let (mask, at) = spec.engine().labels_lent(&request.facts);
