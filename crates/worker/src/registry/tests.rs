@@ -4272,6 +4272,32 @@ fn external_and_self_hosted_alias_claims_track_ownership_and_handoff() {
     );
 }
 
+/// Registering a canonical model later in a batch logs a collision warning
+/// when it evicts a pending alias claim.
+#[test]
+#[tracing_test::traced_test]
+fn canonical_model_registered_later_in_batch_warns_when_evicting_pending_alias() {
+    let registry = WorkerRegistry::new();
+    registry.batch_membership(2, || {
+        let aliased: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://aliased-batch:8080")
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        );
+        let canonical: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://canonical-batch:8080")
+                .model(ModelCard::new("x"))
+                .build(),
+        );
+        registry.register(aliased).unwrap();
+        registry.register(canonical).unwrap();
+    });
+    assert_eq!(registry.resolve_model_alias("x"), None);
+    assert!(logs_contain(
+        "Dropping model alias that collides with a registered model ID"
+    ));
+}
+
 /// A removal frees its URL ahead of its walk of the index, so a
 /// registration of the same URL can stand in a model's slice already.
 /// The eviction takes the handle it is given, and the newcomer keeps its

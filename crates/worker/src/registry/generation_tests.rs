@@ -9,7 +9,7 @@ use std::{
     any::Any,
     cell::{Cell, RefCell},
     fmt,
-    sync::Weak,
+    sync::{mpsc, Weak},
 };
 
 use async_trait::async_trait;
@@ -359,8 +359,9 @@ fn a_refresh_writes_the_cards_under_the_publication_lock() {
     let registry = Box::leak(Box::new(WorkerRegistry::<Members>::new()));
     let watched = Arc::new(WritesCards {
         inner: ready_worker("http://a:8000", "m"),
-        registry,
+        registry: Some(registry),
         written_under_lock: parking_lot::Mutex::new(None),
+        on_models: parking_lot::Mutex::new(None),
     });
     let worker = Arc::clone(&watched) as Arc<dyn Worker>;
     registry.register(Arc::clone(&worker)).expect("registered");
@@ -411,8 +412,9 @@ fn a_fleet_read_beside_its_flag_keeps_a_body_edit_published_between_them() {
 /// at its last card write.
 struct WritesCards {
     inner: Arc<dyn Worker>,
-    registry: &'static WorkerRegistry<crate::test_support::Members>,
+    registry: Option<&'static WorkerRegistry<crate::test_support::Members>>,
     written_under_lock: parking_lot::Mutex<Option<bool>>,
+    on_models: parking_lot::Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl fmt::Debug for WritesCards {
@@ -528,6 +530,9 @@ impl Worker for WritesCards {
     }
 
     fn models(&self) -> Vec<ModelCard> {
+        if let Some(tx) = self.on_models.lock().take() {
+            let _ = tx.send(());
+        }
         self.inner.models()
     }
 
@@ -536,7 +541,9 @@ impl Worker for WritesCards {
     }
 
     fn set_models(&self, models: Vec<ModelCard>) {
-        *self.written_under_lock.lock() = Some(self.registry.global_routing_update.is_locked());
+        if let Some(registry) = self.registry {
+            *self.written_under_lock.lock() = Some(registry.global_routing_update.is_locked());
+        }
         self.inner.set_models(models);
     }
 }
@@ -803,36 +810,36 @@ fn a_superseded_model_less_value_falls_at_the_next_membership_change() {
     assert!(previous.upgrade().is_none());
 }
 
+#[derive(Debug)]
+struct FleetWithAliases {
+    members: Arc<[Arc<dyn Worker>]>,
+    aliases: Vec<PublishedModelAlias>,
+}
+
+impl Generation for FleetWithAliases {
+    fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+        Self {
+            members,
+            aliases: Vec::new(),
+        }
+    }
+
+    fn of_fleet(members: Arc<[Arc<dyn Worker>]>, aliases: &[PublishedModelAlias]) -> Self {
+        Self {
+            members,
+            aliases: aliases.to_vec(),
+        }
+    }
+
+    fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+        &self.members
+    }
+}
+
 /// Fleet publications receive active aliases with their self-hosted ownership,
 /// deferring self-hosted promotions inside a batch until the fleet publishes.
 #[test]
 fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() {
-    #[derive(Debug)]
-    struct FleetWithAliases {
-        members: Arc<[Arc<dyn Worker>]>,
-        aliases: Vec<PublishedModelAlias>,
-    }
-
-    impl Generation for FleetWithAliases {
-        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
-            Self {
-                members,
-                aliases: Vec::new(),
-            }
-        }
-
-        fn of_fleet(members: Arc<[Arc<dyn Worker>]>, aliases: &[PublishedModelAlias]) -> Self {
-            Self {
-                members,
-                aliases: aliases.to_vec(),
-            }
-        }
-
-        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
-            &self.members
-        }
-    }
-
     let registry = WorkerRegistry::<FleetWithAliases>::new();
     let ext: Arc<dyn Worker> = Arc::new(
         crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
@@ -898,4 +905,227 @@ fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() 
 
     registry.remove(&ext_id).expect("remove external");
     assert!(registry.global_generation().aliases.is_empty());
+}
+
+/// A deferred promotion queued in a batch must not outrank a later first
+/// surviving claimant after the earlier model releases all its claims.
+#[test]
+fn stale_deferred_promotion_does_not_outrank_first_surviving_claimant_in_batch() {
+    let registry = WorkerRegistry::<FleetWithAliases>::new();
+    let ext_a: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://ext-a.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("A").with_alias("x"))
+            .build(),
+    );
+    let ext_a_id = registry.register(ext_a).expect("ext A");
+
+    registry.batch_membership(6, || {
+        let local_a1: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-a1:8000")
+                .model(ModelCard::new("A").with_alias("x"))
+                .build(),
+        );
+        let local_a1_id = registry.register(local_a1).expect("local A1");
+        registry.remove(&ext_a_id).expect("remove ext A");
+        registry.remove(&local_a1_id).expect("remove local A1");
+
+        let local_b: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-b:8000")
+                .model(ModelCard::new("B").with_alias("x"))
+                .build(),
+        );
+        let local_a2: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-a2:8000")
+                .model(ModelCard::new("A").with_alias("x"))
+                .build(),
+        );
+        registry.register(local_b).expect("local B");
+        registry.register(local_a2).expect("local A2");
+    });
+
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("B")
+    );
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "x".to_string(),
+            canonical_id: Arc::from("B"),
+            self_hosted: true,
+        }]
+    );
+}
+
+/// Cross-model alias handoff inside a batch waits for fleet publication rather
+/// than exposing an unpublished self-hosted claimant early, and survives
+/// chained removals in the same batch.
+#[test]
+fn cross_model_handoff_in_batch_waits_for_fleet_publication() {
+    let registry = WorkerRegistry::<FleetWithAliases>::new();
+    let ext_a: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://ext-a.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("A").with_alias("x"))
+            .build(),
+    );
+    let ext_a_id = registry.register(ext_a).expect("ext A");
+
+    let local_b_id = registry.batch_membership(2, || {
+        let local_b: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-b:8000")
+                .model(ModelCard::new("B").with_alias("x"))
+                .build(),
+        );
+        let local_b_id = registry.register(local_b).expect("local B");
+        registry.remove(&ext_a_id).expect("remove ext A");
+        assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
+        assert_eq!(registry.resolve_model_alias("x"), None);
+        assert_eq!(
+            registry.global_generation().aliases,
+            vec![PublishedModelAlias {
+                alias: "x".to_string(),
+                canonical_id: Arc::from("A"),
+                self_hosted: false,
+            }]
+        );
+        local_b_id
+    });
+
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("B")
+    );
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "x".to_string(),
+            canonical_id: Arc::from("B"),
+            self_hosted: true,
+        }]
+    );
+
+    // Chained removals in one batch hand off to the surviving claimant at flush.
+    let local_c: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://local-c:8000")
+            .model(ModelCard::new("C").with_alias("x"))
+            .build(),
+    );
+    let local_d: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://local-d:8000")
+            .model(ModelCard::new("D").with_alias("x"))
+            .build(),
+    );
+    let local_c_id = registry.register(local_c).expect("local C");
+    registry.register(local_d).expect("local D");
+    registry.batch_membership(2, || {
+        registry.remove(&local_b_id).expect("remove local B");
+        registry.remove(&local_c_id).expect("remove local C");
+        assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
+    });
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("D")
+    );
+}
+
+/// A racing stale mutation lock and mesh reimport of the same worker ID must
+/// register at most once without double-counting alias claims or clobbering origin.
+#[test]
+fn racing_stale_lock_and_mesh_reimport_do_not_double_count_alias_claims() {
+    use std::{thread, time::Duration};
+
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    let url = "http://race-reimport:8000";
+    let initial: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m").with_alias("x"))
+            .build(),
+    );
+    let worker_id = registry.register(initial).expect("initial");
+    let stale_lock = registry
+        .worker_mutation_locks
+        .get(&worker_id)
+        .expect("mutation lock")
+        .clone();
+    registry.remove(&worker_id).expect("remove initial");
+
+    // Recreate the window where a registrant cloned the old mutation lock
+    // before removal unmapped it and a mesh import restored the same ID.
+    registry
+        .url_to_id
+        .insert(url.to_string(), worker_id.clone());
+    registry
+        .worker_mutation_locks
+        .insert(worker_id.clone(), Arc::clone(&stale_lock));
+    let hold_stale = stale_lock.lock();
+
+    let (models_tx, models_rx) = mpsc::channel();
+    let local_worker: Arc<dyn Worker> = Arc::new(WritesCards {
+        inner: Arc::new(
+            crate::test_support::BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        ),
+        registry: None,
+        written_under_lock: parking_lot::Mutex::new(None),
+        on_models: parking_lot::Mutex::new(Some(models_tx.clone())),
+    });
+    let mesh_worker: Arc<dyn Worker> = Arc::new(WritesCards {
+        inner: Arc::new(
+            crate::test_support::BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        ),
+        registry: None,
+        written_under_lock: parking_lot::Mutex::new(None),
+        on_models: parking_lot::Mutex::new(Some(models_tx)),
+    });
+
+    let (local_res, mesh_res) = thread::scope(|scope| {
+        let local_handle =
+            scope.spawn(|| registry.register_inner(local_worker, WorkerOrigin::Local, true));
+        while Arc::strong_count(&stale_lock) < 3 {
+            thread::yield_now();
+        }
+        registry.worker_mutation_locks.remove(&worker_id);
+
+        let hold_update = registry.global_routing_update.lock();
+        drop(hold_stale);
+        let mesh_handle =
+            scope.spawn(|| registry.register_inner(mesh_worker, WorkerOrigin::Mesh, true));
+
+        for _ in 0..2 {
+            models_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("both registrants reach the publication lock");
+        }
+        drop(hold_update);
+
+        (
+            local_handle.join().expect("local registrant"),
+            mesh_handle.join().expect("mesh registrant"),
+        )
+    });
+
+    match (&local_res, &mesh_res) {
+        (Some(id), None) => {
+            assert_eq!(id, &worker_id);
+            assert_eq!(registry.origin_of(&worker_id), Some(WorkerOrigin::Local));
+        }
+        (None, Some(id)) => {
+            assert_eq!(id, &worker_id);
+            assert_eq!(registry.origin_of(&worker_id), Some(WorkerOrigin::Mesh));
+        }
+        other => panic!("expected exactly one registration to succeed, got {other:?}"),
+    }
+
+    assert!(registry.remove(&worker_id).is_some());
+    assert_eq!(registry.resolve_model_alias("x"), None);
+    assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
 }

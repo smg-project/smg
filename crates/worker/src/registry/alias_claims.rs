@@ -103,13 +103,15 @@ impl AliasClaims {
         entry.claims
     }
 
-    pub(super) fn drop_alias(&mut self, alias: &str) {
-        if self.by_alias.remove(alias).is_some() {
-            self.by_worker.retain(|_, entry| {
-                entry.claims.retain(|(claimed, _)| claimed != alias);
-                !entry.claims.is_empty()
-            });
-        }
+    pub(super) fn drop_alias(&mut self, alias: &str) -> Vec<String> {
+        let Some(dropped) = self.by_alias.remove(alias) else {
+            return Vec::new();
+        };
+        self.by_worker.retain(|_, entry| {
+            entry.claims.retain(|(claimed, _)| claimed != alias);
+            !entry.claims.is_empty()
+        });
+        dropped.into_iter().map(|(id, _)| id).collect()
     }
 
     pub(super) fn self_hosted_for(&self, alias: &str, canonical_id: &str) -> Option<bool> {
@@ -123,11 +125,12 @@ impl AliasClaims {
     pub(super) fn first_claimant_for(
         &self,
         alias: &str,
-        exclude: &str,
+        exclude: Option<&str>,
         mut is_indexed: impl FnMut(&str) -> bool,
     ) -> Option<(&str, bool)> {
         self.by_alias.get(alias)?.iter().find_map(|(id, counts)| {
-            (id != exclude && is_indexed(id)).then_some((id.as_str(), counts.self_hosted > 0))
+            (exclude != Some(id.as_str()) && is_indexed(id))
+                .then_some((id.as_str(), counts.self_hosted > 0))
         })
     }
 }
