@@ -156,14 +156,12 @@ impl GatesRead {
         decodes: &mut [Candidate],
         classes: &PartnerClasses,
         admission: &dyn PairAdmission,
-        places: Option<&[u32]>,
-    ) -> bool {
+    ) {
         let (capacity, room) = (&self.prefills[..], &self.decodes[..]);
         stamp_with(
             prefills,
             decodes,
             classes,
-            places,
             |at| match Self::answered(capacity, at as u32) {
                 Some(has) => has,
                 None => admission.has_capacity(at),
@@ -172,7 +170,7 @@ impl GatesRead {
                 Some(has) => has,
                 None => admission.has_room(at),
             },
-        )
+        );
     }
 }
 
@@ -780,6 +778,11 @@ impl<'a> PairLists<'a> {
             let mut read = None;
             let apart;
             let came = facts.seed;
+            let view = decode_live.decode_kv();
+            let facts = &RequestFacts {
+                decode_kv: Some(&view),
+                ..*facts
+            };
             let mut facts = facts;
             if spec.engine().pairs_drawn()
                 && held.is_none()
@@ -828,13 +831,9 @@ impl<'a> PairLists<'a> {
                     let asks = || admission.has_room(at);
                     row.has_room = GatesRead::once(asked_decodes, row.position, asks);
                 };
-                let drawn = decode_live.decode_kv(false);
                 let Err(fallback) = PoolRecords::decide_pair_drawn(
                     spec.engine(),
-                    &RequestFacts {
-                        decode_kv: Some(&drawn),
-                        ..*facts
-                    },
+                    facts,
                     cx,
                     [
                         (prefill_records, (workers, &live, &mut prefill_stamp)),
@@ -918,6 +917,10 @@ impl<'a> PairLists<'a> {
                         row.session_in_flight -= 1;
                     }
                 }
+            }
+            match read {
+                Some(read) => read.stamp(prefills, decodes, self.classes, self.admission),
+                None => stamp(prefills, decodes, self.classes, self.admission),
             }
             let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
             let cut;
@@ -1003,16 +1006,6 @@ impl<'a> PairLists<'a> {
                         (cx, prefill_side, decode_side)
                     }
                 }
-            };
-            let (classes, admission, places) = (self.classes, self.admission, decode_side.places);
-            let covered = match read {
-                Some(read) => read.stamp(prefills, decodes, classes, admission, places),
-                None => stamp(prefills, decodes, classes, admission, places),
-            };
-            let view = decode_live.decode_kv(covered);
-            let facts = &RequestFacts {
-                decode_kv: Some(&view),
-                ..*facts
             };
             let decode_side = decode_side.written(engine, facts.model, Phase::Decode, decodes);
             let prefill_side = match held {
@@ -1360,45 +1353,35 @@ pub(super) fn shed_over() -> Option<ShedOver> {
 /// Use original list positions even for a lone held prefill. Missing classes
 /// default to zero, which pairs with nobody. The stock pair spec filters on
 /// `has-capacity` and `has-room`. See [`PairAdmission::open_sides`] for whole sides.
-/// Return KV coverage over the reporting decoders permitted by the route.
 #[inline(always)]
 pub(super) fn stamp(
     prefills: &mut [Candidate],
     decodes: &mut [Candidate],
     classes: &PartnerClasses,
     admission: &dyn PairAdmission,
-    places: Option<&[u32]>,
-) -> bool {
+) {
     match admission.open_sides() {
         (false, false) => stamp_with(
             prefills,
             decodes,
             classes,
-            places,
             |at| admission.has_capacity(at),
             |at| admission.has_room(at),
         ),
         (true, true) => {
             std::hint::cold_path();
-            stamp_open(prefills, decodes, classes, places)
+            stamp_open(prefills, decodes, classes);
         }
         (capacity, room) => {
             std::hint::cold_path();
-            stamp_one_open(
-                prefills, decodes, classes, admission, capacity, room, places,
-            )
+            stamp_one_open(prefills, decodes, classes, admission, capacity, room);
         }
     }
 }
 
 #[inline(never)]
-fn stamp_open(
-    prefills: &mut [Candidate],
-    decodes: &mut [Candidate],
-    classes: &PartnerClasses,
-    places: Option<&[u32]>,
-) -> bool {
-    stamp_with(prefills, decodes, classes, places, |_| true, |_| true)
+fn stamp_open(prefills: &mut [Candidate], decodes: &mut [Candidate], classes: &PartnerClasses) {
+    stamp_with(prefills, decodes, classes, |_| true, |_| true);
 }
 
 #[inline(never)]
@@ -1409,48 +1392,34 @@ fn stamp_one_open(
     admission: &dyn PairAdmission,
     capacity: bool,
     room: bool,
-    places: Option<&[u32]>,
-) -> bool {
+) {
     stamp_with(
         prefills,
         decodes,
         classes,
-        places,
         |at| capacity || admission.has_capacity(at),
         |at| room || admission.has_room(at),
-    )
+    );
 }
 
 fn stamp_with(
     prefills: &mut [Candidate],
     decodes: &mut [Candidate],
     classes: &PartnerClasses,
-    mut places: Option<&[u32]>,
     capacity: impl Fn(usize) -> bool,
     room: impl Fn(usize) -> bool,
-) -> bool {
+) {
     let class = |classes: &[u32], at: usize| classes.get(at).copied().unwrap_or(0);
     for row in prefills.iter_mut() {
         let at = row.position as usize;
         row.pair_class = class(classes.prefills(), at);
         row.has_capacity = capacity(at);
     }
-    // Places and rows are in pool order. Consume them together while
-    // stamping admission, without another pass or a worker lookup.
-    let mut covered = true;
     for row in decodes.iter_mut() {
         let at = row.position as usize;
         row.pair_class = class(classes.decodes(), at);
         row.has_room = room(at);
-        if let Some(remaining) = &mut places {
-            if remaining.first() != Some(&row.position) {
-                continue;
-            }
-            *remaining = &remaining[1..];
-        }
-        covered &= row.load.is_none() || row.decode_slot.is_some();
     }
-    covered
 }
 
 /// No stage here takes a subset hint. Records lack demand facts, so pair and

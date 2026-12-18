@@ -260,7 +260,7 @@ fn a_place_is_asked_once_a_decision_and_its_answer_is_kept() {
     };
     let mut prefills: Vec<Candidate> = (0..4).map(row).collect();
     let mut decodes: Vec<Candidate> = (0..3).map(row).collect();
-    read.stamp(&mut prefills, &mut decodes, &every(4, 3), &counted, None);
+    read.stamp(&mut prefills, &mut decodes, &every(4, 3), &counted);
     assert_eq!(counted.asked(), (4, 3), "two prefills stood asked");
     let has_capacity: Vec<bool> = prefills.iter().map(|row| row.has_capacity).collect();
     let has_room: Vec<bool> = decodes.iter().map(|row| row.has_room).collect();
@@ -1211,12 +1211,13 @@ fn reported(host: &Host) -> Arc<LoadSnapshot> {
     LoadSnapshot::from_loads_for_test(prefills.chain(decodes).collect())
 }
 
-/// A route that omits a decoder must price the same reports as a shorter list.
+/// Excluding a decoder by route or partner must price the same reports as a shorter list.
 #[test]
 fn a_whole_decode_pair_prices_only_the_permitted_reports() {
-    let pick = |n, places: Option<&[u32]>| {
+    let pick = |n, paired, places: Option<&[u32]>| {
         let host = Host::under((presets("least_load", "least_load"), Arc::default()), 2, n);
-        let classes = every(2, n as u32);
+        let partners: Vec<_> = (0..paired).collect();
+        let classes = PartnerClasses::number(n, [partners.as_slice(); 2]);
         let loads = LoadSnapshot::from_loads_with_sources_for_test(
             host.decodes
                 .iter()
@@ -1234,9 +1235,10 @@ fn a_whole_decode_pair_prices_only_the_permitted_reports() {
         ask.1.decode_places = places;
         host.first(&ask).1
     };
-    assert_eq!(pick(3, None), 1);
-    assert_eq!(pick(4, None), 0);
-    assert_eq!(pick(4, Some(&[0, 1, 2])), 1);
+    assert_eq!(pick(3, 3, None), 1);
+    assert_eq!(pick(4, 4, None), 0);
+    assert_eq!(pick(4, 4, Some(&[0, 1, 2])), 1);
+    assert_eq!(pick(4, 3, None), 1);
 }
 
 /// A fresh draw reads only two reports. Once the host has converted the

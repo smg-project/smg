@@ -113,6 +113,7 @@ pub(super) struct Reading {
     state: SampleState,
     busy: bool,
     decode_slot: Option<NonZeroU32>,
+    unmeasured_decode: bool,
 }
 
 impl Reading {
@@ -129,6 +130,7 @@ impl Reading {
             state,
             busy,
             decode_slot: None,
+            unmeasured_decode: false,
         }
     }
 
@@ -139,6 +141,8 @@ impl Reading {
                 .load
                 .decode_active_kv_tokens(&worker.metadata().spec)
                 .and_then(|tokens| counts.insert(tokens));
+            self.unmeasured_decode = self.decode_slot.is_none();
+            counts.unmeasured += usize::from(self.unmeasured_decode);
         }
     }
 
@@ -267,6 +271,7 @@ struct DecodeCounts {
     pages: Arc<Vec<Arc<[u32; 256]>>>,
     used: u32,
     free: Option<NonZeroU32>,
+    unmeasured: usize,
 }
 
 impl DecodeCounts {
@@ -295,7 +300,9 @@ impl DecodeCounts {
 
     /// Every replacement and eviction retires the old sample's position.
     fn remove(&mut self, entry: &LoadEntry) {
-        if let Some(slot) = entry.sample.as_ref().and_then(|s| s.decode_slot) {
+        let Some(sample) = &entry.sample else { return };
+        self.unmeasured -= usize::from(sample.unmeasured_decode);
+        if let Some(slot) = sample.decode_slot {
             *self.cell(slot) = self.free.map_or(0, NonZeroU32::get);
             self.free = Some(slot);
         }
@@ -370,6 +377,12 @@ impl LoadSnapshot {
     /// are one-based offsets into this snapshot's pages.
     pub fn decode_pages(&self) -> &[Arc<[u32; 256]>] {
         &self.counts.pages
+    }
+
+    /// A sufficient condition for any subset to have comparable decoder
+    /// reports. Retired reports awaiting eviction can only make this conservative.
+    pub fn all_decodes_measured(&self) -> bool {
+        self.counts.unmeasured == 0
     }
 
     /// The scoring report and its decode position. Only the worker that
@@ -1454,7 +1467,10 @@ mod tests {
             let (_, _, slot) = snapshot.decode_report(worker.as_ref()).unwrap();
             (snapshot, slot.unwrap())
         };
+        state.publish(vec![(Arc::clone(&worker), load(1))]);
+        assert!(!state.snapshot().all_decodes_measured());
         let (old, before) = publish(0.75);
+        assert!(old.all_decodes_measured());
         state.publish(vec![(Arc::clone(&worker), Empty)]);
         let (new, after) = publish(0.25);
         assert_eq!(before, after);

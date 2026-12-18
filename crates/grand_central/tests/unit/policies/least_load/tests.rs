@@ -116,7 +116,10 @@ fn decode_prices_active_kv_after_credit_release() {
 
     use crate::{
         document::spec::{AppliedSpec, PolicySpec},
-        engine::records::{DecisionClock, Live, PoolRecords},
+        engine::{
+            records::{DecisionClock, Live, PoolRecords},
+            view::LoadReportCutoff,
+        },
     };
 
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
@@ -125,11 +128,7 @@ fn decode_prices_active_kv_after_credit_release() {
     let workers = ["http://a:1", "http://b:2", "http://c:3"]
         .map(|url| worker_with_model_aliases(url, "model", &[], WorkerType::Decode));
     let at = Instant::now() + Duration::from_millis(2);
-    for (third, expected) in [
-        (None, [0.0, 1.0]),
-        (Some(0), [1.0, 0.0]),
-        (Some(128_000), [0.0, 1.0]),
-    ] {
+    for third in [None, Some(0), Some(128_000)] {
         let records = PoolRecords::new(&workers, &spec, &clock);
         let reports = [
             (3, 0.65, Some(128_000)),
@@ -156,7 +155,7 @@ fn decode_prices_active_kv_after_credit_release() {
         for contended in [true, false] {
             let _claim = contended.then(|| records.hold_conversion());
             let (pool, _) = records.write(&workers, &live, &mut rows);
-            let view = live.decode_kv(third != Some(0));
+            let view = live.decode_kv();
             let facts = RequestFacts {
                 decode_kv: Some(&view),
                 ..Default::default()
@@ -171,15 +170,28 @@ fn decode_prices_active_kv_after_credit_release() {
             // A ratio-only peer disables the floor even outside the front.
             scores.fill(f32::NAN);
             let (_, front) = ll.score_front(&facts, pool, &kept(3), &kept(2), &mut scores);
-            assert_eq!(front, ScoreFront::Unsaid);
-            assert_eq!(scores, expected);
-            if third != Some(0) {
-                let mut all = [0.0; 3];
-                ll.score(&facts, pool, &kept(3), &mut all);
-                assert_eq!((all[0], all[1]), (0.0, 1.0));
-                if third.is_none() {
-                    assert_eq!(all[2], 1.0, "a missing peer takes the best baseline");
-                }
+            if third == Some(0) {
+                assert_eq!(front, ScoreFront::Whole);
+            } else {
+                assert_eq!(front, ScoreFront::Unsaid);
+                assert_eq!(scores, [0.0, 1.0]);
+            }
+            let mut all = [0.0; 3];
+            ll.score(&facts, pool, &kept(3), &mut all);
+            assert_eq!(all[0] > all[1], third == Some(0));
+            if third.is_none() {
+                assert_eq!(
+                    all,
+                    [0.0, 1.0, 1.0],
+                    "a missing peer takes the best baseline"
+                );
+            }
+            if third == Some(0) {
+                // An expired ratio-only report acts like a missing peer.
+                let cutoff = LoadReportCutoff::new(2_000, 1);
+                pool[2].load_sampled_at_micros = 999;
+                ll.score_with(&facts, pool, &kept(3), &mut all, |row| cutoff.load(row));
+                assert_eq!(all, [0.0, 1.0, 1.0]);
             }
             for role in [Role::Single, Role::Prefill] {
                 pool[0].role = role;

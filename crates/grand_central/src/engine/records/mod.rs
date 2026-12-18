@@ -261,10 +261,10 @@ thread_local! {
 
 impl<'a> Live<'a> {
     /// Lend the worker column for the decode side of a PD placement.
-    pub(crate) fn decode_kv(&self, covered: bool) -> DecodeKv<'a> {
+    pub(crate) fn decode_kv(&self) -> DecodeKv<'a> {
         DecodeKv {
             pages: self.loads.map_or(&[], |loads| loads.decode_pages()),
-            covered,
+            covered: self.loads.is_some_and(|loads| loads.all_decodes_measured()),
         }
     }
 
