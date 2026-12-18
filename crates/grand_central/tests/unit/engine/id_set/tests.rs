@@ -1156,7 +1156,7 @@ bindings:
     let held_prefill = (prefills[0].id, prefills[0].pair_class);
     ex_buf.copy_from_slice(&first_half);
     assert_eq!(ex_buf.as_ptr(), ex_ptr);
-    let _ = pair_engine.engine().decide_decode(
+    let decode_first = pair_engine.engine().decide_decode(
         &decode_facts,
         &pool_facts,
         pools,
@@ -1168,6 +1168,14 @@ bindings:
         },
         &mut pair_scratch,
     );
+    let decode_first_target = decode_first
+        .pick()
+        .expect("first decode picks")
+        .targets
+        .first()
+        .expect("t");
+    assert_eq!(decode_first_target.id, held_prefill.0);
+    assert!(!ex_buf.contains(&decode_first_target.pair.expect("decode").decode_id));
     ex_buf.copy_from_slice(&second_half);
     assert_eq!(ex_buf.as_ptr(), ex_ptr);
     let before = id_set_fill_count();
@@ -1188,15 +1196,14 @@ bindings:
         1,
         "decide_decode must rebuild IdSet"
     );
-    assert!(!ex_buf.contains(
-        &decode_second
-            .pick()
-            .expect("decode picks")
-            .targets
-            .first()
-            .expect("t")
-            .id
-    ));
+    let decode_second_target = decode_second
+        .pick()
+        .expect("decode picks")
+        .targets
+        .first()
+        .expect("t");
+    assert_eq!(decode_second_target.id, held_prefill.0);
+    assert!(!ex_buf.contains(&decode_second_target.pair.expect("decode").decode_id));
 
     ex_buf.copy_from_slice(&first_half);
     assert_eq!(ex_buf.as_ptr(), ex_ptr);

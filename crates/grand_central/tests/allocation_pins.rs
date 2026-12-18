@@ -18,9 +18,9 @@ use common::counting_alloc::{calls, Counting};
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec, PRESETS},
     engine::{
-        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, Filter,
-        Identity, LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target,
-        WorkerId,
+        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, Engines,
+        Filter, Identity, LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource,
+        Target, WorkerId,
     },
     stages::{Lifecycle, NotTried},
     store::{
@@ -549,6 +549,90 @@ fn a_draw_fallback_with_large_exclusions_allocates_nothing_after_draw_warmup() {
     assert_eq!(
         allocations, 0,
         "draw fallback to whole pass allocated exclusion storage"
+    );
+}
+
+#[test]
+fn an_engine_draw_fallback_with_large_exclusions_allocates_nothing_after_draw_warmup() {
+    let engine = engine_of("power_of_two");
+    let mut view = fleet(64);
+    for row in &mut view {
+        row.health.healthy = true;
+    }
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let listed: Vec<u32> = (0..64).collect();
+    let ends: Vec<u32> = (1..=32).map(|e| e * 2).collect();
+    let mut engine_pool = pool(64);
+    engine_pool.engines = Engines::new(0, &listed, &ends);
+    let mut scratch = Scratch::new();
+
+    // First decision succeeds on the engine-draw path (`run_engines` / `by_engines`).
+    {
+        let mut req = facts(1);
+        req.tried = &ids[48..56];
+        let mut cx = Constraints::default();
+        cx.excluded = &ids[56..64];
+        let first = engine.decide(&req, &engine_pool, &view, &cx, &mut scratch);
+        assert!(first.pick().is_some(), "engine draw warms up");
+    }
+
+    // Leave one surviving engine so `by_engines` exhausts `DRAW_BOUND` and widens.
+    let mut degraded = view.clone();
+    for row in &mut degraded[18..] {
+        row.health.healthy = false;
+    }
+    let mut req = facts(2);
+    req.tried = &ids[8..16];
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[0..8];
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&req, &engine_pool, &degraded, &cx, &mut scratch));
+    let picked = decision
+        .pick()
+        .expect("widened engine pass picks surviving engine")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert!((16..18).contains(&picked));
+    assert_eq!(
+        allocations, 0,
+        "engine draw fallback allocated exclusion storage"
+    );
+}
+
+#[test]
+fn a_draw_without_not_tried_does_not_allocate_exclusion_storage() {
+    let profile = serde_yaml::from_str("filter: [healthy]\npick: passthrough")
+        .expect("healthy-only passthrough profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate()
+        .expect("the profile validates");
+    let view = fleet(64);
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let mut scratch = Scratch::new();
+
+    // Warm up the row buffers with empty exclusions.
+    let first = engine.decide(
+        &facts(1),
+        &pool(64),
+        &view,
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert!(first.pick().is_some());
+
+    // Supplying large exclusion slices on a profile without `not-tried` must not allocate.
+    let mut req = facts(2);
+    req.tried = &ids[48..56];
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[56..64];
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&req, &pool(64), &view, &cx, &mut scratch));
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        allocations, 0,
+        "draw without not-tried allocated exclusion storage"
     );
 }
 

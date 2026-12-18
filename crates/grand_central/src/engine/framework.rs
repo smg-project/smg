@@ -2396,8 +2396,13 @@ impl Buffers {
     }
 
     #[inline(always)]
-    fn reserve_exclusions(&mut self, tried: &[WorkerId], excluded: &[WorkerId]) {
-        if needs_index(tried, excluded) {
+    fn reserve_exclusions(
+        &mut self,
+        rows: Option<RowTests>,
+        tried: &[WorkerId],
+        excluded: &[WorkerId],
+    ) {
+        if needs_index(tried, excluded) && rows.is_none_or(RowTests::tests_tried) {
             self.exclusions.reserve(tried.len(), excluded.len());
         }
     }
@@ -6213,7 +6218,7 @@ fn run_drawn(
         return run_drawn_four_alike(index, profile, facts, pool, candidates, buf);
     }
     buf.reserve_empty(candidates.len());
-    buf.reserve_exclusions(facts.tried, cx.excluded);
+    buf.reserve_exclusions(rows, facts.tried, cx.excluded);
     let mut draw = Draw::new(facts.seed);
     let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
         buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw)
@@ -6932,7 +6937,7 @@ fn run_drawn_written<const AGAIN: bool>(
             }
         }
         buf.reserve_empty(fixed.len());
-        buf.reserve_exclusions(facts.tried, cx.excluded);
+        buf.reserve_exclusions(tests, facts.tried, cx.excluded);
     }
     let mut draw = Draw::new(facts.seed);
     let masked = tests.is_some_and(|tests| tests.masked(cx));
@@ -7295,7 +7300,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
         return None;
     }
     buf.reserve_empty(fixed.len());
-    buf.reserve_exclusions(facts.tried, cx.excluded);
+    buf.reserve_exclusions(Some(tests), facts.tried, cx.excluded);
     let masked = tests.masked(cx);
     let (mut retried, mut gate_refused) = (false, false);
     let mut ask = |fixed: &Candidate| {
