@@ -113,8 +113,11 @@ struct Config {
 }
 
 /// The `model_settings_builder` block of a v15 `tekken.json`: which fields
-/// `[MODEL_SETTINGS]` accepts, their allowed values, and their defaults.
+/// `[MODEL_SETTINGS]` accepts, their allowed values, and their defaults. As
+/// the reference's models (`extra="forbid"`), it refuses a field it does not
+/// know, which the renderer would leave out of `[MODEL_SETTINGS]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ModelSettingsBuilder {
     #[serde(default)]
     pub(crate) reasoning_effort: Option<ReasoningEffortBuilder>,
@@ -143,11 +146,14 @@ impl ModelSettingsBuilder {
                 );
             }
         }
+        // The reference's `JSONSchemaBuilder` is `accepts_none: false` with no
+        // default; the renderer writes no other.
         if let Some(js) = &self.json_schema {
-            if !js.accepts_none && js.default.is_some() {
-                bail!(
-                    "model_settings_builder.json_schema cannot set a default when accepts_none is false"
-                );
+            if js.accepts_none {
+                bail!("model_settings_builder.json_schema cannot accept none");
+            }
+            if js.default.is_some() {
+                bail!("model_settings_builder.json_schema cannot set a default");
             }
         }
         Ok(())
@@ -156,8 +162,13 @@ impl ModelSettingsBuilder {
 
 /// The enum builder for `reasoning_effort` in `model_settings_builder`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ReasoningEffortBuilder {
-    #[serde(default)]
+    /// The builder's kind (`"enum"`); read only so that it is not unknown.
+    #[serde(default, rename = "type")]
+    pub(crate) kind: Option<String>,
+    /// `true` when left out, as the reference's default is.
+    #[serde(default = "accepts_none_by_default")]
     pub(crate) accepts_none: bool,
     #[serde(default)]
     pub(crate) default: Option<String>,
@@ -165,9 +176,17 @@ pub(crate) struct ReasoningEffortBuilder {
     pub(crate) values: Vec<String>,
 }
 
+fn accepts_none_by_default() -> bool {
+    true
+}
+
 /// The JSON schema builder for `json_schema` in `model_settings_builder`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct JsonSchemaBuilder {
+    /// The builder's kind (`"json_schema"`); read only so that it is not unknown.
+    #[serde(default, rename = "type")]
+    pub(crate) kind: Option<String>,
     #[serde(default)]
     pub(crate) accepts_none: bool,
     #[serde(default)]
@@ -470,14 +489,24 @@ fn vocabulary(file: File<'_>) -> Result<Vocabulary> {
         special_tokens,
         model_settings_builder,
     } = file;
-    if let Some(builder) = &model_settings_builder {
-        if !is_v15(config.version.as_deref()) {
-            bail!(
-                "model_settings_builder is not supported for version {:?}",
-                config.version
-            );
+    match &model_settings_builder {
+        Some(builder) => {
+            if !is_v15(config.version.as_deref()) {
+                bail!(
+                    "model_settings_builder is not supported for version {:?}",
+                    config.version
+                );
+            }
+            builder.validate()?;
         }
-        builder.validate()?;
+        // The v15 renderer writes `[MODEL_SETTINGS]` from the block. Stricter
+        // than the reference, which loads such a file and refuses every chat
+        // render: refused here, the fault shows at startup and not on each
+        // request.
+        None if is_v15(config.version.as_deref()) => {
+            bail!("a v15 file needs a model_settings_builder block")
+        }
+        None => {}
     }
     let num_special = config.default_num_special_tokens;
     let Some(inner) = config.default_vocab_size.checked_sub(num_special) else {
@@ -1277,6 +1306,117 @@ mod tests {
         assert!(
             format!("{dup_value:#}").contains("repeats value"),
             "{dup_value:#}"
+        );
+
+        let unknown_field = make_v15(json!({
+            "reasoning_effort": {
+                "type": "enum",
+                "accepts_none": true,
+                "default": "high",
+                "values": ["high"]
+            },
+            "verbosity": {"type": "enum", "values": ["low"]}
+        }));
+        assert!(
+            format!("{unknown_field:#}").contains("unknown field"),
+            "{unknown_field:#}"
+        );
+
+        for (json_schema, refusal) in [
+            (
+                json!({"type": "json_schema", "accepts_none": true, "default": null}),
+                "cannot accept none",
+            ),
+            (
+                json!({"type": "json_schema", "accepts_none": false, "default": {}}),
+                "cannot set a default",
+            ),
+        ] {
+            let err = make_v15(json!({ "json_schema": json_schema }));
+            assert!(format!("{err:#}").contains(refusal), "{err:#}");
+        }
+    }
+
+    /// A v15 file without a `model_settings_builder` block, or with a null
+    /// one, is refused: the v15 renderer could write no prompt from it.
+    #[test]
+    fn a_v15_file_without_a_model_settings_builder_is_refused() {
+        for builder in [None, Some(serde_json::Value::Null)] {
+            let mut v: serde_json::Value = serde_json::from_str(&testing::minimal()).unwrap();
+            v["config"]["version"] = "v15".into();
+            if let Some(builder) = builder {
+                v["model_settings_builder"] = builder;
+            }
+            let err = read(&testing::dir_with(&v.to_string()).path().join(FILE_NAME))
+                .err()
+                .expect("a v15 file without model_settings_builder must fail");
+            assert!(
+                format!("{err:#}").contains("needs a model_settings_builder"),
+                "{err:#}"
+            );
+        }
+    }
+
+    /// `reasoning_effort.accepts_none` is `true` when left out, as the
+    /// reference's default is.
+    #[test]
+    fn reasoning_effort_accepts_none_when_the_key_is_left_out() {
+        let mut v: serde_json::Value = serde_json::from_str(&testing::minimal()).unwrap();
+        v["config"]["version"] = "v15".into();
+        v["model_settings_builder"] = json!({
+            "reasoning_effort": {"type": "enum", "default": "high", "values": ["high"]}
+        });
+        let vocab = read(&testing::dir_with(&v.to_string()).path().join(FILE_NAME)).unwrap();
+        let builder = vocab
+            .model_settings_builder
+            .expect("model_settings_builder");
+        assert!(
+            builder
+                .reasoning_effort
+                .expect("reasoning_effort")
+                .accepts_none
+        );
+    }
+
+    /// A v15 file beside a chat template renders through the template: the
+    /// native renderer is for the checkpoints that ship none.
+    #[test]
+    fn a_v15_file_beside_a_chat_template_renders_through_the_template() {
+        let mut value: serde_json::Value = serde_json::from_str(&instruct()).unwrap();
+        value["config"]["version"] = "v15".into();
+        value["model_settings_builder"] = json!({
+            "reasoning_effort": {"type": "enum", "default": "high", "values": ["high"]}
+        });
+        let dir = testing::dir_with(&value.to_string());
+        std::fs::write(dir.path().join("chat_template.jinja"), TEMPLATE).unwrap();
+        let tokenizer = load(dir.path());
+        let (text, _, _) = render(&tokenizer, "hi");
+        assert_eq!(text, "<s>[INST]hi[/INST]hello</s>");
+    }
+
+    /// A v15 file that names none of a control the renderer writes loads, and
+    /// its render fails rather than write the control as text.
+    #[test]
+    fn a_v15_render_fails_on_a_control_the_file_does_not_name() {
+        let mut value: serde_json::Value = serde_json::from_str(&testing::tekken_json(
+            &["12"],
+            Some(&[(0, "<unk>"), (1, "<s>"), (2, "</s>")]),
+            3,
+            260,
+            "v15",
+        ))
+        .unwrap();
+        value["config"]["pattern"] = V15_PATTERN.into();
+        value["model_settings_builder"] = json!({});
+        let dir = testing::dir_with(&value.to_string());
+        let tokenizer = load(dir.path());
+        let messages = [json!({"role": "user", "content": "hello"})];
+        let err = tokenizer
+            .apply_chat_template_with_encoding(&messages, ChatTemplateParams::default(), None)
+            .expect_err("a render without [INST] must fail");
+        assert!(
+            format!("{err:#}").contains("names no [INST] special token"),
+            "{err:#}"
         );
     }
 }

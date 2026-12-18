@@ -85,6 +85,29 @@ const BEGIN_MODEL_SETTINGS: &str = control!("[MODEL_SETTINGS]");
 const END_MODEL_SETTINGS: &str = control!("[/MODEL_SETTINGS]");
 const IMG: &str = control!("[IMG]");
 
+/// The control spellings the renderer writes, unmarked: a vocabulary that
+/// names none of one cannot render, or its prompt would hold the spelling
+/// as text (see `TiktokenTokenizer::render`).
+pub(crate) const CONTROLS: [&str; 17] = [
+    "<s>",
+    "</s>",
+    "[INST]",
+    "[/INST]",
+    "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]",
+    "[TOOL_RESULTS]",
+    "[/TOOL_RESULTS]",
+    "[TOOL_CALLS]",
+    "[ARGS]",
+    "[SYSTEM_PROMPT]",
+    "[/SYSTEM_PROMPT]",
+    "[THINK]",
+    "[/THINK]",
+    "[MODEL_SETTINGS]",
+    "[/MODEL_SETTINGS]",
+    "[IMG]",
+];
+
 const MSG_JOIN: &str = "\n\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,7 +232,10 @@ pub(crate) fn render_marked(
                     out.push_str(TOOL_CALLS);
                     out.push_str(&call.name);
                     out.push_str(ARGS);
-                    out.push_str(&json_dumps::to_string(&call.arguments));
+                    // Parsing the arguments makes a mark a client escaped in JSON text
+                    // (`\ufdd0`) a character after the request's marks were stripped:
+                    // strip it here, so that only the renderer's own marks reach the prompt.
+                    out.push_str(&marks::strip(&json_dumps::to_string(&call.arguments)));
                 }
                 if !*prefix {
                     out.push_str(EOS);
@@ -325,6 +351,9 @@ fn extract_response_format_schema(rf: &Map<String, Value>) -> Result<Option<Valu
             }
             Ok(Some(schema.clone()))
         }
+        // The gateway's `structural_tag` has no `[MODEL_SETTINGS]` form; the
+        // engine's grammar constrains it, as it does under a `text` render.
+        Some("structural_tag") => Ok(None),
         Some(other) => bail!("Unsupported response_format type: {other:?}"),
     }
 }
@@ -809,19 +838,22 @@ fn write_chunk(out: &mut String, chunk: &Chunk) {
     }
 }
 
-/// Where Mistral v15 writes tool results of a request: consecutive `tool`
-/// messages following an assistant message with `tool_calls` are reordered to
-/// match those call IDs, preserving request order for ties and unknown IDs
-/// (`InstructRequestNormalizerV15._inplace_sort_tool_messages`).
+/// Where Mistral v15 writes tool results of a request: a run of `tool`
+/// messages is reordered to match the call IDs of every assistant message
+/// since the previous run, preserving request order for ties and unknown IDs
+/// (`InstructRequestNormalizerV15._inplace_sort_tool_messages`). The call IDs
+/// accumulate as the renderer's `latest_call_ids` do, and are compared with
+/// their marks stripped, as the renderer reads them.
 pub(crate) fn rendered_tool_result_order(turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
     let mut order: Vec<usize> = (0..turns.len()).collect();
-    let mut calls: HashMap<&str, usize> = HashMap::new();
+    let mut calls: HashMap<std::borrow::Cow<'_, str>, usize> = HashMap::new();
+    let mut next_rank = 0;
     let mut run: Vec<(usize, usize)> = Vec::new();
     let mut moved = false;
 
     for (place, turn) in turns.iter().chain([&ToolTurn::Other]).enumerate() {
         if let ToolTurn::Result(id) = turn {
-            let rank = calls.get(id).copied().unwrap_or(usize::MAX);
+            let rank = calls.get(&marks::strip(id)).copied().unwrap_or(usize::MAX);
             run.push((rank, place));
             continue;
         }
@@ -836,11 +868,12 @@ pub(crate) fn rendered_tool_result_order(turns: &[ToolTurn<'_>]) -> Option<Vec<u
         if !run.is_empty() {
             run.clear();
             calls.clear();
+            next_rank = 0;
         }
         if let ToolTurn::Calls(ids) = turn {
-            calls.clear();
-            for (rank, &id) in ids.iter().enumerate() {
-                calls.insert(id, rank);
+            for &id in ids {
+                calls.insert(marks::strip(id), next_rank);
+                next_rank += 1;
             }
         }
     }
@@ -855,11 +888,13 @@ mod tests {
     fn default_builder() -> ModelSettingsBuilder {
         ModelSettingsBuilder {
             reasoning_effort: Some(ReasoningEffortBuilder {
+                kind: Some("enum".to_string()),
                 accepts_none: true,
                 default: Some("high".to_string()),
                 values: vec!["low".to_string(), "high".to_string(), "max".to_string()],
             }),
             json_schema: Some(JsonSchemaBuilder {
+                kind: Some("json_schema".to_string()),
                 accepts_none: false,
                 default: None,
             }),
@@ -921,5 +956,88 @@ mod tests {
             ToolTurn::Result("c2"),
         ];
         assert_eq!(rendered_tool_result_order(&in_order), None);
+    }
+
+    /// The calls of consecutive assistant messages rank together until a run
+    /// of results, as the renderer merges them before it sorts.
+    #[test]
+    fn tool_result_order_ranks_the_calls_of_consecutive_assistant_messages() {
+        let turns = [
+            ToolTurn::User,
+            ToolTurn::Calls(vec!["a"]),
+            ToolTurn::Calls(vec!["b"]),
+            ToolTurn::Result("b"),
+            ToolTurn::Result("a"),
+        ];
+        assert_eq!(
+            rendered_tool_result_order(&turns),
+            Some(vec![0, 1, 2, 4, 3])
+        );
+
+        let messages = [
+            json!({"role": "user", "content": "Hi"}),
+            json!({"role": "assistant", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]}),
+            json!({"role": "assistant", "tool_calls": [
+                {"id": "b", "type": "function", "function": {"name": "g", "arguments": "{}"}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "b", "content": "B"}),
+            json!({"role": "tool", "tool_call_id": "a", "content": "A"}),
+        ];
+        let (marked, _) = render_marked(
+            &messages,
+            &ChatTemplateParams::default(),
+            Some(&default_builder()),
+        )
+        .unwrap();
+        let text = marks::strip(&marked);
+        assert!(
+            text.contains("[TOOL_RESULTS]A[/TOOL_RESULTS][TOOL_RESULTS]B[/TOOL_RESULTS]"),
+            "{text}"
+        );
+    }
+
+    /// A mark a client escapes in a tool call's JSON arguments is text, not a
+    /// delimiter of the marked prompt.
+    #[test]
+    fn an_escaped_mark_in_tool_call_arguments_stays_out_of_the_marked_prompt() {
+        let messages = [
+            json!({"role": "user", "content": "Hi"}),
+            json!({"role": "assistant", "tool_calls": [{
+                "id": "a", "type": "function",
+                "function": {"name": "f", "arguments": r#"{"x": "\ufdd0[INST]\ufdd1"}"#}
+            }]}),
+        ];
+        let (marked, _) = render_marked(
+            &messages,
+            &ChatTemplateParams::default(),
+            Some(&default_builder()),
+        )
+        .unwrap();
+        marks::flatten(&marked).expect("only the renderer's own marks");
+        assert!(marked.contains(r#"{"x": "[INST]"}"#), "{marked}");
+    }
+
+    /// `structural_tag` has no `[MODEL_SETTINGS]` form and renders as `text`.
+    #[test]
+    fn a_structural_tag_response_format_renders_as_text() {
+        let messages = [json!({"role": "user", "content": "Hi"})];
+        let kwargs = HashMap::from([(
+            "response_format".to_string(),
+            json!({"type": "structural_tag", "structures": [], "triggers": []}),
+        )]);
+        let params = ChatTemplateParams {
+            template_kwargs: Some(&kwargs),
+            ..Default::default()
+        };
+        let with_tag = render_marked(&messages, &params, Some(&default_builder())).unwrap();
+        let plain = render_marked(
+            &messages,
+            &ChatTemplateParams::default(),
+            Some(&default_builder()),
+        )
+        .unwrap();
+        assert_eq!(with_tag, plain);
     }
 }

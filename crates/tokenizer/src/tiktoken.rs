@@ -420,6 +420,9 @@ pub struct TiktokenTokenizer {
     /// The `model_settings_builder` block from a v15 `tekken.json`, read by
     /// [`Renderer::MistralV15`].
     model_settings_builder: Option<tekken::ModelSettingsBuilder>,
+    /// The first of [`mistral_v15::CONTROLS`] a v15 file does not name: a
+    /// render under [`Renderer::MistralV15`] fails on it.
+    missing_control: Option<&'static str>,
 }
 
 /// The matcher over `spellings`, the added tokens of a vocabulary with their
@@ -548,6 +551,7 @@ impl TiktokenTokenizer {
             kept: None,
             structural_controls: false,
             model_settings_builder: None,
+            missing_control: None,
         })
     }
 
@@ -905,14 +909,23 @@ impl TiktokenTokenizer {
             }),
         );
 
-        // Detect which chat-template renderer to use: tekken v15 selects the
-        // native Mistral v15 renderer directly from `config.version`; other
-        // files fall back to `config.json::architectures`.
-        let renderer = if tekken::is_v15(tekken_version.as_deref()) {
+        // Detect which chat-template renderer to use: a v15 file with no chat
+        // template (the caller's, the config's or the directory's) selects the
+        // native Mistral v15 renderer; a v15 checkpoint that ships a template
+        // (Mistral Medium 3.5, Small 4) renders through it, as the reference
+        // of the checkpoints that ship one is their template. Other files fall
+        // back to `config.json::architectures`.
+        let renderer = if tekken::is_v15(tekken_version.as_deref()) && !chat_template.is_some() {
             tracing::debug!(?dir, "selected MistralV15 chat-template renderer");
             Renderer::MistralV15
         } else {
             detect_renderer_from_config(dir)
+        };
+        let missing_control = match renderer {
+            Renderer::MistralV15 => mistral_v15::CONTROLS
+                .into_iter()
+                .find(|control| !specials.contains_key(*control)),
+            Renderer::Jinja | Renderer::KimiK25Tools | Renderer::KimiXtml(_) => None,
         };
 
         // The templates of a vocabulary whose own reader writes control
@@ -962,6 +975,7 @@ impl TiktokenTokenizer {
             kept: None,
             structural_controls,
             model_settings_builder,
+            missing_control,
         };
         tokenizer.mark_built_controls();
         if let Some(native) = &tokenizer.native {
@@ -1197,6 +1211,11 @@ impl TiktokenTokenizer {
                 false,
             )),
             Renderer::MistralV15 => {
+                if let Some(control) = self.missing_control {
+                    return Err(anyhow::anyhow!(
+                        "tekken.json names no {control} special token, which the Mistral v15 renderer writes"
+                    ));
+                }
                 mistral_v15::render_marked(&messages, &params, self.model_settings_builder.as_ref())
             }
         }

@@ -1575,12 +1575,13 @@ fn recorded_with(provenance: &Value) -> String {
 }
 
 /// Keep this list and order identical to the tokenizer harness's because both share the cache.
-/// Use the first complete vocabulary, including both files for the paired format.
+/// Use the first complete vocabulary, including both files for the paired format. `tekken.json`
+/// comes first, as the loader prefers it to a `tokenizer.json` beside it.
 const VOCABULARIES: [&[&str]; 4] = [
+    &["tekken.json"],
     &["tokenizer.json"],
     &["tiktoken.model"],
     &["vocab.json", "merges.txt"],
-    &["tekken.json"],
 ];
 
 /// Prefer a Hugging Face snapshot at the pinned revision. Otherwise cache downloads under
@@ -1710,19 +1711,19 @@ fn hf_cache_snapshot(model: &str, revision: &str) -> Option<PathBuf> {
     snapshot_under(&hub, model, revision)
 }
 
-/// A usable snapshot needs a self-contained `tekken.json`, or `tokenizer_config.json` and one
-/// complete vocabulary.
+/// A usable snapshot needs `tokenizer_config.json` and one complete vocabulary. One that holds only
+/// `tekken.json` is not taken: a Mistral loader's cache holds it without `tokenizer_config.json`
+/// even for a checkpoint that serves one, so the download asks the Hub instead.
 fn snapshot_under(hub: &Path, model: &str, revision: &str) -> Option<PathBuf> {
     let dir = hub
         .join(format!("models--{}", model.replace('/', "--")))
         .join("snapshots")
         .join(revision);
-    let has_tekken = dir.join("tekken.json").is_file();
-    let has_config_vocab = dir.join("tokenizer_config.json").is_file()
+    (dir.join("tokenizer_config.json").is_file()
         && VOCABULARIES
             .iter()
-            .any(|files| files.iter().all(|file| dir.join(file).is_file()));
-    (has_tekken || has_config_vocab).then_some(dir)
+            .any(|files| files.iter().all(|file| dir.join(file).is_file())))
+    .then_some(dir)
 }
 
 // The run's own checks, on fixture trees the tests below write.
@@ -2029,7 +2030,7 @@ fn a_cache_snapshot_with_any_whole_vocabulary_is_the_tokenizer_dir() {
         ("org/json", true),
         ("org/tiktoken", true),
         ("org/pair", true),
-        ("org/tekken", true),
+        ("org/tekken", false),
         ("org/half-pair", false),
         ("org/no-config", false),
         ("org/absent", false),

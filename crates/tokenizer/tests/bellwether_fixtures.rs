@@ -1481,14 +1481,15 @@ fn load_tokenizer(slug: &str, manifest: &Manifest) -> Result<(Arc<dyn Tokenizer>
     Ok((tok, dir))
 }
 
-/// Tried in order: a `tokenizers` file; a tiktoken file for models without `tokenizer.json` (Kimi);
-/// `vocab.json` + `merges.txt` for models with neither (Qwen3-Omni), counted only whole; `tekken.json`
-/// for Mistral-native checkpoints.
+/// Tried in order: `tekken.json`, which the loader prefers to a `tokenizer.json` beside it
+/// (`factory.rs`), so a cold download tests the backend production loads; a `tokenizers` file; a
+/// tiktoken file for models without `tokenizer.json` (Kimi); `vocab.json` + `merges.txt` for
+/// models with neither (Qwen3-Omni), counted only whole.
 const VOCABULARIES: [&[&str]; 4] = [
+    &["tekken.json"],
     &["tokenizer.json"],
     &["tiktoken.model"],
     &["vocab.json", "merges.txt"],
-    &["tekken.json"],
 ];
 
 /// The checkpoint's tokenizer files at the manifest's revision: the Hugging Face cache snapshot
@@ -1541,7 +1542,8 @@ fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, Str
     Ok(dir)
 }
 
-/// [`VOCABULARIES`] for a message: `tokenizer.json, tiktoken.model, vocab.json + merges.txt`.
+/// [`VOCABULARIES`] for a message:
+/// `tekken.json, tokenizer.json, tiktoken.model, vocab.json + merges.txt`.
 fn vocabularies() -> String {
     VOCABULARIES
         .iter()
@@ -1614,19 +1616,20 @@ fn hf_cache_snapshot(model: &str, revision: &str) -> Option<PathBuf> {
 }
 
 /// The snapshot of `model` at `revision` under the hub cache `hub`, when it
-/// holds a self-contained `tekken.json` or `tokenizer_config.json` with one of
-/// [`VOCABULARIES`] whole.
+/// holds `tokenizer_config.json` and one of [`VOCABULARIES`] whole. One that
+/// holds only `tekken.json` is not taken: a Mistral loader's cache holds it
+/// without `tokenizer_config.json` even for a checkpoint that serves one, so
+/// the download asks the Hub instead.
 fn snapshot_under(hub: &Path, model: &str, revision: &str) -> Option<PathBuf> {
     let dir = hub
         .join(format!("models--{}", model.replace('/', "--")))
         .join("snapshots")
         .join(revision);
-    let has_tekken = dir.join("tekken.json").is_file();
-    let has_config_vocab = dir.join("tokenizer_config.json").is_file()
+    (dir.join("tokenizer_config.json").is_file()
         && VOCABULARIES
             .iter()
-            .any(|files| files.iter().all(|file| dir.join(file).is_file()));
-    (has_tekken || has_config_vocab).then_some(dir)
+            .any(|files| files.iter().all(|file| dir.join(file).is_file())))
+    .then_some(dir)
 }
 
 // The run's own checks, on fixture trees the tests below write.
@@ -1976,7 +1979,7 @@ fn a_cache_snapshot_with_any_whole_vocabulary_is_the_tokenizer_dir() {
         ("org/json", true),
         ("org/tiktoken", true),
         ("org/pair", true),
-        ("org/tekken", true),
+        ("org/tekken", false),
         ("org/half-pair", false),
         ("org/no-config", false),
         ("org/absent", false),
