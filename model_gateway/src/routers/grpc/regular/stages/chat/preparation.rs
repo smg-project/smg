@@ -90,7 +90,10 @@ pub(crate) async fn prepare_chat_like(
     // prompt is rendered with); the stages after this one read it from the
     // state (the output budget, the constraint's tool-call reading, the
     // response spec).
-    let provider = ProviderProfile::for_model(&request.model);
+    let provider = ctx
+        .state
+        .provider
+        .unwrap_or_else(|| ProviderProfile::for_model(&request.model));
     ctx.state.provider = Some(provider);
     // Validate against the rendered tool set, which allowed_tools (or the
     // profile, `ProviderProfile::prompt_tools`) may narrow.

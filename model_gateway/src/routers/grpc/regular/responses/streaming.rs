@@ -118,6 +118,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
             None,
             // Check status before forwarding, so no startup barrier is needed.
             None,
+            ctx.provider,
         )
         .await;
 
@@ -924,6 +925,7 @@ async fn execute_tool_loop_streaming_internal(
             &current_request,
             &mcp_chat_tools,
             &mut folded,
+            ctx.provider,
         ) {
             Ok(request) => request,
             Err(e) => {
@@ -956,6 +958,7 @@ async fn execute_tool_loop_streaming_internal(
             // Tool-loop iterations are not retried.
             None,
             startup.take(),
+            ctx.provider,
         );
         let response = match turn_entered {
             Some(entered) => entered.scope(generation).await,

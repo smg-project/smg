@@ -551,7 +551,7 @@ fn the_logprobs_include_entry_asks_the_chat_request_for_logprobs() {
         };
         for converted in [
             responses_to_chat(&request),
-            responses_to_chat_in_tool_loop(&request, &[], &mut FoldedInput::default()),
+            responses_to_chat_in_tool_loop(&request, &[], &mut FoldedInput::default(), None),
         ] {
             let chat = converted.expect("a chat request");
             assert_eq!(chat.logprobs, expected, "{:?}, {stream:?}", request.include);
@@ -1413,7 +1413,8 @@ fn the_tool_loop_offers_the_mcp_tools_in_one_list_with_the_request_s_function_to
     };
 
     let request = namespace_test_request();
-    let chat = responses_to_chat_with_tools(&request, Some(std::slice::from_ref(&mcp))).unwrap();
+    let chat =
+        responses_to_chat_with_tools(&request, Some(std::slice::from_ref(&mcp)), None).unwrap();
     assert_eq!(
         names(&chat).unwrap(),
         ["weather.lookup", "travel.lookup", "mcp_echo"]
@@ -1421,13 +1422,14 @@ fn the_tool_loop_offers_the_mcp_tools_in_one_list_with_the_request_s_function_to
 
     let mut forbidden = namespace_test_request();
     forbidden.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::None));
-    let chat = responses_to_chat_with_tools(&forbidden, Some(std::slice::from_ref(&mcp))).unwrap();
+    let chat =
+        responses_to_chat_with_tools(&forbidden, Some(std::slice::from_ref(&mcp)), None).unwrap();
     assert_eq!(names(&chat).unwrap(), ["mcp_echo"]);
 
     let bare: ResponsesRequest =
         serde_json::from_value(serde_json::json!({"model": "test-model", "input": "hi"})).unwrap();
     assert_eq!(
-        names(&responses_to_chat_with_tools(&bare, Some(&[])).unwrap()),
+        names(&responses_to_chat_with_tools(&bare, Some(&[]), None).unwrap()),
         Some(Vec::new())
     );
     assert_eq!(names(&responses_to_chat(&bare).unwrap()), None);
@@ -1652,9 +1654,9 @@ fn a_tool_loop_turn_folds_the_new_items_alone() {
 
     let mut folded = FoldedInput::default();
     for request in &requests {
-        let whole = responses_to_chat_with_tools(request, Some(&[])).expect("the whole road");
+        let whole = responses_to_chat_with_tools(request, Some(&[]), None).expect("the whole road");
         let kept =
-            responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the kept road");
+            responses_to_chat_in_tool_loop(request, &[], &mut folded, None).expect("the kept road");
         assert_eq!(
             serde_json::to_value(&whole).expect("a chat request"),
             serde_json::to_value(&kept).expect("a chat request"),
@@ -1679,14 +1681,16 @@ fn a_tool_loop_turn_behind_the_first_copies_no_image_text_again() {
     for turns in [1_usize, 5] {
         let whole = bytes_allocated_during(|| {
             for request in requests.iter().take(turns) {
-                drop(responses_to_chat_with_tools(request, Some(&[])).expect("the whole road"));
+                drop(
+                    responses_to_chat_with_tools(request, Some(&[]), None).expect("the whole road"),
+                );
             }
         });
         let mut folded = FoldedInput::default();
         let kept = bytes_allocated_during(|| {
             for request in requests.iter().take(turns) {
                 drop(
-                    responses_to_chat_in_tool_loop(request, &[], &mut folded)
+                    responses_to_chat_in_tool_loop(request, &[], &mut folded, None)
                         .expect("the kept road"),
                 );
             }
@@ -1710,9 +1714,9 @@ fn a_tool_loop_without_an_image_keeps_no_list() {
 
     let mut folded = FoldedInput::default();
     for request in &requests {
-        let whole = responses_to_chat_with_tools(request, Some(&[])).expect("the conversion");
-        let in_loop =
-            responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the loop's turn");
+        let whole = responses_to_chat_with_tools(request, Some(&[]), None).expect("the conversion");
+        let in_loop = responses_to_chat_in_tool_loop(request, &[], &mut folded, None)
+            .expect("the loop's turn");
         assert_eq!(
             serde_json::to_value(&whole).expect("a chat request"),
             serde_json::to_value(&in_loop).expect("a chat request"),
@@ -1737,14 +1741,15 @@ fn a_tool_loop_without_an_image_allocates_as_whole_conversions_do() {
 
     let whole = bytes_allocated_during(|| {
         for request in &requests {
-            drop(responses_to_chat_with_tools(request, Some(&[])).expect("the conversion"));
+            drop(responses_to_chat_with_tools(request, Some(&[]), None).expect("the conversion"));
         }
     });
     let mut folded = FoldedInput::default();
     let in_loop = bytes_allocated_during(|| {
         for request in &requests {
             drop(
-                responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the loop's turn"),
+                responses_to_chat_in_tool_loop(request, &[], &mut folded, None)
+                    .expect("the loop's turn"),
             );
         }
     });
@@ -1764,11 +1769,11 @@ fn a_tool_loop_turn_with_instructions_folds_as_the_whole_conversion() {
     let mut folded = FoldedInput::default();
     for request in &requests {
         let whole = serde_json::to_value(
-            responses_to_chat_with_tools(request, Some(&[])).expect("the whole road"),
+            responses_to_chat_with_tools(request, Some(&[]), None).expect("the whole road"),
         )
         .expect("a chat request");
         let kept = serde_json::to_value(
-            responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the kept road"),
+            responses_to_chat_in_tool_loop(request, &[], &mut folded, None).expect("the kept road"),
         )
         .expect("a chat request");
         assert_eq!(whole["messages"][0]["role"], "system", "{whole}");
@@ -1840,27 +1845,44 @@ async fn a_deepseek_responses_request_hands_its_template_the_vendors_levels() {
     assert_eq!(effort_prompt_of(chat, "llama").await, "ultra");
 }
 
-/// A served GPT-OSS model whose name also appears as a configured DeepSeek
-/// alias keeps `medium` through `responses_to_chat` and into its template:
-/// `canonicalize_responses_request` leaves the served name on the request,
-/// so effort normalization reads the served model's own profile, not the
-/// shadowed alias.
+/// A served GPT-OSS model whose name also appears as a configured DeepSeek or
+/// MiniMax alias keeps its own effort through `responses_to_chat_for` and
+/// prompt preparation under its served profile.
 #[tokio::test]
 async fn a_served_gpt_oss_model_keeps_medium_beside_a_configured_deepseek_alias() {
     use openai_protocol::profile::ProviderProfile;
 
-    use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
+    use crate::routers::grpc::regular::stages::testing::effort_prompt_of_for;
 
     // Unique to this test: the profile alias table is process-wide.
-    const SERVED_GPT_OSS: &str = "openai/gpt-oss-20b-conversions-shadowed";
-    ProviderProfile::register_model_aliases([(SERVED_GPT_OSS, "deepseek-v4-pro")]);
-    let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
-        "model": SERVED_GPT_OSS, "input": "weather?", "reasoning": {"effort": "medium"}
-    }))
-    .expect("a responses request");
-    let chat = responses_to_chat(&request).expect("the request converts");
-    assert_eq!(chat.reasoning_effort.as_deref(), Some("medium"));
-    assert_eq!(effort_prompt_of(chat, "gpt_oss").await, "medium");
+    const SERVED_GPT_OSS_DEEPSEEK: &str = "openai/gpt-oss-20b-conversions-shadowed";
+    const SERVED_GPT_OSS_MINIMAX: &str = "openai/gpt-oss-20b-conversions-shadowed-minimax";
+    ProviderProfile::register_model_aliases([
+        (SERVED_GPT_OSS_DEEPSEEK, "deepseek-v4-pro"),
+        (SERVED_GPT_OSS_MINIMAX, "MiniMax-M3"),
+    ]);
+
+    for (model, effort, expected_chat, expected_prompt) in [
+        (SERVED_GPT_OSS_DEEPSEEK, "medium", "medium", "medium"),
+        (SERVED_GPT_OSS_MINIMAX, "ultra", "ultra", "high"),
+    ] {
+        let profile = ProviderProfile::for_served_model(model);
+        let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": model, "input": "weather?", "reasoning": {"effort": effort}
+        }))
+        .expect("a responses request");
+        let chat = responses_to_chat_for(&request, Some(profile)).expect("the request converts");
+        assert_eq!(
+            chat.reasoning_effort.as_deref(),
+            Some(expected_chat),
+            "{model}"
+        );
+        assert_eq!(
+            effort_prompt_of_for(chat, "gpt_oss", Some(profile)).await,
+            expected_prompt,
+            "{model}"
+        );
+    }
 }
 
 /// A tool loop over a message with no image whose requests come back behind
@@ -1883,11 +1905,12 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
 
     let mut folded = FoldedInput::default();
     for (turn, request) in requests.iter().enumerate() {
-        let whole = responses_to_chat_with_tools(request, Some(&[])).expect("the whole road");
+        let whole = responses_to_chat_with_tools(request, Some(&[]), None).expect("the whole road");
         let mut sent = None;
         let bytes = bytes_allocated_during(|| {
             sent = Some(
-                responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the loop's turn"),
+                responses_to_chat_in_tool_loop(request, &[], &mut folded, None)
+                    .expect("the loop's turn"),
             );
         });
         let sent = Arc::new(sent.expect("a request"));
