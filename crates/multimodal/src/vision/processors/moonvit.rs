@@ -26,7 +26,7 @@ use super::glm53_flash::splits_short_rows;
 use crate::{
     buffer_pool,
     encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::{F32PatchFormula, PatchGrid, WireWriter},
+    pixel_convert::{F16Formula, F32PatchFormula, PatchGrid, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{ModelSpecificValue, PreprocessedEncoderInputs},
@@ -502,6 +502,159 @@ fn write_patch_planes(
     }
 }
 
+/// Validated `float16` wire formula decided once at processor construction.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MoonVitF16Road(Option<(F16Formula, [[u8; 2]; 3])>);
+
+impl MoonVitF16Road {
+    /// Validates `params`'s `float16` formula once against its wire levels.
+    pub(crate) fn for_params(params: &MoonVitParams) -> Self {
+        let norm = wire_norm(params);
+        let levels = on_wire::<FLOAT16>(normalized_levels(&params.mean, &params.std));
+        if levels != on_wire::<FLOAT16>(norm.table_f32()) {
+            return Self(None);
+        }
+        let pad = [levels[0][0], levels[1][0], levels[2][0]];
+        Self(F16Formula::reproducing(&norm, &levels).map(|formula| (formula, pad)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_formula(self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// Planes-then-gathered `float16` patch writer for short-row patch sides.
+#[inline(never)]
+fn write_f16_patch_planes(
+    dst: &mut [u8],
+    rgb: &[u8],
+    layout: &PatchGrid,
+    formula: F16Formula,
+    pad: [[u8; 2]; 3],
+) {
+    let PatchGrid {
+        image: (image_w, image_h),
+        grid: (grid_w, grid_h),
+        patch,
+    } = *layout;
+    debug_assert!(
+        splits_short_rows(patch) && patch <= PLANES_PATCH_MAX,
+        "a patch of {patch}: the planes road takes the short-row split's sides"
+    );
+    debug_assert_eq!(dst.len(), grid_w * grid_h * 3 * patch * patch * 2);
+    let plane = patch * patch;
+    let full = (image_h / patch).min(grid_h);
+    let mut scratch = [0u8; 3 * PLANES_PATCH_MAX * PLANES_PATCH_MAX + PLANE_STEP - 1];
+    let splitter = RgbSplitter::detect();
+    let run = plane.next_multiple_of(PLANE_STEP);
+    let corners = (0..full).flat_map(|row| (0..grid_w).map(move |column| (row, column)));
+    for (index, (row, column)) in corners.enumerate() {
+        let left = column * patch;
+        let inside = image_w.saturating_sub(left).min(patch);
+        if inside == 0 {
+            for (channel, pad) in pad.into_iter().enumerate() {
+                let at = (3 * index + channel) * plane;
+                dst[2 * at..2 * (at + plane)]
+                    .as_chunks_mut::<2>()
+                    .0
+                    .fill(pad);
+            }
+            continue;
+        }
+        let (red, rest) = scratch[..3 * plane].split_at_mut(plane);
+        let (green, blue) = rest.split_at_mut(plane);
+        let first = row * patch * image_w + left;
+        if inside == patch {
+            splitter.split_rows_short(&rgb[first * 3..], image_w, red, green, blue, patch);
+        } else {
+            for channel_plane in [&mut *red, &mut *green, &mut *blue] {
+                channel_plane.fill(0);
+            }
+            for patch_y in 0..patch {
+                let start = (first + patch_y * image_w) * 3;
+                let at = patch_y * patch;
+                splitter.split(
+                    &rgb[start..start + inside * 3],
+                    &mut red[at..at + inside],
+                    &mut green[at..at + inside],
+                    &mut blue[at..at + inside],
+                );
+            }
+        }
+        for channel in 0..3 {
+            let at = (3 * index + channel) * plane;
+            let cells = if 2 * (at + run) <= dst.len() {
+                run
+            } else {
+                plane
+            };
+            let source = &scratch[channel * plane..channel * plane + cells];
+            formula.write_run(&mut dst[2 * at..2 * (at + cells)], source, channel);
+        }
+    }
+    if full < grid_h {
+        let below = PatchGrid {
+            image: (image_w, image_h - full * patch),
+            grid: (grid_w, grid_h - full),
+            patch,
+        };
+        let cells = &mut dst[2 * full * grid_w * 3 * plane..];
+        formula.write_patches(cells, &rgb[full * patch * image_w * 3..], &below, pad);
+    }
+}
+
+/// Out-of-line `float16` wire writer using a verified [`F16Formula`].
+#[inline(never)]
+fn preprocess_float16_wire(
+    params: MoonVitParams,
+    images: &[&DynamicImage],
+    transparent_bg: Option<TransparentBg>,
+    formula: F16Formula,
+    pad: [[u8; 2]; 3],
+) -> Result<PreprocessedEncoderInputs, TransformError> {
+    let norm = wire_norm(&params);
+    let patch = params.patch_size;
+    let use_planes = splits_short_rows(patch) && patch <= PLANES_PATCH_MAX;
+    let written = Cell::new(0);
+    batch(
+        params,
+        images,
+        transparent_bg,
+        |elements| {
+            let Some(bytes) = elements.checked_mul(2) else {
+                return buffer_pool::try_take(usize::MAX).map_err(refused);
+            };
+            buffer_pool::try_take(bytes).map_err(refused)
+        },
+        |wire: &mut Vec<u8>, rgb, size, grid: (usize, usize)| {
+            let elements = grid.0 * grid.1 * 3 * patch * patch;
+            let cells = &mut wire[2 * written.get()..][..2 * elements];
+            let layout = PatchGrid {
+                image: size,
+                grid,
+                patch,
+            };
+            if use_planes && size.1 >= patch {
+                write_f16_patch_planes(cells, rgb, &layout, formula, pad);
+            } else {
+                formula.write_patches(cells, rgb, &layout, pad);
+            }
+            written.set(written.get() + elements);
+        },
+        |wire, total_patches| {
+            let wire = covered(wire, 2 * written.get())?;
+            EncoderInput::wire(
+                wire,
+                EncoderDtype::Float16,
+                vec![total_patches, 3, patch, patch],
+                norm,
+            )
+            .map_err(TransformError::ShapeError)
+        },
+    )
+}
+
 /// Run the full MoonViT pipeline over a batch of images.
 pub(crate) fn preprocess(
     params: MoonVitParams,
@@ -577,10 +730,22 @@ pub(crate) fn preprocess_wire(
     transparent_bg: Option<TransparentBg>,
     dtype: EncoderDtype,
     f32_road: &MoonVitF32Road,
+    f16_road: MoonVitF16Road,
 ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
     let on_wire: fn([[f32; 256]; 3]) -> WireLevels = match dtype {
         EncoderDtype::BFloat16 => on_wire::<BFLOAT16>,
-        EncoderDtype::Float16 => on_wire::<FLOAT16>,
+        EncoderDtype::Float16 => {
+            if let Some((formula, pad)) = f16_road.0 {
+                return Some(preprocess_float16_wire(
+                    params,
+                    images,
+                    transparent_bg,
+                    formula,
+                    pad,
+                ));
+            }
+            on_wire::<FLOAT16>
+        }
         EncoderDtype::Float32 => {
             return Some(preprocess_float32_wire(
                 params,
@@ -884,6 +1049,7 @@ mod tests {
             transparent_bg,
             dtype,
             &MoonVitF32Road::default(),
+            MoonVitF16Road::for_params(&params),
         )
     }
 
@@ -1696,7 +1862,12 @@ mod tests {
                 EncoderDtype::Float32,
             ] {
                 let label = format!("patch {patch} height {height} {dtype}");
-                let planes = dtype == EncoderDtype::BFloat16 && formula && (8..16).contains(&patch);
+                let has_formula = match dtype {
+                    EncoderDtype::BFloat16 => formula,
+                    EncoderDtype::Float16 => MoonVitF16Road::for_params(&params).is_formula(),
+                    _ => false,
+                };
+                let planes = has_formula && (8..16).contains(&patch);
                 let before = split_counts();
                 let wire = execution::on_caller(|| preprocess_wire(params, &[&image], None, dtype))
                     .unwrap()
@@ -2056,7 +2227,8 @@ mod tests {
             let mut base = params_with_patch(14);
             base.mean = base_mean;
             let road = MoonVitF32Road::default();
-            super::preprocess_wire(base, &[&img], None, EncoderDtype::Float32, &road)
+            let f16_road = MoonVitF16Road::for_params(&base);
+            super::preprocess_wire(base, &[&img], None, EncoderDtype::Float32, &road, f16_road)
                 .unwrap()
                 .unwrap();
             let mut cases = Vec::with_capacity(7);
@@ -2072,10 +2244,16 @@ mod tests {
             bad_patch.patch_size = 16;
             cases.push(("patch_size", 0, bad_patch));
             for (field, ch, other) in cases {
-                let err =
-                    super::preprocess_wire(other, &[&img], None, EncoderDtype::Float32, &road)
-                        .unwrap()
-                        .unwrap_err();
+                let err = super::preprocess_wire(
+                    other,
+                    &[&img],
+                    None,
+                    EncoderDtype::Float32,
+                    &road,
+                    f16_road,
+                )
+                .unwrap()
+                .unwrap_err();
                 assert!(
                     matches!(&err, TransformError::ShapeError(m) if m.contains("params mismatch")),
                     "{field}[{ch}]: expected mismatch refusal, got {err:?}"
