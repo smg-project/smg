@@ -1,9 +1,7 @@
-//! Every public entry of the store, and how a standby comes to hold what
-//! the entry writes: the one list behind the replication module's rule that
-//! a write of the store is journaled or stands here with what rebuilds it.
-//! The case holds the list against the two files that declare the entries,
-//! so a new entry with no row is a red test, not a standby that silently
-//! lacks it.
+//! Every public entry of the store, and how a standby comes to hold what the entry writes:
+//! the list behind the replication rule that a write is journaled or stands here with what
+//! rebuilds it. The test checks the list against the two files that declare the entries, so
+//! a new entry with no row fails instead of a standby silently lacking it.
 
 /// How a standby comes to hold what an entry writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,8 +10,8 @@ enum EntryReplication {
     Journaled,
     /// Never journaled: a standby rebuilds it itself, from the source named.
     Rebuilt(&'static str),
-    /// A write no journal carries yet: a promoted standby starts without
-    /// it until what is named journals it.
+    /// A write no journal carries yet: a promoted standby starts without it until the
+    /// named item journals it.
     NotYet(&'static str),
     /// Writes nothing a standby must hold.
     Read,
@@ -42,16 +40,14 @@ const ENTRIES: &[(&str, EntryReplication)] = &[
         "watch_from",
         Rebuilt("a follower takes the worker rows from a watch snapshot"),
     ),
-    // The doors for a followed write, one a kind of the leader's
-    // events: each is the standby's side of a journaled write. A
-    // membership event has two, one that is handed the row before.
+    // Doors for a followed write, one per kind of leader event: each is the standby's side
+    // of a journaled write. A membership event has two, one that is handed the row before.
     ("follow", Journaled),
     ("follow_handed", Journaled),
     ("follow_term", Journaled),
-    // The generation's number is journaled, one of the watched kinds. The
-    // document it runs from is its door's to hold: whoever sends the event
-    // joins the two, and a standby applies the document through its own
-    // door under the leader's number.
+    // The generation's number is journaled, one of the watched kinds. Its document is held
+    // by its door: whoever sends the event joins the two, and a standby applies the document
+    // through its own door under the leader's number.
     ("apply", Journaled),
     ("follow_generation", Journaled),
     ("follow_generation_place", Journaled),
@@ -61,21 +57,18 @@ const ENTRIES: &[(&str, EntryReplication)] = &[
     ("micros", Read),
     ("stats", Read),
     ("publications", Read),
-    // The membership side as a host reads it.
     ("epoch", Read),
     // A count is of the replica's own worker object: no journal names it.
     (
         "counted_by",
         Rebuilt("each replica's holder answers for its own worker objects"),
     ),
-    // A gateway's vetoes.
     ("gateway_veto", Rebuilt(HELLO)),
     ("gateway_veto_noted", Rebuilt(HELLO)),
     ("vetoed", Read),
     // The deciders a store is built for: a setting of the process.
     ("with_decision_slots", Read),
     ("decision_slots", Read),
-    // The leases.
     ("term", Read),
     // The term is told to the journal: every later position is under it.
     ("set_term", Journaled),
@@ -91,12 +84,11 @@ const ENTRIES: &[(&str, EntryReplication)] = &[
     ("restore", Rebuilt(HELLO)),
     ("drop_gateways", NotYet(LEASES)),
     ("live", Read),
-    // The entries of the file of the leases' turns: a count, and a
-    // decider's place at its file.
+    // The entries of the file of the leases' turns: a count, and a decider's place at its file.
     ("lifecycle_faults", Read),
     ("at_work", Read),
-    // A hand's frame says a lease's dispatch, its completion or its
-    // release: no journal carries the last two.
+    // A hand's frame says a lease's dispatch, completion or release: no journal carries
+    // the last two.
     ("hand_back", NotYet(LEASES)),
     ("hand", NotYet(LEASES)),
 ];
