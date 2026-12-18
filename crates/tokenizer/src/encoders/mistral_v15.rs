@@ -11,7 +11,7 @@
 //! <s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS][MODEL_SETTINGS]{...}[/MODEL_SETTINGS][INST]u1[/INST][THINK]...[/THINK]a1</s>[INST]u2[/INST]
 //! ```
 //!
-//! Every control token is written through [`marks::control!`] and request
+//! Every control token is written through `marks::control!` and request
 //! strings are stripped of marks before rendering, so a literal control
 //! spelling typed into a message stays plain BPE text while structural tokens
 //! encode to their control IDs.
