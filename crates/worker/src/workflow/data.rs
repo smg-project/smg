@@ -58,8 +58,7 @@ pub struct WorkerRemovalWorkflowData<H> {
     pub asker: WorkerJobAsker,
     pub workers_to_remove: Option<WorkerList>,
     pub worker_urls: Vec<String>,
-    /// Model IDs affected by the removal. The selection writes it; no step of
-    /// this crate reads it.
+    /// Model IDs affected by the removal. The selection writes it; no step of this crate reads it.
     pub affected_models: HashSet<String>,
     /// The host. Transient: must be set again after deserialization.
     #[serde(skip, default)]
@@ -134,8 +133,8 @@ pub struct DpInfo {
 
 /// Data for the worker registration workflow, over the host `H` that runs it.
 ///
-/// One workflow registers both kinds of worker. The host's first step sets
-/// `worker_kind`, and a step of one kind skips a worker of the other.
+/// One workflow registers both kinds of worker. The host's first step sets `worker_kind`, and a
+/// step of one kind skips a worker of the other.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct WorkerRegistrationWorkflowData<H: WorkflowHost> {
@@ -146,12 +145,12 @@ pub struct WorkerRegistrationWorkflowData<H: WorkflowHost> {
     pub registration_mode: WorkerRegistrationMode,
     /// Who asked for the registration. A host's own step reads it.
     pub asker: WorkerJobAsker,
-    /// Which kind of worker this is, set by the host's first step.
+    /// Which kind of worker this is.
     pub worker_kind: Option<WorkerKind>,
     // -- Local-only fields --
     pub connection_mode: Option<ConnectionMode>,
-    /// HTTP workers: whether the host speaks HTTP/2 with prior knowledge to
-    /// the worker, resolved by the connection detection.
+    /// HTTP workers: whether the host speaks HTTP/2 with prior knowledge to the worker, resolved
+    /// by the connection detection.
     #[serde(default)]
     pub http2: Option<bool>,
     /// The worker-directed client for `http2` (transient; see [`Self::http_client`]).
@@ -162,27 +161,26 @@ pub struct WorkerRegistrationWorkflowData<H: WorkflowHost> {
     #[serde(skip, default)]
     pub http_request_base_url: Option<String>,
     /// Expected `BackendTlsPolicyConfig` BLAKE3 digest for a discovery-queued `https://`
-    /// `InferencePool` registration (process-local, outside [`WorkerSpec`]). Verified when the TLS
-    /// client is acquired and before the worker is committed, so a policy rotation or rollback
-    /// never installs a client that disagrees with the recorded discovery fingerprint.
+    /// `InferencePool` registration (process-local). Verified when the TLS client is acquired and
+    /// before the worker is committed, so a policy rotation or rollback never installs a client
+    /// that disagrees with the recorded discovery fingerprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_pool_tls_digest: Option<[u8; 32]>,
     /// Live `InferencePool` TLS policy guard captured when the TLS client was acquired (transient).
     #[serde(skip, default)]
     pub pool_tls_policy_guard: Option<PoolTlsPolicyGuard>,
-    /// Hot-reloadable cache-backed HTTP client slot for `http2` (transient;
-    /// set by connection detection when probing through the host's cache).
+    /// Hot-reloadable cache-backed HTTP client slot for `http2` (transient; set by connection
+    /// detection when probing through the host's cache).
     #[serde(skip, default)]
     pub http_client_slot: Option<Arc<LazyHttpClient>>,
     pub detected_runtime_type: Option<String>,
     /// What the worker's engine reports about itself, as labels; the metadata read writes it. For
     /// an engine that reports nothing ahead of its handshake, a host step writes what it knows.
     pub discovered_labels: HashMap<String, String>,
-    /// The worker's data-parallel shape. The DP read writes it, where the
-    /// worker reports a shape.
+    /// The worker's data-parallel shape. The DP read writes it, where the worker reports a shape.
     pub dp_info: Option<DpInfo>,
-    /// What the host's own steps keep on this registration between them
-    /// (transient). No step of this crate reads or writes it.
+    /// What the host's own steps keep on this registration between them (transient). No step of
+    /// this crate reads or writes it.
     #[serde(skip, default)]
     pub host_notes: H::RegistrationNotes,
     // -- External-only fields --
@@ -288,13 +286,12 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         })
     }
 
-    /// The worker-directed HTTP client, optional SNI-origin dial base URL, and
-    /// optional live `InferencePool` TLS policy guard for the resolved HTTP
-    /// version, re-fetched from the host's cache when a deserialize dropped the
-    /// transient handles.
+    /// The worker-directed HTTP client, optional SNI-origin dial base URL, and optional live
+    /// `InferencePool` TLS policy guard for the resolved HTTP version, re-fetched from the host's
+    /// cache when a deserialize dropped the transient handles.
     ///
-    /// Fails closed if an attached [`PoolTlsPolicyGuard`]
-    /// has become stale due to a policy rotation or removal mid-workflow.
+    /// Fails closed if an attached [`PoolTlsPolicyGuard`] has become stale due to a policy
+    /// rotation or removal mid-workflow.
     pub fn http_target_with_guard(
         &self,
         step_id: &str,
@@ -329,9 +326,8 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         Ok((target.client, target.request_base_url, target.policy_guard))
     }
 
-    /// The worker-directed HTTP client and optional SNI-origin dial base URL
-    /// for the resolved HTTP version, re-fetched from the host's cache when a
-    /// deserialize dropped the transient handles.
+    /// [`Self::http_target_with_guard`] without the guard in the result; it still fails closed on
+    /// a stale attached guard.
     pub fn http_target(
         &self,
         step_id: &str,
@@ -340,19 +336,16 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
             .map(|(client, base, _)| (client, base))
     }
 
-    /// The worker-directed client for the resolved HTTP version, re-fetched
-    /// from the host's cache when a deserialize dropped the transient handle.
+    /// The client of [`Self::http_target`].
     pub fn http_client(&self, step_id: &str) -> WorkflowResult<Arc<reqwest::Client>> {
         self.http_target(step_id).map(|(client, _)| client)
     }
 
-    /// The worker-directed HTTP client slot, optional SNI-origin dial base URL,
-    /// and optional live `InferencePool` TLS policy guard for the registered
-    /// worker: uses the hot-reloadable cache slot when present, wraps an
-    /// explicit `http_client_handle` override as-is, or re-resolves via
-    /// `registration_client` (preserving per-pool `BackendTLSPolicy`
-    /// fail-closed checks and SNI origins) when a deserialize dropped both
-    /// transient fields.
+    /// The worker-directed HTTP client slot, optional SNI-origin dial base URL, and optional live
+    /// `InferencePool` TLS policy guard for the registered worker: uses the hot-reloadable cache
+    /// slot when present, wraps an explicit `http_client_handle` override as-is, or re-resolves
+    /// via `registration_client` (preserving per-pool `BackendTLSPolicy` fail-closed checks and
+    /// SNI origins) when a deserialize dropped both transient fields.
     pub fn http_slot_target_with_guard(
         &self,
         step_id: &str,
@@ -387,8 +380,8 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         Ok((target.slot, target.request_base_url, target.policy_guard))
     }
 
-    /// The worker-directed HTTP client slot and optional SNI-origin dial base
-    /// URL for the registered worker.
+    /// [`Self::http_slot_target_with_guard`] without the guard in the result; it still fails
+    /// closed on a stale attached guard.
     pub fn http_slot_target(
         &self,
         step_id: &str,
