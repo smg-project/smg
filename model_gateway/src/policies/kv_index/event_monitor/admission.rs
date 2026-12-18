@@ -20,26 +20,23 @@ use crate::policies::kv_index::{
     index_backend::{KvIndex, WorkerBlocks},
 };
 
-/// A worker's subscription state: one admission cursor per data-parallel
-/// rank (every publisher numbers its own batches) over the worker's one
-/// index state, whose copies are pooled across ranks (see
-/// [`WorkerIndexState`]). Cursors and copy counts never mix.
+/// A worker's subscription state: one admission cursor per data-parallel rank (every
+/// publisher numbers its own batches) over the worker's one index state, whose copies are
+/// pooled across ranks (see [`WorkerIndexState`]). Cursors and copy counts never mix.
 #[derive(Default)]
 pub(super) struct WorkerStreamState {
     pub(super) ranks: HashMap<i32, RankState>,
     pub(super) index: WorkerIndexState<WorkerBlocks>,
     /// A relay snapshot whose chunks are still arriving on the stream.
     pub(super) snapshot: Option<SnapshotProgress>,
-    /// The data-parallel rank this worker stands for, where it is a rank
-    /// worker: `None` for a worker that stands for its whole engine. An engine's
-    /// stream names every rank's batches: all of them move their rank's
-    /// cursor and the snapshot bookkeeping, only this rank's (and the
-    /// unranked, which are every rank's) enter the index or clear it.
+    /// The rank this worker stands for; `None` for a worker standing for its whole engine.
+    /// An engine's stream names every rank's batches: all move their rank's cursor and the
+    /// snapshot bookkeeping; only this rank's (and unranked ones, every rank's) enter or
+    /// clear the index.
     pub(super) rank: Option<i32>,
-    /// Whether a batch that names no rank has ridden rank 0's cursor: such a
-    /// batch is every rank's and is indexed by this worker, so that cursor
-    /// then counts toward this worker's degraded ranks even when the worker
-    /// stands for another rank.
+    /// Whether a batch naming no rank has ridden rank 0's cursor. Such a batch is every
+    /// rank's and indexed here, so that cursor then counts toward this worker's degraded
+    /// ranks even when the worker stands for another rank.
     pub(super) saw_unranked: bool,
 }
 
@@ -52,8 +49,7 @@ pub(super) struct SnapshotProgress {
 }
 
 impl WorkerStreamState {
-    /// The state of a worker that stands for `rank` of its engine (`None`:
-    /// the whole engine).
+    /// The state of a worker standing for `rank` of its engine (`None`: the whole engine).
     pub(super) fn of_rank(rank: Option<usize>) -> Self {
         Self {
             rank: rank.and_then(|rank| i32::try_from(rank).ok()),
@@ -61,8 +57,8 @@ impl WorkerStreamState {
         }
     }
 
-    /// Whether a batch's blocks are this worker's cache: its own rank's, or
-    /// unranked (every rank's). Another rank's are counted, not indexed.
+    /// Whether a batch's blocks are this worker's cache: its own rank's, or unranked (every
+    /// rank's). Another rank's are counted, not indexed.
     fn indexes(&self, batch: &KvEventBatch) -> bool {
         match (self.rank, batch.dp_rank) {
             (Some(mine), Some(theirs)) => mine == theirs,
@@ -70,27 +66,24 @@ impl WorkerStreamState {
         }
     }
 
-    /// The cursor to send when resubscribing: rank 0's last applied sequence
-    /// (the servicers replay rank 0's publisher). Other ranks keep their own
-    /// cursors and dedup what arrives.
+    /// The cursor to send when resubscribing: rank 0's last applied sequence (the servicers
+    /// replay rank 0's publisher). Other ranks keep their cursors and dedup what arrives.
     #[cfg(test)]
     pub(super) fn resume_sequence(&self) -> u64 {
         self.ranks.get(&0).map_or(0, RankState::resume_from)
     }
 
-    /// A new stream connection was made: every rank's next batch is its
-    /// first on it.
+    /// A new stream connection was made: every rank's next batch is its first on it.
     pub(super) fn reconnected(&mut self) {
         for rank in self.ranks.values_mut() {
             rank.reconnected();
         }
     }
 
-    /// The degraded cursors among the ranks this worker indexes: every rank
-    /// of an unpinned worker; for a rank worker its own rank, plus rank 0's
-    /// cursor once a batch that names no rank (every rank's, indexed here)
-    /// has ridden it. Another rank's unreplayed gap says nothing about this
-    /// worker's index.
+    /// The degraded cursors among the ranks this worker indexes: every rank of an unpinned
+    /// worker; for a rank worker its own rank, plus rank 0's once a batch naming no rank
+    /// (every rank's, indexed here) has ridden it. Another rank's unreplayed gap says nothing
+    /// about this worker's index.
     pub(super) fn degraded_ranks(&self) -> usize {
         self.ranks
             .iter()
@@ -106,9 +99,9 @@ impl WorkerStreamState {
         }
     }
 
-    /// A stream's snapshot was abandoned: start every cursor over so the next
-    /// subscription asks from zero, whether or not this sink still considers
-    /// the snapshot open. Returns whether a snapshot was open.
+    /// A stream's snapshot was abandoned: start every cursor over so the next subscription
+    /// asks from zero, whether or not this sink still considers the snapshot open. Returns
+    /// whether a snapshot was open.
     pub(super) fn abandon_snapshot(&mut self) -> bool {
         for cursor in self.ranks.values_mut() {
             cursor.reset();
@@ -126,17 +119,15 @@ impl WorkerStreamState {
 pub(super) enum BatchOutcome {
     /// Applied to the index.
     Applied,
-    /// Dropped (a duplicate), held (a snapshot tail) or another rank's
-    /// (counted, not indexed).
+    /// Dropped (a duplicate), held (a snapshot tail) or another rank's (counted, not indexed).
     Skipped,
     /// A gap: the caller reconnects asking for a replay from `expected`.
     Gap { expected: u64, received: u64 },
 }
 
 impl KvEventMonitor {
-    /// Run one batch through its rank's admission cursor and apply it to the
-    /// worker's index state. `facts` are the batch's header as the collector
-    /// read it: the cursor decides by them.
+    /// Run one batch through its rank's admission cursor and apply it to the worker's index
+    /// state. The cursor decides by `facts`, the batch's header as the collector read it.
     pub(super) fn admit_batch(
         batch: &KvEventBatch,
         facts: BatchFacts,
@@ -152,9 +143,8 @@ impl KvEventMonitor {
             );
         }
         let rank = batch.dp_rank.unwrap_or(0);
-        // The first batch that names no rank puts rank 0's cursor into a
-        // pinned worker's degraded count: a change of the gauge in its own
-        // right, republished below with the rest.
+        // The first batch naming no rank puts rank 0's cursor into a pinned worker's
+        // degraded count: a gauge change in its own right, republished below.
         let mut degraded_changed = false;
         if batch.dp_rank.is_none() {
             degraded_changed |= !state.saw_unranked;
@@ -162,13 +152,12 @@ impl KvEventMonitor {
         }
         let seq = facts.sequence;
         let clears = facts.clears;
-        // Whether the batch's rank is one this worker indexes: its clear
-        // reaches the index only then (another rank's restart or cleared gap
-        // says nothing about this worker's blocks).
+        // A clear reaches the index only if the batch's rank is one this worker indexes:
+        // another rank's restart or cleared gap says nothing about this worker's blocks.
         let indexed = state.indexes(batch);
         let cursor = state.ranks.entry(rank).or_default();
-        // Read before `admit` can drop a pending replay: a restart the gateway
-        // notices here loses the replay's batches as a refused resume does.
+        // Read before `admit` can drop a pending replay: a restart noticed here loses the
+        // replay's batches as a refused resume does.
         let pending = cursor.pending_gap();
         let admission = cursor.admit(seq, clears);
         match admission {
@@ -186,10 +175,9 @@ impl KvEventMonitor {
                     "KV event publisher restarted; clearing the worker's index state"
                 );
                 let dropped = Self::clear_worker(worker_id, indexer, state, rank);
-                // A replay that was pending went with the old publisher, on
-                // this rank or on another whose cursor the clear reset: its
-                // batches count as missed here, once, as they do when the
-                // relay reports the restart as `DATA_LOSS` (`reset_worker`).
+                // A replay pending on this rank, or on another whose cursor the clear
+                // reset, went with the old publisher: its batches count as missed here,
+                // once, as when the relay reports the restart as `DATA_LOSS` (`reset_worker`).
                 Metrics::record_kv_event_missed_batches(worker_url, pending + dropped);
                 Metrics::record_kv_event_resync(
                     worker_url,
@@ -198,11 +186,10 @@ impl KvEventMonitor {
                 degraded_changed = true;
             }
             Admission::Restart => {
-                // Another rank's publisher restarted: its cursor started over
-                // in `admit`, and this worker's index holds none of its
-                // blocks, so nothing is cleared and the other cursors keep
-                // their place (a whole-engine restart clears a rank worker
-                // once, through its own rank's restart). A replay pending on
+                // Another rank's publisher restarted: its cursor started over in `admit`
+                // and this worker's index holds none of its blocks, so nothing is cleared
+                // and the other cursors keep their place (a whole-engine restart clears a
+                // rank worker once, through its own rank's restart). A replay pending on
                 // that rank went with its old publisher.
                 warn!(
                     worker_url = %Endpoint::redacted_str(worker_url),
@@ -214,12 +201,11 @@ impl KvEventMonitor {
                 degraded_changed = true;
             }
             Admission::Replay { expected } => {
-                // A sighting, not a loss: the replay may bring every batch of
-                // the gap, so nothing is counted missed at the request. The
-                // loss is counted once where it is known: on the unrecovered
-                // outcome, or where a pending replay is dropped (`reset_worker`
-                // when the resume is refused, `clear_worker` when a publisher
-                // starts over or a gap is cleared, on this rank or another).
+                // A sighting, not a loss: the replay may bring every batch of the gap, so
+                // nothing is counted missed at the request. The loss is counted once where
+                // it is known: on the unrecovered outcome, or where a pending replay is
+                // dropped (`reset_worker` when the resume is refused, `clear_worker` when a
+                // publisher starts over or a gap is cleared, on this rank or another).
                 Metrics::record_kv_event_gap(worker_url, "replay_requested", 0);
                 return BatchOutcome::Gap {
                     expected,
@@ -235,10 +221,9 @@ impl KvEventMonitor {
                     "KV event gap could not be replayed; continuing from the live stream"
                 );
                 if cleared && indexed {
-                    // The other ranks' cursors start over with the index: a
-                    // replay pending on one of them counts as missed here,
-                    // beside this rank's own unrecovered gap below. Another
-                    // rank's cleared gap leaves this worker's index: it holds
+                    // The other ranks' cursors start over with the index: a replay pending
+                    // on one counts as missed here, beside this rank's own unrecovered gap
+                    // below. Another rank's cleared gap leaves this worker's index: it holds
                     // none of that rank's blocks.
                     let dropped = Self::clear_worker(worker_id, indexer, state, rank);
                     Metrics::record_kv_event_missed_batches(worker_url, dropped);
@@ -259,9 +244,8 @@ impl KvEventMonitor {
 
         on_batch(batch);
         if !indexed {
-            // Another rank's batch: its cursor moved and the stream is
-            // working, but its blocks are that rank's cache, not this
-            // worker's. Counted, not indexed.
+            // Another rank's batch: its cursor moved, but its blocks are that rank's
+            // cache, not this worker's. Counted, not indexed.
             Metrics::record_kv_event_batch(worker_url, "other_rank");
             if degraded_changed {
                 Metrics::set_kv_event_degraded_ranks(worker_url, state.degraded_ranks());
@@ -278,14 +262,12 @@ impl KvEventMonitor {
         BatchOutcome::Applied
     }
 
-    /// A chunk of a relay state snapshot (`KvSnapshotChunk`): the live set the
-    /// relay recorded, replacing the worker's state. Chunk 0 clears the worker
-    /// and every cursor and counts a `snapshot` resync; every chunk is applied
-    /// outside the admission rules and moves its rank's cursor to its stamp,
-    /// which the relay chose so that live events continue after the last one.
-    /// The chunk's blocks are accounted like an applied batch's: counted under
-    /// `op="snapshot"` (they are the relay's record, not stores the publisher
-    /// sent) and reflected in the worker's index-blocks gauge.
+    /// A chunk of a relay state snapshot (`KvSnapshotChunk`): the live set the relay
+    /// recorded, replacing the worker's state. Chunk 0 clears the worker and every cursor
+    /// and counts a `snapshot` resync; every chunk is applied outside the admission rules
+    /// and moves its rank's cursor to its stamp, which the relay chose so that live events
+    /// continue after the last one. Its blocks are counted under `op="snapshot"` (the
+    /// relay's record, not stores the publisher sent) and reach the index-blocks gauge.
     #[expect(clippy::too_many_arguments, reason = "hot-path plumbing, not state")]
     fn admit_snapshot_chunk(
         batch: &KvEventBatch,
@@ -301,8 +283,8 @@ impl KvEventMonitor {
         if batch.dp_rank.is_none() {
             state.saw_unranked = true;
         }
-        // Read once, from the facts the collector said: the first chunk's
-        // line and the cursor's mark stand on one answer.
+        // Read once, from the collector's facts: the first chunk's log line and the
+        // cursor's mark rest on one answer.
         let unknown_before = facts.snapshot.is_some_and(|said| said.unknown_before);
         if chunk.index == 0 || state.snapshot.is_none() {
             if chunk.index != 0 {
@@ -349,9 +331,8 @@ impl KvEventMonitor {
             cursor.mark_degraded();
         }
         on_batch(batch);
-        // Another rank's chunk takes its share of the snapshot's bookkeeping
-        // (the clear above, its rank's cursor, the count below) and none of
-        // its blocks: they are that rank's cache, not this worker's.
+        // Another rank's chunk takes its share of the snapshot's bookkeeping (the clear
+        // above, its rank's cursor, the count below) but none of its blocks.
         let indexed = state.indexes(batch);
         if indexed {
             Self::apply_indexed_batch(
@@ -381,9 +362,8 @@ impl KvEventMonitor {
         }
     }
 
-    /// Apply a batch this worker indexes and account for it by the worker
-    /// crate's one routine ([`apply_counted`]), then set the worker's
-    /// index-blocks gauge. Returns how long the apply took; the live stream
+    /// Apply a batch this worker indexes and count it with [`apply_counted`], then set the
+    /// worker's index-blocks gauge. Returns how long the apply took; the live stream
     /// publishes it as its pace, a snapshot chunk does not.
     fn apply_indexed_batch(
         batch: &KvEventBatch,
@@ -407,12 +387,11 @@ impl KvEventMonitor {
         took
     }
 
-    /// One rank's publisher lost its history (a restart, or an unreplayable
-    /// gap too large to keep): the worker's pooled index state goes with it,
-    /// and the other ranks' cursors start over so their next batch is taken
-    /// as a first one instead of clearing the index a second time. A replay
-    /// pending on one of those ranks goes with its cursor; the batches it was
-    /// asked for are returned for the caller to count as missed.
+    /// One rank's publisher lost its history (a restart, or an unreplayable gap too large
+    /// to keep): the worker's pooled index state goes with it, and the other ranks' cursors
+    /// start over so their next batch is taken as a first one instead of clearing the index
+    /// again. A replay pending on one of them goes with its cursor; the batches it was asked
+    /// for are returned for the caller to count as missed.
     fn clear_worker(
         worker_id: u32,
         indexer: &KvIndex,
@@ -430,10 +409,9 @@ impl KvEventMonitor {
         dropped
     }
 
-    /// The server declared its history gone: drop the worker's index state
-    /// and every cursor, so the next stream is taken from wherever it starts.
-    /// A replay that was pending is lost with them: the batches it was asked
-    /// for count as missed, once, beside the resync.
+    /// The server declared its history gone: drop the worker's index state and every
+    /// cursor, so the next stream is taken from wherever it starts. A pending replay is lost
+    /// with them: the batches it was asked for count as missed, once, beside the resync.
     pub(super) fn reset_worker(
         indexer: &KvIndex,
         worker_id: u32,

@@ -9,7 +9,10 @@
 //! this one rule; the host names the hearers ([`Hearers`], [`of_host`]).
 //!
 //! - The counts of sends are the engine in force's, whatever spec issued the
-//!   lease, and are told ahead of the issuing engine.
+//!   lease, and are told ahead of the issuing engine. A pair's decode, and a
+//!   single a controller's file says its counts took at its issue
+//!   ([`Hearers::single_issued`]), are not told again at a dispatch to the
+//!   pick's first target.
 //! - The session table and the stages are the issuing engine's ([`Issuing`]):
 //!   behind a later spec's start, the stages it kept, for the event kinds they
 //!   name. Only the engine itself is told where a booking on an admission's
@@ -61,8 +64,9 @@ pub(crate) fn stages_hear(decision: &Decision, side: Side) -> bool {
 /// share ([`Pick::share_at`](super::decision::Pick::share_at)) of the size
 /// `lease` states ([`Lease::prompt_size`]). Zero for a dispatch to any
 /// target but the pick's first, or where no share or no size is stated.
-/// Only a count of sends that credits a send's remainder reads it.
-fn holding(decision: &Decision, lease: &Lease) -> u32 {
+/// Only a count of sends that credits a send's remainder reads it, at the
+/// dispatch or, for a single a controller counts there, at the issue.
+pub(crate) fn holding(decision: &Decision, lease: &Lease) -> u32 {
     held_at(decision, lease, usize::from(lease.target_index))
 }
 
@@ -162,6 +166,11 @@ pub(crate) struct Hearers<'a, I, L, D> {
     /// Whether the host heard the dispatch of a side ahead of the event. Asked only of
     /// a completion's side, under a load limit ([`ends_a_send`]).
     pub dispatched: D,
+    /// Whether the counts of sends took the lease's single where its issue was told
+    /// ([`Engine::single_issued`]): a controller's file says so of a record that bears the word
+    /// (`PickRecord::issue_counted`). A host that holds its decisions says no: its guard tells the
+    /// dispatch where the guard is made.
+    pub single_issued: bool,
 }
 
 /// The hearers of a host that holds its decisions. `issuing` is what stood
@@ -183,6 +192,7 @@ pub(crate) fn of_host<I: Issuing>(
         sends,
         listed: |_, _| true,
         dispatched: |_| true,
+        single_issued: false,
     }
 }
 
@@ -215,9 +225,12 @@ pub(crate) fn sent_ended_of_host(sends: &Engine, sent: RankSend) {
 ///
 /// A dispatch goes to the counts of sends, the session table, then the
 /// stages: a stage that unwinds leaves the count and the table written. A
-/// kept pick ([`stages_hear`]) goes to the table and to no count of sends or
-/// stage; under a spec that turns an admission on, the admissions' own count
-/// takes it and its booked part ends there ([`Engine::dispatched_untold`]).
+/// single whose issue the counts took ([`Hearers::single_issued`]) and that
+/// went to the pick's first target goes to no count of sends: they hold it
+/// since that issue. A kept pick ([`stages_hear`]) goes to the table and to no
+/// count of sends or stage; under a spec that turns an admission on, the
+/// admissions' own count takes it and its booked part ends there
+/// ([`Engine::dispatched_untold`]).
 /// An end and a release reach no stage but the issuing engine's; an end
 /// goes first to the engine in force's counts ([`send_ended`]).
 pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) -> bool>(
@@ -239,7 +252,11 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
             let (side, since) = (dispatch.side, dispatch.since_decision_micros);
             let counted = SINGLE_SEND;
             let own = stages_hear(held.decision, counted);
-            if own {
+            // A single sent to the pick's first target was counted where its
+            // issue was told on a controller's file: this dispatch tells the
+            // counts nothing. One sent to another target is counted here.
+            let issued = hearers.single_issued && dispatch.target_index == 0;
+            if own && !issued {
                 // The test goes to the count by value, with the worker and
                 // the rank it is asked of: a test of no size leaves the
                 // count no hearer to reach.
@@ -265,7 +282,7 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                         .sends
                         .dispatched_held(&lease, &target, counted, since, listed, stated);
                 }
-            } else {
+            } else if !own {
                 // A kept pick: no count of sends takes its send. The part
                 // its request booked ([`SingleSend`]) is read behind the
                 // admission's test, so a spec with no admission never reads it.
