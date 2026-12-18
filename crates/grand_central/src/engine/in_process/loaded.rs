@@ -178,7 +178,9 @@ impl Loaded<'_, '_> {
             facts,
         };
         let spec = &self.document.spec;
-        cell.found_or_made(number, workers, || self.object.made_of(spec, lent))
+        cell.found_or_made(number, self.document.thread_keeps_under, workers, || {
+            self.object.made_of(spec, lent)
+        })
     }
 }
 
@@ -214,7 +216,10 @@ impl InProcess {
             return None;
         }
         let make = || self.made_of(spec, lent);
-        Some(lent.cell.found_or_made(number, lent.workers, make))
+        Some(
+            lent.cell
+                .found_or_made(number, spec.held_base(), lent.workers, make),
+        )
     }
 }
 

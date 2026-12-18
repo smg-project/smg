@@ -1287,7 +1287,7 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 `InProcess::apply` puts a spec in force on an engine that stays.
 
-- A host must publish each worker list again after `InProcess::apply`, as the gateway does with `WorkerRegistry::publish_again`.
+- A host must publish each worker list again after `InProcess::apply`, as the gateway and controller do with `WorkerRegistry::publish_again`.
   Without republishing, each apply appends a value to the cell's chain, and old values stay allocated and walked past until the list is published again.
 
 - A dispatch can be said behind a new spec for a decision made under an earlier one.

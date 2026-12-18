@@ -20,7 +20,7 @@ use crate::{
         },
         spec::AppliedSpec,
     },
-    engine::view::WorkerId,
+    engine::{framework::admission::edges::tests::logged, view::WorkerId, ListCell, Role},
     service::{controller::Controller, elector::Fence},
     stages::registry::StageRegistry,
     store::{MemoryStore, Registrant, WorkerFacts, WorkerStatus},
@@ -312,4 +312,57 @@ fn a_door_with_no_hook_states_no_word_on_a_holder() {
     yaml(&door, switched(Some(false), Some(false))).expect("every binding off");
     assert_eq!(standing(&store).0, 1);
     assert_eq!(stated(&holder, a), START, "nobody stated the word");
+}
+
+fn cell_values(cell: &ListCell) -> usize {
+    let shown = format!("{cell:?}");
+    let after = shown.split("values: ").nth(1).expect("formatted count");
+    let digits = after.split(',').next().expect("count before comma");
+    digits.parse().expect("numeric value count")
+}
+
+/// Repeated controller applies with unchanged membership and overload switch republish fresh cells.
+#[test]
+fn controller_applies_republish_worker_lists_with_fresh_cells() {
+    let a = "http://a:8000";
+    let (store, holder, door) = stating();
+    register(&store, &holder, a);
+
+    let said = logged(|| {
+        for generation in 1..=20 {
+            let pick = if generation % 2 == 0 {
+                "round-robin"
+            } else {
+                "random"
+            };
+            yaml(&door, switched_by(pick, None, None)).expect("applies");
+            let world = store.snapshot();
+            let model_gen = holder
+                .registry()
+                .model_generation("m")
+                .expect("model generation");
+            let global_gen = holder.registry().global_generation();
+            let model_lent = holder.lent(&model_gen, Role::Single);
+            let global_lent = holder.lent(&global_gen, Role::Single);
+            let _ = world.front().members_of(model_lent);
+            let _ = world.front().members_of(global_lent);
+            assert_eq!(
+                cell_values(model_lent.cell),
+                1,
+                "generation {generation}: model list cell holds one value"
+            );
+            assert_eq!(
+                cell_values(global_lent.cell),
+                1,
+                "generation {generation}: global list cell holds one value"
+            );
+        }
+    });
+    assert_eq!(
+        said.lines()
+            .filter(|line| line.contains("republish lists after InProcess::apply"))
+            .count(),
+        0,
+        "controller republish emits no chain-growth warning: {said}"
+    );
 }
