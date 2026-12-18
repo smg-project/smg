@@ -1013,4 +1013,56 @@ mod tests {
         .join()
         .unwrap();
     }
+    /// Pins that `LogMelScratch` survives in-bound `n_mels` alternation with exact capacity.
+    #[test]
+    fn log_mel_scratch_survives_in_bound_n_mels_alternation() {
+        std::thread::spawn(|| {
+            let p600 = ParakeetAudioProcessor::new(ParakeetAudioParams {
+                n_mels: 600,
+                ..ParakeetAudioParams::default()
+            });
+            let p1024 = ParakeetAudioProcessor::new(ParakeetAudioParams {
+                n_mels: MAX_KEPT_MELS,
+                ..ParakeetAudioParams::default()
+            });
+            let over = ParakeetAudioProcessor::new(ParakeetAudioParams {
+                n_mels: MAX_KEPT_MELS + 1,
+                ..ParakeetAudioParams::default()
+            });
+            let clip = DecodedAudio {
+                samples: vec![0.1; 16_000],
+                sample_rate: 16_000,
+            };
+            p600.preprocess_decoded_clips(&[&clip]).unwrap();
+            p1024.preprocess_decoded_clips(&[&clip]).unwrap();
+            let (sums_ptr, vars_ptr) = LOG_MEL_SCRATCH.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard.as_ref().expect("600 -> 1024 mels must stay kept");
+                assert_eq!(s.sums.capacity(), MAX_KEPT_MELS);
+                assert_eq!(s.vars.capacity(), MAX_KEPT_MELS);
+                (s.sums.as_ptr() as usize, s.vars.as_ptr() as usize)
+            });
+            p600.preprocess_decoded_clips(&[&clip]).unwrap();
+            p1024.preprocess_decoded_clips(&[&clip]).unwrap();
+            LOG_MEL_SCRATCH.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard
+                    .as_ref()
+                    .expect("1024 -> 600 -> 1024 mels must stay kept");
+                assert_eq!(s.sums.capacity(), MAX_KEPT_MELS);
+                assert_eq!(s.vars.capacity(), MAX_KEPT_MELS);
+                assert_eq!(s.sums.as_ptr() as usize, sums_ptr);
+                assert_eq!(s.vars.as_ptr() as usize, vars_ptr);
+            });
+            over.preprocess_decoded_clips(&[&clip]).unwrap();
+            LOG_MEL_SCRATCH.with(|slot| {
+                assert!(
+                    slot.borrow().is_none(),
+                    "out-of-bound n_mels must still drop scratch"
+                );
+            });
+        })
+        .join()
+        .unwrap();
+    }
 }

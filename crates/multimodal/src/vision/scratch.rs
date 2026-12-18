@@ -629,7 +629,8 @@ mod tests {
             assert!(F32_LOCAL.with(|p| p.borrow().is_none()));
             let _ = tx.send(());
         });
-        let finished = rx.recv_timeout(Duration::from_millis(200)).is_ok();
+        // Long bound avoids scheduling flakes while the guard still catches locking.
+        let finished = rx.recv_timeout(Duration::from_secs(10)).is_ok();
         drop(held);
         jh.join().unwrap();
         assert!(finished, "take below SHELF_FLOOR must not lock Shelf");

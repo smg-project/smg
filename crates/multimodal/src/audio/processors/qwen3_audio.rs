@@ -1838,4 +1838,52 @@ mod tests {
         .join()
         .unwrap();
     }
+    /// Pins that `MelScratch` survives in-bound `n_fft` alternation with exact capacity.
+    #[test]
+    fn mel_scratch_survives_in_bound_n_fft_alternation() {
+        std::thread::spawn(|| {
+            let p1024 = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+                n_fft: 1024,
+                ..Qwen3AudioParams::default()
+            });
+            let p2048 = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+                n_fft: 2048,
+                ..Qwen3AudioParams::default()
+            });
+            let p4096 = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+                n_fft: 4096,
+                ..Qwen3AudioParams::default()
+            });
+            let clip = DecodedAudio {
+                samples: vec![0.1; 16_000],
+                sample_rate: 16_000,
+            };
+            p1024.preprocess_decoded_clips(&[&clip]).unwrap();
+            p2048.preprocess_decoded_clips(&[&clip]).unwrap();
+            let ptr_2048 = MEL_SCRATCH.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard.as_ref().expect("1024 -> 2048 must stay kept");
+                assert_eq!(s.power_cols.capacity(), MAX_KEPT_POWER_COLS);
+                assert_eq!(s.frames.capacity(), MAX_KEPT_FRAMES);
+                s.power_cols.as_ptr() as usize
+            });
+            p1024.preprocess_decoded_clips(&[&clip]).unwrap();
+            p2048.preprocess_decoded_clips(&[&clip]).unwrap();
+            MEL_SCRATCH.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard.as_ref().expect("2048 -> 1024 -> 2048 must stay kept");
+                assert_eq!(s.power_cols.capacity(), MAX_KEPT_POWER_COLS);
+                assert_eq!(s.power_cols.as_ptr() as usize, ptr_2048);
+            });
+            p4096.preprocess_decoded_clips(&[&clip]).unwrap();
+            MEL_SCRATCH.with(|slot| {
+                assert!(
+                    slot.borrow().is_none(),
+                    "out-of-bound n_fft must still drop scratch"
+                );
+            });
+        })
+        .join()
+        .unwrap();
+    }
 }
