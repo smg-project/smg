@@ -28,7 +28,7 @@ use ndarray::{Array3, IxDyn};
 
 use crate::{
     buffer_pool,
-    encoder_inputs::{write_floats, EncoderDtype, EncoderInput, PixelNorm},
+    encoder_inputs::{f16c_kernel_runs, write_floats, EncoderDtype, EncoderInput, PixelNorm},
     pixel_convert::WireWriter,
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -598,15 +598,19 @@ impl Phi3VisionProcessor {
         ((h, w), self.calculate_num_tokens(h, w))
     }
 
-    /// Returns the tile table writer for `dtype`, or `None` when tiles go
-    /// through [`write_floats`] (`bfloat16`, `float32`, or `float16` with
-    /// runtime AVX2+F16C).
+    /// Returns the tile table writer for `dtype`, or `None` when tiles go through [`write_floats`].
+    /// `bfloat16` and `float32` always use `write_floats`; `float16` does only when the AVX2+F16C
+    /// kernel runs, since table lookup beats many-step scalar rounding elsewhere. Both roads write
+    /// identical bytes.
     fn tile_writer_for(&self, dtype: EncoderDtype) -> Option<WireWriter> {
         match dtype {
-            EncoderDtype::Float16 if !has_fast_f16_write_floats() => {
+            EncoderDtype::Float16 if !f16c_kernel_runs() => {
                 WireWriter::of_table(&self.table, dtype)
             }
-            _ => None,
+            EncoderDtype::Uint8
+            | EncoderDtype::Float16
+            | EncoderDtype::BFloat16
+            | EncoderDtype::Float32 => None,
         }
     }
 
@@ -737,24 +741,6 @@ fn fill_words(dst: &mut [u8], word: [u8; 4], dtype: EncoderDtype) {
         EncoderDtype::Uint8 => dst.fill(a), // not reached: see the caller's assertion
         EncoderDtype::BFloat16 | EncoderDtype::Float16 => dst.as_chunks_mut::<2>().0.fill([a, b]),
         EncoderDtype::Float32 => dst.as_chunks_mut::<4>().0.fill([a, b, c, d]),
-    }
-}
-
-/// Whether [`write_floats`] runs its runtime AVX2+F16C `float16` kernel here.
-fn has_fast_f16_write_floats() -> bool {
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(all(target_feature = "avx2", target_feature = "f16c"))
-    ))]
-    {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
-    }
-    #[cfg(not(all(
-        target_arch = "x86_64",
-        not(all(target_feature = "avx2", target_feature = "f16c"))
-    )))]
-    {
-        false
     }
 }
 
@@ -1683,7 +1669,7 @@ mod tests {
             let size = dtype.element_size();
             let run = tile * size;
             let mut white_rows = 0;
-            let uses_table = path == "float16 wire" && !has_fast_f16_write_floats();
+            let uses_table = path == "float16 wire" && !f16c_kernel_runs();
             for (index, (own, with_mark)) in own
                 .chunks_exact(run)
                 .zip(with_mark.chunks_exact(run))
@@ -2687,7 +2673,7 @@ mod tests {
         )))]
         let expect_fast = false;
 
-        assert_eq!(has_fast_f16_write_floats(), expect_fast);
+        assert_eq!(f16c_kernel_runs(), expect_fast);
         assert_eq!(
             processor.tile_writer_for(EncoderDtype::Float16).is_none(),
             expect_fast,
