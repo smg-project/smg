@@ -2,12 +2,15 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    os::unix::{
-        fs::PermissionsExt,
-        process::{CommandExt, ExitStatusExt},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            fs::PermissionsExt,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -606,6 +609,353 @@ fn sigint_with_closed_output_pipes_still_exits_130() -> Result<()> {
             path.display()
         );
     }
+    Ok(())
+}
+
+#[expect(
+    unsafe_code,
+    reason = "tests create a Unix pipe with FD_CLOEXEC to block stdout reporting after bed teardown"
+)]
+fn create_pipe() -> std::io::Result<(File, File)> {
+    let mut fds = [0_i32; 2];
+    // SAFETY: `fds` is a valid two-element array initialized by pipe(2).
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: pipe(2) succeeded and returned two newly opened owned file descriptors.
+    let pair = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+    for fd in [pair.0.as_raw_fd(), pair.1.as_raw_fd()] {
+        // SAFETY: fcntl(F_SETFD, FD_CLOEXEC) operates on a valid open file descriptor.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(pair)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "tests temporarily set O_NONBLOCK to fill the shared pipe buffer then restore blocking mode"
+)]
+fn fill_pipe_preserving_blocking(writer: &mut File) -> Result<()> {
+    let fd = writer.as_raw_fd();
+    // SAFETY: fcntl(F_GETFL/F_SETFL) operates on a valid open file descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    ensure!(
+        flags >= 0,
+        "fcntl(F_GETFL): {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `fd` is open and `flags | O_NONBLOCK` is a valid status mask.
+    ensure!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0,
+        "fcntl(F_SETFL, O_NONBLOCK): {}",
+        std::io::Error::last_os_error()
+    );
+    let fill = (|| -> std::io::Result<()> {
+        let chunk = [b'x'; 4096];
+        for buf in [chunk.as_slice(), b"x"] {
+            loop {
+                match writer.write(buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: restore the original file status flags so the child's stdout blocks on write.
+    let restore = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    fill?;
+    ensure!(
+        restore == 0,
+        "fcntl(F_SETFL, restore): {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
+#[expect(
+    unsafe_code,
+    reason = "tests poll the banner pipe with a deadline so early harness exit cannot hang"
+)]
+fn read_line_with_timeout(
+    reader: &mut File,
+    harness_pid: u32,
+    timeout: Duration,
+) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    let mut byte = [0_u8; 1];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "timed out waiting for banner line (partial: {:?})",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        let wait_ms = i32::try_from(remaining.as_millis().clamp(1, 50)).unwrap_or(50);
+        let mut pollfd = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pollfd` points to one valid `libc::pollfd` for the open pipe reader.
+        let ready = unsafe { libc::poll(&raw mut pollfd, 1, wait_ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if ready == 0 {
+            if has_exited(harness_pid)? {
+                bail!(
+                    "harness exited before printing banner (partial: {:?})",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+            continue;
+        }
+        match reader.read(&mut byte) {
+            Ok(0) => bail!("EOF before newline: {:?}", String::from_utf8_lossy(&bytes)),
+            Ok(_) => {
+                bytes.push(byte[0]);
+                if byte[0] == b'\n' {
+                    return Ok(String::from_utf8(bytes)?);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn assert_signal_interrupts_blocked_run_report(signal: i32, expected_code: i32) -> Result<()> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir()?;
+    let cells = root.path().join("cells");
+    let cell = cells.join("signal/blocked");
+    fs::create_dir_all(&cell)?;
+    fs::write(
+        cell.join("cell.yaml"),
+        "shows: Interrupt a blocked report.\n\
+         workers:\n\
+         \x20 - name: a\n\
+         script:\n\
+         \x20 - send: { as: probe }\n\
+         expect:\n\
+         \x20 - answers: { of: probe, status: 200 }\n",
+    )?;
+    fs::write(cell.join("spec.yaml"), "apiVersion: smg.policy/v1\n")?;
+
+    let out = root.path().join("out");
+    let started_fifo = root.path().join("started");
+    let release_fifo = root.path().join("release");
+    ensure!(Command::new("mkfifo")
+        .arg(&started_fifo)
+        .status()?
+        .success());
+    ensure!(Command::new("mkfifo")
+        .arg(&release_fifo)
+        .status()?
+        .success());
+
+    let stand_in = root.path().join("stand-in");
+    fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\necho \"$$\" >> '{}'\nread _ < '{}'\nexit 1\n",
+            started_fifo.display(),
+            release_fifo.display()
+        ),
+    )?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+
+    let started_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&started_fifo)?;
+    let mut release_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&release_fifo)?;
+    let (started_tx, started_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        if BufReader::new(started_file).read_line(&mut line).is_ok() {
+            let _ = started_tx.send(line);
+        }
+    });
+
+    let (mut pipe_read, mut pipe_write) = create_pipe()?;
+    let child_stdout = pipe_write.try_clone()?;
+
+    let mut guard = {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"));
+        command
+            .args(["run", "--jobs", "1", "--cells"])
+            .arg(&cells)
+            .arg("--out")
+            .arg(&out)
+            .arg("--gateway-bin")
+            .arg(&stand_in)
+            .arg("--mock-worker-bin")
+            .arg(&stand_in)
+            .stdout(Stdio::from(child_stdout))
+            .stderr(Stdio::piped());
+        ChildGuard::new(spawn_harness(&mut command)?)?
+    };
+    let mut harness_stderr = guard.harness.stderr.take().context("missing stderr")?;
+
+    // Drain the banner line so the harness is inside the signal-installed run.
+    let banner =
+        read_line_with_timeout(&mut pipe_read, guard.harness.id(), Duration::from_secs(15))?;
+    ensure!(
+        banner.contains("the run folder:"),
+        "unexpected banner: {banner:?}"
+    );
+
+    let worker_pid: i32 = started_rx
+        .recv_timeout(Duration::from_secs(15))
+        .context("stand-in worker never started")?
+        .trim()
+        .parse()?;
+    guard.pids.push(worker_pid);
+
+    // Fill stdout completely while keeping blocking mode, then release the stand-in
+    // so bed teardown finishes and reporting blocks on the undrained pipe.
+    fill_pipe_preserving_blocking(&mut pipe_write)?;
+    drop(pipe_write);
+    writeln!(release_file, "go")?;
+    release_file.flush()?;
+
+    let pid_file = out.join("signal/blocked/worker-a.pid");
+    let teardown_deadline = Instant::now() + Duration::from_secs(10);
+    while guard.owns_alive(worker_pid) || pid_file.exists() {
+        ensure!(
+            Instant::now() < teardown_deadline,
+            "bed did not finish tearing down before reporting"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(100));
+    ensure!(
+        !has_exited(guard.harness.id())?,
+        "harness exited instead of blocking on the full stdout pipe"
+    );
+
+    send_signal(guard.pgid, signal)?;
+    if let Err(error) = guard.wait_until_exited(Duration::from_secs(5)) {
+        let _ = guard.kill_group_and_reap();
+        let mut stderr = String::new();
+        let _ = harness_stderr.read_to_string(&mut stderr);
+        bail!("{error} (stderr: {stderr:?})");
+    }
+    let status = guard.reap_clean()?;
+    drop(pipe_read);
+    let mut stderr = String::new();
+    harness_stderr.read_to_string(&mut stderr)?;
+    ensure!(
+        status.code() == Some(expected_code),
+        "unexpected exit status interrupting blocked run report: {status} (stderr: {stderr:?})"
+    );
+    ensure!(
+        !stderr.contains("interrupted by"),
+        "signal stopped the suite before reporting started (stderr: {stderr:?})"
+    );
+    Ok(())
+}
+
+#[test]
+fn sigint_interrupts_blocked_run_report() -> Result<()> {
+    assert_signal_interrupts_blocked_run_report(libc::SIGINT, 130)
+}
+
+#[test]
+fn sigterm_interrupts_blocked_run_report() -> Result<()> {
+    assert_signal_interrupts_blocked_run_report(libc::SIGTERM, 143)
+}
+
+#[test]
+fn run_fails_when_stdout_is_full() -> Result<()> {
+    let dev_full = Path::new("/dev/full");
+    if !dev_full.exists() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let cells = write_cells(root.path(), &["plans/full"], None)?;
+    let out = root.path().join("out");
+    let stand_in = root.path().join("stand-in");
+    fs::write(&stand_in, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+    let stdout = fs::OpenOptions::new().write(true).open(dev_full)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))
+        .args(["run", "--cells"])
+        .arg(&cells)
+        .arg("--out")
+        .arg(&out)
+        .arg("--gateway-bin")
+        .arg(&stand_in)
+        .arg("--mock-worker-bin")
+        .arg(&stand_in)
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2),
+        "expected exit 2 writing run output to /dev/full, got {} (stderr: {stderr:?})",
+        output.status
+    );
+    ensure!(
+        !stderr.trim().is_empty(),
+        "expected write error on stderr when stdout is /dev/full"
+    );
+    Ok(())
+}
+
+#[test]
+fn documents_report_write_error_names_kept_folder() -> Result<()> {
+    let dev_full = Path::new("/dev/full");
+    if !dev_full.exists() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let out = root.path().join("out");
+    let stand_in = root.path().join("stand-in");
+    fs::write(
+        &stand_in,
+        "#!/bin/sh\necho 'profiles.main.filters: unknown field `filters`' >&2\nexit 1\n",
+    )?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+    let stdout = fs::OpenOptions::new().write(true).open(dev_full)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))
+        .args(["documents", "--out"])
+        .arg(&out)
+        .arg("--gateway-bin")
+        .arg(&stand_in)
+        .arg("syntax/unknown-key")
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2),
+        "expected exit 2 writing documents report to /dev/full, got {} (stderr: {stderr:?})",
+        output.status
+    );
+    ensure!(
+        stderr.contains("the run folder is kept:") && stderr.contains(&out.display().to_string()),
+        "stderr did not name retained documents run folder:\n{stderr}"
+    );
     Ok(())
 }
 
