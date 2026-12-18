@@ -1975,10 +1975,15 @@ impl WorkerManager {
     pub async fn flush_cache_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
     ) -> FlushCacheResult {
-        Self::flush_cache_workers(worker_registry.get_all()).await
+        Self::flush_cache_all_with_keys(worker_registry).await.0
     }
 
-    pub async fn flush_cache_workers(all_workers: Vec<Arc<dyn Worker>>) -> FlushCacheResult {
+    /// Flush caches on all capable workers, returning the redacted outcome
+    /// alongside the raw URLs of workers that succeeded for cache-key cleanup.
+    pub async fn flush_cache_all_with_keys<G: Generation>(
+        worker_registry: &WorkerRegistry<G>,
+    ) -> (FlushCacheResult, Vec<String>) {
+        let all_workers = worker_registry.get_all();
         let total_workers = all_workers.len();
         let http_workers = all_workers
             .iter()
@@ -2013,7 +2018,7 @@ impl WorkerManager {
                 "No workers available for cache flush".to_string()
             };
             info!("{}", message);
-            return FlushCacheResult {
+            let result = FlushCacheResult {
                 successful: vec![],
                 failed: vec![],
                 total_workers,
@@ -2022,6 +2027,7 @@ impl WorkerManager {
                 zmq_workers: zmq_skipped,
                 message,
             };
+            return (result, Vec::new());
         }
 
         info!(
@@ -2032,8 +2038,30 @@ impl WorkerManager {
             zmq_skipped
         );
 
-        let (successful, failed) =
-            Self::admin_fan_out(workers, |w| async move { w.flush_cache().await }).await;
+        let futures: Vec<_> = workers
+            .into_iter()
+            .map(|worker| async move {
+                let res = worker.flush_cache().await;
+                (worker, res)
+            })
+            .collect();
+        let outcomes: Vec<_> = stream::iter(futures)
+            .buffer_unordered(MAX_CONCURRENT)
+            .collect()
+            .await;
+        let mut successful = Vec::new();
+        let mut successful_keys = Vec::new();
+        let mut failed = Vec::new();
+        for (worker, result) in outcomes {
+            let redacted = worker.redacted_url().to_string();
+            match result {
+                Ok(()) => {
+                    successful_keys.push(worker.url().to_string());
+                    successful.push(redacted);
+                }
+                Err(e) => failed.push((redacted, e.to_string())),
+            }
+        }
 
         let mut message = if failed.is_empty() {
             format!(
@@ -2055,7 +2083,7 @@ impl WorkerManager {
 
         info!("{}", message);
 
-        FlushCacheResult {
+        let result = FlushCacheResult {
             successful,
             failed,
             total_workers,
@@ -2063,7 +2091,8 @@ impl WorkerManager {
             grpc_workers,
             zmq_workers: zmq_skipped,
             message,
-        }
+        };
+        (result, successful_keys)
     }
 
     /// Start a profiling run on all workers, or on the single worker

@@ -3335,6 +3335,31 @@ async fn test_flush_cache_all_no_workers() {
 }
 
 #[tokio::test]
+async fn test_flush_cache_all_redacts_credentialed_urls() {
+    let ok_base = spawn_admin_stub(StatusCode::OK).await;
+    let fail_base = spawn_admin_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let ok_addr = ok_base.strip_prefix("http://").unwrap();
+    let fail_addr = fail_base.strip_prefix("http://").unwrap();
+    let ok_url = format!("http://user:oksecret@{ok_addr}?token=qok");
+    let fail_url = format!("http://admin:failsecret@{fail_addr}?token=qfail");
+
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker(&ok_url, 1, 1)).unwrap();
+    registry.register(make_worker(&fail_url, 1, 1)).unwrap();
+
+    let result = WorkerManager::flush_cache_all(&registry).await;
+    assert_eq!(result.successful, vec![format!("http://***@{ok_addr}")]);
+    assert_eq!(result.failed.len(), 1);
+    assert_eq!(result.failed[0].0, format!("http://***@{fail_addr}"));
+
+    let (result, raw_keys) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(result.successful, vec![format!("http://***@{ok_addr}")]);
+    assert_eq!(result.failed.len(), 1);
+    assert_eq!(result.failed[0].0, format!("http://***@{fail_addr}"));
+    assert_eq!(raw_keys, vec![ok_url]);
+}
+
+#[tokio::test]
 async fn test_profile_all_targets_single_worker_via_url_filter() {
     let url_a = spawn_admin_stub(StatusCode::OK).await;
     let url_b = spawn_admin_stub(StatusCode::OK).await;

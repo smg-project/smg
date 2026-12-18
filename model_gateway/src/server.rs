@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     convert::Infallible,
     future::Future,
     num::NonZeroU32,
@@ -824,35 +823,19 @@ async fn v1_realtime_transcription_session(
 }
 
 async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Response {
-    let all_workers = state.context.worker_registry.get_all();
-    let redacted_by_url: HashMap<String, String> = all_workers
-        .iter()
-        .map(|w| (w.url().to_string(), w.redacted_url().to_string()))
-        .collect();
-    let result = WorkerManager::flush_cache_workers(all_workers).await;
-    let cleanup = (!result.successful.is_empty()).then(|| {
+    let (result, flushed) =
+        WorkerManager::flush_cache_all_with_keys(&state.context.worker_registry).await;
+    let cleanup = (!flushed.is_empty()).then(|| {
         let policies = Arc::clone(&state.context.policy_registry);
-        let flushed = result.successful.clone();
         tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&flushed))
     });
-    finish_flush_cache(&redacted_by_url, result, cleanup).await
+    finish_flush_cache(result, cleanup).await
 }
 
 async fn finish_flush_cache(
-    redacted_by_url: &HashMap<String, String>,
-    mut result: smg_worker::worker::FlushCacheResult,
+    result: smg_worker::worker::FlushCacheResult,
     cleanup: Option<tokio::task::JoinHandle<()>>,
 ) -> Response {
-    for url in result
-        .successful
-        .iter_mut()
-        .chain(result.failed.iter_mut().map(|(u, _)| u))
-    {
-        *url = redacted_by_url
-            .get(url.as_str())
-            .cloned()
-            .unwrap_or_else(|| "<redacted>".to_string());
-    }
     if let Some(handle) = cleanup {
         if let Err(error) = handle.await {
             error!(%error, "Failed to clear policy caches after flush_cache");
