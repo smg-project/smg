@@ -160,9 +160,10 @@ pub struct ReadinessSnapshot {
     pub workers_ready: bool,
     /// SGLang EPD has a text pair but no complete pipeline.
     pub text_only: bool,
-    /// Tokenizer-autoload gate: every healthy gRPC/ZMQ worker's tokenizer is
-    /// registered (`true` when autoload is disabled — the gateway does not
-    /// manage tokenizers at all then).
+    /// Tokenizer-autoload gate: the tokenizer of every model advertised by
+    /// each healthy gRPC/ZMQ worker (or its primary model when no cards are
+    /// listed) is registered (`true` when autoload is disabled — the gateway
+    /// does not manage tokenizers at all then).
     pub tokenizers_ready: bool,
     /// Number of healthy workers (reported in the ready response body).
     pub healthy_workers: usize,
@@ -190,8 +191,8 @@ pub struct ReadinessSnapshot {
 /// One served model's readiness, the `models` section of the `/readiness`
 /// body. The same predicates the gateway-level decision reads, over the
 /// workers of this model alone: a Ready worker (one per role the PD/EPD mode
-/// needs; the fleet-level thresholds stay the gateway's), then the tokenizer
-/// of every healthy worker on the gRPC pipeline.
+/// needs; the fleet-level thresholds stay the gateway's), then this model's
+/// tokenizer whenever a healthy worker on the gRPC pipeline serves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelReadiness {
     pub model: String,
@@ -525,11 +526,11 @@ impl ProbeState {
         // 503 `tokenizer_not_ready` (503 `tokenizer_load_failed` once a load
         // was skipped or failed for good, or the tokenizer was removed), so
         // `/readiness` must not report ready yet.
-        // Hold readiness until every healthy gRPC and ZMQ worker's tokenizer
-        // is registered — both ride the gRPC pipeline and speak tokens on the
-        // wire. HTTP/proxy workers never autoload a local tokenizer and are
-        // exempt; when autoload is disabled the gateway does not manage
-        // tokenizers at all.
+        // Hold readiness until the tokenizer of every model each healthy gRPC
+        // and ZMQ worker advertises is registered — both ride the gRPC
+        // pipeline and speak tokens on the wire. HTTP/proxy workers never
+        // autoload a local tokenizer and are exempt; when autoload is disabled
+        // the gateway does not manage tokenizers at all.
         let tokenizers_ready = router_config.disable_tokenizer_autoload
             || healthy_workers
                 .iter()

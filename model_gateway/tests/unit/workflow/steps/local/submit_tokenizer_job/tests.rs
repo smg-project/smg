@@ -308,7 +308,7 @@ async fn a_multi_model_grpc_worker_loads_gates_readiness_and_releases_every_adve
         let worker_id = reg.id;
         let revision = reg.revision;
 
-        let loaded = tokio::time::timeout(Duration::from_secs(3), async {
+        let loaded = tokio::time::timeout(WAIT, async {
             while !app.tokenizer_registry.contains("ctrl-m1")
                 || !app.tokenizer_registry.contains("ctrl-m2")
             {
