@@ -2,7 +2,7 @@
 //! `engine/decode_later/<n>`: the decode profile's one pass over the
 //! decodes of `n` rows, a quarter of them prefills, and each target named
 //! with the held prefill. The held prefill stands in the middle of its
-//! pool: the entry finds it by a walk of the rows.
+//! pool: the entry looks it up by `(id, position)`.
 //! `engine/decode_later_round_robin/{kept,picked}/<n>`: the same
 //! call under round robin, handed the decode the pair's first decision
 //! named (it is kept) and handed none (the picker turns again).
@@ -73,7 +73,8 @@ fn decode_later(c: &mut Criterion) {
         pool.generation = 1;
         let cx = Constraints::default();
         let mut scratch = Scratch::new();
-        let held = prefills[prefills.len() / 2].id;
+        let held = &prefills[prefills.len() / 2];
+        let held = (held.id, held.position);
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             let mut seed = 0u64;
             b.iter(|| {
@@ -130,7 +131,8 @@ fn decode_later_handed(c: &mut Criterion, decode: &str, handed: &str) {
         pool.pool_size = decodes.len() as u32;
         pool.generation = 1;
         let (cx, mut scratch) = (Constraints::default(), Scratch::new());
-        let held = prefills[prefills.len() / 2].id;
+        let held = &prefills[prefills.len() / 2];
+        let held = (held.id, held.position);
         let first = &decodes[decodes.len() / 2];
         let first = Some((first.id, first.dp_rank));
         for (name, first) in [(handed, first), ("picked", None)] {

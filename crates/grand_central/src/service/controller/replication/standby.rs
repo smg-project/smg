@@ -712,12 +712,29 @@ impl Lag {
         self.follows() && !self.read(at).is_some_and(|(_, lapse)| lapse.synced())
     }
 
+    #[cfg(test)]
+    pub(crate) fn tell(&self, lease: Option<(&Take, u64)>) {
+        self.tell_at(lease, None);
+    }
+
     /// The take the lease records now, as this replica's elector read it;
     /// a change tells a turn, and may start the sync ([`Lag::syncs`]). An
     /// unknown take (`None`) stops the frame counting and withdraws nothing;
-    /// the next take read is compared with the one read before it.
-    pub(crate) fn tell(&self, lease: Option<(&Take, u64)>) {
+    /// the next take read is compared with the one read before it. When
+    /// `synced_at` is given, reports under the same lock whether this standby
+    /// was synced at that instant before switching the lag to `lease`.
+    pub(crate) fn tell_at(
+        &self,
+        lease: Option<(&Take, u64)>,
+        synced_at: Option<Instant>,
+    ) -> Option<bool> {
+        let mut was_synced = None;
         self.turning(|takes| {
+            was_synced = synced_at.and_then(|at| {
+                self.follows().then(|| {
+                    takes.matches() && self.kept(at).is_some_and(|(_, lapse)| lapse.synced())
+                })
+            });
             let Some((take, term)) = lease else {
                 return !std::mem::replace(&mut takes.unknown, true);
             };
@@ -738,6 +755,7 @@ impl Lag {
             }
             changed
         });
+        was_synced
     }
 
     /// Withdraws the frame and keeps the stream's take.
@@ -1012,7 +1030,7 @@ pub(crate) fn synced_within(load_poll_interval: Duration) -> Duration {
 pub(crate) fn elect_synced_first(elector: &mut Elector, lag: &Arc<Lag>) {
     let (read, told) = (Arc::clone(lag), Arc::clone(lag));
     elector.unsynced_at(move |at| read.follows().then(|| read.unsynced_at(at)));
-    elector.tells_take(move |lease| told.tell(lease));
+    elector.tells_take(move |lease, at| told.tell_at(lease, at));
 }
 
 /// How long a dial may take; a leader that does not accept within it is

@@ -286,6 +286,102 @@ fn a_trees_draw_full_of_refused_holders_is_made_again() {
     assert!(again > 0 && as_made > 0, "both kinds: {again}, {as_made}");
 }
 
+/// A refused tree redraw grows `refused` once and clears only its refused rows,
+/// without zeroing untouched active fleet words on every redraw.
+#[test]
+fn a_trees_second_draw_unsets_only_refused_rows_instead_of_zeroing_the_fleet() {
+    let (affinity, _tree) = lending(false);
+    let bed = Bed::new(affinity, sampled(4), 70);
+    let asked = tokens(1_000, 4);
+    for at in 0..8 {
+        bed.keyed(&asked, 0, Some(at));
+    }
+    let refused = [0, 1, 2, 3, 4, 5];
+    let seed = (0..64)
+        .find(|&s| {
+            let (plain, _, _) = drawn_in_tree(&bed, &asked, s, &refused);
+            rows_of(&plain).iter().all(|&row| row < 6)
+        })
+        .expect("a seed whose first draw is all refused");
+
+    BUFFERS.with(|b| {
+        let mut b = b.borrow_mut();
+        b.refused.clear();
+        b.refused.extend_from_slice(&[0, 1]);
+    });
+    let (_, named, _) = drawn_in_tree(&bed, &asked, seed, &refused);
+    assert_eq!(rows_of(&named), [6, 7]);
+    BUFFERS.with(|b| {
+        let b = b.borrow();
+        assert_eq!(
+            b.refused[0], 0,
+            "refused rows must be unset after draw_sent"
+        );
+        assert_eq!(
+            b.refused.get(1).copied(),
+            Some(1),
+            "untouched active fleet words must not be cleared on redraw"
+        );
+    });
+    BUFFERS.with(|b| b.borrow_mut().refused.clear());
+}
+
+/// An unwind out of `draw_sent` must clear the refusal bits marked for that
+/// redraw so a subsequent redraw on the same thread does not skip those rows.
+#[test]
+fn a_trees_second_draw_clears_refused_bits_on_unwind() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let (bed, asked) = refused_tree(1, 2);
+    let seed = (0..64)
+        .find(|&s| {
+            let (plain, _, _) = drawn_in_tree(&bed, &asked, s, &[1]);
+            rows_of(&plain) == [1]
+        })
+        .expect("a seed whose first draw picks row 1");
+    let table = bed.pool.table.load_full().expect("table populated");
+    let hashes = hashed(&asked);
+    let facts = request(&hashes, seed, NOW);
+
+    BUFFERS.with(|b| b.borrow_mut().refused.clear());
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        BUFFERS.with(|cell| {
+            let mut buffers = cell.borrow_mut();
+            buffers.holders.clear();
+            buffers.holders.push(AffinityHolder {
+                row: 0,
+                overlap_blocks: 0,
+                predicted_blocks: 4,
+            });
+            let panicking = std::iter::from_fn(|| -> Option<&str> {
+                panic!("unwind during draw_sent");
+            });
+            table.sent_kept(
+                panicking,
+                4,
+                &bed.workers,
+                &facts,
+                None,
+                &mut buffers,
+                &|_, _, _| Some(None),
+                false,
+            );
+        });
+    }));
+    assert!(unwound.is_err(), "expected panic during draw_sent");
+
+    let (_, named, _) = drawn_in_tree(&bed, &asked, seed, &[1]);
+    assert_eq!(
+        rows_of(&named),
+        [0],
+        "stale refusal bit from unwound redraw skipped row 0"
+    );
+    BUFFERS.with(|b| {
+        assert_eq!(b.borrow().refused[0], 0);
+        b.borrow_mut().refused.clear();
+    });
+}
+
 /// Even at the exact cap, the tree has named every matching worker, so no test is needed.
 #[test]
 fn a_trees_match_within_the_sample_asks_no_test() {

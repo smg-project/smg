@@ -930,14 +930,14 @@ expect: [{ answers: { of: burst, status: 200 } }]
 async fn script_failure_attaches_seen_write_error_to_original_step_error() {
     use serde_json::json;
 
-    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+    use crate::bed::tests::{
+        bed_of, gateway_of, idle_admin, metrics_of, serving, with_admin, writing,
+    };
 
     let root = tempfile::tempdir().unwrap();
     let missing_dir = root.path().join("missing-dir");
 
-    let admin = serving(
-        |_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }], "records": [], "next": 0 }),
-    );
+    let admin = idle_admin("http:7001", 0);
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
     *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
     *metrics_of(&mut bed) = format!(
@@ -1226,7 +1226,7 @@ expect: [{ answers: { of: one, status: 200 } }]
 
 #[tokio::test]
 async fn eval_not_under_requires_expectations_to_fail_and_rejects_passing_neighbor() {
-    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+    use crate::bed::tests::{bed_of, gateway_of, idle_admin, metrics_of, with_admin, writing};
 
     let root = tempfile::tempdir().unwrap();
     let cells = root.path().join("cells");
@@ -1258,10 +1258,8 @@ expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
         let client = client.clone();
         async move {
             bed::own_run_folder(&sub).unwrap();
-            let admin_a =
-                serving(|_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }] }));
-            let admin_b =
-                serving(|_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }] }));
+            let admin_a = idle_admin("a", 0);
+            let admin_b = idle_admin("b", 0);
             let mut bed = bed_of(&[
                 ("a", "http://127.0.0.1:7101"),
                 ("b", "http://127.0.0.1:7102"),
@@ -1333,7 +1331,7 @@ expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
 #[tokio::test]
 async fn eval_not_under_rejects_no_answer_and_checks_invariants_and_evidence() {
     use crate::bed::tests::{
-        bed_of, gateway_of, hanging_up, metrics_of, serving, with_admin, writing,
+        bed_of, gateway_of, hanging_up, idle_admin, metrics_of, with_admin, writing,
     };
 
     let root = tempfile::tempdir().unwrap();
@@ -1361,8 +1359,8 @@ expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
     // Disconnected probe (no answer) must return Err, not count as expected failure.
     let no_ans_dir = root.path().join("out-no-ans");
     bed::own_run_folder(&no_ans_dir).unwrap();
-    let admin_a = serving(|_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }] }));
-    let admin_b = serving(|_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }] }));
+    let admin_a = idle_admin("a", 0);
+    let admin_b = idle_admin("b", 0);
     let mut bed = bed_of(&[
         ("a", "http://127.0.0.1:7101"),
         ("b", "http://127.0.0.1:7102"),
@@ -1383,7 +1381,7 @@ expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
 
 #[tokio::test]
 async fn eval_not_under_reports_invariant_findings_on_neighbor() {
-    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+    use crate::bed::tests::{bed_of, gateway_of, idle_admin, metrics_of, with_admin, writing};
 
     let root = tempfile::tempdir().unwrap();
     let cells = root.path().join("cells");
@@ -1409,8 +1407,8 @@ expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
 
     let sub = root.path().join("out-inv");
     bed::own_run_folder(&sub).unwrap();
-    let admin_a = serving(|_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }] }));
-    let admin_b = serving(|_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }] }));
+    let admin_a = idle_admin("a", 0);
+    let admin_b = idle_admin("b", 0);
     let mut bed = bed_of(&[
         ("a", "http://127.0.0.1:7101"),
         ("b", "http://127.0.0.1:7102"),

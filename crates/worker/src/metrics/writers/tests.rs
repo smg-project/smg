@@ -152,6 +152,71 @@ fn record_engine_load_sets_pd_gauges_when_disagg_present() {
     );
 }
 
+#[test]
+fn record_engine_load_sums_running_and_waiting_per_rank_for_annotated_rollups() {
+    let row = |worker: &str, dp_rank: i32, running: i32, waiting: i32| SchedulerLoadSnapshot {
+        worker: Some(worker.to_string()),
+        dp_rank,
+        num_running_reqs: running,
+        num_waiting_reqs: waiting,
+        ..Default::default()
+    };
+    let rollup = |loads: Vec<SchedulerLoadSnapshot>| WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 2,
+        loads,
+        ..Default::default()
+    };
+    let two_rows = rollup(vec![
+        row("http://a:1", 0, 5, 2),
+        row("http://b:1", 0, 7, 3),
+        row("http://a:1", 1, 4, 1),
+    ]);
+    let reversed = rollup(vec![
+        row("http://b:1", 0, 7, 3),
+        row("http://a:1", 1, 4, 1),
+        row("http://a:1", 0, 5, 2),
+    ]);
+    for keep in [false, true] {
+        for response in [&two_rows, &reversed] {
+            let rendered = render_with_recorder(|| {
+                handles::force_on_this_thread(Some(keep));
+                Metrics::record_engine_load(held("http://gw:1").0.as_ref(), "m", "null", response);
+                handles::reset();
+            });
+            for expected in [
+                "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 12",
+                "smg_engine_waiting_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 5",
+                "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 4",
+                "smg_engine_waiting_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 1",
+            ] {
+                assert!(
+                    rendered.lines().any(|line| line == expected),
+                    "missing {expected} in:\n{rendered}"
+                );
+            }
+        }
+    }
+
+    let shrunk = rollup(vec![row("http://a:1", 0, 5, 2)]);
+    let rendered = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        let worker = held("http://gw:1").0;
+        Metrics::record_engine_load(worker.as_ref(), "m", "null", &two_rows);
+        Metrics::record_engine_load(worker.as_ref(), "m", "null", &shrunk);
+        handles::reset();
+    });
+    for expected in [
+        "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 5",
+        "smg_engine_waiting_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 2",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+}
+
 /// The `smg_engine_*` set recorded through kept handles renders exactly as
 /// it does with a key built per record: the same series with the same
 /// values, a capacity or PD series only where a load carried the figure,
