@@ -2889,6 +2889,113 @@ fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
     }
 }
 
+/// Malformed borrowed GLM-5.3-Flash video frames are refused before any shared resize kernel
+/// is built, allocating zero large buffers on oversized empty or overflowing frame shapes.
+#[test]
+fn a_glm53_flash_malformed_video_frame_builds_no_resize_kernels() {
+    use llm_multimodal::{types::RgbFrameRef, vision::processor::VideoClipOptions};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    let budget =
+        PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":1568}"#)
+            .unwrap();
+    let processor = spec
+        .vision_processor(&config, &budget, Modality::Video)
+        .expect("the glm53_flash video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let short = vec![17_u8; 64 * 64 * 3 - 3];
+    let long = vec![17_u8; 64 * 64 * 3 + 3];
+
+    let oversized = [RgbFrameRef {
+        width: 200_000,
+        height: 200_000,
+        data: &[],
+    }; 2];
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (result, count) = counted(|| processor.preprocess_video_rgb(&oversized, &clip).map(drop));
+    assert!(
+        matches!(result, Err(TransformError::InvalidShape { .. })),
+        "oversized empty frame must return InvalidShape: {result:?}"
+    );
+    assert_eq!(
+        count.large, 0,
+        "no kernel may be built before rgb(): {count:?}"
+    );
+
+    let overflow = [RgbFrameRef {
+        width: u32::MAX,
+        height: u32::MAX,
+        data: &[],
+    }; 2];
+    let (ov_res, ov_count) = counted(|| processor.preprocess_video_rgb(&overflow, &clip).map(drop));
+    assert!(
+        matches!(ov_res, Err(TransformError::ShapeError(ref msg)) if msg.contains("overflow")),
+        "overflowing frame dimensions must return ShapeError: {ov_res:?}"
+    );
+    assert_eq!(ov_count.large, 0, "{ov_count:?}");
+
+    for (label, frames, expect_invalid_shape) in [
+        (
+            "short",
+            [RgbFrameRef {
+                width: 64,
+                height: 64,
+                data: &short,
+            }; 2],
+            true,
+        ),
+        (
+            "long",
+            [RgbFrameRef {
+                width: 64,
+                height: 64,
+                data: &long,
+            }; 2],
+            true,
+        ),
+        (
+            "zero_w",
+            [RgbFrameRef {
+                width: 0,
+                height: 64,
+                data: &[],
+            }; 2],
+            false,
+        ),
+        (
+            "zero_h",
+            [RgbFrameRef {
+                width: 64,
+                height: 0,
+                data: &[],
+            }; 2],
+            false,
+        ),
+    ] {
+        let (res, cnt) = counted(|| processor.preprocess_video_rgb(&frames, &clip).map(drop));
+        assert_eq!(
+            matches!(res, Err(TransformError::InvalidShape { .. })),
+            expect_invalid_shape,
+            "{label}: {res:?}"
+        );
+        assert!(res.is_err(), "{label}");
+        assert_eq!(cnt.large, 0, "{label}: {cnt:?}");
+    }
+}
+
 /// LLaVA-NeXT's one-pass wire of a 1080 x 720 image (five samples of 336 by 336) takes
 /// the same large buffers in each float dtype, counted with nothing idle in the pool
 /// ahead of each call, each call on a thread of its own so that no scratch an earlier
