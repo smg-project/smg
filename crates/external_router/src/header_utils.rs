@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, HeaderValue},
 };
 use http::header::HeaderName;
-use openai_protocol::messages::MessagesBetas;
+use openai_protocol::{messages::MessagesBetas, worker::ProviderType};
 
 use crate::error::HEADER_X_SMG_ERROR_CODE;
 
@@ -187,18 +187,36 @@ pub enum ApiProvider {
     Generic,
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 impl ApiProvider {
     pub fn from_url(url: &str) -> Self {
-        if url.contains("anthropic") {
+        if contains_ignore_ascii_case(url, "anthropic") {
             ApiProvider::Anthropic
-        } else if url.contains("x.ai") {
+        } else if contains_ignore_ascii_case(url, "x.ai") {
             ApiProvider::Xai
-        } else if url.contains("openai.com") {
+        } else if contains_ignore_ascii_case(url, "openai.com") {
             ApiProvider::OpenAi
-        } else if url.contains("googleapis.com") {
+        } else if contains_ignore_ascii_case(url, "googleapis.com") {
             ApiProvider::Gemini
         } else {
             ApiProvider::Generic
+        }
+    }
+
+    /// Map a URL-derived provider to its [`ProviderType`], or `None` when generic.
+    pub fn provider_type(self) -> Option<ProviderType> {
+        match self {
+            Self::Anthropic => Some(ProviderType::Anthropic),
+            Self::Xai => Some(ProviderType::XAI),
+            Self::OpenAi => Some(ProviderType::OpenAI),
+            Self::Gemini => Some(ProviderType::Gemini),
+            Self::Generic => None,
         }
     }
 

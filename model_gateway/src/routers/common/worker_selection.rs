@@ -23,7 +23,7 @@ use tokio::sync::OnceCell;
 
 use crate::routers::{
     common::{
-        header_utils::{apply_provider_headers, extract_auth_header},
+        header_utils::{apply_provider_headers, extract_auth_header, ApiProvider},
         overload,
         snapshot::{WorkerRegistry, WorkerRegistryExt},
     },
@@ -228,7 +228,7 @@ impl<'a> WorkerSelector<'a> {
             .cloned()
             .collect();
         let candidates = match &req.router {
-            Some(router) => filter_by_router(workers, router),
+            Some(router) => filter_by_router(workers, router, req.model_id),
             None => workers,
         };
         candidates
@@ -275,7 +275,7 @@ impl<'a> WorkerSelector<'a> {
             .cloned()
             .collect();
         let candidates = match &req.router {
-            Some(router) => filter_by_router(workers, router),
+            Some(router) => filter_by_router(workers, router, req.model_id),
             None => workers,
         };
         candidates.iter().any(|w| {
@@ -293,7 +293,8 @@ impl<'a> WorkerSelector<'a> {
             .filter(|worker| {
                 worker.metadata().spec.runtime_type == RuntimeType::External
                     && worker.is_healthy()
-                    && router.is_none_or(|router| router.takes(worker.default_provider()))
+                    && router
+                        .is_none_or(|router| router_takes_external_worker(worker.as_ref(), router))
             })
             .cloned()
             .collect()
@@ -328,32 +329,66 @@ impl<'a> WorkerSelector<'a> {
     }
 }
 
-/// In multi-provider setups, keep only the workers `router` takes. In
-/// single-provider (or no-provider) setups, return all workers unchanged.
-fn filter_by_router(
-    workers: Vec<Arc<dyn Worker>>,
-    router: &ExternalRouterSpec,
-) -> Vec<Arc<dyn Worker>> {
-    let mut first_provider: Option<Option<ProviderType>> = None;
-    let has_multiple_providers = workers.iter().any(|w| {
-        let provider = w.default_provider().cloned();
-        match first_provider {
-            None => {
-                first_provider = Some(provider);
-                false
-            }
-            Some(ref first) => *first != provider,
-        }
-    });
+/// Effective worker provider: configured `spec.provider`, else the URL provider
+/// `apply_provider_headers` derives, else `None`.
+fn worker_provider(worker: &dyn Worker) -> Option<ProviderType> {
+    worker
+        .default_provider()
+        .cloned()
+        .or_else(|| ApiProvider::from_url(worker.url()).provider_type())
+}
 
-    if has_multiple_providers {
-        workers
-            .into_iter()
-            .filter(|w| router.takes(w.default_provider()))
-            .collect()
-    } else {
-        workers
+fn router_takes_worker_for_model(
+    worker: &dyn Worker,
+    router: &ExternalRouterSpec,
+    model_id: &str,
+) -> bool {
+    let mut card_taken = None;
+    worker.any_model(&mut |card| {
+        if card.matches(model_id) {
+            if let Some(provider) = card.provider.as_ref() {
+                card_taken = Some(router.takes(Some(provider)));
+            }
+            return true;
+        }
+        false
+    });
+    if let Some(taken) = card_taken {
+        return taken;
     }
+    if let Some(provider) = worker.default_provider() {
+        return router.takes(Some(provider));
+    }
+    router.takes(ApiProvider::from_url(worker.url()).provider_type().as_ref())
+}
+
+fn router_takes_external_worker(worker: &dyn Worker, router: &ExternalRouterSpec) -> bool {
+    if let Some(provider) = worker.default_provider() {
+        return router.takes(Some(provider));
+    }
+    if let Some(provider) = ApiProvider::from_url(worker.url()).provider_type() {
+        return router.takes(Some(&provider));
+    }
+    let mut has_cards = false;
+    let any_taken = worker.any_model(&mut |card| {
+        has_cards = true;
+        router.takes(card.provider.as_ref())
+    });
+    if has_cards {
+        any_taken
+    } else {
+        router.takes(None)
+    }
+}
+
+/// Keep only the workers `router` takes for `model_id`.
+fn filter_by_router(
+    mut workers: Vec<Arc<dyn Worker>>,
+    router: &ExternalRouterSpec,
+    model_id: &str,
+) -> Vec<Arc<dyn Worker>> {
+    workers.retain(|w| router_takes_worker_for_model(w.as_ref(), router, model_id));
+    workers
 }
 
 /// Refresh a single worker's model list by calling its `/v1/models` endpoint.
@@ -391,7 +426,7 @@ async fn refresh_worker_models(
                         .get("data")
                         .and_then(serde_json::Value::as_array)
                         .ok_or(())?;
-                    let provider = ProviderType::from_url(&url);
+                    let provider = worker_provider(worker.as_ref());
                     let model_cards = ListModelsResponse::parse_upstream(&json, provider);
 
                     let complete = data.len() == model_cards.len();
@@ -508,6 +543,538 @@ mod tests {
         assert!(
             refused.is_err(),
             "an OpenAI worker is not an Anthropic candidate"
+        );
+    }
+
+    fn url_only_external_worker(url: &str, model: Option<&str>) -> Arc<dyn Worker> {
+        let mut builder = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .health_config(no_health_check());
+        if let Some(model) = model {
+            builder = builder.model(openai_protocol::model_card::ModelCard::new(model));
+        }
+        Arc::new(builder.build())
+    }
+
+    fn recorded_credentials(headers: &http::HeaderMap) -> Vec<String> {
+        ["authorization", "x-api-key", "x-goog-api-key"]
+            .into_iter()
+            .filter_map(|name| {
+                headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(|value| format!("{name}={value}"))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn openai_scoped_miss_does_not_send_caller_credentials_to_url_only_other_providers() {
+        use std::sync::Mutex;
+
+        use axum::{
+            http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+            routing::get,
+            Json, Router,
+        };
+
+        let openai_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let anthropic_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let google_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let app = Router::new()
+            .route(
+                "/openai.com/v1/models",
+                get({
+                    let seen = Arc::clone(&openai_seen);
+                    move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let creds = recorded_credentials(&headers);
+                            let ok = creds
+                                .iter()
+                                .any(|c| c == "authorization=Bearer caller-openai-key");
+                            seen.lock().expect("openai lock").push(creds);
+                            if ok {
+                                Ok(Json(
+                                    serde_json::json!({"data": [{"id": "byok-openai-model"}]}),
+                                ))
+                            } else {
+                                Err(StatusCode::UNAUTHORIZED)
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/anthropic/v1/models",
+                get({
+                    let seen = Arc::clone(&anthropic_seen);
+                    move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            seen.lock()
+                                .expect("anthropic lock")
+                                .push(recorded_credentials(&headers));
+                            Json(serde_json::json!({"data": []}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/googleapis.com/v1/models",
+                get({
+                    let seen = Arc::clone(&google_seen);
+                    move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            seen.lock()
+                                .expect("google lock")
+                                .push(recorded_credentials(&headers));
+                            Json(serde_json::json!({"data": []}))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owned loopback stub aborted at test end"
+        )]
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let openai_url = format!("http://{addr}/openai.com");
+        let anthropic_url = format!("http://{addr}/anthropic");
+        let google_url = format!("http://{addr}/googleapis.com");
+        let registry = WorkerRegistry::new();
+        registry
+            .register(url_only_external_worker(&openai_url, Some("declared-o")))
+            .expect("register openai");
+        registry
+            .register(url_only_external_worker(&anthropic_url, Some("declared-a")))
+            .expect("register anthropic");
+        registry
+            .register(url_only_external_worker(&google_url, Some("declared-g")))
+            .expect("register google");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer caller-openai-key"),
+        );
+        let picked = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "byok-openai-model",
+                headers: Some(&headers),
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect("OpenAI BYOK refresh discovers model");
+        server.abort();
+
+        assert_eq!(picked.url(), openai_url);
+        assert_eq!(
+            *openai_seen.lock().expect("openai lock"),
+            vec![vec!["authorization=Bearer caller-openai-key".to_owned()]]
+        );
+        assert_eq!(
+            *anthropic_seen.lock().expect("anthropic lock"),
+            Vec::<Vec<String>>::new()
+        );
+        assert_eq!(
+            *google_seen.lock().expect("google lock"),
+            Vec::<Vec<String>>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_filter_isolates_url_only_and_single_provider_external_workers() {
+        let registry = WorkerRegistry::new();
+        let openai = url_only_external_worker("https://api.openai.com", None);
+        let anthropic = url_only_external_worker("https://api.anthropic.com", None);
+        let google = url_only_external_worker("https://generativelanguage.googleapis.com", None);
+        for _ in 0..5 {
+            openai.increment_load();
+        }
+        registry.register(openai).expect("register openai");
+        registry.register(anthropic).expect("register anthropic");
+        registry.register(google).expect("register google");
+
+        let selector = WorkerSelector::new(&registry);
+        let picked_openai = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "gpt-4o",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect("OpenAI selects its URL-only worker despite higher load");
+        assert_eq!(picked_openai.url(), "https://api.openai.com");
+
+        let picked_anthropic = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "m-anthropic",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("Anthropic selects its URL-only worker");
+        assert_eq!(picked_anthropic.url(), "https://api.anthropic.com");
+
+        let picked_google = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "m-google",
+                router: Some(known::GEMINI),
+                ..Default::default()
+            })
+            .await
+            .expect("Google selects its URL-only worker");
+        assert_eq!(
+            picked_google.url(),
+            "https://generativelanguage.googleapis.com"
+        );
+
+        let single_anthropic = WorkerRegistry::new();
+        single_anthropic
+            .register(url_only_external_worker("https://api.anthropic.com", None))
+            .expect("register single anthropic");
+        assert!(
+            WorkerSelector::new(&single_anthropic)
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "gpt-4o",
+                    router: Some(known::OPENAI),
+                    ..Default::default()
+                })
+                .await
+                .is_err(),
+            "OpenAI must not select a lone Anthropic worker"
+        );
+
+        let single_unset = WorkerRegistry::new();
+        single_unset
+            .register(url_only_external_worker("http://127.0.0.1:18099", None))
+            .expect("register single unset");
+        let unset_selector = WorkerSelector::new(&single_unset);
+        assert!(
+            unset_selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "m",
+                    router: Some(known::ANTHROPIC),
+                    ..Default::default()
+                })
+                .await
+                .is_err(),
+            "Anthropic must not select a worker of unknown provider"
+        );
+        assert!(
+            unset_selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "m",
+                    router: Some(known::GEMINI),
+                    ..Default::default()
+                })
+                .await
+                .is_err(),
+            "Google router must not select a worker of unknown provider"
+        );
+        assert_eq!(
+            unset_selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "m",
+                    router: Some(known::OPENAI),
+                    ..Default::default()
+                })
+                .await
+                .expect("OpenAI fallback takes an unset external worker")
+                .url(),
+            "http://127.0.0.1:18099"
+        );
+        assert_eq!(
+            unset_selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "m",
+                    router: None,
+                    ..Default::default()
+                })
+                .await
+                .expect("unscoped selection takes an unset worker")
+                .url(),
+            "http://127.0.0.1:18099"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_provider_url_only_refresh_and_unscoped_selection_work() {
+        use std::sync::Mutex;
+
+        use axum::{
+            http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+            routing::get,
+            Json, Router,
+        };
+
+        let compat_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let anthropic_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let google_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let app = Router::new()
+            .route(
+                "/compat/v1/models",
+                get({
+                    let seen = Arc::clone(&compat_seen);
+                    move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let creds = recorded_credentials(&headers);
+                            let ok = creds.iter().any(|c| c == "authorization=Bearer compat-key");
+                            seen.lock().expect("compat lock").push(creds);
+                            if ok {
+                                Ok(Json(serde_json::json!({"data": [{"id": "compat-model"}]})))
+                            } else {
+                                Err(StatusCode::UNAUTHORIZED)
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/anthropic/v1/models",
+                get({
+                    let seen = Arc::clone(&anthropic_seen);
+                    move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let creds = recorded_credentials(&headers);
+                            let ok = creds.iter().any(|c| c == "x-api-key=ant-key");
+                            seen.lock().expect("anthropic lock").push(creds);
+                            if ok {
+                                Ok(Json(serde_json::json!({"data": [{"id": "ant-model"}]})))
+                            } else {
+                                Err(StatusCode::UNAUTHORIZED)
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/googleapis.com/v1/models",
+                get({
+                    let seen = Arc::clone(&google_seen);
+                    move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let creds = recorded_credentials(&headers);
+                            let ok = creds.iter().any(|c| c == "x-goog-api-key=goog-key");
+                            seen.lock().expect("google lock").push(creds);
+                            if ok {
+                                Ok(Json(serde_json::json!({"data": [{"id": "goog-model"}]})))
+                            } else {
+                                Err(StatusCode::UNAUTHORIZED)
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owned loopback stub aborted at test end"
+        )]
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let compat_url = format!("http://{addr}/compat");
+        let anthropic_url = format!("http://{addr}/anthropic");
+        let google_url = format!("http://{addr}/googleapis.com");
+        let registry = WorkerRegistry::new();
+        registry
+            .register(url_only_external_worker(&compat_url, Some("declared-c")))
+            .expect("register compat");
+        registry
+            .register(url_only_external_worker(&anthropic_url, Some("declared-a")))
+            .expect("register anthropic");
+        registry
+            .register(url_only_external_worker(&google_url, Some("declared-g")))
+            .expect("register google");
+
+        let selector = WorkerSelector::new(&registry);
+        let mut compat_headers = HeaderMap::new();
+        compat_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer compat-key"));
+        assert_eq!(
+            selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "compat-model",
+                    headers: Some(&compat_headers),
+                    router: Some(known::OPENAI),
+                    ..Default::default()
+                })
+                .await
+                .expect("OpenAI fallback refreshes unset-provider worker")
+                .url(),
+            compat_url
+        );
+        assert!(anthropic_seen.lock().expect("anthropic lock").is_empty());
+        assert!(google_seen.lock().expect("google lock").is_empty());
+
+        let mut ant_headers = HeaderMap::new();
+        ant_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer ant-key"));
+        assert_eq!(
+            selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "ant-model",
+                    headers: Some(&ant_headers),
+                    router: Some(known::ANTHROPIC),
+                    ..Default::default()
+                })
+                .await
+                .expect("Anthropic refreshes its URL-only worker")
+                .url(),
+            anthropic_url
+        );
+        assert_eq!(
+            *anthropic_seen.lock().expect("anthropic lock"),
+            vec![vec!["x-api-key=ant-key".to_owned()]]
+        );
+        assert_eq!(compat_seen.lock().expect("compat lock").len(), 1);
+        assert!(google_seen.lock().expect("google lock").is_empty());
+
+        let mut goog_headers = HeaderMap::new();
+        goog_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer goog-key"));
+        assert_eq!(
+            selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "goog-model",
+                    headers: Some(&goog_headers),
+                    router: Some(known::GEMINI),
+                    ..Default::default()
+                })
+                .await
+                .expect("Google router refreshes its URL-only worker")
+                .url(),
+            google_url
+        );
+        assert_eq!(
+            *google_seen.lock().expect("google lock"),
+            vec![vec!["x-goog-api-key=goog-key".to_owned()]]
+        );
+        assert_eq!(compat_seen.lock().expect("compat lock").len(), 1);
+        assert_eq!(anthropic_seen.lock().expect("anthropic lock").len(), 1);
+
+        assert_eq!(
+            selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "ant-model",
+                    router: None,
+                    ..Default::default()
+                })
+                .await
+                .expect("unscoped selection still reaches discovered external worker")
+                .url(),
+            anthropic_url
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn card_provider_scopes_selection_and_refresh_on_generic_url_worker() {
+        use std::sync::Mutex;
+
+        use axum::{
+            http::{header::AUTHORIZATION, HeaderMap},
+            routing::get,
+            Json, Router,
+        };
+
+        let proxy_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let app = Router::new().route(
+            "/proxy/v1/models",
+            get({
+                let seen = Arc::clone(&proxy_seen);
+                move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock()
+                            .expect("proxy lock")
+                            .push(recorded_credentials(&headers));
+                        Json(serde_json::json!({"data": []}))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owned loopback stub aborted at test end"
+        )]
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let proxy_url = format!("http://{addr}/proxy");
+        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": proxy_url,
+            "runtime_type": "external",
+            "models": [{"id": "proxied-ant", "provider": "anthropic"}],
+        }))
+        .expect("worker spec");
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            ))
+            .expect("register proxy");
+
+        let selector = WorkerSelector::new(&registry);
+        assert_eq!(
+            selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "proxied-ant",
+                    router: Some(known::ANTHROPIC),
+                    ..Default::default()
+                })
+                .await
+                .expect("Anthropic selects generic-URL worker by card provider")
+                .url(),
+            proxy_url
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer openai-secret"),
+        );
+        for model_id in ["proxied-ant", "missing-model"] {
+            assert!(
+                selector
+                    .select_worker(&SelectWorkerRequest {
+                        model_id,
+                        headers: Some(&headers),
+                        router: Some(known::OPENAI),
+                        ..Default::default()
+                    })
+                    .await
+                    .is_err(),
+                "OpenAI must not select or refresh a card-scoped Anthropic proxy ({model_id})"
+            );
+        }
+        server.abort();
+        assert_eq!(
+            *proxy_seen.lock().expect("proxy lock"),
+            Vec::<Vec<String>>::new()
         );
     }
 

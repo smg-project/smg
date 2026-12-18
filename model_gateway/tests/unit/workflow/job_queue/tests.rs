@@ -2499,6 +2499,48 @@ fn connection_attempts_scale_with_the_success_threshold_floor() {
     );
 }
 
+#[test]
+fn external_startup_config_tags_generic_proxy_urls_for_dedicated_provider_modes() {
+    use openai_protocol::worker::ProviderType;
+
+    let ant = RouterConfig {
+        mode: RoutingMode::Anthropic {
+            worker_urls: vec![],
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        build_external_worker_config("https://proxy.internal:8443", None, &ant).provider,
+        Some(ProviderType::Anthropic)
+    );
+    assert_eq!(
+        build_external_worker_config("https://api.openai.com", None, &ant).provider,
+        None
+    );
+
+    let goog = RouterConfig {
+        mode: RoutingMode::Gemini {
+            worker_urls: vec![],
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        build_external_worker_config("https://proxy.internal:8443", None, &goog).provider,
+        Some(ProviderType::Gemini)
+    );
+
+    let openai = RouterConfig {
+        mode: RoutingMode::OpenAI {
+            worker_urls: vec![],
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        build_external_worker_config("https://proxy.internal:8443", None, &openai).provider,
+        None
+    );
+}
+
 /// A PATCH's submission unless a registration is in flight: the check and
 /// the claim are one entry operation, and the update's writes stay on its
 /// own entry. A registration in flight refuses the update and keeps its

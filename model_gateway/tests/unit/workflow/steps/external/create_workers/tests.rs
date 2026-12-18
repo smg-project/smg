@@ -8,6 +8,7 @@ fn parts<'a>(
 ) -> ExternalWorkerParts<'a> {
     ExternalWorkerParts {
         url: "https://api.example.com",
+        provider: None,
         engine_connector: BackendConnector::shared(),
         model_cards: cards,
         api_key: Some("key"),
@@ -52,5 +53,49 @@ fn the_worker_is_built_the_same_way_with_and_without_model_cards() {
         assert_eq!(worker.cost(), 1.5);
         assert_eq!(spec.labels, labels);
         assert_eq!(worker.metadata().health_endpoint, "/health");
+    }
+}
+
+#[test]
+fn build_external_worker_resolves_url_providers_and_leaves_generic_unset() {
+    use openai_protocol::worker::ProviderType;
+
+    let client = Arc::new(http_client());
+    let labels = HashMap::new();
+    for (url, expected) in [
+        ("https://api.openai.com", Some(ProviderType::OpenAI)),
+        ("https://api.x.ai", Some(ProviderType::XAI)),
+        ("https://api.anthropic.com", Some(ProviderType::Anthropic)),
+        (
+            "http://127.0.0.1:8080/anthropic",
+            Some(ProviderType::Anthropic),
+        ),
+        (
+            "https://generativelanguage.googleapis.com",
+            Some(ProviderType::Gemini),
+        ),
+        (
+            "http://127.0.0.1:8080/googleapis.com",
+            Some(ProviderType::Gemini),
+        ),
+        ("https://api.example.com", None),
+    ] {
+        let mut p = parts(&[], &labels, &client);
+        p.url = url;
+        let built = build_external_worker(p);
+        assert_eq!(built.default_provider(), expected.as_ref(), "{url}");
+    }
+
+    let configured = ProviderType::Anthropic;
+    for url in ["https://api.example.com", "https://api.x.ai"] {
+        let mut p = parts(&[], &labels, &client);
+        p.url = url;
+        p.provider = Some(&configured);
+        let built = build_external_worker(p);
+        assert_eq!(
+            built.default_provider(),
+            Some(&ProviderType::Anthropic),
+            "configured provider takes precedence for {url}"
+        );
     }
 }
