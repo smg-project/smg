@@ -1142,6 +1142,10 @@ pub(crate) struct ByteLevelIncremental {
     /// Length of a deferred incomplete Token 1 whose start sits in
     /// `pending.checked`, or `0` when none is held.
     deferred_len: u8,
+    /// Number of valid continuation bytes buffered in `deferred_extra` (`0..=2`).
+    deferred_extra_len: u8,
+    /// Extra continuation bytes extending a deferred multi-token character.
+    deferred_extra: [u8; 2],
 }
 
 impl ByteLevelIncremental {
@@ -1159,31 +1163,13 @@ impl ByteLevelIncremental {
             fed: 0,
             reported: false,
             deferred_len: 0,
+            deferred_extra_len: 0,
+            deferred_extra: [0; 2],
         }
     }
 
-    /// Bytes withheld because their lossy decode still ends in U+FFFD.
-    #[cfg(test)]
-    fn pending(&self) -> &[u8] {
-        if self.deferred_len != 0 {
-            let start = self.pending.checked;
-            return &self.table.bytes[start..start + usize::from(self.deferred_len)];
-        }
-        &self.pending.bytes
-    }
-
-    /// Validated prefix length in `pending`; `0` while Token 1 is deferred.
-    #[cfg(test)]
-    fn checked_bytes(&self) -> usize {
-        if self.deferred_len != 0 {
-            0
-        } else {
-            self.pending.checked
-        }
-    }
-
-    /// Copies a deferred Token 1 into `pending.bytes` when a follow-up token
-    /// needs the general `withhold_into` road.
+    /// Copies a deferred Token 1 (and any buffered continuation bytes) into
+    /// `pending.bytes` when a follow-up token needs `withhold_into`.
     #[inline(always)]
     fn materialize_deferred(&mut self) {
         let len = usize::from(self.deferred_len);
@@ -1192,6 +1178,13 @@ impl ByteLevelIncremental {
             self.pending
                 .bytes
                 .extend_from_slice(&self.table.bytes[start..start + len]);
+            let extra_len = usize::from(self.deferred_extra_len);
+            if extra_len != 0 {
+                self.pending
+                    .bytes
+                    .extend_from_slice(&self.deferred_extra[..extra_len]);
+                self.deferred_extra_len = 0;
+            }
             self.pending.checked = 0;
             self.deferred_len = 0;
         }
@@ -1239,6 +1232,73 @@ fn settled(text: &str) -> bool {
 /// character the model never finished, which a byte-level stream drops at
 /// its end and which a ByteFallback vocabulary's window counts to keep off
 /// its end.
+/// Whether `second` is a valid UTF-8 second byte after a multi-byte `lead` (`0xC2..=0xF4`).
+#[inline(always)]
+fn is_valid_utf8_second(lead: u8, second: u8) -> bool {
+    match lead {
+        0xE0 => (0xA0..=0xBF).contains(&second),
+        0xED => (0x80..=0x9F).contains(&second),
+        0xF0 => (0x90..=0xBF).contains(&second),
+        0xF4 => (0x80..=0x8F).contains(&second),
+        _ => (0x80..=0xBF).contains(&second),
+    }
+}
+
+/// Byte length (`1..=3`) of the trailing incomplete UTF-8 sequence in an
+/// incomplete piece below `incomplete_end`.
+#[inline(always)]
+fn trailing_lead_len(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    if bytes[len - 1] >= 0xC0 {
+        1
+    } else if len >= 2 && bytes[len - 2] >= 0xC0 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Appends a completed deferred character (`prefix` + `ch` + optional settled `rest`)
+/// to `out`; returns `false` when `rest` cannot settle directly.
+#[inline(always)]
+fn emit_deferred(
+    incomplete_text: &str,
+    deferred_start: usize,
+    prefix_len: usize,
+    ch: char,
+    rest: &[u8],
+    out: &mut String,
+) -> bool {
+    let mut encoded_buf = [0u8; 4];
+    let encoded = ch.encode_utf8(&mut encoded_buf);
+    if rest.is_empty() {
+        if prefix_len != 0 {
+            out.reserve(prefix_len + encoded.len());
+            out.push_str(&incomplete_text[deferred_start..deferred_start + prefix_len]);
+        }
+        out.push_str(encoded);
+        return true;
+    }
+    if rest[rest.len() - 1] >= 0xC0 {
+        return false;
+    }
+    #[cfg(test)]
+    count_validated(rest.len());
+    let Ok(suffix) = std::str::from_utf8(rest) else {
+        return false;
+    };
+    if suffix.ends_with(char::REPLACEMENT_CHARACTER) {
+        return false;
+    }
+    out.reserve(prefix_len + encoded.len() + suffix.len());
+    if prefix_len != 0 {
+        out.push_str(&incomplete_text[deferred_start..deferred_start + prefix_len]);
+    }
+    out.push_str(encoded);
+    out.push_str(suffix);
+    true
+}
+
 pub(crate) fn cut_start(bytes: &[u8]) -> usize {
     let mut index = 0;
     while index < bytes.len() {
@@ -1274,15 +1334,14 @@ impl ByteLevelIncremental {
         out.push_str(&self.table.text[span]);
     }
 
-    /// Handles a first withheld token (`fast_limit != 0`) that is not a packed
-    /// non-special `BYTES` entry (`SPECIAL_BYTES` or `OVERFLOW_*`; `TEXT` and
-    /// `SPECIAL_TEXT` already took the fast or skip road in the caller when
-    /// `fast_limit != 0`).
+    /// Handles a first withheld token (`fast_limit != 0`) that is not a deferred
+    /// incomplete `BYTES` entry (`BYTES >= incomplete_end`, `SPECIAL_BYTES`, or
+    /// `OVERFLOW_*`).
     #[cold]
     #[inline(never)]
     fn step_first_other(&mut self, entry: Entry, out: &mut String) -> bool {
         let flag = entry.flag();
-        let bytes = if flag == SPECIAL_BYTES {
+        let bytes = if flag == BYTES || flag == SPECIAL_BYTES {
             &self.table.bytes[entry.span()]
         } else if flag.wrapping_sub(TEXT) < 2 {
             &self.table.text.as_bytes()[entry.span()]
@@ -1309,20 +1368,20 @@ impl ByteLevelIncremental {
         emitted
     }
 
-    /// Materializes any deferred Token 1 and appends `entry` through the
-    /// general `withhold_into` road when the 2-token fast path declines.
+    /// Clears deferred span state and re-enables the plain-text fast road.
+    #[inline(always)]
+    fn clear_deferred(&mut self) {
+        self.pending.checked = 0;
+        self.deferred_len = 0;
+        self.deferred_extra_len = 0;
+        self.fast_limit = active_limit(self.skip_special_tokens);
+    }
+
+    /// Materializes any deferred span and appends `entry` through `withhold_into`.
     #[cold]
     #[inline(never)]
     fn step_withheld_fallback(&mut self, entry: Entry, out: &mut String) -> bool {
-        let dlen = usize::from(self.deferred_len);
-        if dlen != 0 {
-            let dstart = self.pending.checked;
-            self.pending
-                .bytes
-                .extend_from_slice(&self.table.bytes[dstart..dstart + dlen]);
-            self.pending.checked = 0;
-            self.deferred_len = 0;
-        }
+        self.materialize_deferred();
         let flag = entry.flag();
         let bytes = if flag == BYTES || flag == SPECIAL_BYTES {
             &self.table.bytes[entry.span()]
@@ -1345,24 +1404,112 @@ impl ByteLevelIncremental {
         emitted
     }
 
-    /// Handles a first non-incomplete packed `BYTES` entry (`fast_limit != 0`,
-    /// `start >= incomplete_end`).
+    /// Handles multi-token (3-/4-token) and multi-continuation-byte (`[1,2]`,
+    /// `[1,3]`, `[2,2]`) deferred splits in registers without heap buffering.
     #[cold]
     #[inline(never)]
-    fn step_first_other_bytes(&mut self, entry: Entry, out: &mut String) -> bool {
-        let bytes = &self.table.bytes[entry.span()];
-        let emitted = withhold_into(
-            &mut self.pending,
-            &mut self.reported,
-            self.fed,
-            || false,
-            bytes,
-            out,
-        );
-        if !emitted && !self.pending.bytes.is_empty() {
-            self.fast_limit = 0;
+    fn step_deferred_multi(&mut self, entry: Entry, out: &mut String) -> bool {
+        let deferred_len = usize::from(self.deferred_len);
+        let token_bytes = &self.table.bytes[entry.span()];
+        let Some(&first_cont) = token_bytes.first() else {
+            return self.step_withheld_fallback(entry, out);
+        };
+        if (first_cont & 0xC0) != 0x80 {
+            return self.step_withheld_fallback(entry, out);
         }
-        emitted
+        let deferred_start = self.pending.checked;
+        let first_token = &self.table.bytes[deferred_start..deferred_start + deferred_len];
+        let tail_len = if first_token[deferred_len - 1] >= 0xC0 {
+            1usize
+        } else {
+            2usize
+        };
+        let lead = first_token[deferred_len - tail_len];
+        let scalar_len = if lead < 0xF0 { 3usize } else { 4usize };
+        let extra_len = usize::from(self.deferred_extra_len);
+        let have = tail_len + extra_len;
+        debug_assert!(have < scalar_len);
+        let missing = scalar_len - have;
+        if token_bytes.len() < missing {
+            let second_ok = have > 1 || is_valid_utf8_second(lead, first_cont);
+            let third_ok = token_bytes.len() == 1 || (token_bytes[1] & 0xC0) == 0x80;
+            if second_ok && third_ok {
+                self.deferred_extra[extra_len] = first_cont;
+                if token_bytes.len() == 2 {
+                    self.deferred_extra[extra_len + 1] = token_bytes[1];
+                }
+                self.deferred_extra_len = (extra_len + token_bytes.len()) as u8;
+                return false;
+            }
+            return self.step_withheld_fallback(entry, out);
+        }
+        let codepoint = if scalar_len == 3 {
+            let (second, third) = if have == 1 {
+                if (token_bytes[1] & 0xC0) != 0x80 {
+                    return self.step_withheld_fallback(entry, out);
+                }
+                (first_cont, token_bytes[1])
+            } else {
+                (self.deferred_extra[0], first_cont)
+            };
+            let value = (u32::from(lead & 0x0F) << 12)
+                | (u32::from(second & 0x3F) << 6)
+                | u32::from(third & 0x3F);
+            if value >= 0x0800 {
+                value
+            } else {
+                0xFFFD
+            }
+        } else {
+            let (second, third, fourth) = if have == 1 {
+                if (token_bytes[1] & 0xC0) != 0x80 || (token_bytes[2] & 0xC0) != 0x80 {
+                    return self.step_withheld_fallback(entry, out);
+                }
+                (first_cont, token_bytes[1], token_bytes[2])
+            } else if have == 2 {
+                if (token_bytes[1] & 0xC0) != 0x80 {
+                    return self.step_withheld_fallback(entry, out);
+                }
+                let second = if tail_len == 2 {
+                    first_token[deferred_len - 1]
+                } else {
+                    self.deferred_extra[0]
+                };
+                (second, first_cont, token_bytes[1])
+            } else {
+                let (second, third) = if tail_len == 2 {
+                    (first_token[deferred_len - 1], self.deferred_extra[0])
+                } else {
+                    (self.deferred_extra[0], self.deferred_extra[1])
+                };
+                (second, third, first_cont)
+            };
+            let value = (u32::from(lead & 0x07) << 18)
+                | (u32::from(second & 0x3F) << 12)
+                | (u32::from(third & 0x3F) << 6)
+                | u32::from(fourth & 0x3F);
+            if value >= 0x1_0000 {
+                value
+            } else {
+                0xFFFD
+            }
+        };
+        if codepoint != 0xFFFD {
+            if let Some(ch) = char::from_u32(codepoint) {
+                if emit_deferred(
+                    &self.table.incomplete_text,
+                    deferred_start,
+                    deferred_len - tail_len,
+                    ch,
+                    &token_bytes[missing..],
+                    out,
+                ) {
+                    self.clear_deferred();
+                    return true;
+                }
+            }
+        }
+        self.step_withheld_fallback(entry, out)
     }
 
     /// Handles byte pieces, tokens arriving while bytes are withheld, and every
@@ -1383,132 +1530,72 @@ impl ByteLevelIncremental {
                 if start < self.table.incomplete_end {
                     let len = entry.len();
                     debug_assert!(
-                        len > 0 && len <= u8::MAX as usize && self.pending.bytes.is_empty()
+                        len > 0
+                            && len <= u8::MAX as usize
+                            && self.pending.bytes.is_empty()
+                            && self.deferred_extra_len == 0
                     );
                     self.pending.checked = start;
                     self.deferred_len = len as u8;
                     self.fast_limit = 0;
                     return false;
                 }
-                return self.step_first_other_bytes(entry, out);
             }
             return self.step_first_other(entry, out);
         }
-        let dlen = usize::from(self.deferred_len);
-        if dlen != 0 && flag == BYTES {
-            let b2 = &self.table.bytes[entry.span()];
-            if let Some(&c0) = b2.first() {
-                if (c0 & 0xC0) == 0x80 {
-                    let dstart = self.pending.checked;
-                    let b1 = &self.table.bytes[dstart..dstart + dlen];
-                    let last = b1[dlen - 1];
-                    let (tail_len, take, cp) = if last >= 0xC0 {
-                        if last < 0xE0 {
-                            (
-                                1usize,
-                                1usize,
-                                (u32::from(last & 0x1F) << 6) | u32::from(c0 & 0x3F),
-                            )
-                        } else if last < 0xF0 {
-                            if b2.len() >= 2 && (b2[1] & 0xC0) == 0x80 {
-                                let v = (u32::from(last & 0x0F) << 12)
-                                    | (u32::from(c0 & 0x3F) << 6)
-                                    | u32::from(b2[1] & 0x3F);
-                                if v >= 0x0800 {
-                                    (1usize, 2usize, v)
-                                } else {
-                                    (0usize, 0usize, 0u32)
-                                }
-                            } else {
-                                (0usize, 0usize, 0u32)
-                            }
-                        } else if b2.len() >= 3 && (b2[1] & 0xC0) == 0x80 && (b2[2] & 0xC0) == 0x80
-                        {
-                            let v = (u32::from(last & 0x07) << 18)
-                                | (u32::from(c0 & 0x3F) << 12)
-                                | (u32::from(b2[1] & 0x3F) << 6)
-                                | u32::from(b2[2] & 0x3F);
-                            if v >= 0x1_0000 {
-                                (1usize, 3usize, v)
-                            } else {
-                                (0usize, 0usize, 0u32)
-                            }
-                        } else {
-                            (0usize, 0usize, 0u32)
-                        }
-                    } else if dlen >= 2 && b1[dlen - 2] >= 0xC0 {
-                        let lead = b1[dlen - 2];
-                        if lead < 0xF0 {
-                            (
-                                2usize,
-                                1usize,
-                                (u32::from(lead & 0x0F) << 12)
-                                    | (u32::from(last & 0x3F) << 6)
-                                    | u32::from(c0 & 0x3F),
-                            )
-                        } else if b2.len() >= 2 && (b2[1] & 0xC0) == 0x80 {
-                            (
-                                2usize,
-                                2usize,
-                                (u32::from(lead & 0x07) << 18)
-                                    | (u32::from(last & 0x3F) << 12)
-                                    | (u32::from(c0 & 0x3F) << 6)
-                                    | u32::from(b2[1] & 0x3F),
-                            )
-                        } else {
-                            (0usize, 0usize, 0u32)
-                        }
-                    } else if dlen >= 3 {
-                        let lead = b1[dlen - 3];
+        let deferred_len = usize::from(self.deferred_len);
+        if deferred_len != 0 && flag == BYTES {
+            if self.deferred_extra_len != 0 {
+                return self.step_deferred_multi(entry, out);
+            }
+            let deferred_start = self.pending.checked;
+            let first_token = &self.table.bytes[deferred_start..deferred_start + deferred_len];
+            let last = first_token[deferred_len - 1];
+            if last >= 0xE0
+                || (last < 0xC0 && deferred_len >= 2 && first_token[deferred_len - 2] >= 0xF0)
+            {
+                return self.step_deferred_multi(entry, out);
+            }
+            let token_bytes = &self.table.bytes[entry.span()];
+            if let Some(&first_cont) = token_bytes.first() {
+                if (first_cont & 0xC0) == 0x80 {
+                    let (tail_len, codepoint) = if last >= 0xC0 {
+                        (
+                            1usize,
+                            (u32::from(last & 0x1F) << 6) | u32::from(first_cont & 0x3F),
+                        )
+                    } else if deferred_len >= 2 && first_token[deferred_len - 2] >= 0xC0 {
+                        let lead = first_token[deferred_len - 2];
+                        (
+                            2usize,
+                            (u32::from(lead & 0x0F) << 12)
+                                | (u32::from(last & 0x3F) << 6)
+                                | u32::from(first_cont & 0x3F),
+                        )
+                    } else if deferred_len >= 3 {
+                        let lead = first_token[deferred_len - 3];
                         (
                             3usize,
-                            1usize,
                             (u32::from(lead & 0x07) << 18)
-                                | (u32::from(b1[dlen - 2] & 0x3F) << 12)
+                                | (u32::from(first_token[deferred_len - 2] & 0x3F) << 12)
                                 | (u32::from(last & 0x3F) << 6)
-                                | u32::from(c0 & 0x3F),
+                                | u32::from(first_cont & 0x3F),
                         )
                     } else {
-                        (0usize, 0usize, 0u32)
+                        (0usize, 0u32)
                     };
-                    if tail_len != 0 && cp != 0xFFFD {
-                        if let Some(ch) = char::from_u32(cp) {
-                            let prefix_len = dlen - tail_len;
-                            let rest = &b2[take..];
-                            let mut ch_buf = [0u8; 4];
-                            let ch_str = ch.encode_utf8(&mut ch_buf);
-                            if rest.is_empty() {
-                                if prefix_len != 0 {
-                                    out.reserve(prefix_len + ch_str.len());
-                                    out.push_str(
-                                        &self.table.incomplete_text[dstart..dstart + prefix_len],
-                                    );
-                                }
-                                out.push_str(ch_str);
-                                self.pending.checked = 0;
-                                self.deferred_len = 0;
-                                self.fast_limit = active_limit(self.skip_special_tokens);
+                    if tail_len != 0 && codepoint != 0xFFFD {
+                        if let Some(ch) = char::from_u32(codepoint) {
+                            if emit_deferred(
+                                &self.table.incomplete_text,
+                                deferred_start,
+                                deferred_len - tail_len,
+                                ch,
+                                &token_bytes[1..],
+                                out,
+                            ) {
+                                self.clear_deferred();
                                 return true;
-                            } else if rest[rest.len() - 1] < 0xC0 {
-                                #[cfg(test)]
-                                count_validated(rest.len());
-                                if let Ok(suf) = std::str::from_utf8(rest) {
-                                    if !suf.ends_with(char::REPLACEMENT_CHARACTER) {
-                                        out.reserve(prefix_len + ch_str.len() + suf.len());
-                                        if prefix_len != 0 {
-                                            out.push_str(
-                                                &self.table.incomplete_text
-                                                    [dstart..dstart + prefix_len],
-                                            );
-                                        }
-                                        out.push_str(ch_str);
-                                        out.push_str(suf);
-                                        self.pending.checked = 0;
-                                        self.deferred_len = 0;
-                                        self.fast_limit = active_limit(self.skip_special_tokens);
-                                        return true;
-                                    }
-                                }
                             }
                         }
                     }
@@ -1532,30 +1619,29 @@ impl ByteLevelIncremental {
     #[cold]
     #[inline(never)]
     fn seed_entry(&mut self, entry: Entry, token_index: usize) {
-        let flag = entry.flag();
-        if self.fast_limit != 0 {
-            if flag == BYTES {
-                let start = entry.start();
+        if self.fast_limit != 0 && entry.flag() == BYTES {
+            let start = entry.start();
+            if start < self.table.incomplete_end {
                 let len = entry.len();
-                if start < self.table.incomplete_end {
-                    debug_assert!(
-                        len > 0 && len <= u8::MAX as usize && self.pending.bytes.is_empty()
-                    );
-                    self.pending.checked = start;
-                    self.deferred_len = len as u8;
-                    self.fast_limit = 0;
-                    return;
-                }
-            } else if flag >= OVERFLOW_TEXT && entry.is_text() {
+                debug_assert!(len > 0 && len <= u8::MAX as usize && self.pending.bytes.is_empty());
+                self.pending.checked = start;
+                self.deferred_len = len as u8;
+                self.fast_limit = 0;
                 return;
             }
         }
         self.materialize_deferred();
-        let bytes = if flag == BYTES || flag == SPECIAL_BYTES {
-            &self.table.bytes[entry.span()]
-        } else if flag.wrapping_sub(TEXT) < 2 {
-            &self.table.text.as_bytes()[entry.span()]
+        let bytes = if entry.flag().wrapping_sub(BYTES) < 4 {
+            let store = if entry.flag().wrapping_sub(TEXT) < 2 {
+                self.table.text.as_bytes()
+            } else {
+                self.table.bytes.as_slice()
+            };
+            &store[entry.span()]
         } else {
+            if self.pending.bytes.is_empty() && entry.is_text() {
+                return;
+            }
             self.table.overflow_bytes(entry)
         };
         self.pending.bytes.extend_from_slice(bytes);
@@ -1713,24 +1799,18 @@ impl IncrementalDecoder for ByteLevelIncremental {
             self.reset();
             return Ok(false);
         }
-        let dlen = usize::from(self.deferred_len);
-        if dlen != 0 {
-            let dstart = self.pending.checked;
-            let b1 = &self.table.bytes[dstart..dstart + dlen];
-            let tail_len = if b1[dlen - 1] >= 0xC0 {
-                1usize
-            } else if dlen >= 2 && b1[dlen - 2] >= 0xC0 {
-                2usize
-            } else {
-                3usize
-            };
-            let prefix_len = dlen - tail_len;
+        let deferred_len = usize::from(self.deferred_len);
+        if deferred_len != 0 {
+            let deferred_start = self.pending.checked;
+            let first_token = &self.table.bytes[deferred_start..deferred_start + deferred_len];
+            let tail_len = trailing_lead_len(first_token);
+            let prefix_len = deferred_len - tail_len;
             if prefix_len != 0 {
-                out.push_str(&self.table.incomplete_text[dstart..dstart + prefix_len]);
+                out.push_str(
+                    &self.table.incomplete_text[deferred_start..deferred_start + prefix_len],
+                );
             }
-            self.pending.checked = 0;
-            self.deferred_len = 0;
-            self.fast_limit = active_limit(self.skip_special_tokens);
+            self.clear_deferred();
             return Ok(prefix_len != 0);
         }
         // Keep complete text and invalid bytes, but not the start of a
@@ -1744,6 +1824,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
 
     fn reset(&mut self) {
         self.deferred_len = 0;
+        self.deferred_extra_len = 0;
         self.pending.clear();
         self.pending.clear_empty_seed_fed();
         self.fast_limit = active_limit(self.skip_special_tokens);
@@ -1808,6 +1889,31 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::traits::Decoder;
+
+    impl ByteLevelIncremental {
+        /// Bytes withheld because their lossy decode still ends in U+FFFD.
+        fn pending(&self) -> Vec<u8> {
+            if self.deferred_len != 0 {
+                let start = self.pending.checked;
+                let base = &self.table.bytes[start..start + usize::from(self.deferred_len)];
+                let extra_len = usize::from(self.deferred_extra_len);
+                let mut combined = Vec::with_capacity(base.len() + extra_len);
+                combined.extend_from_slice(base);
+                combined.extend_from_slice(&self.deferred_extra[..extra_len]);
+                return combined;
+            }
+            self.pending.bytes.clone()
+        }
+
+        /// Validated prefix length in `pending`; `0` while Token 1 is deferred.
+        fn checked_bytes(&self) -> usize {
+            if self.deferred_len != 0 {
+                0
+            } else {
+                self.pending.checked
+            }
+        }
+    }
 
     pub(crate) const SPECIAL: &str = "<|im_end|>";
     const ADDED: &str = "<tool>";
@@ -3671,12 +3777,12 @@ pub(crate) mod tests {
                 );
                 assert_eq!(
                     (
-                        seeded.pending.checked,
+                        seeded.checked_bytes(),
                         seeded.pending.ends_replaced,
                         seeded.fast_limit
                     ),
                     (
-                        stepped.pending.checked,
+                        stepped.checked_bytes(),
                         stepped.pending.ends_replaced,
                         stepped.fast_limit
                     ),
@@ -3928,8 +4034,8 @@ pub(crate) mod tests {
         let want_31 = format!("{}\u{00E9}", "a".repeat(REREAD_PREFIX - 1));
         for &(ids, want, settled_len) in &[
             (&[1u32, 2][..], "\u{00E9}", 0u64),
-            (&[3u32, 4, 5][..], "\u{4E2D}", 3),
-            (&[6u32, 7, 8][..], "\u{1F600}", 4),
+            (&[3u32, 4, 5][..], "\u{4E2D}", 0),
+            (&[6u32, 7, 8][..], "\u{1F600}", 0),
             (&[9u32, 2][..], " \u{00E9}", 0),
             (&[14u32, 2][..], want_31.as_str(), 0),
         ] {
@@ -4604,6 +4710,9 @@ pub(crate) mod tests {
         let ba9_fffd = add(&[0xA9, 0xEF, 0xBF, 0xBD], false);
         let bbd_a = add(&[0xBD, b'a'], false);
         let bff = add(&[0xFF], false);
+        let b90 = add(&[0x90], false);
+        let ba0 = add(&[0xA0], false);
+        let b9f_98 = add(&[0x9F, 0x98], false);
         // Reserve one absent hole id
         let absent_id = next;
         b.push_absent();
@@ -4653,22 +4762,68 @@ pub(crate) mod tests {
             assert_eq!(owned.step(seq[1]).expect("o2"), want);
         }
 
-        // 2. Three- and four-way splits settle identically.
+        // 2. Three- and four-way splits stay deferred without heap or from_utf8,
+        //    and back-to-back multi-token runs reset `deferred_extra_len` between runs.
         for &(seq, want) in &[
             (&[e4, bb8, bad][..], "\u{4E2D}"),
             (&[f0, b9f, b98, b80][..], "\u{1F600}"),
             (&[f0_9f, b98, b80][..], "\u{1F600}"),
             (&[f0, b9f, b98_80][..], "\u{1F600}"),
+            (&[f0, b9f_98, b80][..], "\u{1F600}"),
+            (&[e0, ba0, b80][..], "\u{0800}"),
+            (&[ed, b9f, bbf][..], "\u{D7FF}"),
+            (&[f0, b90, b80, b80][..], "\u{10000}"),
+            (&[f4, b8f, bbf, bbf][..], "\u{10FFFF}"),
         ] {
             let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
             let mut out = String::new();
-            for &id in &seq[..seq.len() - 1] {
-                assert!(!dec.step_into(id, &mut out).expect("hold"));
+            let before = validated_bytes();
+            for _ in 0..2 {
+                out.clear();
+                for &id in &seq[..seq.len() - 1] {
+                    assert!(!dec.step_into(id, &mut out).expect("hold"));
+                    assert!(dec.pending.bytes.is_empty(), "seq={seq:?}");
+                }
+                assert!(dec
+                    .step_into(*seq.last().expect("last"), &mut out)
+                    .expect("done"));
+                assert_eq!(out, want, "seq={seq:?}");
+                assert_eq!(dec.deferred_len, 0);
+                assert_eq!(dec.deferred_extra_len, 0);
             }
-            assert!(dec
-                .step_into(*seq.last().expect("last"), &mut out)
-                .expect("done"));
-            assert_eq!(out, want);
+            assert_eq!(validated_bytes() - before, 0, "seq={seq:?}");
+        }
+        // Invalid second bytes on multi-token leads must materialize (not stay deferred)
+        // so `finish_into` emits two replacement characters for every lead class.
+        for &(lead_id, bad_second) in &[(e0, b80), (ed, ba0), (f0, b80), (f4, b90)] {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            assert!(!dec.step_into(lead_id, &mut out).expect("lead"));
+            assert!(!dec.step_into(bad_second, &mut out).expect("bad second"));
+            assert_eq!(dec.deferred_len, 0);
+            assert_eq!(dec.deferred_extra_len, 0);
+            assert!(dec.finish_into(&mut out).expect("fin invalid pair"));
+            assert_eq!(out, "\u{FFFD}\u{FFFD}");
+        }
+        // Valid intermediate multi-token prefix clears cleanly on `finish_into` and `reset`.
+        {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            assert!(!dec.step_into(e4, &mut out).expect("e4"));
+            assert!(!dec.step_into(bb8, &mut out).expect("b8"));
+            assert_eq!(dec.deferred_extra_len, 1);
+            assert!(!dec.finish_into(&mut out).expect("fin cut"));
+            assert!(out.is_empty());
+            assert_eq!(dec.deferred_len, 0);
+            assert_eq!(dec.deferred_extra_len, 0);
+
+            assert!(!dec.step_into(e4, &mut out).expect("e4 again"));
+            assert!(!dec.step_into(bb8, &mut out).expect("b8 again"));
+            dec.reset();
+            assert_eq!(dec.deferred_len, 0);
+            assert_eq!(dec.deferred_extra_len, 0);
+            assert!(dec.step_into(plain_a, &mut out).expect("plain"));
+            assert_eq!(out, "a");
         }
 
         // 3. Invalid scalars (surrogate, overlong, >U+10FFFF) and literal U+FFFD match main.
