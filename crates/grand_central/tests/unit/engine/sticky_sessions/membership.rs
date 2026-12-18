@@ -51,10 +51,8 @@ fn a_forgotten_workers_walk_keeps_a_key_read_and_not_yet_claimed() {
     assert_eq!(table.pins(s(2)), None);
 }
 
-/// A claim follows its worker to its new id and keeps the id its lease
-/// names. The claiming decision's own dispatch, which names the old
-/// id, confirms the renamed claim. Its commit elsewhere withdraws it,
-/// and the worker that served the key is pinned alone.
+/// A claim follows its worker to its new id and keeps the id its lease names. The claiming
+/// decision's own dispatch confirms it; its commit elsewhere withdraws it, pinning only the server.
 #[test]
 fn a_claim_renamed_with_its_worker_is_confirmed_or_withdrawn_by_its_lease() {
     let table = SessionTable::new(ORIGINAL.sweep_micros);
@@ -75,9 +73,8 @@ fn a_claim_renamed_with_its_worker_is_confirmed_or_withdrawn_by_its_lease() {
     assert_eq!(table.pins(s(8)), Some([WorkerId(2), WorkerId(0)]));
 }
 
-/// A dispatch that lands behind its worker's rename names the id the
-/// worker had. The pins move under the id that stands, through a
-/// second rename too, and no pin names an id no row holds.
+/// A dispatch landing behind its worker's rename names the id the worker had. The pins move under
+/// the id that stands, through a second rename too, and no pin names an id no row holds.
 #[test]
 fn a_dispatch_on_the_id_a_worker_had_moves_the_pins_under_the_current_id() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -102,13 +99,8 @@ fn a_dispatch_on_the_id_a_worker_had_moves_the_pins_under_the_current_id() {
     assert_eq!(table.renamed(), 2, "the two ids it left behind");
 }
 
-/// A decision reads its rows ahead of its move, and a worker may be
-/// registered again between the two. The move fronts the id that
-/// stands where the rename is over and where its walk has not reached
-/// the key. A pin the walk has yet to rename leads under the id it
-/// had, and the walk renames it there, as it renames a move made
-/// ahead of the whole rename. The dispatch on the id the worker had
-/// finds the pins in place, and no pin names an id no row holds.
+/// A respill's move on an id a worker had fronts the id that stands where the rename is over or its
+/// walk has not reached the key; a pin the walk has yet to rename leads under its old id.
 #[test]
 fn a_respills_move_on_the_id_a_worker_had_fronts_the_current_id() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -128,8 +120,7 @@ fn a_respills_move_on_the_id_a_worker_had_fronts_the_current_id() {
     table.remember(WorkerId(3), WorkerId(13));
     table.respilled(s(2), WorkerId(3), 0);
     assert_eq!(table.pins(s(2)), Some([WorkerId(13), WorkerId(2)]));
-    // The same half where the worker is the key's failover: its pin
-    // leads as it stands, and the walk renames it.
+    // The same half where the worker is the key's failover: its pin leads as it stands.
     table.remember(WorkerId(4), WorkerId(14));
     table.respilled(s(3), WorkerId(4), 0);
     assert_eq!(table.pins(s(3)), Some([WorkerId(4), WorkerId(2)]));
@@ -146,19 +137,13 @@ fn a_respills_move_on_the_id_a_worker_had_fronts_the_current_id() {
     }
 }
 
-/// A decision reads its rows ahead of its claim, and its worker may be
-/// registered again between the two. The pin and the claim of record
-/// take the id that stands, behind the whole rename and behind its
-/// first half, and the answer keeps the id the decision read. The
-/// lease names that id: the claim's own dispatch on it confirms the
-/// claim, a later commit elsewhere withdraws no confirmed pin, and the
-/// claiming decision's commit elsewhere withdraws its claim.
+/// A claim on an id a worker had pins the id that stands, after the whole rename or its first half,
+/// and answers the id read; its decision's commit elsewhere withdraws it.
 #[test]
 fn a_claim_on_the_id_a_worker_had_pins_the_current_id() {
     for rule in [RULE, ORIGINAL] {
         let table = SessionTable::new(rule.sweep_micros);
-        // Worker 1 is registered again whole, worker 3 by the rename's
-        // first half: remembered, the shards not yet walked.
+        // Worker 1 is registered again whole, worker 3 by the rename's first half.
         table.rename_worker(WorkerId(1), WorkerId(11));
         table.remember(WorkerId(3), WorkerId(13));
         let claims = [(1, 1, 11), (2, 1, 11), (3, 3, 13), (4, 3, 13)];
@@ -200,12 +185,8 @@ fn a_claim_on_the_id_a_worker_had_pins_the_current_id() {
     }
 }
 
-/// A key pinned on a worker is claimed by a decision that read the
-/// worker's row under the id it had: the key's pin, which names the id
-/// that stands, read as not routable there, and the decision's pick is
-/// the same worker. The table writes nothing and answers the
-/// decision's own pick. A pin the key was served on is marked no
-/// claim, so the request's commit on an alternate withdraws nothing.
+/// A claim whose pick is a worker already pinned under the id that stands (the decision read its
+/// row under the old id) writes nothing and answers the pick; that pin is no claim.
 #[test]
 fn a_claim_on_a_worker_pinned_under_the_current_id_writes_nothing() {
     for rule in [RULE, ORIGINAL] {
@@ -231,13 +212,8 @@ fn a_claim_on_a_worker_pinned_under_the_current_id_writes_nothing() {
     }
 }
 
-/// A pair's decision moves its claim to the prefill its pair formed
-/// on, which it read ahead of that write: a prefill registered again
-/// between the two is claimed under the id that stands, behind the
-/// whole rename and behind its first half, and the answer keeps the
-/// id the decision read. Its dispatch on that id confirms the claim,
-/// and its commit elsewhere withdraws it. A prefill that is a pin of
-/// the key under the id that stands is no claim.
+/// A pair's moved claim to the prefill its pair formed on pins the id that stands and answers the
+/// id read; a prefill already pinned there is no claim.
 #[test]
 fn a_moved_claim_on_the_id_a_worker_had_pins_the_current_id() {
     for rule in [RULE, ORIGINAL] {
@@ -297,12 +273,8 @@ fn a_moved_claim_on_the_id_a_worker_had_pins_the_current_id() {
     }
 }
 
-/// The race the table leaves as it stands: the key's own pin is
-/// renamed between a decision's read of the key and its claim. The
-/// pins are not the ones the decision read, and the renamed id answers
-/// as their newcomer. No row of that decision holds it, so the request
-/// keeps its own pick, and its commit moves the pins by the key's
-/// recovery beside the renamed pin.
+/// The race the table leaves as it stands: the key's own pin is renamed between a decision's read
+/// and its claim; the renamed pin answers as newcomer and nothing is claimed.
 #[test]
 fn a_claim_behind_the_rename_of_the_keys_own_pin_answers_the_renamed_pin() {
     for rule in [RULE, ORIGINAL] {
@@ -326,17 +298,8 @@ fn a_claim_behind_the_rename_of_the_keys_own_pin_answers_the_renamed_pin() {
     }
 }
 
-/// A rename says the id that stands ahead of its walk of the shards,
-/// so a pin the walk has yet to reach holds an id its worker had. A
-/// claim of that worker takes the walk's step for the key first: the
-/// pin is read by the id that stands, the claim finds the worker
-/// pinned and answers the decision's own pick, and no pin is written
-/// beside it. In both orders: a worker registered twice and claimed
-/// under its first id while the second rename is half walked, and a
-/// worker registered once and claimed under its new id while that
-/// rename is half walked. Written beside the pin, the claim would be
-/// made one with it by the walk, and the claiming decision's commit
-/// on an alternate would withdraw a pin the key was served on.
+/// A claim takes the walk's step for the key first, as a rename says the id that stands ahead of
+/// its walk: it finds the worker pinned, answers the pick and writes no claim.
 #[test]
 fn a_claim_beside_a_pin_the_renames_walk_has_yet_to_reach_takes_the_walks_step() {
     for rule in [RULE, ORIGINAL] {
@@ -348,8 +311,7 @@ fn a_claim_beside_a_pin_the_renames_walk_has_yet_to_reach_takes_the_walks_step()
             table.dispatched(s(key), SessionVerdict::Pinned, WorkerId(worker), 0);
         }
         table.rename_worker(WorkerId(1), WorkerId(11));
-        // Each worker's next rename by its first half: remembered,
-        // the shards not yet walked.
+        // Each worker's next rename by its first half.
         table.remember(WorkerId(11), WorkerId(21));
         table.remember(WorkerId(3), WorkerId(13));
         // Key 1's decision read the worker's first id, key 2's the
@@ -381,10 +343,8 @@ fn a_claim_beside_a_pin_the_renames_walk_has_yet_to_reach_takes_the_walks_step()
     }
 }
 
-/// A pair's moved claim beside such a pin takes the walk's step too:
-/// the prefill its pair formed on is the key's pin, under an id the
-/// second rename's walk has yet to reach, and the decision read the
-/// first. The pin takes the id that stands, and nothing is claimed.
+/// A pair's moved claim takes the walk's step too: the prefill is the key's pin under an id the
+/// walk has yet to reach; the pin takes the id that stands, nothing is claimed.
 #[test]
 fn a_moved_claim_beside_a_pin_the_renames_walk_has_yet_to_reach_takes_the_walks_step() {
     for rule in [RULE, ORIGINAL] {
@@ -412,10 +372,8 @@ fn a_moved_claim_beside_a_pin_the_renames_walk_has_yet_to_reach_takes_the_walks_
     }
 }
 
-/// A refusal on a key with a slot free takes no rename's step. It names
-/// no worker, and the empty id reads as the pin of a free slot, so the
-/// table asks no rename for it. The key's pin stands as written until
-/// the rename's walk reaches it.
+/// A refusal on a key with a slot free takes no rename's step: it names no worker (the empty id
+/// reads as a free slot's pin), so the pin stands as written until the walk reaches it.
 #[test]
 fn a_refusal_on_a_key_with_a_slot_free_takes_no_renames_step() {
     let (id, pinned) = (WorkerId, SessionVerdict::Pinned);
@@ -436,10 +394,8 @@ fn a_refusal_on_a_key_with_a_slot_free_takes_no_renames_step() {
     assert_eq!(table.pins(s(1)), Some([id(11), id(0)]));
 }
 
-/// A commit and a respill's move on an id a worker had meet the
-/// worker's own pin where a rename's walk has yet to reach it: the
-/// pin takes the id that stands, the worker is pinned once, and the
-/// key's other pin stays.
+/// A commit and a respill's move on an id a worker had meet the worker's own pin where the walk has
+/// not reached it: the pin takes the id that stands, the worker is pinned once.
 #[test]
 fn a_commit_and_a_move_beside_a_pin_the_walk_has_yet_to_reach_pin_the_worker_once() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -475,15 +431,8 @@ fn a_commit_and_a_move_beside_a_pin_the_walk_has_yet_to_reach_pin_the_worker_onc
     assert_eq!(table.pins(s(3)), pins);
 }
 
-/// A key that holds one worker under two ids, half walked: its pin
-/// under the id the worker had, and a claim written under the new id
-/// ahead of the table's word of the rename. Inside that rename's walk
-/// a dispatch on an id the worker had is one on the claimed worker,
-/// and a respill fronts another worker. The first write that asks
-/// takes the walk's step for the key: the two pins are one, and the
-/// claim's mark is gone. The claiming decision's commit on the
-/// respill's worker then withdraws nothing, with the dispatch between
-/// the two and without it, as behind the whole walk.
+/// A key holding one worker as a pin under the old id and a claim under the new, half walked: its
+/// first write that asks takes the walk's step (one pin, no mark).
 #[test]
 fn a_key_that_holds_one_worker_twice_is_walked_by_its_first_write_that_asks() {
     for rule in [RULE, ORIGINAL] {
@@ -515,13 +464,8 @@ fn a_key_that_holds_one_worker_twice_is_walked_by_its_first_write_that_asks() {
     }
 }
 
-/// A claim's mark outlives its pin where a respill drops the pin: the
-/// mark then names an id no pin of the key holds. Under `original` a
-/// claim written ahead of the table's word of a rename stands behind
-/// the key's served pin, and a respill ahead of that word drops it.
-/// The rename brings the served pin under the mark's id, and the mark
-/// goes there: that pin is no claim, and the claiming decision's
-/// commit on the respill's worker withdraws nothing.
+/// Under `original`, a respill ahead of the table's word of a rename drops a claim's pin; the
+/// rename then brings the served pin under the mark's id and the mark goes: that pin is no claim.
 #[test]
 fn a_mark_whose_pin_a_respill_dropped_goes_where_a_rename_brings_a_pin_under_it() {
     let table = SessionTable::new(ORIGINAL.sweep_micros);
@@ -539,14 +483,8 @@ fn a_mark_whose_pin_a_respill_dropped_goes_where_a_rename_brings_a_pin_under_it(
     assert_eq!(table.pins(s(1)), Some(moved), "the served pin stands");
 }
 
-/// The limit of a claim written ahead of the table's word of a
-/// rename, held as it stands. Under `latest` the claim leads the
-/// key's served pin, and a respill ahead of that word drops the
-/// served pin as it drops any failover: nothing in the table says the
-/// two ids are one worker yet. The claim stands unconfirmed behind
-/// the rename, and the claiming decision's commit on the respill's
-/// worker withdraws it: the key holds no pin on that worker, where a
-/// respill behind the walk keeps one.
+/// A claim written ahead of the table's word of a rename: under `latest` a respill there drops the
+/// served pin, so the claim is unconfirmed and a commit on the respill's worker withdraws it.
 #[test]
 fn a_respill_ahead_of_the_tables_word_drops_the_served_pin_under_latest() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -562,15 +500,8 @@ fn a_respill_ahead_of_the_tables_word_drops_the_served_pin_under_latest() {
     assert_eq!(table.pins(s(1)), Some([WorkerId(2), WorkerId(0)]));
 }
 
-/// A pair's moved claim reads its claim on the walked entry: the key
-/// holds its served pin under the id a prefill had and the decision's
-/// claim under the new id, written ahead of the table's word of the
-/// rename, and the pair forms on another prefill, or on none, inside
-/// the rename's walk. The key takes the walk's step ahead of the
-/// move's own lines: the two pins are one and the mark is gone, so
-/// the claim is a pin the key was served on, nothing moves and
-/// nothing is claimed, as behind the whole walk. The pair's dispatch
-/// moves the pins as a pin's alternate does.
+/// A pair's moved claim is read on the walked entry: a key holding a pin under the old id and a
+/// claim under the new takes the walk's step first, so nothing moves and nothing is claimed.
 #[test]
 fn a_moved_claim_of_a_key_that_holds_one_worker_twice_is_read_on_the_walked_entry() {
     for rule in [RULE, ORIGINAL] {
@@ -600,15 +531,8 @@ fn a_moved_claim_of_a_key_that_holds_one_worker_twice_is_read_on_the_walked_entr
     }
 }
 
-/// A dispatch on a claim's own lease asks by the claim of record.
-/// Under `original` a respill ahead of the table's word of a rename
-/// drops the claim's pin, and the key keeps its served pin under the
-/// id the worker had. Inside the rename's walk the claiming
-/// decision's dispatch takes the walk's step for the key: the served
-/// pin is the claimed worker's, the dispatch is the failover taken,
-/// and the respill's worker stays, as behind the whole walk. Asked by
-/// nothing, the dispatch would write the worker again and drop that
-/// pin.
+/// A dispatch on a claim's own lease asks by the claim of record: under `original`, inside the
+/// walk, it takes the walk's step, so the served pin is the claimed worker's.
 #[test]
 fn a_dispatch_on_a_claims_lease_meets_the_keys_pin_of_its_worker_inside_the_walk() {
     let table = SessionTable::new(ORIGINAL.sweep_micros);
@@ -630,13 +554,8 @@ fn a_dispatch_on_a_claims_lease_meets_the_keys_pin_of_its_worker_inside_the_walk
     assert_eq!(table.pins(s(1)), Some(taken));
 }
 
-/// A claim reads the key's pins once more behind a rename's step. The
-/// decision read the pin under the id its worker had, the rename's
-/// walk has yet to reach the key, and the decision's pick is another
-/// worker. The claim's step renames the pin, so the pins are not the
-/// ones the decision read: the renamed pin answers as their newcomer,
-/// and nothing is claimed, as where the whole walk came between the
-/// read and the claim.
+/// A claim reads the key's pins once more behind a rename's step: if the step renames the pin the
+/// decision read, the renamed pin answers as newcomer and nothing is claimed.
 #[test]
 fn a_claim_whose_step_renames_a_pin_answers_the_renamed_pin() {
     for rule in [RULE, ORIGINAL] {
@@ -655,10 +574,8 @@ fn a_claim_whose_step_renames_a_pin_answers_the_renamed_pin() {
     }
 }
 
-/// Where the claim's step makes two pins of one worker one, the pins
-/// are not the ones the decision read and hold no newcomer: the
-/// answer is the decision's own pick, and nothing is claimed, as
-/// where the whole walk came between the read and the claim.
+/// Where the claim's step makes two pins of one worker one, the pins hold no newcomer: the answer
+/// is the decision's own pick and nothing is claimed.
 #[test]
 fn a_claim_whose_step_makes_two_pins_one_answers_its_own_pick() {
     for rule in [RULE, ORIGINAL] {
@@ -680,16 +597,8 @@ fn a_claim_whose_step_makes_two_pins_one_answers_its_own_pick() {
     }
 }
 
-/// Pins that moved under a decision are read behind a pending
-/// rename's step. A host replaces a worker's row before it tells the
-/// table. A decision reads the key's pin on the new rows, finds it
-/// not routable and picks worker 2. A request decided on the earlier
-/// rows commits on the replaced worker, under the id it had. The
-/// rename is then said, and its walk has yet to reach the key. The
-/// decision's claim names the newcomer by the id that stands, the
-/// one its rows hold, and nothing is claimed. So too for key 2,
-/// where another request committed on the decision's own pick as
-/// well: a pin as written, which a write asks nothing for.
+/// Pins that moved under a decision, behind a pending rename's step: the claim names the newcomer
+/// by the id that stands and claims nothing, also where another request committed on its pick.
 #[test]
 fn a_claim_on_pins_that_moved_names_the_newcomer_by_the_current_id() {
     for rule in [RULE, ORIGINAL] {
@@ -735,17 +644,8 @@ fn a_claim_on_pins_that_moved_names_the_newcomer_by_the_current_id() {
     }
 }
 
-/// Pins the step makes the ones the decision read again stand as
-/// read. One worker is registered three times around one decision:
-/// it was 3 where the decision read its rows and 1 where the
-/// decision read the key's pins, a rename to 11 walked the key, and
-/// a rename back to 1 is said and has yet to walk it. The pins as
-/// written are not the ones the decision read, and the step makes
-/// them so. The decision's pick is that worker under its first id, a
-/// pin of the key already: the table writes nothing and answers the
-/// decision's own pick, as where the pins stood as written. A claim
-/// there would mark a pin the key was served on, and the decision's
-/// commit on an alternate would withdraw it.
+/// Pins the step makes the ones read again stand as read: a pick that is the worker's first id,
+/// already a pin, writes nothing and answers the pick.
 #[test]
 fn a_claim_on_pins_the_step_makes_the_ones_read_again_meets_its_workers_pin() {
     for rule in [RULE, ORIGINAL] {
@@ -775,15 +675,8 @@ fn a_claim_on_pins_the_step_makes_the_ones_read_again_meets_its_workers_pin() {
     }
 }
 
-/// Pins the step makes the ones the decision read again stand as
-/// read for a pick that is in neither pin too: the claim is taken, as
-/// where the pins stood as written. One worker is registered twice
-/// around one decision: it was 1 where the decision read the key's
-/// pins, a rename to 11 walked the key, and a rename back to 1 is
-/// said and has yet to walk it. The step makes the pins the ones
-/// read, and the decision's pick, another worker, is claimed by the
-/// key's recovery. The claim is marked: the claiming decision's
-/// commit elsewhere withdraws it, and the key's pin stays.
+/// Pins the step makes the ones read again, for a pick in neither pin: the claim is taken by the
+/// key's recovery and marked, so the claiming decision's commit elsewhere withdraws it.
 #[test]
 fn a_claim_on_pins_the_step_makes_the_ones_read_again_is_taken_for_a_new_worker() {
     for rule in [RULE, ORIGINAL] {
@@ -812,17 +705,10 @@ fn a_claim_on_pins_the_step_makes_the_ones_read_again_is_taken_for_a_new_worker(
     }
 }
 
-/// A pin the decision read under an id its worker had is no claim
-/// either, ahead of the rename's walk. The key was served on worker 1,
-/// the decision read that pin and its rows, and a rename of 1 to 11
-/// is said with its walk pending. The decision's pick is 1, a pin as
-/// written: the table takes no step, writes nothing and answers the
-/// decision's own pick. The walk then renames the pin, and a commit
-/// elsewhere that names a claim leaves the worker's pin under the id
-/// that stands. A marked pin would follow the rename and go with that
-/// commit. The gateway's sticky map names a key's workers by address
-/// (`model_gateway/src/policies/manual.rs:120`, read by `:471-473`),
-/// so a worker registered again is the key's candidate still.
+/// A pin read under an id its worker had is no claim ahead of the walk: nothing is written, the
+/// pick is answered, and a marked pin would go with a commit elsewhere. The gateway names a key's
+/// workers by address (`model_gateway/src/policies/manual.rs:120`, read by `:471-473`), so a worker
+/// registered again is the key's candidate still.
 #[test]
 fn a_claim_of_a_pin_read_under_an_id_its_worker_had_is_no_claim() {
     for rule in [RULE, ORIGINAL] {
@@ -847,18 +733,8 @@ fn a_claim_of_a_pin_read_under_an_id_its_worker_had_is_no_claim() {
     }
 }
 
-/// A pin the decision read is no claim on pins a rename's step makes
-/// the ones read again either. One worker is registered twice around
-/// one decision: it was 1 where the decision read the key's pins, a
-/// rename to 11 walked the key, and a rename back to 1 is said and
-/// has yet to walk it. The decision's pick is that worker, a pin it
-/// read. The step makes the pins the ones read, and the table writes
-/// nothing more and answers the decision's own pick. A commit
-/// elsewhere that names a claim then keeps the worker's pin. A marked
-/// pin would go with that commit. The gateway's sticky map names a
-/// key's workers by address
-/// (`model_gateway/src/policies/manual.rs:120`, read by `:471-473`),
-/// so a worker registered again twice is the key's candidate still.
+/// As above, on pins a rename's step makes the ones read again: nothing more is written and a
+/// commit elsewhere that names a claim keeps the worker's pin.
 #[test]
 fn a_claim_of_a_pin_its_decision_read_is_no_claim_behind_a_renames_step() {
     for rule in [RULE, ORIGINAL] {
@@ -883,16 +759,8 @@ fn a_claim_of_a_pin_its_decision_read_is_no_claim_behind_a_renames_step() {
     }
 }
 
-/// A claim written ahead of the table's word of a rename finds no
-/// rename to ask: a host replaces a worker's row before it tells the
-/// table, and a decision between the two reads a pin no pool holds
-/// and is placed by the rule. The key then holds the worker twice, as
-/// a claim and as a pin, in both orders: a claim on the new row beside
-/// the pin under the id the worker had, and a commit on the new row
-/// beside a claim under that id. The rename's walk makes the two pins
-/// one and the claim's mark goes there: the key holds the worker as a
-/// pin, and the claiming decision's commit on an alternate withdraws
-/// nothing.
+/// A claim written ahead of the table's word of a rename finds no rename to ask. In either order of
+/// claim and pin on the worker, the walk makes them one pin and the mark goes.
 #[test]
 fn a_claim_made_one_with_the_keys_pin_by_a_rename_is_confirmed() {
     for rule in [RULE, ORIGINAL] {
@@ -926,9 +794,8 @@ fn a_claim_made_one_with_the_keys_pin_by_a_rename_is_confirmed() {
     }
 }
 
-/// A claim's commit elsewhere withdraws it inside a rename's walk too:
-/// the renames already say the new id, the entry still holds the old
-/// one, and the claim is matched by the id its lease names.
+/// A claim's commit elsewhere withdraws it inside a rename's walk too: the renames say the new id,
+/// the entry holds the old one, and the claim is matched by the id its lease names.
 #[test]
 fn a_claims_commit_elsewhere_inside_the_renames_walk_withdraws_it() {
     let table = SessionTable::new(ORIGINAL.sweep_micros);
@@ -941,9 +808,8 @@ fn a_claims_commit_elsewhere_inside_the_renames_walk_withdraws_it() {
     assert_eq!(table.pins(s(9)), Some([WorkerId(2), WorkerId(0)]));
 }
 
-/// A claim outlives the renames the table forgets: the id its lease
-/// names is on its entry, so its commit elsewhere withdraws it behind
-/// a list that started over.
+/// A claim outlives the renames the table forgets: its lease's id is on its entry, so its commit
+/// elsewhere withdraws it behind a list that started over.
 #[test]
 fn a_claim_renamed_ahead_of_the_bound_is_withdrawn_by_its_commit() {
     let table = SessionTable::new(ORIGINAL.sweep_micros);
@@ -960,11 +826,8 @@ fn a_claim_renamed_ahead_of_the_bound_is_withdrawn_by_its_commit() {
     assert_eq!(table.pins(s(9)), Some([WorkerId(2), WorkerId(0)]));
 }
 
-/// Its own dispatch confirms such a claim behind a list that started
-/// over too. The dispatch names the id the claim's lease names, and no
-/// rename the table remembers says which id stands for it. The claim of
-/// record does: the key keeps its worker's pin under the id that stands,
-/// a pin the key was served on.
+/// Its own dispatch confirms such a claim behind a list that started over too: the claim of record
+/// says which id stands, so the key keeps its worker's pin, which it was served on, under it.
 #[test]
 fn a_claim_renamed_ahead_of_the_bound_is_confirmed_by_its_dispatch() {
     let table = SessionTable::new(ORIGINAL.sweep_micros);
@@ -1004,9 +867,8 @@ fn the_renames_the_table_remembers_are_bounded() {
     assert_eq!(table.pins(s(1)), Some([WorkerId(bound + 2), WorkerId(0)]));
 }
 
-/// A worker that left keeps its pins. Its key is served elsewhere
-/// meanwhile, and the worker registered again under a new id leads the
-/// key again under `original`.
+/// A worker that left keeps its pins. Its key is served elsewhere meanwhile; registered again under
+/// a new id, the worker leads the key again under `original`.
 #[test]
 fn a_worker_that_left_keeps_its_pins_and_takes_them_back_under_its_new_id() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -1038,9 +900,8 @@ fn under_latest_recovery_a_worker_registered_again_is_the_failover() {
     assert_eq!(table.pins(s(1)), Some([WorkerId(2), WorkerId(11)]));
 }
 
-/// A worker that stays away is forgotten once the absence's time
-/// passes on the decision clock, counted from the first decision
-/// behind the leave. A table no rule sweeps counts it too.
+/// A worker that stays away is forgotten once the absence's time passes on the decision clock,
+/// counted from the first decision behind the leave. A table no rule sweeps counts it too.
 #[test]
 fn a_worker_that_stays_away_is_forgotten_at_the_absences_end() {
     for sweep in [RULE.sweep_micros, 0] {
@@ -1089,9 +950,8 @@ fn a_worker_registered_again_in_time_is_not_forgotten_at_the_absences_end() {
     assert_eq!(table.pins(s(1)), Some([WorkerId(11), WorkerId(0)]));
 }
 
-/// A join under the id that left ends its absence, by its own word or
-/// by a snapshot that lists it: no end of the absence takes the pins of
-/// the worker that is back.
+/// A join under the id that left ends its absence, by its own word or by a snapshot that lists it:
+/// no end of the absence takes the pins of the worker that is back.
 #[test]
 fn a_join_under_the_id_that_left_ends_its_absence() {
     let rule = SessionRule {
@@ -1120,8 +980,7 @@ fn a_join_under_the_id_that_left_ends_its_absence() {
     assert_eq!(table.pins(s(1)), None, "the worker that stayed away");
 }
 
-/// A leave asks for a sweep, and that sweep walks no idle key ahead of
-/// the pass over them: the pass keeps its own instant. The key past its
+/// A leave asks for a sweep that walks no idle key ahead of the pass over them: the key past its
 /// end stays until the pass is due, as with no leave.
 #[test]
 fn a_leave_walks_no_idle_key_before_their_pass_is_due() {
@@ -1137,8 +996,7 @@ fn a_leave_walks_no_idle_key_before_their_pass_is_due() {
         table.dispatched(s(key), SessionVerdict::Pinned, WorkerId(worker), 0);
     }
     table.left(WorkerId(9));
-    // Key 1 is past its end, the sweep at 1,000, and the leave's sweep
-    // runs.
+    // Key 1 is past its end, the sweep at 1,000, and the leave's sweep runs.
     table.lookup(s(2), 1_005, &rule);
     assert_eq!(table.absent(), 1, "the leave is stamped");
     assert!(table.pins(s(1)).is_some(), "no pass before 1,010");
