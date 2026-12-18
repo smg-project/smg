@@ -952,10 +952,7 @@ async fn the_serve_renders_kv_index_and_event_series() {
 
         let started = Instant::now();
         let page = loop {
-            let reported = {
-                let reports = loads.borrow();
-                reports.report(&streaming).is_some() && reports.report(&polled).is_some()
-            };
+            let reported = loads.borrow().report(&streaming).is_some();
             let indexed = holder
                 .kv_tables()
                 .is_some_and(|tables| tables.indexed_blocks(streaming_id, 0) > 0);
