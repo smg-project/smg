@@ -19,7 +19,8 @@
 //!   holds a copy until it runs its program, so the lock may outlast a drop by that moment, and
 //!   a start that follows a drop in one process waits like any other.
 //! - The store holds the directory itself, its path resolved once at the open: every read,
-//!   write and removal goes through it, wherever the path leads later.
+//!   write and removal goes through it, wherever the path leads later, and a write is refused
+//!   where the path leads to another directory as it begins.
 //! - A start reads the directory: the highest number whose document runs is the generation to
 //!   run. Any other name is left alone, the lock file's among them.
 //! - The [`RETAINED`] highest numbers are kept; an apply removes the files under them.
@@ -47,10 +48,10 @@
 //! same way, told the same.
 //! - A name that stays may run at a start, or refuse it beside the other form's name.
 //! - A name gone where the directory did not sync may come back after a crash.
-//! - A name that stays is no generation of this store's from then on: no read lists it, and the
-//!   next write tries its removal first. A process that starts while the name stands cannot tell
-//!   it from a generation that ran: it reads it as one on file, and runs it where it is the
-//!   newest that runs.
+//! - A generation the store's entry refused whose name stays is no generation of this store's
+//!   from then on: no read lists it, and the next write tries its removal first. A process that
+//!   starts while the name stands cannot tell it from a generation that ran: it reads it as one
+//!   on file, and runs it where it is the newest that runs.
 //!
 //! [`DocumentManager`]: super::DocumentManager
 
