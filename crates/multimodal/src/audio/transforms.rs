@@ -309,6 +309,22 @@ pub(super) fn resampled_len(
         .map_err(|_| TransformError::ShapeError("resampled audio length exceeds usize".to_string()))
 }
 
+/// [`ensure_resampled_within_cap`] against an explicit byte cap.
+pub(super) fn ensure_resampled_within(
+    samples: usize,
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+    max_bytes: usize,
+) -> Result<usize, TransformError> {
+    let resampled = resampled_len(samples, src_sample_rate, dst_sample_rate)?;
+    super::decode::ensure_audio_byte_limit(
+        "resampled",
+        resampled.saturating_mul(size_of::<f32>()),
+        max_bytes,
+    )?;
+    Ok(resampled)
+}
+
 /// The length of a resample, refused where its output would hold more bytes
 /// than the decoded clip may (`SMG_AUDIO_MAX_DECODED_BYTES`), ahead of its
 /// kernel and its allocation: the resampled clip is held to the cap of the
@@ -318,13 +334,12 @@ pub(super) fn ensure_resampled_within_cap(
     src_sample_rate: usize,
     dst_sample_rate: usize,
 ) -> Result<usize, TransformError> {
-    let resampled = resampled_len(samples, src_sample_rate, dst_sample_rate)?;
-    super::decode::ensure_audio_byte_limit(
-        "resampled",
-        resampled.saturating_mul(size_of::<f32>()),
+    ensure_resampled_within(
+        samples,
+        src_sample_rate,
+        dst_sample_rate,
         super::decode::audio_max_decoded_bytes(),
-    )?;
-    Ok(resampled)
+    )
 }
 
 /// Match torchaudio's default `functional.resample`: band-limited sinc
