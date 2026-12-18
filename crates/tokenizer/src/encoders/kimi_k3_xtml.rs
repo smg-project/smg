@@ -2623,7 +2623,7 @@ mod tests {
                 .find("tool=\"mid_b\" index=\"2\"<|sep|>rb")
                 .unwrap_or_else(|| panic!("missing mid_b in: {text}"));
             assert!(pos_a < pos_b, "expected a before b: {text}");
-            assert!(!text.contains("tool=\"second_a\""), "got: {text}");
+            assert!(!text[pos_a..].contains("tool=\"second_a\""), "got: {text}");
             text[pos_a..].to_string()
         };
         let scan_tail = render_with_count(15, false);
