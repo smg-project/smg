@@ -59,6 +59,7 @@ from smg_grpc_servicer.vllm import (
     METRICS_PORT_ENV,
     SERVICER_IMPL_ENV,
     attach_vllm_logging,
+    settle_logging,
 )
 from smg_grpc_servicer.vllm.launcher_switch import (
     LAUNCHER_MODULES,
@@ -213,11 +214,14 @@ def check_servicer_impl(parser: argparse.ArgumentParser, parsed: Any) -> str | N
     return impl
 
 
-def _log_flush_fallback_once(reason: str) -> None:
+def _log_flush_fallback_once(reason: str, *, runtime: bool = False) -> None:
     if reason in _flush_fallback_logged:
         return
     _flush_fallback_logged.add(reason)
-    attach_vllm_logging()
+    if runtime:
+        settle_logging()
+    else:
+        attach_vllm_logging()
     logger.info(
         "vLLM KV flush event publishing disabled (%s); leaving reset_prefix_cache unchanged",
         reason,
@@ -271,52 +275,70 @@ def _restore_kv_events(kv_cache_manager: Any, events: list[Any], *, prepend: boo
 
 
 def _publish_pending_kv_events(engine_core: Any, batch_cls: Any) -> None:
-    # Validate every internal before draining so an incompatible vLLM leaves the
-    # queued events untouched for the next scheduler step.
+    # Validate every internal (including rollback queue) before draining so an
+    # incompatible vLLM leaves both queues untouched for the next scheduler step.
     scheduler = getattr(engine_core, "scheduler", None)
     if scheduler is None:
-        _log_flush_fallback_once("EngineCore.scheduler is missing")
+        _log_flush_fallback_once("EngineCore.scheduler is missing", runtime=True)
         return
     kv_cache_manager = getattr(scheduler, "kv_cache_manager", None)
     take_events = getattr(kv_cache_manager, "take_events", None)
     if not callable(take_events) or not _accepts_call(take_events):
-        _log_flush_fallback_once("scheduler.kv_cache_manager.take_events() is unavailable")
+        _log_flush_fallback_once(
+            "scheduler.kv_cache_manager.take_events() is unavailable", runtime=True
+        )
+        return
+    block_pool = getattr(kv_cache_manager, "block_pool", None)
+    if block_pool is not None and not getattr(block_pool, "enable_kv_cache_events", True):
+        return
+    if block_pool is None or not isinstance(getattr(block_pool, "kv_event_queue", None), list):
+        _log_flush_fallback_once(
+            "scheduler.kv_cache_manager.block_pool.kv_event_queue is unavailable",
+            runtime=True,
+        )
         return
     publisher = getattr(scheduler, "kv_event_publisher", None)
     publish = getattr(publisher, "publish", None)
     if not callable(publish) or not _accepts_call(publish, None):
-        _log_flush_fallback_once("scheduler.kv_event_publisher.publish(batch) is unavailable")
+        _log_flush_fallback_once(
+            "scheduler.kv_event_publisher.publish(batch) is unavailable", runtime=True
+        )
         return
     connector = getattr(scheduler, "connector", None)
     take_connector_events = None
     if connector is not None:
         take_connector_events = getattr(connector, "take_events", None)
         if not callable(take_connector_events) or not _accepts_call(take_connector_events):
-            _log_flush_fallback_once("scheduler.connector.take_events() is unavailable")
+            _log_flush_fallback_once(
+                "scheduler.connector.take_events() is unavailable", runtime=True
+            )
             return
 
     connector_events: list[Any] = []
     manager_events: list[Any] = []
     manager_drained = False
     try:
-        # Drain the connector before the block pool so a connector error leaves
-        # the manager queue untouched even without block_pool.kv_event_queue.
+        # Drain the connector first so a connector error leaves block_pool untouched.
         if take_connector_events is not None:
             raw_connector_events: Any = take_connector_events()
             if raw_connector_events:
-                connector_events = list(raw_connector_events)
+                for event in raw_connector_events:
+                    connector_events.append(event)
         raw_events: Any = take_events()
         manager_drained = True
         if raw_events:
-            manager_events = list(raw_events)
+            for event in raw_events:
+                manager_events.append(event)
         events = [*manager_events, *connector_events]
         if not events:
             return
         publish(batch_cls(ts=time.time(), events=events))
     except Exception:
         unsent = [*manager_events, *connector_events]
+        # Connectors have no rollback queue; restored connector events share
+        # block_pool.kv_event_queue and are re-annotated by KVCacheManager.take_events.
         restored = _restore_kv_events(kv_cache_manager, unsent, prepend=manager_drained)
-        attach_vllm_logging()
+        settle_logging()
         if not unsent:
             detail = "before draining"
         elif restored:

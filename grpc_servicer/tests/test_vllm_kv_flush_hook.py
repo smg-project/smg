@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import importlib
 import inspect
 import logging
@@ -298,12 +299,13 @@ def test_reset_prefix_cache_with_events_disabled_or_already_drained_publishes_no
 def test_reset_prefix_cache_drains_connector_events_too(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pending KV-connector events are drained alongside block-pool events."""
+    """Pending KV-connector events are drained alongside block-pool events in
+    vLLM's update_from_output order (block pool first, then connector)."""
     _, engine_core_cls = _install_fake_vllm(monkeypatch)
     assert engine_core_cls is not None
     plugin.register()
 
-    connector = _FakeConnector()
+    connector = _FakeConnector(reset_event=_BlockStored(block_hashes=[999]))
     scheduler = _FakeScheduler(connector=connector)
     engine = engine_core_cls(scheduler)
 
@@ -311,7 +313,7 @@ def test_reset_prefix_cache_drains_connector_events_too(
     assert len(scheduler.kv_event_publisher.published) == 1
     assert scheduler.kv_event_publisher.published[0][1].events == [
         _AllBlocksCleared(),
-        _AllBlocksCleared(),
+        _BlockStored(block_hashes=[999]),
     ]
     assert connector.events == []
 
@@ -365,7 +367,7 @@ def test_deferred_import_wraps_engine_core_without_eager_import(tmp_path: Path) 
     EngineCore eagerly, and still wraps it once vllm.v1.engine.core loads."""
     _write_fake_vllm_tree(tmp_path)
     script = (
-        "import sys\n"
+        "import sys, types\n"
         f"sys.path.insert(0, {str(tmp_path)!r})\n"
         "from smg_grpc_servicer.vllm import plugin\n"
         "plugin.register()\n"
@@ -373,9 +375,13 @@ def test_deferred_import_wraps_engine_core_without_eager_import(tmp_path: Path) 
         "from vllm.v1.engine.core import EngineCore\n"
         "published = []\n"
         "class Mgr:\n"
-        "    def __init__(self): self.q = []\n"
-        "    def reset_prefix_cache(self): self.q.append('CLEAR'); return True\n"
-        "    def take_events(self): ev, self.q = self.q, []; return ev\n"
+        "    def __init__(self):\n"
+        "        self.block_pool = types.SimpleNamespace(enable_kv_cache_events=True, kv_event_queue=[])\n"
+        "    def reset_prefix_cache(self): self.block_pool.kv_event_queue.append('CLEAR'); return True\n"
+        "    def take_events(self):\n"
+        "        ev = self.block_pool.kv_event_queue\n"
+        "        self.block_pool.kv_event_queue = []\n"
+        "        return ev\n"
         "class Pub:\n"
         "    def publish(self, batch): published.append(batch.events)\n"
         "class Sched:\n"
@@ -410,9 +416,13 @@ def test_mid_import_registration_binds_after_engine_core_finishes_loading(tmp_pa
         "assert type(sys.modules['vllm.v1.engine.core']) is types.ModuleType\n"
         "published = []\n"
         "class Mgr:\n"
-        "    def __init__(self): self.q = []\n"
-        "    def reset_prefix_cache(self): self.q.append('CLEAR'); return True\n"
-        "    def take_events(self): ev, self.q = self.q, []; return ev\n"
+        "    def __init__(self):\n"
+        "        self.block_pool = types.SimpleNamespace(enable_kv_cache_events=True, kv_event_queue=[])\n"
+        "    def reset_prefix_cache(self): self.block_pool.kv_event_queue.append('CLEAR'); return True\n"
+        "    def take_events(self):\n"
+        "        ev = self.block_pool.kv_event_queue\n"
+        "        self.block_pool.kv_event_queue = []\n"
+        "        return ev\n"
         "class Pub:\n"
         "    def publish(self, batch): published.append(batch.events)\n"
         "class Sched:\n"
@@ -533,11 +543,149 @@ def test_publisher_failure_restores_unsent_events_in_order_and_preserves_reset_r
     ]
 
 
+def test_missing_rollback_queue_leaves_connector_and_manager_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Without an accessible block_pool.kv_event_queue rollback list, neither connector
+    nor manager is drained, so a manager failure cannot drop connector events."""
+    _, engine_core_cls = _install_fake_vllm(monkeypatch)
+    assert engine_core_cls is not None
+    plugin.register()
+
+    connector_event = _BlockStored(block_hashes=[999])
+    connector = _FakeConnector(reset_event=connector_event)
+
+    class _MgrWithoutBlockPool:
+        def __init__(self) -> None:
+            self.q: list[_KVCacheEvent] = []
+
+        def reset_prefix_cache(self) -> bool:
+            self.q.append(_AllBlocksCleared())
+            return True
+
+        def take_events(self) -> list[_KVCacheEvent]:
+            raise RuntimeError("manager failed")
+
+    mgr = _MgrWithoutBlockPool()
+    scheduler = _FakeScheduler(connector=connector)
+    scheduler.kv_cache_manager = mgr  # type: ignore[assignment]
+    engine = engine_core_cls(scheduler)
+
+    with caplog.at_level(logging.INFO, logger="smg_grpc_servicer"):
+        assert engine.reset_prefix_cache(False, True) is True
+        assert engine.reset_prefix_cache(False, True) is True
+
+    assert connector.events == [connector_event, connector_event]
+    assert mgr.q == [_AllBlocksCleared(), _AllBlocksCleared()]
+    assert scheduler.kv_event_publisher.published == []
+    assert [r.levelno for r in caplog.records] == [logging.INFO]
+
+
+def test_publish_failure_warning_reaches_stderr_without_configured_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When no logging handlers are configured after startup, a hook failure settles
+    logging so the warning prints to stderr instead of buffering in _HeldRecords."""
+    _, engine_core_cls = _install_fake_vllm(monkeypatch)
+    assert engine_core_cls is not None
+    plugin.register()
+
+    scheduler = _FakeScheduler()
+
+    def failing_publish(events: _KVEventBatch) -> None:
+        raise RuntimeError("publisher closed")
+
+    scheduler.kv_event_publisher.publish = failing_publish  # type: ignore[method-assign]
+    engine = engine_core_cls(scheduler)
+
+    loggers = (
+        logging.getLogger(),
+        logging.getLogger("vllm"),
+        logging.getLogger("smg_grpc_servicer"),
+    )
+    saved = [(lg, list(lg.handlers), lg.level, lg.propagate) for lg in loggers]
+    try:
+        for lg in loggers:
+            lg.handlers.clear()
+            lg.setLevel(logging.NOTSET)
+            lg.propagate = True
+        capsys.readouterr()
+        assert engine.reset_prefix_cache(False, False) is True
+        err = capsys.readouterr().err
+        pkg_handlers = list(logging.getLogger("smg_grpc_servicer").handlers)
+    finally:
+        for lg, handlers, level, propagate in saved:
+            lg.handlers[:] = handlers
+            lg.setLevel(level)
+            lg.propagate = propagate
+
+    assert "vLLM KV flush event publishing failed" in err
+    assert "publisher closed" in err
+    assert pkg_handlers == []
+    assert scheduler.kv_cache_manager.block_pool.kv_event_queue == [_AllBlocksCleared()]
+
+
+def test_manager_failure_with_rollback_queue_appends_connector_events_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When block_pool.kv_event_queue is present and kv_cache_manager.take_events()
+    raises after draining the connector, connector events are appended after the
+    manager's pending events."""
+    _, engine_core_cls = _install_fake_vllm(monkeypatch)
+    assert engine_core_cls is not None
+    plugin.register()
+
+    connector_event = _BlockStored(block_hashes=[999])
+    connector = _FakeConnector(reset_event=connector_event)
+    scheduler = _FakeScheduler(connector=connector)
+    scheduler.kv_cache_manager.block_pool.store(100)
+    original_take = scheduler.kv_cache_manager.take_events
+    failed_once = False
+
+    def flaky_take_events() -> list[_KVCacheEvent]:
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("manager failed")
+        return original_take()
+
+    scheduler.kv_cache_manager.take_events = flaky_take_events  # type: ignore[method-assign]
+    engine = engine_core_cls(scheduler)
+
+    with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
+        assert engine.reset_prefix_cache(False, True) is True
+
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+    assert scheduler.kv_event_publisher.published == []
+    assert scheduler.kv_cache_manager.block_pool.kv_event_queue == [
+        _BlockStored(block_hashes=[100]),
+        _AllBlocksCleared(),
+        connector_event,
+    ]
+
+    scheduler.step_store(200)
+    assert [(seq, batch.events) for seq, batch in scheduler.kv_event_publisher.published] == [
+        (
+            0,
+            [
+                _BlockStored(block_hashes=[100]),
+                _AllBlocksCleared(),
+                connector_event,
+                _BlockStored(block_hashes=[200]),
+            ],
+        )
+    ]
+
+
 def test_hook_binds_the_installed_vllm(monkeypatch: pytest.MonkeyPatch) -> None:
     """Engine-gated check: the hook binds real vLLM's EngineCore and KV event internals."""
-    core = pytest.importorskip("vllm.v1.engine.core")
-    kv_events = pytest.importorskip("vllm.distributed.kv_events")
-    kv_mgr = pytest.importorskip("vllm.v1.core.kv_cache_manager")
+    pytest.importorskip("vllm")
+    core = importlib.import_module("vllm.v1.engine.core")
+    kv_events = importlib.import_module("vllm.distributed.kv_events")
+    kv_mgr = importlib.import_module("vllm.v1.core.kv_cache_manager")
 
     original = getattr(
         core.EngineCore.reset_prefix_cache,
@@ -613,6 +761,7 @@ def test_bind_time_fallback_logs_once_at_info_when_internals_absent(
         "missing_scheduler",
         "missing_kv_cache_manager",
         "changed_take_events_signature",
+        "non_list_rollback_queue",
         "missing_publisher",
         "changed_publish_signature",
         "connector_without_take_events",
@@ -645,6 +794,8 @@ def test_runtime_fallback_logs_once_at_info_and_leaves_queue_untouched(
         scheduler.reset_prefix_cache = lambda *_: True
     elif case == "changed_take_events_signature":
         scheduler.kv_cache_manager.take_events = lambda required_arg: []
+    elif case == "non_list_rollback_queue":
+        scheduler.kv_cache_manager.block_pool.kv_event_queue = collections.deque()  # type: ignore[assignment]
     elif case == "missing_publisher":
         scheduler.kv_event_publisher = None
     elif case == "changed_publish_signature":
@@ -660,11 +811,12 @@ def test_runtime_fallback_logs_once_at_info_and_leaves_queue_untouched(
     assert len(info_records) == 1
     if case in (
         "changed_take_events_signature",
+        "non_list_rollback_queue",
         "missing_publisher",
         "changed_publish_signature",
         "connector_without_take_events",
     ):
-        assert scheduler.kv_cache_manager.block_pool.kv_event_queue == [
+        assert list(scheduler.kv_cache_manager.block_pool.kv_event_queue) == [
             _AllBlocksCleared(),
             _AllBlocksCleared(),
         ]
