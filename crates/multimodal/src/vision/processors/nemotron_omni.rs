@@ -316,22 +316,26 @@ impl NemotronGeometry {
     }
 }
 
-/// The storage of a clip's `frames` of `frame_len` floats each: a shape error
-/// where it passes `max_bytes`, the reserve error where it cannot be reserved.
-fn clip_storage(
-    frames: usize,
-    frame_len: usize,
-    max_bytes: usize,
-) -> Result<Vec<f32>, TransformError> {
-    let len = frames
+/// The float count of a clip's `frames` of `frame_len` floats each, refused
+/// where the checked byte count passes `max_bytes`.
+fn clip_len(frames: usize, frame_len: usize, max_bytes: usize) -> Result<usize, TransformError> {
+    frames
         .checked_mul(frame_len)
-        .filter(|len| len.saturating_mul(size_of::<f32>()) <= max_bytes)
+        .filter(|len| {
+            len.checked_mul(size_of::<f32>())
+                .is_some_and(|bytes| bytes <= max_bytes)
+        })
         .ok_or_else(|| {
             TransformError::ShapeError(format!(
                 "a Nemotron-H Omni clip of {frames} frames of {frame_len} floats is past \
                  {max_bytes} bytes (SMG_VIDEO_MAX_DECODED_BYTES)"
             ))
-        })?;
+        })
+}
+
+/// Reserves storage for `len` floats validated by [`clip_len`], or returns
+/// `ReserveRefused` where the allocator cannot reserve it.
+fn clip_storage(len: usize) -> Result<Vec<f32>, TransformError> {
     scratch::try_take_f32_cap(len).map_err(|error| {
         TransformError::ReserveRefused(format!(
             "cannot reserve a Nemotron-H Omni clip of {len} floats: {error}"
@@ -834,6 +838,7 @@ struct VideoPatchPlan {
     height: u32,
     rows: usize,
     cols: usize,
+    len: usize,
     kept: bool,
 }
 
@@ -1683,9 +1688,10 @@ impl NemotronOmniProcessor {
         Ok(())
     }
 
-    /// Validates every frame of a packed video clip ahead of storage
-    /// reservation or weight allocation, keeping refused clips at zero bytes
-    /// allocated while matching `main`'s error conditions.
+    /// Validates every frame of a packed video clip (one shared non-empty
+    /// size, `width * height * 3` bytes each, the clip within `max_bytes`)
+    /// before any clip storage is reserved or resize weights are built, so a
+    /// refused clip allocates neither.
     fn validate_video_patches_clip(
         &self,
         frames: &[RgbFrameRef<'_>],
@@ -1708,18 +1714,7 @@ impl NemotronOmniProcessor {
                     "Nemotron-H Omni clip geometry {out_w}x{out_h} overflows"
                 ))
             })?;
-        if frames
-            .len()
-            .checked_mul(frame_len)
-            .and_then(|len| len.checked_mul(size_of::<f32>()))
-            .is_none_or(|bytes| bytes > max_bytes)
-        {
-            return Err(TransformError::ShapeError(format!(
-                "a Nemotron-H Omni clip of {} frames of {frame_len} floats is past \
-                 {max_bytes} bytes (SMG_VIDEO_MAX_DECODED_BYTES)",
-                frames.len()
-            )));
-        }
+        let len = clip_len(frames.len(), frame_len, max_bytes)?;
         let kept = Self::keeps_grid(first.width, first.height, rows, cols);
         if !kept && (out_w == 0 || out_h == 0) {
             return Err(TransformError::ShapeError(format!(
@@ -1741,6 +1736,7 @@ impl NemotronOmniProcessor {
             height: first.height,
             rows,
             cols,
+            len,
             kept,
         })
     }
@@ -1758,7 +1754,7 @@ impl NemotronOmniProcessor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let plan = self.validate_video_patches_clip(frames, max_bytes)?;
         let (rows, cols) = (plan.rows, plan.cols);
-        let mut encoder_input = clip_storage(frames.len(), rows * cols * PATCH_VALUES, max_bytes)?;
+        let mut encoder_input = clip_storage(plan.len)?;
         // Every frame passed `validate_video_patches_clip` and shares one size,
         // so one weight set and one local scratch workspace resize them all.
         let resize = if plan.kept {
@@ -2072,18 +2068,7 @@ impl NemotronOmniProcessor {
                     "Nemotron-H Omni clip geometry {out_w}x{out_h} overflows"
                 ))
             })?;
-        if frames
-            .len()
-            .checked_mul(frame_len)
-            .and_then(|len| len.checked_mul(size_of::<f32>()))
-            .is_none_or(|bytes| bytes > max_bytes)
-        {
-            return Err(TransformError::ShapeError(format!(
-                "a Nemotron-H Omni clip of {} frames of {frame_len} floats is past \
-                 {max_bytes} bytes (SMG_VIDEO_MAX_DECODED_BYTES)",
-                frames.len()
-            )));
-        }
+        let len = clip_len(frames.len(), frame_len, max_bytes)?;
         for frame in frames {
             if (frame.width, frame.height) != (first.width, first.height) {
                 return Err(TransformError::ShapeError(format!(
@@ -2099,7 +2084,7 @@ impl NemotronOmniProcessor {
                 )));
             }
         }
-        let mut pixels = clip_storage(frames.len(), frame_len, max_bytes)?;
+        let mut pixels = clip_storage(len)?;
         // The frames share one size, so one set of weights resizes them all.
         let (w, h) = (first.width, first.height);
         let weights = if (w as usize, h as usize) == (out_w, out_h) {
@@ -2116,12 +2101,7 @@ impl NemotronOmniProcessor {
         // storage of the frame before it.
         let mut buf = Vec::new();
         for frame in frames {
-            if (frame.width, frame.height) != (first.width, first.height) {
-                return Err(TransformError::ShapeError(format!(
-                    "Nemotron video frames must share one size, got {}x{} and {}x{}",
-                    first.width, first.height, frame.width, frame.height
-                )));
-            }
+            debug_assert_eq!((frame.width, frame.height), (first.width, first.height));
             let size = (frame.width as usize, frame.height as usize);
             let to = (out_w, out_h);
             let resized = Self::resized_into(frame.data, size, to, weights.as_ref(), buf)?;
