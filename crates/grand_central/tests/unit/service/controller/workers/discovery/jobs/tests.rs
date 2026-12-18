@@ -861,10 +861,10 @@ async fn http1_engine(model: &'static str) -> (String, JoinSet<()>) {
 /// the prior-knowledge probe answers, HTTP/1.1 where only that does. A gRPC worker states none.
 #[tokio::test]
 async fn a_registrations_row_states_the_http_version_its_worker_answered() {
-    // An address with no scheme is probed over HTTP/1.1 alone beside gRPC (a gRPC server answers
-    // the HTTP/2 probe with success, so it stays gRPC), so a worker that would answer HTTP/2 states
-    // HTTP/1.1. Each row's object is dialed over HTTP/1.1 anyway: the controller's own clients are
-    // not built for HTTP/2 upstreams.
+    // An address with no scheme is probed over HTTP/1.1 alone beside gRPC, since a gRPC server
+    // answers the HTTP/2 probe with success and would be taken for HTTP. So a worker that would
+    // answer HTTP/2 states HTTP/1.1 there. Each row's object is dialed over HTTP/1.1 anyway: the
+    // controller's own clients are not built for HTTP/2 upstreams.
     use ConnectionMode::{Grpc, Http};
 
     let bare = |url: String| {

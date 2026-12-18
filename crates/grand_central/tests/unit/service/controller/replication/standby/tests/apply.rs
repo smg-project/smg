@@ -170,7 +170,8 @@ fn a_standby_derives_its_leaders_pair_classes_of_the_rows_it_followed() {
     follow(&follower, &led, Instant::now());
     let leading = WorkerObjects::new(Arc::clone(&leader)).holder();
     lay_standing(&leading, &leader);
-    // Neither side pairs two workers whose labels name two pairing protocols.
+    // The two holders derive the same classes under each mode, and neither pairs two workers whose
+    // labels name two pairing protocols.
     for mode in [Pairing::Lenient, Pairing::Strict] {
         let behind = pair_classes(&follower.objects, mode);
         assert_eq!(behind, pair_classes(&leading, mode), "{mode:?}");
@@ -524,7 +525,7 @@ fn an_event_that_does_not_land_halts_the_batch_where_it_stands() {
 }
 
 /// A measurement, run by name with `--ignored --nocapture` in the release profile: the applier's
-/// cost per 256-status batch and a restore's at 512 and 4,096 workers, not the wire's decode.
+/// cost per event in batches of 256, a restore's at 512 and 4,096 workers, not the wire's decode.
 #[test]
 #[ignore = "a measurement: run by name"]
 fn the_standbys_numbers() {

@@ -435,7 +435,7 @@ fn a_frame_that_stands_alone_counts_over_its_own_phases_list() {
 }
 
 /// The number counts the workers that meet the frame's hard demands and the gateway can be sent to;
-/// none stating the frame's runtime is shed under the demand's own stage.
+/// a frame whose runtime no worker states is shed under the demand's own stage.
 /// Must agree with `the_number_counts_among_the_workers_that_meet_the_requests_demands` of
 /// `engine/in_process/place/tests/target.rs`.
 #[test]
