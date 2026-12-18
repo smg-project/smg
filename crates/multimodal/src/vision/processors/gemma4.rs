@@ -304,6 +304,17 @@ impl RgbSource for DynamicImage {
     }
 }
 
+impl RgbSource for &DynamicImage {
+    fn dimensions(&self) -> (u32, u32) {
+        GenericImageView::dimensions(*self)
+    }
+
+    fn rgb(&self) -> Result<Cow<'_, [u8]>, TransformError> {
+        let (_, _, data) = rgb_bytes(self);
+        Ok(data)
+    }
+}
+
 impl RgbSource for RgbFrameRef<'_> {
     fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
@@ -458,10 +469,10 @@ impl<'a> BatchEncoder<'a> {
             .as_ref()
     }
 
-    /// Reuse the cached clip kernel for `source`, or build one when more frames remain.
+    /// Reuse the cached clip kernel for `source`, or build one only when `source` repeats later.
     fn shared_resize(
         &mut self,
-        remaining: usize,
+        share: bool,
         source: (u32, u32),
         layout: &Layout,
     ) -> Option<&ClipBicubic> {
@@ -477,12 +488,12 @@ impl<'a> BatchEncoder<'a> {
         {
             return self.shared.as_ref();
         }
-        if remaining > 1 {
+        if share {
             let target = (
                 u32::try_from(layout.width).ok()?,
                 u32::try_from(layout.height).ok()?,
             );
-            self.shared = ClipBicubic::torch_aa(remaining, source, target);
+            self.shared = ClipBicubic::torch_aa(2, source, target);
             self.shared.as_ref()
         } else {
             None
@@ -493,7 +504,7 @@ impl<'a> BatchEncoder<'a> {
     fn encode<F: RgbSource>(
         &mut self,
         frame: &F,
-        remaining: usize,
+        share: bool,
         band: &mut [f32],
     ) -> Result<Layout, TransformError> {
         let (src_w, src_h) = frame.dimensions();
@@ -502,7 +513,7 @@ impl<'a> BatchEncoder<'a> {
         // Validate frame bytes before building resize kernels or writer tables, matching `main`.
         let raw = frame.rgb()?;
         let filter = self.pixels.filter;
-        let shared = self.shared_resize(remaining, (src_w, src_h), &layout);
+        let shared = self.shared_resize(share, (src_w, src_h), &layout);
         let data = layout.pixels_shared(raw, source_w, source_h, filter, shared)?;
         let params = self.params;
         let written = if let Some(writer) = self.writer() {
@@ -636,8 +647,8 @@ fn encode_wire<F: RgbSource, W: StripWriter>(
 }
 
 /// Encode a batch of images or frames along the first dimension.
-fn stack<'a, F: RgbSource + 'a>(
-    frames: impl ExactSizeIterator<Item = &'a F>,
+fn stack<F: RgbSource>(
+    frames: &[F],
     params: Params,
     pixels: &Pixels,
 ) -> Result<(Array3<f32>, ModelSpecificValue, Vec<usize>), TransformError> {
@@ -658,10 +669,15 @@ fn stack<'a, F: RgbSource + 'a>(
     let mut encoder = BatchEncoder::new(params, pixels);
     let mut layouts = Vec::with_capacity(count);
     for (index, (frame, band)) in frames
+        .iter()
         .zip(values.chunks_exact_mut(frame_values))
         .enumerate()
     {
-        layouts.push(encoder.encode(frame, count - index, band)?);
+        let size = frame.dimensions();
+        let share = frames[index + 1..]
+            .iter()
+            .any(|next| next.dimensions() == size);
+        layouts.push(encoder.encode(frame, share, band)?);
     }
     // Release resize kernels and writer tables before allocating `positions` to keep peak live
     // bytes below the per-frame resize peak.
@@ -700,7 +716,7 @@ fn preprocess_video_frames<F: RgbSource>(
     {
         return Err(shape("Gemma 4 video frames must have identical dimensions"));
     }
-    let (tensor, positions, tokens) = stack(frames.iter(), params, pixels)?;
+    let (tensor, positions, tokens) = stack(frames, params, pixels)?;
     Ok(
         PreprocessedEncoderInputs::new(tensor, vec![tokens.iter().sum()], vec![(width, height)])
             .with_extra("pixel_position_ids_videos", positions)
@@ -897,7 +913,7 @@ impl VisionPreProcessor for Gemma4Processor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
         let params = self.params_for(Modality::Image)?;
-        let (tensor, positions, tokens) = stack(images.iter().copied(), params, &self.pixels)?;
+        let (tensor, positions, tokens) = stack(images, params, &self.pixels)?;
         let sizes = images
             .iter()
             .copied()
@@ -1134,7 +1150,7 @@ mod tests {
         let mut values = vec![f32::NAN; params.max_patches() * params.patch_pixels()];
         let mut positions = vec![99_i64; params.max_patches() * 2];
         let mut encoder = BatchEncoder::new(params, &pipeline);
-        let layout = encoder.encode(&frame, 1, &mut values).unwrap();
+        let layout = encoder.encode(&frame, false, &mut values).unwrap();
         layout.write_positions(&mut positions);
         let tokens = layout.num_patches() / (params.pool * params.pool);
         let (patch, patch_pixels) = (params.patch, params.patch_pixels());

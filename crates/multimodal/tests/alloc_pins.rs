@@ -1021,6 +1021,64 @@ fn a_malformed_gemma4_video_frame_builds_no_resize_kernels() {
     );
 }
 
+/// Five Gemma 4 images of distinct sizes never evict kept resize kernel sets from `KEPT_KERNELS`.
+#[test]
+fn gemma4_mixed_size_image_batch_evicts_no_kept_kernels() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let rgb = |w: u32, h: u32| -> Vec<u8> {
+        (0..(w as usize) * (h as usize) * 3)
+            .map(|i| (i % 251) as u8)
+            .collect()
+    };
+    let img =
+        |w: u32, h: u32| DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, rgb(w, h)).expect("rgb"));
+    // Prime all four kept slots with unique sizes via two calls each, then read cache-hit calls.
+    let kept_sizes = [
+        (503_u32, 317_u32, 256_u32, 160_u32),
+        (509, 311, 256, 160),
+        (521, 307, 256, 160),
+        (523, 293, 256, 160),
+    ];
+    let kept_imgs: Vec<DynamicImage> = kept_sizes.iter().map(|&(w, h, _, _)| img(w, h)).collect();
+    let mut hit_calls = [0_usize; 4];
+    for (idx, (&(w, h, ow, oh), src)) in kept_sizes.iter().zip(&kept_imgs).enumerate() {
+        let first = counted(|| resize_bicubic_pil(src, ow, oh)).1.calls;
+        drop(resize_bicubic_pil(src, ow, oh));
+        let third = counted(|| resize_bicubic_pil(src, ow, oh)).1.calls;
+        assert!(
+            third < first,
+            "slot {idx} ({w}x{h}) must be cached: {first} -> {third}"
+        );
+        hit_calls[idx] = third;
+    }
+
+    // Five pictures of distinct sizes must not enter `KEPT_KERNELS.shared` or evict any kept slot.
+    let processor = Gemma4Processor::new();
+    let pictures = [
+        img(601, 401),
+        img(607, 409),
+        img(617, 421),
+        img(631, 431),
+        img(641, 433),
+    ];
+    let refs: Vec<&DynamicImage> = pictures.iter().collect();
+    drop(processor.preprocess(&refs).expect("mixed-size batch"));
+
+    for (idx, (&(w, h, ow, oh), src)) in kept_sizes.iter().zip(&kept_imgs).enumerate() {
+        let after = counted(|| resize_bicubic_pil(src, ow, oh)).1.calls;
+        assert_eq!(
+            after, hit_calls[idx],
+            "kept slot {idx} ({w}x{h}) was evicted by mixed-size image batch: expected {} calls, got {after}",
+            hit_calls[idx]
+        );
+    }
+}
+
 /// The Inkling processor's rescaled path walks the resized image where the resize left it:
 /// it allocates what the resize and the plain preprocess of the resized image allocate,
 /// less the one copy the plain path takes of an RGB8 image, three bytes a pixel.
