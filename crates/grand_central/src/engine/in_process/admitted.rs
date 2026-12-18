@@ -13,13 +13,13 @@
 //!   owe its charge inside its decision, by an estimate of the cached part of its body
 //!   ([`charge_looking`], [`charge_owed`]).
 //! - A list finds its model's load limits at its first ask ([`PoolMembers::load_limits`]), which
-//!   enters its workers in the pool ([`Admitted::staffed_with_refused`]). A request of another model over the
+//!   enters its workers in the pool ([`Admitted::staffed`]). A request of another model over the
 //!   same list is not judged: a gateway's list is one model's.
 //! - The load limits are restated at each load snapshot ([`InProcess::admitted_loads`]), each send
 //!   ([`Engine::admit`]) and each upkeep ([`InProcess::admitted_swept`]). Under a host that feeds
 //!   no snapshot, a load limit that reads a report soon reads closed for the bands it holds.
 //!
-//! [`Admitted::staffed_with_refused`]: crate::engine::framework::admission::Admitted::staffed_with_refused
+//! [`Admitted::staffed`]: crate::engine::framework::admission::Admitted::staffed
 //! [`Admitted::settled`]: crate::engine::framework::admission::Admitted::settled
 //! [`Engine::admit`]: crate::engine::Engine::admit
 
@@ -48,8 +48,8 @@ use crate::{
         decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
         framework::{
             admission::{
-                AdmissionCount, AdmissionLoadLimitUse, Admitted, ListRefused, LoadLimits, Verdicts,
-                DECODES, ENCODERS, FIRST,
+                AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts, DECODES,
+                ENCODERS, FIRST,
             },
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
@@ -61,10 +61,10 @@ use crate::{
 };
 
 /// A list's word of its model's admission ([`PoolMembers::load_limits`]): the
-/// model's load limits, the list's per-level refusal bitmap where every place
-/// joins, and whether every binding a request of the model can take names the
-/// admission. `None` where no binding of the model names one that is on.
-pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, Option<Arc<ListRefused>>, bool)>;
+/// model's load limits, and whether every binding a request of the model can
+/// take names the admission. `None` where no binding of the model names
+/// one that is on.
+pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
 
 /// Has `members`, the encoders' list of a request of `model` that lends three lists and states no
 /// item, asked its word of the model's admission, once a list ([`PoolMembers::load_limits`]). The
@@ -188,18 +188,8 @@ impl PoolMembers {
         if reopened {
             own.object.tickets.reported(own.document, now);
         }
-        let (load_limits, _, every) = word.as_ref().filter(|_| **named == *model)?;
+        let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
         Some((load_limits, *every))
-    }
-
-    #[cfg(test)]
-    pub(super) fn refused_single(&self, limits: &Arc<LoadLimits>) -> Option<&ListRefused> {
-        let (_, Some((kept, refused, _))) = self.load_limits[0].get()? else {
-            return None;
-        };
-        Arc::ptr_eq(kept, limits)
-            .then_some(refused.as_deref())
-            .flatten()
     }
 
     /// A list's first ask of its load limits in the pool `pool` ([`Self::load_limits`]): enters the
@@ -234,9 +224,8 @@ impl PoolMembers {
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let (reopened, refused) =
-            admitted.staffed_with_refused(&load_limits, pool, list, loads, &own.clock, now);
-        (Some((load_limits, refused, every)), reopened)
+        let reopened = admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
+        (Some((load_limits, every)), reopened)
     }
 
     /// Whether an encode request over this list, its prefills', may read
@@ -266,7 +255,7 @@ impl PoolMembers {
             return true;
         };
         word.as_ref()
-            .is_some_and(|(load_limits, _, _)| load_limits.sized())
+            .is_some_and(|(load_limits, _)| load_limits.sized())
     }
 
     /// Keeps, for [`Self::may_gate_encoders`], whether the load limits `found`
@@ -279,7 +268,7 @@ impl PoolMembers {
     fn keep_encoders_load_limit(&self, found: &LoadLimitsWord) {
         let load_limited = found
             .as_ref()
-            .is_some_and(|(load_limits, _, _)| load_limits.reads_encoders());
+            .is_some_and(|(load_limits, _)| load_limits.reads_encoders());
         if load_limited {
             self.encoders_load_limit.store(LOAD_LIMITED, Relaxed);
         } else {

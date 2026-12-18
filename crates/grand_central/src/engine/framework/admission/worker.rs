@@ -13,6 +13,7 @@ use std::{
 };
 
 use arc_swap::Guard;
+use rustc_hash::FxHashSet;
 use tracing::warn;
 
 use super::{
@@ -45,11 +46,11 @@ impl ListRefused {
 
     pub(super) fn set(&self, level: usize, place: usize, refused: bool) {
         if let Some(set) = self.levels.get(level) {
-            if refused {
-                set.refuse(place);
+            let _ = if refused {
+                set.refuse(place)
             } else {
-                set.open(place);
-            }
+                set.open(place)
+            };
         }
     }
 
@@ -570,9 +571,13 @@ impl Since {
         self.set_refused(next.into_boxed_slice());
     }
 
-    pub(super) fn prune_refused(&self, dropped: &Weak<ListRefused>) {
+    pub(super) fn prune_refused(&self, dropped: &FxHashSet<*const ListRefused>) {
+        #[cfg(test)]
+        super::tests::refused_step(3, self);
         let current = self.refused.load();
-        let keep = |(w, _): &&(Weak<ListRefused>, u32)| w.strong_count() != 0 && !w.ptr_eq(dropped);
+        let keep = |(w, _): &&(Weak<ListRefused>, u32)| {
+            w.strong_count() != 0 && !dropped.contains(&w.as_ptr())
+        };
         if current.iter().all(|e| keep(&e)) {
             return;
         }
@@ -585,8 +590,7 @@ impl Since {
             return;
         }
         if !force {
-            let active = self.memberships.load(SeqCst) != 0;
-            let mask = if active {
+            let mask = if self.memberships.load(SeqCst) != 0 {
                 self.refused_level_mask(self.load.over.load(SeqCst))
             } else {
                 0
@@ -598,8 +602,8 @@ impl Since {
         self.sync_refused_slow(force);
     }
 
-    /// Serializes per-worker bitmap updates and `overloaded_single` deltas,
-    /// looping until observed `over` and `memberships` stabilize.
+    /// Serializes per-worker bitmap updates, looping until observed `over` and
+    /// `memberships` stabilize.
     #[cold]
     #[inline(never)]
     fn sync_refused_slow(&self, mut force: bool) {
@@ -615,8 +619,7 @@ impl Since {
             } else {
                 0
             };
-            let prev_mask = *synced;
-            let touch = (next_mask ^ prev_mask) | if force { next_mask } else { 0 };
+            let touch = (next_mask ^ *synced) | if force { next_mask } else { 0 };
             if touch != 0 {
                 for (weak, place) in entries.iter() {
                     if let Some(list) = weak.upgrade() {
@@ -628,11 +631,7 @@ impl Since {
                         }
                     }
                 }
-                if next_mask != prev_mask {
-                    self.load_limits
-                        .record_refused_delta(next_mask & !prev_mask, prev_mask & !next_mask);
-                    *synced = next_mask;
-                }
+                *synced = next_mask;
             }
             force = false;
             #[cfg(test)]
@@ -840,6 +839,7 @@ impl Since {
                 if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0 {
                     self.load_limits.close(self.pool);
                 }
+                self.sync_refused(false);
             }
         }
     }
@@ -870,6 +870,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool) -> bool {
+        let mut sync = SyncRefused(Some(self));
         let mut pending = PendingFree::new(&self.load_limits, self.pool, &self.load.over);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
@@ -894,6 +895,7 @@ impl Since {
             }
         }
         let flushed = pending.flush();
+        sync.0 = None;
         if flushed || net_cleared != 0 {
             self.load_limits.latched();
             self.load_limits.owe();
@@ -1008,13 +1010,7 @@ impl Since {
                     let cleared_marks = was & !next & !(UNCOUNTED | UNREPORTED);
                     let mut cleared = cleared_marks != 0;
                     if was != next {
-                        struct SyncRefused<'a>(&'a Since);
-                        impl Drop for SyncRefused<'_> {
-                            fn drop(&mut self) {
-                                self.0.sync_refused(false);
-                            }
-                        }
-                        let _sync = SyncRefused(self);
+                        let _sync = SyncRefused(Some(self));
                         let mut pending =
                             PendingFree::new(&self.load_limits, self.pool, &self.load.over);
                         if pending.apply_closing(was, next) {
@@ -1056,6 +1052,16 @@ impl Since {
             self.sync_refused_slow(false);
         }
         self.set_refused(Box::default());
+    }
+}
+
+struct SyncRefused<'a>(Option<&'a Since>);
+
+impl Drop for SyncRefused<'_> {
+    fn drop(&mut self) {
+        if let Some(since) = self.0.take() {
+            since.sync_refused(false);
+        }
     }
 }
 

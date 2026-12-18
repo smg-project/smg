@@ -665,9 +665,6 @@ pub(crate) struct LoadLimits {
     /// If an unobservable refresh unwinds on turn release or booking rollback, keep room and
     /// latch closed until a full recheck or whole restate succeeds and clears this generation.
     unobservable_stale: AtomicU64,
-    /// Active pool-0 members currently overloaded at each priority level across the pool,
-    /// including members without a [`ListRefused`] such as label-cut lists.
-    overloaded_single: [AtomicU32; BandEntries::LEVELS],
 }
 
 impl LoadLimits {
@@ -735,27 +732,6 @@ impl LoadLimits {
             unobservable_in_flight: AtomicU32::new(0),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
-            overloaded_single: Default::default(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn overloaded_single_count(&self, level: usize) -> u32 {
-        self.overloaded_single
-            .get(level)
-            .map_or(0, |count| count.load(Acquire))
-    }
-
-    #[inline(always)]
-    fn record_refused_delta(&self, added: u16, cleared: u16) {
-        let levels = self.hold.entries.levels();
-        for (level, count) in self.overloaded_single.iter().take(levels).enumerate() {
-            let bit = 1 << level;
-            if added & bit != 0 {
-                count.fetch_add(1, Release);
-            } else if cleared & bit != 0 {
-                count.fetch_sub(1, Release);
-            }
         }
     }
 
@@ -1103,10 +1079,10 @@ pub(super) struct Since {
     last_unobservable_in_flight: AtomicI64,
     /// Live list refusal bitmaps that include this worker, paired with its position in each list.
     refused: ArcSwap<RefusedLinks>,
-    /// Bitmask of priority levels currently reflected in `refused` and `load_limits.overloaded_single`.
+    /// Bitmask of priority levels currently reflected in `refused`.
     refused_levels: AtomicU16,
     /// Synced level mask mirrored by `refused_levels`; its lock serializes this member's
-    /// bitmap writes and `overloaded_single` deltas.
+    /// bitmap writes.
     refused_state: Mutex<u16>,
 }
 
@@ -1914,7 +1890,9 @@ impl Held {
         let runtime = reads_if.then(|| runtime_state_of(&**worker));
         let old = std::mem::replace(self, replacement);
         for member in old.of {
-            let links = (member.pool == 0).then(|| member.since.live_refused());
+            let links = (member.pool == 0)
+                .then(|| member.since.live_refused())
+                .filter(|links| !links.is_empty());
             member.since.gone();
             self.join(
                 &member.load_limits,
@@ -2600,7 +2578,10 @@ impl Admitted {
         Some(load_limits)
     }
 
-    #[cfg(test)]
+    /// A list joins the pool's live lists on first use. When the host hears reports, use
+    /// the latest publication across request, admission task and pool for each worker.
+    /// Only label matches contribute reports and sends. Supply their positions in ascending
+    /// order as `cut`, or `None` for the whole list.
     pub(crate) fn staffed(
         &self,
         load_limits: &Arc<LoadLimits>,
@@ -2610,27 +2591,38 @@ impl Admitted {
         clock: &DecisionClock,
         now: Instant,
     ) -> bool {
-        self.staffed_with_refused(load_limits, pool, list, loads, clock, now)
+        self.staffed_in(load_limits, pool, list, loads, (clock, now), false)
             .0
     }
 
-    /// A list joins the pool's live lists on first use. When the host hears reports, use
-    /// the latest publication across request, admission task and pool for each worker.
-    /// Only label matches contribute reports and sends. Supply their positions in ascending
-    /// order as `cut`, or `None` for the whole list.
-    ///
-    /// Returns whether any load limit reopened, paired with a fresh [`ListRefused`] for a
-    /// non-empty, uncut pool-0 list whose load limits filter pool 0 (`None` otherwise).
+    /// Like [`Self::staffed`], also returning a fresh [`ListRefused`] for a non-empty,
+    /// uncut pool-0 list whose load limits filter pool 0 (`None` otherwise).
     /// Admission keeps only [`Weak`] references to the bitmap, so the caller's [`Arc`]
     /// controls its lifetime.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired into PoolMembers in part 2")
+    )]
     pub(crate) fn staffed_with_refused(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        list: (&Workers, &[WorkerId], Option<&[u32]>),
+        loads: Option<&LoadSnapshot>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> (bool, Option<Arc<ListRefused>>) {
+        self.staffed_in(load_limits, pool, list, loads, (clock, now), true)
+    }
+
+    fn staffed_in(
         &self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
-        clock: &DecisionClock,
-        now: Instant,
+        (clock, now): (&DecisionClock, Instant),
+        keep_refused: bool,
     ) -> (bool, Option<Arc<ListRefused>>) {
         let mut kept = self.kept.lock();
         let Kept {
@@ -2648,12 +2640,29 @@ impl Admitted {
             .iter()
             .map(|worker| stated_rank(&worker.metadata().spec));
         let of_the_cut = |place: &u32| cut.is_none_or(|cut| cut.binary_search(place).is_ok());
-        let keys = (0..).zip(ids.iter().copied().zip(ranks));
-        let listed = keys.zip(workers.iter());
-        let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
-        let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
+        type Grouped<'a> = (&'a Arc<dyn Worker>, u32, Vec<u32>);
+        let cap = cut.map_or_else(|| workers.len().min(ids.len()), <[u32]>::len);
+        let mut keys = Vec::with_capacity(cap);
+        let mut grouped: FxHashMap<Key, Grouped<'_>> = FxHashMap::default();
+        grouped.reserve(cap);
+        for ((place, key), worker) in (0..)
+            .zip(ids.iter().copied().zip(ranks))
+            .zip(workers.iter())
+            .filter(|((place, _), _)| of_the_cut(place))
+        {
+            keys.push((place, key));
+            grouped
+                .entry(key)
+                .and_modify(|(last, _, extra)| {
+                    *last = worker;
+                    extra.push(place);
+                })
+                .or_insert_with(|| (worker, place, Vec::new()));
+        }
+        let keys: Box<[(u32, Key)]> = keys.into_boxed_slice();
         let wake = self.in_flight_wake.get();
-        let list_refused = (pool == 0
+        let list_refused = (keep_refused
+            && pool == 0
             && !workers.is_empty()
             && cut.is_none()
             && u32::try_from(workers.len()).is_ok()
@@ -2667,54 +2676,31 @@ impl Admitted {
         let needs_runtime = pool == 0 && load_limits.reads_in_flight();
         let mut to_sync = Vec::new();
         let skip_sync = list_refused.as_ref().map(|_| load_limits);
-        let mut places: FxHashMap<Key, (Arc<Since>, u32, Vec<u32>)> = FxHashMap::default();
-        if list_refused.is_some() {
-            places.reserve(members.len());
-        }
-        for ((place, key), worker) in members {
-            let held = match held.get_mut(&key) {
-                Some(held) => {
-                    // The last list asked wins, even an older registration. While unready it
-                    // does not count. After its list drops, a whole pass can restore the current
-                    // object. A sweep reads no report, so a later snapshot must supply it.
-                    let runtime = (!held.holds(worker))
-                        .then(|| {
-                            held.stand_as(worker, key, wake, needs_runtime, skip_sync, &mut to_sync)
-                        })
-                        .flatten();
-                    held.join(load_limits, pool, key, wake, runtime.as_ref());
-                    held
+        for (key, (worker, first, extra)) in grouped {
+            let Some(held) = held.get_mut(&key) else {
+                let mut next = Held::of(worker);
+                next.join(load_limits, pool, key, wake, None);
+                if let Some((r, s)) = list_refused.as_ref().zip(next.single_member(load_limits)) {
+                    s.add_refused(Arc::downgrade(r), std::iter::once(first).chain(extra));
+                    to_sync.push(Arc::clone(s));
                 }
-                None => {
-                    let mut next = Held::of(worker);
-                    next.join(load_limits, pool, key, wake, None);
-                    held.entry(key).or_insert(next)
-                }
+                held.insert(key, next);
+                continue;
             };
-            if let Some(since) = list_refused
-                .is_some()
-                .then(|| held.single_member(load_limits))
-                .flatten()
-            {
-                places
-                    .entry(key)
-                    .and_modify(|(current, _, extra)| {
-                        if !Arc::ptr_eq(current, since) {
-                            *current = Arc::clone(since);
-                        }
-                        extra.push(place);
-                    })
-                    .or_insert_with(|| (Arc::clone(since), place, Vec::new()));
+            // The last list asked wins, even an older registration. While unready it
+            // does not count. After its list drops, a whole pass can restore the current
+            // object. A sweep reads no report, so a later snapshot must supply it.
+            let runtime = (!held.holds(worker))
+                .then(|| held.stand_as(worker, key, wake, needs_runtime, skip_sync, &mut to_sync))
+                .flatten();
+            held.join(load_limits, pool, key, wake, runtime.as_ref());
+            if let Some((r, s)) = list_refused.as_ref().zip(held.single_member(load_limits)) {
+                s.add_refused(Arc::downgrade(r), std::iter::once(first).chain(extra));
+                to_sync.push(Arc::clone(s));
             }
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
-        if let Some(refused) = &list_refused {
-            for (_, (since, first, extra)) in places {
-                since.add_refused(Arc::downgrade(refused), std::iter::once(first).chain(extra));
-                to_sync.push(since);
-            }
-        }
         // An empty list is lent with a cell of its request's own, so each
         // request asks it anew: one entry of it stands, however many ask.
         let listed = Arc::downgrade(workers);
@@ -2895,7 +2881,8 @@ impl Admitted {
         };
         if whole {
             let mut standing = FxHashSet::default();
-            let mut dropped_refused = Vec::new();
+            let mut dropped_refused: FxHashSet<*const ListRefused> = FxHashSet::default();
+            let mut prune_members: FxHashSet<(usize, Key)> = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
@@ -2907,11 +2894,10 @@ impl Admitted {
                             return true;
                         }
                         if let Some(weak) = refused.as_ref().filter(|_| pool == 0) {
-                            dropped_refused.push((
-                                Arc::clone(&known.load_limits),
-                                Weak::clone(weak),
-                                keys.clone(),
-                            ));
+                            if weak.strong_count() != 0 {
+                                dropped_refused.insert(weak.as_ptr());
+                            }
+                            prune_members.extend(keys.iter().map(|&(_, key)| (at, key)));
                         }
                         false
                     });
@@ -2965,15 +2951,12 @@ impl Admitted {
                 }
             }
             workers.retain(|_, held| held.in_a_pool());
-            for (load_limits, weak, keys) in dropped_refused {
-                let mut seen = FxHashSet::default();
-                for &(_, key) in keys.iter().filter(|&&(_, k)| seen.insert(k)) {
-                    if let Some(since) = workers
-                        .get(&key)
-                        .and_then(|h| h.single_member(&load_limits))
-                    {
-                        since.prune_refused(&weak);
-                    }
+            for (at, key) in prune_members {
+                if let Some(since) = workers
+                    .get(&key)
+                    .and_then(|h| h.single_member(&known[at].load_limits))
+                {
+                    since.prune_refused(&dropped_refused);
                 }
             }
             let mut senders = Senders::default();
