@@ -68,9 +68,8 @@ use crate::{
     },
 };
 
-/// The three sizes a side's words state: its lease's token count and its
-/// text's two lengths ([`Lease::tokens`], [`Lease::chars`] and
-/// [`Lease::bytes`]).
+/// The three sizes a side's words state: its lease's token count and its text's two lengths
+/// ([`Lease::tokens`], [`Lease::chars`] and [`Lease::bytes`]).
 #[derive(Clone, Copy, Default)]
 struct Stated {
     tokens: u32,
@@ -150,10 +149,9 @@ impl Owed {
         matches!(self, Self::Dispatch { .. } | Self::Later { .. })
     }
 
-    /// A side that stood chosen, once its dispatch is owed: the span its
-    /// dispatch says counts from the first decision. The side's lease
-    /// keeps that decision's issue instant, one record a lease, and a
-    /// stage dates a dispatch by the two together. Any other state stands.
+    /// A side that stood chosen, once its dispatch is owed: the span its dispatch says counts from
+    /// the first decision. The side's lease keeps that decision's issue instant (one record a
+    /// lease), and a stage dates a dispatch by the two together. Any other state stands.
     fn sent_later(self) -> Self {
         match self {
             Self::Later { lease, decided, .. } => Self::Dispatch {
@@ -166,9 +164,8 @@ impl Owed {
     }
 }
 
-/// A span in whole microseconds, saturating: how a dispatch states the
-/// time since its decision, under a lease and for a send a placement owes
-/// under none.
+/// A span in whole microseconds, saturating: the time since its decision that a dispatch states,
+/// under a lease or, for a send a placement owes, under none.
 pub(super) fn micros(span: Duration) -> u32 {
     u32::try_from(span.as_micros()).unwrap_or(u32::MAX)
 }
@@ -220,9 +217,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     where
         D::Target: Decides<Request<'r>>,
     {
-        // A request stated ahead lends no list, so the crate's engine
-        // answers it no place. A door that lends one of its own may: a
-        // guard has nothing to hold of a place.
+        // A request stated ahead lends no list, so the crate's engine answers it no place; a
+        // door that lends one of its own may, and a guard holds nothing of a place.
         let decided = door.decide_under(gateway, request, now)?;
         let (decided, _) = decided.whole().ok_or(DecisionRefused::Faulted)?;
         let later = request.constraints.decode_later;
@@ -234,12 +230,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         ))
     }
 
-    /// [`DecisionGuard::decide`] for a request its host makes from the world
-    /// the door decides under ([`Decides::decide_under`]), where the
-    /// host hands no single list of its own: the door's answer is then
-    /// whole. A host that hands one asks its door itself, since a place
-    /// may answer it with nothing to hold, and holds a whole answer by
-    /// [`DecisionGuard::holding`].
+    /// [`DecisionGuard::decide`] for a request its host makes from the world the door decides
+    /// under ([`Decides::decide_under`]), where the host hands no single list of its own: the
+    /// door's answer is then whole. A host that hands one asks its door itself, since a place may
+    /// answer it with nothing to hold, and holds a whole answer by [`DecisionGuard::holding`].
     ///
     /// # Errors
     ///
@@ -304,8 +298,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         } else {
             Owed::Nothing
         };
-        // The sizes the decode side's words state until a decode call picks
-        // the side: the lease's own.
+        // The sizes the decode side's words state until a decode call picks it: the lease's own.
         let stated = decided.lease.map(|leased| Stated::of(&leased.lease));
         let stated = stated.unwrap_or_default();
         Self {
@@ -351,32 +344,27 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         &self.decided.decision
     }
 
-    /// Decides the pair's decode side while its prefill is dispatched and
-    /// held. A pick replaces the held targets and takes the new first
-    /// target. If the door sheds, the handle answers the decision it holds,
-    /// the first pick's: this answer does not tell a shed from a pick.
-    /// [`Self::decode_chosen`] does: `false` behind a pick, and still `true`
-    /// behind a shed. A pick also moves the lease's `due` ([`Self::lease`])
-    /// to the call's deadline.
-    ///
-    /// The decode's dispatch still says its span since the first decision:
-    /// the side's lease keeps that decision's issue instant.
+    /// Decides the pair's decode side while its prefill is dispatched and held. A pick replaces
+    /// the held targets, takes the new first target and moves the lease's `due`
+    /// ([`Self::lease`]) to the call's deadline; the decode's dispatch still says its span since
+    /// the first decision. If the door sheds, the handle answers the decision it holds, the first
+    /// pick's: this answer does not tell a shed from a pick, but [`Self::decode_chosen`] does
+    /// (`false` behind a pick, still `true` behind a shed).
     ///
     /// # Errors
     ///
-    /// [`DecisionRefused`] gives the reason the call made no decision. The
-    /// handle keeps its current pick. The handle refuses by name, and asks
-    /// no door, all that a file of leases would refuse: a single's lease
-    /// and a decode issued with its prefill (not chosen), a decode side
-    /// that a call picked already, that ended or that the host gave up
-    /// ([`Self::released_decode`]) (the decode stands), a prefill not yet
-    /// dispatched (the prefill is not held), and a pair whose two sides
-    /// are owed nothing (a lease that is gone). A handle over a link is
-    /// refused by those names too. Past them it is refused as not chosen,
-    /// whatever its decode stands as. A decode is asked again over a link
-    /// by a call that waits: the placing call's (`Placement::decode_asked`),
-    /// and the own call of a handle its host asked by itself
-    /// (`DecisionGuard::asked_decode`).
+    /// [`DecisionRefused`] gives the reason the call made no decision; the handle keeps its current
+    /// pick. The handle refuses by name, and asks no door, all that a file of leases would refuse:
+    /// - a single's lease, and a decode issued with its prefill (not chosen);
+    /// - a decode side that a call picked already, that ended or that the host gave up
+    ///   ([`Self::released_decode`]) (the decode stands);
+    /// - a prefill not yet dispatched (the prefill is not held);
+    /// - a pair whose two sides are owed nothing (a lease that is gone).
+    ///
+    /// A handle over a link is refused by those names too; past them it is refused as not chosen,
+    /// whatever its decode stands as. A decode is asked again over a link by a call that waits: the
+    /// placing call's (`Placement::decode_asked`), and the own call of a handle its host asked by
+    /// itself (`DecisionGuard::asked_decode`).
     pub fn decide_decode<'r>(
         &mut self,
         request: &Request<'r>,
@@ -468,9 +456,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.decode_turn().map_err(DecisionRefused::Decode)?;
         let answer = match (&self.arm, self.held()) {
             (Arm::Engine { door, gateway }, Some(held)) => call(door, *gateway, &held)?,
-            // The engine's own call is no link's: a handle over a link is
-            // refused here by name, past the names its own turn refuses
-            // it by.
+            // A handle over a link is refused here by name, past the names its own turn refuses
+            // it by: the engine's own call is no link's.
             #[cfg(feature = "follower")]
             (Arm::Link(_), _) => return refused(DecodeRefused::NotChosen),
             (_, None) => return refused(DecodeRefused::NoLease),
@@ -479,7 +466,6 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         if let Some((leased, target)) = answer.lease.zip(first) {
             self.decided.decision = answer.decision;
             self.decided.decode_session = answer.decode_session;
-            // The call issued the side under the three sizes it stated.
             self.stated = Stated::of(&leased.lease);
             (self.index, self.target) = (0, *target);
             self.decode = self.decode.sent_later();
@@ -550,7 +536,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// Whether the pair's decode side stands chosen: its request stated a
-    /// later decode ([`Constraints::decode_later`](crate::engine::view::Constraints::decode_later)),
+    /// [later decode](crate::engine::view::Constraints::decode_later),
     /// the first pick named the side and booked nothing for it, and
     /// [`Self::decide_decode`] may pick it again. `false` from that call's
     /// pick, from the side's dispatch, from the end of its prefill, and
@@ -595,15 +581,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.later && !self.owes()
     }
 
-    /// States what the call that places a request states of its placement
-    /// in one byte ([`Told`]), and takes the target at `index` of the pick
-    /// for it ([`Self::take`]): what that take answers. One word of the
-    /// byte is whether the document the decision was made under takes an
-    /// end: a stage of it does, a rate limit of tokens, or a count of sends
-    /// under a load limit. The call states it of the document it decided
-    /// under, and the split of the placement reads it
-    /// ([`Self::takes_end`]). The rest is what a request of one side states
-    /// of its routing key, which the placement reads ([`Self::was_told`]).
+    /// States what the call that places a request states of its placement, in one byte
+    /// ([`Told`]), and takes the target at `index` of the pick ([`Self::take`]): what that take
+    /// answers. One word of the byte is whether the document the decision was made under takes an
+    /// end (a stage of it does, a rate limit of tokens, or a count of sends under a load limit);
+    /// the call states it of the document it decided under, and the split of the placement reads
+    /// it ([`Self::takes_end`]). The rest is what a request of one side states of its routing
+    /// key, which the placement reads ([`Self::was_told`]).
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn take_as_told(&mut self, told: Told, index: usize) -> Option<Target> {
@@ -611,21 +595,18 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.take(index)
     }
 
-    /// Joins the kind of source a single request's routing key came
-    /// `from` to what the handle was told ([`Self::take_as_told`]): the call
-    /// that places the request states it where its walk makes the
-    /// placement, and reads nothing of the decision for it. The placement
-    /// reads the kind with the decision's verdict where it is asked its
-    /// word on the key ([`Told::key_read`]).
+    /// Joins the kind of source a single request's routing key came `from` to what the handle was
+    /// told ([`Self::take_as_told`]); the placing call states it without reading the decision. The
+    /// placement reads it with the decision's verdict where it is asked its word on the key
+    /// ([`Told::key_read`]).
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn tell_key_from(&mut self, from: KeyRead) {
         self.told = self.told.keyed(from);
     }
 
-    /// What the call that placed the request stated of its placement
-    /// ([`Self::take_as_told`], [`Self::tell_key_from`]): nothing where no
-    /// call stated it.
+    /// What the call that placed the request stated of its placement ([`Self::take_as_told`],
+    /// [`Self::tell_key_from`]): nothing where no call stated it.
     #[cfg(feature = "in-process")]
     #[inline]
     #[must_use]
@@ -643,14 +624,12 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.told.takes_end()
     }
 
-    /// Keeps the count the call that placed a pair took for its request's
-    /// estimated uncached tokens: the leading blocks of the prompt that a
-    /// prefill held then. The pair's decode decided again states that
-    /// count ([`Self::held_blocks`]) by a call of its own, which takes no
-    /// estimate: the request's own first send has moved the record since.
-    /// The count stands with the decode side while that side stands chosen
-    /// ([`Self::decode_chosen`]), and a handle of any other state keeps
-    /// none: no decode of it is decided again.
+    /// Keeps the count the call that placed a pair took for its request's estimated uncached
+    /// tokens: the leading blocks of the prompt that a prefill held then. The pair's decode
+    /// decided again states that count ([`Self::held_blocks`]) by a call of its own, which takes
+    /// no estimate: the request's own first send has moved the record since. The count stands
+    /// while the decode side stands chosen ([`Self::decode_chosen`]); a handle in any other state
+    /// keeps none.
     #[cfg(feature = "in-process")]
     pub(crate) fn keep_held_blocks(&mut self, blocks: u16) {
         if let Owed::Later { held_blocks, .. } = &mut self.decode {
@@ -670,23 +649,19 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
     }
 
-    /// States what the decision's placement states of its request's
-    /// routing key, a side. The call that places a pair or an encode
-    /// request judges its sides and states them where its walk makes the
-    /// placement, and the placement reads them
-    /// ([`Self::stated_key_read`]). The words stand in the byte the handle
-    /// was told ([`Self::take_as_told`]), beside its word on an end.
+    /// States what the placement of a pair or an encode request states of its routing key, a
+    /// side, where its walk makes the placement. The words stand in the byte the handle was told
+    /// ([`Self::take_as_told`]), beside its word on an end, and are read by
+    /// [`Self::stated_key_read`].
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn set_key_read(&mut self, read: KeyReads) {
         self.told = self.told.stating(read);
     }
 
-    /// The words a call stated of the request's routing key, a side
-    /// ([`Self::set_key_read`]): nothing where no call stated them, as for
-    /// a single request, which states its key's source alone
-    /// ([`Self::tell_key_from`]). The placement's own read answers for
-    /// every request
+    /// The words a call stated of the request's routing key, a side ([`Self::set_key_read`]):
+    /// nothing where no call stated them, as for a single request, which states its key's source
+    /// alone ([`Self::tell_key_from`]). The placement's own read answers for every request
     /// ([`Placement::key_read`](super::Placement::key_read)).
     #[cfg(feature = "in-process")]
     #[inline]
@@ -732,8 +707,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Some((self.door()?, (self.target.id, self.target.dp_rank), lease))
     }
 
-    /// Whether the target that the handle names is a pair's: it names a
-    /// decode beside its prefill.
+    /// Whether the handle's target is a pair's: it names a decode beside its prefill.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub(crate) fn pairs(&self) -> bool {
@@ -751,18 +725,14 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.decided.decode_session
     }
 
-    /// Takes the target at `index` of the pick, best first: the one the
-    /// host's commit holds, which its dispatch then names. A host that
-    /// takes none dispatches to the first. A take says nothing to the
-    /// store: the lease holds credit on the target it booked until the
-    /// dispatch names the index taken and the file moves the record.
-    /// Nothing stands on a target not taken, so there is nothing
-    /// to release. `None` where the pick has no target at `index`, and
-    /// where no dispatch is owed any more: what was taken before stands.
-    /// Before any dispatch a pair takes the target for both sides. Where
-    /// its decode went out first, the prefill stays the one the decode
-    /// was sent for: a target of another prefill is not taken. After the
-    /// prefill's dispatch, see [`Self::take_decode`].
+    /// Takes the target at `index` of the pick, best first: the one the host's commit holds, which
+    /// its dispatch then names. A host that takes none dispatches to the first. A take says nothing
+    /// to the store: the lease holds credit on the target it booked until the dispatch names the
+    /// index taken and the file moves the record, so a target not taken has nothing to release.
+    /// `None` where the pick has no target at `index`, and where no dispatch is owed any more: what
+    /// was taken before stands. Before any dispatch a pair takes the target for both sides; where
+    /// its decode went out first, the prefill stays the one the decode was sent for, and a target
+    /// of another prefill is not taken. After the prefill's dispatch, see [`Self::take_decode`].
     pub fn take(&mut self, index: usize) -> Option<Target> {
         let Owed::Dispatch { .. } = self.owed else {
             return None;
@@ -868,17 +838,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
     }
 
-    /// The request's items went out to their encoders at `now`, ahead of
-    /// its pair's send: the encode side's dispatch, said over the link of
-    /// a pair's lease whose prefill still owes its own. A controller's
-    /// file keeps the pair's sides from here while the prefill waits: no
-    /// dispatch deadline ends them, however long the encode runs. The
-    /// handle owes what it owed: the prefill's dispatch, or the release
-    /// its drop says.
+    /// The request's items went out to their encoders at `now`, ahead of its pair's send: the
+    /// encode side's dispatch, said over the link of a pair's lease whose prefill still owes its
+    /// own. A controller's file keeps the pair's sides from here while the prefill waits: no
+    /// dispatch deadline ends them, however long the encode runs. The handle owes what it owed: the
+    /// prefill's dispatch, or the release its drop says.
     ///
-    /// Nothing is said of a single's lease, which is dispatched under any
-    /// side, nor behind the prefill's dispatch, nor by a handle of a
-    /// decision made in its host's own process: no deadline runs there.
+    /// Nothing is said of a single's lease (dispatched under any side), behind the prefill's
+    /// dispatch, or by a handle of a decision made in its host's own process: no deadline runs
+    /// there.
     #[cfg(feature = "follower")]
     pub(crate) fn encode_out(&self, now: Instant) {
         let (Arm::Link(_), Owed::Dispatch { lease, decided, .. }) = (&self.arm, self.owed) else {
@@ -921,18 +889,14 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
     }
 
-    /// The request ended with `outcome`, as its host read it at `now`: the
-    /// lease ends.
-    /// A completion said with no dispatch says the dispatch first, at
-    /// `now`: a request whose send failed was sent, and the engine hears a
-    /// lease's events in their order. That dispatch carries the
-    /// completion's instant, so a stage that times a request from its
-    /// dispatch reads a span of zero for it. On a pair's handle a decode
-    /// outcome ends the decode side. An encode outcome there is said to
-    /// nobody: the pair's lease holds no such side and no stage hears
-    /// one, so the handle says nothing and what it owes stands.
-    /// Any other outcome ends the handle's own side, and a single's lease
-    /// ends under any side its host names. A side's end is said once.
+    /// The request ended with `outcome`, as its host read it at `now`: the lease ends. A completion
+    /// said with no dispatch says the dispatch first, at `now`: a request whose send failed was
+    /// sent, and the engine hears a lease's events in their order. That dispatch carries the
+    /// completion's instant, so a stage that times a request from its dispatch reads a span of zero
+    /// for it. On a pair's handle a decode outcome ends the decode side. An encode outcome there is
+    /// said to nobody (the pair's lease holds no such side and no stage hears one), so the handle
+    /// says nothing and what it owes stands. Any other outcome ends the handle's own side, and a
+    /// single's lease ends under any side its host names. A side's end is said once.
     pub fn completed(&mut self, outcome: &Outcome, now: Instant) {
         let pair = self.decided.pair();
         let owed = match outcome.side {
@@ -940,8 +904,6 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 self.dispatched_decode(now);
                 &mut self.decode
             }
-            // A side the pair's lease does not hold: no file ends a side
-            // for it and no stage hears it, so nothing is said.
             Side::Encode if pair => return,
             Side::Single | Side::Prefill | Side::Decode | Side::Encode => {
                 self.dispatched(now);
@@ -992,12 +954,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.decode = self.release(self.decode, reason, now);
     }
 
-    /// Gives up the prefill side alone, a single's one side, as
-    /// [`Self::released_decode`] gives up the decode's. A sent prefill
-    /// completes as cancelled on the worker it was sent to, with the span
-    /// from its dispatch to `now`. An issued prefill is released by name
-    /// under `reason`. A decode that still stands chosen leaves with it,
-    /// as it leaves with the prefill's end ([`Self::completed`]).
+    /// Gives up the prefill side alone, a single's one side, as [`Self::released_decode`] does the
+    /// decode's: a sent prefill completes as cancelled on the worker it was sent to, with the span
+    /// from its dispatch to `now`; an issued one is released by name under `reason`. A decode that
+    /// still stands chosen leaves with it, as with the prefill's end ([`Self::completed`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn released_prefill(&mut self, reason: ReleaseReason, now: Instant) {
         self.owed = self.release(self.owed, reason, now);
@@ -1339,7 +1299,6 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
         kept: &mut Option<Box<KeptAsk>>,
     ) -> Result<Self, DecisionUnavailable> {
-        // The frame's later decode, as [`Self::answered`] reads it.
         let asks = if asked.decode_later {
             wire::Asks::Later
         } else {
@@ -1407,13 +1366,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
     }
 
-    /// The amount that a rate limit under `count-only` had no room for at
-    /// the controller that decided the request, as the answer over the
-    /// handle's link stated it beside its decision
-    /// (`Decision.would_refuse`): the limit refused nothing, and the
-    /// request went on. None where the answer stated none or an amount
-    /// that this build does not know, and for a handle of the host's own
-    /// engine: that engine writes the word in the cell its request lends
+    /// The amount that a rate limit under `count-only` had no room for at the controller that
+    /// decided the request, as the answer over the handle's link stated it beside its decision
+    /// (`Decision.would_refuse`): the limit refused nothing, and the request went on. None where
+    /// the answer stated none or an amount that this build does not know, and for a handle of the
+    /// host's own engine: that engine writes the word in the cell its request lends
     /// ([`PlaceRequest::would_refuse_kept`](crate::engine::PlaceRequest::would_refuse_kept)).
     pub(crate) fn would_refuse(&self) -> Option<LimitAmount> {
         match &self.arm {
@@ -1431,12 +1388,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
     }
 
-    /// The wait of the request that this handle's answer placed, for a
-    /// host that takes it: the mark that its controller's `Preempt` takes
-    /// where the frame names the handle's lease
-    /// ([`Link::waits_put_out`]). `None` for a handle of the host's own
-    /// engine, for an answer that carries no lease, and where the link
-    /// hands no wait.
+    /// The wait of the request that this handle's answer placed, for a host that takes it: the mark
+    /// that its controller's `Preempt` takes where the frame names the handle's lease
+    /// ([`Link::waits_put_out`]). `None` for a handle of the host's own engine, for an answer that
+    /// carries no lease, and where the link hands no wait.
     pub(crate) fn waits_put_out(&self) -> Option<Arc<Mark>> {
         let Arm::Link(linked) = &self.arm else {
             return None;
@@ -1458,16 +1413,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
     }
 
-    /// The first half of a decode call over the handle's link: whether the
-    /// call is in turn, as a file of leases would answer it
-    /// ([`Self::decode_turn`]), and then the host's engine, the link the
-    /// call goes over and the lease it names. From here the side stands
-    /// chosen for nobody, until [`Self::decode_answered`] reads the call's
-    /// answer: [`Self::decode_chosen`] answers `false` and a second call
-    /// is refused. A send of the decode says nothing and ends the side:
-    /// the first decision's decode went out, and a second half behind it
-    /// is refused as a call behind the decode's send is. A prefill's last
-    /// word still takes the side with it.
+    /// The first half of a decode call over the handle's link: whether the call is in turn
+    /// ([`Self::decode_turn`]), and then the host's engine, the link the call goes over and the
+    /// lease it names. From here the side stands chosen for nobody, until
+    /// [`Self::decode_answered`] reads the call's answer: [`Self::decode_chosen`] answers `false`
+    /// and a second call is refused. A send of the decode says nothing and ends the side: the
+    /// first decision's decode went out, and a second half behind it is refused as a call behind
+    /// the decode's send is. A prefill's last word still takes the side with it.
     ///
     /// # Errors
     ///
@@ -1585,7 +1537,6 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         };
         self.decided.decision = issued.decision;
         self.decided.decode_session = issued.decode_session;
-        // The call issued the side under the three sizes it stated.
         self.stated = Stated::of(&leased.lease);
         self.set_out(false);
         (self.index, self.target) = (index, target);
@@ -1660,7 +1611,6 @@ impl<D: Deref<Target: DecisionEngine>> Drop for DecisionGuard<D> {
     /// after one. A drop is handed no instant and reads the clock. A
     /// handle that owes nothing says nothing and reads no clock.
     fn drop(&mut self) {
-        // The common drop: the request completed, on every side.
         if !self.owes() {
             return;
         }
