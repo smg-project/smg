@@ -33,7 +33,10 @@ use tracing::debug;
 
 use crate::{
     observability::metrics::Metrics,
-    routers::{common::retry::mark_non_retryable, error},
+    routers::{
+        common::{placement, retry::mark_non_retryable},
+        error,
+    },
 };
 
 /// Retry-After seconds advertised on every shed: the load-monitor poll
@@ -268,8 +271,10 @@ pub(crate) fn refuse_wider_than_decode_window(
 fn shed(branch: &'static str, stage: &'static str, worker: &str, message: String) -> Response {
     Metrics::record_worker_overload_shed(stage);
     debug!(branch, stage, worker, "Overload shed");
+    let reason = message.clone();
     let mut response =
         error::service_unavailable(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, message);
+    placement::attach_refusal_reason(&mut response, reason);
     response.headers_mut().insert(
         RETRY_AFTER,
         HeaderValue::from(SHED_RETRY_AFTER_SECS.load(Ordering::Relaxed)),
