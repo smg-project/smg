@@ -856,6 +856,83 @@ CONTINUED = {
         },
         [],
     ),
+    "its lines respelled as the next block's, which moves unchanged, its first line kept alone": (
+        {
+            "src/a.rs": joined(
+                "// h\n// a\n/* b */\n/* c */\n", "fn a() {}\n", letters("bcdefg"), "fn b() {}\n"
+            ),
+            "src/b.rs": "fn keep() {}\n",
+        },
+        {
+            "src/a.rs": joined("// h\nfn x() {}\n", letters("habc"), "fn a() {}\n"),
+            "src/b.rs": joined("fn keep() {}\n", letters("bcdefg"), "fn b() {}\n"),
+        },
+        [],
+    ),
+    "split by moves to two files, a line in both, the half over its cap made longer": (
+        {"src/a.rs": joined("fn keep() {}\n", letters("abcdeafghi"), FN)},
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": joined(letters("abcde"), FN),
+            "src/c.rs": joined(letters("afghij"), FN),
+        },
+        [("src/c.rs", 1, 6, 5)],
+    ),
+    "split by moves to two files, the half over its cap made longer and given a safety note": (
+        {"src/a.rs": joined("fn keep() {}\n", letters("abcdefghij"), FN)},
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": joined(letters("abcde"), FN),
+            "src/c.rs": joined(letters("fghijk"), "// SAFETY:\n", letters("abc"), FN),
+        },
+        [("src/c.rs", 1, 6, 5)],
+    ),
+    "split by moves to three files, the third over its cap made longer": (
+        {"src/a.rs": joined("fn keep() {}\n", letters("abcdefghij"), FN)},
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": joined(letters("abc"), FN),
+            "src/c.rs": joined(letters("de"), FN),
+            "src/d.rs": joined(letters("fghijk"), FN),
+        },
+        [("src/d.rs", 1, 6, 5)],
+    ),
+    "two blocks moved and edited to three files, the last of which fits only the shorter": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", letters("abcdefghijkl"), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("abcdefghx"), "fn b() {}\n"),
+        },
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": "fn keep() {}\n",
+            "src/c.rs": joined(letters("abcdef"), FN),
+            "src/d.rs": joined(letters("ghijkl"), FN),
+            "src/e.rs": joined(letters("defghx"), FN),
+        },
+        [],
+    ),
+    "reworded at its length but for one line, which a new note elsewhere repeats": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", SIX[:5], "// See the docs.\n", FN),
+            "src/b.rs": "fn b() {}\n",
+        },
+        {
+            "src/a.rs": joined("fn keep() {}\n", SIX[:5], NEW_SIX[:1], FN),
+            "src/b.rs": joined("// See the docs.\n", "fn b() {}\n"),
+        },
+        [],
+    ),
+    "over its cap, reworded at its length but for one line, which a new doc elsewhere repeats": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", DOC[:12], "/// See the docs.\n", FN),
+            "src/b.rs": "fn b() {}\n",
+        },
+        {
+            "src/a.rs": joined("fn keep() {}\n", DOC[:12], ADDED, FN),
+            "src/b.rs": joined("/// See the docs.\n", "fn b() {}\n"),
+        },
+        [],
+    ),
 }
 
 

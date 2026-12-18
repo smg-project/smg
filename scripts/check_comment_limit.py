@@ -36,7 +36,6 @@ over them under --warn; 1 = over a limit; 2 = the commits or files could not be 
 from __future__ import annotations
 
 import argparse
-import heapq
 import os
 import re
 import subprocess
@@ -428,12 +427,12 @@ class Continued:
     cap, one anywhere whose unheld lines share the words of more than half of its lines that have
     words (moved and edited), else what is left of one its own file lost, so that the most new
     blocks over their cap continue one at least as long. A block under its cap that is moved and
-    edited goes last: it is never reported, so of a block another continues it takes only lines
-    whose words the blocks continuing it lack, and only when it shares more than half of the lines
-    left."""
+    edited goes last and is never reported: of a block another continues it takes only lines whose
+    words the blocks continuing it lack, and only when it shares two such lines or more and more
+    than half of its own."""
 
     def __init__(self, sides: list[Side]) -> None:
-        self.held: dict[FileBlock, int] = {}  # new block to the number of old lines it holds
+        self.held: dict[FileBlock, list[int]] = {}  # new block to the old lines it holds
         self.continuing: dict[FileBlock, list[FileBlock]] = {}  # old block to its new blocks
         self.unheld: dict[FileBlock, dict[int, str]] = {}  # old block to its lines no block holds
         shared: Counter[tuple[FileBlock, FileBlock]] = Counter()
@@ -471,21 +470,7 @@ class Continued:
         ):
             same = new.block.words == old.block.words
             self.pair(new, old, old.block.lines if same else kept.get((new, old), []))
-        keeping: dict[FileBlock, set[FileBlock]] = {}
-        for new, old in kept:
-            keeping.setdefault(old, set()).add(new)
-        # a twin gives back the lines Git kept of other blocks in it only if no other block keeps
-        # lines of the twin, so that no old line counts twice
-        exact = {
-            n
-            for o, news in self.continuing.items()
-            for n in news
-            if n.block.words == o.block.words and keeping.get(o, set()) <= {n}
-        }
-        for (new, old), lines in kept.items():
-            if new not in exact:
-                for at in lines:
-                    self.unheld[old].pop(at, None)
+        self.give_back_to_twins(kept)
         self.pair_copies(whole_old, whole_new)
         over, under = [], []
         for n in whole_new:
@@ -493,14 +478,39 @@ class Continued:
                 (over if n.block.counted > BLOCK_CAPS[n.block.style] else under).append(n)
         self.pair_edited_moves(every_old, over)
         self.pair_in_file(every_old, over)
-        self.pair_edited_moves(every_old, under)
+        self.take_moved_lines(every_old, under)
         self.was: dict[FileBlock, int] = {}  # new block to the old length it continues
         for old, news in self.continuing.items():
             spare = len(self.unheld[old])
             for new in news:
-                extra = min(spare, new.block.counted - self.held[new])
-                self.was[new] = self.held[new] + extra
+                extra = min(spare, new.block.counted - len(self.held[new]))
+                self.was[new] = len(self.held[new]) + extra
                 spare -= extra
+
+    def give_back_to_twins(self, kept: dict[tuple[FileBlock, FileBlock], list[int]]) -> None:
+        """Holds each line Git kept in a block that does not continue its own, except in a twin
+        whose block has a line of the same words no block keeps: the twin stands for that line, so
+        the kept one stays free for a copy of its own block."""
+        twin = {
+            n: o
+            for o, news in self.continuing.items()
+            for n in news
+            if n.block.words == o.block.words
+        }
+        kept_of: dict[FileBlock, list[int]] = {}
+        for (_, old), lines in kept.items():
+            kept_of.setdefault(old, []).extend(lines)
+        free: dict[FileBlock, Counter[str]] = {}
+        for (new, old), lines in kept.items():
+            words = old.counted_words()
+            if (o := twin.get(new, old)) is not old and new not in free:
+                free[new] = Counter(o.counted_words().values())
+                free[new].subtract(o.counted_words()[at] for at in kept_of.get(o, ()))
+            for at in lines:
+                if o is not old and free[new][words[at]] > 0:
+                    free[new][words[at]] -= 1
+                else:
+                    self.unheld[old].pop(at, None)
 
     def pair(self, new: FileBlock, old: FileBlock, lines: Iterable[int]) -> None:
         """``new`` continues ``old`` and holds those of ``lines`` no block holds, unless it
@@ -511,13 +521,13 @@ class Continued:
         held = [at for at in lines if at in unheld]
         for at in held:
             del unheld[at]
-        self.held[new] = len(held)
+        self.held[new] = held
         self.continuing.setdefault(old, []).append(new)
 
     def room(self, old: FileBlock) -> int:
         """The lines of ``old`` no block holds and no block continuing it needs to reach its
         length."""
-        needed = sum(n.block.counted - self.held[n] for n in self.continuing.get(old, ()))
+        needed = sum(n.block.counted - len(self.held[n]) for n in self.continuing.get(old, ()))
         return max(len(self.unheld[old]) - needed, 0)
 
     def pair_copies(self, old: list[FileBlock], new: list[FileBlock]) -> None:
@@ -562,54 +572,104 @@ class Continued:
     def pair_edited_moves(self, old: list[FileBlock], new: list[FileBlock]) -> None:
         """Pairs each new block with a block of its kind anywhere whose lines no block holds share
         the words of more than half of its lines with words: code moved and edited in its new
-        place. A block under its cap is never reported, so from a block another continues it takes
-        none of the words that block has, and the rest only when it shares more than half of them.
-        The most lines shared go first, then the pair that leaves the new block least short of its
-        length, both counted when paired, then the new block with the fewest old blocks with room
-        for it, then the old block the fewest new blocks share enough lines with, so that a block
-        with a choice leaves the block another needs, then the longer old block, then the diff's
-        order."""
-        holding: dict[tuple[str, str], list[FileBlock]] = {}
-        for o in old:
-            for said in set(self.unheld[o].values()) - {""}:
-                holding.setdefault((o.block.style, said), []).append(o)
+        place. Each pair is ranked by the counts as they stand when it is chosen: the most lines
+        shared go first, then the pair that leaves the new block least short of its length, then
+        the new block with the fewest old blocks with room for it, then the old block the fewest
+        new blocks share enough lines with, so that a block with a choice leaves the block another
+        needs, then the longer old block, then the diff's order."""
         position = {o: at for at, o in enumerate(old)}
         worded = [[w for w in n.counted_words().values() if w] for n in new]
 
         def rank(at: int, o: FileBlock) -> tuple[int, int, list[int]] | None:
             lines = self.sharing(worded[at], o)
-            n = new[at].block
-            if n.counted <= BLOCK_CAPS[n.style] and o in self.continuing:
-                theirs = {w for c in self.continuing[o] for w in c.block.words}
-                lines = [line for line in lines if self.unheld[o][line] not in theirs]
-                if 2 * len(lines) <= len(self.unheld[o]):
-                    return None
             if 2 * len(lines) <= len(worded[at]):
                 return None
-            return -len(lines), max(n.counted - self.room(o), 0), lines
+            return -len(lines), max(new[at].block.counted - self.room(o), 0), lines
 
-        fitting = []
-        for at, n in enumerate(new):
-            found = dict.fromkeys(
-                o for w in worded[at] for o in holding.get((n.block.style, w), ())
+        fitting: dict[int, dict[FileBlock, tuple[int, int, list[int]]]] = {}
+        for at, olds in enumerate(self.word_matches(old, new)):
+            if pairs := {o: r for o in olds if (r := rank(at, o))}:
+                fitting[at] = pairs
+        while fitting:
+            rivals = Counter(o for pairs in fitting.values() for o in pairs)
+            choices = {at: sum(r[1] == 0 for r in pairs.values()) for at, pairs in fitting.items()}
+            at, o = min(
+                ((at, o) for at, pairs in fitting.items() for o in pairs),
+                key=lambda p: (
+                    *fitting[p[0]][p[1]][:2],
+                    choices[p[0]],
+                    rivals[p[1]],
+                    -p[1].block.counted,
+                    p[0],
+                    position[p[1]],
+                ),
             )
-            fitting.append([(r, o) for o in found if (r := rank(at, o))])
-        rivals = Counter(o for pairs in fitting for _, o in pairs)
-        queue = []
-        for at, pairs in enumerate(fitting):
-            choices = sum(r[1] == 0 for r, _ in pairs)
-            for r, o in pairs:
-                queue.append((*r[:2], choices, rivals[o], -o.block.counted, at, position[o]))
-        heapq.heapify(queue)
-        while queue:
-            shared, short, *order, at, o_at = heapq.heappop(queue)
-            if new[at] in self.held or not (ranked := rank(at, old[o_at])):
+            self.pair(new[at], o, fitting.pop(at)[o][2])
+            for other, pairs in list(fitting.items()):
+                if o in pairs:
+                    if r := rank(other, o):
+                        pairs[o] = r
+                    else:
+                        del pairs[o]
+                if not pairs:
+                    del fitting[other]
+
+    def take_moved_lines(self, old: list[FileBlock], under: list[FileBlock]) -> None:
+        """A new block under its cap that continues none is never reported, so it only takes
+        lines from the spare of an old block a block over its cap continues: the lines whose words
+        it has, beyond those the blocks continuing it lack, from the block it shares most such
+        lines with when they are two or more and more than half of its lines with words. Each
+        block is weighed against the spare as the blocks over their cap left it, so the order of
+        the blocks under it changes nothing."""
+        lacking: dict[FileBlock, Counter[str]] = {}
+        for o, news in self.continuing.items():
+            if any(n.block.counted > BLOCK_CAPS[n.block.style] for n in news):
+                words = o.counted_words()
+                lacking[o] = Counter()
+                for n in news:
+                    lacking[o] += Counter(w for w in n.counted_words().values() if w) - Counter(
+                        words[at] for at in self.held[n]
+                    )
+        if not lacking:
+            return
+        position = {o: at for at, o in enumerate(old)}
+        free = {
+            o: Counter(w for w in self.unheld[o].values() if w) - lacking.get(o, Counter())
+            for o in old
+        }
+        taking = []
+        for n, olds in zip(under, self.word_matches(old, under)):
+            if not any(o in lacking for o in olds):
                 continue
-            if ranked[:2] > (shared, short):
-                # an earlier pair holds some of its lines or needs them now
-                heapq.heappush(queue, (*ranked[:2], *order, at, o_at))
-            elif ranked[2]:
-                self.pair(new[at], old[o_at], ranked[2])
+            said = Counter(w for w in n.counted_words().values() if w)
+            shared = {o: sum(min(c, free[o][w]) for w, c in said.items()) for o in olds}
+            best = min(olds, key=lambda o: (-shared[o], position[o]))
+            if best in lacking and shared[best] >= 2 and 2 * shared[best] > said.total():
+                taking.append((said, best))
+        for said, o in taking:
+            for at, words in list(self.unheld[o].items()):
+                if said[words] > 0 and free[o][words] > 0:
+                    said[words] -= 1
+                    free[o][words] -= 1
+                    del self.unheld[o][at]
+
+    def word_matches(self, old: list[FileBlock], new: list[FileBlock]) -> list[list[FileBlock]]:
+        """For each new block, the old blocks of its kind with a line no block holds whose words
+        it has."""
+        holding: dict[tuple[str, str], list[FileBlock]] = {}
+        for o in old:
+            for said in set(self.unheld[o].values()) - {""}:
+                holding.setdefault((o.block.style, said), []).append(o)
+        return [
+            list(
+                dict.fromkeys(
+                    o
+                    for w in n.counted_words().values()
+                    for o in holding.get((n.block.style, w), ())
+                )
+            )
+            for n in new
+        ]
 
     def sharing(self, said: list[str], old: FileBlock) -> list[int]:
         """The lines of ``old`` no block holds whose words are in ``said``, each at most as many
