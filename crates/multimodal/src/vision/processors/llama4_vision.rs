@@ -32,7 +32,7 @@ use ndarray::Array4;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::{Bf16Steps, PatchGrid, StepsPatchWriter, StepsWriter},
+    pixel_convert::{Bf16Steps, PatchGrid, StepsWriter},
     vision::{
         execution,
         preprocessor_config::PreProcessorConfig,
@@ -390,17 +390,16 @@ impl Llama4VisionProcessor {
     }
 
     /// Writes one image's canvas tiles (and global view behind more than one tile) from
-    /// interleaved RGB into `wire` through `writer`, a reproducing stepped `bfloat16` patch writer
-    /// from [`StepsWriter::patch_writer`]. `wire` must be exactly `plan.tiles() * 3 * block_bytes`
-    /// bytes long.
+    /// interleaved RGB into `wire` through `write`. `wire` must be exactly
+    /// `plan.tiles() * 3 * block_bytes` bytes long.
     #[inline(never)]
     fn write_image_patches(
         &self,
         image: &DynamicImage,
         plan: &Plan,
-        writer: StepsPatchWriter<'_>,
         block_bytes: usize,
         wire: &mut [u8],
+        mut write: impl FnMut(&mut [u8], &[u8], &PatchGrid),
     ) {
         let tile = self.tile_size as usize;
         let (width, height) = plan.resized;
@@ -413,7 +412,7 @@ impl Llama4VisionProcessor {
             grid: (plan.grid.1, plan.grid.0),
             patch: tile,
         };
-        writer.write_patches(main_dst, &resized, &main_layout);
+        write(main_dst, &resized, &main_layout);
         if let Cow::Owned(resized) = resized {
             buffer_pool::recycle(resized);
         }
@@ -423,9 +422,34 @@ impl Llama4VisionProcessor {
                 grid: (1, 1),
                 patch: tile,
             };
-            writer.write_patches(global_dst, &view, &global_layout);
+            write(global_dst, &view, &global_layout);
             buffer_pool::recycle(view);
         }
+    }
+
+    /// Writes every planned image's tiles into `wire` via [`Self::write_image_patches`].
+    #[inline]
+    fn write_batch_patches(
+        &self,
+        images: &[&DynamicImage],
+        plans: &[Plan],
+        block_bytes: usize,
+        wire: &mut [u8],
+        mut write: impl FnMut(&mut [u8], &[u8], &PatchGrid),
+    ) -> usize {
+        let mut written = 0;
+        for (image, plan) in images.iter().zip(plans) {
+            let image_bytes = plan.tiles() * 3 * block_bytes;
+            self.write_image_patches(
+                image,
+                plan,
+                block_bytes,
+                &mut wire[written..written + image_bytes],
+                &mut write,
+            );
+            written += image_bytes;
+        }
+        written
     }
 
     /// The batch's outputs around its tiles, the same for both forms of the
@@ -534,16 +558,13 @@ fn tile_blocks(
 ) {
     let splitter = RgbSplitter::detect();
     let block = tile * tile;
-    // A pooled buffer: a full tile covers it, a partial one clears it first.
+    // A pooled buffer: a full tile covers it, a partial one clears its margin.
     let mut bytes = buffer_pool::take(3 * block);
     for tile_y in 0..rows {
         for tile_x in 0..columns {
             let left = (tile_x * tile).min(width);
             let top = (tile_y * tile).min(height);
             let (inside, filled) = ((width - left).min(tile), (height - top).min(tile));
-            if inside < tile || filled < tile {
-                bytes.fill(0);
-            }
             let (r, rest) = bytes.split_at_mut(block);
             let (g, b) = rest.split_at_mut(block);
             for y in 0..filled {
@@ -551,12 +572,37 @@ fn tile_blocks(
                 let at = y * tile..y * tile + inside;
                 splitter.split(row, &mut r[at.clone()], &mut g[at.clone()], &mut b[at]);
             }
+            if inside < tile || filled < tile {
+                clear_tile_margin(&mut bytes, tile, inside, filled);
+            }
             for (channel, of_channel) in bytes.chunks_exact(block).enumerate() {
                 run(channel, of_channel);
             }
         }
     }
     buffer_pool::recycle(bytes);
+}
+
+/// Zeroes only the uncovered right columns and bottom rows of a partial tile
+/// buffer after the covered `inside` x `filled` pixels have been split.
+#[cold]
+#[inline(never)]
+fn clear_tile_margin(bytes: &mut [u8], tile: usize, inside: usize, filled: usize) {
+    let block = tile * tile;
+    if inside == 0 || filled == 0 {
+        bytes.fill(0);
+        return;
+    }
+    for plane in bytes.chunks_exact_mut(block) {
+        if inside < tile {
+            for row in plane[..filled * tile].chunks_exact_mut(tile) {
+                row[inside..].fill(0);
+            }
+        }
+        if filled < tile {
+            plane[filled * tile..].fill(0);
+        }
+    }
 }
 
 /// Whether Python reads a JSON value as true: null, `false`, zero and an
@@ -650,27 +696,36 @@ impl VisionPreProcessor for Llama4VisionProcessor {
             Ok(reserved) => reserved,
             Err(error) => return Some(Err(error)),
         };
-        let mut written = 0;
-        if let Some(patch_writer) = writer.patch_writer() {
-            for (image, plan) in images.iter().zip(&plans) {
-                let image_bytes = plan.tiles() * 3 * block_bytes;
-                self.write_image_patches(
-                    image,
-                    plan,
-                    patch_writer,
-                    block_bytes,
-                    &mut wire[written..written + image_bytes],
-                );
-                written += image_bytes;
-            }
+        let written = if let Some(patch_writer) = writer.patch_writer() {
+            self.write_batch_patches(
+                images,
+                &plans,
+                block_bytes,
+                &mut wire,
+                |dst, rgb, layout| {
+                    patch_writer.write_patches(dst, rgb, layout);
+                },
+            )
+        } else if let Some(patch_writer) = writer.f32_patch_writer() {
+            self.write_batch_patches(
+                images,
+                &plans,
+                block_bytes,
+                &mut wire,
+                |dst, rgb, layout| {
+                    patch_writer.write_patches(dst, rgb, layout);
+                },
+            )
         } else {
+            let mut written = 0;
             for (image, plan) in images.iter().zip(&plans) {
                 self.write_image(image, plan, |channel, bytes| {
                     writer.write_run(&mut wire[written..written + block_bytes], bytes, channel);
                     written += block_bytes;
                 });
             }
-        }
+            written
+        };
         debug_assert_eq!(written, wire.len(), "the tiles cover the wire");
 
         Some(
@@ -1676,5 +1731,140 @@ mod tests {
         assert_eq_two_pass(&[&empty_w, &good], "empty_first");
         assert_eq_two_pass(&[&good, &empty_h, &good], "empty_middle");
         assert_eq_two_pass(&[&good, &empty_w], "empty_last");
+    }
+
+    /// Pins `clear_tile_margin` directly on sentinel-filled buffers and `tile_blocks`
+    /// across small intra-canvas reuse and isolated dirty pooled 336-px canvases.
+    #[test]
+    fn every_partial_tile_clears_only_its_margin_on_dirty_buffers() {
+        // Direct unit check on sentinel-filled buffers: deterministic in debug and release
+        // for every `(inside, filled)` in `0..=tile` (including empty tiles and 1-px edges).
+        let check_margin = |tile: usize, inside: usize, filled: usize| {
+            let block = tile * tile;
+            let mut buf = vec![0xA5u8; 3 * block];
+            for ch in 0..3 {
+                for y in 0..filled {
+                    for x in 0..inside {
+                        buf[ch * block + y * tile + x] =
+                            ((ch * 31 + y * 7 + x * 3) % 250 + 1) as u8;
+                    }
+                }
+            }
+            clear_tile_margin(&mut buf, tile, inside, filled);
+            for ch in 0..3 {
+                for y in 0..tile {
+                    for x in 0..tile {
+                        let want = if inside > 0 && filled > 0 && x < inside && y < filled {
+                            ((ch * 31 + y * 7 + x * 3) % 250 + 1) as u8
+                        } else {
+                            0
+                        };
+                        assert_eq!(
+                            buf[ch * block + y * tile + x],
+                            want,
+                            "clear_tile_margin tile={tile} inside={inside} filled={filled} ({x},{y}) ch={ch}"
+                        );
+                    }
+                }
+            }
+        };
+        for tile in [1usize, 3, 16] {
+            for inside in 0..=tile {
+                for filled in 0..=tile {
+                    check_margin(tile, inside, filled);
+                }
+            }
+        }
+        for (inside, filled) in [
+            (0, 0),
+            (0, 336),
+            (336, 0),
+            (1, 336),
+            (335, 336),
+            (336, 1),
+            (336, 335),
+            (1, 1),
+            (335, 335),
+            (336, 336),
+        ] {
+            check_margin(336, inside, filled);
+        }
+
+        let check_canvas = |tile: usize,
+                            (rows, cols): (usize, usize),
+                            width: usize,
+                            height: usize,
+                            seed_pool: bool| {
+            if seed_pool {
+                // Seed the isolated test pool with a dirty 0xA5 336-px tile buffer (>=256 KiB).
+                let mut dirty = buffer_pool::take(3 * tile * tile);
+                dirty.fill(0xA5);
+                buffer_pool::recycle(dirty);
+            }
+            let rgb: Vec<u8> = (0..width * height * 3)
+                .map(|i| ((i * 37 + 13) % 251 + 1) as u8)
+                .collect();
+            let mut got = Vec::with_capacity(rows * cols * 3 * tile * tile);
+            tile_blocks(&rgb, (width, height), (rows, cols), tile, |_, bytes| {
+                got.extend_from_slice(bytes);
+            });
+            let block = tile * tile;
+            assert_eq!(got.len(), rows * cols * 3 * block);
+            for ty in 0..rows {
+                for tx in 0..cols {
+                    let base = (ty * cols + tx) * 3 * block;
+                    for y in 0..tile {
+                        let py = ty * tile + y;
+                        for x in 0..tile {
+                            let px = tx * tile + x;
+                            let want = if px < width && py < height {
+                                let at = (py * width + px) * 3;
+                                [rgb[at], rgb[at + 1], rgb[at + 2]]
+                            } else {
+                                [0, 0, 0]
+                            };
+                            for (ch, w) in want.into_iter().enumerate() {
+                                let actual = got[base + ch * block + y * tile + x];
+                                assert_eq!(
+                                    actual, w,
+                                    "tile={tile} {width}x{height} ({tx},{ty}) ({x},{y}) ch={ch}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        // Small tiles (<256 KiB pool floor) are unpooled; dirt comes from earlier tiles
+        // in the same 3x3 canvas reusing the tile buffer.
+        for tile in [3usize, 16] {
+            let side = 3 * tile;
+            for width in 0..=side {
+                for height in 0..=side {
+                    check_canvas(tile, (3, 3), width, height, false);
+                }
+            }
+        }
+        // 336-px tiles (338,688 B >= 256 KiB) run under an isolated test pool so
+        // parallel tests cannot steal the seeded 0xA5 buffer.
+        static TEST_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&TEST_POOL, || {
+            for (grid, w, h) in [
+                ((1, 1), 336, 336),
+                ((1, 1), 335, 336),
+                ((1, 1), 1, 336),
+                ((1, 1), 336, 335),
+                ((1, 1), 336, 1),
+                ((1, 1), 335, 335),
+                ((1, 1), 1, 1),
+                ((2, 2), 672, 504),
+                ((2, 2), 500, 672),
+                ((2, 2), 335, 335),
+                ((2, 2), 0, 0),
+            ] {
+                check_canvas(336, grid, w, h, true);
+            }
+        });
     }
 }
