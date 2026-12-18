@@ -1,12 +1,9 @@
-//! The pair route where Grand Central places the pair. Each case's
-//! gateway starts the engine by its own start (`grand_central: on`),
-//! over a table that holds a scorer of the case's own and under a supplied
-//! document that names that scorer on the decode side.
+//! Grand Central pair routing through the gateway's engine startup and HTTP dispatch.
 
 use std::sync::{atomic::AtomicBool, Mutex, PoisonError};
 
 use smg_grand_central::{
-    document::{DecodePick, PolicySpec},
+    document::{CanarySpec, DecodePick, PolicySpec, ProfileNames},
     engine::{Candidate, Decision, RequestFacts, Scorer, Target, TieBand, WorkerId},
     stages::{Lifecycle, StageRegistry},
     tracking::{EventSet, Lease, Outcome, ReleaseReason, Side},
@@ -16,36 +13,47 @@ use super::*;
 use crate::{
     app_context::AppContextBuilder,
     config::{RouterConfig, RoutingMode},
-    middleware::scheduler::{Class, StaticTenantPolicyResolver},
     routers::common::{
         place_request::callers::{asking, OWN_TENANT},
+        placement::hold::{limited_spec, until},
         snapshot::WorkerMonitor,
     },
 };
 
-/// The case's stage, as its table and its document name it.
 const STAGE: &str = "of-the-case";
 
-/// A pair router of a gateway that runs Grand Central, and the load
-/// monitor its engine reads. The gateway's own start builds the engine over
-/// `stages`, under the stock pair document with [`STAGE`] alone ranking its
-/// decode side. `decode` says when that side is picked: with the prefill,
-/// or behind it.
 fn pair_router_under(stages: &StageRegistry, decode: DecodePick) -> (PDRouter, WorkerMonitor) {
     pair_router_with(stages, decode, None)
 }
 
-/// [`pair_router_under`], and where `canary` names a profile, under a
-/// document whose binding names a canary. The canary's decode profile
-/// bears that name and is the one [`STAGE`] ranks: the binding's own decode
-/// profile stays the stock one, which names the stage nowhere. Beside the
-/// name stands what the canary takes its pairs by, the field of a JSON
-/// object: a share, or its tenants.
+/// For a canary, [`pair_document`] takes a profile name and JSON with `percent` or `tenants`.
 fn pair_router_with(
     stages: &StageRegistry,
     decode: DecodePick,
     canary: Option<(&str, Value)>,
 ) -> (PDRouter, WorkerMonitor) {
+    pair_router_beside(stages, decode, canary, false)
+}
+
+fn pair_router_beside(
+    stages: &StageRegistry,
+    decode: DecodePick,
+    canary: Option<(&str, Value)>,
+    beside_a_match: bool,
+) -> (PDRouter, WorkerMonitor) {
+    let document = pair_document(decode, canary, beside_a_match);
+    pair_router_started(&pair_config(document, false), stages)
+}
+
+/// [`STAGE`] is the sole scorer for the binding's decode profile unless a canary is supplied.
+/// Then only the canary uses it and the binding keeps its stock profile.
+/// `decode` controls whether to pick the decode with or after prefill.
+/// `beside_a_match` prepends a long-prompt binding that shares the canary, if any.
+fn pair_document(
+    decode: DecodePick,
+    canary: Option<(&str, Value)>,
+    beside_a_match: bool,
+) -> PolicySpec {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
     document.generation = 1;
@@ -55,16 +63,23 @@ fn pair_router_with(
     let ranked = canary.as_ref().map_or("decode", |(name, _)| *name);
     document.profiles.insert(ranked.into(), side);
     if let Some((name, mut canary)) = canary {
-        canary["profiles"] = json!({"decode": name});
-        let canary = serde_json::from_value(canary).expect("a canary");
+        canary["profile"] = json!({"decode": name});
+        let canary: CanarySpec = serde_json::from_value(canary).expect("a canary");
+        for tenant in &canary.tenants {
+            document.tenants.entry(tenant.clone()).or_default();
+        }
         document.bindings[0].canary = Some(canary);
     }
+    if beside_a_match {
+        let mut long = document.bindings[0].clone();
+        let sized = json!({"min": 4096});
+        long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
+        document.bindings.insert(0, long);
+    }
     document.plans.pd_pair.decode = decode;
-    pair_router_started(&pair_config(document, false), stages)
+    document
 }
 
-/// The configuration of a pair gateway that runs Grand Central under
-/// `document`, with the priority scheduler on where `scheduler`.
 fn pair_config(document: PolicySpec, scheduler: bool) -> RouterConfig {
     RouterConfig {
         mode: RoutingMode::PrefillDecode {
@@ -80,9 +95,7 @@ fn pair_config(document: PolicySpec, scheduler: bool) -> RouterConfig {
     }
 }
 
-/// A pair router of the gateway `config` describes, and the load monitor
-/// its engine reads. The gateway's own start builds the engine over
-/// `stages`, under the configuration's document.
+/// The engine reads load from the returned monitor.
 fn pair_router_started(config: &RouterConfig, stages: &StageRegistry) -> (PDRouter, WorkerMonitor) {
     let router = create_test_pd_router();
     let monitor = WorkerMonitor::new(
@@ -103,7 +116,6 @@ fn pair_router_started(config: &RouterConfig, stages: &StageRegistry) -> (PDRout
     (router, monitor)
 }
 
-/// The table of a host: the stock stages and the case's scorer.
 fn table_with(scorer: impl Fn() -> Box<dyn Scorer> + Send + Sync + 'static) -> StageRegistry {
     let mut stages = StageRegistry::builtin();
     stages.scorer(STAGE, scorer).expect("a free name");
@@ -112,10 +124,8 @@ fn table_with(scorer: impl Fn() -> Box<dyn Scorer> + Send + Sync + 'static) -> S
 
 // ---- the rank on the wire ------------------------------------------------------------------
 
-/// The ranks of the decode engine below.
 const RANKS: usize = 4;
 
-/// A scorer that puts first the row whose rank the case wants next.
 #[derive(Debug)]
 struct WantsRank(Arc<AtomicUsize>);
 
@@ -142,14 +152,8 @@ impl Scorer for WantsRank {
     }
 }
 
-/// A decode engine of four ranks stands in the registry as four worker
-/// objects, one a rank, behind one address. The engine picks a row, and the
-/// rank the decode side is sent with is that row's own: each request names
-/// the rank its scorer put first, in an order no turn over the ranks gives.
-/// No rank choice runs behind the pick: beside an engine the gateway's rank
-/// scheduler is refused at the start
-/// (`the_rank_option_beside_a_supplied_document_is_refused_by_name`). The
-/// prefill worker has no rank, and neither side is sent one for it.
+/// Startup rejects the rank scheduler with a supplied spec. Consecutive repeats rule out
+/// round-robin selection across the ranks at one address.
 #[tokio::test]
 async fn the_decode_sides_rank_on_the_wire_is_the_picked_rows_own() {
     let (prefill_url, prefill_seen) = spawn_recording_stub("{}").await;
@@ -193,12 +197,10 @@ async fn the_decode_sides_rank_on_the_wire_is_the_picked_rows_own() {
     }
 }
 
-/// The rank header of each request a server took, in the order it took
-/// them.
+/// Rank headers in request order, including absent headers.
 type Ranks = Arc<Mutex<Vec<Option<String>>>>;
 
-/// A server that writes down the rank header of each request and answers a
-/// chat completion. It runs `then` as it answers.
+/// `then` runs after recording the rank and before returning the chat response.
 async fn spawn_noting_rank(then: impl Fn() + Clone + Send + Sync + 'static) -> (String, Ranks) {
     let ranks = Ranks::default();
     let log = Arc::clone(&ranks);
@@ -219,13 +221,11 @@ async fn spawn_noting_rank(then: impl Fn() + Clone + Send + Sync + 'static) -> (
     (spawn_stub(app).await, ranks)
 }
 
-/// The rank headers `ranks` holds, taken out.
 fn noted(ranks: &Ranks) -> Vec<Option<String>> {
     std::mem::take(&mut *ranks.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// A worker object of the runtime whose pair goes out prefill first, one
-/// rank of `ranks` where a rank is given, ready.
+/// For these vLLM rows the router sends prefill first, allowing a later `AfterPrefill` pick.
 fn sequential_row(
     url: &str,
     worker_type: WorkerType,
@@ -244,8 +244,7 @@ fn sequential_row(
     row
 }
 
-/// One chat request through the pair route, answered whole.
-async fn one_chat(router: &PDRouter) {
+async fn chat_answer(router: &PDRouter) -> Response {
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let chat: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "m",
@@ -253,20 +252,19 @@ async fn one_chat(router: &PDRouter) {
         "messages": [{"role": "user", "content": "hi"}],
     }))
     .expect("valid chat request");
-    let response = router
+    router
         .route_chat(None, &tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
-        .await;
+        .await
+}
+
+async fn one_chat(router: &PDRouter) {
+    let response = chat_answer(router).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
     drop(body.expect("the decode's answer"));
 }
 
-/// A pair that goes out prefill first names each side's rank on the wire
-/// too. Two decode engines of two ranks stand in the registry as four worker
-/// objects, and the prefill engine's two ranks as two. The engine picks a
-/// row, and the rank header of the decode's request is that row's own: each
-/// request names the rank its scorer put first, whichever of the two
-/// engines took it. The prefill's request names a rank of its own engine.
+/// Either decode engine may receive the request. The prefill rank belongs to its own engine.
 #[tokio::test]
 async fn a_pair_sent_prefill_first_names_the_picked_rows_rank() {
     let (prefill_url, to_prefill) = spawn_noting_rank(|| ()).await;
@@ -302,13 +300,7 @@ async fn a_pair_sent_prefill_first_names_the_picked_rows_rank() {
     }
 }
 
-/// A decode that moves behind its prefill's answer is sent the rank of the
-/// row it moved to. One decode engine of two ranks stands in the registry
-/// as two worker objects. The scorer puts rank 0 in front until the prefill
-/// has answered and rank 1 from then on, under a document that picks the
-/// decode behind its prefill: the request goes out with rank 1, the row the
-/// later decision named, and not with the rank of the row named first. A
-/// prefill registered once is sent no rank.
+/// Changing the preferred rank as prefill answers distinguishes the two picks.
 #[tokio::test]
 async fn a_decode_that_moved_is_sent_the_rank_of_the_row_it_moved_to() {
     let wanted = Arc::new(AtomicUsize::new(0));
@@ -338,11 +330,8 @@ async fn a_decode_that_moved_is_sent_the_rank_of_the_row_it_moved_to() {
 
 // ---- which attempt asks its decode again ---------------------------------------------------
 
-/// The attempt of a pair sent prefill first hands its dispatch the ask for
-/// a decode Grand Central placed, and none for a decode the classic
-/// policies picked: that pair's attempt builds no ask. Under the MoRI-IO
-/// connector no decode is asked again, the engine's neither: that prefill
-/// was told of its decode.
+/// On the prefill-first path, classic policies never ask for a second decode pick.
+/// Even with Grand Central, MoRI-IO fixes the decode because the prefill already knows its peer.
 #[tokio::test]
 async fn an_attempt_asks_again_the_decode_the_engine_placed_and_no_other() {
     let rows = |router: &PDRouter| {
@@ -393,8 +382,8 @@ async fn an_attempt_asks_again_the_decode_the_engine_placed_and_no_other() {
 
 // ---- a decode decided behind its prefill ---------------------------------------------------
 
-/// What the scorer and the engines' servers said, in the order they said
-/// it.
+/// Scorer and server events in order. One decision may call its scorer more than once.
+/// Read and drop the full response before checking for decode completion.
 type Said = Arc<Mutex<Vec<String>>>;
 
 fn say(said: &Said, word: impl Into<String>) {
@@ -402,10 +391,8 @@ fn say(said: &Said, word: impl Into<String>) {
     said.push(word.into());
 }
 
-/// A scorer that takes every word of a lease, so the engine leases each
-/// pick under it, and writes down each time it is asked and each word it is
-/// told. Until the prefill has answered it puts `first` in front, and from
-/// then on `later`: the rows of a later instant rank another way.
+/// Subscribing to lease events makes the engine lease each pick. The scorer prefers `first`
+/// until the prefill answers, then `later`.
 #[derive(Debug)]
 struct Hears {
     said: Said,
@@ -448,8 +435,7 @@ impl Scorer for Hears {
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        // How often one decision asks its scorer is the engine's own: asked
-        // twice in a row is written once. A word of a lease is always written.
+        // Collapse consecutive scores, keeping every lease event.
         let asked_last = {
             let said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
             said.last().is_some_and(|word| word == "scored")
@@ -473,8 +459,7 @@ impl Scorer for Hears {
     }
 }
 
-/// A server that writes `word` down for each request and answers `reply`.
-/// With `answered` it is the prefill's: it raises the mark as it answers.
+/// When given `answered`, the prefill sets it as it replies so [`Hears`] can change its ranking.
 async fn spawn_saying(
     said: &Said,
     word: &'static str,
@@ -495,18 +480,13 @@ async fn spawn_saying(
     .await
 }
 
-/// What the [`Hears`] scorer and three engines' servers say of one chat, in
-/// the order they say it, through the pair router `started` makes over the
-/// scorer's table. A prefill and two decodes stand in the registry, of the
-/// runtime whose pair goes out prefill first. Until the prefill has answered
-/// the scorer puts one decode in front, and from then on the other.
 async fn said_of_one_chat(
     started: impl FnOnce(StageRegistry) -> (PDRouter, WorkerMonitor),
 ) -> Vec<String> {
     said_of_one_chat_as("test-tenant", started).await
 }
 
-/// [`said_of_one_chat`] for a chat of the tenant whose key is `tenant`.
+/// [`Hears`] and all three servers share one log so their events can be checked in order.
 async fn said_of_one_chat_as(
     tenant: &str,
     started: impl FnOnce(StageRegistry) -> (PDRouter, WorkerMonitor),
@@ -573,7 +553,6 @@ async fn said_of_one_chat_as(
         .route_chat(None, &tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
         .await;
     assert_eq!(response.status(), StatusCode::OK);
-    // The decode side has ended once its answer is read whole and let go.
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
     drop(body.expect("the decode's answer"));
 
@@ -581,9 +560,8 @@ async fn said_of_one_chat_as(
     heard.clone()
 }
 
-/// What one chat says where the profile the scorer ranks decides the pair's
-/// decode side both times: at the pair's first decision, and behind the
-/// prefill's answer.
+/// Here the same profile scores both picks. `AfterPrefill` leases only the prefill at first.
+/// Prefill completion falls between decode issue and dispatch. Neither side gets a release event.
 const DECIDED_TWICE: [&str; 10] = [
     "scored",
     "issued Prefill",
@@ -597,40 +575,16 @@ const DECIDED_TWICE: [&str; 10] = [
     "ended Decode",
 ];
 
-/// A pair goes out prefill first under a document that picks its decode
-/// behind the prefill, and the decode side's scorer hears the request's
-/// words in one order with the two engines. The pair's first decision
-/// books the prefill alone. When the prefill has answered the route asks
-/// the decode again: the scorer is asked once more, the decode it now puts
-/// first is issued, and the prefill side's end is told then, where the
-/// route learned the prefill answered and not at the response's end. The
-/// decode's dispatch follows, the request goes to the decode decided
-/// behind the prefill and not to the one named first, and the decode's end
-/// is the response's. No side is told twice, and none is released.
 #[tokio::test]
 async fn a_decode_decided_behind_its_prefill_is_heard_behind_the_prefills_answer() {
     let started = |stages: StageRegistry| pair_router_under(&stages, DecodePick::AfterPrefill);
     assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
 }
 
-/// The canary's decode profile in the case below.
 const NEXT: &str = "next-d";
 
-/// A gateway takes a canary on a pair's binding, and a pair the canary
-/// takes is the canary's at both of its decisions. The table is a host's
-/// as the gateway's start makes it (`RouterConfig::hosted_stages`): its sum
-/// of the placing calls says that a later decode is handed its pair's
-/// first decision, and without that word the start refuses the document by
-/// the canary's path. The canary takes every pair, and its decode profile
-/// alone names the case's scorer.
-///
-/// The pair's first decision is the canary's: the scorer is asked, and the
-/// decode side's one selection is counted under the canary's profile.
-/// Behind the prefill's answer the route asks the decode again of the
-/// placement that holds that decision: the scorer is asked once more, and
-/// the request goes to the decode it puts first then. A later decode
-/// handed no first decision is the binding's own profile's, which asks no
-/// scorer.
+/// Startup rejects the pair canary at its path unless the host promises to pass the first
+/// decision to the later pick. Without it that pick would use the binding's own profile.
 #[test]
 fn a_pair_its_canary_takes_is_the_canarys_at_both_decisions() {
     let started = |stages: StageRegistry| {
@@ -647,8 +601,7 @@ fn a_pair_its_canary_takes_is_the_canarys_at_both_decisions() {
     let said = metrics::with_local_recorder(&recorder, chat);
     assert_eq!(said, DECIDED_TWICE);
 
-    // One selection of the decode side, counted at the pair's first
-    // decision under the canary's profile: the later decode counts none.
+    // Only the first decision counts a decode selection, under the canary profile.
     let rendered = recorder.handle().render();
     let of_decodes = |line: &&str| {
         line.starts_with("smg_worker_selection_total{") && line.contains("worker_type=\"decode\"")
@@ -661,18 +614,7 @@ fn a_pair_its_canary_takes_is_the_canarys_at_both_decisions() {
     );
 }
 
-/// A pair's canary by `tenants` takes its tenants' pairs through the pair
-/// router, and no other tenant's: the route states its request's caller
-/// where the engine decides. The table is this gateway's own
-/// (`RouterConfig::stage_table`), which says it states a request's tenant.
-/// The canary lists one tenant, and its decode profile alone names the
-/// case's scorer.
-///
-/// A chat of that tenant is the canary's at both decisions. The scorer is
-/// asked at the pair's first decision, and once more behind the prefill's
-/// answer: the decode's answer keeps what the route stated, and states it
-/// again. A chat of another tenant is the binding's own at both: nobody
-/// asks the scorer, and one decode is sent the request.
+/// `stage_table` declares tenant support. The route must pass the same tenant at both decisions.
 #[tokio::test]
 async fn a_pairs_canary_by_tenants_takes_its_tenants_pairs_and_no_others() {
     let started = |stages: StageRegistry| {
@@ -691,17 +633,58 @@ async fn a_pairs_canary_by_tenants_takes_its_tenants_pairs_and_no_others() {
     assert_eq!(said.iter().filter(asked).count(), 1, "{said:?}");
 }
 
+#[tokio::test]
+async fn a_pairs_canary_beside_a_match_is_the_canarys_at_both_decisions() {
+    let started = |stages: StageRegistry| {
+        let stages = RouterConfig::hosted_stages(Some(stages));
+        let every = json!({"percent": 100});
+        pair_router_beside(&stages, DecodePick::AfterPrefill, Some((NEXT, every)), true)
+    };
+    assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
+}
+
+#[tokio::test]
+async fn a_pairs_canary_beside_two_decode_profiles_is_the_canarys_at_both_decisions() {
+    let started = |stages: StageRegistry| {
+        let stages = RouterConfig::hosted_stages(Some(stages));
+        let every = json!({"percent": 100});
+        let canary = Some((NEXT, every));
+        let mut document = pair_document(DecodePick::AfterPrefill, canary, true);
+        let twin = document.profiles["decode"].clone();
+        document.profiles.insert("long-d".into(), twin);
+        let Some(ProfileNames::Sides(long)) = &mut document.bindings[0].profile else {
+            panic!("a pair binding names its profiles by side");
+        };
+        long.insert("decode".to_owned(), "long-d".to_owned());
+        pair_router_started(&pair_config(document, false), &stages)
+    };
+    assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
+}
+
+/// Only the chat binding's canary uses [`STAGE`], so the log distinguishes the two canaries.
+#[tokio::test]
+async fn a_canarys_pair_is_asked_again_by_the_canary_of_its_own_binding() {
+    let started = |stages: StageRegistry| {
+        let stages = RouterConfig::hosted_stages(Some(stages));
+        let every = json!({"percent": 100});
+        let canary = Some((NEXT, every));
+        let mut document = pair_document(DecodePick::AfterPrefill, canary, true);
+        let twin = document.profiles["decode"].clone();
+        document.profiles.insert("long-next".into(), twin);
+        let long = document.bindings[0].canary.as_mut();
+        let ProfileNames::Sides(long) = &mut long.expect("the long prompts' canary").profile else {
+            panic!("a pair's canary names its profiles by side");
+        };
+        long.insert("decode".to_owned(), "long-next".to_owned());
+        pair_router_started(&pair_config(document, false), &stages)
+    };
+    assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
+}
+
 // ---- the ask keeps the shape the two sides were built for ----------------------------------
 
-/// A pair goes out prefill first under a document that picks its decode
-/// behind the prefill, and the decode its scorer puts in front there is a
-/// MoRI-IO engine. The two sides were built for the decode named first,
-/// which is no such engine: the prefill was told of no transfer, and a
-/// MoRI-IO decode would wait for one that never comes. So the route's rule
-/// at the ask refuses that engine, and the request goes to the decode named
-/// first. The prefill reports no transport, so the pair index pairs it with
-/// either decode. The scorer is asked behind the prefill's answer: the
-/// decode is asked again, and it is the rule that keeps it where it was.
+/// The prefill reports no transport, so the pair index allows both decodes. The second pick
+/// must exclude MoRI-IO because it would wait for a transfer the prefill never set up.
 #[tokio::test]
 async fn a_decode_asked_again_does_not_move_to_a_moriio_engine() {
     let said = Said::default();
@@ -782,7 +765,6 @@ async fn a_decode_asked_again_does_not_move_to_a_moriio_engine() {
 
 // ---- the request's output limit ------------------------------------------------------------
 
-/// A scorer that writes down the output limit of each request it is shown.
 #[derive(Debug)]
 struct NotesLimit(Said);
 
@@ -806,18 +788,8 @@ impl Scorer for NotesLimit {
     }
 }
 
-/// The pair route states the body's output limit to the engine. A chat
-/// that asks for at most 50 tokens goes out prefill first under a document
-/// that picks its decode behind the prefill. The decode side's scorer is
-/// asked at the pair's first decision and again behind the prefill's
-/// answer, and the request it is shown states 50 both times: the attempt
-/// reads the leased body for the first, and the decode's answer keeps the
-/// limit for the second. How often one decision asks its scorer is the
-/// engine's own, so each side of the prefill's answer holds one ask or
-/// more.
-///
-/// The same holds under prefill admission, where the selection runs inside
-/// the admission's own lock, once a pass: the reading is made there.
+/// Each attempt reads the output limit from the leased body and retains it for the later pick.
+/// With prefill admission, selection reads it once per pass under the admission lock.
 #[tokio::test]
 async fn the_engine_reads_the_output_limit_a_pair_request_states() {
     for admission in [false, true] {
@@ -863,9 +835,8 @@ async fn the_engine_reads_the_output_limit_a_pair_request_states() {
     }
 }
 
-/// A decode server that writes `a decode is asked` down for each request.
-/// While `refuses` is raised it answers a 500 of its own and lowers the
-/// mark, so the servers that share one mark refuse one request among them.
+/// Servers sharing `refuses` return one 500 between them when the flag is set.
+/// Each attempt's log runs from the first decision through `a decode is asked`.
 async fn spawn_decode_refusing_once(said: &Said, refuses: &Arc<AtomicBool>) -> String {
     let (said, refuses) = (Arc::clone(said), Arc::clone(refuses));
     spawn_stub(axum::Router::new().fallback(axum::routing::any(move || {
@@ -884,12 +855,7 @@ async fn spawn_decode_refusing_once(said: &Said, refuses: &Arc<AtomicBool>) -> S
     .await
 }
 
-/// A retried attempt states the limit again. Three decode engines stand
-/// behind one prefill, and the decode the first attempt is sent to answers
-/// a 500 of its own, so the route sends the pair once more. The second
-/// attempt ranks the two decodes left and reads 50, at its first decision
-/// and again behind the prefill's second answer: each attempt reads the
-/// leased body where it is made, the first and every one behind it.
+/// Three decodes leave two to rank on retry after the first returns 500.
 #[tokio::test]
 async fn the_engine_reads_the_output_limit_a_retried_attempt_states() {
     let said = Said::default();
@@ -917,7 +883,6 @@ async fn the_engine_reads_the_output_limit_a_retried_attempt_states() {
     one_chat(&router).await;
 
     let order = said.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    // An attempt's words run from its first decision to its decode's request.
     let attempts: Vec<&[String]> = order
         .split_inclusive(|word| word == "a decode is asked")
         .collect();
@@ -938,14 +903,93 @@ async fn the_engine_reads_the_output_limit_a_retried_attempt_states() {
     }
 }
 
+// ---- a limit in `enforce` ------------------------------------------------------------------
+
+/// Count arrivals before waiting so the test can observe a prefill holding its slot.
+async fn spawn_prefill_behind(
+    gate: &Arc<tokio::sync::Semaphore>,
+    asked: &Arc<AtomicUsize>,
+) -> String {
+    let (gate, asked) = (Arc::clone(gate), Arc::clone(asked));
+    spawn_stub(axum::Router::new().fallback(axum::routing::any(move || {
+        let (gate, asked) = (Arc::clone(&gate), Arc::clone(&asked));
+        async move {
+            asked.fetch_add(1, Ordering::Relaxed);
+            let open = gate.acquire().await;
+            drop(open.expect("the gate is never closed"));
+            let handoff =
+                r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#;
+            ([(CONTENT_TYPE, "application/json")], handoff)
+        }
+    })))
+    .await
+}
+
+/// The prefill has one active slot and one queue slot.
+fn pair_router_limiting() -> (PDRouter, WorkerMonitor, Arc<PrefillAdmission>) {
+    let document = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = document.expect("the pair presets");
+    document.generation = 1;
+    let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
+    let document = limited_spec(document, limits);
+    let stages = StageRegistry::builtin();
+    let (mut router, monitor) = pair_router_started(&pair_config(document, false), &stages);
+    let admission = Arc::new(PrefillAdmission::new(1, 1, PENDING_ANSWER));
+    router.prefill_admission = Some(Arc::clone(&admission));
+    (router, monitor, admission)
+}
+
+/// The second chat spends the last unit on arrival. When its slot opens, `asked_again` keeps
+/// its own charge from causing a refusal.
+#[tokio::test]
+async fn a_chat_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
+    let (router, _monitor, admission) = pair_router_limiting();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let prefill_url = spawn_prefill_behind(&gate, &asked).await;
+    let said = Said::default();
+    let chat_completion = r#"{"object":"chat.completion"}"#;
+    let decode_url = spawn_saying(&said, "a decode is asked", chat_completion, None).await;
+    for worker in sequential_pair(prefill_url, decode_url) {
+        router.worker_registry.register_or_replace(worker);
+    }
+
+    let (first, second) = (chat_answer(&router), chat_answer(&router));
+    tokio::pin!(first, second);
+    let kept = || asked.load(Ordering::Relaxed) == 1;
+    tokio::select! {
+        biased;
+        early = &mut first => panic!("answered behind a shut gate: {}", early.status()),
+        () = until("the first chat's prefill is asked", kept) => {}
+    }
+    let queued = || admission.queued_requests() == 1;
+    tokio::select! {
+        biased;
+        early = &mut first => panic!("answered behind a shut gate: {}", early.status()),
+        early = &mut second => panic!("answered ahead of the slot: {}", early.status()),
+        () = until("the second chat queues for the slot", queued) => {}
+    }
+
+    gate.add_permits(1);
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        second.status(),
+        StatusCode::OK,
+        "its own charge does not refuse the chat that waited"
+    );
+
+    let late = chat_answer(&router).await;
+    assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+    let code = error::extract_error_code_from_response(&late);
+    assert_eq!(code, placement::POLICY_RATE_LIMIT_CODE);
+    assert!(late.headers().contains_key(RETRY_AFTER));
+}
+
 // ---- the request's caller ------------------------------------------------------------------
 
-/// The prefill profiles of [`callers_pair_router`]'s document, each named
-/// as its own scorer is.
 const PROFILES: [&str; 3] = ["own", "high", "rest"];
 
-/// A scorer that ranks every worker alike and says its profile's name for
-/// each request it is shown.
 #[derive(Debug)]
 struct SaysProfile(Said, &'static str);
 
@@ -963,19 +1007,19 @@ impl Scorer for SaysProfile {
     }
 }
 
-/// A pair router whose engine finds a pair's binding by the pair's caller,
-/// over two prefills and the decodes at `decode_urls`. The stock pair
-/// document is stated by three bindings that differ in their prefill
-/// profile: the pairs of [`OWN_TENANT`] go to `own`, every other pair in
-/// the band of `interactive` or over it to `high`, and the rest to `rest`.
-/// Each profile's scorer says its name into `said`. The table is this
-/// gateway's own with its priority scheduler on, which says it states a
-/// request's tenant and its band, and every tenant's highest class is
-/// `system`. Each prefill says `the prefill answers`.
+/// With the priority scheduler on, each prefill scorer logs its profile name. [`OWN_TENANT`]
+/// gets `own` at any priority. Other tenants get `high` above `default` (`interactive` or higher)
+/// and `rest` otherwise. The wildcard lets every tenant request up to priority 200.
 async fn callers_pair_router(said: &Said, decode_urls: Vec<String>) -> PDRouter {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
     document.generation = 1;
+    document.tenants.entry(OWN_TENANT.to_owned()).or_default();
+    document
+        .tenants
+        .entry("*".to_owned())
+        .or_default()
+        .max_priority = Some(200);
     let prefill = document.profiles.remove("prefill");
     let prefill = prefill.expect("the prefill side's profile");
     let plain = serde_json::to_value(&document.bindings[0]).expect("a binding");
@@ -995,7 +1039,7 @@ async fn callers_pair_router(said: &Said, decode_urls: Vec<String>) -> PDRouter 
         profile.pick = "best".into();
         document.profiles.insert(word.into(), profile);
         let mut binding = plain.clone();
-        binding["profiles"]["prefill"] = json!(word);
+        binding["profile"]["prefill"] = json!(word);
         for (field, value) in matcher.as_object().expect("a matcher's fields") {
             binding["match"][field] = value.clone();
         }
@@ -1005,8 +1049,6 @@ async fn callers_pair_router(said: &Said, decode_urls: Vec<String>) -> PDRouter 
     let config = pair_config(document, true);
     let stages = config.stage_table(Some(own));
     let (router, _monitor) = pair_router_started(&config, &stages);
-    let classes = StaticTenantPolicyResolver::with_default(Class::System);
-    router.policy_registry.callers().set_classes(classes);
 
     let handoff = r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#;
     for _ in 0..2 {
@@ -1021,8 +1063,6 @@ async fn callers_pair_router(said: &Said, decode_urls: Vec<String>) -> PDRouter 
     router
 }
 
-/// One chat of the tenant whose key is `tenant` through the pair route,
-/// under `headers`, answered whole.
 async fn chat_as(router: &PDRouter, tenant: &str, headers: Option<&HeaderMap>) {
     let tenant = TenantRequestMeta::new(TenantKey::new(tenant));
     let chat: ChatCompletionRequest = serde_json::from_value(json!({
@@ -1038,13 +1078,10 @@ async fn chat_as(router: &PDRouter, tenant: &str, headers: Option<&HeaderMap>) {
     drop(body.expect("the decode's answer"));
 }
 
-/// What was said since the last read, taken out.
 fn said_since(said: &Said) -> Vec<String> {
     std::mem::take(&mut *said.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// The profiles among `words`, a name once where it stands in a row: how
-/// often one decision asks its scorer is the engine's own.
 fn profiles_of(words: &[String]) -> Vec<&str> {
     let named = words.iter().map(String::as_str);
     let mut profiles: Vec<&str> = named.filter(|word| PROFILES.contains(word)).collect();
@@ -1052,12 +1089,7 @@ fn profiles_of(words: &[String]) -> Vec<&str> {
     profiles
 }
 
-/// The pair route states its request's caller to the engine, and a pair is
-/// decided by the binding its caller names. The tenant's own profile takes
-/// the pairs of its tenant and no other's, in any band. The bands' profile
-/// takes another tenant's pair in a band over `default`, and the last
-/// binding every other pair. A rerank charges no tenant, and states its
-/// caller all the same: the tenant's profile takes it.
+/// Rerank still supplies the caller even though it charges no tenant.
 #[tokio::test]
 async fn a_pair_is_decided_by_the_binding_its_caller_names() {
     let said = Said::default();
@@ -1090,11 +1122,7 @@ async fn a_pair_is_decided_by_the_binding_its_caller_names() {
     assert_eq!(profiles_of(&said_since(&said)), ["own"]);
 }
 
-/// A retried attempt states the caller again. The decode the first attempt
-/// is sent to answers a 500 of its own, so the route sends the pair once
-/// more. Each attempt reads the caller where it is made, so the tenant's
-/// own profile decides the first attempt and the one behind it, and no
-/// other profile is asked.
+/// Each attempt must read the caller again.
 #[tokio::test]
 async fn a_pairs_retry_is_decided_by_the_binding_its_caller_names() {
     let said = Said::default();
@@ -1108,7 +1136,6 @@ async fn a_pairs_retry_is_decided_by_the_binding_its_caller_names() {
     chat_as(&router, OWN_TENANT, None).await;
 
     let order = said_since(&said);
-    // An attempt's words run from its first decision to its decode's request.
     let attempts: Vec<&[String]> = order
         .split_inclusive(|word| word == "a decode is asked")
         .collect();
@@ -1120,15 +1147,8 @@ async fn a_pairs_retry_is_decided_by_the_binding_its_caller_names() {
 
 // ---- a pair refused ahead of its prefill's send --------------------------------------------
 
-/// A pair the route refuses between its selection and its prefill's send
-/// tells the engine a release, and no dispatch. The decode is a MoRI-IO
-/// engine and the prefill is none, so the route refuses the pair before
-/// either side is contacted, and neither engine is asked. The prefill's
-/// worker was counted from the selection on, and is counted no more. Under
-/// a document that decides the decode behind its prefill the first decision
-/// booked the prefill alone: the engine hears that one issue and its one
-/// release. Under the stock document it booked both sides, and hears each
-/// released.
+/// Only the decode uses MoRI-IO, so the pair fails before either send. Release the prefill load
+/// taken at selection and all issued leases (prefill only with `AfterPrefill`, both by default).
 #[tokio::test]
 async fn a_pair_refused_ahead_of_its_prefills_send_is_heard_as_a_release() {
     for (decode_pick, told) in [
@@ -1200,7 +1220,6 @@ async fn a_pair_refused_ahead_of_its_prefills_send_is_heard_as_a_release() {
         drop(response);
 
         let order = said.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        // How often a decision asks its scorer is the engine's own.
         let words: Vec<&str> = order
             .iter()
             .map(String::as_str)
@@ -1213,17 +1232,8 @@ async fn a_pair_refused_ahead_of_its_prefills_send_is_heard_as_a_release() {
 
 // ---- a fan-out that sends no prefill -------------------------------------------------------
 
-/// A request for more than one answer goes to its decode alone on the pair
-/// route that sends a prefill first: one handoff serves one answer, so no
-/// prefill goes out. The route lets the prefill's load go as it was
-/// acquired, unsent, and sends the decode behind that. The engine hears the
-/// prefill's side released with no dispatch, and the decode's dispatch and
-/// end as that side's own: the prefill engine is never asked. Under a
-/// document that decides the decode behind its prefill the first decision
-/// booked the prefill alone, and the decode's issue is told where it goes
-/// out, ahead of the prefill's release. Under the stock document both
-/// sides were issued, and the prefill's release is told where its load is
-/// let go.
+/// One handoff serves one answer, so this prefill-first route drops prefill load for `n > 1`.
+/// The release event precedes decode dispatch by default and follows it with `AfterPrefill`.
 #[tokio::test]
 async fn a_fan_out_that_sends_no_prefill_is_heard_as_its_release_and_its_decode() {
     for (decode_pick, told) in [
@@ -1284,12 +1294,10 @@ async fn a_fan_out_that_sends_no_prefill_is_heard_as_its_release_and_its_decode(
             .route_chat(None, &tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
             .await;
         assert_eq!(response.status(), StatusCode::OK, "{decode_pick:?}");
-        // The decode side has ended once its answer is read whole and let go.
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
         drop(body.expect("the decode's answer"));
 
         let order = said.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        // How often a decision asks its scorer is the engine's own.
         let words: Vec<&str> = order
             .iter()
             .map(String::as_str)

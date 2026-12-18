@@ -1,0 +1,39 @@
+shows: Under least-load with its throughput, mean prefill and weight written, the worker with the shorter expected wait takes the request, though its queue is the longer.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  # `a` queues one request of unreported size at half its KV cache:
+  # 2,000 / 10,000 s plus a barrier of 0.15 x 0.5 / 0.5, 0.35 s.
+  # `b` queues two requests holding 3,000 tokens between them, and no KV: 0.3 s.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 1, token_usage: 0.5 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 2, num_waiting_uncached_tokens: 3000, token_usage: 0 } }
+  # The load limit's workers less its use, 2 - 3/128, holds once the engine
+  # has read both reports.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.9765625
+  # One request: the gateway credits each send at the mean prefill until
+  # the next report, which would move a second.
+  - send: { as: probe }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
+  # The default mean of 1,024 makes `a` wait 0.25 s, and the default
+  # throughput of 2,000 makes it 1.15 s against 1.5 s: either picks `a`.
+  # At weight one the queue's stage, at two, would pick `a`.
+  - answers: { of: probe, status: 200, worker: { b: 1 } }
+  - received: { a: 1, b: 2 }

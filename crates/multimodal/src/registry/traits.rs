@@ -339,6 +339,18 @@ pub trait ModelProcessorSpec: Send + Sync {
         false
     }
 
+    /// Whether the image processor of the model whose config is
+    /// `model_config` reads the selector of the inclusive crop window
+    /// boundary ([`crate::vision::processors::step3_vl::INCLUSIVE_WINDOW_KEY`])
+    /// from its preprocessor config. `true` lets the gateway lay that selector
+    /// for a worker whose engine keeps the rule of the smaller images through
+    /// the boundary for that model. `false` for a model whose processor reads
+    /// no such selector, or whose engine's rule at the boundary is not known:
+    /// the gateway then builds no configs of its own for any engine.
+    fn reads_inclusive_window_selector(&self, _model_config: &Value) -> bool {
+        false
+    }
+
     /// Whether the language model computes its rotary token positions from
     /// the grid tensors the processor emits (`image_grid_thw` and friends),
     /// as an M-RoPE model (the Qwen-VL family) does. `false` for a family

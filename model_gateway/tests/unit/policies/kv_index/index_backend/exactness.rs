@@ -542,6 +542,27 @@ fn two_rank_stream_scores_as_the_reference_and_predicts_the_engine_hit() {
 }
 
 #[test]
+fn sglang_two_rank_stream_scores_as_the_reference_and_predicts_the_engine_hit() {
+    let replayed = replay_stream(Shape::SglangTwoRank, 5, 400);
+    let carried = &replayed.carried;
+    assert_eq!(
+        carried.ranks,
+        BTreeSet::from([Some(0), Some(1)]),
+        "{carried:?}"
+    );
+    assert!(
+        carried.shared_across_ranks >= 200,
+        "blocks held by both ranks: {carried:?}"
+    );
+    assert!(
+        carried.stored >= 500 && carried.removed >= 300,
+        "{carried:?}"
+    );
+    assert_eq!(replayed.publishers, 2, "both ranks published");
+    replayed.assert_coverage();
+}
+
+#[test]
 fn host_tier_stream_scores_as_the_reference_and_predicts_the_engine_hit() {
     let replayed = replay_stream(Shape::HostTier, 4, 320);
     let carried = &replayed.carried;

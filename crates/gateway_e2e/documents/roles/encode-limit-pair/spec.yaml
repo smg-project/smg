@@ -1,0 +1,13 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin } }
+admissions:
+  batch:
+    load_limits:
+      encode: [{ limit: 4, metrics: [{ name: sent.requests }] }]
+    scheduler:
+      retry_after_s: { min: 1, max: 2 }
+      queues: [{ size: 4, timeout_ms: 500 }]
+bindings:
+  - plan: pd-pair
+    profile: { prefill: main, decode: main }
+    admission: batch

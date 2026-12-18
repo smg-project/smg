@@ -1,0 +1,13 @@
+# Two bindings take the model mock-model. The wider one is listed first, so
+# it decides every request, though the second names the model exactly.
+apiVersion: smg.policy/v1
+profiles:
+  wide:
+    pick: round-robin
+  exact:
+    pick: round-robin
+bindings:
+  - match: { model: "mock-*" }
+    profile: wide
+  - match: { model: mock-model }
+    profile: exact

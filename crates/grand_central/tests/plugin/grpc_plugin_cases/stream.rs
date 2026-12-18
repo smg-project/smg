@@ -1,4 +1,11 @@
-//! A lost stream: how it is counted, and how the host opens it again.
+//! The I/O thread marks a lane ready or failed before updating the corresponding count.
+//! On a failed open or a stream end, it must fail the lane before reporting the failure.
+//! A panic in the host clock during reporting could otherwise leave the lane connecting
+//! or open over a dead stream.
+//!
+//! Here a cold decision falls back without waiting for a connection. After failure, a
+//! decision can trigger a retry only after the reconnect pause, regardless of breaker
+//! settings. An explicit `Plugin::warm` during apply skips that pause.
 
 use std::{
     sync::{
@@ -36,7 +43,6 @@ fn a_stream_that_ends_is_counted_once_and_reopens_behind_a_decision_a_pause_late
         "the decision in flight falls back when its stream goes"
     );
     assert!(!plugin.is_warm());
-    // The lane's state moved before the plugin was told: the count follows.
     assert!(eventually(|| plugin.stats().failed_streams == 1));
     let stats = plugin.stats();
     assert_eq!(
@@ -45,8 +51,6 @@ fn a_stream_that_ends_is_counted_once_and_reopens_behind_a_decision_a_pause_late
         "the stream's end, not a missed deadline"
     );
 
-    // The next decision does not wait for a connect: it falls back at once.
-    // The stream is asked for behind a decision a pause after the failure.
     served.behave(Behaviour::Honest);
     assert_eq!(lead(&decide(&engine, &candidates, 2)), Some(103));
     assert_eq!(plugin.stats().cold, 1);
@@ -71,11 +75,6 @@ fn a_stream_that_ends_is_counted_once_and_reopens_behind_a_decision_a_pause_late
     assert_eq!(served.seen().hellos.len(), 2);
 }
 
-/// A stream's failure is told to the plugin through the host's clock, on
-/// the I/O thread, and the lane's state moves first: here that read of the
-/// clock panics, and the thread's next decisions still find the stream gone
-/// and reopen it. Told first, the lane would read as open over a dead
-/// stream, and no decision would ever reopen it.
 #[test]
 fn a_stream_that_ends_under_a_clock_that_panics_still_reopens() {
     let served = TestPlugin::serve();
@@ -83,8 +82,6 @@ fn a_stream_that_ends_under_a_clock_that_panics_still_reopens() {
     let told = Arc::clone(&armed);
     let deciding = std::thread::current().id();
     let runtime = Runtime::with_clock(&OpenDecisions::new(), move || {
-        // Off the deciding thread the clock is read where a stream's
-        // failure is told: that read panics, once.
         assert!(
             std::thread::current().id() == deciding || !told.swap(false, Ordering::Relaxed),
             "the runtime's clock panics on the I/O thread"
@@ -99,11 +96,9 @@ fn a_stream_that_ends_under_a_clock_that_panics_still_reopens() {
     assert_eq!(plugin.stats().answered, 1);
     served.behave(Behaviour::EndStream);
     armed.store(true, Ordering::Relaxed);
-    // The decision in flight falls back when its stream goes.
     assert_eq!(lead(&decide_short(&engine, &candidates, 2)), Some(103));
-    // The plugin reads its behaviour as it takes a frame, and the short
-    // decision may give up before it took this one: it is told to be
-    // honest again once it took the frame it ends the stream at.
+    // The short decision may time out before the plugin takes the frame. Wait until
+    // it reads the behaviour for that frame before switching back.
     assert!(
         eventually(|| served.frames() == 2),
         "the plugin took the frame it ends its stream at"
@@ -126,10 +121,6 @@ fn a_stream_that_ends_under_a_clock_that_panics_still_reopens() {
     );
 }
 
-/// A lane that failed asks for its next stream no sooner than a pause
-/// later, whatever the breaker is set to. Against a socket that refuses at
-/// once, under a cool-down of zero, the decisions of a third of a second
-/// ask for a handful of streams, not one each.
 #[test]
 fn a_refused_socket_under_a_cool_down_of_zero_is_asked_once_a_pause() {
     let mut served = TestPlugin::serve();
@@ -163,9 +154,7 @@ fn a_refused_socket_under_a_cool_down_of_zero_is_asked_once_a_pause() {
     );
 }
 
-/// A stream that ends is one failure on the breaker, with no decision to
-/// mark: under a threshold of one it opens, and the next decision is
-/// bypassed.
+/// The stream failure counts on the breaker independently of a decision.
 #[test]
 fn a_stream_that_ends_counts_on_the_breaker() {
     let served = TestPlugin::serve();
@@ -189,12 +178,7 @@ fn a_stream_that_ends_counts_on_the_breaker() {
     assert_eq!(plugin.stats().bypassed, 1);
 }
 
-/// A plugin that goes away ends every deciding thread's stream at once.
-/// That is one outage and one failure on the breaker, not one a thread:
-/// here two threads' streams end together under a threshold of two and the
-/// breaker stays closed. The plugin stays away, a decision asks for its
-/// stream again a pause later, and that failed open is the second failure:
-/// the breaker opens, as it does for one thread.
+/// After one plugin loses both streams together, a failed retry after the pause counts again.
 #[test]
 fn streams_that_end_together_are_one_failure_on_the_breaker() {
     let mut served = TestPlugin::serve();
@@ -205,12 +189,10 @@ fn streams_that_end_together_are_one_failure_on_the_breaker() {
     spec.breaker.window_micros = 60_000_000;
     spec.breaker.cooldown_micros = 60_000_000;
     let plugin = Plugin::load(&runtime, spec).expect("the plugin loads");
-    // A second deciding thread, with a stream of its own.
     std::thread::scope(|scope| {
         let warmed = scope.spawn(|| plugin.warm()).join();
         assert!(matches!(warmed, Ok(Ok(()))), "the second thread's stream");
     });
-    // The count moves on the I/O thread, just after the lane reads ready.
     assert!(
         eventually(|| plugin.stats().connects == 2),
         "{:?}",
@@ -240,9 +222,6 @@ fn streams_that_end_together_are_one_failure_on_the_breaker() {
     );
 }
 
-/// The apply's ask does not wait the pause: a thread whose stream just
-/// failed warms at once when the plugin answers again. Here a second server
-/// takes the first's socket path before the first goes.
 #[test]
 fn the_applys_ask_does_not_wait_the_pause() {
     let mut first = TestPlugin::serve();
@@ -262,7 +241,6 @@ fn the_applys_ask_does_not_wait_the_pause() {
         warmed.is_ok(),
         "the ask inside the pause was refused: {warmed:?}"
     );
-    // The count moves on the I/O thread, just after the lane reads ready.
     assert!(
         eventually(|| plugin.stats().connects == 2),
         "{:?}",
@@ -270,9 +248,7 @@ fn the_applys_ask_does_not_wait_the_pause() {
     );
 }
 
-/// A broken stream's status is the plugin's words: the host's line carries
-/// their start and no more than the bound. The words are three-byte
-/// characters, so the cut falls inside one and backs up to its start.
+/// If the byte limit falls inside a three-byte character, the logged prefix must back up.
 #[test]
 fn a_streams_status_is_cut_in_the_hosts_line() {
     said();
@@ -298,11 +274,6 @@ fn a_streams_status_is_cut_in_the_hosts_line() {
     );
 }
 
-/// A stream that fails to open is told to the plugin like one that ends:
-/// the lane's state moves first. Here the telling's read of the clock
-/// panics after a failed open: the host says its task panicked, the lane
-/// reads as failed all the same, and a decision a pause later asks for the
-/// stream again. Told first, the lane would stay connecting for good.
 #[test]
 fn an_open_that_fails_under_a_clock_that_panics_is_asked_for_again() {
     let kept = said();
@@ -352,16 +323,12 @@ fn an_open_that_fails_under_a_clock_that_panics_is_asked_for_again() {
     );
 }
 
-/// The hello's ack is awaited under the connect frame on the I/O thread
-/// too. A plugin that takes a cold thread's stream and never acks leaves
-/// it failed at the frame's end, and the thread's later decisions ask for
-/// it again.
+/// The I/O thread allows one connect frame for the hello ack.
 #[test]
 fn a_hello_never_acked_fails_a_cold_threads_stream_at_the_connect_frame() {
     let runtime = runtime();
-    // The frame is short for the cold stream's sake, and the load's own
-    // hello is acked under it too: a load the runner held past it is made
-    // again, on a plugin that has seen no hello.
+    // Loading also waits for a hello ack. Retry with a fresh server so a delayed
+    // hello from a failed load cannot enter the count.
     let until = Instant::now() + Duration::from_secs(60);
     let (served, plugin) = loop {
         let served = TestPlugin::serve();
@@ -382,8 +349,7 @@ fn a_hello_never_acked_fails_a_cold_threads_stream_at_the_connect_frame() {
     let engine = single_engine(profile(&plugin, ALL));
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            // This thread's stream was never opened: it opens behind the
-            // thread's first decision, which falls back.
+            // The first decision falls back while the I/O thread tries to open this stream.
             assert_eq!(lead(&decide(&engine, &pool(4), 1)), Some(103));
             assert!(
                 eventually(|| plugin.stats().failed_streams == 1),
@@ -401,11 +367,7 @@ fn a_hello_never_acked_fails_a_cold_threads_stream_at_the_connect_frame() {
     });
 }
 
-/// A stream that goes takes its frames in flight with it and no more: the
-/// places of its window that were free serve the stream that reopens. One
-/// frame is in flight when the stream goes. A pair then has two in flight
-/// at once on the reopened stream, and the second takes a place the lost
-/// stream left free.
+/// Only one frame was in flight at failure. The pair needs two slots at once after reopening.
 #[test]
 fn a_place_free_when_its_stream_went_serves_the_reopened_stream() {
     let served = TestPlugin::serve();
@@ -419,7 +381,6 @@ fn a_place_free_when_its_stream_went_serves_the_reopened_stream() {
         eventually(|| plugin.stats().failed_streams == 1),
         "the stream went"
     );
-    // The stream opens behind a decision, a pause after the failure.
     served.behave(Behaviour::Honest);
     assert!(
         eventually(|| {

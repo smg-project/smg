@@ -87,8 +87,10 @@ ENV_MM_PROCESSING = (
 ENV_MOCK_WIRE = (
     "E2E_MOCK_WIRE"  # The scheduler wire the mock's gRPC workers speak — see get_mock_wire
 )
+ENV_GRAND_CENTRAL = (
+    "E2E_GRAND_CENTRAL"  # Run every infra.Gateway with --grand-central on — see get_grand_central
+)
 ENV_VLLM_MM_PROCESSOR = "E2E_VLLM_MM_PROCESSOR"  # Worker-lane processor — see get_vllm_mm_processor
-ENV_PARSER = "E2E_PARSER"  # The gateway's --parser for a lane — see get_parser
 ENV_STARTUP_TIMEOUT = (
     "E2E_STARTUP_TIMEOUT"  # Floor on every startup wait — see effective_startup_timeout
 )
@@ -259,6 +261,26 @@ def get_mock_wire() -> str | None:
     return value
 
 
+GRAND_CENTRAL_MODES = ("off", "on")
+
+
+def get_grand_central() -> str:
+    """Whether this lane runs every ``infra.Gateway`` with Grand Central on (``E2E_GRAND_CENTRAL``).
+
+    Accepts ``on`` or ``off`` (unset or blank defaults to ``off``), matching
+    the gateway's ``--grand-central`` flag. A set-but-unrecognized value raises.
+    Launchers outside ``infra.Gateway`` (such as ``e2e_test/discovery/``) do not
+    read this switch.
+    """
+    value = os.environ.get(ENV_GRAND_CENTRAL, "").strip().lower() or "off"
+    if value not in GRAND_CENTRAL_MODES:
+        raise ValueError(
+            f"{ENV_GRAND_CENTRAL}={value!r} is not a valid Grand Central mode; "
+            f"use one of {GRAND_CENTRAL_MODES}"
+        )
+    return value
+
+
 SERVICER_IMPLS = ("python", "rust")
 # Per engine: the lane's setting and the variable the servicer package's
 # launchers read it under in the worker's environment.
@@ -269,30 +291,6 @@ SERVICER_IMPL_VARIABLES = {
     "trtllm": (ENV_TRTLLM_SERVICER_IMPL, "SMG_TRTLLM_SERVICER_IMPL"),
 }
 VLLM_MM_PROCESSORS = ("inprocess", "smg")
-
-
-def get_parser() -> str | None:
-    """The parser a lane starts the gateway with, its ``--parser`` flag.
-
-    Set ``E2E_PARSER=legacy`` to read every chat completion with the per-model
-    parsers; ``symphony`` pins Symphony for the models its registry knows.
-    Unset or blank leaves the gateway on its default, symphony.
-    """
-    value = os.environ.get(ENV_PARSER, "").strip().lower()
-    if not value:
-        return None
-    if value not in ("legacy", "symphony"):
-        raise ValueError(f"{ENV_PARSER}={value!r} is not a parser; use legacy or symphony")
-    return value
-
-
-def effective_parser() -> str:
-    """The parser the gateway reads with in this lane: ``get_parser()`` when ``E2E_PARSER``
-    is set, else the gateway's own default, ``symphony``. A test that branches on the parser
-    reads this, so it need not know the default; the command line still omits ``--parser``
-    when the variable is blank (``Gateway._build_base_cmd``).
-    """
-    return get_parser() or "symphony"
 
 
 def get_vllm_mm_processor() -> str:
@@ -516,7 +514,6 @@ _STARTUP_PROFILES = MappingProxyType(
                 ("E2E_VLLM_EXTRA_KV_BACKENDS", ""),
                 ("E2E_MM_PROCESSING", ""),
                 ("E2E_VLLM_SERVICER_IMPL", ""),
-                ("E2E_PARSER", ""),
             ),
             max_floor=60,
             modes=frozenset({ConnectionMode.GRPC}),
@@ -673,6 +670,13 @@ def sglang_transfer_backend() -> str:
 ENV_VLLM_MORIIO_MODE = "E2E_VLLM_MORIIO_MODE"
 ENV_VLLM_MORIIO_BACKEND = "E2E_VLLM_MORIIO_BACKEND"
 ENV_MORIIO_HOST = "E2E_MORIIO_HOST"
+ENV_PD_REQUIRE_RDMA = "E2E_PD_REQUIRE_RDMA"
+
+
+def pd_rdma_required(env: Mapping[str, str] | None = None) -> bool:
+    """Whether single-host PD workers explicitly opt into RDMA over NICs."""
+    source = os.environ if env is None else env
+    return source.get(ENV_PD_REQUIRE_RDMA, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def vllm_moriio_mode() -> str:

@@ -2,35 +2,49 @@
 //! thresholds a start states, a document that switches the default off, the
 //! overload word a regime stream tells of a worker the monitor judges, and
 //! that worker's report and health in the operators' snapshot. Beside them,
-//! the prober's count on that page, with a binding's shadow series.
+//! the prober's count on that page, with a binding's shadow series, and an
+//! admission's load limits, which read each report the monitor publishes.
 
 use std::{
+    io::Write,
     net::SocketAddr,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
 use axum::{routing::get, Router};
 use openai_protocol::worker::RuntimeType;
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec, ShadowSpec},
+    document::{AppliedSpec, PolicySpec, ShadowSpec, API_VERSION},
     engine::{Role, WireModes, WorkerId},
     service::{
         controller::{Config, Controller, Scope, State},
         proto::{
-            grand_central_client::GrandCentralClient, snapshot_request::Slice, HealthFlag,
-            OverloadRegime, RegimeRequest, SnapshotRequest,
+            controller_frame, decide_answer, decision, gateway_frame,
+            grand_central_client::GrandCentralClient, snapshot_request::Slice, DecideAnswer,
+            DecideRequest, GatewayFrame, HealthFlag, Hello, OverloadRegime, RegimeRequest,
+            RequestFacts, SnapshotRequest,
         },
     },
-    store::{MemoryStore, Overload, Registrant, WorkerFacts},
+    store::{MemoryStore, Overload, Registrant, Signals, WorkerFacts},
     worker_host::{Members, Objects},
 };
+use smg_grpc_client::{vllm_proto, VllmEngineClient};
 use smg_worker::health::overload::OverloadThresholds;
-use tokio::{net::TcpListener, sync::oneshot, task::JoinSet, time::timeout};
-use tonic::Code;
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+    time::timeout,
+};
+use tonic::{codegen::tokio_stream::wrappers::ReceiverStream, Code, Streaming};
 
 use crate::{
     config,
-    engines::polled_engine,
+    engines::{mock_engine, polled_engine},
     net::{http_get, loopback},
     ready, stating,
 };
@@ -47,9 +61,20 @@ const METRICS_TEXT: &str = "# HELP vllm:num_requests_running Requests running.\n
 async fn metrics_server(
     body: &'static str,
 ) -> Result<(String, oneshot::Sender<()>), std::io::Error> {
+    gauges_server(move || body.to_owned()).await
+}
+
+/// [`metrics_server`] whose body is what `page` answers at each read.
+async fn gauges_server(
+    page: impl Fn() -> String + Clone + Send + Sync + 'static,
+) -> Result<(String, oneshot::Sender<()>), std::io::Error> {
     let listener = TcpListener::bind(loopback()).await?;
     let addr = listener.local_addr()?;
-    let app = Router::new().route("/metrics", get(move || async move { body }));
+    let read = move || {
+        let body = page();
+        async move { body }
+    };
+    let app = Router::new().route("/metrics", get(read));
     let (stop, stopped) = oneshot::channel::<()>();
     let mut served = JoinSet::new();
     served.spawn(async move {
@@ -400,7 +425,7 @@ async fn a_document_that_switches_the_default_off_lifts_a_served_controllers_ver
     // door, as an operator's does.
     let switched = |enabled: bool| {
         format!(
-            "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    pick: random\nbindings:\n  - profile: p\n    overload:\n      enabled: {enabled}\n"
+            "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    filter: [not-overloaded]\n    pick: random\nbindings:\n  - profile: p\n    overload:\n      enabled: {enabled}\n"
         )
     };
     let file = tempfile::NamedTempFile::new().expect("a policy file");
@@ -491,10 +516,9 @@ async fn a_served_controller_tells_the_overload_word_of_a_worker_its_monitor_jud
         let mut client = GrandCentralClient::connect(format!("http://{addr}"))
             .await
             .expect("the listener accepts");
-        let asked = RegimeRequest {
-            models: vec!["m".to_owned(), "absent".to_owned()],
-            interval_ms: 0,
-        };
+        let mut asked = RegimeRequest::default();
+        asked.models = vec!["m".to_owned(), "absent".to_owned()];
+        asked.interval_ms = 0;
         let mut frames = client
             .watch_regime(stating(Some("autoscaler"), asked))
             .await
@@ -611,14 +635,12 @@ async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
         let mut client = GrandCentralClient::connect(format!("http://{addr}"))
             .await
             .expect("the listener accepts");
-        let asked = SnapshotRequest {
-            slices: vec![
-                Slice::Workers.into(),
-                Slice::Health.into(),
-                Slice::Loads.into(),
-            ],
-            ..SnapshotRequest::default()
-        };
+        let mut asked = SnapshotRequest::default();
+        asked.slices = vec![
+            Slice::Workers.into(),
+            Slice::Health.into(),
+            Slice::Loads.into(),
+        ];
         let (healthy, overloaded) = (HealthFlag::Healthy as u32, HealthFlag::Overloaded as u32);
         let started = Instant::now();
         loop {
@@ -654,6 +676,323 @@ async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+/// One frame of band zero for the model `m` on a gateway's decide stream:
+/// whether its answer is a pick.
+async fn placed(
+    requests: &mpsc::Sender<DecideRequest>,
+    answers: &mut Streaming<DecideAnswer>,
+    id: u8,
+) -> Result<bool, String> {
+    let mut frame = DecideRequest::default();
+    frame.request_id = vec![b'r', id];
+    frame.facts = Some({
+        let mut request_facts = RequestFacts::default();
+        "m".clone_into(&mut request_facts.model);
+        request_facts.priority = 0;
+        request_facts.budget_micros = 1_470_000;
+        request_facts
+    });
+    let sent = requests.send(frame).await;
+    sent.map_err(|gone| format!("the decide stream: {gone}"))?;
+    let answer = answers.message().await;
+    let answer = answer.map_err(|status| format!("the decide stream: {status}"))?;
+    let answer = answer.ok_or("the decide stream ended")?;
+    let Some(decide_answer::Answer::Decision(answer)) = answer.answer else {
+        return Ok(false);
+    };
+    Ok(matches!(answer.outcome, Some(decision::Outcome::Pick(_))))
+}
+
+/// The admin page at `admin` once it shows `row`, within `within`: an
+/// error where a read fails, or where no read shows the row in time.
+async fn page_showing(admin: SocketAddr, row: &str, within: Duration) -> Result<String, String> {
+    let started = Instant::now();
+    loop {
+        let (status, page) = http_get(admin, "/metrics").await?;
+        if status == 200 && page.contains(row) {
+            return Ok(page);
+        }
+        if started.elapsed() >= within {
+            return Err(format!("the page never showed {row}: {status} {page}"));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The serve tells its store's engine each report the load monitor
+/// publishes, so an admission's load limits follow the workers' load. The
+/// spec turns an admission on under `count-only`, with one load limit that
+/// reads each worker's running requests against a limit of eight. A
+/// worker's gauge page states three running requests, and a gateway's first
+/// frame enters that worker in the load limit: the admin page shows the
+/// load limit counting it, at three eighths.
+///
+/// The worker's page then states six. No decision restates a load limit behind
+/// its list's first ask, so the page reads three quarters only where the
+/// serve told the engine the monitor's next report. A second frame still
+/// fits, and is counted `passed`.
+#[tokio::test]
+async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
+    const GATEWAY: &str = "gateway-a";
+    const PATIENCE: Duration = Duration::from_secs(30);
+    const LINE: &str = "{admission=\"batch\",model=\"m\",role=\"single\",load_limit=\"0\"}";
+    const PASSED: &str =
+        "smg_policy_admission_requests_total{admission=\"batch\",band=\"0\",result=\"passed\"} ";
+
+    let running = Arc::new(AtomicU32::new(3));
+    let stated = Arc::clone(&running);
+    let gauges = move || {
+        let running = stated.load(Ordering::Relaxed);
+        format!(
+            "vllm:num_requests_running{{model_name=\"m\"}} {running}\n\
+             vllm:num_requests_waiting{{model_name=\"m\"}} 0\n\
+             vllm:kv_cache_usage_perc{{model_name=\"m\"}} 0.5\n"
+        )
+    };
+    let (read, _server) = gauges_server(gauges).await.expect("a metrics server");
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    let mut controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("the listener");
+    let mut file = tempfile::NamedTempFile::new().expect("a policy file");
+    write!(
+        file,
+        "apiVersion: {API_VERSION}
+view:
+  max_report_age_ms: 60000
+profiles:
+  p: {{pick: random}}
+admissions:
+  batch:
+    load_limits:
+      single:
+        - limit: 8
+          metrics: [{{name: load.running}}, {{name: sent.requests}}]
+    scheduler:
+      retry_after_s: {{min: 1, max: 2}}
+      queues:
+        - priority: 0
+          size: 8
+          timeout_ms: 60000
+bindings:
+  - profile: p
+    admission: batch\n"
+    )
+    .expect("the document is written");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("a stock controller takes an admission under count-only");
+    let addresses = controller.addresses();
+    let (admin, gateway) = (addresses.admin, addresses.of(Scope::Gateway));
+    let gateway = gateway.expect("the gateway listener");
+    let (store, holder) = (controller.store(), controller.workers());
+    ready_row(&holder, &store, &read, WireModes::HTTP, None).expect("the read row");
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let asked = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let mut client = GrandCentralClient::connect(format!("http://{gateway}"))
+            .await
+            .expect("the listener accepts");
+        let (frames, sent) = mpsc::channel(4);
+        let mut session = client
+            .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+            .await
+            .expect("a session")
+            .into_inner();
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
+        frames
+            .send({
+                let mut built = GatewayFrame::default();
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
+            })
+            .await
+            .expect("the Hello");
+        let welcome = session.message().await.expect("a frame");
+        let welcome = welcome.expect("a Welcome").frame;
+        assert!(matches!(welcome, Some(controller_frame::Frame::Welcome(_))));
+        let (requests, sent) = mpsc::channel(4);
+        let mut answers = client
+            .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+            .await
+            .expect("a decide stream")
+            .into_inner();
+
+        let first = placed(&requests, &mut answers, 1).await;
+        assert_eq!(first, Ok(true), "count-only places");
+        let counted = format!("smg_policy_admission_load_limit_workers{LINE} 1\n");
+        let shown = page_showing(admin, &counted, PATIENCE).await;
+        shown.expect("the load limit counts the worker");
+        let at = |ratio: &str| format!("smg_policy_admission_load_limit_use_ratio{LINE} {ratio}\n");
+        let shown = page_showing(admin, &at("0.375"), PATIENCE).await;
+        shown.expect("three of eight");
+
+        running.store(6, Ordering::Relaxed);
+        let shown = page_showing(admin, &at("0.75"), PATIENCE).await;
+        shown.expect("the load limit follows the monitor's next report");
+        let second = placed(&requests, &mut answers, 2).await;
+        assert_eq!(second, Ok(true), "count-only places");
+        let page = page_showing(admin, PASSED, PATIENCE).await;
+        let page = page.expect("the admission's count");
+        let passed = page
+            .split(PASSED)
+            .nth(1)
+            .and_then(|rest| rest.lines().next());
+        let passed: u64 = passed
+            .and_then(|count| count.parse().ok())
+            .expect("a count");
+        assert!(passed >= 1, "the second frame fits the load limit: {page}");
+    };
+    let probe = async {
+        let bounded = timeout(PATIENCE * 3, asked).await;
+        bounded.expect("the frames are answered inside the patience");
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+/// The controller's `/metrics` page exports its `smg_kv_*` index and event series for its workers.
+#[tokio::test]
+async fn the_serve_renders_kv_index_and_event_series() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let (streaming_addr, _streaming) = mock_engine(1).await.expect("a streaming mock engine");
+    let (polled_addr, _polled) = polled_engine(1).await.expect("a polled mock engine");
+    let streaming = format!("http://{streaming_addr}");
+    let polled = format!("http://{polled_addr}");
+
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    let controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    let admin = controller.addresses().admin;
+    let (store, loads, holder) = (controller.store(), controller.loads(), controller.workers());
+
+    let register_events = |key: &str| {
+        ready(
+            &holder,
+            &store,
+            WorkerFacts {
+                key: key.to_owned(),
+                engine: key.to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::GRPC,
+                engine_kind: RuntimeType::Vllm.as_str().to_owned(),
+                models: vec!["m".to_owned()],
+                dp_size: 1,
+                signals: Signals {
+                    events: true,
+                    ..Signals::default()
+                },
+                ..WorkerFacts::default()
+            },
+        )
+        .expect("events row")
+    };
+    let streaming_id = register_events(&streaming);
+    register_events(&polled);
+
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        // Drive one request through the streaming engine so it stores KV blocks.
+        let client = VllmEngineClient::connect(&streaming)
+            .await
+            .expect("connect to mock engine");
+        let mut stream = client
+            .generate(vllm_proto::GenerateRequest {
+                request_id: "kv-metrics-req".to_owned(),
+                input: Some(vllm_proto::generate_request::Input::Tokenized(
+                    vllm_proto::TokenizedInput {
+                        original_text: String::new(),
+                        input_ids: (1..=64).collect(),
+                    },
+                )),
+                sampling_params: Some(vllm_proto::SamplingParams {
+                    max_tokens: Some(4),
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            })
+            .await
+            .expect("generate starts");
+        while let Some(frame) = tokio_stream::StreamExt::next(&mut stream).await {
+            frame.expect("stream frame");
+        }
+
+        let started = Instant::now();
+        let page = loop {
+            let reported = {
+                let reports = loads.borrow();
+                reports.report(&streaming).is_some() && reports.report(&polled).is_some()
+            };
+            let indexed = holder
+                .kv_tables()
+                .is_some_and(|tables| tables.indexed_blocks(streaming_id, 0) > 0);
+            let (status, page) = http_get(admin, "/metrics").await.expect("the metrics page");
+            assert_eq!(status, 200);
+            if reported && indexed {
+                break page;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "timed out waiting for KV blocks: {page}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        let expected_prefixes = [
+            format!("smg_kv_index_blocks{{worker=\"{streaming}\"}} "),
+            "smg_kv_index_entries{model=\"m\"} ".to_owned(),
+            format!(
+                "smg_kv_event_batches_total{{worker=\"{streaming}\",disposition=\"applied\"}} "
+            ),
+            format!(
+                "smg_kv_event_resyncs_total{{worker=\"{streaming}\",reason=\"out_of_range\"}} "
+            ),
+            format!(
+                "smg_kv_event_gaps_total{{worker=\"{streaming}\",outcome=\"replay_requested\"}} "
+            ),
+            format!("smg_kv_event_degraded_ranks{{worker=\"{streaming}\"}} 0"),
+            format!("smg_kv_events_unavailable{{worker=\"{streaming}\"}} 0"),
+        ];
+        for prefix in &expected_prefixes {
+            assert!(
+                page.lines().any(|line| line.starts_with(prefix)),
+                "missing expected series prefix `{prefix}` on controller /metrics:\n{page}"
+            );
+        }
+        // `polled_engine` refuses `SubscribeKvEvents` with UNIMPLEMENTED asynchronously.
+        let unavail = format!("smg_kv_events_unavailable{{worker=\"{polled}\"}} 1\n");
+        page_showing(admin, &unavail, PATIENCE)
+            .await
+            .expect("unavailable KV events gauge for polled engine");
         stop.send(()).expect("the serve is listening for the stop");
     };
     let (served, ()) = tokio::join!(serve, probe);

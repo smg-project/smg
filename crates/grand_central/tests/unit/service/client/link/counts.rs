@@ -1,0 +1,259 @@
+//! The link checks the term before reading the gateway count on a welcome or later frame.
+//! Below the floor the count is ignored. Zero preserves the last count, even in a new term.
+
+use super::*;
+
+type Ends = (
+    mpsc::UnboundedSender<Result<ControllerFrame, Status>>,
+    mpsc::UnboundedSender<Result<DecideAnswer, Status>>,
+);
+
+async fn next(counts: &mut watch::Receiver<u32>) -> u32 {
+    within(counts.changed()).await.expect("the link stands");
+    *counts.borrow_and_update()
+}
+
+fn kept(link: &Link) -> u32 {
+    *link.gateways().borrow()
+}
+
+/// A repeated count can raise the term floor without waking readers.
+#[tokio::test]
+async fn the_link_keeps_the_count_of_gateways_that_a_frame_stated_last() {
+    let mut peer = Peer::patient(1);
+    let mut counts = peer.link.gateways();
+    assert_eq!(*counts.borrow_and_update(), 0, "no frame stated a count");
+
+    peer.counting(WELCOME_TERM, 3, None);
+    assert_eq!(next(&mut counts).await, 3, "a frame with no member");
+    let push = controller_frame::Frame::Spec(SpecPush::default());
+    peer.counting(WELCOME_TERM, 4, Some(push));
+    assert_eq!(next(&mut counts).await, 4, "beside a member");
+
+    peer.counting(WELCOME_TERM + 1, 0, None);
+    peer.at_term(WELCOME_TERM + 1).await;
+    peer.counting(WELCOME_TERM + 2, 4, None);
+    peer.at_term(WELCOME_TERM + 2).await;
+    assert_eq!(counts.has_changed().ok(), Some(false), "no reader wakes");
+    assert_eq!(kept(&peer.link), 4, "the count before stands");
+
+    let late = peer.link.gateways();
+    assert_eq!((*late.borrow(), late.has_changed().ok()), (4, Some(false)));
+
+    let link = peer.link.clone();
+    closes(&link, || peer.counting(WELCOME_TERM, 9, None)).await;
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::BelowFloor { term: 4, floor: 6 })
+    ));
+    assert_eq!(kept(&link), 4, "a frame below the floor states nothing");
+
+    drop(peer.redial(1));
+    assert_eq!(kept(&link), 4);
+    peer.counting(WELCOME_TERM + 2, 2, None);
+    assert_eq!(next(&mut counts).await, 2);
+}
+
+/// Hold both senders to keep the session streams open.
+/// `None` models a controller that never sends counts. `Some(0)` means it has no count yet.
+fn welcomed_under(link: &Link, term: u64, gateways: Option<u32>) -> Ends {
+    let seat = seated(link);
+    let (controller, session) = mpsc::unbounded_channel();
+    let (decide, decisions) = mpsc::unbounded_channel();
+    link.shared.welcomed(seat.session(), term, gateways);
+    link.shared
+        .start(
+            seat.session(),
+            welcome(1, GRACE),
+            term,
+            UnboundedReceiverStream::new(session),
+            UnboundedReceiverStream::new(decisions),
+        )
+        .expect("the seated session starts");
+    drop(seat);
+    (controller, decide)
+}
+
+#[tokio::test]
+async fn the_link_keeps_the_count_that_a_welcome_states() {
+    let link = Link::idle();
+    assert_eq!(kept(&link), 0, "no session yet");
+
+    let first = welcomed_under(&link, WELCOME_TERM, Some(3));
+    assert_eq!((kept(&link), link.term_floor()), (3, WELCOME_TERM));
+    let unstated = welcomed_under(&link, WELCOME_TERM + 1, Some(0));
+    assert_eq!((kept(&link), link.term_floor()), (3, WELCOME_TERM + 1));
+
+    let stale = welcomed_under(&link, WELCOME_TERM, Some(9));
+    assert_eq!((kept(&link), link.term_floor()), (3, WELCOME_TERM + 1));
+    let later = welcomed_under(&link, WELCOME_TERM + 1, Some(5));
+    assert_eq!(kept(&link), 5);
+    drop((first, unstated, stale, later));
+}
+
+/// A valid welcome without the field resets the count to one host, which takes the whole limit.
+#[tokio::test]
+async fn a_link_holds_one_host_at_the_welcome_of_a_controller_that_states_no_count() {
+    let link = Link::idle();
+    let mut counts = link.gateways();
+    assert_eq!(*counts.borrow_and_update(), 0, "no session yet");
+
+    let (controller, decide) = welcomed_under(&link, WELCOME_TERM, None);
+    assert_eq!(counts.has_changed().ok(), Some(true), "at the welcome");
+    assert_eq!(*counts.borrow_and_update(), 1, "one host alone");
+
+    let counted = ControllerFrame {
+        term: WELCOME_TERM,
+        gateways: Some(3),
+        ..ControllerFrame::default()
+    };
+    controller.send(Ok(counted)).expect("the session reads");
+    assert_eq!(next(&mut counts).await, 3, "the later count stands");
+
+    let older = welcomed_under(&link, WELCOME_TERM, None);
+    assert_eq!(next(&mut counts).await, 1, "whatever count it held");
+    drop((controller, decide, older));
+}
+
+#[tokio::test]
+async fn a_welcome_below_the_floor_says_nothing_of_its_controllers_count() {
+    let link = Link::idle();
+    let leader = welcomed_under(&link, WELCOME_TERM + 1, Some(0));
+    let stale = welcomed_under(&link, WELCOME_TERM, None);
+    assert_eq!((kept(&link), link.term_floor()), (0, WELCOME_TERM + 1));
+    drop((leader, stale));
+}
+
+/// A welcome can raise the floor before the decide stream opens unless the dial lost its seat.
+#[tokio::test]
+async fn a_welcome_that_starts_no_session_holds_the_floor_of_its_count() {
+    let link = Link::idle();
+    let seat = seated(&link);
+    let shared = &link.shared;
+    shared.welcomed(seat.session(), WELCOME_TERM + 1, Some(4));
+    drop(seat);
+    assert_eq!((kept(&link), link.term_floor()), (4, WELCOME_TERM + 1));
+
+    let stale = welcomed_under(&link, WELCOME_TERM, Some(9));
+    assert_eq!((kept(&link), link.term_floor()), (4, WELCOME_TERM + 1));
+
+    let first = seated(&link);
+    let (lost, second) = (first.session(), seated(&link));
+    shared.welcomed(lost, WELCOME_TERM + 2, Some(7));
+    assert_eq!((kept(&link), link.term_floor()), (4, WELCOME_TERM + 1));
+    drop((stale, first, second));
+}
+
+/// Zero can last a grace period after takeover. The link waits as long as the session stands.
+#[tokio::test(start_paused = true)]
+async fn a_link_awaits_the_count_while_its_session_stands() {
+    let peer = Peer::patient(1);
+    let mut counts = peer.link.gateways();
+    assert_eq!(*counts.borrow_and_update(), 0, "the welcome stated 0");
+
+    tokio::time::sleep(GRACE * 100).await;
+    assert_eq!(kept(&peer.link), 0, "the count is awaited");
+    assert_eq!(counts.has_changed().ok(), Some(false), "no reader wakes");
+    peer.counting(WELCOME_TERM, 4, None);
+    assert_eq!(next(&mut counts).await, 4);
+}
+
+/// With no count, the link waits the ended session's advertised grace period for a new session.
+#[tokio::test(start_paused = true)]
+async fn a_link_with_no_session_for_a_grace_period_holds_one_host() {
+    let mut peer = Peer::patient(1);
+    let mut counts = peer.link.gateways();
+    assert_eq!(*counts.borrow_and_update(), 0, "the welcome stated 0");
+
+    peer.end_session().await;
+    tokio::time::sleep(GRACE - Duration::from_millis(1)).await;
+    assert_eq!(kept(&peer.link), 0, "inside the grace period");
+    assert_eq!(counts.has_changed().ok(), Some(false), "no reader wakes");
+    assert_eq!(next(&mut counts).await, 1, "one host alone");
+
+    drop(peer.redial(1));
+    assert_eq!(kept(&peer.link), 1, "the next welcome stated 0");
+    peer.counting(WELCOME_TERM, 3, None);
+    assert_eq!(next(&mut counts).await, 3, "the later count stands");
+}
+
+/// Starting a new session cancels the old fallback. Its own grace starts if it ends with no count.
+#[tokio::test(start_paused = true)]
+async fn a_welcome_inside_the_grace_period_keeps_the_link_awaiting() {
+    let mut peer = Peer::patient(1);
+    let mut counts = peer.link.gateways();
+    assert_eq!(*counts.borrow_and_update(), 0, "the welcome stated 0");
+
+    peer.end_session().await;
+    tokio::time::sleep(GRACE / 2).await;
+    drop(peer.redial(1));
+    tokio::time::sleep(GRACE).await;
+    assert_eq!(kept(&peer.link), 0, "the new session's count is awaited");
+
+    peer.end_session().await;
+    tokio::time::sleep(GRACE - Duration::from_millis(1)).await;
+    assert_eq!(kept(&peer.link), 0, "inside the second end's period");
+    assert_eq!(counts.has_changed().ok(), Some(false), "no reader wakes");
+    assert_eq!(next(&mut counts).await, 1, "one host alone");
+}
+
+/// The last known count remains the best estimate however long the link is offline.
+#[tokio::test(start_paused = true)]
+async fn a_link_that_holds_a_count_keeps_it_with_no_session() {
+    let mut peer = Peer::patient(1);
+    let mut counts = peer.link.gateways();
+    peer.counting(WELCOME_TERM, 4, None);
+    assert_eq!(next(&mut counts).await, 4);
+
+    peer.end_session().await;
+    tokio::time::sleep(GRACE * 3).await;
+    assert_eq!(kept(&peer.link), 4, "the count stands with no session");
+    assert_eq!(counts.has_changed().ok(), Some(false), "no reader wakes");
+}
+
+/// A welcome can supply the count before the controller refuses the decide stream.
+#[tokio::test(start_paused = true)]
+async fn the_count_of_a_welcome_stands_though_its_session_never_starts() {
+    let mut peer = Peer::patient(1);
+    let mut counts = peer.link.gateways();
+    assert_eq!(*counts.borrow_and_update(), 0, "the welcome stated 0");
+
+    peer.end_session().await;
+    tokio::time::sleep(GRACE / 2).await;
+    let seat = seated(&peer.link);
+    let shared = &peer.link.shared;
+    shared.welcomed(seat.session(), WELCOME_TERM, Some(4));
+    drop(seat);
+    assert_eq!(next(&mut counts).await, 4, "kept at the welcome");
+
+    tokio::time::sleep(GRACE).await;
+    assert_eq!(kept(&peer.link), 4, "the ended session's period passed");
+    assert_eq!(counts.has_changed().ok(), Some(false), "no reader wakes");
+}
+
+/// The grace period must not extend the lifetime of the ended session's call.
+#[tokio::test(start_paused = true)]
+async fn the_reader_that_awaits_a_welcome_lets_its_sessions_stream_go() {
+    let link = Link::idle();
+    let (controller, decide) = welcomed_under(&link, WELCOME_TERM, Some(0));
+    assert!(!controller.is_closed(), "the reader holds its stream");
+
+    let left = Err(Status::unavailable("the controller left"));
+    closes(&link, || controller.send(left).expect("a reader")).await;
+    assert!(controller.is_closed(), "ahead of the grace period's end");
+    assert_eq!(kept(&link), 0, "the reader stays for a welcome");
+    drop(decide);
+}
+
+/// Reading every frame lets the controller send each count change even without a spec push.
+#[test]
+fn every_hello_of_a_link_says_that_it_reads_its_counts() {
+    let link = Link::idle();
+    let mut frames = link.shared.hello(GATEWAY, LEADER_TERM, 0).into_iter();
+    let first = frames.next().expect("the hello");
+    let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
+        panic!("the first frame is the hello: {first:?}");
+    };
+    assert!(hello.reads_counts, "{hello:?}");
+    assert_eq!(hello.generation, 0, "it took no document");
+}

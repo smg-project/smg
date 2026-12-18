@@ -1,6 +1,6 @@
-//! Read-only RPCs: `HealthCheck`, `GetModelInfo`, `GetServerInfo`. Metadata
-//! comes from the launcher's facts (what the engine's Python servicer reads
-//! off the LLM API's arguments and tokenizer) and from the handshake.
+//! Read-only RPCs: `HealthCheck`, `GetModelInfo`, `GetServerInfo`. Metadata comes from the
+//! launcher's facts (what the engine's Python servicer reads off the LLM API's arguments
+//! and tokenizer) and from the handshake.
 
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use smg_grpc_client::trtllm_proto as trt;
@@ -8,12 +8,12 @@ use tonic::Status;
 
 use super::{State, HEALTHY};
 use crate::{
-    load_report::{rank_entries, rank_entry, Capacity, RankFigures},
+    load_report::{rank_entries_verified, rank_entry_with_status, Capacity, RankFigures},
     load_tracker::LoadEstimate,
 };
 
-/// `HealthCheck`: `OK` only with the engine link up and no drain announced,
-/// else the shared message (the Python servicer's status is its message too).
+/// `HealthCheck`: `OK` only with the engine link up and no drain announced, else the
+/// shared message (the Python servicer's status is its message too).
 pub(super) fn health_check(state: &State) -> trt::HealthCheckResponse {
     trt::HealthCheckResponse {
         status: state.shared.health_message(HEALTHY).to_string(),
@@ -33,8 +33,8 @@ fn fact_or(fact: i32, handshake: Option<i32>, fallback: i32) -> i32 {
     }
 }
 
-/// `GetModelInfo`: the launcher's facts, with the handshake's window as the
-/// fallback for the bounds a launcher reported as 0.
+/// `GetModelInfo`: the launcher's facts, with the handshake's window as the fallback for
+/// the bounds a launcher reported as 0.
 pub(super) fn model_info(state: &State) -> trt::GetModelInfoResponse {
     let model = &state.model;
     let window = state
@@ -61,11 +61,10 @@ pub(super) fn model_info(state: &State) -> trt::GetModelInfoResponse {
     }
 }
 
-/// `GetServerInfo`: the engine's version and backend as the launcher reports
-/// them (the handshake's version is the fallback), the parallel sizes, the
-/// handshake's figures filling what the launcher left at 0, the vocabulary of
-/// structural-tag nodes the launcher read off its xgrammar, and where the
-/// engine starts a grammar.
+/// `GetServerInfo`: the engine's version and backend as the launcher reports them (the
+/// handshake's version is the fallback), the parallel sizes, the handshake's figures
+/// filling what the launcher left at 0, the vocabulary of structural-tag nodes the
+/// launcher read off its xgrammar, and where the engine starts a grammar.
 pub(super) fn server_info(state: &State) -> trt::GetServerInfoResponse {
     let model = &state.model;
     let ready = state.shared.ready();
@@ -127,19 +126,18 @@ fn world_of(tensor: i32, pipeline: i32, context: i32) -> i32 {
     tensor.saturating_mul(pipeline).saturating_mul(context)
 }
 
-/// `GetLoads`: the per-rank load from the shims' load tails (the figures the
-/// pushed record carries) in the gRPC response shape, with the servicer's
-/// own bookkeeping ([`crate::load_tracker`]) for the queued token-work, the
-/// prefill and generation throughput and the hit rate the tail does not
-/// carry, each rank's own: every connected rank, zero-filled before its
-/// first tail, with the window and the KV capacity the servicer knows; the
-/// rank the request names alone when it names one.
+/// `GetLoads`: the per-rank load from the shims' load tails (the figures the pushed
+/// record carries) in the gRPC response shape. The servicer's own bookkeeping
+/// ([`crate::load_tracker`]) fills, per rank, the queued token-work, prefill and
+/// generation throughput and hit rate the tail does not carry. Every connected rank is
+/// listed, zero-filled before its first tail, with the window and the KV capacity the
+/// servicer knows; only the rank the request names when it names one.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoadsResponse, Status> {
-    let client = state.shared.engine()?;
+    let client = state.shared.loads_engine()?;
     let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
-    let (loads, _) = rank_entries(
-        client.get_loads().loads,
+    let (loads, _, dp_rank_count_verified) = rank_entries_verified(
+        client.get_loads(),
         capacity.max_total_num_tokens,
         ranks,
         dp_rank,
@@ -153,18 +151,21 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
             .engine_version(&state.model.trtllm_version, "trtllm-"),
         dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
         loads,
+        dp_rank_count_verified,
     })
 }
 
-/// One rank's entry of [`loads`], built as that answer builds it and read
-/// alone: no timestamp, no version, no vector of the other ranks and this
-/// rank's estimate only, for the record the relay attaches to every batch
-/// and tick. `None` names the answer's first entry, rank 0 (a connected
-/// shim makes it a rank); a rank past the connected ones has no entry.
-pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<trt::SchedulerLoad> {
+/// One rank's entry of [`loads`], built as `loads` builds it and read alone, for the
+/// record the relay attaches to every batch and tick: no timestamp, no version, no vector
+/// of the other ranks, this rank's estimate only. `None` names the answer's first entry,
+/// rank 0 (a connected shim makes it a rank); a rank past the connected ones has no entry.
+pub(super) fn rank_load_with_status(
+    state: &State,
+    dp_rank: Option<i32>,
+) -> Option<(trt::SchedulerLoad, bool)> {
     let client = state.shared.engine().ok()?;
     let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
-    rank_entry(
+    rank_entry_with_status(
         |index| client.rank_load(index),
         capacity.max_total_num_tokens,
         state.shared.rank_count(state.model.data_parallel_size),
@@ -175,9 +176,15 @@ pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<trt::Sche
 }
 
 /// One rank's entry from its figures and the servicer's own estimate for it.
-fn entry(figures: &RankFigures, capacity: &Capacity, estimate: LoadEstimate) -> trt::SchedulerLoad {
+fn entry(
+    figures: &RankFigures,
+    capacity: &Capacity,
+    estimate: LoadEstimate,
+    is_placeholder: bool,
+) -> trt::SchedulerLoad {
     trt::SchedulerLoad {
         dp_rank: figures.dp_rank,
+        is_placeholder,
         num_running_reqs: figures.running,
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
@@ -193,10 +200,8 @@ fn entry(figures: &RankFigures, capacity: &Capacity, estimate: LoadEstimate) -> 
     }
 }
 
-/// A reported rank's entry: the tail's figures with, from this servicer's
-/// own bookkeeping ([`crate::load_tracker`]), the queued token-work,
-/// prefill/generation throughput and hit rate the tail does not carry, the
-/// rank's own.
+/// A reported rank's entry: the tail's figures plus the servicer's estimate for that rank
+/// (what the estimate fills is listed on [`loads`]).
 fn reported_entry(
     state: &State,
     load: &SchedulerLoadSnapshot,
@@ -210,11 +215,12 @@ fn reported_entry(
             .shared
             .loads
             .estimate(load.dp_rank, load.num_waiting_reqs),
+        false,
     )
 }
 
-/// A connected rank no load tail has reported yet: a zero-filled entry with
-/// the servicer's own figures for the rank (see [`rank_entries`]).
+/// A connected rank no load tail has reported yet: a zero-filled entry with the
+/// servicer's own figures for the rank (see [`rank_entries`](crate::load_report::rank_entries)).
 fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> trt::SchedulerLoad {
     let zero = RankFigures {
         dp_rank,
@@ -228,5 +234,6 @@ fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> trt::Sc
         &zero,
         capacity,
         state.shared.loads.estimate(dp_rank, i32::MAX),
+        true,
     )
 }

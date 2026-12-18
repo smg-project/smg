@@ -314,6 +314,8 @@ fn a_rows_context_window_reads_back_as_the_row_states_it() {
             host_pipeline: true,
             window: 8_192,
             decoding: 3,
+            realtime: true,
+            ..DemandFacts::default()
         },
         ..at("grpc://stated:9000")
     };
@@ -502,6 +504,7 @@ fn stated() -> WorkerFacts {
             ..DemandFacts::default()
         },
         http_version: HttpVersion::Http2,
+        wire_number: 16_777_986,
     }
 }
 
@@ -511,7 +514,7 @@ type Move = (&'static str, fn(&mut WorkerFacts));
 /// One move of each fact a row can change within one life: every fact
 /// but the key and the incarnation. Each moves [`stated`]'s row, and the
 /// row a bare worker is found with.
-fn moves() -> [Move; 23] {
+fn moves() -> [Move; 24] {
     [
         ("engine", |facts: &mut WorkerFacts| {
             facts.engine = "grpc://moved:9000".to_owned();
@@ -596,6 +599,9 @@ fn moves() -> [Move; 23] {
         }),
         ("http_version", |facts: &mut WorkerFacts| {
             facts.http_version = HttpVersion::Http11;
+        }),
+        ("wire_number", |facts: &mut WorkerFacts| {
+            facts.wire_number = 16_778_242;
         }),
     ]
 }
@@ -719,4 +725,50 @@ fn a_second_cut_keeps_the_very_object_of_each_row_of_a_varied_fleet() {
             assert_eq!(read_back(&store, &objects, &fleet, case), rows);
         }
     }
+}
+
+#[test]
+fn a_label_only_bootstrap_port_patch_updates_the_objects_effective_port() {
+    let objects = holder();
+    let store = MemoryStore::new();
+    let mut initial = WorkerFacts {
+        role: Role::Prefill,
+        labels: BTreeMap::from([(
+            "disaggregation_bootstrap_port".to_owned(),
+            "8999".to_owned(),
+        )]),
+        ..at("http://prefill-label:8000")
+    };
+    let id = laid(&objects, &store, initial.clone());
+    let registry = objects.registry();
+    let obj_id = objects.object(id).expect("prefill object");
+    let before = registry.get(&obj_id).expect("worker before patch");
+    assert_eq!(before.bootstrap_port(), Some(8999));
+    assert_eq!(before.metadata().spec.bootstrap_port, None);
+    let read = objects.row_of(&obj_id).expect("row before patch");
+    assert_eq!(read.facts.bootstrap_port, None);
+
+    let patch = WorkerPatch {
+        labels: Some(BTreeMap::from([(
+            "disaggregation_bootstrap_port".to_owned(),
+            "9001".to_owned(),
+        )])),
+        ..WorkerPatch::default()
+    };
+    let change = objects
+        .patch(&store, id, patch, read.revision)
+        .expect("patch accepted");
+    assert_eq!(change, crate::store::MembershipChange::Relabelled { id });
+
+    let obj_id = objects.object(id).expect("patched object");
+    let after = registry.get(&obj_id).expect("worker after patch");
+    assert_eq!(after.metadata().spec.bootstrap_port, None);
+    assert_eq!(after.bootstrap_port(), Some(9001));
+    initial.labels.insert(
+        "disaggregation_bootstrap_port".to_owned(),
+        "9001".to_owned(),
+    );
+    let read_after = objects.row_of(&obj_id).expect("row after patch");
+    assert_eq!(read_after.facts.bootstrap_port, None);
+    assert_eq!(read_after.facts.labels, initial.labels);
 }

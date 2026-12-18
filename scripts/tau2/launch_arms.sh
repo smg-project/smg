@@ -47,8 +47,8 @@ VLLM_REASONING_PARSER="${TAU2_VLLM_REASONING_PARSER-qwen3}"
 # SMG (arm B) parser flags — SMG registry names, NOT vLLM's. Same `-` rule: an
 # explicit empty value passes through (omits the flag → SMG picks the table by
 # the model, e.g. by the model card for gpt-oss); only an unset var defaults.
-SMG_TOOL_PARSER="${TAU2_SMG_TOOL_PARSER-qwen_xml}"
-SMG_REASONING_PARSER="${TAU2_SMG_REASONING_PARSER-qwen3}"
+SMG_TOOL_PARSER="${TAU2_SMG_TOOL_PARSER-qwen3_tagged}"
+SMG_REASONING_PARSER="${TAU2_SMG_REASONING_PARSER-}"
 
 # Extra args appended to every vLLM process (both arms). e.g.
 # TAU2_VLLM_EXTRA="--enforce-eager" — skips CUDA-graph capture, which has been

@@ -1,13 +1,7 @@
-//! The Messages route's request headers, read once per request as a typed
-//! extractor: the public API's dated `anthropic-version` and the betas named
-//! by `anthropic-beta`. A malformed version is refused with the public API's
-//! own 400 before the body is read; the betas feed the request rules that
-//! read a header beside the body ([`validate_with_betas`]). The handlers keep
-//! the raw [`HeaderMap`] they forward: nothing here changes what the backend
-//! receives. The extractor runs where the handlers run, on the buffered body
-//! path. A request the stream layer forwards whole reaches no handler: the
-//! layer makes the version check itself (`MessagesHeaders::check_version`),
-//! and the rules that read the body stay with the handler.
+//! On the buffered Messages path, extract headers once and reject a malformed version before
+//! reading the body. The handler checks `anthropic-beta` against the parsed body and forwards
+//! the raw headers unchanged. Requests forwarded whole bypass the handler, so the stream layer
+//! calls `MessagesHeaders::check_version` itself and skips body rules.
 
 use std::borrow::Cow;
 
@@ -24,26 +18,19 @@ use openai_protocol::{
 
 use crate::routers::error as route_error;
 
-/// The first year of the public API's dated versions: a version before it is
-/// one the API never served.
+/// The public API served no dated versions before this year.
 const FIRST_VERSION_YEAR: i32 = 2023;
 
-/// The typed headers of a Messages request. The version is read for its
-/// refusal and not kept: a request without the header is served as the
-/// current version (this gateway's own SDK clients send none), and the header
-/// selects nothing here; the backend reads it from the forwarded raw headers.
+/// The gateway checks `anthropic-version` without selecting a version. Its SDK clients omit
+/// it, which means the current version. The backend can read it from the raw headers.
 #[derive(Debug, Clone)]
 pub(crate) struct MessagesHeaders {
-    /// The betas named by `anthropic-beta`.
     betas: MessagesBetas,
 }
 
 impl MessagesHeaders {
-    /// The public API's 400 for an `anthropic-version` that is not a calendar
-    /// date of 2023 or later. The stream layer makes this check on a request
-    /// it forwards whole, which reaches no handler. The message echoes the
-    /// client's value as text (a byte outside ASCII is shown, not dropped),
-    /// cut at the header echo bound.
+    /// If present, the version must be a `YYYY-MM-DD` calendar date in 2023 or later.
+    /// The API's 400 echoes even non-ASCII input as lossy UTF-8 up to the `header_echo` limit.
     pub(crate) fn check_version(headers: &HeaderMap) -> Result<(), Response> {
         if let Some(value) = headers.get("anthropic-version") {
             let version = String::from_utf8_lossy(value.as_bytes());
@@ -58,8 +45,6 @@ impl MessagesHeaders {
         Ok(())
     }
 
-    /// The typed headers of `headers`, or the refusal of
-    /// [`Self::check_version`].
     pub(crate) fn parse(headers: &HeaderMap) -> Result<Self, Response> {
         Self::check_version(headers)?;
         let betas = MessagesBetas::from_header_values(
@@ -71,8 +56,7 @@ impl MessagesHeaders {
         Ok(Self { betas })
     }
 
-    /// The request rules that read the betas beside the body, refused with
-    /// the public API's own 400 (the code and the message of the rule).
+    /// Return the beta rule's code and message in the public API's 400 response.
     pub(crate) fn validate(&self, body: &CreateMessageRequest) -> Result<(), Response> {
         validate_with_betas(body, self.betas).map_err(|refusal| {
             route_error::bad_request(
@@ -91,10 +75,7 @@ impl<S: Send + Sync> FromRequestParts<S> for MessagesHeaders {
     }
 }
 
-/// `YYYY-MM-DD`, the public API's ten-character form, as a real calendar
-/// date of 2023 or later: the shape is checked as the public API writes it
-/// (chrono's parser alone would also take an unpadded or a signed field),
-/// chrono checks the calendar.
+/// Check `YYYY-MM-DD` before parsing the date. Chrono alone accepts unpadded or signed fields.
 fn parse_version(version: &str) -> Option<NaiveDate> {
     let bytes = version.as_bytes();
     let shaped = bytes.len() == 10

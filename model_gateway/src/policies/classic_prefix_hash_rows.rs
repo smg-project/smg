@@ -1,55 +1,24 @@
-//! The recorder of the gateway's prefix hash policy: each row is a pool of
-//! workers, what the router holds of each one (the requests in flight and
-//! whether it is ready), the policy's configuration and what the gateway's
-//! single-worker placement answered. The Grand Central crate replays the
-//! rows through its own decision
-//! (`crates/grand_central/tests/classic/prefix_hash.rs`).
+//! Record gateway prefix hash placements for Grand Central replay
+//! (`crates/grand_central/tests/classic/prefix_hash.rs`). Sequence rows must agree across
+//! 20 fresh pools and policies. Run each pairs or spread row twice on an idle pool.
+//! The two results must agree.
+//! Avoid ties when choosing the fewest requests because pool order breaks them.
 //!
-//! A prompt is written as runs of consecutive token ids, `[first, count]`
-//! each. A request carries a prompt as tokens or as text (each token id
-//! spelled as four hex digits, so the policy's four characters a token read
-//! the same span), a routing key, or nothing to hash.
+//! Rings can assign the same request to different workers. With `ring`, loads, readiness,
+//! tried lists and answers use that request's failover order (`ring_order`), starting at
+//! 0 for its owner. `levels` records the shallower head's order relative to that ring.
+//! Replay looks for its own prompt with the same relation. Without `ring`, use pool order.
 //!
-//! Two rings put one key on different workers, so a ring row lists its
-//! workers in the ring order of the request it names (`ring`): the worker
-//! that request lands on with every worker ready and idle, then the one it
-//! passes to when that worker is down, and so on. A ring row's loads, ready
-//! lists, tried lists and answers all count in that order, so an answer of 0
-//! is the key's own worker on whatever ring replays the row.
+//! A request supplies tokens, text, a routing key or nothing to hash. Text uses four hex digits
+//! per ID to match the policy's four characters per token. Replay must generate the same
+//! IDs for pairs and spread rows, including the substitution in each twin.
 //!
-//! A pairs row places pairs of prompts on an idle pool and counts the pairs
-//! whose two prompts took one worker, then the pairs that took two. Prompt
-//! `i` of such a row is `tokens` ids from `1_000_000 + 1_000 * i` on, and its
-//! twin differs at the one place `differ_at`, where it holds
-//! `2_000_000_000 + i`. Where the row's prompts are `text`, each is spelled
-//! as text: prompt `i` is ids from `1_000 * i` on and its twin holds
-//! `65_000 + i`. A spread row places `count` such prompts once each and
-//! counts what each worker took, the largest count first: two rings give one
-//! worker different shares.
-//!
-//! Under boundaries a prompt is keyed at the deepest one it reaches, and a
-//! worker past the bound passes the key to the worker of the next boundary
-//! down. Two rings agree on no pair of keys, so a level row says how its two
-//! keys stand to each other: its workers are listed in the ring order of its
-//! request, and `levels` lists them again in the ring order of the request's
-//! head at the shallower boundary. The recorder takes the first prompt that
-//! stands so, 300 ids from `3_000_000 + 1_000 * i` on, and a replay looks
-//! for its own.
-//!
-//! Run it from the repository's root:
+//! Run from the repository root.
 //!
 //! ```text
 //! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
 //!   cargo test -p smg --lib policies::classic_prefix_hash_rows -- --ignored --nocapture
 //! ```
-//!
-//! No row ties the fewest requests: between equal loads the gateway takes
-//! the first worker of its pool, which is the pool's order and no rule of the
-//! policy.
-//!
-//! A sequence row is recorded twenty times from a fresh pool and a fresh
-//! policy and must come out the same each time. Nothing in a pairs row or a
-//! spread row draws either: each is recorded twice and must agree.
 
 use std::{fs, path::PathBuf, sync::Arc};
 
@@ -69,14 +38,12 @@ use crate::{
 
 const MODEL: &str = "m";
 
-/// The policy's configuration, in the gateway's own spelling.
 #[derive(Clone, Copy, Serialize)]
 struct Config {
     prefix_token_count: usize,
     load_factor: f64,
     balance_abs_threshold: usize,
-    /// The boundaries a prompt is keyed at, ascending; none for a key at the
-    /// one depth `prefix_token_count`.
+    /// Ascending boundaries. Empty selects the single depth `prefix_token_count`.
     #[serde(skip_serializing_if = "<[usize]>::is_empty")]
     cache_boundaries: &'static [usize],
 }
@@ -88,7 +55,6 @@ const DEFAULT: Config = Config {
     cache_boundaries: &[],
 };
 
-/// The default configuration under two boundaries.
 const LEVELLED: Config = Config {
     cache_boundaries: &[64, 256],
     ..DEFAULT
@@ -114,7 +80,6 @@ fn ids(runs: Runs) -> Vec<u32> {
         .collect()
 }
 
-/// A prompt as text: four hex digits a token id.
 fn spell(tokens: &[u32]) -> String {
     tokens
         .iter()
@@ -125,7 +90,6 @@ fn spell(tokens: &[u32]) -> String {
         .collect()
 }
 
-/// What a request carries for the policy to place it by.
 #[derive(Clone, Copy, Serialize)]
 struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -163,7 +127,6 @@ const fn text(runs: Runs) -> Request {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request.
     Pick(Request),
     /// The requests the router holds on each worker, from here on.
     Loads(Vec<u32>),
@@ -171,7 +134,6 @@ enum Step {
     Ready(Vec<bool>),
 }
 
-/// The prompts of a pairs row or a spread row.
 #[derive(Clone, Copy, Serialize)]
 struct Prompts {
     count: u32,
@@ -179,7 +141,6 @@ struct Prompts {
     /// A pairs row: the one place a prompt's twin differs at.
     #[serde(skip_serializing_if = "Option::is_none")]
     differ_at: Option<u32>,
-    /// Whether each prompt is carried as text.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     text: bool,
 }
@@ -204,14 +165,11 @@ impl Prompts {
 enum Outcome {
     /// The answer to each `Pick` step, in order.
     Sequence(Vec<usize>),
-    /// A pairs row: over `draws` pairs, the pairs whose two prompts took one
-    /// worker, then the pairs that took two. A spread row: over `draws`
-    /// prompts, what each worker took, the largest count first.
+    /// For `draws` pairs, count same-worker then split placements. For `draws` single
+    /// prompts, sort worker counts highest first because ring shares can differ.
     Counts { draws: u32, counts: Vec<u32> },
 }
 
-/// A boundary a level row's request reaches under its deepest one: the row's
-/// workers in the ring order of the request's head at that boundary.
 #[derive(Serialize)]
 struct Level {
     boundary: usize,
@@ -222,10 +180,8 @@ struct Level {
 struct Row {
     name: &'static str,
     config: Config,
-    /// A ring row's request: the row's workers are listed in its ring order.
     #[serde(skip_serializing_if = "Option::is_none")]
     ring: Option<Request>,
-    /// A level row: the shallower boundaries its request reaches.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     levels: Vec<Level>,
     /// The requests the router holds on each worker at the start.
@@ -248,13 +204,11 @@ fn url(i: usize) -> String {
     format!("http://w{i}:8000")
 }
 
-/// A fresh registry of ready workers under a fresh policy.
 struct Bed {
     registry: WorkerRegistry,
     policies: PolicyRegistry,
     workers: Vec<Arc<dyn Worker>>,
-    /// Where each of the row's workers stands in the registered pool: the
-    /// row's own order, or the ring order of a ring row's request.
+    /// Map row indices to registered pool indices.
     places: Vec<usize>,
 }
 
@@ -305,8 +259,6 @@ impl Bed {
         }
     }
 
-    /// One request through the gateway's single-worker placement: the place
-    /// of the worker it chose among the row's workers.
     fn place(
         &self,
         key: Option<&str>,
@@ -372,14 +324,11 @@ impl Bed {
     }
 }
 
-/// The row's own order: worker `i` of the row is worker `i` of the pool.
 fn in_order(workers: usize) -> Vec<usize> {
     (0..workers).collect()
 }
 
-/// The ring order of `request` over a pool of `workers`: the worker it lands
-/// on with every worker ready and idle, then with the members found so far
-/// down, until every worker is placed.
+/// Find failover order on an idle pool by marking each successive owner down.
 fn ring_order(config: Config, workers: usize, request: Request) -> Vec<usize> {
     let mut order: Vec<usize> = Vec::with_capacity(workers);
     while order.len() < workers {
@@ -396,7 +345,6 @@ fn ring_order(config: Config, workers: usize, request: Request) -> Vec<usize> {
     order
 }
 
-/// What `record` answers, held to the same answer `times` times over.
 fn recorded(name: &str, times: usize, record: impl Fn() -> Outcome) -> Outcome {
     let first = record();
     for _ in 1..times {
@@ -405,8 +353,6 @@ fn recorded(name: &str, times: usize, record: impl Fn() -> Outcome) -> Outcome {
     first
 }
 
-/// A row of steps. With `ring` its workers are listed in that request's ring
-/// order, else in the pool's own.
 fn sequence_row(
     name: &'static str,
     config: Config,
@@ -441,7 +387,6 @@ fn sequence_row(
     }
 }
 
-/// The idle pool a pairs row and a spread row place their prompts on.
 const POOL: usize = 8;
 
 fn prompts_row(name: &'static str, config: Config, prompts: Prompts) -> Row {
@@ -493,10 +438,8 @@ fn prompts_row(name: &'static str, config: Config, prompts: Prompts) -> Row {
 /// A head of 256 tokens with one tail, and the same head with another.
 const A1: Runs = &[[100, 256], [9_000, 44]];
 const A2: Runs = &[[100, 256], [9_500, 300]];
-/// Another prompt, and one under 256 tokens.
 const B: Runs = &[[20_000, 300]];
 const SHORT: Runs = &[[700, 100]];
-/// A prompt of ten tokens.
 const TINY: Runs = &[[40_000, 10]];
 
 const KEYED: Request = Request {
@@ -508,16 +451,12 @@ fn pick(request: Request) -> Step {
     Step::Pick(request)
 }
 
-/// A ring row under the default configuration.
 fn ring(name: &'static str, request: Request, workers: &[u32], steps: Vec<Step>) -> Row {
     sequence_row(name, DEFAULT, Some(request), workers, steps)
 }
 
-/// Where a key lands, and what passes it on when its worker cannot take it.
 fn key_rows() -> Vec<Row> {
     let idle = [0u32; 4];
-    // Forty workers: the owner holds fifty requests, one worker far down
-    // the ring holds none and every other holds three.
     let mut forty = [3u32; 40];
     forty[0] = 50;
     forty[37] = 0;
@@ -608,7 +547,6 @@ fn key_rows() -> Vec<Row> {
     ]
 }
 
-/// The bound an owner keeps its key under, and where a passed key goes.
 fn bound_rows() -> Vec<Row> {
     let one = || vec![pick(tokens(A1))];
     let wide = Config {
@@ -724,8 +662,6 @@ fn bound_rows() -> Vec<Row> {
     ]
 }
 
-/// How deep the key reads, by pairs of prompts that differ at one place, and
-/// how the keys spread.
 fn depth_rows() -> Vec<Row> {
     let pairs = |tokens: u32, differ_at: u32| Prompts {
         count: 64,
@@ -788,8 +724,7 @@ fn depth_rows() -> Vec<Row> {
     ]
 }
 
-/// One run of token ids as a prompt. A recording's rows live as long as it
-/// runs, so the run is leaked into them.
+/// Rows live for the recording, so a leaked run can back their static slices.
 fn run(first: u32, count: usize) -> Runs {
     let count = u32::try_from(count).expect("a count of tokens");
     Box::leak(Box::new([[first, count]]))
@@ -798,10 +733,9 @@ fn run(first: u32, count: usize) -> Runs {
 /// How many tokens a level row's prompt holds: past the deeper boundary.
 const LEVEL_TOKENS: usize = 300;
 
-/// The first prompt of the level rows whose head at the shallower boundary
-/// puts the row's workers in the order `want`, with the pool's order of the
-/// row's workers. A ring spreads its keys, so a prompt among the first few
-/// hundred stands so.
+/// Find the first prompt whose shallower head visits workers in `want` order relative
+/// to its full ring order. Return that ring order in pool indices with the request.
+/// The search relies on the ring spreading keys across workers.
 fn level_request(workers: usize, want: &[usize]) -> (Request, Vec<usize>) {
     let boundary = LEVELLED.cache_boundaries[0];
     (0..1_000u32)
@@ -824,8 +758,6 @@ fn level_request(workers: usize, want: &[usize]) -> (Request, Vec<usize>) {
         .expect("a prompt whose two keys stand in the wanted order")
 }
 
-/// A row under the two boundaries: `before`, then one pick of a prompt whose
-/// head at the shallower boundary stands in the order `want`.
 fn level_row(name: &'static str, want: &[usize], workers: &[u32], before: Vec<Step>) -> Row {
     let (request, places) = level_request(workers.len(), want);
     let mut steps = before;
@@ -848,12 +780,10 @@ fn level_row(name: &'static str, want: &[usize], workers: &[u32], before: Vec<St
     }
 }
 
-/// Under boundaries: the deepest one a prompt reaches is tried first, then
-/// the next one down, and the fewest requests take a key that no boundary's
-/// worker keeps.
+/// Try reached boundaries deepest first. An owner over the bound passes the key to
+/// the next shallower boundary. If no owner keeps it, use fewest in flight.
 fn level_rows() -> Vec<Row> {
-    // The head's worker is the third of the prompt's own ring order: neither
-    // the prompt's own worker nor that ring's next member.
+    // `apart` distinguishes the shallower owner from the deep owner and its successor.
     let apart = [2, 0, 1, 3];
     vec![
         level_row(
@@ -895,8 +825,6 @@ fn level_rows() -> Vec<Row> {
     ]
 }
 
-/// How deep the key reads under boundaries, by pairs of prompts that differ
-/// at one place.
 fn level_depth_rows() -> Vec<Row> {
     let pairs = |tokens: u32, differ_at: u32| Prompts {
         count: 64,

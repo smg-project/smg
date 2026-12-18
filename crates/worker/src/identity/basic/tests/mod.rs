@@ -56,6 +56,49 @@ fn building_and_adopting_leave_a_live_breakers_state_gauge_as_it_stood() {
     });
 }
 
+/// Requests that end at once leave the running-requests gauge at the
+/// count the worker holds.
+#[test]
+fn the_running_requests_gauge_reads_zero_after_requests_end_at_once() {
+    const ENDING: usize = 16;
+    const ROUNDS: usize = 1000;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let worker = BasicWorkerBuilder::new("http://worker:8000")
+        .health_config(no_health_check())
+        .build();
+    let turn = std::sync::Barrier::new(ENDING + 1);
+    let mut stale_rounds = 0;
+    thread::scope(|scope| {
+        for _ in 0..ENDING {
+            scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || {
+                    for _ in 0..ROUNDS {
+                        turn.wait();
+                        worker.decrement_load();
+                        turn.wait();
+                    }
+                });
+            });
+        }
+        metrics::with_local_recorder(&recorder, || {
+            for _ in 0..ROUNDS {
+                for _ in 0..ENDING {
+                    worker.increment_load();
+                }
+                turn.wait();
+                turn.wait();
+                let reads_zero = handle
+                    .render()
+                    .contains("smg_worker_requests_active{worker=\"http://worker:8000\"} 0\n");
+                stale_rounds += usize::from(!reads_zero);
+            }
+        });
+    });
+    assert_eq!(worker.load(), 0);
+    assert_eq!(stale_rounds, 0, "rounds that ended with the gauge off");
+}
+
 #[test]
 fn rediscovered_worker_keeps_its_own_kv_engine_state() {
     let old = BasicWorkerBuilder::new("grpc://worker:8080")
@@ -316,6 +359,179 @@ fn test_pd_admission_queue_is_arrival_ordered_and_closes_over_departures() {
         worker.pd_may_claim(worker.pd_enqueue(1)),
         "with nobody waiting a newcomer is next at once"
     );
+}
+
+#[test]
+fn test_pd_immediate_claim_skips_queue_and_respects_older_waiters() {
+    use crate::test_support::BasicWorkerBuilder;
+    let worker = BasicWorkerBuilder::new("grpc://w:30001").build();
+
+    assert!(matches!(
+        worker.pd_try_admit_or_enqueue(1, 2),
+        PdTry::Claimed
+    ));
+    assert_eq!(worker.pd_admitted(), 1);
+    assert_eq!(worker.pd_waiting_rooms(), 0);
+
+    // A wider waiter does not block a narrower immediate claim when room exists.
+    let wide = worker.pd_enqueue(2);
+    assert!(worker.pd_try_claim_immediate(1, 2));
+    assert_eq!(worker.pd_admitted(), 2);
+
+    // When full, try_admit_or_enqueue atomically enqueues behind existing waiters.
+    let PdTry::Queued {
+        place: queued,
+        wake,
+    } = worker.pd_try_admit_or_enqueue(1, 2)
+    else {
+        panic!("full window enqueues");
+    };
+    assert!(wake.is_some());
+    assert_eq!(worker.pd_waiting_rooms(), 3);
+
+    // Freeing a room still blocks a newcomer of equal size while `queued` waits.
+    worker.release_pd(1);
+    assert!(!worker.pd_try_claim_immediate(1, 2));
+    worker.pd_dequeue(queued);
+    worker.pd_dequeue(wide);
+    assert_eq!(worker.pd_waiting_rooms(), 0);
+    assert!(worker.pd_try_claim_immediate(1, 2));
+}
+
+#[test]
+fn test_pd_worker_defaults_preserve_queue_order_for_custom_implementors() {
+    use crate::test_support::BasicWorkerBuilder;
+
+    /// Delegates only the original PD admission and queue hooks, leaving the
+    /// newer `pd_try_claim_immediate` and `pd_try_admit_or_enqueue` defaults.
+    #[derive(Debug)]
+    struct QueueHooksOnly(BasicWorker);
+
+    #[async_trait]
+    impl Worker for QueueHooksOnly {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.0.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.0.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.0.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.0.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.0.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.0.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.0.load()
+        }
+        fn increment_load(&self) {
+            self.0.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.0.decrement_load();
+        }
+        fn try_admit_pd(&self, count: usize, window: usize) -> bool {
+            self.0.try_admit_pd(count, window)
+        }
+        fn release_pd(&self, count: usize) {
+            self.0.release_pd(count);
+        }
+        fn pd_admitted(&self) -> usize {
+            self.0.pd_admitted()
+        }
+        fn pd_waiting_rooms(&self) -> usize {
+            self.0.pd_waiting_rooms()
+        }
+        fn pd_enqueue(&self, rooms: usize) -> u64 {
+            self.0.pd_enqueue(rooms)
+        }
+        fn pd_may_claim(&self, place: u64) -> bool {
+            self.0.pd_may_claim(place)
+        }
+        fn pd_dequeue(&self, place: u64) {
+            self.0.pd_dequeue(place);
+        }
+        fn pd_wake(&self, place: u64) -> Option<Arc<Notify>> {
+            self.0.pd_wake(place)
+        }
+        fn routing_key_load(&self) -> usize {
+            self.0.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.0.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.0.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.0.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.0.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.0.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.0.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.0.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.0.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.0.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.0.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.0.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.0.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.0.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.0.engine_connection().await
+        }
+    }
+
+    let worker = QueueHooksOnly(BasicWorkerBuilder::new("grpc://w:30002").build());
+    assert!(worker.try_admit_pd(1, 2));
+    let older = worker.pd_enqueue(1);
+
+    // A room is free (1 of 2 admitted), yet an equal-sized newcomer must yield to `older`.
+    assert!(
+        !worker.pd_try_claim_immediate(1, 2),
+        "default pd_try_claim_immediate must not bypass an older waiter"
+    );
+    let PdTry::Queued { place: queued, .. } = worker.pd_try_admit_or_enqueue(1, 2) else {
+        panic!("default pd_try_admit_or_enqueue must queue behind an older waiter");
+    };
+    assert_eq!(worker.pd_admitted(), 1);
+    worker.pd_dequeue(queued);
+    worker.pd_dequeue(older);
+
+    // Once no older waiter blocks it, the default claims immediately.
+    assert!(matches!(
+        worker.pd_try_admit_or_enqueue(1, 2),
+        PdTry::Claimed
+    ));
+    assert_eq!(worker.pd_admitted(), 2);
 }
 
 #[test]
@@ -819,6 +1035,41 @@ fn test_dp_aware_endpoint_url() {
 }
 
 #[test]
+fn test_endpoint_url_uses_http_request_base_url_override() {
+    let plain: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.5:8443")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    assert_eq!(plain.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(plain.http_base_url(), "https://10.0.0.5:8443");
+    assert_eq!(
+        plain.endpoint_url("/v1/chat/completions"),
+        "https://10.0.0.5:8443/v1/chat/completions"
+    );
+
+    let sni_pinned: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.5:8443")
+            .http_request_base_url("https://vllm.ml.svc:8443")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    assert_eq!(sni_pinned.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(sni_pinned.http_base_url(), "https://vllm.ml.svc:8443");
+    assert_eq!(
+        sni_pinned.endpoint_url("/v1/chat/completions"),
+        "https://vllm.ml.svc:8443/v1/chat/completions"
+    );
+
+    let carried: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&sni_pinned).build());
+    assert_eq!(carried.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(
+        carried.endpoint_url("/v1/chat/completions"),
+        "https://vllm.ml.svc:8443/v1/chat/completions"
+    );
+}
+
+#[test]
 fn test_dp_aware_worker_delegated_methods() {
     let dp_worker = BasicWorkerBuilder::new("http://worker1:8080")
         .dp_config(0, 2)
@@ -851,13 +1102,13 @@ fn test_worker_circuit_breaker() {
     assert!(worker.is_available());
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 
-    worker.record_outcome(503);
-    worker.record_outcome(503);
+    let threshold = CircuitBreakerConfig::DEFAULT.failure_threshold;
+    for _ in 1..threshold {
+        worker.record_outcome(503);
+    }
 
     assert!(worker.is_available());
 
-    worker.record_outcome(503);
-    worker.record_outcome(503);
     worker.record_outcome(503);
 
     assert!(!worker.is_available());
@@ -880,10 +1131,38 @@ fn test_capacity_pushback_never_trips_circuit_breaker() {
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 
     // ...while genuine failures still do.
-    for _ in 0..5 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         worker.record_outcome(500);
     }
     assert!(!worker.is_available());
+}
+
+/// The tables answer every code as the sets do, the shared tables of the
+/// default sets and the tables of other sets alike, codes past them too.
+#[test]
+fn status_tables_answer_as_the_sets() {
+    let other = ResolvedResilience {
+        retryable_status_codes: [0, 63, 64, 500, 1023, 1024, u16::MAX].into_iter().collect(),
+        capacity_status_codes: [64, 429, 1023, 2000].into_iter().collect(),
+        ..Default::default()
+    };
+    for resilience in [ResolvedResilience::default(), other] {
+        let worker = BasicWorkerBuilder::new("http://test:8080")
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .resilience(resilience.clone())
+            .build();
+        for status in 0..=u16::MAX {
+            let capacity = resilience.capacity_status_codes.contains(&status);
+            let retryable = resilience.retryable_status_codes.contains(&status);
+            assert_eq!(worker.is_capacity_status(status), capacity, "{status}");
+            assert_eq!(
+                worker.is_breaker_failure(status),
+                retryable && !capacity,
+                "{status}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -996,7 +1275,7 @@ fn test_dp_aware_worker_circuit_breaker() {
 
     assert!(dp_worker.is_available());
 
-    for _ in 0..5 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         dp_worker.record_outcome(503);
     }
 
@@ -1091,6 +1370,7 @@ fn test_worker_metadata_empty_models_accepts_all() {
         redacted_url: "http://test:8080".to_string(),
         decoding: DecodingLabels::default(),
         running_window: None,
+        bootstrap_port: None,
         health_config: HealthCheckConfig::default(),
         health_endpoint: "/health".to_string(),
         zmq_startup_timeout: Duration::from_secs(600),
@@ -1123,6 +1403,7 @@ fn test_worker_metadata_find_model() {
         redacted_url: "http://test:8080".to_string(),
         decoding: DecodingLabels::default(),
         running_window: None,
+        bootstrap_port: None,
         health_config: HealthCheckConfig::default(),
         health_endpoint: "/health".to_string(),
         zmq_startup_timeout: Duration::from_secs(600),
@@ -1222,6 +1503,71 @@ fn replacement_adopts_the_backend_client_only_at_the_same_base_address() {
         &moved.engine_connection.load_full(),
         &old.engine_connection.load_full()
     ));
+}
+
+#[test]
+fn a_grpc_replacement_cannot_adopt_a_different_pools_channel() {
+    use crate::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+
+    let build = |guarded| {
+        let mut builder = BasicWorkerBuilder::new("grpc://engine:30000")
+            .connection_mode(ConnectionMode::Grpc)
+            .api_key("same-key");
+        if guarded {
+            let registry = Arc::new(PoolBackendTlsRegistry::new());
+            let pool = InferencePoolKey::new("ml", "pool").expect("a pool");
+            builder =
+                builder.http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool));
+        }
+        builder.build()
+    };
+    for (before, after) in [(false, true), (true, false), (true, true), (false, false)] {
+        let (old, new) = (build(before), build(after));
+        assert!(new.inherit_shared_state_from(&old));
+        let adopted = Arc::ptr_eq(
+            &old.engine_connection.load_full(),
+            &new.engine_connection.load_full(),
+        );
+        assert_eq!(adopted, !before && !after, "{before} to {after}");
+    }
+}
+
+#[test]
+fn a_grpc_replacement_adopts_the_backend_client_only_under_the_same_api_key() {
+    // A gRPC connection sends the key it was made with on every call: a
+    // replacement whose key changed makes its own. A ZMQ link sends no key,
+    // so a changed key leaves its adoption as it stood.
+    let build = |mode: ConnectionMode, key: Option<&str>| {
+        let mut spec = WorkerSpec::new("grpc://engine:30000");
+        spec.connection_mode = mode;
+        spec.api_key = key.map(str::to_owned);
+        BasicWorkerBuilder::from_spec(spec)
+            .health_config(no_health_check())
+            .build()
+    };
+    let adopted = |old: &BasicWorker, new: &BasicWorker| {
+        assert!(new.inherit_shared_state_from(old));
+        Arc::ptr_eq(
+            &new.engine_connection.load_full(),
+            &old.engine_connection.load_full(),
+        )
+    };
+
+    let grpc = ConnectionMode::Grpc;
+    let bare = build(grpc, None);
+    assert!(adopted(&bare, &build(grpc, None)), "a worker with no key");
+    let keyed = build(grpc, Some("made-up-key"));
+    assert!(adopted(&keyed, &build(grpc, Some("made-up-key"))));
+    assert!(!adopted(&keyed, &build(grpc, Some("another-key"))));
+    assert!(!adopted(&keyed, &build(grpc, None)));
+    assert!(!adopted(&bare, &build(grpc, Some("made-up-key"))));
+
+    let zmq = ConnectionMode::Zmq;
+    let linked = build(zmq, Some("made-up-key"));
+    assert!(adopted(&linked, &build(zmq, Some("another-key"))));
 }
 
 #[test]
@@ -1771,7 +2117,7 @@ async fn a_failed_http_health_check_is_logged_without_the_clients_url() {
 
     assert!(!logs_contain("s3cret"));
     assert!(logs_contain(&format!(
-        "HTTP health check failed for {}:",
+        "HTTP health check failed for {}/health:",
         refused.http_url()
     )));
 }

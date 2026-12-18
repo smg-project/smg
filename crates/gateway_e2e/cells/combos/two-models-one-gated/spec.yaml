@@ -1,0 +1,26 @@
+# Two models, two bindings. The code model's admission lets its one worker
+# carry one request and hold one more; the chat model's binding has none.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  rr:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 1
+          timeout_ms: 60000
+bindings:
+  - match: { model: code-model }
+    profile: rr
+    admission: gate
+  - match: { model: mock-model }
+    profile: rr

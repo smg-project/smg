@@ -1,74 +1,28 @@
 //! A JSON list of calls with no markers around it: the whole output is either
-//! `[{"name": …, "arguments": {…}}, …]` or content. xLAM writes this; so does any model whose
-//! template puts the calls alone in the turn.
+//! `[{"name": …, "arguments": {…}}, …]` or content (xLAM; any template that puts the calls alone).
 //!
 //! The format's one state is an arguments state entered at the output's start, so this assembler
-//! sees every byte of the output and decides at the first one that is not whitespace:
+//! sees every byte and decides at the first one that is not whitespace:
 //!
-//! - `[` opens the list. Each object in it goes to a [`json::Assembler`](super::Assembler) of its
-//!   own, with the next free index, which is spent only when the object starts a call, so an
-//!   object with no name leaves no gap; every call streams as a Qwen3 call does. The `[`, the
-//!   commas between objects, the whitespace around them, the `]` and whitespace that ends the
-//!   output after it are the template's and come back as `Dropped { Wrapper }`; any other text
-//!   between objects is `Malformed`, one event per word, the whitespace between two words the
-//!   model's and in the next word's event, and so is text after the `]`, with the whitespace
-//!   before and between its words: once text follows the list, every byte after the `]` is the
-//!   model's prose, which the template's reference keeps as written.
-//! - Anything else makes the whole output content: that byte and every later one come back as
-//!   `Content`, since the model answered in prose. The whitespace held before it comes back as
-//!   content too. A `[` that is followed by anything but an object or the `]` is prose as well
-//!   (`[Note: draft]`, a markdown link), and the `[` comes back as content with the rest.
+//! - `[` opens the list. Each object goes to a [`json::Assembler`](super::Assembler) of its own;
+//!   its index is spent only if it starts a call. The `[`, the commas and whitespace between
+//!   objects, and the `]` with the whitespace that ends the output are `Dropped { Wrapper }`.
+//!   Other text between objects is `Malformed`, one event per word, the whitespace between two
+//!   words in the next word's event. So is text after the `]`, with the whitespace before and
+//!   between its words: the template's reference keeps the model's prose as written.
+//! - Anything else makes the whole output content, the whitespace held before it included. A `[`
+//!   followed by anything but an object or the `]` (`[Note: draft]`) is prose, `[` included.
+//! - With [`Framing::ObjectOrList`], a `{` first is one call alone, and what follows reads as
+//!   after a list's `]`, except that another object is another call after a `;` (Llama 3.1,
+//!   `{…}; {…}`) or after whitespace alone (Llama 3.2, `{…}\n\n{…}`), the `;` and whitespace
+//!   being wrapping; a `;` that no object follows is text after the arguments. The family's call
+//!   marker the table names may open the output, after whitespace or not, and is dropped as
+//!   wrapping; a delta that ends inside it is held, and bytes that turn out not to be it are
+//!   prose with everything held. The marker is read at the output's start only.
+//! - [`Framing::Framed`] (between markers): text in place of the list is `Malformed`, not content.
 //!
-//! With [`Framing::ObjectOrList`] (the `json` table), a `{` at the first byte is one call
-//! alone: the object goes to a [`json::Assembler`](super::Assembler) as a list's object does, and
-//! what follows it reads as what follows a list's `]`: whitespace that ends the output is the
-//! template's wrapping, dropped; text, with the whitespace before and between its words, is
-//! `Malformed`; but another object is another call, after a `;` (Llama 3.1 writes its parallel
-//! calls so, `{…}; {…}`) or after whitespace alone (Llama 3.2 Instruct writes them as consecutive
-//! objects with a blank line between, `{…}\n\n{…}`, as the engines' own readers of the family
-//! read every object of the sequence), the `;` and the whitespace the template's wrapping; a `;`
-//! that no object follows is text after the arguments. Where the table names the family's call
-//! marker (Llama 3.1's `<|python_tag|>`), the output may open with it, after whitespace or not:
-//! the marker is dropped as wrapping, with the whitespace before it, and what follows decides as
-//! the first byte did, so that an output with the marker and one without read the same; a delta
-//! that ends inside the marker is held until the next decides, and bytes that turn out not to be
-//! it are prose with everything held. The marker is read at the output's start only: later, or
-//! after prose, it is text. A list reads as before. [`Framing::Bare`] (the `xlam` table) keeps a
-//! `{` as prose.
-//!
-//! A region with no markers closes by one only before its first byte that is not whitespace,
-//! where the variant a forced call makes of a table has the thought's opener
-//! ([`Format::with_forced_call`](crate::Format::with_forced_call)): [`Assembler::close`] drops the
-//! whitespace held there, and is otherwise for a table that puts the list between markers after
-//! all. In that variant the assembler is entered after the thought too, and a marker the table
-//! ignores is a call's text inside the call's object. [`Assembler::finish`] is the end of the
-//! stream: an object still open is finished as the JSON assembler finishes one (a started call
-//! closed with what arrived, an object that never named a call `Malformed`), and a list left
-//! open reports what it held.
-//!
-//! Between markers (Llama Nemotron's `<TOOLCALL>[…]</TOOLCALL>`) a row of the table opens the
-//! region and its closing marker ends it, so prose has no place inside: [`Framing::Framed`]
-//! reports text where the list should be, a `[` that opens no list of calls included, as
-//! `Malformed` where the bare list takes it for content. The engine picks it for a table with a
-//! row into the arguments state. [`Framing::FramedObjectOrList`] is that region for a table with
-//! no call marker whose model also writes one call as an object alone between the markers
-//! (Command): a `{` at the first byte is one call and what follows it reads as under
-//! [`Framing::ObjectOrList`], and text in place of the calls is malformed all the same.
-//!
-//! Under a JSON schema (a required call's list, [`Framing::Forced`]) the output reads as under
-//! [`Framing::ObjectOrList`] with no marker and differs at the end of the stream alone: the
-//! engine held the output to the list, so no byte of an open one is prose. The separators held
-//! after a call, an object cut before its arguments began and what a started call's object held
-//! behind its arguments are refused ([`crate::tagged::refuse`]), where the other framings return
-//! them as `Malformed`.
-//!
-//! The five are the one [`Framing`] the assembler takes at construction, the family's call marker
-//! inside the one that reads it, and the engine's factory maps the table's call syntax to it; the
-//! object reader and the stages around it are the same under every framing. A call written as one
-//! object between a table's markers (`CallSyntax::Json`) is the object reader itself
-//! ([`json::Assembler`](super::Assembler)), not a framing of this one: the engine reports what
-//! follows the object there, where this reader holds the whitespace after a lone object and reads
-//! a `;`, another object or prose after it (`docs/assemblers.md`).
+//! `CallSyntax::Json` (one object between a table's markers) is the object reader itself, not a
+//! framing: the engine reports what follows the object (`docs/assemblers.md`).
 
 use crate::{
     event::{release_between, Event, Events, MalformedReason, Text},
@@ -100,13 +54,12 @@ pub struct Assembler {
     /// Whether a schema holds the output to the list ([`Framing::Forced`]): what the end of the
     /// stream leaves of an open list is refused, never text.
     forced: bool,
-    /// Whether text followed the lone object or the list's `]`: from there on every byte,
-    /// whitespace included, is the model's prose after its calls. Before it, whitespace is held,
-    /// the template's wrapping if nothing follows.
+    /// Whether text followed the lone object or the list's `]`: every byte after is the model's
+    /// prose, whitespace included. Before it, held whitespace is the template's wrapping.
     prose_after: bool,
-    /// Whether text between the list's objects was released since the `[` or the last object:
-    /// the list's wrapping carried after it is the model's, between two pieces of its text, and
-    /// leaves with the next piece ([`release_between`]); before any, it is the template's.
+    /// Whether text between objects was released since the `[` or the last object; if so, held
+    /// wrapping is the model's and leaves with the next piece ([`release_between`]); else the
+    /// template's.
     released: bool,
     /// The family's call marker the output may open with ([`Framing::ObjectOrList`]), until the
     /// first byte that is not whitespace has decided whether it does.
@@ -114,17 +67,11 @@ pub struct Assembler {
     /// Whether a `;` followed the lone object: it is held with the whitespace around it until the
     /// next byte decides whether an object follows it, and a `;` nothing follows is text.
     separated: bool,
-    /// Which runs of the last piece's bytes were the list's own value, in order: its objects'
-    /// bytes, its close from inside it, or the prose of an output that is no list. The JSON-answer
-    /// option's quote state steps over these alone
-    /// ([`CallAssembler::quote_value`](crate::engine::CallAssembler::quote_value)): text between
-    /// calls, a malformed list's bytes and the text after the `]` are no JSON value. The capacity
-    /// stays from piece to piece; recorded under `tracked` alone.
+    /// Runs of the last piece's bytes that are the list's own value, in order: its objects, its
+    /// close from inside it, or a non-list output's prose. `quote_value` steps over these alone.
     value: Vec<std::ops::Range<usize>>,
-    /// Whether `value` is recorded: the JSON-answer option asked for it
-    /// ([`CallAssembler::track_value`](crate::engine::CallAssembler::track_value)); off, a feed
-    /// records nothing and `value` stays empty, so a request without the option pays nothing
-    /// per piece for the runs.
+    /// Whether `value` is recorded, as the JSON-answer option asks (`track_value`); off, a feed
+    /// records nothing, so a request without the option pays nothing per piece.
     tracked: bool,
     /// Whether the objects start their calls at the name (`Declared::calls_start_at_name`).
     at_name: bool,
@@ -136,24 +83,17 @@ pub struct Assembler {
 pub enum Framing {
     /// The list alone in the output (xLAM): a `[` opens it, and anything else is prose.
     Bare,
-    /// The list between the table's markers (Llama Nemotron): a `[` opens it, and anything else
-    /// is malformed, since prose has no place inside the markers.
+    /// The list between the table's markers (Llama Nemotron): anything but a `[` that opens a list
+    /// of calls is malformed, since prose has no place inside the markers.
     Framed,
-    /// One object, several with `;` or whitespace between them, or the list between the table's
-    /// markers (Command): a `{` is one call alone, a `[` opens the list, and anything else is
-    /// malformed, as under [`Self::Framed`].
+    /// As [`Self::ObjectOrList`] with no call marker, between the table's markers (Command):
+    /// anything else is malformed, as under [`Self::Framed`].
     FramedObjectOrList,
-    /// One object, several with `;` or whitespace between them, or a list alone in the output
-    /// (the `json` table): a `{` is one call alone, a `[` opens the list, and anything else is
-    /// prose.
-    /// `opener` is the family's call marker the output may open with (Llama 3.1's
-    /// `<|python_tag|>`), dropped as the template's wrapping where it does.
+    /// A lone object, objects joined by `;` or whitespace, or a list (the `json` table); anything
+    /// else is prose. `opener` is the call marker the output may open with (`<|python_tag|>`).
     ObjectOrList { opener: Option<&'static str> },
-    /// The JSON a schema holds the output to (a required call's list), read as
-    /// [`Self::ObjectOrList`] reads it with no marker. The engine lets the model write nothing
-    /// else there, so no byte of an open list is prose: what the end of the stream leaves of it
-    /// (the separators after a call, an object cut before its arguments began, a started call's
-    /// object behind its arguments) is refused: counted and never content.
+    /// The output a schema holds to the list (a required call): read as [`Self::ObjectOrList`]
+    /// with no marker, but what the end of the stream leaves open is refused, never content.
     Forced,
 }
 
@@ -189,9 +129,7 @@ enum Stage {
     Malformed,
     /// Inside the list, between objects.
     Between,
-    /// Inside an object.
-    /// Boxed: the assembler holds the object's scanner and its prefix, far more than the other
-    /// stages carry.
+    /// Inside an object. Boxed: its scanner and prefix are far larger than the other stages.
     Object(Box<json::Assembler>),
     /// After the `]`.
     After,
@@ -239,9 +177,8 @@ impl Assembler {
             let from_inside = from_object || matches!(self.stage, Stage::Between);
             rest = self.take(rest, out);
             // A take's bytes are the value's by the stage it ends in: an object took them, they are
-            // the prose of an output that is no list, or they closed the list from inside it. The
-            // `[`, the whitespace and commas between objects, text between calls, a malformed list's
-            // bytes and the text after the `]` are not, whichever piece they arrive in.
+            // the prose of a non-list output, or they closed the list from inside it. The `[`,
+            // wrapping, text between calls, a malformed list's bytes and text after `]` are not.
             let counted = match self.stage {
                 Stage::Object(_) | Stage::Content => true,
                 Stage::After => from_inside,
@@ -258,10 +195,9 @@ impl Assembler {
         }
     }
 
-    /// The region closed by a marker: a table that puts the list between markers. With no
-    /// markers around the calls a marker closes the region only before its first byte that is
-    /// not whitespace (the engine asks the assembler whether it closes), and the whitespace held
-    /// there is the template's wrapping, not prose.
+    /// The region closed by a marker, for a table that puts the list between markers. With none
+    /// around the calls it closes only before the first byte that is not whitespace
+    /// ([`closes`](crate::engine::CallAssembler::closes)); the whitespace held there is wrapping.
     pub fn close(mut self, out: &mut Events) {
         if !self.framed && matches!(self.stage, Stage::Deciding) {
             self.drop_carried(out);
@@ -387,12 +323,12 @@ impl Assembler {
                 }
             }
             Stage::Content => {
-                out.push(Event::Content(Text::uncounted(text.to_owned())));
+                out.push(Event::Content(Text::uncounted(text)));
                 ""
             }
             Stage::Malformed => {
                 out.push(Event::Malformed {
-                    text: Text::uncounted(text.to_owned()),
+                    text: Text::uncounted(text),
                     why: MalformedReason::TextInPlaceOfTheList,
                 });
                 ""
@@ -457,12 +393,10 @@ impl Assembler {
                 &text[taken..]
             }
             Stage::After => {
-                // Whitespace after the object or the list is held: the template's wrapping if
-                // nothing follows it, the model's prose if text does. After a lone object a `;`
-                // is held too, and another object, after the `;` or after the whitespace alone,
-                // is another call, the `;` and the whitespace the template's wrapping. Once text
-                // follows, every byte is prose after the calls, reported malformed with its
-                // whitespace, since the template's reference keeps it as written.
+                // Whitespace after the object or the list is held: wrapping if nothing follows,
+                // the model's prose if text does. After a lone object a `;` is held too, and an
+                // object after it or after whitespace alone is another call. Once text follows,
+                // every byte is malformed prose after the calls, whitespace included.
                 if !self.prose_after {
                     let Some((at, first)) = text.char_indices().find(|(_, c)| !c.is_whitespace())
                     else {
@@ -552,12 +486,11 @@ impl crate::engine::CallAssembler for Assembler {
         self.at_name = true;
     }
 
-    /// Between markers the region's closing marker closes it, wherever it stands. With no
-    /// markers around the calls, a terminal with a row out of the state leaves it only before
-    /// the first byte that is not whitespace, where a table that reads a thought before the
-    /// calls has the thought's opener
-    /// ([`Format::with_forced_call`](crate::Format::with_forced_call)); once that byte decided,
-    /// every terminal is the calls' text, as a JSON string may hold any, or the prose's.
+    /// Between markers the region's closing marker closes it, wherever it stands. With none
+    /// around the calls, a terminal with a row out of the state leaves it only before the first
+    /// byte that is not whitespace, where a table that reads a thought before the calls has the
+    /// thought's opener ([`Format::with_forced_call`](crate::Format::with_forced_call)); after
+    /// that byte every terminal is the calls' text, as a JSON string may hold any, or the prose's.
     fn closes(&mut self, _terminal: &str) -> bool {
         self.framed || matches!(self.stage, Stage::Deciding)
     }
@@ -688,6 +621,21 @@ mod tests {
     }
 
     #[test]
+    fn prose_after_the_first_delta_is_borrowed_from_its_delta() {
+        let mut assembler = Assembler::new(0, ids(), Framing::Bare);
+        let mut out = Events::new();
+        let second = "and more prose";
+        assembler.feed("Hello, ", &mut out);
+        out.consume().for_each(drop);
+        assembler.feed(second, &mut out);
+        let borrowed = out.as_slice().iter().any(|event| match event {
+            Event::Content(text) => text.text.as_ptr() == second.as_ptr(),
+            _ => false,
+        });
+        assert!(borrowed, "the content of a prose delta was copied");
+    }
+
+    #[test]
     fn prose_is_content_whole_and_a_cut_list_closes_nothing() {
         let events = run(&["  Hello, ", "[not a list]"]);
         let content: String = events
@@ -743,10 +691,9 @@ mod tests {
 
     #[test]
     fn text_between_objects_keeps_the_models_whitespace_between_its_words() {
-        // Prose between two objects of the list: the whitespace right after the first object is
-        // the list's wrapping, the words keep the spaces between them (one event per word, the
-        // space before it in the event), and the whitespace before the next object is the
-        // list's again; the same whole, at every cut and one character at a time.
+        // Prose between two objects: whitespace right after the first object and before the next
+        // is wrapping; each word's event carries the space before it; the same whole, at every
+        // cut and one character at a time.
         let output =
             "[{\"name\": \"f\", \"arguments\": {}} some words here {\"name\": \"g\", \"arguments\": {}}]";
         let whole = whole_and_per_char(run, output);
@@ -830,7 +777,7 @@ mod tests {
             Event::Malformed { text, why: MalformedReason::TextAfterTheArguments }
                 if text.text == " tail"
         )));
-        // A list reads as before, prose is content, and a cut object closes nothing.
+        // A list reads as a list, prose is content, and a cut object closes nothing.
         assert_eq!(calls(&run_alone(&[LIST])).len(), 2);
         assert!(calls(&run_alone(&["Sure: {\"name\": \"f\"}"])).is_empty());
         let events = run_alone(&["{\"name\": \"f\", \"argu"]);
@@ -1069,11 +1016,10 @@ mod tests {
 
     #[test]
     fn objects_that_follow_a_lone_object_on_whitespace_alone_are_further_calls() {
-        // A checkpoint that writes its parallel calls as consecutive objects, a blank line or a
-        // newline between them and no `;` (Llama 3.2 Instruct), or nothing between them: every
-        // object is a call, as the engines' own readers of the family read them, the whitespace
-        // between them the template's wrapping; two, three and four calls, whole, per character
-        // and at every cut.
+        // Parallel calls as consecutive objects with a blank line, a newline or nothing between
+        // them and no `;` (Llama 3.2 Instruct): every object is a call, as the engines' readers
+        // read them, the whitespace between them wrapping; two to four calls, whole, per
+        // character and at every cut.
         let objects = [
             "{\"name\": \"a\", \"parameters\": {\"n\": 1}}",
             "{\n    \"name\": \"b\",\n    \"parameters\": {\n        \"n\": 2\n    }\n}",
@@ -1121,8 +1067,8 @@ mod tests {
         );
         assert_eq!(dropped(&events), ["\n\n"]);
         at_every_cut(run_alone, &format!("{a}\n\n{b}\n\nDone."));
-        // Behind the family's call marker too; after a list an object is text after the list, as
-        // before; the list-only reader keeps the first `{` as prose, as before.
+        // Behind the family's call marker too; after a list an object is text after the list; the
+        // list-only reader keeps the first `{` as prose.
         let events = whole_and_per_char(run_opened, &format!("<|python_tag|>{a}\n\n{b}"));
         assert_eq!(calls(&events), expected[..2]);
         assert_eq!(dropped(&events), ["<|python_tag|>", "\n\n"]);

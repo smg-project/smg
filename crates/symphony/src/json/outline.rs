@@ -5,20 +5,18 @@
 //! spacing, and the object arrives in pieces. `outline` reads the object so far and reports the
 //! call's name once its string is complete, the byte span of the arguments value from the moment
 //! its first byte has arrived, and where the object closed, so the caller knows how many of its
-//! bytes the object took. Because the span is a range into the model's own text, an argument stream
-//! can emit exactly the bytes the model wrote, as they arrive, and nothing it emitted ever has to
-//! change: a byte of the value, once there, stays. That replaces the old crate's way of streaming
-//! arguments, which parsed the partial object, re-serialized the arguments and emitted the
-//! difference to the previous serialization, so that clients saw `{"city":"Paris"}` where the model
-//! had written `{"city": "Paris"}`.
+//! bytes the object took. The span is a range into the model's own text, so an argument stream
+//! emits exactly the bytes the model wrote, as they arrive, and a byte of the value, once there,
+//! stays.
 //!
-//! The member names a call uses are the ones the old crate accepted, `name` or `tool_name` for the
-//! name and `arguments` or `parameters` for the arguments, and `args`, which Inkling's template
-//! writes; the first of each that appears counts. The outline says nothing about whether the name
-//! is a declared tool or whether the arguments are an object; those are the format's decisions,
-//! made with the span in hand.
+//! A call's member names are `name` or `tool_name` for the name and `arguments`, `parameters` or
+//! `args` (which Inkling's template writes) for the arguments; the first of each that appears
+//! counts. Where the shape of an envelope names its two keys ([`Scanner::keyed`]), the name and
+//! the arguments are read at those keys alone and every other key is another member. The outline
+//! does not check that the name is a declared tool or that the arguments are an object; those
+//! are the format's decisions, made with the span in hand.
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use super::prefix::Prefix;
 
@@ -275,13 +273,29 @@ impl Scanner {
         (matches!(self.stage, Stage::Done) && self.found.close.is_none()).then_some(self.at)
     }
 
+    /// Whether the text so far ends inside a string of the object, a key or a value at any
+    /// depth, whose every byte up to its closing quote is the string's.
+    pub(crate) fn in_string(&self) -> bool {
+        match &self.stage {
+            Stage::Key { .. } => true,
+            Stage::Value { shape, .. } => matches!(
+                shape,
+                Shape::String { .. }
+                    | Shape::Container {
+                        in_string: true,
+                        ..
+                    }
+            ),
+            _ => false,
+        }
+    }
+
     /// Stop too where a member's value other than the arguments stops being a JSON prefix: a
     /// literal that runs into the text after an object whose brace was left off (`true</f>`), or
     /// a container that text cuts (`{"x": 1</f>`), at the byte that broke it or at the first
-    /// letter of a word that is no literal. A string's bytes are a prefix until it closes, so a
-    /// string never stops the outline. The arguments are the caller's own to judge, as the
-    /// assembler does with every byte of them. Without this, a value's bytes are read for their
-    /// brackets and quotes only, as `outline` reads them.
+    /// letter of a word that is no literal. A string never stops it: its bytes are a prefix until
+    /// it closes. The arguments are the caller's own to judge. Without this, a value's bytes are
+    /// read for their brackets and quotes only.
     #[must_use]
     pub fn judging_values(mut self) -> Self {
         self.judging = true;
@@ -319,11 +333,43 @@ impl Scanner {
             if matches!(self.stage, Stage::Done) {
                 return;
             }
-            let c = text[self.at..].chars().next().unwrap_or('\0');
+            self.at += self.quiet_run(&text.as_bytes()[self.at..]);
+            let Some(c) = text[self.at..].chars().next() else {
+                return;
+            };
             let consumed = self.step(text, c);
             if consumed {
                 self.at += c.len_utf8();
             }
+        }
+    }
+
+    /// How many of the bytes at the start of `rest` the stage takes without a change of any
+    /// state, so they go in one pass instead of a step each: whitespace around the parts of a
+    /// member and the commas between members, the body of a key, and inside a value no judge
+    /// reads every byte but a quote, a backslash and, outside a string, a bracket. Every byte
+    /// that ends a run is ASCII, so the run ends on a character boundary.
+    fn quiet_run(&self, rest: &[u8]) -> usize {
+        let string_body = |b: u8| b == b'"' || b == b'\\';
+        match &self.stage {
+            Stage::Start | Stage::Colon { .. } | Stage::ValueStart { .. } => {
+                bytes_before(rest, |b| !b.is_ascii_whitespace())
+            }
+            Stage::Member => bytes_before(rest, |b| !b.is_ascii_whitespace() && b != b','),
+            Stage::Key { escaped: false, .. } => bytes_before(rest, string_body),
+            Stage::Value { shape, .. } if self.judge.is_none() => match shape {
+                Shape::String { escaped: false }
+                | Shape::Container {
+                    in_string: true,
+                    escaped: false,
+                    ..
+                } => bytes_before(rest, string_body),
+                Shape::Container {
+                    in_string: false, ..
+                } => bytes_before(rest, |b| matches!(b, b'"' | b'{' | b'[' | b'}' | b']')),
+                _ => 0,
+            },
+            _ => 0,
         }
     }
 
@@ -402,11 +448,8 @@ impl Scanner {
                         end: None,
                     });
                 }
-                // Another member's value is judged where the caller asked for it; the arguments
-                // are the caller's own to judge, as the assembler does with every byte of them.
                 self.judge = (self.judging && key != Member::Arguments).then(Prefix::default);
                 if self.judged(text, at, c).is_some() {
-                    // No value starts with this byte: the outline stops at it.
                     self.stage = Stage::Done;
                     return false;
                 }
@@ -427,8 +470,7 @@ impl Scanner {
                         return false;
                     }
                 };
-                // The byte is the value's. A judged value stops the outline where it stops being
-                // a JSON prefix: at this byte, or at the first letter of a word that is no literal.
+                // A judged value stops the outline where it stops being a JSON prefix.
                 if let Some(from) = self.judged(text, at, c) {
                     self.at = start + from;
                     self.stage = Stage::Done;
@@ -448,7 +490,7 @@ impl Scanner {
     fn value_ends(&mut self, text: &str, key: Member, start: usize, end: usize) {
         match key {
             Member::Name => {
-                self.found.name = decode_string(&text[start..end]);
+                self.found.name = decode_string(&text[start..end]).map(Cow::into_owned);
                 self.found.name_end = end;
             }
             Member::Arguments => {
@@ -463,9 +505,23 @@ impl Scanner {
     }
 }
 
-/// The string the quoted JSON text at `quoted` denotes, if it is a complete, valid string.
-fn decode_string(quoted: &str) -> Option<String> {
-    serde_json::from_str(quoted).ok()
+/// The string the quoted JSON text at `quoted` denotes, if it is a complete, valid string. Text
+/// between the quotes with no backslash, quote or control character denotes itself, so it is
+/// borrowed as it stands; anything else is decoded.
+fn decode_string(quoted: &str) -> Option<Cow<'_, str>> {
+    let plain = quoted
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .filter(|inner| !inner.bytes().any(|b| matches!(b, b'"' | b'\\' | 0..=0x1f)));
+    match plain {
+        Some(inner) => Some(Cow::Borrowed(inner)),
+        None => serde_json::from_str(quoted).ok().map(Cow::Owned),
+    }
+}
+
+/// How many bytes of `rest` come before the first one `stop` takes: all of them where none does.
+fn bytes_before(rest: &[u8], stop: impl Fn(u8) -> bool) -> usize {
+    rest.iter().position(|&b| stop(b)).unwrap_or(rest.len())
 }
 
 #[cfg(test)]
@@ -486,6 +542,26 @@ mod tests {
         );
         assert_eq!(arguments.end, Some(CALL.len() - 1));
         assert_eq!(found.close, Some(CALL.len()));
+    }
+
+    #[test]
+    fn whitespace_of_every_kind_and_brackets_inside_strings_leave_the_outline_as_written() {
+        let text = "{ \t\u{b}\u{a0}\"name\" \u{c}: \"f\" , \"arguments\" :\r\n\
+                    {\"a\": [1, \"\\\"]}\"], \"b\": \"\u{e9}\"}}  after";
+        let found = outline(text);
+        assert_eq!(found.name.as_deref(), Some("f"));
+        let arguments = found.arguments.clone().expect("arguments");
+        assert_eq!(
+            arguments.text(text),
+            "{\"a\": [1, \"\\\"]}\"], \"b\": \"\u{e9}\"}"
+        );
+        assert_eq!(found.close, Some(text.len() - "  after".len()));
+        for cut in (0..=text.len()).filter(|&cut| text.is_char_boundary(cut)) {
+            let mut pieces = Scanner::default();
+            pieces.advance(&text[..cut]);
+            pieces.advance(text);
+            assert_eq!(pieces.found(), &found, "cut at {cut}");
+        }
     }
 
     #[test]
@@ -588,6 +664,18 @@ mod tests {
     }
 
     #[test]
+    fn a_key_with_no_escape_is_read_where_it_stands() {
+        let quoted = r#""arguments""#;
+        let key = decode_string(quoted).expect("a whole string");
+        assert_eq!(&*key, "arguments");
+        assert_eq!(key.as_ptr(), quoted[1..].as_ptr(), "the key was copied");
+        assert_eq!(decode_string(r#""n\u0061me""#).as_deref(), Some("name"));
+        assert_eq!(decode_string(" \"name\" ").as_deref(), Some("name"));
+        assert_eq!(decode_string("\"na\u{1}me\"").as_deref(), None);
+        assert_eq!(decode_string(r#""na"me""#).as_deref(), None);
+    }
+
+    #[test]
     fn arguments_may_come_before_the_name() {
         let text = r#"{"arguments": {"city": "Paris"}, "name": "get_weather"}"#;
         let found = outline(text);
@@ -616,9 +704,8 @@ mod tests {
 
     #[test]
     fn inklings_args_names_the_arguments_for_every_syntax_that_reads_the_outline() {
-        // `args` is Inkling's spelling, and the outline is shared, so a JSON call of any family
-        // written with it has its arguments; the members are read in their order, so the first
-        // member named for the arguments is the arguments.
+        // `args` is Inkling's spelling and the outline is shared, so a JSON call of any family
+        // written with it has its arguments; the first member named for them is the arguments.
         let text = r#"{"name": "f", "args": {"a": 1}}"#;
         let found = outline(text);
         assert_eq!(found.name.as_deref(), Some("f"));
@@ -631,6 +718,24 @@ mod tests {
             outline(text).arguments.expect("arguments").text(text),
             r#"{"a": 1}"#
         );
+    }
+
+    #[test]
+    fn a_keyed_scanner_reads_the_name_and_the_arguments_at_the_shapes_keys_alone() {
+        // The other keys of each kind come first, so a reading of every key would take them.
+        let text = r#"{"name": "g", "args": {"b": 2}, "tool_name": "f", "parameters": {"a": 1}}"#;
+        let mut scanner = Scanner::default().keyed("tool_name", "parameters");
+        scanner.advance(text);
+        let found = scanner.found();
+        assert_eq!(found.name.as_deref(), Some("f"));
+        assert_eq!(
+            found.arguments.as_ref().expect("arguments").text(text),
+            r#"{"a": 1}"#
+        );
+        // A key no call's name stands at leaves every key read, the first of each counting.
+        let mut scanner = Scanner::default().keyed("tool", "parameters");
+        scanner.advance(text);
+        assert_eq!(scanner.found().name.as_deref(), Some("g"));
     }
 
     #[test]

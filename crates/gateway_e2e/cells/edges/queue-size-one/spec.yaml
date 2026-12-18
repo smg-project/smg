@@ -1,0 +1,26 @@
+# One send fills the limit at 1. Only a running request brings the use
+# ratio to 2. The scheduler holds two, its one queue one: the queue's own
+# size refuses the second request that finds the load limit crossed.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running, multiplier: 2 }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      size: 2
+      queues:
+        - size: 1
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

@@ -416,8 +416,13 @@ def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
         "enable_kv_cache_events": True,
         "publisher": "zmq",
         "endpoint": config["endpoint"],
+        "replay_endpoint": config["replay_endpoint"],
     }
     assert config["endpoint"].startswith("tcp://*:") and config["endpoint"] != "tcp://*:5557"
+    assert (
+        config["replay_endpoint"].startswith("tcp://*:")
+        and config["replay_endpoint"] != config["endpoint"]
+    )
     assert (
         "KV event publishing enabled: no --kv-events-config was given, so TokenSpeed's ZMQ "
         "publisher is on at a port found free on this host and SubscribeKvEvents relays "
@@ -475,12 +480,12 @@ def test_a_host_with_no_free_publisher_port_is_a_named_exit_on_the_python_path_t
     monkeypatch.delenv(tokenspeed_rust.KV_EVENTS_ENV, raising=False)
     refusal = "no block of 1 consecutive free ports for the KV event publishers"
 
-    def no_block(ranks=1):
+    def no_block(ranks=1, exclude=()):
         raise rust_lifecycle.ServicerConfigError(
             f"{refusal} after 64 draws; pass --kv-events-config with an endpoint"
         )
 
-    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", no_block)
+    monkeypatch.setattr(rust_lifecycle, "_free_kv_events_endpoint_pair", no_block)
     server_args = _wire(monkeypatch, server_mod, [])
     launched = Mock()
     monkeypatch.setattr(server_mod, "launch_engine", launched)
@@ -490,6 +495,29 @@ def test_a_host_with_no_free_publisher_port_is_a_named_exit_on_the_python_path_t
     assert raised.value.code == 2
     assert refusal in caplog.text and "--kv-events-config" in caplog.text
     launched.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "excluded"), [("prefill", {20000}), ("decode", set())])
+def test_the_python_path_draws_the_publishers_clear_of_the_bootstrap_port(
+    monkeypatch, server_mod, mode, excluded
+):
+    """A prefill side's engine binds its KV bootstrap server after the
+    publishers' ports were drawn: the draw is told to keep clear of it."""
+    from smg_grpc_servicer import rust_lifecycle
+
+    asked: list = []
+
+    def recorded(server_args, exclude=()):
+        asked.append(set(exclude))
+        raise rust_lifecycle.ServicerConfigError("the draw is where this test stops")
+
+    monkeypatch.setattr(server_mod, "default_kv_events_config", recorded)
+    server_args = _wire(monkeypatch, server_mod, [])
+    server_args.disaggregation_mode = mode
+    server_args.disaggregation_bootstrap_port = 20000
+    with pytest.raises(SystemExit):
+        asyncio.run(server_mod.serve_grpc(server_args))
+    assert asked == [excluded]
 
 
 @pytest.mark.parametrize("warmup", [None, "off"], ids=["warm-up on", "warm-up off"])

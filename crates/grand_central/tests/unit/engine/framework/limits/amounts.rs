@@ -1,0 +1,331 @@
+//! Refusal order determines which shortfall to name across enforcing limits.
+//! Each limit counts only its own first shortfall, regardless of list order.
+
+use std::{cell::RefCell, thread};
+
+use super::*;
+
+/// Requests and tokens are per minute at the full host share.
+fn enforcing(by: RateLimitBy, requests: Option<u32>, tokens: Option<u32>) -> Limit {
+    Limit::new(by, requests, tokens, 1.0).enforcing(true)
+}
+
+/// Pass the same enforcement flag the engine keeps for the list.
+fn refused(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Option<NoRoom> {
+    let enforces = limits.iter().any(Limit::enforces);
+    judge(limits, enforces, tenant, tokens, now, |_| ())
+}
+
+fn lacking(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Option<LimitAmount> {
+    let no_room = refused(limits, tenant, tokens, now)?;
+    Some(no_room.amount.expect("a refusal names an amount"))
+}
+
+fn rows(limit: &Limit, answer: Answer) -> Option<Vec<(LimitAmount, u64)>> {
+    let rows = limit.read().by_amount(answer as usize);
+    rows.map(Iterator::collect)
+}
+
+/// Counter indices follow refusal order. A limit with no kind keeps only the first two.
+#[test]
+fn an_amount_is_counted_at_its_place_in_the_refusals_order() {
+    for (place, amount) in AMOUNTS.into_iter().enumerate() {
+        assert_eq!(amount as usize, place, "{amount:?}");
+    }
+    let order = [
+        LimitAmount::Requests,
+        LimitAmount::Tokens,
+        LimitAmount::OutputTokens,
+        LimitAmount::UncachedTokens,
+        LimitAmount::CachedTokens,
+        LimitAmount::InputTokens,
+    ];
+    assert_eq!(AMOUNTS, order);
+    assert!(order.is_sorted(), "the order a refusal names them in");
+    assert_eq!((PLAIN, EVERY), (2, 6));
+}
+
+#[test]
+fn a_refusal_names_the_first_amount_with_no_room() {
+    let limits = [enforcing(RateLimitBy::Admission, Some(2), Some(100))];
+    assert_eq!(lacking(&limits, NOBODY, 60, MINUTE), None);
+    assert_eq!(
+        lacking(&limits, NOBODY, 60, MINUTE),
+        Some(LimitAmount::Tokens),
+        "one request is left, and forty tokens"
+    );
+    assert_eq!(lacking(&limits, NOBODY, 10, MINUTE), None);
+    assert_eq!(
+        lacking(&limits, NOBODY, 10, MINUTE),
+        Some(LimitAmount::Requests),
+        "thirty tokens are left, and no request"
+    );
+    assert_eq!(
+        lacking(&limits, NOBODY, 60, MINUTE),
+        Some(LimitAmount::Requests),
+        "neither has room: the first in the order"
+    );
+    let counts = limits[0].read();
+    assert_eq!(counts.results, [2, 3, 0, 0, 0]);
+    assert_eq!(
+        counts.refused,
+        [2, 1, 0, 0, 0, 0],
+        "twice by requests, once by tokens"
+    );
+    assert_eq!(counts.would_refuse, [0, 0, 0, 0, 0, 0]);
+}
+
+/// A request above a new tenant's full token limit counts as a refusal without creating a counter.
+#[test]
+fn a_request_no_retry_helps_names_its_amount() {
+    let by_admission = [enforcing(RateLimitBy::Admission, Some(10), Some(100))];
+    assert_eq!(
+        refused(&by_admission, NOBODY, 101, MINUTE),
+        Some(NoRoom {
+            retry_after_secs: 0,
+            amount: Some(LimitAmount::Tokens)
+        })
+    );
+    let by_tenant = [enforcing(RateLimitBy::Tenant, None, Some(100))];
+    assert_eq!(
+        refused(&by_tenant, tenant(1), 101, MINUTE),
+        Some(NoRoom {
+            retry_after_secs: 0,
+            amount: Some(LimitAmount::Tokens)
+        })
+    );
+    let counts = by_tenant[0].read();
+    assert_eq!((counts.refused, counts.counters), ([0, 1, 0, 0, 0, 0], 0));
+}
+
+#[test]
+fn several_limits_name_the_first_amount_in_the_order_whatever_their_place() {
+    for tokens_first in [true, false] {
+        let of_tokens = enforcing(RateLimitBy::Admission, None, Some(100));
+        let of_requests = enforcing(RateLimitBy::Tenant, Some(1), None);
+        let (limits, tokens_at) = if tokens_first {
+            ([of_tokens, of_requests], 0)
+        } else {
+            ([of_requests, of_tokens], 1)
+        };
+        let (a, b) = (tenant(1), tenant(2));
+        assert_eq!(lacking(&limits, a, 90, MINUTE), None);
+        // The admission lacks ten tokens, and the tenant its one request.
+        assert_eq!(
+            lacking(&limits, a, 20, MINUTE),
+            Some(LimitAmount::Requests),
+            "the tokens' limit first: {tokens_first}"
+        );
+        assert_eq!(limits[tokens_at].read().refused, [0, 1, 0, 0, 0, 0]);
+        assert_eq!(limits[1 - tokens_at].read().refused, [1, 0, 0, 0, 0, 0]);
+        assert_eq!(lacking(&limits, b, 20, MINUTE), Some(LimitAmount::Tokens));
+        assert_eq!(limits[tokens_at].read().refused, [0, 2, 0, 0, 0, 0]);
+        assert_eq!(
+            limits[1 - tokens_at].read().refused,
+            [1, 0, 0, 0, 0, 0],
+            "the tenant's limit had room for it"
+        );
+    }
+}
+
+/// Recording charges must preserve the judge's choice of amount.
+#[test]
+fn the_judge_that_marks_names_the_amount_too() {
+    let limits = [
+        enforcing(RateLimitBy::Admission, None, Some(100)),
+        enforcing(RateLimitBy::Admission, Some(1), None),
+    ];
+    assert_eq!(judge_marking(&limits, NOBODY, 90, MINUTE, |_| ()), Ok(0b11));
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 20, MINUTE, |_| ()).map_err(|no_room| no_room.amount),
+        Err(Some(LimitAmount::Requests))
+    );
+    assert_eq!(limits[0].read().refused, [0, 1, 0, 0, 0, 0]);
+    assert_eq!(limits[1].read().refused, [1, 0, 0, 0, 0, 0]);
+}
+
+/// Even when another limit refuses, a non-enforcing limit counts what it would refuse
+/// without affecting the amount named.
+#[test]
+fn a_limit_that_does_not_enforce_counts_what_it_would_refuse_by_amount() {
+    let limit = Limit::new(RateLimitBy::Admission, Some(2), Some(100), 1.0);
+    let answers = [(60, Answer::Passed), (60, Answer::WouldRefuse)];
+    for (tokens, answer) in answers.into_iter().chain([(10, Answer::Passed)]) {
+        assert_eq!(limit.charge(NOBODY, tokens, MINUTE, |_| ()), answer);
+    }
+    assert_eq!(
+        limit.charge(NOBODY, 10, MINUTE, |_| ()),
+        Answer::WouldRefuse
+    );
+    let counts = limit.read();
+    assert_eq!(counts.results, [2, 0, 2, 0, 0]);
+    assert_eq!(
+        counts.would_refuse,
+        [1, 1, 0, 0, 0, 0],
+        "once by each amount"
+    );
+    assert_eq!(counts.refused, [0, 0, 0, 0, 0, 0]);
+
+    let limits = [
+        enforcing(RateLimitBy::Admission, Some(1), None),
+        Limit::new(RateLimitBy::Tenant, None, Some(50), 1.0),
+    ];
+    let a = tenant(1);
+    assert_eq!(lacking(&limits, a, 40, MINUTE), None);
+    assert_eq!(
+        lacking(&limits, a, 40, MINUTE),
+        Some(LimitAmount::Requests),
+        "the limit that enforces refuses, and the other names nothing"
+    );
+    assert_eq!(
+        limits[1].read().would_refuse,
+        [0, 1, 0, 0, 0, 0],
+        "ten tokens are left"
+    );
+    assert_eq!(lacking(&limits, a, 5, MINUTE), Some(LimitAmount::Requests));
+    assert_eq!(
+        limits[1].read().would_refuse,
+        [0, 1, 0, 0, 0, 0],
+        "it has room for five tokens"
+    );
+    // An unseen tenant has its full budget, even when checked without taking a counter.
+    assert_eq!(
+        lacking(&limits, tenant(2), 51, MINUTE),
+        Some(LimitAmount::Requests)
+    );
+    assert_eq!(limits[1].read().would_refuse, [0, 2, 0, 0, 0, 0]);
+    assert_eq!(limits[1].read().counters, 1, "a look takes no counter");
+}
+
+/// For a request that proceeds, each judge reports one amount per limit that would refuse it.
+/// A tenant limit reports none without a tenant. A refused request triggers no such reports.
+#[test]
+fn a_limit_that_does_not_enforce_tells_the_amount_it_would_refuse_by() {
+    let told = RefCell::new(Vec::new());
+    let tell = |amount| told.borrow_mut().push(amount);
+    let limits = [
+        Limit::new(RateLimitBy::Admission, Some(2), Some(100), 1.0),
+        Limit::new(RateLimitBy::Tenant, Some(2), Some(100), 1.0),
+    ];
+    let a = tenant(1);
+    assert_eq!(judge(&limits, false, a, 60, MINUTE, tell), None);
+    assert!(told.take().is_empty(), "each limit has room");
+    assert_eq!(judge(&limits, false, a, 60, MINUTE, tell), None);
+    assert_eq!(told.take(), [LimitAmount::Tokens; 2], "once a limit");
+    assert_eq!(judge_marking(&limits, a, 10, MINUTE, tell), Ok(0b11));
+    assert!(told.take().is_empty(), "room for ten tokens more");
+    assert_eq!(judge_marking(&limits, a, 10, MINUTE, tell), Ok(0));
+    assert_eq!(told.take(), [LimitAmount::Requests; 2]);
+    let held = Held::of(10, 0);
+    assert_eq!(judge_estimated(&limits, a, held, MINUTE, tell), Ok(0));
+    assert_eq!(told.take(), [LimitAmount::Requests; 2]);
+    assert_eq!(judge(&limits, false, NOBODY, 10, MINUTE, tell), None);
+    assert_eq!(told.take(), [LimitAmount::Requests], "no tenant stated");
+
+    let limits = [
+        enforcing(RateLimitBy::Admission, Some(1), None),
+        Limit::new(RateLimitBy::Admission, Some(1), None, 1.0),
+    ];
+    assert_eq!(judge(&limits, true, NOBODY, 0, MINUTE, tell), None);
+    let refused = judge(&limits, true, NOBODY, 0, MINUTE, tell);
+    assert!(refused.is_some(), "the limit that enforces refuses");
+    assert!(told.take().is_empty(), "a refused request tells nothing");
+    assert_eq!(limits[1].read().would_refuse, [1, 0, 0, 0, 0, 0]);
+}
+
+/// Each refusal must count once under one amount across all tenant table locks.
+#[test]
+fn the_counts_by_amount_sum_to_the_results_count_over_every_lock() {
+    let limits = [enforcing(RateLimitBy::Tenant, Some(1), Some(1_000))];
+    thread::scope(|scope| {
+        for worker in 0..8_u64 {
+            let limits = &limits;
+            scope.spawn(move || {
+                for number in 0..100 {
+                    let _ = refused(limits, tenant(worker * 100 + number), 1, MINUTE);
+                    let _ = refused(limits, tenant(worker * 100 + number), 1, MINUTE);
+                }
+            });
+        }
+    });
+    let counts = limits[0].read();
+    assert_eq!(counts.results, [800, 800, 0, 0, 0]);
+    assert_eq!(counts.refused, [800, 0, 0, 0, 0, 0]);
+}
+
+/// Only `Refused` and `WouldRefuse` report rows by amount, in refusal order.
+#[test]
+fn the_rows_by_amount_are_those_of_the_amounts_a_limit_states() {
+    let both = Limit::new(RateLimitBy::Admission, Some(1), Some(10), 1.0);
+    let of_requests = Limit::new(RateLimitBy::Admission, Some(1), None, 1.0);
+    let of_tokens = Limit::new(RateLimitBy::Tenant, None, Some(10), 1.0);
+    for answer in [Answer::Refused, Answer::WouldRefuse] {
+        assert_eq!(
+            rows(&both, answer),
+            Some(vec![(LimitAmount::Requests, 0), (LimitAmount::Tokens, 0)])
+        );
+        assert_eq!(
+            rows(&of_requests, answer),
+            Some(vec![(LimitAmount::Requests, 0)])
+        );
+        assert_eq!(
+            rows(&of_tokens, answer),
+            Some(vec![(LimitAmount::Tokens, 0)])
+        );
+    }
+    for answer in [Answer::Passed, Answer::NoTenant, Answer::PastBound] {
+        assert_eq!(rows(&both, answer), None, "{answer:?}");
+    }
+    assert_eq!(both.charge(NOBODY, 11, MINUTE, |_| ()), Answer::WouldRefuse);
+    assert_eq!(
+        rows(&both, Answer::WouldRefuse),
+        Some(vec![(LimitAmount::Requests, 0), (LimitAmount::Tokens, 1)])
+    );
+}
+
+/// Keep inherited counts visible across scrapes. For each result, omit an unstated
+/// amount if its count is zero.
+#[test]
+fn a_successor_keeps_the_row_of_an_amount_it_states_no_more() {
+    let standing = [enforcing(RateLimitBy::Admission, Some(1), None)];
+    assert_eq!(lacking(&standing, NOBODY, 10, MINUTE), None);
+    assert_eq!(
+        lacking(&standing, NOBODY, 10, MINUTE),
+        Some(LimitAmount::Requests)
+    );
+    let next = enforcing(RateLimitBy::Admission, None, Some(100));
+    next.succeed(&standing[0]);
+    assert_eq!(
+        rows(&next, Answer::Refused),
+        Some(vec![(LimitAmount::Requests, 1), (LimitAmount::Tokens, 0)]),
+        "the requests' row stays, with its count"
+    );
+    assert_eq!(
+        rows(&next, Answer::WouldRefuse),
+        Some(vec![(LimitAmount::Tokens, 0)]),
+        "no count stands under the requests there"
+    );
+}
+
+/// The longest wait across all amounts sets the hint, so tokens can rule out a retry
+/// even when the refusal names requests.
+#[test]
+fn a_refusal_no_retry_helps_names_the_first_amount_all_the_same() {
+    let no_retry = |amount| {
+        Some(NoRoom {
+            retry_after_secs: 0,
+            amount: Some(amount),
+        })
+    };
+    let limits = [enforcing(RateLimitBy::Admission, Some(1), Some(100))];
+    assert_eq!(lacking(&limits, NOBODY, 10, MINUTE), None);
+    assert_eq!(
+        refused(&limits, NOBODY, 101, MINUTE),
+        no_retry(LimitAmount::Requests)
+    );
+    assert_eq!(
+        refused(&limits, NOBODY, 101, 2 * MINUTE),
+        no_retry(LimitAmount::Tokens),
+        "a minute later the request is back"
+    );
+}

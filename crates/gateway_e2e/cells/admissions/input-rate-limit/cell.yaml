@@ -1,0 +1,36 @@
+shows: An enforced budget of input tokens refuses a prompt that the budgets of its cached and uncached parts pass, with 429 policy_rate_limit_exceeded, the amount input_tokens and a Retry-After.
+
+workers:
+  # The realistic engine reports the prompt's true count, one token a word.
+  - name: a
+    args: [--engine, realistic]
+
+script:
+  - send: { as: within, prompt_tokens: 600 }
+  - send: { as: over, prompt_tokens: 600 }
+
+expect:
+  - answers:
+      of: within
+      status: 200
+  # rate-limit-tenants.md: a request is charged "the tokens of its body as
+  # the gateway counts them: an estimate on HTTP", 1.3 tokens a word, and
+  # its good end uses "the prompt's true count". The first prompt leaves
+  # 400 of 1000, so the second's 780 lack 380: 23 seconds of refill, less
+  # the time gone. With no true-up the first would leave 220, and the
+  # hint would be 34 seconds, outside the bound.
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 20, max: 24 }
+  - received: { a: 1 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: input, result: refused, amount: input_tokens }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: input, result: passed }
+      is: 1

@@ -1,0 +1,65 @@
+name: Backfill the v1.15.0 gateway
+
+# Adding this file in #10746 triggers a single check on the new main commit.
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/backfill-gateway-v1.15.0.yml]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    if: github.repository == 'smg-project/smg'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      pull-requests: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify the maintainer's merge and previous attempts
+        id: verify
+        run: |
+          set -euo pipefail
+          endpoint="repos/${GITHUB_REPOSITORY}/pulls/10746"
+          # The push event can arrive before the Pull Requests API records the merger.
+          confirmed=false
+          for delay in 0 5 15 30; do
+            sleep "$delay"
+            pr=$(gh api "$endpoint")
+            if jq -e '.state == "closed" and (.merged == false or
+                (.merged == true and .merged_by.login != null and .merge_commit_sha != null))' <<< "$pr" > /dev/null; then
+              confirmed=true
+              break
+            fi
+          done
+          if [[ "$confirmed" != true ]]; then
+            echo "::error::GitHub has not confirmed the merge of #10746. Rerun this check after its merge details are available."
+            exit 1
+          fi
+          if ! jq -e --slurpfile push "$GITHUB_EVENT_PATH" '
+            .merge_commit_sha as $merge |
+            .merged == true and .merged_by.login == "slin1237" and .base.ref == "main" and
+            ([$push[0].after, $push[0].commits[]?.id] | index($merge) != null)
+          ' <<< "$pr" > /dev/null; then
+            echo "This push does not contain the authorized merge of #10746."
+            exit 0
+          fi
+
+          for ((attempt=1; attempt<GITHUB_RUN_ATTEMPT; attempt++)); do
+            previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$attempt/jobs" \
+              --jq '.jobs[] | if .conclusion == "cancelled" and .steps == [] then "skipped"
+                else .steps[] | select(.name == "Start the v1.15.0 gateway release") | .conclusion end')
+            case "$previous" in
+              skipped) ;;
+              success) echo "Attempt $attempt already dispatched the release."; exit 0 ;;
+              *) echo "::error::Check the release runs before recovering attempt $attempt. Its dispatch outcome is uncertain."; exit 1 ;;
+            esac
+          done
+          echo "dispatch=true" >> "$GITHUB_OUTPUT"
+
+      - name: Start the v1.15.0 gateway release
+        if: steps.verify.outputs.dispatch == 'true'
+        run: gh workflow run release-docker.yml --repo "$GITHUB_REPOSITORY" --ref main -f gateway_release_tag=v1.15.0

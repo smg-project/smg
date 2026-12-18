@@ -1,21 +1,17 @@
-//! The bound on the `tokenizers` BPE word cache, applied without a copy of
-//! the model.
+//! The bound on the `tokenizers` BPE word cache, applied without a copy of the model.
 //!
-//! The BPE model of the `tokenizers` crate remembers the words it merged in
-//! a cache per thread, up to a capacity the model carries; the wrapper sets
-//! that capacity ([`HuggingFaceTokenizer::BPE_WORDS_CACHED_PER_THREAD`], or
-//! none behind the direct encode path). A built tokenizer hands out its
-//! model by shared reference only, so a bound set on one means a copy of
-//! the model (vocabulary, reverse vocabulary and merge table, a few hundred
-//! thousand entries for a large vocabulary) installed in place of the
-//! original. That is how the bound was first applied, and it cost the
-//! decode path: under the system allocator a full decode of a byte-level
-//! vocabulary measured almost twice as slow with the copy as without it,
-//! and an encode on the `tokenizers` path a quarter slower (the gateway's
-//! own allocator hid it). The loaders read a file into a tokenizer whose
-//! model is a [`LateBoundModel`] instead: the file's model as it is, with
-//! the capacity beside it, decided once the encode path is known and
-//! applied as the model moves into the built tokenizer. One model, no copy.
+//! The BPE model of the `tokenizers` crate remembers the words it merged in a cache per thread, up
+//! to a capacity the model carries; the wrapper sets that capacity
+//! ([`HuggingFaceTokenizer::BPE_WORDS_CACHED_PER_THREAD`], or none behind the direct encode path).
+//! A built tokenizer hands out its model by shared reference only, so a bound set on one means a
+//! copy of the model (vocabulary, reverse vocabulary and merge table, a few hundred thousand
+//! entries for a large vocabulary) installed in place of the original. The copy cost the decode
+//! path: under the system allocator a full decode of a byte-level vocabulary measured almost twice
+//! as slow with the copy as without it, and an encode on the `tokenizers` path a quarter slower
+//! (the gateway's own allocator hid it). The loaders read a file into a tokenizer whose model is a
+//! [`LateBoundModel`] instead: the file's model as it is, with the capacity beside it, decided once
+//! the encode path is known and applied as the model moves into the built tokenizer. One model, no
+//! copy.
 
 use std::{
     borrow::Cow,
@@ -24,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
     },
 };
 
@@ -93,38 +89,58 @@ pub(crate) struct LateBoundModel {
     /// Words the BPE model caches per thread once built: the general bound
     /// until the load decides otherwise.
     words: AtomicUsize,
-    /// What the one-pass read of a BPE, WordPiece or Unigram section saw,
-    /// for the loader's own tables; `None` for a model built in memory or
-    /// read by the crate.
+    /// What the one-pass read of a BPE, WordPiece or Unigram section saw, for the loader's own
+    /// tables; `None` for a model built in memory or read by the crate.
     read: Option<ReadBpe>,
-    /// Whether the crate's reader made a Unigram model of the section: the
-    /// scores are then that reader's, and the loader reads the section once
-    /// more for them ([`unigram_scores::of_file`]).
+    /// Whether the crate's reader made a Unigram model of the section: the scores are then that
+    /// reader's, and the loader reads the section once more for them ([`unigram_scores::of_file`]).
     rescore: bool,
 }
 
-/// What the one-pass read of a BPE section saw that the loader's own tables
-/// are built from, so none of it is read back from the built model: the
-/// merges as ids (left, right, product; the rank is the index), when every
-/// merge names tokens of the vocabulary, the vocabulary's largest id, and
-/// whether its ids are exactly the range `0..n` of its `n` entries. A
-/// WordPiece section leaves the same read without merges (`pairs` is
-/// `None`), and so does a Unigram section, where the id of a piece is its
-/// place in the section's list.
-/// Dropped with the loading model when it moves into the built tokenizer.
+/// The merges of a read as ids, which the loader takes out of the read for
+/// the vocabulary seed while the read still holds them (the read goes with
+/// the file's model when that moves into the built tokenizer): behind a lock
+/// because the loading model is reached only by shared reference. A plain
+/// field taken out by `&mut` before the model builds measures slower on
+/// load, on the loads that walk and on those that do not; the lock costs a
+/// load that ends in an error about one instruction a merge read.
+pub(crate) struct Pairs(Mutex<Option<Box<[[u32; 3]]>>>);
+
+impl Pairs {
+    pub(crate) fn new(pairs: Option<Box<[[u32; 3]]>>) -> Self {
+        Self(Mutex::new(pairs))
+    }
+
+    /// The merges while the read holds them.
+    pub(crate) fn get(&self) -> MutexGuard<'_, Option<Box<[[u32; 3]]>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The merges, taken out of the read: a later [`Self::get`] finds none.
+    pub(crate) fn take(&self) -> Option<Box<[[u32; 3]]>> {
+        self.get().take()
+    }
+}
+
+/// What the one-pass read of a BPE section saw that the loader's own tables are built from, so none
+/// of it is read back from the built model: the merges as ids (left, right, product; the rank is
+/// the index), when every merge names tokens of the vocabulary, the vocabulary's largest id, and
+/// whether its ids are exactly the range `0..n` of its `n` entries. A WordPiece section leaves the
+/// same read without merges (`pairs` is `None`), and so does a Unigram section, where the id of a
+/// piece is its place in the section's list. Dropped with the loading model when it moves into the
+/// built tokenizer.
 pub(crate) struct ReadBpe {
-    pub(crate) pairs: Option<Box<[[u32; 3]]>>,
+    pub(crate) pairs: Pairs,
     pub(crate) max_id: Option<u32>,
     /// The ids are `0..n` with no gap and no id twice: the tables may
     /// walk the entries by id and find every one of them.
     pub(crate) dense: bool,
-    /// The vocabulary's text by id when the ids are dense (see
-    /// [`Listing`]), shared with the tables built after the model moved
-    /// into the built tokenizer.
+    /// The vocabulary's text by id when the ids are dense (see [`Listing`]), shared with the tables
+    /// built after the model moved into the built tokenizer.
     pub(crate) tokens: Option<Arc<Listing>>,
-    /// The ids by their text over `tokens`, where the section's model was
-    /// not built ([`listed_section`]): the loading model then answers from
-    /// the read, and the model it carries is empty.
+    /// The ids by their text over `tokens`, where the section's model was not built
+    /// ([`listed_section`]): the loading model then answers from the read, and its own model is
+    /// empty.
     pub(crate) index: Option<Arc<TextIndex>>,
 }
 
@@ -154,6 +170,15 @@ impl Listing {
                 (end - start) as usize <= most || longer(&self.text[start as usize..end as usize])
             })
             .count()
+    }
+
+    /// Every token with its id, in id order. The walk borrows from the
+    /// listing and makes nothing, so a caller may take it twice.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, u32)> + Clone + '_ {
+        self.spans
+            .iter()
+            .zip(0_u32..)
+            .map(|(&(start, end), id)| (&self.text[start as usize..end as usize], id))
     }
 
     /// How many ids the listing covers (`0..len`).
@@ -222,7 +247,7 @@ impl ReadBpe {
         });
         let tokens = dense.then(|| Listing::of(vocab)).flatten().map(Arc::new);
         Self {
-            pairs: None,
+            pairs: Pairs::new(None),
             max_id,
             dense,
             tokens,
@@ -230,15 +255,13 @@ impl ReadBpe {
         }
     }
 
-    /// The read of a Unigram section: the id of a piece is its place in
-    /// the section's list, so the ids are dense however the section is
-    /// written, and the largest is the count of pieces less one. The
-    /// pieces are not listed a second time: the tables read each from
-    /// the model by its id, and a copy of them stays resident after the
-    /// load.
+    /// The read of a Unigram section: the id of a piece is its place in the section's list, so the
+    /// ids are dense however the section is written, and the largest is the count of pieces less
+    /// one. The pieces are not listed a second time: the tables read each from the model by its id,
+    /// and a copy of them stays resident after the load.
     fn of_pieces(unigram: &Unigram) -> Self {
         Self {
-            pairs: None,
+            pairs: Pairs::new(None),
             max_id: u32::try_from(unigram.get_vocab_size())
                 .ok()
                 .and_then(|pieces| pieces.checked_sub(1)),
@@ -267,25 +290,143 @@ impl ReadBpe {
                 _ => return read,
             }
         }
-        read.pairs = Some(pairs.into_boxed_slice());
+        read.pairs = Pairs::new(Some(pairs.into_boxed_slice()));
         read
     }
 }
 
-/// The token of `id` as the decode sees it: an added token first (its own
-/// map, as `id_to_token` looks), then the model's: borrowed from the read's
-/// listing when there is one, cloned out of the model otherwise.
-pub(crate) fn token_of<'a>(
+/// The model's token of `id`, where `id` is no added token's: borrowed
+/// from the read's listing when there is one, cloned out of the model
+/// otherwise.
+fn model_token<'a>(
     tokenizer: &TokenizerOf<ModelWrapper>,
     listing: Option<&'a Listing>,
     id: u32,
 ) -> Option<Cow<'a, str>> {
-    if let Some(added) = tokenizer.get_added_vocabulary().simple_id_to_token(id) {
-        return Some(Cow::Owned(added));
-    }
     match listing {
         Some(listing) if id < listing.len() => listing.get(id).map(Cow::Borrowed),
-        _ => tokenizer.id_to_token(id).map(Cow::Owned),
+        _ => tokenizer.get_model().id_to_token(id).map(Cow::Owned),
+    }
+}
+
+/// Every id of `0..=max_id` in order, with its token as the decode sees it (an added token's first,
+/// from its own map as `id_to_token` looks, then the model's, [`model_token`]) and whether the
+/// added vocabulary calls it special (`is_special_token`). The added vocabulary is read once, not
+/// asked at every id: its ids in order, and the lengths and first bytes of its texts (`get_vocab`).
+///
+/// `is_special_token` is asked only where a token has the length and first byte of one of those
+/// texts, which is exact while every special text is one of them. `tokenizers` 0.23.2 fills its
+/// special set only in `AddedVocabulary::add_tokens`, after entering the same text in its map of
+/// texts, and takes nothing out of either; the special set has no public size or walk to check this
+/// against at load. A release that called another text special (a normalized spelling, say) would
+/// turn that token's decode from special to text: the test
+/// `the_walk_calls_special_what_the_added_vocabulary_calls_special` holds the walk to
+/// `is_special_token` at every id of vocabularies with such tokens, in every build, and the walk
+/// asserts it in debug builds.
+pub(crate) fn decode_entries<'a>(
+    tokenizer: &'a TokenizerOf<ModelWrapper>,
+    listing: Option<&'a Listing>,
+    max_id: u32,
+) -> impl Iterator<Item = Option<(Cow<'a, str>, bool)>> + 'a {
+    let added = tokenizer.get_added_vocabulary();
+    let added_ids = AddedIds::of(added.get_added_tokens_decoder().keys().copied());
+    let mut met = 0;
+    let mut next_added = added_ids.get(0);
+    let shapes = TextShapes::of(added.get_vocab().keys());
+    (0..=max_id).map(move |id| {
+        let token = if next_added == Some(id) {
+            met += 1;
+            next_added = added_ids.get(met);
+            added.simple_id_to_token(id).map(Cow::Owned)
+        } else {
+            model_token(tokenizer, listing, id)
+        }?;
+        let special = shapes.may_be(&token) && added.is_special_token(&token);
+        debug_assert!(
+            special == added.is_special_token(&token),
+            "a special token whose text is none of the added vocabulary's: {token:?} would decode as text"
+        );
+        Some((token, special))
+    })
+}
+
+/// The added vocabulary's ids in order: in place for the usual few, in a
+/// vector past [`AddedIds::IN_PLACE`].
+struct AddedIds {
+    in_place: [u32; Self::IN_PLACE],
+    len: usize,
+    more: Vec<u32>,
+}
+
+impl AddedIds {
+    const IN_PLACE: usize = 64;
+
+    fn of(ids: impl ExactSizeIterator<Item = u32>) -> Self {
+        let mut added = Self {
+            in_place: [0; Self::IN_PLACE],
+            len: ids.len(),
+            more: Vec::new(),
+        };
+        let sorted = if added.len <= Self::IN_PLACE {
+            let slots = &mut added.in_place[..added.len];
+            for (slot, id) in slots.iter_mut().zip(ids) {
+                *slot = id;
+            }
+            slots
+        } else {
+            added.more.extend(ids);
+            &mut added.more[..]
+        };
+        sorted.sort_unstable();
+        added
+    }
+
+    /// The `index`th smallest id.
+    fn get(&self, index: usize) -> Option<u32> {
+        if self.more.is_empty() {
+            self.in_place[..self.len].get(index).copied()
+        } else {
+            self.more.get(index).copied()
+        }
+    }
+}
+
+/// The lengths and first bytes of a set of texts: a text whose length or
+/// first byte none of them has is none of them. Lengths of 127 bytes and
+/// more share one bit.
+struct TextShapes {
+    lengths: [u64; 2],
+    firsts: [u64; 4],
+    empty: bool,
+}
+
+impl TextShapes {
+    fn of<'t>(texts: impl Iterator<Item = &'t String>) -> Self {
+        let mut shapes = Self {
+            lengths: [0; 2],
+            firsts: [0; 4],
+            empty: false,
+        };
+        for text in texts {
+            let Some(&first) = text.as_bytes().first() else {
+                shapes.empty = true;
+                continue;
+            };
+            let len = text.len().min(127);
+            shapes.lengths[len / 64] |= 1 << (len % 64);
+            shapes.firsts[usize::from(first / 64)] |= 1 << (first % 64);
+        }
+        shapes
+    }
+
+    /// Whether `text` may be one of the texts.
+    fn may_be(&self, text: &str) -> bool {
+        let Some(&first) = text.as_bytes().first() else {
+            return self.empty;
+        };
+        let len = text.len().min(127);
+        self.lengths[len / 64] >> (len % 64) & 1 != 0
+            && self.firsts[usize::from(first / 64)] >> (first % 64) & 1 != 0
     }
 }
 
@@ -342,8 +483,7 @@ impl LateBoundModel {
         self.words.store(words, Ordering::Relaxed);
     }
 
-    /// Whether the crate's reader made a Unigram model of the section, so
-    /// that the loader reads the section once more for its scores.
+    /// Whether the crate's reader made a Unigram model of the section.
     pub(crate) fn rescore(&self) -> bool {
         self.rescore
     }
@@ -395,38 +535,31 @@ impl<'de> Deserialize<'de> for LateBoundModel {
 
 /// The model section of a tokenizer file, read in one pass.
 ///
-/// The `tokenizers` crate reads the section through an untagged helper:
-/// serde buffers the whole section (the vocabulary map, the merge list) as
-/// its generic content, the helper copies that into a `serde_json::Value`
-/// tree and builds the model's tables from the tree, with the merge list
-/// buffered once more on the way. Four copies of a 150k-entry vocabulary
-/// are alive at once, 60-80 MB of transients for an 11 MB file, a third of
-/// the load's time; and they are freed into the allocator's dirty-page
-/// cache right before the model's own tables and the loader's are placed,
-/// which then sit on recycled pages with their size-class tails resident
-/// for the life of the process.
+/// The `tokenizers` crate reads the section through an untagged helper: serde buffers the whole
+/// section as its generic content, the helper copies that into a `serde_json::Value` tree and
+/// builds the model's tables from the tree, with the merge list buffered once more. Four copies of
+/// a 150k-entry vocabulary are alive at once, 60-80 MB of transients for an 11 MB file, a third of
+/// the load's time; they are freed into the allocator's dirty-page cache right before the model's
+/// own tables and the loader's are placed, which then sit on recycled pages with their size-class
+/// tails resident for the life of the process.
 ///
-/// A BPE section, whose `type` key comes first in every file the crate
-/// writes, streams here: the vocabulary into its hash map, the merges into
-/// their list, both handed to the crate's own builder, so the model is the
-/// one the crate builds from the same file. A Unigram section is read by
-/// [`unigram_scores::section`], for the scores the reference reads, in any
-/// order of its keys (`type`, `unk_id`, `vocab`, `byte_fallback`): the
-/// entries are read until one tells the kind, which is the value of `type`
-/// or a vocabulary that is a list of pieces with their scores; it leaves
-/// the read of its pieces ([`ReadBpe::of_pieces`]). Any other entry is held
-/// until then, so a `type` behind it still tells the kind. The merges of a
-/// BPE section, and the vocabulary of a section that has shown a key of
-/// another kind (`unk_token`, `dropout` and the like) and not yet its
-/// `type`, hand the section to the crate's own reader, that value unread,
-/// so a file of another kind, written without `type` or with its keys
-/// sorted, loads at the cost it had. A WordPiece section streams as well,
-/// with `type` or, as the older files are, without it
-/// ([`wordpiece_section`]). Any other section (another model kind, a BPE
-/// section with `type` later) goes to the crate's own reader as well, which
-/// streams it as before with the entries already read put back in front.
-/// When that reader makes a Unigram model of a section, the loader reads
-/// the section once more for its scores ([`unigram_scores::of_file`]).
+/// A BPE section, whose `type` key comes first in every file the crate writes, streams here
+/// ([`bpe_section`]): the vocabulary into its hash map, the merges into their list, both handed to
+/// the crate's own builder, so the model is the one the crate builds from the same file. A
+/// WordPiece section streams as well, with `type` or, as the older files are, without it
+/// ([`wordpiece_section`]). A Unigram section is read by [`unigram_scores::section`], for the
+/// scores the reference reads, in any order of its keys (`type`, `unk_id`, `vocab`,
+/// `byte_fallback`): the entries are read until one tells the kind, which is the value of `type` or
+/// a vocabulary that is a list of pieces with their scores. It leaves the read of its pieces
+/// ([`ReadBpe::of_pieces`]).
+///
+/// The merges of a BPE section, and the vocabulary of a section that has shown a key of another
+/// kind (`unk_token`, `dropout` and the like) and not yet its `type`, hand the section to the
+/// crate's own reader, that value unread, so a file of another kind, written without `type` or with
+/// its keys sorted, loads at the cost it had. Any other section (another model kind, a BPE section
+/// with `type` later) goes to the crate's own reader as well, with the entries already read put
+/// back in front. When that reader makes a Unigram model of a section, the loader reads the section
+/// once more for its scores ([`unigram_scores::of_file`]).
 struct ModelSection;
 
 impl<'de> Visitor<'de> for ModelSection {
@@ -461,9 +594,8 @@ impl<'de> Visitor<'de> for ModelSection {
                     }
                     break;
                 }
-                // The merges of a BPE section, wherever they stand, and the
-                // vocabulary behind a key of another kind: the crate's
-                // reader takes the section from here, with this value unread.
+                // Merges of a BPE section, wherever they stand, and a vocabulary behind a key of
+                // another kind: the crate's reader takes the section from here, value unread.
                 "merges" => {
                     pending = Some(key);
                     break;
@@ -491,9 +623,8 @@ impl<'de> Visitor<'de> for ModelSection {
                     read.push((key, map.next_value()?));
                     return wordpiece_section(read, map);
                 }
-                // A key of another kind of section, which no Unigram section
-                // has. It is held like the rest, so a `type` behind it still
-                // tells the kind; the section's vocabulary is not read here.
+                // A key of another kind, which no Unigram section has: held like the rest, so a
+                // `type` behind it still tells the kind; the vocabulary is not read here.
                 "dropout"
                 | "unk_token"
                 | "continuing_subword_prefix"
@@ -504,11 +635,9 @@ impl<'de> Visitor<'de> for ModelSection {
                     another = true;
                     read.push((key, map.next_value()?));
                 }
-                // No other entry tells the kind: `unk_id`, which a section
-                // of another kind may carry (the crate's reader skips it
-                // there), `byte_fallback`, which a BPE section has too, or a
-                // key no section has. Each is held, so where it stands does
-                // not decide which reader takes the section.
+                // No other entry tells the kind (`unk_id`, which a section of another kind may
+                // carry; `byte_fallback`, which BPE has too; an unknown key): held, so its place
+                // does not decide the reader.
                 _ => read.push((key, map.next_value()?)),
             }
         }
@@ -628,9 +757,8 @@ fn bpe_section<'de, A: MapAccess<'de>>(mut map: A) -> Result<LateBoundModel, A::
             "byte_fallback" => {
                 if let Some(fallback) = map.next_value::<Option<bool>>()? {
                     builder = builder.byte_fallback(fallback);
-                    // The rest of a section that says so before its vocabulary
-                    // is read by the listing reader (the opt-in pipeline writes
-                    // the model out again, and keeps this reader).
+                    // `byte_fallback: true` before the vocabulary: the listing reader takes the
+                    // rest (the opt-in pipeline writes the model out again, and keeps this reader).
                     if fallback
                         && vocab.is_none()
                         && merges.is_none()
@@ -747,8 +875,6 @@ fn listed_section<'de, A: MapAccess<'de>>(
                 }
                 vocab = Some(map.next_value_seed(ListedVocab)?);
             }
-            // The merge list is about the vocabulary's size, which the files
-            // write first: one allocation for the list, no growth copies.
             "merges" => {
                 let listed = match &vocab {
                     Some(VocabRead::Listed(listing, index)) => Some((&**listing, &**index)),
@@ -782,7 +908,7 @@ fn listed_section<'de, A: MapAccess<'de>>(
                 model: ModelWrapper::BPE(model),
                 words: AtomicUsize::new(HuggingFaceTokenizer::BPE_WORDS_CACHED_PER_THREAD),
                 read: Some(ReadBpe {
-                    pairs: Some(pairs.into_boxed_slice()),
+                    pairs: Pairs::new(Some(pairs.into_boxed_slice())),
                     max_id: listing.len().checked_sub(1),
                     dense: true,
                     tokens: Some(listing),
@@ -840,23 +966,18 @@ fn listed_entry<'de, A: MapAccess<'de>>(
     listed_section(map, builder, prefixed)
 }
 
-/// The rest of a section that opened as a WordPiece section does: with
-/// `type` saying so, or with one of the settings such a section has.
+/// The rest of a section that opened as a WordPiece section does: with `type` saying so, or with
+/// one of the settings such a section has.
 ///
-/// It is read here when it is the plain section: `unk_token`,
-/// `continuing_subword_prefix`, `max_input_chars_per_word` and `vocab` once
-/// each, of the type the crate's builder takes, `type` at most once and
-/// saying WordPiece, and no other key. From such a section the crate's
-/// reader builds a WordPiece model of those four values, with `type` or
-/// without it, and so does this one, through the same builder. Any other
-/// section goes to the crate's reader with its entries in the file's order,
-/// and that reader decides as it did before: the same model, a model of
-/// another kind, or its error.
+/// It is read here when it is the plain section: `unk_token`, `continuing_subword_prefix`,
+/// `max_input_chars_per_word` and `vocab` once each, of the type the crate's builder takes, `type`
+/// at most once and saying WordPiece, and no other key; the model is then the one the crate's
+/// reader builds. Any other section goes to the crate's reader with its entries in the file's
+/// order, and that reader decides as it did: the same model, a model of another kind, or its error.
 ///
-/// The vocabulary streams into its map once the section has shown `type`
-/// or `max_input_chars_per_word`, which no other kind of section has.
-/// Before either, the section may still be a BPE or WordLevel one, and goes
-/// to the crate's reader with its vocabulary unread, at the cost it had.
+/// The vocabulary streams into its map once the section has shown `type` or
+/// `max_input_chars_per_word`, which no other kind has; before either, the section may still be a
+/// BPE or WordLevel one, and goes to the crate's reader with its vocabulary unread.
 fn wordpiece_section<'de, A: MapAccess<'de>>(
     mut read: Vec<(String, Value)>,
     mut map: A,
@@ -1179,9 +1300,8 @@ impl<'de> Visitor<'de> for ListedVocab {
                     .map(|(&(start, end), id)| (text[start as usize..end as usize].to_owned(), id))
                     .collect();
                 vocab.insert(text[start..].to_owned(), id);
-                // The rest by the seed of this reader: a second caller of
-                // the map read of `bpe_section` cost that reader its
-                // inlining there.
+                // The rest by the seed of this reader: a second caller of the map read of
+                // `bpe_section` cost that reader its inlining there.
                 let mut token = String::new();
                 while map.next_key_seed(Appended(&mut token))?.is_some() {
                     vocab.insert(std::mem::take(&mut token), map.next_value()?);
@@ -1387,6 +1507,296 @@ mod tests {
 
     use super::*;
 
+    /// A text the shapes were made of may be one of them, another length or first byte none;
+    /// lengths of 127 bytes and more share one; the empty text is one only where it was among them.
+    #[test]
+    fn a_text_of_another_length_or_first_byte_is_none_of_the_shapes() {
+        let texts: Vec<String> = ["<s>", "[CLS]", &"y".repeat(200)]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let shapes = TextShapes::of(texts.iter());
+        for text in &texts {
+            assert!(shapes.may_be(text), "{text:?}");
+        }
+        assert!(
+            shapes.may_be("<a>"),
+            "a length and a first byte of the texts"
+        );
+        assert!(!shapes.may_be("<ab>"), "a length none has");
+        assert!(!shapes.may_be("abc"), "a first byte none has");
+        assert!(
+            shapes.may_be(&"y".repeat(127)),
+            "past 127 bytes, one length"
+        );
+        assert!(!shapes.may_be(&"y".repeat(126)));
+        assert!(!shapes.may_be(""));
+        let empty = [String::new()];
+        assert!(TextShapes::of(empty.iter()).may_be(""));
+    }
+
+    /// The added ids come out smallest first, then none, at every count up
+    /// to the ones kept in place, one past it and more.
+    #[test]
+    fn the_added_ids_come_out_in_order_in_place_and_past_it() {
+        for count in [0, 1, AddedIds::IN_PLACE, AddedIds::IN_PLACE + 1, 300] {
+            let ids: Vec<u32> = (0..count as u32).rev().map(|id| id * 7).collect();
+            let added = AddedIds::of(ids.iter().copied());
+            assert_eq!(added.more.is_empty(), count <= AddedIds::IN_PLACE);
+            let read: Vec<u32> = (0..=count).map_while(|i| added.get(i)).collect();
+            let mut sorted = ids;
+            sorted.sort_unstable();
+            assert_eq!(read, sorted, "{count} ids");
+        }
+    }
+
+    /// The walk matches `is_special_token` and the token of `id_to_token` at every id, with and
+    /// without the read's listing, on the decode fixtures and on added tokens of many shapes:
+    /// fails, in every build, if `tokenizers` calls special a text outside its map of added texts.
+    #[test]
+    fn the_walk_calls_special_what_the_added_vocabulary_calls_special() {
+        use tokenizers::{
+            normalizers::{Lowercase, Sequence, NFKC},
+            pre_tokenizers::metaspace::PrependScheme,
+        };
+
+        use crate::{
+            byte_fallback::tests::synthetic,
+            byte_level::tests::byte_level_tokenizer,
+            token_text::tests::{metaspace, word_piece},
+        };
+
+        let mut built = byte_level_tokenizer();
+        built
+            .with_normalizer(Some(Sequence::new(vec![NFKC.into(), Lowercase.into()])))
+            .expect("a normalizer");
+        let firsts = ['<', 'a', 'Z', '\u{e9}', '\u{65e5}', '\u{1f642}', '['];
+        let mut specials = Vec::new();
+        let mut texts = Vec::new();
+        for len in (1..=130).chain([255, 256]) {
+            let mut special = firsts[len % firsts.len()].to_string();
+            while special.len() < len {
+                special.push('x');
+            }
+            let mut text = special.clone();
+            if text.pop().is_some() && !text.is_empty() {
+                text.push('y');
+                texts.push(AddedToken::from(text, false).normalized(false));
+            }
+            specials.push(AddedToken::from(special, true));
+        }
+        built.add_special_tokens(specials).expect("specials");
+        built.add_tokens(texts).expect("texts");
+        built
+            .add_special_tokens([
+                AddedToken::from("<again>", true),
+                AddedToken::from("\u{fb01}X", true).normalized(true),
+                AddedToken::from("\u{fb01}", true).normalized(true),
+                AddedToken::from("[q]", true),
+                AddedToken::from("[Q]", true).normalized(true),
+            ])
+            .expect("more specials");
+        built
+            .add_tokens([AddedToken::from("<again>", false)])
+            .expect("a special again as text");
+        let added = built.get_added_vocabulary();
+        assert!(added.is_special_token("<again>"));
+        assert_eq!(built.token_to_id("a"), built.get_model().token_to_id("a"));
+        assert!(added.is_special_token("a"), "a special on a piece's id");
+        let shapes = TextShapes::of(added.get_vocab().keys());
+        for (content, spelling) in [("\u{fb01}X", "fix"), ("\u{fb01}", "fi")] {
+            let id = built.token_to_id(content).expect("an id");
+            assert_eq!(built.id_to_token(id).as_deref(), Some(spelling));
+            assert!(
+                !shapes.may_be(spelling),
+                "{spelling}: no added text's shape"
+            );
+        }
+        let id = built.token_to_id("[Q]").expect("an id");
+        assert_eq!(built.id_to_token(id).as_deref(), Some("[q]"));
+
+        let fixtures = [
+            ("built", built),
+            ("byte-level", byte_level_tokenizer()),
+            ("byte-fallback", synthetic(false)),
+            ("word-piece", word_piece(true)),
+            ("metaspace", metaspace(PrependScheme::Always)),
+        ];
+        for (name, tokenizer) in &fixtures {
+            let listing = Listing::of(&tokenizer.get_vocab(false).into_iter().collect());
+            assert!(listing.is_some(), "{name}: a listing");
+            let added = tokenizer.get_added_vocabulary();
+            let max_id = tokenizer.get_vocab(true).into_values().max().expect("ids");
+            let expected: Vec<Option<(String, bool)>> = (0..=max_id)
+                .map(|id| {
+                    let token = tokenizer.id_to_token(id)?;
+                    let special = added.is_special_token(&token);
+                    Some((token, special))
+                })
+                .collect();
+            let specials = expected.iter().flatten().filter(|(_, s)| *s).count();
+            assert!(specials > 0, "{name}: a special id");
+            for read in [listing.as_ref(), None] {
+                let walked: Vec<Option<(String, bool)>> = decode_entries(tokenizer, read, max_id)
+                    .map(|entry| entry.map(|(token, special)| (token.into_owned(), special)))
+                    .collect();
+                assert_eq!(walked, expected, "{name}, listed: {}", read.is_some());
+            }
+        }
+        let (_, built) = &fixtures[0];
+        let added = built.get_added_vocabulary();
+        let shapes = TextShapes::of(added.get_vocab().keys());
+        let asked_not_special = (0..built.get_vocab_size(true) as u32)
+            .filter_map(|id| built.id_to_token(id))
+            .filter(|token| shapes.may_be(token) && !added.is_special_token(token))
+            .count();
+        assert!(
+            asked_not_special > 100,
+            "texts of a special's shape that are not special: {asked_not_special}"
+        );
+    }
+
+    /// A tokenizer of `pieces` (each on its id, no merges) under `decoder`.
+    fn tokenizer_of(decoder: DecoderWrapper, pieces: &[(&str, u32)]) -> Tokenizer {
+        let vocab: Vocab = pieces
+            .iter()
+            .map(|&(piece, id)| (piece.to_owned(), id))
+            .collect();
+        let model = BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .expect("a model");
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_decoder(Some(decoder));
+        tokenizer
+    }
+
+    /// A decoder of each decode table's (byte-level, the byte-fallback
+    /// chain, `WordPiece`, `Metaspace`), each with a piece in its style.
+    fn each_tables_decoder() -> [(DecoderWrapper, &'static str); 4] {
+        use tokenizers::decoders::{
+            byte_fallback::ByteFallback, byte_level::ByteLevel, fuse::Fuse, metaspace::Metaspace,
+            sequence::Sequence, wordpiece::WordPiece,
+        };
+        let chain = Sequence::new(vec![
+            tokenizers::normalizers::Replace::new("\u{2581}", " ")
+                .expect("a replace")
+                .into(),
+            ByteFallback::new().into(),
+            Fuse::new().into(),
+        ]);
+        [
+            (ByteLevel::default().into(), "\u{120}c"),
+            (chain.into(), "\u{2581}c"),
+            (WordPiece::new("##".to_owned(), true).into(), "##c"),
+            (Metaspace::default().into(), "\u{2581}c"),
+        ]
+    }
+
+    /// The decode table of `tokenizer`'s decoder, built as the load builds it (with the model's
+    /// largest id and without), renders each id from 0 to past the largest, alone, special tokens
+    /// kept and skipped, as `tokenizers` decodes it.
+    fn assert_the_decode_table_renders_each_id_as_tokenizers(tokenizer: &Tokenizer) {
+        use crate::{
+            byte_fallback::PieceTable, byte_level::ByteLevelTable, token_text::TokenTextTable,
+        };
+        let max_id = tokenizer.get_vocab(true).into_values().max().expect("ids");
+        let model_max_id = tokenizer.get_vocab(false).into_values().max();
+        for model_max_id in [None, model_max_id] {
+            let byte_level = ByteLevelTable::build_with_max_id(tokenizer, model_max_id, None);
+            let pieces = PieceTable::build_with_max_id(tokenizer, model_max_id, None);
+            let texts = TokenTextTable::build_with_max_id(tokenizer, model_max_id, None);
+            let built = [byte_level.is_some(), pieces.is_some(), texts.is_some()];
+            assert_eq!(built.iter().filter(|&&b| b).count(), 1, "one table");
+            let render = |id: u32, skip: bool| {
+                let ids = [id];
+                byte_level
+                    .as_ref()
+                    .map(|table| table.decode(&ids, skip))
+                    .or_else(|| pieces.as_ref().map(|table| table.render(&ids, skip)))
+                    .or_else(|| texts.as_ref().map(|table| table.render(&ids, skip)))
+            };
+            for id in 0..=max_id + 1 {
+                for skip in [false, true] {
+                    assert_eq!(
+                        render(id, skip),
+                        Some(tokenizer.decode(&[id], skip).expect("a decode")),
+                        "id {id}, skip {skip}, model's largest id {model_max_id:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A special added token on a model piece's id, with another text, decodes as the added token
+    /// (not the piece's text) under each table's decoder: `tokenizers` gives an added token the
+    /// model's size as its id, the last piece's where the model's ids have a hole.
+    #[test]
+    fn an_added_token_on_a_pieces_id_decodes_as_the_added_token() {
+        for (decoder, piece) in each_tables_decoder() {
+            let mut tokenizer = tokenizer_of(decoder, &[("a", 0), ("b", 1), (piece, 3)]);
+            tokenizer
+                .add_special_tokens([AddedToken::from("<new>", true)])
+                .expect("a special token");
+            tokenizer
+                .add_tokens([AddedToken::from("<txt>", false)])
+                .expect("a token");
+            assert_eq!(tokenizer.token_to_id("<new>"), Some(3), "{piece}");
+            assert_eq!(tokenizer.get_model().id_to_token(3).as_deref(), Some(piece));
+            assert_the_decode_table_renders_each_id_as_tokenizers(&tokenizer);
+        }
+    }
+
+    /// A normalized added token decodes in its normalized spelling under each table's decoder: a
+    /// table that took the token's content would render another text, and skip the special one,
+    /// whose normalized spelling is no special token's.
+    #[test]
+    fn a_normalized_added_token_decodes_in_its_normalized_spelling() {
+        for (decoder, piece) in each_tables_decoder() {
+            let mut tokenizer = tokenizer_of(decoder, &[("a", 0), ("b", 1), (piece, 2)]);
+            tokenizer
+                .with_normalizer(Some(tokenizers::normalizers::Lowercase))
+                .expect("a normalizer");
+            tokenizer
+                .add_special_tokens([AddedToken::from("<UP>", true).normalized(true)])
+                .expect("a special token");
+            tokenizer
+                .add_tokens([AddedToken::from("<Mixed>", false).normalized(true)])
+                .expect("a token");
+            for (content, spelling) in [("<UP>", "<up>"), ("<Mixed>", "<mixed>")] {
+                let id = tokenizer.token_to_id(content).expect("an id");
+                assert_eq!(
+                    tokenizer.id_to_token(id).as_deref(),
+                    Some(spelling),
+                    "{piece}"
+                );
+            }
+            assert_the_decode_table_renders_each_id_as_tokenizers(&tokenizer);
+        }
+    }
+
+    /// A listing's entries are its tokens in id order (an empty and a multi-byte token among them),
+    /// the same when the walk is taken again.
+    #[test]
+    fn a_listings_entries_are_its_tokens_in_id_order() {
+        let mut vocab = Vocab::default();
+        for (id, token) in ["b", "", "héllo", "a", "##ing"].into_iter().enumerate() {
+            vocab.insert(token.to_string(), id as u32);
+        }
+        let listing = Listing::of(&vocab).expect("a dense vocabulary lists");
+        let by_id: Vec<(&str, u32)> = (0..listing.len())
+            .filter_map(|id| listing.get(id).map(|token| (token, id)))
+            .collect();
+        let walk = listing.entries();
+        let entries: Vec<(&str, u32)> = walk.clone().collect();
+        assert_eq!(entries, by_id);
+        assert_eq!(
+            entries,
+            [("b", 0), ("", 1), ("héllo", 2), ("a", 3), ("##ing", 4)]
+        );
+        assert_eq!(walk.collect::<Vec<_>>(), entries);
+    }
+
     /// A BPE over three letters and one merge.
     fn letters() -> BPE {
         let mut vocab = Vocab::default();
@@ -1460,12 +1870,9 @@ mod tests {
         serde_json::to_string(&late).expect("the model serializes")
     }
 
-    /// The entries read before the kind is known go back in front, in the
-    /// file's order, for the crate's reader: a BPE section with its keys
-    /// sorted (`byte_fallback`, then a key no Unigram section has),
-    /// `byte_fallback` then `type`, a map vocabulary before `type`, and
-    /// `byte_fallback` then a map vocabulary, where two entries are held
-    /// and the model needs both.
+    /// Entries read before the kind is known go back in front, in the file's order, for the crate's
+    /// reader: keys sorted, `byte_fallback` then `type`, a map vocabulary before `type`, and
+    /// `byte_fallback` then a map vocabulary.
     #[test]
     fn the_entries_read_before_the_kind_is_known_reach_the_crate_reader() {
         let fields: std::collections::BTreeMap<String, Value> =
@@ -1510,9 +1917,8 @@ mod tests {
         serde_json::to_string(&ModelWrapper::BPE(bpe)).expect("the model serializes")
     }
 
-    /// The fields `bpe_section` reads are the crate's: a `tokenizers` bump
-    /// that adds or drops a BPE field fails here, where the one-pass read
-    /// would otherwise skip the new field quietly.
+    /// The fields `bpe_section` reads are the crate's: a `tokenizers` bump that adds or drops a BPE
+    /// field fails here, where the one-pass read would otherwise skip it quietly.
     #[test]
     fn the_one_pass_reader_knows_every_field_the_crate_writes() {
         let section: Map<String, Value> =
@@ -1608,11 +2014,8 @@ mod tests {
 
     #[test]
     fn a_key_of_another_kind_hands_the_section_to_the_crate_reader() {
-        // Each is a key of a BPE, WordPiece or WordLevel section, and no
-        // Unigram section has it. The section names no kind, so it is the
-        // crate's when its vocabulary comes. The scores are the tie of
-        // `unigram_scores`, which the crate's reader and the section's own
-        // read one bit apart: the reading is the crate's.
+        // No Unigram section has these keys, and with no kind named the crate's reader takes the
+        // section: the tie of `unigram_scores` reads one bit apart in the two readers.
         for entry in [
             r#""dropout":null"#,
             r#""unk_token":"<unk>""#,
@@ -1627,7 +2030,6 @@ mod tests {
                 r#"{{{entry},"unk_id":0,"vocab":[["<unk>",0.0],["a",-1.1695698339729451],["aa",-2.3391396679458905]]}}"#
             );
             assert_eq!(loading_reading(&json), crate_reading(&json), "{json}");
-            // The loader reads the scores of such a model once more.
             let late: LateBoundModel = serde_json::from_str(&json).expect("the section reads");
             assert!(late.rescore(), "{json}");
         }
@@ -1663,9 +2065,8 @@ mod tests {
             let json = serde_json::to_string(&model).expect("the model serializes");
             assert_eq!(loading_reading(&json), json);
         }
-        // The `type` key after the fields, and a file without it (the
-        // crate's older files): the model the crate's reader builds (a BPE
-        // section through that reader, a WordPiece section in one pass).
+        // `type` after the fields, and a file without it (the crate's older files): the model the
+        // crate's reader builds (BPE through that reader, WordPiece in one pass).
         for json in [full_bpe_json(), {
             let mut words = Vocab::default();
             words.insert("[UNK]".to_string(), 0);
@@ -1716,12 +2117,10 @@ mod tests {
             .collect()
     }
 
-    /// The entries as one section.
     fn section_of(entries: &[String]) -> String {
         format!("{{{}}}", entries.join(","))
     }
 
-    /// Every order of the entries.
     fn orders(entries: &[String]) -> Vec<Vec<String>> {
         if entries.len() < 2 {
             return vec![entries.to_vec()];
@@ -1757,9 +2156,9 @@ mod tests {
         serde_json::from_str::<LateBoundModel>(json).is_ok_and(|late| late.read().is_some())
     }
 
-    /// The fields `wordpiece_section` reads are the crate's: a `tokenizers`
-    /// bump that adds a WordPiece field fails here, where every file the
-    /// crate then writes would otherwise take the slower reader quietly.
+    /// The fields `wordpiece_section` reads are the crate's: a `tokenizers` bump that adds a
+    /// WordPiece field fails here, where every file the crate then writes would otherwise take the
+    /// slower reader quietly.
     #[test]
     fn the_one_pass_reader_knows_every_field_of_a_word_piece_section() {
         let section: Map<String, Value> =
@@ -1976,7 +2375,10 @@ mod tests {
         let late: LateBoundModel =
             serde_json::from_str(&section_of(&entries)).expect("a WordPiece section");
         let read = late.read().expect("a WordPiece section leaves a read");
-        assert!(read.pairs.is_none(), "a WordPiece section has no merges");
+        assert!(
+            read.pairs.get().is_none(),
+            "a WordPiece section has no merges"
+        );
         assert_eq!((read.max_id, read.dense), (Some(3), true));
         let tokens = read.tokens.as_deref().expect("dense ids are listed");
         assert_eq!(tokens.len(), 4);
@@ -1997,9 +2399,8 @@ mod tests {
         assert!(read.tokens.is_none());
     }
 
-    /// A Unigram section as the entries the crate writes: `type`, the
-    /// unknown piece, the pieces with their scores (one piece twice), the
-    /// byte fallback.
+    /// A Unigram section as the entries the crate writes: `type`, the unknown piece, the pieces
+    /// with their scores (one twice), the byte fallback.
     fn unigram_entries() -> Vec<String> {
         let pieces = [("<unk>", 0.0), ("a", -1.0), ("ab", -2.5), ("a", -3.0)];
         let model = Unigram::from(
@@ -2036,7 +2437,10 @@ mod tests {
                 assert_eq!((read.max_id, read.dense), (Some(3), true), "{text}");
                 // It carries the ids alone. The pieces stay with the
                 // model, which the tables ask by id.
-                assert!(read.pairs.is_none() && read.tokens.is_none(), "{text}");
+                assert!(
+                    read.pairs.get().is_none() && read.tokens.is_none(),
+                    "{text}"
+                );
                 let pieces: Vec<_> = (0..5).filter_map(|id| late.id_to_token(id)).collect();
                 assert_eq!(pieces, ["<unk>", "a", "ab", "a"], "{text}");
             }
@@ -2059,10 +2463,8 @@ mod tests {
     fn a_unigram_section_reports_past_a_held_key_and_not_through_the_word_piece_reader() {
         let entries = unigram_entries();
         let json = section_of(&entries);
-        // A key no section has: in front it is held until an entry tells
-        // the kind, behind that entry this reader skips it as the crate's
-        // does. The model is the crate's and the section reports, wherever
-        // the key stands.
+        // A key no section has: in front it is held until an entry tells the kind, behind that
+        // entry this reader skips it as the crate's does; the section reports wherever it stands.
         for at in 0..=entries.len() {
             let mut with = entries.clone();
             with.insert(at, r#""future":{"x":[1,2]}"#.to_string());
@@ -2075,11 +2477,9 @@ mod tests {
             );
             assert!(in_one_pass(&text), "{text}");
         }
-        // A key of another kind of section in front of `type`. `dropout` is
-        // held and `type` still tells the kind: the section reports. A key
-        // a WordPiece section opens with sends the section through that
-        // reader to the crate's: the model is the crate's, with no report,
-        // and the loader reads its scores once more.
+        // In front of `type`: `dropout` is held, so the section reports; a key a WordPiece section
+        // opens with sends it through that reader to the crate's: no report, and the loader reads
+        // the scores again.
         for (key, reports) in [
             (r#""dropout":null"#, true),
             (r#""unk_token":"<unk>""#, false),

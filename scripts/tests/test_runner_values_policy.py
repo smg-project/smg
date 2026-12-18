@@ -54,7 +54,10 @@ def test_the_cpu_set_the_reviews_run_on_has_an_empty_runner_and_a_localhost_key_
         "RUNNER_WAIT_FOR_DOCKER_IN_SECONDS",
     ]
     assert not (runner.get("securityContext") or {}).get("privileged")
-    assert values["maxRunners"] == 48
+    assert values["maxRunners"] == 80
+    # setup-rust bounds Cargo to 4 jobs from the 8-CPU limit and 16 GiB; the request is those 4
+    assert runner["resources"]["requests"] == {"cpu": "4", "memory": "16Gi"}
+    assert runner["resources"]["limits"] == {"cpu": "8", "memory": "16Gi"}
     proxy = next(c for c in spec["initContainers"] if c["name"] == KEY_HOLDER)
     assert proxy["restartPolicy"] == "Always"
     assert "@sha256:" in proxy["image"]

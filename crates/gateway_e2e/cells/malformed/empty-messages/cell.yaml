@@ -1,0 +1,18 @@
+shows: A chat whose messages are an empty list is refused with 400 empty_array, and reaches no worker.
+
+workers:
+  - name: a
+
+script:
+  - send:
+      as: empty
+      count: 3
+      body: { model: mock-model, max_tokens: 1, messages: [] }
+
+expect:
+  # The list reads, and the request's own check refuses it as empty.
+  - answers:
+      of: empty
+      status: 400
+      code: empty_array
+  - received: { a: 0 }

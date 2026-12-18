@@ -667,4 +667,51 @@ mod tests {
         let result = processor.preprocess(&[clip]).unwrap();
         assert_eq!(result.encoder_input.shape(), &[1, 16, 5]);
     }
+
+    /// The family's processor takes each clip alone and unpadded: a clip
+    /// whose length is no whole number of hops keeps the frames the feature
+    /// extractor alone gives it.
+    #[test]
+    fn asr_audio_keeps_the_frames_of_the_clip_alone() {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+
+        use crate::{
+            audio::DecodedAudio,
+            types::{AudioClip, AudioSource},
+        };
+
+        let tokenizer = TestTokenizer::new(&[(AUDIO_PAD_TOKEN, 151676)]);
+        let config = json!({"model_type": "qwen3_asr"});
+        let metadata = ModelMetadata {
+            model_id: "Qwen/Qwen3-ASR-1.7B",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let registry = ModelRegistry::new();
+        let preprocessor_config = PreProcessorConfig::from_json(
+            r#"{"feature_size": 16, "sampling_rate": 16000, "n_fft": 400, "hop_length": 160}"#,
+        )
+        .unwrap();
+        let processor = registry
+            .lookup(&metadata)
+            .unwrap()
+            .audio_processor(&config, &preprocessor_config)
+            .unwrap()
+            .expect("qwen3_asr spec must provide an audio processor");
+
+        let clip = Arc::new(AudioClip::new(
+            Bytes::from_static(b"audio"),
+            DecodedAudio {
+                samples: vec![0.25; 16_001],
+                sample_rate: 16_000,
+            },
+            AudioSource::InlineBytes,
+            "audio-hash".to_string(),
+        ));
+        let result = processor.preprocess(&[clip]).unwrap();
+        assert_eq!(result.encoder_input.shape(), &[1, 16, 100]);
+        assert_eq!(result.feature_token_counts, [13]);
+    }
 }

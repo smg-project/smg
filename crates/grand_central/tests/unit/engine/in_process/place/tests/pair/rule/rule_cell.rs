@@ -1,0 +1,358 @@
+//! A host reusing a `RuleCell` must keep the rule's answers stable. The cell covers
+//! whole lists, so caller-specified places bypass it. A spec-wide mark alone cannot
+//! enable reuse. The pair must qualify for a hold ahead.
+//!
+//! With round robin here, the first request caches accepted places. Later requests
+//! still check picks. Debug assertions recheck cached lists before deciding and panic
+//! on a mismatch. To simulate a change without tripping that check, the two tests
+//! using `looks` preserve the original answers for the six debug calls per request.
+
+use super::{
+    turns::{calls_of, id_at, placed_by, turning},
+    *,
+};
+
+fn placed_kept(
+    engine: &'static InProcess,
+    lists: &Lists,
+    admits: WorkerRule<'_>,
+    cell: &RuleCell,
+) -> [usize; 2] {
+    let classes = lists.every();
+    let request = PlaceRequest {
+        admits: Some(admits),
+        admits_kept: Some(cell),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let placement = engine.place(&request).expect("a placement");
+    let (prefill, decode) = lists.places(&placement);
+    [prefill, decode]
+}
+
+/// Per list, `None` means unasked, `Some(None)` means all accepted, and
+/// `Some(Some(n))` counts kept places, including zero.
+fn kept(cell: &RuleCell) -> String {
+    format!("{cell:?}")
+}
+
+fn keeps(prefills: &str, decodes: &str) -> String {
+    format!("RuleCell {{ prefills: {prefills}, decodes: {decodes} }}")
+}
+
+#[test]
+fn a_ruled_pair_that_lends_a_cell_takes_the_turns_it_took_with_none() {
+    let narrowed = ["Some(Some(2))", "Some(None)"];
+    for list in 0..2 {
+        for refused in 0..3 {
+            let case = format!("list {list}, {refused} refused");
+            let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
+            let rule = id_at(&lists, list, refused);
+            let admits = |worker: &dyn Worker| worker_id(worker) != rule;
+            let placed = || placed_kept(engine, &lists, &admits, &cell);
+            holds_the_turn_among_the_rules_workers(&case, list, refused, placed);
+            let whole = narrowed[1 - list];
+            assert_eq!(kept(&cell), keeps(narrowed[list], whole), "{case}");
+
+            let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
+            let rule = id_at(&lists, list, refused);
+            let admits = |worker: &dyn Worker| worker_id(worker) != rule;
+            let placed = |ruled: bool| {
+                if ruled {
+                    placed_kept(engine, &lists, &admits, &cell)
+                } else {
+                    placed_by(engine, &lists, None)
+                }
+            };
+            holds_no_turn_of_the_narrowed_list(&case, list, refused, placed);
+        }
+    }
+}
+
+#[test]
+fn a_cell_is_filled_by_its_first_request_and_read_by_the_later_ones() {
+    let (engine, lists, cell) = (turning(), Lists::of(4, 4), RuleCell::new());
+    let refused = [(0, 1), (0, 2), (1, 1), (1, 2)].map(|(list, place)| id_at(&lists, list, place));
+    let asked = RefCell::new(Vec::new());
+    let admits = |worker: &dyn Worker| {
+        asked.borrow_mut().push(worker_id(worker));
+        !refused.contains(&worker_id(worker))
+    };
+    assert_eq!(kept(&cell), keeps("None", "None"), "an empty cell");
+    let six: Vec<[usize; 2]> = (0..6)
+        .map(|_| placed_kept(engine, &lists, &admits, &cell))
+        .collect();
+    assert_eq!(kept(&cell), keeps("Some(Some(2))", "Some(Some(2))"));
+    for list in 0..2 {
+        let turns: Vec<usize> = six.iter().map(|at| at[list]).collect();
+        let (one, other) = (turns[0], turns[1]);
+        assert!(
+            [one, other] == [0, 3] || [one, other] == [3, 0],
+            "list {list}: {turns:?}"
+        );
+        let about = [one, other, one, other, one, other];
+        assert_eq!(turns, about, "list {list}");
+    }
+    let spared = |nth: usize| {
+        if nth == 0 || cfg!(debug_assertions) {
+            0
+        } else {
+            8
+        }
+    };
+    let calls: Vec<WorkerId> = (0..)
+        .zip(&six)
+        .flat_map(|(nth, &at)| calls_of(&lists, 4, at).into_iter().skip(spared(nth)))
+        .collect();
+    assert_eq!(*asked.borrow(), calls, "the two lists once, then each pick");
+}
+
+#[test]
+fn a_rule_that_takes_every_worker_keeps_no_place_in_its_cell() {
+    let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
+    let asked = Cell::new(0);
+    let everyone = |_: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        true
+    };
+    let six: Vec<[usize; 2]> = (0..6)
+        .map(|_| placed_kept(engine, &lists, &everyone, &cell))
+        .collect();
+    let in_turn: Vec<[usize; 2]> = (0..6)
+        .map(|turn| [(six[0][0] + turn) % 3, (six[0][1] + turn) % 3])
+        .collect();
+    assert_eq!(six, in_turn);
+    assert_eq!(kept(&cell), keeps("Some(None)", "Some(None)"));
+    let calls = if cfg!(debug_assertions) { 48 } else { 18 };
+    assert_eq!(asked.get(), calls);
+}
+
+#[test]
+fn a_cell_is_not_read_where_its_caller_states_places() {
+    let (engine, lists, cell) = (turning(), Lists::of(4, 3), RuleCell::new());
+    let (first, third) = (lists.prefill_id(0), lists.prefill_id(2));
+    let of_first = Cell::new(0);
+    let narrows = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        if id == first {
+            of_first.set(of_first.get() + 1);
+        }
+        id != third
+    };
+    let stated: &[u32] = &[1, 2, 3];
+    let classes = lists.every();
+    let placed = |_| {
+        let pair = PairLists {
+            prefill_places: Some(stated),
+            ..lists.under(&classes, &Open)
+        };
+        let request = PlaceRequest {
+            admits: Some(&narrows),
+            admits_kept: Some(&cell),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        lists.places(&placement).0
+    };
+    let six: Vec<usize> = (0..6).map(placed).collect();
+    let (one, other) = (six[0], six[1]);
+    assert!([one, other] == [1, 3] || [one, other] == [3, 1], "{six:?}");
+    assert_eq!(six, [one, other, one, other, one, other]);
+    assert_eq!(of_first.get(), 0, "no worker outside the stated places");
+    assert_eq!(kept(&cell), keeps("None", "None"));
+}
+
+#[test]
+fn a_cell_is_not_read_under_pickers_that_keep_no_order() {
+    let mut document = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
+    document.generation = 1;
+    let engine = hosted(engine_of(&document));
+    let (lists, cell) = (Lists::of(3, 3), RuleCell::new());
+    let asked = Cell::new(0);
+    let every = |_: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        true
+    };
+    placed_kept(engine, &lists, &every, &cell);
+    assert_eq!(asked.get(), 2, "the pick's two workers");
+    assert_eq!(kept(&cell), keeps("None", "None"));
+}
+
+#[test]
+fn a_cell_is_not_read_where_another_profiles_picker_takes_turns() {
+    let mut document = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
+    document.generation = 1;
+    let mut lent = PolicySpec::preset("round_robin").expect("a built-in preset");
+    let unbound = lent.profiles.remove("round_robin");
+    let unbound = unbound.expect("the preset's profile");
+    document.profiles.insert("unbound".into(), unbound);
+    let engine = hosted(engine_of(&document));
+    let marked = engine.spec().engine().some_hold_a_pair();
+    assert!(marked, "the unbound profile's picker takes turns");
+    let (lists, cell) = (Lists::of(3, 3), RuleCell::new());
+    let asked = Cell::new(0);
+    let every = |_: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        true
+    };
+    placed_kept(engine, &lists, &every, &cell);
+    assert_eq!(asked.get(), 2, "the pick's two workers");
+    assert_eq!(kept(&cell), keeps("None", "None"));
+}
+
+/// A changed rule can upset the rotation. Only the third decode is both kept and accepted.
+#[test]
+fn a_rule_that_turns_under_its_cell_sends_no_pair_to_a_worker_it_refuses_now() {
+    let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
+    let decodes = [lists.decode_id(0), lists.decode_id(1)];
+    let looks = if cfg!(debug_assertions) { 6 } else { 0 };
+    let (turned, asked) = (Cell::new(false), Cell::new(0));
+    let admits = |worker: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        let now = turned.get() && asked.get() > looks;
+        worker_id(worker) != decodes[usize::from(now)]
+    };
+    let at = placed_kept(engine, &lists, &admits, &cell);
+    assert_ne!(at[1], 0, "the first decode is refused");
+    assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
+    turned.set(true);
+    let placed = |_| {
+        asked.set(0);
+        placed_kept(engine, &lists, &admits, &cell)
+    };
+    let twelve: Vec<[usize; 2]> = (0..12).map(placed).collect();
+    assert!(twelve.iter().all(|at| at[1] == 2), "{twelve:?}");
+    assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
+}
+
+/// Rechecking picks can exclude kept workers but cannot add a newly accepted decode.
+#[test]
+fn a_rule_that_turns_from_every_kept_place_is_shed_where_no_cell_places() {
+    let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
+    let others = [lists.decode_id(1), lists.decode_id(2)];
+    let first = lists.decode_id(0);
+    let looks = if cfg!(debug_assertions) { 6 } else { 0 };
+    let (turned, asked) = (Cell::new(false), Cell::new(0));
+    let admits = |worker: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        let id = worker_id(worker);
+        if turned.get() && asked.get() > looks {
+            !others.contains(&id)
+        } else {
+            id != first
+        }
+    };
+    let at = placed_kept(engine, &lists, &admits, &cell);
+    assert_ne!(at[1], 0, "the first decode is refused");
+    assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
+    turned.set(true);
+    asked.set(0);
+    let classes = lists.every();
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        admits_kept: Some(&cell),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let shed = Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "admits",
+        retry_after_secs: 1,
+        side: None,
+    };
+    assert_eq!(engine.place(&request).err(), Some(shed));
+    assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
+    // Without a cell, apply the changed rule from the first list check.
+    asked.set(looks);
+    let at = placed_by(engine, &lists, Some(&admits));
+    assert_eq!(at[1], 0, "the decode the rule takes now");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_rule_that_turns_under_its_cell_is_caught_by_a_debug_build() {
+    let (engine, heard) = turns::turning_beside_in_order("decode");
+    let (lists, cell) = (Lists::of(3, 3), RuleCell::new());
+    let decodes = [lists.decode_id(0), lists.decode_id(1)];
+    let refused = Cell::new(0);
+    let admits = |worker: &dyn Worker| worker_id(worker) != decodes[refused.get()];
+    placed_kept(engine, &lists, &admits, &cell);
+    // What the decode side's picker heard, the one picker that hears.
+    let leases = || -> Vec<(String, WorkerId)> {
+        let pickers = heard.lock();
+        pickers.iter().flat_map(|one| one.lock().clone()).collect()
+    };
+    let issued = leases();
+    assert!(!issued.is_empty(), "the first pair's lease");
+    refused.set(1);
+    let classes = lists.every();
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        admits_kept: Some(&cell),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let placed = catch_unwind(AssertUnwindSafe(|| engine.place(&request).is_ok()));
+    let panic = placed.expect_err("the hold panics");
+    let words = panic.downcast_ref::<&str>().copied();
+    let words = words.or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+    let promise = "a rule lent with a cell takes the places its cell keeps";
+    assert_eq!(words, Some(promise));
+    assert_eq!(leases(), issued, "no decision was issued");
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
+}
+
+/// Callers finding an empty entry each ask the rule without waiting for one another.
+#[test]
+fn requests_that_fill_one_cell_at_once_keep_one_answer() {
+    let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
+    let refused = lists.decode_id(0);
+    let places = || {
+        let admits = |worker: &dyn Worker| worker_id(worker) != refused;
+        let placed = |_| placed_kept(engine, &lists, &admits, &cell);
+        (0..75).map(placed).collect::<Vec<[usize; 2]>>()
+    };
+    let placed: Vec<[usize; 2]> = thread::scope(|scope| {
+        let threads: Vec<_> = (0..8).map(|_| scope.spawn(places)).collect();
+        let joined = threads.into_iter().map(|thread| thread.join());
+        joined.flat_map(|done| done.expect("a thread")).collect()
+    });
+    let mut shares = [[0; 3]; 2];
+    for at in &placed {
+        shares[0][at[0]] += 1;
+        shares[1][at[1]] += 1;
+    }
+    assert_eq!(shares, [[200; 3], [0, 300, 300]]);
+    assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
+}
+
+/// Rejecting every prefill skips the early decode check, leaving its cell entry unset.
+#[test]
+fn a_pair_that_lends_a_cell_takes_no_turn_where_its_rule_takes_no_worker_of_a_list() {
+    let words = [
+        keeps("Some(Some(0))", "None"),
+        keeps("Some(None)", "Some(Some(0))"),
+    ];
+    for (list, word) in words.iter().enumerate() {
+        let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
+        let classes = lists.every();
+        let none_of_it = |worker: &dyn Worker| {
+            let id = worker_id(worker);
+            (0..3).all(|place| id_at(&lists, list, place) != id)
+        };
+        let mut shares = [[0_usize; 3]; 2];
+        for _ in 0..600 {
+            for _ in 0..2 {
+                let [prefill, decode] = placed_by(engine, &lists, None);
+                shares[0][prefill] += 1;
+                shares[1][decode] += 1;
+            }
+            let request = PlaceRequest {
+                admits: Some(&none_of_it),
+                admits_kept: Some(&cell),
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            };
+            assert!(engine.place(&request).is_err(), "list {list}");
+        }
+        assert_eq!(shares, [[400; 3]; 2], "list {list}");
+        assert_eq!(kept(&cell), *word, "list {list}");
+    }
+}

@@ -41,7 +41,6 @@ pub struct RepetitionDetectionParams {
 }
 
 impl RepetitionDetectionParams {
-    /// `true` when effectively disabled (`max_pattern_size == 0`).
     pub fn is_disabled(&self) -> bool {
         self.max_pattern_size == 0
     }
@@ -49,11 +48,11 @@ impl RepetitionDetectionParams {
 
 /// Engine-core-facing sampling parameters for text generation.
 ///
-/// The normalized southbound subset the frontend sends to Python engine-core.
-/// User-facing semantics (`stop` strings, `n`, `ignore_eos`, output aggregation)
-/// are handled by higher layers before values reach this DTO. Python's
-/// `SamplingParams` is `omit_defaults=True`, so msgpack drops default-valued
-/// keys; the whole struct defaults, with per-field fns for the non-zero defaults.
+/// The normalized southbound subset the frontend sends to Python engine-core. User-facing
+/// semantics (`stop` strings, `n`, `ignore_eos`, output aggregation) are handled by higher layers
+/// before values reach this DTO. Python's `SamplingParams` is `omit_defaults=True`, so msgpack
+/// drops default-valued keys; the whole struct defaults, with per-field fns for the non-zero
+/// defaults.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, DefaultFromSerde)]
 #[serde(default)]
@@ -66,40 +65,30 @@ pub struct EngineCoreSamplingParams {
     pub top_p: f32,
     /// Maximum number of top tokens to consider. `0` means all tokens.
     pub top_k: u32,
-    /// Random seed used by the sampler when present.
     pub seed: Option<i64>,
     /// Maximum number of tokens to generate per output sequence.
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
     /// Minimum number of tokens to generate before EOS or stop-token handling.
     pub min_tokens: u32,
-    /// Maximum reasoning ("thinking") tokens before the reasoning section is
-    /// force-closed. `None` means unlimited (the user-facing `-1` sentinel is
-    /// normalized to `None` upstream). Enforced engine-side when a reasoning
-    /// parser is configured.
+    /// Reasoning ("thinking") token limit before the section is force-closed; enforced engine-side
+    /// when a reasoning parser is configured. `None` is unlimited (`-1` is normalized upstream).
     pub thinking_token_budget: Option<u64>,
-    /// Log probabilities per generated token. `None` disables; `-1` requests the
-    /// full vocabulary.
+    /// Log probabilities per generated token. `None` disables; `-1` requests the full vocabulary.
     pub logprobs: Option<i32>,
-    /// Log probabilities per prompt token. `None` disables; `-1` requests the
-    /// full vocabulary.
+    /// Log probabilities per prompt token. `None` disables; `-1` requests the full vocabulary.
     pub prompt_logprobs: Option<i32>,
     /// Minimum probability threshold for token sampling.
     pub min_p: f32,
-    /// Frequency penalty applied by the sampler.
     pub frequency_penalty: f32,
-    /// Presence penalty applied by the sampler.
     pub presence_penalty: f32,
-    /// Repetition penalty applied by the sampler.
     #[serde(default = "default_repetition_penalty")]
     pub repetition_penalty: f32,
     /// Repetitive N-gram detection params. `None` disables detection.
     pub repetition_detection: Option<RepetitionDetectionParams>,
-    /// Token IDs that stop generation.
     pub stop_token_ids: Vec<u32>,
-    /// Primary EOS token ID used by engine-core's dedicated EOS stop path.
-    /// Mirrors Python's internal `_eos_token_id`, derived from tokenizer/model
-    /// metadata by the frontend rather than supplied by end users.
+    /// Primary EOS token ID for engine-core's dedicated EOS stop path. Mirrors Python's
+    /// `_eos_token_id`, derived by the frontend from tokenizer/model metadata, not from end users.
     #[serde(rename = "_eos_token_id")]
     pub eos_token_id: Option<u32>,
     /// Complete stop-token set used by engine-core for `min_tokens` masking.
@@ -113,14 +102,13 @@ pub struct EngineCoreSamplingParams {
     /// Tokenized bad words to avoid during generation.
     #[serde(rename = "_bad_words_token_ids")]
     pub bad_words_token_ids: Option<Vec<Vec<u32>>>,
-    /// Structured outputs (guided decoding). `None` (serialized `nil`) on the
-    /// unconstrained text path.
+    /// Structured outputs (guided decoding). `None` (serialized `nil`) on the unconstrained path.
     pub structured_outputs: Option<StructuredOutputsParams>,
-    /// Specific token IDs for which log probabilities should be returned at each
-    /// position, in addition to the sampled/scored token.
+    /// Token IDs whose log probabilities are returned at each position, besides the sampled or
+    /// scored token.
     pub logprob_token_ids: Option<Vec<u32>>,
-    /// If `Some(true)`, skip reading from the prefix cache (newly computed blocks
-    /// may still populate it). `None` defers to engine-core defaults.
+    /// If `Some(true)`, skip reading the prefix cache (newly computed blocks may still populate
+    /// it). `None` defers to engine-core defaults.
     pub skip_reading_prefix_cache: Option<bool>,
     /// Additional request parameters for custom extensions (`vllm_xargs`).
     pub extra_args: Option<HashMap<String, serde_json::Value>>,
@@ -164,8 +152,8 @@ mod tests {
 
     use crate::{codec::decode_msgpack, protocol::vllm::request::EngineCoreRequest};
 
-    /// A real `sampling_params` is a sparse `omit_defaults` map; absent fields
-    /// must fall back to defaults.
+    /// A real `sampling_params` is a sparse `omit_defaults` map; absent fields fall back to
+    /// defaults.
     #[test]
     fn decodes_sampling_params_with_omitted_defaults() {
         let sampling_params = Value::Map(vec![

@@ -1,0 +1,7 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin } }
+bindings:
+  - match: { prompt_tokens: { min: 0 } }
+    profile: main
+  - plan: pd-pair
+    profile: { prefill: main, decode: main }

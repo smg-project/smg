@@ -5,12 +5,16 @@
 //! request untouched so its worker can process it.
 use prost::{
     bytes::{buf::UninitSlice, BufMut},
+    encoding::{encode_key, encode_varint, encoded_len_varint, key_len, WireType},
     Message,
 };
 use sha2::{Digest, Sha256};
 
 use super::{Batch, Kept};
-use crate::sglang_proto::{GenerateRequest, MediaIdentity, MultimodalInputs};
+use crate::{
+    codec::with_packed,
+    sglang_proto::{GenerateRequest, MediaIdentity, MultimodalInputs, TokenizedInput},
+};
 
 /// The worker label both sides advertise their processor contract under.
 pub const LABEL: &str = "sglang_media_identity";
@@ -76,7 +80,7 @@ pub fn request_digest(req: &GenerateRequest) -> Vec<u8> {
     }
     field(&mut hash, req.request_id.as_bytes());
     if let Some(tokens) = &req.tokenized {
-        field(&mut hash, &tokens.encode_to_vec());
+        tokenized_field(&mut hash, tokens);
     }
     if let Some(mm) = &req.mm_inputs {
         // Reference requests have no tensor map, so serialization is canonical.
@@ -86,6 +90,38 @@ pub fn request_digest(req: &GenerateRequest) -> Vec<u8> {
         field(&mut hash, &pd.encode_to_vec());
     }
     hash.finalize().to_vec()
+}
+
+/// Hash `tokens` as [`message_field`] hashes a message, the length of its
+/// encoding and then the encoding, with no buffer of the prompt's size: the
+/// text goes to the hash in place, the ids from the codec's packer and its
+/// per-thread scratch. The bytes are prost's: the text field, then the ids.
+fn tokenized_field(hash: &mut Sha256, tokens: &TokenizedInput) {
+    const TEXT_TAG: u32 = 1;
+    const IDS_TAG: u32 = 2;
+    let text = tokens.original_text.as_bytes();
+    with_packed(&tokens.input_ids, |packed| {
+        let field_len = |tag: u32, len: usize| match len {
+            0 => 0,
+            len => key_len(tag) + encoded_len_varint(len as u64) + len,
+        };
+        let len = field_len(TEXT_TAG, text.len()) + field_len(IDS_TAG, packed.len());
+        hash.update((len as u64).to_le_bytes());
+        for (tag, bytes) in [(TEXT_TAG, text), (IDS_TAG, packed)] {
+            if bytes.is_empty() {
+                continue;
+            }
+            let mut head = [0u8; 16];
+            let spare = {
+                let mut at = &mut head[..];
+                encode_key(tag, WireType::LengthDelimited, &mut at);
+                encode_varint(bytes.len() as u64, &mut at);
+                at.len()
+            };
+            hash.update(&head[..head.len() - spare]);
+            hash.update(bytes);
+        }
+    });
 }
 
 /// Hash the same length-prefixed protobuf bytes without allocating a media-sized buffer.
@@ -277,6 +313,44 @@ mod tests {
             DisaggregatedParams, PlaceholderRange, SamplingParams, TensorData, TokenizedInput,
         },
     };
+
+    /// The tokenized input hashes as its whole encoding did: past the
+    /// streaming threshold and under it, empty, with no text, with no ids and
+    /// with ids wider than three bytes.
+    #[test]
+    fn the_tokenized_input_hashes_as_its_whole_encoding() {
+        for tokens in [
+            TokenizedInput {
+                original_text: "word ".repeat(16 * 1024),
+                input_ids: (0..32 * 1024).collect(),
+            },
+            TokenizedInput {
+                original_text: "hi".into(),
+                input_ids: vec![1, 2, 3],
+            },
+            TokenizedInput::default(),
+            TokenizedInput {
+                original_text: String::new(),
+                input_ids: (0..100).collect(),
+            },
+            TokenizedInput {
+                original_text: "text alone".into(),
+                input_ids: Vec::new(),
+            },
+            TokenizedInput {
+                original_text: "wide".into(),
+                input_ids: vec![7, 1 << 21, u32::MAX, 300],
+            },
+        ] {
+            let bytes = tokens.encode_to_vec();
+            let mut expected = Sha256::new();
+            expected.update((bytes.len() as u64).to_le_bytes());
+            expected.update(&bytes);
+            let mut actual = Sha256::new();
+            tokenized_field(&mut actual, &tokens);
+            assert_eq!(actual.finalize(), expected.finalize());
+        }
+    }
 
     /// Check both encoding paths against the previous length-prefixed digest.
     #[test]

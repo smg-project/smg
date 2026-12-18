@@ -1,8 +1,6 @@
-//! What a host states of a gRPC plugin before it connects to it. A host
-//! builds these directly. A policy spec names a loaded plugin by its row's
-//! name ([`GrpcPluginSpec::name`]) and states nothing of the row: no
-//! address, no credential and no budget. The parts a row has whatever its
-//! kind are the shared ones of [`crate::plugins::shared`], re-exported here.
+//! The host loads the plugin. A policy spec's `plugins` block names it by [`GrpcPluginSpec::name`]
+//! and supplies no address, credentials or budget. Each stream starts with a hello carrying the
+//! name, config, exposure, counters, protocol range, stage bits and in-flight limit.
 
 use std::{fmt, path::PathBuf};
 
@@ -11,31 +9,24 @@ pub(crate) use crate::plugins::shared::config::{
     BreakerSpec, EventSet, Exposure, Failure, FrameBudget,
 };
 
-/// The client side of mutual TLS: the authority that signed the plugin's
-/// certificate, the identity the plugin verifies, and the name pinned on the
-/// plugin's certificate.
-///
-/// The record gains fields: code outside this crate makes one by
-/// [`Tls::of`], and a pattern of it ends with `..`.
+/// Client credentials and server verification for mutual TLS. Outside this crate,
+/// construct with [`Tls::of`] and end patterns with `..` so fields can be added.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Tls {
     /// The server name the plugin's certificate must carry.
     pub server_name: String,
-    /// The authority's certificate, PEM.
+    /// PEM certificate of the authority the plugin's certificate must chain to.
     pub ca_pem: Vec<u8>,
-    /// This host's certificate chain and private key, PEM.
+    /// This host's certificate chain, in PEM.
     pub cert_pem: Vec<u8>,
+    /// This host's private key, in PEM.
     pub key_pem: Vec<u8>,
 }
 
 impl Tls {
-    /// The TLS of a dial to a plugin whose certificate carries
-    /// `server_name` and chains to `ca_pem`, under this host's own
-    /// `cert_pem` and `key_pem`. It takes all four fields: each is a part
-    /// of the guard, and none has a neutral value. It checks nothing: the
-    /// connect reads the PEMs. Code outside this crate starts here: the
-    /// record gains fields, so no literal of it builds there.
+    /// None of the four inputs has a neutral value. This constructor checks nothing.
+    /// The host reads the PEMs when it connects.
     #[must_use]
     pub fn of(server_name: String, ca_pem: Vec<u8>, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> Self {
         Self {
@@ -47,8 +38,7 @@ impl Tls {
     }
 }
 
-/// The PEMs are withheld: the private key is one of them, and a host that
-/// prints its row writes none of it.
+/// Debug output omits all PEMs because one holds the host's private key.
 impl fmt::Debug for Tls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tls")
@@ -57,23 +47,27 @@ impl fmt::Debug for Tls {
     }
 }
 
-/// Where the plugin answers. The design names two transports and no plain
-/// TCP: a socket on the host, whose peer is checked by its credentials, or
-/// TCP under mutual TLS with the server name pinned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Transport {
-    /// A Unix socket. At connect the peer's uid must be this process's own,
-    /// or `peer_uid` when the plugin runs as another user by design.
+    /// At connect, the Unix peer's UID must match this process's effective UID by default.
+    /// Set `peer_uid` to require a different UID when the plugin runs as another user.
     Unix {
         path: PathBuf,
         peer_uid: Option<u32>,
     },
-    /// `host:port` under mutual TLS.
+    /// TCP to `host:port` requires mutual TLS with a pinned server name.
     Tls { address: String, tls: Tls },
 }
 
-/// One gRPC plugin as the host connects to it.
+/// The host must record the plugin's declared inputs in [`Self::needs`] and supply them.
+/// It cannot infer them from the server.
+///
+/// The I/O thread timestamps replies and ticks every millisecond only with frames in flight.
+/// A gap over 4 ms while a reply is due is a host stall. A miss counts as a plugin failure
+/// only if the thread was seen running without a stall, the grant exceeded 4 ms and the plugin
+/// hit its own limit. It hits that limit if it got its full frame or its prior charges in this
+/// decision plus the grant reached the initial budget. See [`super::Stats::unread`].
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct GrpcPluginSpec {
@@ -82,50 +76,34 @@ pub struct GrpcPluginSpec {
     pub transport: Transport,
     /// Passed in the hello, opaque to the host.
     pub config: Vec<u8>,
-    /// The plugin's own budget per decision, in microseconds; `0` takes the
-    /// default frame ([`FrameBudget::DEFAULT_MICROS`]). The host clamps it to
-    /// at most the decision's; the frame names it as the plugin's deadline. A
-    /// missed deadline of a budget no longer than the I/O thread's promise
-    /// (four milliseconds) is never counted as the plugin's failure: the
-    /// latency rule alone judges it. That rule sets the plugin's time in a
-    /// decision against the frames it was given there, at most the
-    /// decision's budget: state at least twice the plugin's usual time.
+    /// Frame budget in microseconds per decision. Zero uses [`FrameBudget::DEFAULT_MICROS`].
+    /// Allow at least twice the plugin's usual time for the latency rule (see [`BreakerSpec`]).
     pub budget_micros: u32,
-    /// The connect and the hello run under this: at the apply, and on the
-    /// I/O thread behind a cold thread's first decision, which takes its
-    /// fallbacks and never waits for them.
+    /// Microseconds per connect, stream open and hello ack. [`super::Plugin::warm`] waits one
+    /// such interval for all three. Decisions fall back at once if the stream isn't open.
     pub connect_micros: u32,
     pub view: Exposure,
-    /// What the host must feed for the plugin's stages to mean anything;
-    /// the plugin declares it, the host cannot read it off a server. A frame
-    /// carries the request's block hashes where these declare them, in the
-    /// token form or the text form: eight bytes a hash, the first
-    /// [`MAX_BLOCK_HASHES`](crate::document::spec::MAX_BLOCK_HASHES) of a
-    /// longer list. Where they declare neither it carries none, whatever
-    /// the other stages of the profile read.
+    /// Only this plugin's token or text hash declaration enables block hashes (eight bytes each).
+    /// Longer lists stop at the first [`MAX_BLOCK_HASHES`](crate::document::MAX_BLOCK_HASHES).
     pub needs: Needs,
-    /// The counters the plugin may add to, by id; a name per id.
+    /// One name per counter ID the plugin may increment.
     pub metrics: Vec<String>,
-    /// The kinds of lifecycle event the plugin's `Observe` stream carries,
-    /// none by default: a row that lists none is told nothing, and no such
-    /// stream is opened. A row that lists any has the plugin's scorer and
-    /// picker say they need the lifecycle's calls
-    /// ([`crate::stages::Lifecycle::needs_lifecycle`]). Bound as a filter alone
-    /// a plugin hears nothing, whatever this lists: the engine forwards the
-    /// lifecycle to scorers and pickers.
+    /// Events to forward. An empty set (the default) opens no `Observe` stream. Any entry makes
+    /// scorers and pickers request lifecycle calls. A plugin bound only as a filter gets none.
     pub observes: EventSet,
+    /// For host-built stages without a fallback, `open` (default) steps aside and `closed` sheds.
+    /// Scorers score flat either way. Specs supply their own [`crate::document::PluginFailure`].
     pub failure: Failure,
+    /// A host stall excludes the reply or miss from latency samples ([`super::Stats::stalls`]).
+    /// For flights of at most 4 ms, only another flight can reveal a stall.
     pub breaker: BreakerSpec,
-    /// The most candidates one frame carries. A larger pool is never
-    /// truncated: the plugin is not asked, the stages fall back and the
-    /// decision counts `too_many`.
+    /// When the pool exceeds this limit, fall back without a frame and count `too_many`.
+    /// Truncation would make the answer depend on candidate order.
     pub max_candidates: u32,
 }
 
 impl GrpcPluginSpec {
-    /// The default candidate bound: a frame is 1.5 KB on the wire at 64
-    /// candidates and 12.6 KB at 512, before the block hashes of a row that
-    /// declares them.
+    /// Example frame sizes before block hashes are 1.5 KB at 64 candidates and 12.6 KB at 512.
     pub const DEFAULT_MAX_CANDIDATES: u32 = 128;
 
     /// The default connect frame: the WebAssembly host's `init` frame.
@@ -149,9 +127,8 @@ impl GrpcPluginSpec {
         }
     }
 
-    /// The plugin's frame budget: the owner of the clamp to the decision's
-    /// remainder. A gRPC plugin burns no fuel; the calibration is one, so
-    /// the frame reads in microseconds.
+    /// [`FrameBudget`] caps the deadline at the decision's remainder. gRPC uses no fuel,
+    /// so a calibration of one keeps the frame in microseconds.
     pub fn frame(&self) -> FrameBudget {
         FrameBudget {
             micros: self.budget_micros,

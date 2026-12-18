@@ -141,8 +141,9 @@ async fn the_transports_lines_name_the_worker_masked() {
     let (url, headers) = build_request(worker.as_ref(), None);
     assert_eq!(url, format!("{CREDENTIALED_WORKER_URL}/v1/messages"));
 
+    let client = worker.http_client();
     let answer = send_request(
-        worker.http_client(),
+        &client,
         &url,
         &headers,
         &request(),

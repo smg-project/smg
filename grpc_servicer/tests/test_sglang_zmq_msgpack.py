@@ -174,20 +174,27 @@ def test_request_decodes_the_encode_dispatch_slots_as_the_frontend_sets_them():
 def test_the_rust_servicers_cache_partition_decodes_into_the_schedulers_two_fields():
     """The ``ADD`` payload the Rust servicer sends for a request with both
     values; the same constant is pinned in ``protocol/sglang/request.rs``
-    (``the_cache_partition_payload_the_plugins_test_decodes_is_pinned``), so a
-    change there is a change here."""
-    rust_pinned = bytes.fromhex(
-        "dc002eb9546f6b656e697a656447656e6572617465526571496e707574a673616c746564c0c093010203c0c0c0dc001a"
+    (``the_cache_partition_payload_the_plugins_test_decodes_is_pinned``, and
+    ``the_cache_partition_before_0_5_21_is_pinned_and_reads_back`` for a
+    release without ``token_indices_to_pool``), so a change there is a change
+    here."""
+    head = (
+        "b9546f6b656e697a656447656e6572617465526571496e707574a673616c746564c0c093010203c0c0c0dc001a"
         "cc80c0c0c0cb3ff0000000000000cb3ff0000000000000ffcb0000000000000000cb0000000000000000cb0000000000"
         "000000cb3ff00000000000000001c0c0c0c0c0c2c3c3c2c0c0c0c0c2ff00c0c2c2c2c2c200c2c0c0c0c0c0c0c0c0c0c0"
-        "c0c0c0c2c0a56b65792d61c2c2c2c0c0c0c0c0c0a673616c742d61"
+        "c0c0c0c2c0a56b65792d61c2c2c2"
     )
+    if "token_indices_to_pool" in TokenizedGenerateReqInput.__struct_fields__:
+        rust_pinned = bytes.fromhex("dc002e" + head + "c0c0c0c0c0c0a673616c742d61")
+    else:  # SGLang 0.5.19 and 0.5.20
+        rust_pinned = bytes.fromhex("dc002d" + head + "c0c0c0c0c0a673616c742d61")
     (req,) = wire.decode_request_frames([wire.REQ_TYPE_ADD, rust_pinned])
     assert (req.extra_key, req.cache_salt) == ("key-a", "salt-a")
     assert req.rid == "salted" and list(req.input_ids) == [1, 2, 3]
     assert (req.priority, req.no_logs, req.return_bytes) == (None, False, False)
     assert (req.need_wait_for_mm_inputs, req.num_items_assigned) == (None, None)
-    assert (req.encoder_urls, req.time_stats, req.kv_hints) == (None, None, None)
+    assert (req.encoder_urls, req.time_stats) == (None, None)
+    assert getattr(req, "kv_hints", None) is None
 
 
 def test_the_encode_dispatch_failure_notice_decodes_as_the_schedulers_own_request():
@@ -196,17 +203,22 @@ def test_the_encode_dispatch_failure_notice_decodes_as_the_schedulers_own_reques
     ``EncoderDispatchErrorReq``, passed through the ADD decode untouched for
     the scheduler's receiver to consume; its layout is declared for the
     handshake check like the requests'."""
+    if not hasattr(sglang_io, "EncoderDispatchErrorReq"):  # SGLang 0.5.19
+        # Not declared: the Rust servicer sends this release no media for
+        # the encoders, so no notice.
+        assert "EncoderDispatchErrorReq" not in wire.request_layouts()
+        return
     rust_pinned = bytes.fromhex(
         "95b7456e636f64657244697370617463684572726f72526571a56570642d31c0d925456e636f6465206661"
         "696c656420666f722072657175657374206570642d313a20626f6f6dcd01f6"
     )
     (notice,) = wire.decode_request_frames([wire.REQ_TYPE_ADD, rust_pinned])
-    assert isinstance(notice, sglang_io.EncoderDispatchErrorReq)
     assert (notice.rid, notice.error_msg, notice.error_code) == (
         "epd-1",
         "Encode failed for request epd-1: boom",
         502,
     )
+    assert isinstance(notice, sglang_io.EncoderDispatchErrorReq)
     assert wire.request_layouts()["EncoderDispatchErrorReq"] == [
         "rid",
         "http_worker_ipc",
@@ -266,14 +278,15 @@ def test_the_ready_response_declares_the_request_structs_field_order():
     assert layouts["TokenizedGenerateReqInput"].index("lora_id") == 21
     assert layouts["TokenizedGenerateReqInput"].index("require_reasoning") == 32
     assert layouts["TokenizedEmbeddingReqInput"].index("dimensions") == 11
-    # The multimodal payload's structs, every slot of which SMG writes.
+    # The multimodal payload's structs: the slots SMG writes (a release may
+    # append fields, as 0.5.23 appends `identity` and `pad_values`).
     assert layouts["MultimodalProcessorOutput"][:4] == [
         "mm_items",
         "input_ids",
         "padded_input_ids",
         "im_token_id",
     ]
-    assert layouts["MultimodalDataItem"] == [
+    assert layouts["MultimodalDataItem"][:9] == [
         "modality",
         "hash",
         "pad_value",
@@ -577,9 +590,13 @@ class _FakeSmg:
         self.output_address = f"ipc://{os.path.join(tmp, 'out.sock')}"
         self.output.bind(self.output_address)
 
-    def accept(self):
+    def accept(self, expected_engines):
         identity, hello = self.handshake.recv_multipart()
-        assert msgspec.msgpack.decode(hello)["status"] == "HELLO"
+        hello_message = msgspec.msgpack.decode(hello)
+        assert (hello_message["status"], hello_message["engine_count"]) == (
+            "HELLO",
+            expected_engines,
+        )
         init = wire.WireHandshakeInitMessage(
             addresses=wire.WireHandshakeAddresses(
                 inputs=[self.input_address], outputs=[self.output_address]
@@ -587,7 +604,12 @@ class _FakeSmg:
         )
         self.handshake.send_multipart([identity, wire.encode(init)])
         identity2, ready = self.handshake.recv_multipart()
-        assert identity2 == identity and msgspec.msgpack.decode(ready)["status"] == "READY"
+        ready_message = msgspec.msgpack.decode(ready)
+        assert identity2 == identity
+        assert (ready_message["status"], ready_message["engine_count"]) == (
+            "READY",
+            expected_engines,
+        )
         reg_identity, registration = self.input.recv_multipart()
         assert reg_identity == identity
         return identity, msgspec.msgpack.decode(registration)
@@ -610,7 +632,11 @@ def test_loopback_handshake_requests_outputs_and_rejections():
         smg = _FakeSmg(context, tmp)
         sender = wire.MsgpackSendSocket()
         ready = wire.WireEngineCoreReadyResponse(
-            max_model_len=4096, num_gpu_blocks=100, block_size=64, vllm_version="sglang-test"
+            max_model_len=4096,
+            num_gpu_blocks=100,
+            block_size=64,
+            vllm_version="sglang-test",
+            data_parallel_size=4,
         )
         result = {}
 
@@ -621,7 +647,7 @@ def test_loopback_handshake_requests_outputs_and_rejections():
 
         thread = threading.Thread(target=engine_side)
         thread.start()
-        identity, registration = smg.accept()
+        identity, registration = smg.accept(expected_engines=4)
         thread.join(timeout=10)
         assert identity == struct.pack("<H", 3)
         assert registration["max_model_len"] == 4096 and registration["block_size"] == 64

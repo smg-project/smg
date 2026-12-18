@@ -1,0 +1,73 @@
+shows: Under best over least-requests every request goes to the worker with the lowest count in flight, as that worker moves through all three.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  # Each serves its own context length: the label a binding pins `x-pin` requests by.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: c
+    args: [--context-length, "16384", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # 6,000 passes each: every pinned request stays in flight for the
+  # cell's whole length. The counts are 2, 1, 0.
+  - send:
+      as: held-on-a
+      count: 2
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: held-on-b
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # One pass each, sent one after the other.
+  - send:
+      as: first
+      count: 6
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # The counts are 2, 1, 3.
+  - send:
+      as: held-on-c
+      count: 3
+      open: true
+      headers: { x-pin: c }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: second
+      count: 6
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # The counts are 2, 3, 3.
+  - send:
+      as: more-on-b
+      count: 2
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: third
+      count: 6
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # No lowest count ties, so no draw decides.
+  - answers:
+      of: first
+      status: 200
+      worker: { c: 6 }
+  - answers:
+      of: second
+      status: 200
+      worker: { b: 6 }
+  - answers:
+      of: third
+      status: 200
+      worker: { a: 6 }
+  - received: { a: 8, b: 9, c: 9 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: least }
+      is: 26

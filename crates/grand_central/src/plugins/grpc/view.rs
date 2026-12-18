@@ -1,9 +1,5 @@
-//! The view and the lifecycle as the protocol carries them, and the answer
-//! as the host reads it back. The exposure decides what of the identities
-//! and headers crosses, as it does for the WebAssembly worlds, and the
-//! plugin's declared needs whether the request's block hashes do. A frame is
-//! a fresh message (the stream takes it whole); the messages rendered from
-//! the engine's types as the WIT is are a later step.
+//! Each gRPC frame owns its message because the stream takes it whole. Identity and header
+//! exposure follows the WebAssembly rules. [`shown_hashes`] applies the plugin's declared needs.
 
 use crate::{
     document::spec::Needs,
@@ -25,7 +21,6 @@ use crate::{
     },
 };
 
-/// The stage bits of the protocol, as `Stage` numbers them.
 pub(crate) const FILTER: u32 = proto::Stage::Filter as u32;
 pub(crate) const SCORE: u32 = proto::Stage::Score as u32;
 pub(crate) const PICK: u32 = proto::Stage::Pick as u32;
@@ -123,10 +118,6 @@ pub(crate) fn load(row: &LoadRow) -> proto::LoadRow {
     }
 }
 
-/// One candidate as the frame carries it: the row, and the affinity facts the
-/// host holds for it beside the row (`held`), which the record carries as
-/// five of its own fields. Its requests in flight are what the request's
-/// facts read for it (`in_flight`).
 fn candidate(c: &Candidate, held: AffinityFacts, in_flight: u32) -> proto::Candidate {
     proto::Candidate {
         id: c.id.0,
@@ -159,15 +150,11 @@ fn candidate(c: &Candidate, held: AffinityFacts, in_flight: u32) -> proto::Candi
     }
 }
 
-/// An identity under the plugin's exposure: withheld (no message), its
-/// fingerprint, or the plain form when the host holds it (its fingerprint
-/// otherwise).
 fn identity(id: &Identity<'_>, reveal: Reveal) -> Option<proto::Identity> {
     exposed(id, reveal, || id.hash)
 }
 
-/// [`identity`] with the hash form's value made on demand: the exposure is
-/// asked first, and `hash` runs only where that form crosses.
+/// Call `hash` only for the hash form. Plain exposure falls back to it if only a hash exists.
 fn exposed(
     id: &Identity<'_>,
     reveal: Reveal,
@@ -184,15 +171,11 @@ fn exposed(
     Some(proto::Identity { form: Some(form) })
 }
 
-/// The request's session key as a plugin sees it under its exposure: the
-/// session's value in the hash form, which is what a lease carries, so a
-/// plugin matches the two; the key itself in the plain form. A value the
-/// plugin is not shown is never made.
+/// Use the lease's session value for the hash so the plugin can match lease and request.
 fn session_identity(facts: &RequestFacts<'_>, reveal: Reveal) -> Option<proto::Identity> {
     exposed(&facts.session_key, reveal, || facts.session().get())
 }
 
-/// The exposure as the hello states it.
 pub(crate) fn exposure(e: &Exposure) -> proto::Exposure {
     fn mode(r: Reveal) -> i32 {
         (match r {
@@ -211,9 +194,6 @@ pub(crate) fn exposure(e: &Exposure) -> proto::Exposure {
     }
 }
 
-/// The request under the plugin's exposure and its declared needs. The
-/// budget is written when the frame is sent: what the decision has left at
-/// that instant.
 fn request(facts: &RequestFacts<'_>, exposure: &Exposure, needs: Needs) -> proto::RequestFacts {
     proto::RequestFacts {
         model: facts.model.to_owned(),
@@ -248,12 +228,11 @@ fn request(facts: &RequestFacts<'_>, exposure: &Exposure, needs: Needs) -> proto
         seed: facts.seed,
         prompt_text: Vec::new(),
         block_size: facts.block_size,
-        // The client's key is the host's and the controller's: no exposure
-        // shows it.
+        // The client key, session key source and ring positions belong to the host and
+        // controller. No exposure reveals them, and the host lends plugins no ring.
         client_key: 0,
-        // Who handed the session key is the host's and the controller's
-        // too: no exposure shows it.
         session_key_from_rid: false,
+        ring_positions: Vec::new(),
     }
 }
 
@@ -276,9 +255,7 @@ fn pool(p: &PoolFacts<'_>) -> proto::PoolFacts {
     }
 }
 
-/// One decision's frame: the view under the plugin's exposure and its
-/// declared needs. The stages asked, the two budgets and a pick-only ask's
-/// combined scores are written when the frame is sent ([`stamp`]).
+/// At send time, add combined scores for pick-only requests and [`stamp`] the stages and budgets.
 pub(crate) fn decide(
     decision_id: u64,
     facts: &RequestFacts<'_>,
@@ -287,8 +264,7 @@ pub(crate) fn decide(
     exposure: &Exposure,
     needs: Needs,
 ) -> proto::PluginDecide {
-    // A candidate's affinity facts ride the request's column, by its
-    // index: the same index reads the row and its entry.
+    // The candidate and its affinity facts must use the same row index.
     let rows: Vec<proto::Candidate> = (0u32..)
         .zip(candidates)
         .map(|(index, c)| candidate(c, facts.affinity_at(index), facts.in_flight(c)))
@@ -304,9 +280,8 @@ pub(crate) fn decide(
     }
 }
 
-/// Writes what a frame carries at its send: the stages asked, the plugin's
-/// own deadline for it (`frame_micros`) and what the whole decision has left
-/// (`remaining_micros`, never less than the frame's).
+/// The frame carries the plugin's deadline in microseconds. The request carries the
+/// decision's remaining budget at send time, never less than the frame's grant.
 pub(crate) fn stamp(
     frame: &mut proto::PluginDecide,
     stages: u32,
@@ -323,12 +298,9 @@ pub(crate) fn stamp(
 // --- the lifecycle ---------------------------------------------------------
 
 fn lease(l: &Lease, exposure: &Exposure) -> proto::Lease {
-    // The id says who minted it, as the contract lays an id out
-    // (`LeaseOrigin`): a gateway's own id carries its bit and no term, and
-    // a controller's holds the term that minted it. A lease's origin is
-    // read here as its id's minter. The contract parts the two for one
-    // lease, a gateway's fallback that a controller re-minted (its origin
-    // stays LOCAL), and no controller re-mints one yet.
+    // Gateway-minted lease IDs set OWN and carry no term. Controller IDs encode the minting term.
+    // The minter gives the origin only because controllers don't re-mint gateway
+    // fallbacks. A re-minted fallback would still have LOCAL origin.
     let (origin, term) = if l.id.0 & LeaseId::OWN == 0 {
         (
             proto::LeaseOrigin::Controller,
@@ -389,6 +361,17 @@ fn decision(d: &Decision, l: &Lease, exposure: &Exposure) -> proto::Decision {
                 emptied_by: shed.emptied_by.to_owned(),
                 retry_after_secs: u32::from(shed.retry_after_secs),
                 wait_allowed: shed.wait_allowed,
+                amount: (match shed.amount {
+                    None => proto::LimitAmount::Unspecified,
+                    Some(decision::LimitAmount::Requests) => proto::LimitAmount::Requests,
+                    Some(decision::LimitAmount::Tokens) => proto::LimitAmount::Tokens,
+                    Some(decision::LimitAmount::OutputTokens) => proto::LimitAmount::OutputTokens,
+                    Some(decision::LimitAmount::UncachedTokens) => {
+                        proto::LimitAmount::UncachedTokens
+                    }
+                    Some(decision::LimitAmount::CachedTokens) => proto::LimitAmount::CachedTokens,
+                    Some(decision::LimitAmount::InputTokens) => proto::LimitAmount::InputTokens,
+                }) as i32,
             }),
             &shed.trace,
         ),
@@ -404,6 +387,8 @@ fn decision(d: &Decision, l: &Lease, exposure: &Exposure) -> proto::Decision {
         leases: vec![lease(l, exposure)],
         outcome: Some(outcome),
         trace: Some(t.wire()),
+        // A controller's answer states it: the lifecycle shows none.
+        would_refuse: proto::LimitAmount::Unspecified as i32,
     }
 }
 
@@ -431,8 +416,13 @@ pub(crate) fn dispatched(
     })
 }
 
+/// Both plugin kinds use the same completion record, omitting the cached count.
+/// Adding a field to a module's record requires a new minor contract version.
 pub(crate) fn completed(l: &Lease, o: &Outcome) -> proto::lifecycle_event::Event {
-    proto::lifecycle_event::Event::Completed(wire::completed(l.id, o))
+    proto::lifecycle_event::Event::Completed(proto::Completed {
+        tokens_cached: 0,
+        ..wire::completed(l.id, o)
+    })
 }
 
 pub(crate) fn released(l: &Lease, r: ReleaseReason) -> proto::lifecycle_event::Event {
@@ -443,8 +433,6 @@ pub(crate) fn released(l: &Lease, r: ReleaseReason) -> proto::lifecycle_event::E
     })
 }
 
-/// A membership word as the plugin contract carries it. A stream whose
-/// protocol version has no kind for a word is not sent it ([`since`]).
 pub(crate) fn membership(m: &Membership<'_>) -> proto::lifecycle_event::Event {
     use proto::membership_change::Kind;
     let mut models = Vec::new();
@@ -471,8 +459,7 @@ pub(crate) fn membership(m: &Membership<'_>) -> proto::lifecycle_event::Event {
     })
 }
 
-/// What [`since`] says of the word [`membership`] makes of `change`, read
-/// before that word is made.
+/// Check before building the event. Must match [`since`] for the result of [`membership`].
 #[inline]
 pub(crate) fn since_of(change: &Membership<'_>) -> u32 {
     match change {
@@ -486,8 +473,7 @@ pub(crate) fn since_of(change: &Membership<'_>) -> u32 {
     }
 }
 
-/// The first protocol version whose streams carry `event`. A stream on an
-/// older one is not sent it, and hears what it heard before the word came.
+/// First version that can carry this event. Older streams neither send nor number it.
 #[inline]
 pub(crate) fn since(event: &proto::lifecycle_event::Event) -> u32 {
     use proto::{lifecycle_event::Event, membership_change::Kind};
@@ -497,8 +483,7 @@ pub(crate) fn since(event: &proto::lifecycle_event::Event) -> u32 {
     }
 }
 
-/// A signal; a veto's instant on the host's clock becomes the microseconds
-/// it has left at `now_micros` on that clock (`0` when none).
+/// A veto carries the microseconds left at `now_micros` on the host clock, zero if expired.
 pub(crate) fn signal(s: &Signal<'_>, now_micros: u64) -> proto::lifecycle_event::Event {
     use proto::signal::Kind;
     let (worker_id, dp_rank, kind) = match s {
@@ -529,20 +514,13 @@ pub(crate) fn signal(s: &Signal<'_>, now_micros: u64) -> proto::lifecycle_event:
 
 // --- the answer ------------------------------------------------------------
 
-/// Why an answer broke the contract; the log line names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Invalid {
-    /// A declined stage that carries an answer.
     DeclinedAndAnswered,
-    /// A survivor position out of range or named twice.
     Survivor,
-    /// Not one finite score per candidate.
     Scores,
-    /// A tie band outside its range or without scores.
     Band,
-    /// A pick outside the surviving set.
     Pick,
-    /// More counter increments than the plugin declared counters.
     Counters,
 }
 
@@ -559,23 +537,19 @@ impl std::fmt::Display for Invalid {
     }
 }
 
-/// One frame's answer as the stages read it, validated once at the read.
+/// Stages share the result of one [`read`].
 #[derive(Debug, Default)]
 pub(crate) struct Answer {
-    /// The stages the plugin declined, as bits; an asked stage left
-    /// unanswered is declined too.
+    /// Requested stages explicitly declined or left unanswered, as bits.
     pub(crate) declined: u32,
-    /// A budget decline: the plugin's Busy.
+    /// A valid budget decline counts as Busy without a plugin failure.
     pub(crate) busy: bool,
     /// The survivors as bits over the candidates, when the filter answered.
     pub(crate) mask: Vec<u64>,
     pub(crate) mask_set: bool,
-    /// One score per candidate, clamped by the host, when the scorer
-    /// answered.
+    /// One clamped score per candidate if the scorer answered.
     pub(crate) scores: Vec<f32>,
-    /// The band the scorer gave with its scores.
     pub(crate) band: Option<f32>,
-    /// The pick, when the picker answered.
     pub(crate) pick: Option<u32>,
     /// The counter increments by declared id.
     pub(crate) counters: Vec<proto::CounterDelta>,
@@ -586,17 +560,15 @@ pub(crate) fn bit(mask: &[u64], position: u32) -> bool {
         .is_some_and(|word| word & (1 << (position % 64)) != 0)
 }
 
-/// Reads a frame's answer under the protocol's validity rules. A present
-/// `survivors` field with no positions sheds. A pick after a PICK decline
-/// is unset, and an asked stage left unanswered is declined. A declined
-/// stage that carries an answer is invalid. The scorer's band must be
-/// finite, from 0 to 1, and beside scores. The pick is judged here against the
-/// plugin's own survivors when its filter answered in the frame, and against
-/// the candidate count otherwise; the picker judges it against the rows the
-/// profile's filters left. The counter list is judged first: an answer
-/// holds no more increments than the plugin declared counters (`declared`),
-/// so what the deciding thread walks after its wait is the row's size and
-/// never the plugin's.
+/// An invalid answer counts against the breaker and triggers fallback for the whole frame.
+/// Check counters first so the deciding thread handles at most `declared` increments after waiting.
+/// A requested stage cannot both decline and answer. For a requested filter without an explicit
+/// decline, a missing survivor list means decline and an empty list means shed.
+/// A requested scorer's tie band requires scores and must be finite and in `0..=1`.
+/// Check a requested pick against the plugin's survivors if its filter answered in this frame,
+/// or the candidate count otherwise. The picker also checks the profile's survivors. The caller
+/// must reject a pick-only reply that picks a row shown as dropped. If the profile's filters
+/// later remove a valid whole-view pick, the picker falls back without fault.
 pub(crate) fn read(
     d: proto::PluginDecision,
     asked: u32,
@@ -614,10 +586,7 @@ pub(crate) fn read(
         answer.declined = decline.stage & asked;
         answer.busy = decline.reason == proto::decline::Reason::Budget as i32;
     }
-    // The stages the decline names; a stage asked and left unanswered joins
-    // them below.
     let named = answer.declined;
-    // The filter.
     if named & FILTER != 0 {
         if d.survivors.is_some() {
             return Err(Invalid::DeclinedAndAnswered);
@@ -637,7 +606,6 @@ pub(crate) fn read(
             None => answer.declined |= FILTER,
         }
     }
-    // The scorer.
     if named & SCORE != 0 {
         if !d.scores.is_empty() || d.tie_band.is_some() {
             return Err(Invalid::DeclinedAndAnswered);
@@ -664,7 +632,6 @@ pub(crate) fn read(
             }
         }
     }
-    // The picker.
     if named & PICK != 0 {
         if d.pick.is_some() {
             return Err(Invalid::DeclinedAndAnswered);

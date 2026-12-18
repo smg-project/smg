@@ -1,0 +1,22 @@
+# The model llama-chat is placed by the four scorers of the cache_aware
+# preset; every other model by load alone.
+apiVersion: smg.policy/v1
+profiles:
+  cache:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load
+    pick:
+      best: { sample: 16 }
+  load:
+    filter: [healthy, not-overloaded]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: llama-chat }
+    profile: cache
+  - match: { model: "*" }
+    profile: load

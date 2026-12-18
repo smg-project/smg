@@ -61,9 +61,11 @@ fn the_exposure_withholds_what_the_row_does_not_reveal() {
     );
     assert_eq!(
         sent.headers,
-        [proto::Header {
-            name: 2,
-            value: "exposed".to_owned(),
+        [{
+            let mut header = proto::Header::default();
+            header.name = 2;
+            header.value = "exposed".to_owned();
+            header
         }],
         "the allow-listed header alone"
     );
@@ -134,9 +136,11 @@ fn a_picker_kept_across_a_new_header_list_is_shown_its_rows_place() {
         sent.headers.clone()
     };
     let first = |value: &str| {
-        [proto::Header {
-            name: 0,
-            value: value.to_owned(),
+        [{
+            let mut header = proto::Header::default();
+            header.name = 0;
+            header.value = value.to_owned();
+            header
         }]
     };
     let host = InProcess::new(listing(1, &["x-a"]));

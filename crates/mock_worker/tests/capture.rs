@@ -18,11 +18,11 @@ use mock_worker::{
 };
 use serde_json::{json, Value};
 use smg_grpc_client::tokenspeed_proto as ts;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use ts::generate_response::Response as GenResp;
 
 mod common;
-use common::{free_port, generate, start};
+use common::{generate, start};
 
 /// A canned worker that captures to `capture` when it is set.
 fn config(capture: Option<PathBuf>) -> Config {
@@ -415,7 +415,17 @@ async fn unopenable_capture_file_fails_at_startup() {
     let dir = tempfile::tempdir().expect("temp dir");
     // The parent directory does not exist, so the file cannot be created.
     let path = dir.path().join("missing").join("generate.jsonl");
-    let port = free_port().expect("a free port");
+    // The port is held to the end of the case by a socket bound and never
+    // listening: no other test of the process draws it, so the last probe
+    // reads no socket of another case. No worker starts here to bind it.
+    let held = TcpSocket::new_v4().expect("a TCP socket");
+    held.bind("127.0.0.1:0".parse().expect("a loopback address"))
+        .expect("a free port");
+    let port = held.local_addr().expect("the bound address").port();
+    assert!(
+        TcpListener::bind(("127.0.0.1", port)).await.is_err(),
+        "no other socket can take the port while the case runs"
+    );
     let port_arg = port.to_string();
 
     let mut mock_worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_mock-worker"));
@@ -439,6 +449,7 @@ async fn unopenable_capture_file_fails_at_startup() {
         std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
         "nothing is left listening on port {port}"
     );
+    drop(held);
 }
 
 /// The same request gives the same bytes. Decoding puts `logit_bias` in a

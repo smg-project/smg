@@ -10,8 +10,8 @@ use validator::{Validate, ValidationError};
 
 use super::{
     common::{
-        default_true, deserialize_null_as_false, empty_tool_name, invalid, Function,
-        GenerationRequest,
+        default_true, deserialize_null_as_false, empty_tool_name, invalid,
+        validate_stop_sequence_len, Function, GenerationRequest,
     },
     sampling_params::validate_top_p_value,
     validated::Normalizable,
@@ -1324,7 +1324,8 @@ fn validate_stop_sequences(seqs: &[String]) -> Result<(), ValidationError> {
             "Stop sequences cannot contain empty strings".to_string(),
         ));
     }
-    Ok(())
+    seqs.iter()
+        .try_for_each(|s| validate_stop_sequence_len("stop_sequences", s))
 }
 
 #[cfg(test)]
@@ -1687,6 +1688,14 @@ mod tests {
                 "Stop sequences cannot contain empty strings".to_string()
             )
         );
+    }
+
+    #[test]
+    fn a_stop_sequence_longer_than_the_bound_is_refused() {
+        assert!(validate_stop_sequences(&["s".repeat(1024)]).is_ok());
+        let (code, message) = refusal(validate_stop_sequences(&["s".repeat(1025)]));
+        assert_eq!(code, "stop_sequence_too_long");
+        assert!(message.contains("at most 1024 bytes"), "{message}");
     }
 
     /// The routing text joins every text piece with one space, empty pieces

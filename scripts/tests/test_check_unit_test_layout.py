@@ -1,9 +1,15 @@
-"""The layout rule of a package that keeps its unit tests under tests/unit.
+"""The layout rule of a package's tests: each file under tests is built by a
+target, and a package that keeps its unit tests under tests/unit holds them there.
 
 Each case builds a small package in a scratch folder and asks the check for its
 faults. The last cases hold the repository's own tree and the hook's entry.
 """
 
+import ast
+import json
+import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +24,8 @@ import check_unit_test_layout as layout  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 POINTER = '#[cfg(test)]\n#[path = "{path}"]\nmod {name};\n'
 UNNAMED = "no pointer under src and no module of a named file names it: its cases run nowhere"
+CARGO = shutil.which("cargo")
+needs_cargo = pytest.mark.skipif(CARGO is None, reason="cargo is not installed")
 
 
 def pointer(path, name="tests"):
@@ -42,8 +50,10 @@ VIEW = {
 }
 
 
-def test_a_pointer_at_the_rules_place_passes(tmp_path):
-    assert faults(tmp_path, VIEW) == []
+@pytest.mark.parametrize("prefix", ["", "r#"])
+def test_a_pointer_at_the_rules_place_passes(tmp_path, prefix):
+    files = {**VIEW, "src/view.rs": VIEW["src/view.rs"].replace("#[cfg(", f"#[{prefix}cfg(")}
+    assert faults(tmp_path, files) == []
 
 
 def test_a_folder_named_like_a_source_file_is_no_source_file(tmp_path):
@@ -60,11 +70,13 @@ def test_a_package_without_the_unit_folder_is_not_bound(tmp_path):
     assert faults(tmp_path, files) == []
 
 
-def test_a_case_and_a_test_modules_body_under_src_are_faults(tmp_path):
+@pytest.mark.parametrize("prefix", ["", "r#"])
+def test_a_case_and_a_test_modules_body_under_src_are_faults(tmp_path, prefix):
     files = dict(VIEW)
     files["src/lib.rs"] = (
-        "mod view;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn inside() {}\n}\n"
-        '#[tokio::test(flavor = "multi_thread")]\nasync fn loose() {}\n#[test]\nfn second() {}\n'
+        f"mod view;\n#[{prefix}cfg(test)]\nmod tests {{\n    #[test]\n    fn inside() {{}}\n}}\n"
+        f'#[{prefix}tokio::{prefix}test(flavor = "multi_thread")]\nasync fn loose() {{}}\n'
+        f"#[{prefix}test]\nfn second() {{}}\n"
     )
     assert faults(tmp_path, files) == [
         "src/lib.rs:2: a test module's body under src: it stands in a file under tests/unit",
@@ -172,10 +184,11 @@ def test_an_attribute_is_read_to_its_closing_bracket(tmp_path):
         'feature = "test"',
     ],
 )
-def test_a_gate_that_holds_without_test_is_product_codes(tmp_path, gate):
+@pytest.mark.parametrize("prefix", ["", "r#"])
+def test_a_gate_that_holds_without_test_is_product_codes(tmp_path, gate, prefix):
     files = dict(VIEW)
     files["src/lib.rs"] = (
-        f"mod view;\n#[cfg({gate})]\nmod support {{\n    pub fn helper() {{}}\n}}\n"
+        f"mod view;\n#[{prefix}cfg({gate})]\nmod support {{\n    pub fn helper() {{}}\n}}\n"
     )
     assert faults(tmp_path, files) == []
 
@@ -299,14 +312,65 @@ def test_a_test_file_that_nothing_names_is_a_fault(tmp_path):
     assert faults(tmp_path / "gate", ungated) == [lost]
 
 
+COMPILES_NOTHING = (
+    "no target that `cargo test` builds with cfg(test) loads this source file, "
+    "so its pointer compiles nothing"
+)
+
+
 def test_a_source_file_that_no_module_names_compiles_no_pointer(tmp_path):
     files = dict(VIEW)
     files["src/lib.rs"] = "// `mod view;` was taken out\n"
     found = faults(tmp_path, files)
-    assert found[0].startswith(
-        "src/view.rs:5: no `mod` line of the package names this source file"
-    ), found
+    assert found[0].startswith(f"src/view.rs:5: {COMPILES_NOTHING}"), found
     assert found[1].startswith("tests/unit/view/tests.rs: no pointer under src"), found
+
+
+# The manifest's words for the one target that loads a pointer's source file,
+# and whether `cargo test` builds that target with cfg(test).
+POINTER_TARGETS = [
+    pytest.param('\n[[test]]\nname = "suite"\npath = "src/suite.rs"\n', True, id="a test program"),
+    pytest.param('\n[[bench]]\nname = "suite"\npath = "src/suite.rs"\n', False, id="a bench"),
+    pytest.param(
+        '\n[[bench]]\nname = "suite"\npath = "src/suite.rs"\ntest = true\n',
+        True,
+        id="a bench whose test key is on",
+    ),
+    pytest.param('\n[[example]]\nname = "suite"\npath = "src/suite.rs"\n', False, id="an example"),
+    pytest.param(
+        '\n[[example]]\nname = "suite"\npath = "src/suite.rs"\ntest = true\n',
+        True,
+        id="an example whose test key is on",
+    ),
+    pytest.param(
+        '\n[[bin]]\nname = "suite"\npath = "src/suite.rs"\ntest = false\n',
+        False,
+        id="a binary whose test key is off",
+    ),
+    pytest.param(
+        '\n[lib]\npath = "src/suite.rs"\ntest = false\n',
+        False,
+        id="a library whose test key is off",
+    ),
+    pytest.param('build = "src/suite.rs"\n', False, id="the build script"),
+]
+
+
+@pytest.mark.parametrize(("target", "compiled"), POINTER_TARGETS)
+def test_a_pointer_compiles_where_cargo_test_builds_its_source_file_with_cfg_test(
+    tmp_path, target, compiled
+):
+    files = {
+        "Cargo.toml": f'[package]\nname = "pkg"\n{target}',
+        "src/lib.rs": "",
+        "src/suite.rs": pointer("../tests/unit/suite/tests.rs"),
+        "tests/unit/suite/tests.rs": "",
+    }
+    lost = [
+        f"src/suite.rs:1: {COMPILES_NOTHING}: the cases of tests/unit/suite/tests.rs run nowhere",
+        f"tests/unit/suite/tests.rs: {UNNAMED}",
+    ]
+    assert faults(tmp_path, files) == ([] if compiled else lost)
 
 
 def test_the_walk_follows_a_child_to_the_place_where_the_compiler_looks(tmp_path):
@@ -364,11 +428,12 @@ def test_a_comment_and_a_string_are_not_read_as_code(tmp_path):
     assert faults(tmp_path, files) == [f"tests/unit/view/ghost.rs: {UNNAMED}"]
 
 
-def test_a_case_in_the_rules_of_a_macro_is_no_case_under_src(tmp_path):
+def test_a_case_that_a_macro_quotes_is_no_case_under_src(tmp_path):
     files = dict(VIEW)
     files["src/lib.rs"] = (
         "mod view;\n#[macro_export]\nmacro_rules! cases {\n    ($name:ident) => {\n"
         "        #[test]\n        fn $name() {}\n    };\n}\n"
+        "pub const TEXT: &str = stringify!(\n    #[test]\n    fn quoted() {}\n);\n"
     )
     assert faults(tmp_path, files) == []
 
@@ -388,11 +453,757 @@ def test_a_pointer_outside_the_unit_folder_needs_a_test_program_that_loads_its_f
     assert faults(tmp_path / "shared", files) == []
 
 
+def test_an_include_names_no_file_under_the_unit_folder(tmp_path):
+    files = dict(VIEW)
+    files["tests/unit/view/tests.rs"] = 'include!("other.rs");\n'
+    files["tests/unit/view/other.rs"] = "#[test]\nfn holds() {}\n"
+    assert faults(tmp_path, files) == [f"tests/unit/view/other.rs: {UNNAMED}"]
+
+
 def test_a_main_file_under_the_unit_folder_is_a_test_program_of_its_own(tmp_path):
     files = dict(VIEW)
     files["tests/unit/main.rs"] = ""
     found = faults(tmp_path, files)
     assert found == ["tests/unit/main.rs: cargo reads this file as a test program of its own"]
+
+
+UNBUILT = "no target of the package loads it, so cargo builds it into nothing"
+
+
+def test_a_file_under_tests_that_no_target_loads_is_a_fault(tmp_path):
+    files = {
+        "Cargo.toml": '[package]\nname = "pkg"\nedition = "2021"\n\n[[test]]\nname = "nested"\n'
+        'path = "tests/nested/program.rs"\n',
+        "tests/parity.rs": "mod common;\n",
+        "tests/common/mod.rs": "",
+        "tests/document/main.rs": "mod kept;\n",
+        "tests/document/kept.rs": "",
+        "tests/document/dropped.rs": "",
+        "tests/nested/program.rs": "",
+        "benches/speed.rs": '#[path = "../tests/shared/slices.rs"]\nmod slices;\n',
+        "tests/shared/slices.rs": "",
+        "examples/demo/main.rs": '#[path = "../../tests/shared/demo.rs"]\nmod demo;\n',
+        "tests/shared/demo.rs": "",
+        "tests/unit/lost.rs": "",
+    }
+    # Without `src`, the unit rule binds nothing: a file under tests/unit is any test file.
+    assert faults(tmp_path, files) == [
+        f"tests/document/dropped.rs: {UNBUILT}",
+        f"tests/unit/lost.rs: {UNBUILT}",
+    ]
+
+
+def test_a_path_attribute_on_an_inline_module_names_its_childrens_folder(tmp_path):
+    files = {
+        "tests/plugin/main.rs": "mod cases;\n",
+        "tests/plugin/cases.rs": '#[path = "../support"]\nmod support {\n    pub mod said;\n'
+        "    mod inner {\n        mod deep;\n    }\n}\n",
+        "tests/support/said.rs": "",
+        "tests/support/inner/deep.rs": "",
+        "tests/plugin/cases/support/said.rs": "",
+    }
+    assert faults(tmp_path, files) == [f"tests/plugin/cases/support/said.rs: {UNBUILT}"]
+
+
+def test_a_path_attribute_on_a_nested_inline_module_counts_from_its_parents_folder(tmp_path):
+    files = {
+        "tests/plugin/main.rs": 'mod outer {\n    #[path = "../../shared"]\n    mod inner {\n'
+        "        mod said;\n    }\n}\n",
+        "tests/shared/said.rs": "",
+        "tests/plugin/shared/said.rs": "",
+    }
+    assert faults(tmp_path, files) == [f"tests/plugin/shared/said.rs: {UNBUILT}"]
+
+
+# Each way a root reaches a file, or does not: the files, and those that no target loads.
+LOADS = [
+    pytest.param(
+        {
+            "tests/plain/main.rs": "#[cfg(any())]\nmod off;\n#[cfg(false)]\nmod outer {\n"
+            '    mod inner;\n}\n#[cfg(any())]\nstd::include!("cases.rs");\nmod gated;\n',
+            "tests/plain/off.rs": "",
+            "tests/plain/outer/inner.rs": "",
+            "tests/plain/cases.rs": "",
+            "tests/plain/gated.rs": "#![cfg(any())]\nmod deep;\n",
+            "tests/plain/gated/deep.rs": "",
+        },
+        [],
+        id="a line loads its file whatever cfg it stands under",
+    ),
+    pytest.param(
+        {
+            "tests/all.rs": "mod api;\n",
+            "tests/api.rs": "mod common;\n",
+            "tests/common.rs": "",
+            "tests/api/common.rs": "",
+        },
+        [],
+        id="a file that is a root and a module",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": 'include!("cases.rs");\n// include!("ghost.rs");\n'
+            'my_include!("other.rs");\n',
+            "tests/suite/cases.rs": "mod deep;\n",
+            "tests/suite/deep.rs": "",
+            "tests/suite/ghost.rs": "",
+            "tests/suite/other.rs": "",
+        },
+        ["tests/suite/ghost.rs", "tests/suite/other.rs"],
+        id="include",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": "mod a;\n",
+            "tests/suite/a.rs": 'include!("sub/cases.rs");\n',
+            "tests/suite/sub/cases.rs": "mod deep;\n",
+            "tests/suite/sub/deep.rs": "",
+            "tests/suite/a/deep.rs": "",
+            "tests/suite/a/sub/deep.rs": "",
+        },
+        ["tests/suite/a/deep.rs", "tests/suite/a/sub/deep.rs"],
+        id="an include into another folder from a module file",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": "mod a;\n",
+            "tests/suite/a.rs": 'include!("cases.rs");\n',
+            "tests/suite/cases.rs": "mod deep;\n",
+            "tests/suite/deep.rs": "",
+            "tests/suite/a/deep.rs": "",
+        },
+        ["tests/suite/a/deep.rs"],
+        id="an include beside a module file",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": 'mod m {\n    include!("sub/x.rs");\n}\n',
+            "tests/suite/sub/x.rs": "mod deep;\n",
+            "tests/suite/sub/deep.rs": "",
+            "tests/suite/m/deep.rs": "",
+        },
+        ["tests/suite/m/deep.rs"],
+        id="an include inside an inline module",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": 'mod m {\n    include!(r"x.rs");\n}\ninclude!(r#"y.rs"#);\n'
+            'include!("z\\u{2e}rs");\n#[path = r"w.rs"]\nmod w;\n',
+            "tests/suite/x.rs": "",
+            "tests/suite/y.rs": "",
+            "tests/suite/z.rs": "",
+            "tests/suite/w.rs": "",
+        },
+        [],
+        id="a raw or escaped string literal",
+    ),
+    pytest.param(
+        {
+            # Each program holds that line alone, so no other line has the file read.
+            "tests/one/main.rs": 'include!(/* shared */ "cases.rs");\n',
+            "tests/one/cases.rs": "",
+            "tests/two/main.rs": 'include /* shared */ ! ("parted.rs");\n',
+            "tests/two/parted.rs": "",
+            "tests/three/main.rs": "mod /* shared */ kept;\n",
+            "tests/three/kept.rs": "",
+            "tests/four/main.rs": '#[path = /* shared */ "shared.rs"]\nmod cases;\n',
+            "tests/four/shared.rs": "",
+            "tests/four/cases.rs": "",
+        },
+        ["tests/four/cases.rs"],
+        id="a comment between the parts of a line",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": 'include! { "braced.rs" }\ninclude!["bracketed.rs"];\n',
+            "tests/suite/braced.rs": "",
+            "tests/suite/bracketed.rs": "",
+        },
+        [],
+        id="an include in a brace or a square bracket",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": 'const A: &str = stringify!(include!("dead.rs"));\n'
+            "const B: &str = core::stringify! { mod gone; };\n"
+            'macro_rules! later {\n    () => {\n        mod made;\n        include!("drawn.rs");\n'
+            "    };\n}\n",
+            "tests/suite/dead.rs": "",
+            "tests/suite/gone.rs": "",
+            "tests/suite/made.rs": "",
+            "tests/suite/drawn.rs": "",
+        },
+        [
+            "tests/suite/dead.rs",
+            "tests/suite/drawn.rs",
+            "tests/suite/gone.rs",
+            "tests/suite/made.rs",
+        ],
+        id="a line that stringify or the rules of a macro quote",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": "macro_rules! each {\n"
+            "    ($($item:item)*) => { $($item)* };\n}\n"
+            'each! {\n    mod kept;\n    include!("also.rs");\n}\n',
+            "tests/suite/kept.rs": "",
+            "tests/suite/also.rs": "",
+        },
+        [],
+        id="a line in the input of any other macro",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": 'include!("shared.inc");\n#[path = "part.in"]\nmod part;\n',
+            "tests/suite/shared.inc": "mod deep;\n",
+            "tests/suite/deep.rs": "",
+            "tests/suite/part.in": "mod below;\n",
+            "tests/suite/below.rs": "",
+        },
+        [],
+        id="a file read by its path whatever its name",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": '#[cfg_attr(unix, path = "unix.rs")]\n'
+            '#[cfg_attr(windows, path = "windows.rs")]\nmod platform;\n'
+            '#[cfg_attr(unix, path = "sys")]\nmod inline {\n    mod deep;\n}\n',
+            "tests/suite/unix.rs": "",
+            "tests/suite/windows.rs": "",
+            "tests/suite/platform.rs": "",
+            "tests/suite/sys/deep.rs": "",
+            "tests/suite/inline/deep.rs": "",
+        },
+        [],
+        id="each path a cfg_attr gives, and the name where none holds",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": '#[cfg_attr(unix, path = "unix.rs")]\n#[path = "other.rs"]\n'
+            "mod platform;\n",
+            "tests/suite/unix.rs": "",
+            "tests/suite/other.rs": "",
+            "tests/suite/platform.rs": "",
+        },
+        ["tests/suite/platform.rs"],
+        id="a path attribute beside a cfg_attr leaves the module's own name unread",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": '#[r#path = "signals.rs"]\nmod channel;\n'
+            '#[r#cfg_attr(all(), r#path = "more.rs")]\nmod other;\n',
+            "tests/suite/signals.rs": "",
+            "tests/suite/more.rs": "",
+        },
+        [],
+        id="a raw identifier names an attribute",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": '#[cfg_attr(path = "lost.rs", allow(dead_code))]\nmod live;\n',
+            "tests/suite/live.rs": "",
+            "tests/suite/lost.rs": "",
+        },
+        ["tests/suite/lost.rs"],
+        id="a cfg_attr's predicate names no path",
+    ),
+    pytest.param(
+        {
+            "Cargo.toml": '[package]\nname = "pkg"\n\n[[test]]\nname = "runner"\n'
+            'path = "../runner.rs"\n',
+            "../runner.rs": '#[path = "pkg/tests/shared/cases.rs"]\nmod cases;\n',
+            "tests/shared/cases.rs": "",
+        },
+        [],
+        id="a path that leaves the package and comes back",
+    ),
+]
+
+# Each string literal as written, and its value as the compiler reads it.
+LITERALS = [
+    ('"cases.rs"', "cases.rs"),
+    ('"a\\"b.rs" + 1', 'a"b.rs'),
+    ('"x\\u{2e}rs"', "x.rs"),
+    ('"x\\x2Ers"', "x.rs"),
+    ('"a\\\\b\\n\\t"', "a\\b\n\t"),
+    ('"a\\\n    b.rs"', "ab.rs"),
+    ('r"x\\y.rs"', "x\\y.rs"),
+    ('r#"say "x".rs"#', 'say "x".rs'),
+    ("cases", None),
+    ('"open', None),
+]
+
+
+@pytest.mark.parametrize(("written", "value"), LITERALS)
+def test_a_string_literal_is_read_as_the_compiler_reads_it(written, value):
+    assert layout.string_at(written, 0) == value
+
+
+# Each attribute of a `mod` line, the paths it may give the module, and
+# whether it gives one under every cfg.
+ATTRIBUTES = [
+    ('#[path = "a.rs"]', ["a.rs"], True),
+    ('#[path = /* why */ r"a.rs"]', ["a.rs"], True),
+    ('#[cfg_attr(unix, path = "a.rs")]', ["a.rs"], False),
+    ('#[cfg_attr(unix, allow(dead_code), path = "a.rs",)]', ["a.rs"], False),
+    ('#[cfg_attr(unix, cfg_attr(test, path = "a.rs"))]', ["a.rs"], False),
+    ('#[r#path = "a.rs"]', ["a.rs"], True),
+    ('#[r#cfg_attr(unix, r#path = "a.rs")]', ["a.rs"], False),
+    ('#[cfg_attr(path = "lost.rs", allow(dead_code))]', [], False),
+    ('#[cfg_attr(all(unix, path = "lost.rs"), path = "a.rs")]', ["a.rs"], False),
+    ('#[cfg_attr(unix, generated(path = "lost.rs"))]', [], False),
+    ('#[generated(path = "lost.rs")]', [], False),
+    ('#[doc = "path = \\"lost.rs\\""]', [], False),
+]
+
+
+@pytest.mark.parametrize(("attribute", "paths", "always"), ATTRIBUTES)
+def test_a_module_takes_a_path_from_a_path_attribute_alone(attribute, paths, always):
+    assert layout.paths_of([attribute]) == (paths, always)
+
+
+@pytest.mark.parametrize(("files", "unbuilt"), LOADS)
+def test_a_file_is_loaded_where_the_compiler_reads_it_from_a_root(tmp_path, files, unbuilt):
+    assert faults(tmp_path, files) == [f"{path}: {UNBUILT}" for path in unbuilt]
+
+
+# A manifest under `tests`, and whether it makes its folder a package of its own.
+NESTED = [
+    pytest.param('[package]\nname = "inner"\n', True, id="a package"),
+    pytest.param('[project]\nname = "inner"\n', True, id="a package by the older name"),
+    pytest.param("[workspace]\nmembers = []\n", False, id="a workspace alone"),
+]
+
+
+@pytest.mark.parametrize(("manifest", "package"), NESTED)
+def test_only_a_package_nested_under_tests_holds_its_own_files(tmp_path, manifest, package):
+    inner = "tests/fixtures/inner"
+    files = {
+        f"{inner}/Cargo.toml": manifest,
+        f"{inner}/beside.rs": "",
+        f"{inner}/tests/program.rs": "",
+    }
+    # Without a package nothing builds either file, and each is a fault once.
+    unbuilt = [] if package else ["beside.rs", "tests/program.rs"]
+    assert faults(tmp_path, files) == [f"{inner}/{path}: {UNBUILT}" for path in unbuilt]
+
+
+CACHE_TAG = "Signature: 8a477f597d28d172789f06886806bc55\n"
+# Each tree and the files the check reports in it: the walk passes by what tools write.
+WALKED = [
+    pytest.param(
+        {
+            "tests/.fixtures/inner/Cargo.toml": '[package]\nname = "inner"\n',
+            "tests/.fixtures/inner/src/lib.rs": "",
+            "tests/.old/lost.rs": "",
+            "tests/fixtures/lost.rs": "",
+        },
+        ["tests/fixtures/lost.rs"],
+        id="a folder whose name begins with a dot",
+    ),
+    pytest.param(
+        {
+            "tests/fixtures/Cargo.toml": "[workspace]\n",
+            "tests/fixtures/target/debug/build/out/generated.rs": "",
+            "tests/fixtures/lost.rs": "",
+        },
+        ["tests/fixtures/lost.rs"],
+        id="the build output beside a manifest",
+    ),
+    pytest.param(
+        {
+            "target/package/dep-0.1.0/Cargo.toml": '[package]\nname = "dep"\n',
+            "target/package/dep-0.1.0/tests/fixtures/lost.rs": "",
+        },
+        [],
+        id="the build output beside the package's manifest",
+    ),
+    pytest.param(
+        {
+            "tests/target/CACHEDIR.TAG": CACHE_TAG,
+            "tests/target/debug/build/pkg/out/groups.rs": "",
+            "tests/fixtures/lost.rs": "",
+        },
+        ["tests/fixtures/lost.rs"],
+        id="the tagged build output away from a manifest",
+    ),
+    pytest.param(
+        {
+            **VIEW,
+            "tests/unit/build-cache/CACHEDIR.TAG": CACHE_TAG,
+            "tests/unit/build-cache/debug/build/pkg/out/groups.rs": "",
+            "tests/unit/build-cache/package/dep-0.1.0/Cargo.toml": '[package]\nname = "dep"\n',
+            "tests/unit/build-cache/package/dep-0.1.0/tests/fixtures/lost.rs": "",
+        },
+        [],
+        id="the tagged build output under unit tests",
+    ),
+    pytest.param(
+        {
+            "tests/build-cache/debug/.cargo-lock": "",
+            "tests/build-cache/debug/build/pkg/out/groups.rs": "",
+            "tests/build-cache/lost.rs": "",
+        },
+        ["tests/build-cache/lost.rs"],
+        id="the build profile with a lock and no tag",
+    ),
+    pytest.param(
+        {"tests/web/node_modules/dep/lost.rs": "", "tests/web/__pycache__/lost.rs": ""},
+        [],
+        id="what other tools install",
+    ),
+    pytest.param(
+        {
+            "tests/controller/main.rs": "mod target;\n",
+            "tests/controller/target/mod.rs": "mod pick;\n",
+            "tests/controller/target/pick.rs": "",
+            "tests/controller/target/lost.rs": "",
+        },
+        ["tests/controller/target/lost.rs"],
+        id="a module folder named target",
+    ),
+    pytest.param(
+        {
+            "tests/target/CACHEDIR.TAG": "a fixture\n",
+            "tests/target/main.rs": "",
+            "tests/target/lost.rs": "",
+        },
+        ["tests/target/lost.rs"],
+        id="a test program named target with a file named CACHEDIR.TAG",
+    ),
+]
+
+
+@pytest.mark.parametrize(("files", "unbuilt"), WALKED)
+def test_the_walk_passes_by_what_tools_write_and_enters_the_rest(tmp_path, files, unbuilt):
+    assert faults(tmp_path, files) == [f"{path}: {UNBUILT}" for path in unbuilt]
+
+
+def test_a_manifest_that_does_not_parse_stops_the_check_with_its_path(tmp_path):
+    files = {"tests/fixtures/inner/Cargo.toml": "[package\n"}
+    with pytest.raises(SystemExit, match="inner/Cargo.toml: the check cannot parse"):
+        faults(tmp_path, files)
+
+
+def test_a_manifest_that_declares_no_package_makes_no_package(tmp_path):
+    files = {
+        "Cargo.toml": '[workspace]\nmembers = ["member"]\n',
+        "member/Cargo.toml": '[package]\nname = "member"\n\n[[test]]\nname = "shared"\n'
+        'path = "../tests/shared.rs"\n',
+        "tests/shared.rs": "",
+    }
+    # A workspace's manifest declares no package, so its `tests` folder is no package's.
+    assert faults(tmp_path, files) == []
+
+
+PACKAGE = '[package]\nname = "pkg"\nversion = "0.1.0"\n'
+EDITION = PACKAGE + 'edition = "2021"\n'
+# Each package: its manifest, its files, and the paths of its targets as `cargo metadata` gives them.
+TARGETS = [
+    pytest.param(
+        EDITION,
+        [
+            "src/lib.rs",
+            "src/main.rs",
+            "src/bin/a.rs",
+            "src/bin/b/main.rs",
+            "tests/t.rs",
+            "tests/u/main.rs",
+            "tests/u/child.rs",
+            "benches/s.rs",
+            "examples/e.rs",
+            "build.rs",
+        ],
+        [
+            "benches/s.rs",
+            "build.rs",
+            "examples/e.rs",
+            "src/bin/a.rs",
+            "src/bin/b/main.rs",
+            "src/lib.rs",
+            "src/main.rs",
+            "tests/t.rs",
+            "tests/u/main.rs",
+        ],
+        id="each-kind-found-by-itself",
+    ),
+    pytest.param(
+        EDITION,
+        ["src/lib.rs", "tests/.hidden.rs", "tests/.folder/main.rs"],
+        ["src/lib.rs"],
+        id="a-name-that-begins-with-a-dot-is-not-found",
+    ),
+    pytest.param(
+        EDITION + "autolib = false\nautobins = false\nautotests = false\nautobenches = false\n"
+        'autoexamples = false\n\n[[test]]\nname = "named"\n',
+        [
+            "src/lib.rs",
+            "src/main.rs",
+            "src/bin/a.rs",
+            "tests/t.rs",
+            "tests/named/main.rs",
+            "benches/s.rs",
+            "examples/e.rs",
+        ],
+        ["tests/named/main.rs"],
+        id="each-auto-key-off",
+    ),
+    pytest.param(
+        EDITION + "autolib = false\n\n[lib]\n",
+        ["src/lib.rs", "src/main.rs"],
+        ["src/lib.rs", "src/main.rs"],
+        id="a-named-library-with-autolib-off",
+    ),
+    pytest.param(
+        EDITION + '\n[[test]]\nname = "foo"\npath = "tests/foo/real.rs"\n\n[[bin]]\nname = "pkg"\n'
+        'path = "src/other.rs"\n\n[[test]]\nname = "x"\npath = "tests/a.rs"\n',
+        [
+            "src/lib.rs",
+            "src/main.rs",
+            "src/other.rs",
+            "src/bin/y.rs",
+            "tests/foo.rs",
+            "tests/foo/real.rs",
+            "tests/a.rs",
+            "tests/kept.rs",
+        ],
+        [
+            "src/bin/y.rs",
+            "src/lib.rs",
+            "src/other.rs",
+            "tests/a.rs",
+            "tests/foo/real.rs",
+            "tests/kept.rs",
+        ],
+        id="a-named-target-hides-what-is-found-by-its-name-or-path",
+    ),
+    pytest.param(
+        EDITION + '\n[[bin]]\nname = "pkg"\n\n[[test]]\nname = "t"\n',
+        ["src/main.rs", "src/bin/y.rs", "tests/t/main.rs", "tests/k.rs"],
+        ["src/bin/y.rs", "src/main.rs", "tests/k.rs", "tests/t/main.rs"],
+        id="a-target-without-a-path-stands-where-it-is-found",
+    ),
+    pytest.param(
+        EDITION + '\n[lib]\npath = "./src/lib.rs"\n\n[[test]]\nname = "a"\n'
+        "path = './tests/x/a.rs'\n\n[[test]]\n"
+        'name = "b"\npath = "tests/../tests/x/b.rs"\n',
+        ["src/lib.rs", "tests/x/a.rs", "tests/x/b.rs"],
+        ["src/lib.rs", "tests/x/a.rs", "tests/x/b.rs"],
+        id="a-path-is-read-as-toml-and-as-a-path",
+    ),
+    pytest.param(
+        EDITION + '\n[[test]]\nname = "t"\npath = "..hidden/t.rs"\n\n[[test]]\nname = "out"\n'
+        'path = "../outside.rs"\n',
+        ["src/lib.rs", "..hidden/t.rs"],
+        ["../outside.rs", "..hidden/t.rs", "src/lib.rs"],
+        id="a-path-that-begins-with-two-dots",
+    ),
+    pytest.param(
+        EDITION,
+        ["src/lib.rs", "build.rs"],
+        ["build.rs", "src/lib.rs"],
+        id="the-build-script-found-by-itself",
+    ),
+    pytest.param(
+        EDITION + 'build = "tools/generate.rs"\n',
+        ["src/lib.rs", "build.rs", "tools/generate.rs"],
+        ["src/lib.rs", "tools/generate.rs"],
+        id="the-build-script-at-its-path",
+    ),
+    pytest.param(
+        EDITION + "build = false\n",
+        ["src/lib.rs", "build.rs"],
+        ["src/lib.rs"],
+        id="no-build-script",
+    ),
+    pytest.param(
+        PACKAGE + '\n[[test]]\nname = "a"\n\n[[bench]]\nname = "a"\n',
+        ["src/lib.rs", "tests/a.rs", "tests/b.rs", "benches/a.rs", "benches/b.rs", "examples/e.rs"],
+        ["benches/a.rs", "examples/e.rs", "src/lib.rs", "tests/a.rs"],
+        id="2015-a-named-target-turns-finding-off-for-its-kind",
+    ),
+    pytest.param(
+        PACKAGE + 'autotests = true\n\n[[test]]\nname = "a"\n',
+        ["src/lib.rs", "tests/a.rs", "tests/b.rs"],
+        ["src/lib.rs", "tests/a.rs", "tests/b.rs"],
+        id="2015-an-auto-key-turns-finding-on",
+    ),
+    pytest.param(
+        "test = []\n\n" + PACKAGE,
+        ["src/lib.rs", "tests/b.rs"],
+        ["src/lib.rs"],
+        id="2015-an-empty-list-turns-finding-off",
+    ),
+    pytest.param(
+        PACKAGE + "edition.workspace = true\n\n[workspace]\n\n[workspace.package]\n"
+        'edition = "2015"\n\n[[test]]\nname = "a"\n',
+        ["src/lib.rs", "tests/a.rs", "tests/b.rs"],
+        ["src/lib.rs", "tests/a.rs"],
+        id="2015-read-from-the-workspace",
+    ),
+    pytest.param(
+        PACKAGE + '\n[lib]\nname = "named"\n',
+        ["src/named.rs"],
+        ["src/named.rs"],
+        id="2015-a-library-at-its-name",
+    ),
+    pytest.param(
+        PACKAGE + '\n[[bin]]\nname = "x"\n',
+        ["src/x.rs"],
+        ["src/x.rs"],
+        id="2015-a-binary-at-its-name-without-a-library",
+    ),
+    pytest.param(
+        PACKAGE + '\n[[bin]]\nname = "x"\n',
+        ["src/lib.rs", "src/x.rs", "src/bin/main.rs"],
+        ["src/bin/main.rs", "src/lib.rs"],
+        id="2015-a-binary-at-the-bin-folders-main",
+    ),
+    pytest.param(
+        PACKAGE + '\n[[bench]]\nname = "bench"\n',
+        ["src/lib.rs", "src/bench.rs"],
+        ["src/bench.rs", "src/lib.rs"],
+        id="2015-the-bench-named-bench",
+    ),
+    pytest.param(
+        '[project]\nname = "pkg"\nversion = "0.1.0"\nedition = "2021"\n',
+        ["src/lib.rs", "tests/a.rs"],
+        ["src/lib.rs", "tests/a.rs"],
+        id="the-package-table-by-its-older-name",
+    ),
+    pytest.param(
+        EDITION,
+        ["src/lib.rs", "other/main.rs", "tests/link -> ../other"],
+        ["src/lib.rs"],
+        id="a-link-to-a-folder-is-not-found",
+    ),
+    pytest.param(
+        EDITION + '\n[[test]]\nname = "x"\npath = "{folder}/tests/a.rs"\n',
+        ["src/lib.rs", "tests/a.rs"],
+        ["src/lib.rs", "tests/a.rs"],
+        id="a-written-path-hides-what-is-found-where-both-join-to-one-path",
+    ),
+    pytest.param(
+        PACKAGE + 'autobins = true\n\n[[bin]]\nname = "x"\n',
+        ["src/lib.rs", "src/main.rs"],
+        ["src/lib.rs", "src/main.rs", "src/main.rs"],
+        id="2015-a-path-that-cargo-looks-up-hides-nothing",
+    ),
+    pytest.param(
+        EDITION + "build = true\n",
+        ["src/lib.rs"],
+        ["build.rs", "src/lib.rs"],
+        id="the-build-script-turned-on-without-its-file",
+    ),
+]
+
+
+def package_of(root, manifest, files):
+    """The package `pkg` under `root`, alone in its workspace, with empty files.
+    A file written `name -> target` is a link, and `{folder}` in the manifest
+    is the package's folder."""
+    package = root / "pkg"
+    for file in files:
+        name, _, target = file.partition(" -> ")
+        (package / name).parent.mkdir(parents=True, exist_ok=True)
+        if target:
+            (package / name).symlink_to(target)
+        else:
+            (package / name).write_text("")
+    workspace = "" if "\n[workspace]\n" in manifest else "\n[workspace]\n"
+    manifest = manifest.replace("{folder}", package.as_posix())
+    (package / "Cargo.toml").write_text(manifest + workspace)
+    return package
+
+
+# Each package: its manifest, its files, and the paths of the targets that
+# `cargo test` builds with cfg(test).
+TESTED = [
+    pytest.param(
+        EDITION,
+        ["src/lib.rs", "src/main.rs", "tests/t.rs", "benches/b.rs", "examples/e.rs", "build.rs"],
+        ["src/lib.rs", "src/main.rs", "tests/t.rs"],
+        id="each-kind-by-default",
+    ),
+    pytest.param(
+        EDITION + '\n[lib]\ntest = false\n\n[[bin]]\nname = "pkg"\ntest = false\n\n'
+        '[[test]]\nname = "t"\ntest = false\n\n[[bench]]\nname = "b"\ntest = true\n\n'
+        '[[example]]\nname = "e"\ntest = true\n',
+        ["src/lib.rs", "src/main.rs", "tests/t.rs", "benches/b.rs", "examples/e.rs"],
+        ["benches/b.rs", "examples/e.rs"],
+        id="each-test-key-turned",
+    ),
+]
+
+
+def targets(package, tested=False):
+    """The paths of the package's targets as the check reads them, sorted;
+    where `tested`, only those that `cargo test` builds with cfg(test)."""
+    return sorted(
+        target.path for target in layout.targets_of(package) if target.tested or not tested
+    )
+
+
+def targets_by_cargo(package, tested=False):
+    """The paths of the targets of each package that `cargo metadata` reads from
+    this one's manifest, by each one's folder, sorted; None where it cannot.
+    Where `tested`, only those that `cargo test` builds with cfg(test)."""
+    manifest = str(package / "Cargo.toml")
+    command = [CARGO, "metadata", "--no-deps", "--offline", "--format-version", "1"]
+    run = subprocess.run(
+        [*command, "--manifest-path", manifest], capture_output=True, text=True, check=False
+    )
+    if run.returncode:
+        return None
+    found = {}
+    for member in json.loads(run.stdout)["packages"]:
+        folder = os.path.realpath(Path(member["manifest_path"]).parent)
+        found[folder] = sorted(
+            os.path.relpath(os.path.realpath(target["src_path"]), folder)
+            for target in member["targets"]
+            if target["test"] or not tested
+        )
+    return found
+
+
+@pytest.mark.parametrize(("manifest", "files", "expected"), TARGETS)
+def test_the_check_finds_each_target_where_cargo_does(tmp_path, manifest, files, expected):
+    assert targets(package_of(tmp_path, manifest, files)) == expected
+
+
+@needs_cargo
+@pytest.mark.parametrize(("manifest", "files", "expected"), TARGETS)
+def test_cargo_finds_each_target_where_the_table_says(tmp_path, manifest, files, expected):
+    package = package_of(tmp_path, manifest, files)
+    assert targets_by_cargo(package)[os.path.realpath(package)] == expected
+
+
+@pytest.mark.parametrize(("manifest", "files", "expected"), TESTED)
+def test_the_check_knows_which_targets_cargo_test_builds_with_cfg_test(
+    tmp_path, manifest, files, expected
+):
+    assert targets(package_of(tmp_path, manifest, files), tested=True) == expected
+
+
+@needs_cargo
+@pytest.mark.parametrize(("manifest", "files", "expected"), TESTED)
+def test_cargo_test_builds_with_cfg_test_the_targets_the_table_says(
+    tmp_path, manifest, files, expected
+):
+    package = package_of(tmp_path, manifest, files)
+    assert targets_by_cargo(package, tested=True)[os.path.realpath(package)] == expected
+
+
+def test_a_file_dropped_from_the_document_programs_mod_list_is_a_fault(tmp_path):
+    crate = ROOT / "crates" / "grand_central"
+    files = {"Cargo.toml": (crate / "Cargo.toml").read_text()}
+    for path in sorted((crate / "tests" / "document").glob("*.rs")):
+        files[f"tests/document/{path.name}"] = path.read_text()
+    assert faults(tmp_path / "whole", files) == []
+    program = files["tests/document/main.rs"]
+    assert "\nmod signals;\n" in program
+    files["tests/document/main.rs"] = program.replace("\nmod signals;\n", "\n")
+    assert faults(tmp_path / "dropped", files) == [f"tests/document/signals.rs: {UNBUILT}"]
 
 
 def test_the_script_prints_each_fault_and_ends_with_one(tmp_path, capsys):
@@ -404,10 +1215,10 @@ def test_the_script_prints_each_fault_and_ends_with_one(tmp_path, capsys):
     out = capsys.readouterr().out.splitlines()
     assert out[0].startswith("pkg/tests/unit/lost.rs: no pointer under src"), out
     assert out[1].startswith("pkg/tests/unit/lost_too.rs: no pointer under src"), out
-    assert out[2].startswith("2 faults of the unit-test layout") and len(out) == 3, out
+    assert out[2].startswith("2 faults of the test layout") and len(out) == 3, out
     (tmp_path / "pkg" / "tests" / "unit" / "lost_too.rs").unlink()
     assert layout.main([str(tmp_path)]) == 1
-    assert capsys.readouterr().out.splitlines()[-1].startswith("1 fault of the unit-test layout")
+    assert capsys.readouterr().out.splitlines()[-1].startswith("1 fault of the test layout")
     (tmp_path / "pkg" / "tests" / "unit" / "lost.rs").unlink()
     assert layout.main([str(tmp_path)]) == 0
     assert capsys.readouterr().out == ""
@@ -432,6 +1243,32 @@ def test_the_script_with_no_argument_reads_the_folder_that_holds_its_folder(tmp_
     assert run.stdout.startswith("pkg/tests/unit/lost.rs: no pointer under src"), run.stdout
 
 
+def test_the_script_runs_where_python_has_no_tomllib(tmp_path):
+    # Python 3.9 and 3.10 have no tomllib; there the hook installs tomli.
+    script = Path(layout.__file__)
+    ast.parse(script.read_text(), feature_version=(3, 9))
+    faults(tmp_path, {"tests/lost/inner.rs": ""})
+    # From Python 3.11 on, the run hides tomllib and stands it in for tomli.
+    hide = (
+        "import runpy, sys\n"
+        "try:\n"
+        "    import tomllib\n"
+        "    sys.modules['tomli'], sys.modules['tomllib'] = tomllib, None\n"
+        "except ImportError:\n"
+        "    pass\n"
+        "sys.argv = sys.argv[1:]\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", hide, str(script), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 1, run
+    assert run.stdout.startswith(f"pkg/tests/lost/inner.rs: {UNBUILT}"), run.stdout
+
+
 def test_the_repositorys_own_tree_holds_the_layout():
     # A walk that binds no package finds no fault either: the package that
     # holds the rule today is bound.
@@ -444,13 +1281,46 @@ def test_the_repositorys_own_tree_holds_the_layout():
     assert layout.check(ROOT) == []
 
 
+def standing_alone(package, folder):
+    """A copy of the package in `folder`, out of every workspace and without its
+    dependencies, for a package that cargo cannot read where it stands."""
+    shutil.copytree(package, folder, ignore=shutil.ignore_patterns("target"))
+    tables = re.split(r"(?m)^(?=\[)", (folder / "Cargo.toml").read_text())
+    kept = [table for table in tables if not re.match(r"\[[^\]]*(dependencies|workspace)", table)]
+    (folder / "Cargo.toml").write_text("".join(kept) + "\n[workspace]\n")
+    return folder
+
+
+@needs_cargo
+@pytest.mark.parametrize("tested", [False, True])
+def test_the_check_finds_the_targets_cargo_does_in_every_package_of_the_tree(tmp_path, tested):
+    read = {}
+    ours = {}
+    theirs = {}
+    for package in layout.packages(ROOT):
+        label = package.relative_to(ROOT).as_posix()
+        folder = os.path.realpath(package)
+        if folder not in read:
+            found = targets_by_cargo(package, tested)
+            if found is None:
+                copy = standing_alone(package, tmp_path / label)
+                found = {folder: targets_by_cargo(copy, tested)[os.path.realpath(copy)]}
+            read.update(found)
+        ours[label] = targets(package, tested)
+        theirs[label] = read[folder]
+    assert ours == theirs
+
+
 def test_the_hook_set_runs_the_script_and_the_hosted_job_does_not_skip_it():
     config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())
     hooks = [hook for repo in config["repos"] if repo["repo"] == "local" for hook in repo["hooks"]]
     hook = next(hook for hook in hooks if hook["id"] == "unit-test-layout")
-    assert hook["entry"] == "python3 scripts/check_unit_test_layout.py"
-    assert hook["language"] == "system"
+    assert hook["entry"] == "python scripts/check_unit_test_layout.py"
+    assert hook["language"] == "python"
+    assert hook["additional_dependencies"] == ["tomli"]
     assert hook["pass_filenames"] is False
+    # A manifest decides which targets build a test file.
+    assert hook["types_or"] == ["rust", "toml"]
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "pr-test-rust.yml").read_text())
     steps = workflow["jobs"]["pre-commit"]["steps"]
     step = next(step for step in steps if step.get("name") == "Run pre-commit checks")

@@ -18,8 +18,8 @@ profiles:
 plans:
   pd-pair: { pairing: strict }
 bindings:
-  - match: { model: "*", phase: [prefill, decode] }
+  - match: { model: "*" }
     plan: pd-pair
-    profiles: { prefill: prefill, decode: decode }
+    profile: { prefill: prefill, decode: decode }
   - match: { model: "*" }
     profile: single

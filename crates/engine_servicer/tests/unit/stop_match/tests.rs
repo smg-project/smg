@@ -16,6 +16,13 @@ fn byte_fallback_tokenizer() -> Arc<dyn Tokenizer> {
     Arc::new(llm_tokenizer::HuggingFaceTokenizer::from_file(file.path().to_str().unwrap()).unwrap())
 }
 
+/// One choice's matcher of a request whose one string stop is `stop`.
+fn choice_decoder(tokenizer: &Arc<dyn Tokenizer>, stop: &str) -> Option<StopSequenceDecoder> {
+    RequestStops::new(Some(tokenizer), &[stop.into()], true)
+        .unwrap()
+        .map(|stops| stops.decoder())
+}
+
 #[test]
 fn byte_fallback_stop_observation_honors_min_tokens() {
     for cached in [false, true] {
@@ -30,7 +37,7 @@ fn byte_fallback_stop_observation_honors_min_tokens() {
         };
         // "t" ends inside min_tokens. Closing the byte run later must
         // not make that old stop eligible.
-        let decoder = stop_decoder(Some(&tokenizer), &["t".into()], true).unwrap();
+        let decoder = choice_decoder(&tokenizer, "t");
         let mut matcher = StopMatcher::new(decoder, 1);
         assert_eq!(
             matcher.feed(&[1, 2, 3, 5]).unwrap(),
@@ -40,7 +47,7 @@ fn byte_fallback_stop_observation_honors_min_tokens() {
 
         // A stop beginning inside the window but ending past it still
         // matches; the incomplete UTF-8 character crosses the boundary.
-        let decoder = stop_decoder(Some(&tokenizer), &["té".into()], true).unwrap();
+        let decoder = choice_decoder(&tokenizer, "té");
         let mut matcher = StopMatcher::new(decoder, 1);
         assert_eq!(matcher.feed(&[1, 2]).unwrap(), None);
         assert_eq!(matcher.feed(&[3]).unwrap(), Some("té".into()));
@@ -69,7 +76,7 @@ fn byte_fallback_invalid_byte_after_a_character_does_not_fail_stop_observation()
             ("suffix", Some("suffix".to_string())),
             ("\u{FFFD} suf", Some("\u{FFFD} suf".to_string())),
         ] {
-            let decoder = stop_decoder(Some(&tokenizer), &[stop.into()], true).unwrap();
+            let decoder = choice_decoder(&tokenizer, stop);
             let mut matcher = StopMatcher::new(decoder, 0);
             let mut matched = None;
             for &id in &[2, 3, 4, 5] {

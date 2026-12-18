@@ -84,7 +84,7 @@ pub struct Engine {
     tokens: Ledger,
     reasoning_tokens: u32,
     stage: Stage,
-    /// Whether the turn's first piece is still to come, for a table with a start row.
+    /// Whether the turn's start row or generated opener still awaits its first piece.
     at_turn_start: bool,
     /// The stay in the current state, as far as a trimmed state or a held lead needs it.
     stay: Stay,
@@ -335,7 +335,9 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
     }
 
     /// Whether the region closes at `terminal`, a terminal with a row out of the call's state:
-    /// always, but for a shaped call, whose trailer must end right before it.
+    /// always, but for a shaped call, whose trailer must end right before it, and for a call
+    /// whose JSON may hold the terminal as text: a forced call's value, a list's objects, and the
+    /// arguments of a call named before them while they stand inside a string.
     fn closes(&mut self, _terminal: &str) -> bool {
         true
     }
@@ -362,10 +364,12 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
     /// call was not left open, and its end says `Closed`. `cut` says the output's end is a cut
     /// and not the model's own stop: a value that more bytes could have continued (a number)
     /// is whole at the stop alone. The XML syntax's call ends at the model's own stop too where
-    /// a parameter was written and every element the model opened is closed, since its closing
-    /// tag carries nothing of the arguments. Every other syntax closes a call with bytes of its
-    /// own, and one the output's end reaches before them is open.
-    fn ends_with_the_output(&self, _cut: bool) -> bool {
+    /// a parameter was written, every element the model opened is closed and every parameter
+    /// the function's schema lists as `required` is written, since its closing tag carries
+    /// nothing of the arguments. Every other syntax closes a call with bytes of its
+    /// own, and one the output's end reaches before them is open. `declared` is the request's
+    /// record, for a syntax whose answer reads the function's schema.
+    fn ends_with_the_output(&self, _cut: bool, _declared: &Declared) -> bool {
         false
     }
 
@@ -573,7 +577,7 @@ impl Engine {
         if let Err(why) = format.validate() {
             panic!("{why}");
         }
-        let at_turn_start = format.start().is_some();
+        let at_turn_start = format.start().is_some() || format.generated_opener.is_some();
         let mut engine = Self {
             scanner: format.scanner(),
             format,
@@ -825,8 +829,9 @@ impl Engine {
             if leaves && self.emits() == Emits::Arguments {
                 let terminal = self.format.terminal_text(index).to_string();
                 if !self.call_closes(&terminal) {
-                    // The trailer does not end at the terminal: it closes nothing and is the
-                    // call's text, as the template's closing pattern reads past it.
+                    // The call does not end at the terminal (a trailer that does not end right
+                    // before it, a string of the arguments it stands in): it closes nothing and is
+                    // the call's text, as the template's closing pattern reads past it.
                     // No header stands moved here: it moves behind a terminal with a row into
                     // a call's state, and the table check gives a state that holds a call no
                     // such row and starts no turn in one ([`Format::validate`]).
@@ -848,10 +853,16 @@ impl Engine {
     /// text piece keeps what it has: the delta's bytes when the scan cut them in place, its own
     /// when the engine held or joined them.
     fn place<'d>(&mut self, piece: Piece<'d>, out: &mut Events<'d>) {
-        self.open_turn(&piece, out);
         match piece {
-            Piece::Text(text) => self.text(text, out),
-            Piece::Marker(index) => self.terminal(index, out),
+            Piece::Text(text) => self.place_text(text, out),
+            Piece::Marker(on) if self.at_turn_start && self.format.generated_opener == Some(on) => {
+                self.at_turn_start = false;
+                self.take_row(on, self.state, None, out);
+            }
+            Piece::Marker(on) => {
+                self.open_turn(&piece, out);
+                self.terminal(on, out);
+            }
         }
     }
 
@@ -878,7 +889,8 @@ impl Engine {
     }
 
     /// Whether the call open in this state closes at `terminal`, a terminal with a row out of it:
-    /// a shaped call's trailer must end right before the terminal.
+    /// a shaped call's trailer must end right before the terminal, and the arguments of a call
+    /// named before them must stand outside their strings ([`CallAssembler::closes`]).
     fn call_closes(&mut self, terminal: &str) -> bool {
         self.call.as_mut().is_none_or(|call| call.closes(terminal))
     }
@@ -1795,7 +1807,8 @@ impl Engine {
         let mut finished: Events<'static> = std::mem::take(&mut self.scratch);
         let mut as_marker = closed == Closed::Marker;
         // Asked before the ending takes the call: whether the output's end is the call's own.
-        let own_end = closed != Closed::Marker && call.ends_with_the_output(closed == Closed::Cut);
+        let own_end = closed != Closed::Marker
+            && call.ends_with_the_output(closed == Closed::Cut, &self.declared);
         let taken = match closed {
             Closed::Marker => call.close(terminal, &mut finished),
             Closed::Stop => {
@@ -1923,19 +1936,22 @@ impl Engine {
     /// list does). Nearly every event has nothing among its bytes and goes out as it is, without
     /// a list of its own.
     fn push_carried_out<'d>(&mut self, mut event: Event<'d>, out: &mut Events<'d>) {
+        // An event without text has no tokens to count and goes out as it came.
         let Some(text) = event_text(&mut event) else {
-            out.push(self.tokens.relabel(event));
+            out.push(event);
             return;
         };
         if text.text.is_empty() {
-            out.push(self.tokens.relabel(event));
+            self.tokens.count(text);
+            out.push(event);
             return;
         }
         let from = self.region.out;
         let to = from + text.text.len();
         self.region.out = to;
         if self.region.carried.is_empty() {
-            out.push(self.tokens.relabel(event));
+            self.tokens.count(text);
+            out.push(event);
             return;
         }
         let (within, after): (Vec<_>, Vec<_>) = std::mem::take(&mut self.region.carried)
@@ -1943,7 +1959,8 @@ impl Engine {
             .partition(|(at, _)| *at <= to);
         self.region.carried = after;
         if within.is_empty() {
-            out.push(self.tokens.relabel(event));
+            self.tokens.count(text);
+            out.push(event);
             return;
         }
         let bytes = std::mem::take(&mut text.text);
@@ -2007,7 +2024,8 @@ impl Engine {
             at_turn_start,
             begun,
         } = self.format.replayed(prompt);
-        self.at_turn_start = at_turn_start;
+        self.at_turn_start =
+            at_turn_start || (prompt.is_empty() && self.format.generated_opener.is_some());
         if state != self.state {
             self.enter(state, out);
         }

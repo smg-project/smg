@@ -25,7 +25,7 @@ use crate::routers::{
         proto_wrapper::{
             FanoutStream, ProtoGenerateRequest, ProtoGenerateResponse, ENGINE_ERROR_MESSAGE,
         },
-        regular::streaming::tests::eof::{complete, scripted_stream},
+        regular::streaming::tests::eof::{complete, scripted_stream, status_stream},
         sequential_pd::sequential_prefill_side,
     },
 };
@@ -111,6 +111,66 @@ impl FanoutChild for CompleteThenFailing {
 
     fn defer_abort_within(self, _bound: Duration) -> Self {
         self
+    }
+}
+
+#[tokio::test]
+async fn a_worker_credential_refusal_in_trailers_is_safe_in_collected_and_streamed_answers() {
+    use axum::body::to_bytes;
+    use http::{HeaderMap, HeaderValue};
+
+    use crate::routers::{
+        common::sse::sse_channel,
+        grpc::{
+            context::DispatchMetadata,
+            utils::stream_failure::{send_stream_failure, StreamFailure, StreamSource},
+        },
+    };
+
+    let dispatch = DispatchMetadata {
+        request_id: "request".into(),
+        model: "model".into(),
+        created: 1,
+        weight_version: None,
+        selection: None,
+    };
+    let source = StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_CHAT);
+    let check = |bytes: &[u8]| {
+        let text = std::str::from_utf8(bytes).expect("text");
+        assert!(!text.contains("echoed-key"), "{text}");
+        assert!(
+            text.contains("the worker refused the gateway's credentials"),
+            "{text}"
+        );
+    };
+    for code in ["7", "16"] {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static(code));
+        trailers.insert(
+            "grpc-message",
+            HeaderValue::from_static("Bearer%20echoed-key"),
+        );
+        let status = tonic::Status::from_header_map(&trailers).expect("the worker's status");
+        assert!(status.message().contains("echoed-key"));
+        for side in [None, Some(PdSide::Decode), Some(PdSide::Prefill)] {
+            let mut stream = ChunkThenFailing(Some(status.clone()), false);
+            let response = collect_stream_responses(&mut stream, "Worker", side, None)
+                .await
+                .err()
+                .expect("failed after the chunk");
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert!(is_retryable_response(&response));
+            check(&to_bytes(response.into_body(), 4096).await.expect("body"));
+        }
+        for failure in [
+            StreamFailure::upstream(status.clone(), 1),
+            StreamFailure::prefill(status),
+        ] {
+            let (tx, mut rx) = sse_channel();
+            send_stream_failure(&tx, &failure, &source).await;
+            drop(tx);
+            check(&rx.recv().await.expect("error event").expect("frame"));
+        }
     }
 }
 
@@ -734,6 +794,84 @@ async fn a_prefill_message_above_the_receive_bound_ends_the_sequential_drain_for
     };
     assert_eq!(failure.status(), StatusCode::BAD_GATEWAY);
     assert!(!is_retryable_response(&failure));
+}
+
+/// A collected stream's constraint refusal is a 400 in the worker's words, on any side.
+#[tokio::test]
+async fn a_collected_constraint_refusal_is_the_requests_400_in_the_workers_words() {
+    let why = "Invalid structured outputs: Invalid range: minimum greater than maximum";
+    let status = smg_grpc_client::constraint_refused_status(why);
+    for side in [None, Some(PdSide::Prefill), Some(PdSide::Decode)] {
+        let response = stream_failed(side, "Single", &status, None);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{side:?}");
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "unsupported_constraint",
+            "{side:?}"
+        );
+        assert!(!is_retryable_response(&response), "{side:?}");
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["error"]["message"], why, "{side:?}");
+    }
+}
+
+/// A constraint refusal on the sequential prefill drain is the request's 400, charging no breaker.
+#[tokio::test]
+async fn a_constraint_refusal_on_the_sequential_prefill_drain_is_the_requests_400() {
+    let why = "Invalid structured outputs: Invalid range: minimum greater than maximum";
+    let prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://prefill:30001")
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let workers = WorkerSelection::Disaggregated {
+        encode_assignments: None,
+        prefill: Arc::clone(&prefill),
+        decode: Arc::clone(&prefill).into(),
+        runtime_type: RuntimeType::Vllm,
+    };
+    let request = ProtoGenerateRequest::Vllm(Box::default());
+    for streaming in [false, true] {
+        let refusal = smg_grpc_client::constraint_refused_status(why);
+        // The drain samples the breaker only for a status that has a sample:
+        // a refusal has none. (A 400 is no breaker failure under the default
+        // retryable codes, so the breaker's state alone would not show it.)
+        assert_eq!(refusal.breaker_status(), None, "{streaming}");
+        let (stream, _server) = status_stream(&refusal).await;
+        let ledger = AttemptLedger::default();
+        let Err(response) = sequential_prefill_side(
+            &PdSides::of(&workers, &ledger, &request, streaming),
+            Box::pin(async move { Ok::<_, tonic::Status>(stream) }),
+            PrefillLoadGuard::Unbounded {
+                _guard: WorkerLoadGuard::with_key(Arc::clone(&prefill), None),
+            },
+        )
+        .await
+        else {
+            panic!("the sequential prefill drain failed (streaming {streaming})");
+        };
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{streaming}");
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "unsupported_constraint",
+            "{streaming}"
+        );
+        assert!(!is_retryable_response(&response), "{streaming}");
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["error"]["message"], why, "{streaming}");
+        assert!(prefill.circuit_breaker_can_execute(), "{streaming}");
+    }
 }
 
 #[tokio::test]

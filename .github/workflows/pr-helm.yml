@@ -1,8 +1,9 @@
 name: PR Helm Chart
 
-# The chart's own checks on a pull request that touches it: `helm lint` and
-# the alert rule unit tests (deploy/helm/smg/tests/rules/run.sh, which renders
-# the PrometheusRule and replays every test file against it with promtool).
+# The chart's own checks on a pull request that touches it: `helm lint`, the
+# alert rule unit tests (deploy/helm/smg/tests/rules/run.sh, which renders the
+# PrometheusRule and replays every test file against it with promtool), and the
+# Gateway API template/schema tests (deploy/helm/smg/tests/gateway-api/run.sh).
 on:
   pull_request:
     paths:
@@ -56,3 +57,12 @@ jobs:
 
       - name: Run the alert rule tests
         run: bash deploy/helm/smg/tests/rules/run.sh
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run the Gateway API render tests
+        run: |
+          python -m pip install pyyaml
+          bash deploy/helm/smg/tests/gateway-api/run.sh

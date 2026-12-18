@@ -1,5 +1,4 @@
-//! The cases of a generation's lists by role, which stand where the build
-//! holds the engine over worker lists.
+//! A generation keeps the facts from its first successful list build, with one cell per role.
 #![cfg(feature = "in-process")]
 
 use std::{
@@ -32,7 +31,6 @@ const DECODE: &str = "http://decode-0:8000";
 const ENCODE: &str = "http://encode-0:8000";
 const STRAY: &str = "http://stray-0:8000";
 
-/// A holder with the store it writes.
 struct Replica {
     store: MemoryStore,
     objects: Objects<Members>,
@@ -46,8 +44,6 @@ impl Replica {
         }
     }
 
-    /// Write the row at `url`, of `role` and with its image bit, through
-    /// the holder: the row's id.
     fn write(&self, url: &str, role: Role, vision: bool) -> WorkerId {
         let facts = WorkerFacts {
             key: url.to_string(),
@@ -63,7 +59,6 @@ impl Replica {
         written.expect("the store takes the write").id()
     }
 
-    /// Remove the row at `url` through the holder.
     fn remove(&self, url: &str) {
         let row = self.objects.read_row_under(url).expect("a row");
         let removed = self.objects.remove(&self.store, row.id, row.revision);
@@ -76,7 +71,6 @@ impl Replica {
         assert!(self.objects.registry().register(stray).is_some());
     }
 
-    /// The model's generation, as the registry holds it.
     fn generation(&self) -> Arc<Members> {
         let registry = self.objects.registry();
         registry
@@ -84,8 +78,6 @@ impl Replica {
             .expect("the model's generation")
     }
 
-    /// The address of each of `generation`'s workers of `role`, as the
-    /// holder lends them, with the image bit lent with each.
     fn lent<'a>(&self, generation: &'a Members, role: Role) -> Vec<(&'a str, bool)> {
         let list = self.objects.lent(generation, role);
         let facts = list.facts.expect("the holder lends facts");
@@ -101,7 +93,6 @@ fn engine() -> InProcess {
     InProcess::new(AppliedSpec::validate(&document).expect("the preset validates"))
 }
 
-/// A single request with the list its host hands for it.
 struct Asks<'a>(Request<'a>, LentList<'a>);
 
 impl RequestMaker for Asks<'_> {
@@ -120,9 +111,7 @@ impl LendsLists for Asks<'_> {
     }
 }
 
-/// The holder lends each role's workers of a generation in the registry's
-/// order, with a cell of its own and with the image bit its rows state of
-/// each. The engine's records of the list carry the bit.
+/// For single workers, the row's vision bit must reach the engine's records in registry order.
 #[test]
 fn each_role_is_lent_in_the_registrys_order_with_its_rows_facts() {
     let replica = Replica::new();
@@ -155,19 +144,16 @@ fn each_role_is_lent_in_the_registrys_order_with_its_rows_facts() {
     assert_eq!(take_images, [false, true]);
 }
 
-/// The holder lends each worker with its row's id, and a decision over the
-/// list names its targets by those ids and by their places in the list lent:
-/// a retry that names a row is passed over that row's worker. No row's id
-/// is zero, which would state none.
+/// Zero means no id. Retries skip tried row ids, but positions index the lent list.
 #[test]
 fn a_decision_over_a_lent_list_names_its_targets_by_their_rows_ids() {
     let replica = Replica::new();
-    // A worker with no row stands first among the members and in no list.
+    // Putting the stray first makes registry positions differ from lent positions.
     replica.register_stray();
     let first = replica.write(SINGLE_0, Role::Single, false);
     let second = replica.write(SINGLE_1, Role::Single, false);
     assert!(first != WorkerId(0) && second != WorkerId(0));
-    // A decision takes a worker that is ready: its connect signal.
+    // A worker must be ready for this decision.
     for url in [SINGLE_0, SINGLE_1] {
         let row = replica.objects.read_row_under(url).expect("a row");
         replica
@@ -206,9 +192,6 @@ fn a_decision_over_a_lent_list_names_its_targets_by_their_rows_ids() {
     }
 }
 
-/// A join publishes another generation: its lists hold the new worker with
-/// its row's facts, beside cells of their own. The generation before stands
-/// as it was for who holds it.
 #[test]
 fn a_join_publishes_a_generation_that_lends_the_new_worker() {
     let replica = Replica::new();
@@ -230,7 +213,6 @@ fn a_join_publishes_a_generation_that_lends_the_new_worker() {
     assert_eq!(replica.objects.unstated(), 0);
 }
 
-/// A leave publishes another generation, whose lists hold the rest.
 #[test]
 fn a_leave_publishes_a_generation_that_lends_the_rest() {
     let replica = Replica::new();
@@ -242,9 +224,6 @@ fn a_leave_publishes_a_generation_that_lends_the_rest() {
     assert_eq!(replica.objects.unstated(), 0);
 }
 
-/// A row whose facts change has its object replaced, which publishes
-/// another generation: its lists state the row's new facts. The generation
-/// before keeps what its first ask read.
 #[test]
 fn a_replacement_publishes_a_generation_with_the_rows_new_facts() {
     let replica = Replica::new();
@@ -260,9 +239,7 @@ fn a_replacement_publishes_a_generation_with_the_rows_new_facts() {
     assert_eq!(replica.objects.unstated(), 0);
 }
 
-/// A generation another writer of the registry published, over the same
-/// members, is lent as any other: the holder reads its rows at the first
-/// ask, and no ask waits for a write of the holder's.
+/// With the same members, another writer's generation needs no intervening holder write.
 #[test]
 fn a_generation_another_writer_published_is_lent_with_the_rows_facts() {
     let replica = Replica::new();
@@ -277,9 +254,7 @@ fn a_generation_another_writer_published_is_lent_with_the_rows_facts() {
     assert_eq!(replica.objects.unstated(), 0);
 }
 
-/// A worker another writer registered has no row with the holder: it is
-/// left out of the lists and counted, so every worker lent states its
-/// row's id.
+/// Omitting workers without rows ensures every worker in the lent list has a row id.
 #[test]
 fn a_member_with_no_row_is_left_out_and_counted() {
     let replica = Replica::new();
@@ -295,9 +270,6 @@ fn a_member_with_no_row_is_left_out_and_counted() {
     assert_eq!(ids, [Some(row)]);
 }
 
-/// A generation first asked once its worker's row left reads no row for
-/// that worker: it is lent without it, and the worker is counted. The
-/// registry holds the next generation by then.
 #[test]
 fn a_generation_first_asked_once_its_worker_left_is_lent_without_it() {
     let replica = Replica::new();
@@ -313,9 +285,7 @@ fn a_generation_first_asked_once_its_worker_left_is_lent_without_it() {
     assert_eq!(replica.objects.unstated(), 1);
 }
 
-/// A generation first asked once its worker's object was replaced reads no
-/// row's object for that worker: it is lent without it, and never with the
-/// facts of the object that took its place. The worker is counted.
+/// A first read after replacement must never pair the old object with its successor's facts.
 #[test]
 fn a_generation_first_asked_once_its_worker_was_replaced_is_lent_without_it() {
     let replica = Replica::new();
@@ -330,8 +300,6 @@ fn a_generation_first_asked_once_its_worker_was_replaced_is_lent_without_it() {
     assert_eq!(replica.objects.unstated(), 1);
 }
 
-/// Asks of one generation that meet at its first ask cut its lists once:
-/// each is lent the same list, and the holder's rows are read once.
 #[test]
 fn asks_that_meet_at_a_generations_first_ask_cut_its_lists_once() {
     let replica = Replica::new();
@@ -349,14 +317,11 @@ fn asks_that_meet_at_a_generations_first_ask_cut_its_lists_once() {
         lent.collect()
     });
     assert!(lists.iter().all(|list| Arc::ptr_eq(list, &lists[0])));
-    // The worker with no row is left out, and counted once for each read
-    // of the rows.
+    // The stray worker increments the count once per read of the rows.
     assert_eq!(replica.objects.unstated(), 1, "one read of the rows");
 }
 
-/// A generation is cut with one answer a member. Answers of another count
-/// are refused where the lists are cut, the generation stays uncut, and its
-/// next ask cuts it.
+/// The builder needs one answer per member. A mismatch must leave the generation free to retry.
 #[test]
 fn facts_of_another_count_than_the_members_are_refused() {
     let replica = Replica::new();
@@ -369,8 +334,7 @@ fn facts_of_another_count_than_the_members_are_refused() {
     assert_eq!(replica.lent(&generation, Role::Single), [(SINGLE_0, true)]);
 }
 
-/// A model's last worker leaves: the registry holds no generation of the
-/// model. A generation of no member lends empty lists.
+/// The registry drops a model's generation when its last worker leaves.
 #[test]
 fn a_generation_of_no_member_lends_empty_lists() {
     let replica = Replica::new();
@@ -384,7 +348,130 @@ fn a_generation_of_no_member_lends_empty_lists() {
     assert_eq!(replica.objects.unstated(), 0);
 }
 
-/// The cases of an encode request's columns, in a file of their own.
+/// A controller fills only unset runtimes with the number it publishes for the runtime and wire.
+#[cfg(feature = "controller")]
+#[test]
+fn a_controllers_holder_lends_its_own_number_for_a_row_that_states_no_runtime() {
+    use std::collections::BTreeMap;
+
+    use crate::{
+        engine::{view::WireModes, DemandFacts},
+        worker_host::wire_number,
+    };
+
+    let lent_by = |objects: Objects<Members>, told: u32| {
+        let store = MemoryStore::new();
+        let replica = Replica { store, objects };
+        for (url, kind, modes, runtime) in [
+            (SINGLE_0, "vllm", WireModes::GRPC, 0),
+            (SINGLE_1, "", WireModes::NONE, 0),
+            (STRAY, "vllm", WireModes::GRPC, 7),
+        ] {
+            let facts = WorkerFacts {
+                key: url.to_string(),
+                engine: url.to_string(),
+                incarnation: 1,
+                role: Role::Single,
+                models: vec![MODEL.to_string()],
+                dp_size: 1,
+                engine_kind: kind.to_string(),
+                wire_modes: modes,
+                demand_facts: DemandFacts {
+                    runtime,
+                    ..DemandFacts::default()
+                },
+                wire_number: told,
+                ..WorkerFacts::default()
+            };
+            let written = replica
+                .objects
+                .upsert(&replica.store, facts, Registrant::Control);
+            written.expect("the store takes the write");
+        }
+        let generation = replica.generation();
+        let list = replica.objects.lent(&generation, Role::Single);
+        let facts = list.facts.expect("the holder lends facts");
+        let urls = list.workers.iter().map(|worker| worker.url().to_owned());
+        let lent: BTreeMap<String, u32> = urls
+            .zip(facts.iter().map(|fact| fact.demands.runtime))
+            .collect();
+        [SINGLE_0, SINGLE_1, STRAY].map(|url| lent[url])
+    };
+    let holder = || Objects::new(Arc::new(WorkerRegistry::new()));
+    let over_grpc = wire_number("vllm", WireModes::GRPC);
+    let unnamed = wire_number("", WireModes::NONE);
+    assert_ne!(over_grpc, unnamed);
+    assert_eq!(
+        lent_by(holder().numbering_wires(), 0),
+        [over_grpc, unnamed, 7],
+        "a controller's holder"
+    );
+    // Without wire numbering, even a follower lends the row's runtime and ignores the wire number.
+    assert_eq!(lent_by(holder(), 0), [0, 0, 7], "in a host's own process");
+    assert_eq!(lent_by(holder(), over_grpc), [0, 0, 7], "a following host");
+}
+
+/// On first use the ring spans all roles, excluding workers without rows. The holder reuses
+/// the model's last ring if it still has it.
+#[test]
+fn a_generations_ring_holds_every_roles_workers_under_their_rows_ids() {
+    use crate::policies::consistent_hashing::LentRing;
+
+    let replica = Replica::new();
+    replica.register_stray();
+    let rows = [
+        (SINGLE_0, replica.write(SINGLE_0, Role::Single, false)),
+        (PREFILL, replica.write(PREFILL, Role::Prefill, false)),
+        (DECODE, replica.write(DECODE, Role::Decode, false)),
+        (ENCODE, replica.write(ENCODE, Role::Encode, false)),
+    ];
+    let generation = replica.generation();
+    let ring = replica.objects.ring(&generation, MODEL);
+    let again = replica.objects.ring(&generation, MODEL);
+    assert!(ptr::eq(ring, again), "laid once a generation");
+
+    // Walks by id and address must visit the same workers in the same order.
+    let walked = |ring: &MembersRing| {
+        let (mut ids, mut urls) = (Vec::new(), Vec::new());
+        ring.walk_ids(0, &mut |id| {
+            ids.push(id);
+            false
+        });
+        ring.walk(0, &mut |url| {
+            urls.push(url.to_owned());
+            false
+        });
+        (ids, urls)
+    };
+    let (ids, urls) = walked(ring);
+    assert_eq!(ids.len(), rows.len(), "the worker with no row is left out");
+    for (id, url) in ids.iter().zip(&urls) {
+        let row = rows.iter().find(|(address, _)| address == url);
+        assert_eq!(row.map(|row| row.1), Some(*id), "{url} by its row's id");
+    }
+
+    replica.write(SINGLE_1, Role::Single, false);
+    let next = replica.generation();
+    let over_kept = replica.objects.ring(&next, MODEL);
+    assert_eq!(walked(over_kept).0.len(), rows.len() + 1);
+    assert_eq!(walked(ring).0, ids, "the earlier generation keeps its ring");
+    let roles = [Role::Single, Role::Prefill, Role::Decode, Role::Encode];
+    let lists = roles.map(|role| replica.objects.lent(&next, role));
+    let over_none = MembersRing::over(lists.into_iter(), None);
+    assert_eq!(walked(over_kept), walked(&over_none), "as laid over none");
+}
+
+#[test]
+fn a_generations_debug_form_prints_no_credential() {
+    let replica = Replica::new();
+    replica.write("http://user:secret@single-0:8000", Role::Single, false);
+    let generation = replica.generation();
+    let shown = || format!("{generation:?}");
+    assert!(!shown().contains("secret"), "no ring laid");
+    replica.objects.ring(&generation, MODEL);
+    assert!(!shown().contains("secret"), "its ring laid");
+}
+
 mod encode;
-/// The cases of a pair's classes, in a file of their own.
+mod gateway_pairing;
 mod pairs;

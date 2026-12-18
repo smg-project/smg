@@ -324,6 +324,59 @@ fn the_balance_rule_spills_to_every_row_of_the_least_booked_worker() {
 }
 
 #[test]
+fn the_balance_rule_leads_by_the_row_that_took_the_least_booked_worker() {
+    // The second of three workers is the least booked: 40 apart, 100 over
+    // 90. In another order of the view it stands in the last row, off its
+    // member's place, and that row leads.
+    let (scorer, pool) = booked(32, 1.5, &[100, 60, 80]);
+    let turned: Vec<Candidate> = [2, 0, 1]
+        .iter()
+        .enumerate()
+        .map(|(position, &row)| Candidate {
+            position: position as u32,
+            ..pool[row]
+        })
+        .collect();
+    assert_eq!(led(&scorer, &turned, 0, SECOND), Some(2));
+
+    // Two rows of one worker behind the row of the least booked one: the
+    // lead is told by the place of the row that took its member, and no
+    // row of the other worker leads.
+    let pool = self::pool(2);
+    let listed = [
+        pool[0],
+        Candidate {
+            position: 1,
+            dp_rank: 1,
+            ..pool[0]
+        },
+        Candidate {
+            position: 2,
+            ..pool[1]
+        },
+    ];
+    let scorer = self::scorer(32, 1.5, 5);
+    led(&scorer, &listed, 0, SECOND);
+    book(&scorer, &listed, 0, 100, SECOND);
+    let turned = [
+        Candidate {
+            position: 0,
+            ..pool[1]
+        },
+        Candidate {
+            position: 1,
+            ..pool[0]
+        },
+        Candidate {
+            position: 2,
+            dp_rank: 1,
+            ..pool[0]
+        },
+    ];
+    assert_eq!(led(&scorer, &turned, 0, SECOND), Some(0));
+}
+
+#[test]
 fn the_preset_places_a_prefill_request_by_its_size_and_books_what_is_issued() {
     let engine = PolicySpec::preset("bucket")
         .expect("the preset's form")
@@ -457,4 +510,24 @@ fn rows_that_state_counts_are_scored_as_rows_that_state_none() {
     let [bare, counted] = said(Phase::Decode, 400, 16 * SECOND);
     assert_eq!(bare, counted, "a phase the scorer orders nothing at");
     assert_eq!(bare.2, None);
+}
+
+/// Loads at the top of their type are seated as any others. No load
+/// reads under the value the pass starts its least from, so the first
+/// worker seated holds the least, nothing spills, and each size's owner
+/// leads.
+#[test]
+fn loads_at_the_top_of_their_type_are_seated() {
+    let (scorer, pool) = booked(64, 1.5, &[1, 1, 1]);
+    {
+        let partition = of(&scorer, "m");
+        let mut listed = partition.lock();
+        for member in &mut listed.members {
+            member.load = u64::MAX;
+        }
+    }
+    // An even split of the span over three workers.
+    assert_eq!(led(&scorer, &pool, 100, SECOND), Some(0));
+    assert_eq!(led(&scorer, &pool, 2_000, SECOND), Some(1));
+    assert_eq!(led(&scorer, &pool, 4_000, SECOND), Some(2));
 }

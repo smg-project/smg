@@ -301,3 +301,33 @@ async fn middleware_attaches_request_meta_extension() {
         .unwrap();
     assert_eq!(std::str::from_utf8(&body).unwrap(), "auth:tenant-a");
 }
+
+#[cfg(feature = "gateway-api")]
+#[test]
+fn request_meta_copies_inference_pool_scope_by_arc_and_omits_when_absent() {
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::routers::inference_pool::{scope_of_meta, InferencePoolScope};
+
+    let state = resolution_state();
+
+    // Absent -> none.
+    let unscoped_req = Request::builder().uri("/").body(Body::empty()).unwrap();
+    let unscoped_meta =
+        resolve_route_request_meta(&state, &unscoped_req).expect("a tenant resolves");
+    assert!(scope_of_meta(Some(&unscoped_meta)).is_none());
+
+    // Present -> exact same Arc copied into RouteRequestMeta.
+    let scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "llama-stable").unwrap(),
+        None,
+    ));
+    let mut scoped_req = Request::builder().uri("/").body(Body::empty()).unwrap();
+    scoped_req.extensions_mut().insert(Arc::clone(&scope));
+
+    let scoped_meta = resolve_route_request_meta(&state, &scoped_req).expect("a tenant resolves");
+    let propagated = scoped_meta
+        .extension::<Arc<InferencePoolScope>>()
+        .expect("InferencePoolScope propagated into RouteRequestMeta");
+    assert!(Arc::ptr_eq(propagated, &scope));
+}

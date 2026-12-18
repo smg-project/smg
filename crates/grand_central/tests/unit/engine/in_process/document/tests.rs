@@ -4,7 +4,7 @@
 //! the engine's task.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     panic::{catch_unwind, AssertUnwindSafe},
     rc::Rc,
     sync::{
@@ -15,11 +15,12 @@ use std::{
     time::Instant,
 };
 
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
 use super::{InForce, Loaded, SpecHandle};
 use crate::{
-    document::spec::{AppliedSpec, BindingSpec, Match, Pairing, PolicySpec},
+    document::spec::{AppliedSpec, BindingSpec, Match, Pairing, PolicySpec, ProfileNames},
     engine::{
         decision::{Decision, Target, Targets},
         decision_engine::{Decides, DecisionEngine, DecisionRefused, Request, RequestMaker},
@@ -47,6 +48,9 @@ use crate::{
     },
 };
 
+mod said_two_specs_on;
+mod start_warning;
+
 impl InProcess {
     /// The engine with the document in force, for a case that asks a
     /// function of a decision by itself. The document it shows is never
@@ -59,6 +63,28 @@ impl InProcess {
     /// It is never freed.
     pub(crate) fn standing_spec(&self) -> &'static AppliedSpec {
         &self.loaded().document.spec
+    }
+
+    /// The engine as it holds its document where the process had no number
+    /// left for a name when it took it: no profile a request may name bears
+    /// one. The process numbers 65,535 names, and every case shares them,
+    /// so no case spends them. No spec could spend them either: each such
+    /// profile holds a document of its own. The numbers are taken from the
+    /// engine's own document instead. The caller holds the engine alone,
+    /// and so the engine holds its document alone.
+    pub(crate) fn with_no_number(self) -> Self {
+        let mut document = Arc::into_inner(self.document)
+            .expect("an engine no thread shares holds its document alone")
+            .into_inner();
+        let held = Arc::get_mut(&mut document);
+        let held = held.expect("an engine no thread shares holds its document alone");
+        for named in &mut held.named {
+            named.number = None;
+        }
+        Self {
+            document: Arc::new(ArcSwap::new(document)),
+            ..self
+        }
     }
 
     /// [`Loaded::decide_without_lease`] under the document in force, for a
@@ -87,7 +113,8 @@ impl InProcess {
     }
 
     /// [`Loaded::decide_encode_without_lease`] under the document in
-    /// force, for a case of an engine by itself.
+    /// force, for a case of an engine by itself: lent no room for its
+    /// pair's sides' shadows.
     pub(crate) fn decide_encode_without_lease(
         &self,
         maker: &impl LendsLists,
@@ -95,9 +122,22 @@ impl InProcess {
         placed: &mut EncodePlaced,
         now: Instant,
     ) -> Result<Decision, DecisionRefused> {
+        self.decide_encode_without_lease_beside(maker, items, placed, now, None)
+    }
+
+    /// [`Loaded::decide_encode_without_lease`] under the document in
+    /// force, lent `sides` as its caller lends them.
+    pub(crate) fn decide_encode_without_lease_beside(
+        &self,
+        maker: &impl LendsLists,
+        items: EncodeItems<'_>,
+        placed: &mut EncodePlaced,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
+    ) -> Result<Decision, DecisionRefused> {
         let document = self.in_force();
         self.under(&document)
-            .decide_encode_without_lease(maker, items, placed, now)
+            .decide_encode_without_lease(maker, items, placed, None, now, sides)
     }
 
     /// [`Loaded::count_shadow`] under the document in force, for a case of
@@ -105,6 +145,47 @@ impl InProcess {
     pub(crate) fn count_shadow(&self, said: Option<Shadowed>) {
         let document = self.in_force();
         self.under(&document).count_shadow(said);
+    }
+
+    /// [`Loaded::decide_without_lease_beside`] under the document in force,
+    /// for a case of an engine by itself.
+    pub(crate) fn decide_without_lease_beside(
+        &self,
+        maker: &impl LendsLists,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
+    ) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
+        let document = self.in_force();
+        self.under(&document)
+            .decide_without_lease_beside(maker, None, now, sides)
+    }
+
+    /// [`Loaded::count_sides`] under the document in force, for a case of
+    /// an engine by itself.
+    pub(crate) fn count_sides(&self, said: [Option<Shadowed>; 2], again: bool) {
+        let document = self.in_force();
+        self.under(&document).count_sides(said, again);
+    }
+
+    /// [`Loaded::decide_decode_without_lease_beside`] under the document in
+    /// force, for a case of an engine by itself. The case states no date of
+    /// the pair's lease.
+    pub(crate) fn decide_decode_without_lease_beside(
+        &self,
+        maker: &impl LendsLists,
+        held: &Target,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
+    ) -> Result<Decision, DecisionRefused> {
+        let document = self.in_force();
+        self.under(&document).decide_decode_without_lease_beside(
+            maker,
+            held,
+            Default::default(),
+            0,
+            now,
+            sides,
+        )
     }
 }
 
@@ -232,10 +313,23 @@ fn stock_anew(name: &str, number: u64) -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
+/// The stock document `name` under the generation `number`, whose profile
+/// writes a report delay on its count of sends: no count of a stock
+/// document stands under those settings, so a running engine builds the
+/// count new, and it takes a copy.
+fn stock_delayed(name: &str, number: u64) -> AppliedSpec {
+    let mut document = PolicySpec::preset(name).expect("a built-in preset");
+    document.generation = number;
+    let profile = document.profiles.get_mut(name);
+    profile.expect("the preset's profile").sent_report_delay_ms = Some(60_000);
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
 /// A profile's count of sends taken over at the call stands behind the
 /// joins the call tells: a join told of a worker that stands drops nothing
-/// the standing document counted for it. The later document's profile has
-/// another text, so its count is built new and takes the standing one over.
+/// the standing document counted for it. The later document's profile
+/// writes a report delay, so its count is built new and takes a copy of
+/// the standing one's sends.
 /// It stands behind the whole read of the registry the call owes the
 /// engine's task too: that read tells no worker the task holds as joined
 /// again. The case makes the task's two steps itself, the first ahead of
@@ -256,7 +350,7 @@ fn a_count_of_sends_taken_over_stands_behind_the_joins_told_at_an_apply() {
     assert!([id(0), id(1)].contains(&sent_to.id), "a worker that stands");
     assert_eq!(sends_to(&engine, &sent_to), 1, "the send is counted");
 
-    let applied = engine.apply(stock_anew("least_load", 2));
+    let applied = engine.apply(stock_delayed("least_load", 2));
     applied.expect("a number above the standing one");
     assert_eq!(engine.spec().generation(), 2);
     assert_eq!(sends_to(&engine, &sent_to), 1, "behind the told joins");
@@ -271,11 +365,14 @@ fn a_count_of_sends_taken_over_stands_behind_the_joins_told_at_an_apply() {
 /// count, as a dispatch told behind a leave does. A count built new does
 /// not hold that rank once the call returns. A count kept hears no list at
 /// the call: it lets the rank go at the task's next upkeep, where the whole
-/// read the call owes tells every stage the ids that stand.
+/// read the call owes tells every stage the ids that stand. A count under
+/// the standing count's settings is kept, under a profile kept and under
+/// one built anew.
 #[test]
 fn a_send_to_a_worker_that_stands_no_more_is_not_taken_over_at_an_apply() {
     for (later, at_the_call) in [
-        (stock_anew("least_load", 2), 0),
+        (stock_delayed("least_load", 2), 0),
+        (stock_anew("least_load", 2), 1),
         (stock("least_load", 2), 1),
     ] {
         let engine = InProcess::new(stock("least_load", 1));
@@ -520,14 +617,104 @@ fn the_two_words_a_host_reads_by_one_load_turn_where_a_document_is_put_in_force(
     assert_eq!(said(&engine), (Pairing::Strict, true), "what stood");
 }
 
+/// The fourth word a host reads by that load: whether a binding of the
+/// document in force lets a request name its profile
+/// ([`InProcess::takes_profile_names`]). An engine says it as the document
+/// it was made with says it, and it turns each way where a document is put
+/// in force, which a spec a controller pushed is too. A refused apply
+/// leaves the word.
+#[test]
+fn the_word_on_profile_names_turns_where_a_document_is_put_in_force() {
+    use crate::{document::spec::Override, stages::registry::StageRegistry};
+
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let worded = |number: u64, allowed: bool| {
+        let mut document = PolicySpec::preset("random").expect("a built-in preset");
+        document.generation = number;
+        if allowed {
+            document.bindings[0].profile_override = Override::Allowed;
+        }
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+        spec.expect("the document validates")
+    };
+    let engine = InProcess::new(worded(1, false));
+    assert!(!engine.takes_profile_names(), "as it was made");
+    for (number, allowed) in [(2, true), (3, false), (4, true)] {
+        let applied = engine.apply(worded(number, allowed));
+        applied.expect("a number above the standing one");
+        assert_eq!(engine.takes_profile_names(), allowed, "document {number}");
+    }
+    let refused = engine.apply(worded(4, false));
+    assert!(refused.is_err(), "a number not above the standing one");
+    assert!(engine.takes_profile_names(), "what stood");
+    let made = InProcess::new(worded(1, true));
+    assert!(made.takes_profile_names(), "made under the word");
+}
+
+/// The profile a request names is read by one call of the engine, by the
+/// header its host names ([`InProcess::named_profile`]). Under a document
+/// that lets a request name its profile the answer is the header's bytes,
+/// whole: a value that is no text too. A value of the longest name a
+/// frame carries is handed as it is, and a longer one as the one byte no
+/// profile's name holds. A request that states no such header names
+/// nothing, and neither does one that carries no header. Under a document
+/// no binding of which says the word no header is read.
+#[test]
+fn a_requests_profile_is_read_by_the_header_its_host_names() {
+    use crate::{
+        document::spec::Override,
+        engine::{in_process::MAX_NAMED_PROFILE, HeaderRead},
+        stages::registry::StageRegistry,
+    };
+
+    /// A request whose headers must not be read.
+    struct Unread;
+    impl HeaderRead for Unread {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            panic!("the header {name} was read")
+        }
+    }
+
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let engine = |allowed: bool| {
+        let mut document = PolicySpec::preset("random").expect("a built-in preset");
+        if allowed {
+            document.bindings[0].profile_override = Override::Allowed;
+        }
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+        InProcess::new(spec.expect("the document validates"))
+    };
+    let (naming, locked) = (engine(true), engine(false));
+    let header = http::HeaderName::from_static("x-profile");
+    let stating = |value: &[u8]| {
+        let mut headers = http::HeaderMap::new();
+        let value = http::HeaderValue::from_bytes(value).expect("a header's value");
+        headers.insert(&header, value);
+        headers
+    };
+    let read = |headers: &http::HeaderMap| naming.named_profile(headers, &header).to_vec();
+    assert_eq!(read(&stating(b"turns")), b"turns");
+    assert_eq!(read(&stating(b"Turns \xfe.")), b"Turns \xfe.");
+    let longest = vec![b'n'; MAX_NAMED_PROFILE];
+    assert_eq!(read(&stating(&longest)), longest);
+    let longer = vec![b'n'; MAX_NAMED_PROFILE + 1];
+    assert_eq!(read(&stating(&longer)), [0xff]);
+    assert!(read(&http::HeaderMap::new()).is_empty());
+    assert!(naming.named_profile(&(), &header).is_empty());
+    assert!(
+        locked.named_profile(&Unread, &header).is_empty(),
+        "not read"
+    );
+}
+
 /// Whether some decision of one of a request's phases places by a ring
 /// under the document in force ([`InProcess::needs_ring`]). The whole
 /// document's word is read first: under a document with no ring picker no
-/// phase needs one. Where a ring picker stands under the single phase
-/// alone, a single request needs the ring and a pair's two phases need
-/// none: a ring that another phase's profile alone needs is not read for
-/// them. A request of several phases needs it where one of them does. The
-/// word is the document's in force, and turns where one is applied.
+/// phase needs one. Here the pair uses round robin and the single binding
+/// uses a ring. A request needs a ring if any of its phases does. The
+/// word is the document's in force. An engine says it as the document it
+/// was made with says it, and it turns each way where one is applied. A
+/// refused apply leaves the word.
 #[test]
 fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
     use crate::engine::view::Phase;
@@ -542,19 +729,33 @@ fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
     assert!(!engine.needs_ring(&single), "no ring picker");
     assert!(!engine.needs_ring(&pair), "no ring picker");
 
-    // A ring picker under the single phase alone, ahead of a plain
-    // binding of every phase.
-    let mut ringed = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
-    let mut rest = plain();
-    ringed.profiles.append(&mut rest.profiles);
-    ringed.bindings[0].matcher.phase = vec![Phase::Single];
-    ringed.bindings.append(&mut rest.bindings);
-    let applied = engine.apply(checked(ringed, 2));
+    // Pair requests take the plain binding ahead of the ring picker.
+    let ringed = || {
+        let pair = PolicySpec::pair_presets("round_robin", "round_robin");
+        let mut document = pair.expect("the pair presets");
+        let mut rest = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+        document.profiles.append(&mut rest.profiles);
+        document.bindings.append(&mut rest.bindings);
+        document
+    };
+    let applied = engine.apply(checked(ringed(), 2));
     applied.expect("a number above the standing one");
     assert!(engine.needs_ring(&single), "the single phase's picker");
     assert!(!engine.needs_ring(&pair), "another phase's ring");
     assert!(engine.needs_ring(&[Phase::Prefill, Phase::Single]));
     assert!(!engine.needs_ring(&[]), "no phase");
+
+    // The word turns back where a document with no ring picker is put in
+    // force, and a refused apply leaves it.
+    let applied = engine.apply(checked(plain(), 3));
+    applied.expect("a number above the standing one");
+    assert!(!engine.needs_ring(&single), "no ring picker again");
+    let refused = engine.apply(checked(ringed(), 3));
+    assert!(refused.is_err(), "a number not above the standing one");
+    assert!(!engine.needs_ring(&single), "what stood");
+    let made = InProcess::new(checked(ringed(), 1));
+    assert!(made.needs_ring(&single), "made under the word");
+    assert!(!made.needs_ring(&pair), "another phase's ring");
 }
 
 /// A word of a lease issued under a document that was replaced since is
@@ -983,7 +1184,7 @@ fn a_document_holds_each_profile_once_whatever_generations_made_them() {
                         model: name.clone(),
                         ..Match::default()
                     },
-                    profile: Some(name),
+                    profile: Some(ProfileNames::One(name)),
                     ..BindingSpec::default()
                 };
                 document.bindings.insert(0, elsewhere);
@@ -1285,7 +1486,6 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
             })
         });
         added.expect("a free name");
-        // The registration built one scorer, to ask its name.
         scored.lock().clear();
         let scoring = |document: &mut PolicySpec| {
             let profile = document.profiles.get_mut("random");
@@ -1362,7 +1562,11 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
 /// it: the count takes the send once.
 #[test]
 fn an_older_requests_send_is_counted_once_by_the_count_in_force() {
-    for later in [stock_anew("least_load", 2), stock("least_load", 2)] {
+    for later in [
+        stock_delayed("least_load", 2),
+        stock_anew("least_load", 2),
+        stock("least_load", 2),
+    ] {
         let engine = InProcess::new(stock("least_load", 1));
         let members = PublishedList::new(pool(2));
         let asks = Asks::of(request(), Some(&members));
@@ -1629,6 +1833,27 @@ fn an_entry_between_an_applys_two_stores_reads_a_document_the_engine_held() {
     assert_eq!(engine.in_force().spec.generation(), 2, "the number stands");
 }
 
+/// The call that puts a document in force holds the digest a hello reads
+/// from ahead of its store to behind it, so a hello made between states the
+/// new document's digest and never the standing one's.
+#[cfg(feature = "follower")]
+#[test]
+fn a_hello_between_an_applys_store_and_its_digest_waits_for_the_digest() {
+    let engine = InProcess::new(stock("random", 1));
+    let digest = engine.digest_in_force();
+    let held = Arc::new(Mutex::new(None));
+    let (seen, read) = (Arc::clone(&held), Arc::clone(&digest));
+    behind_the_store(move || *seen.lock() = Some(read.0.try_lock().is_none()));
+    let applied = engine.apply(stock("least_load", 2));
+    applied.expect("a number above the standing one");
+    assert_eq!(
+        *held.lock(),
+        Some(true),
+        "the digest is held behind the store"
+    );
+    assert_eq!(digest.get(), engine.in_force().spec.digest());
+}
+
 /// An entry made while a thread's own storage is torn down answers, and
 /// does not panic: where the thread's kept document is gone already, the
 /// entry reads the engine's cell. A value the thread holds from ahead of
@@ -1658,4 +1883,28 @@ fn a_public_value_that_holds_a_document_is_send_and_sync() {
     sent::<Placement<'static>>();
     sent::<PlacementSide>();
     sent::<DecisionGuard<&'static InProcess>>();
+}
+
+thread_local! {
+    /// What a case runs behind an apply's store of its document, once. A
+    /// thread that kept no document reads the new one of the engine's
+    /// cell there, while the call that put it in force still runs.
+    static BEHIND_THE_STORE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Runs the case's step, where one is set, and takes it away.
+///
+/// [`InProcess::apply`] calls it under the test gate, behind the store of
+/// its document. A case reaches that instant by this call alone. A hook
+/// that every build kept would cost each apply a load and a branch.
+pub(super) fn run_behind_the_store() {
+    if let Some(step) = BEHIND_THE_STORE.with(RefCell::take) {
+        step();
+    }
+}
+
+/// Runs `step` behind the store of the next document that this thread
+/// puts in force, once.
+pub(in crate::engine::in_process) fn behind_the_store(step: impl FnOnce() + 'static) {
+    BEHIND_THE_STORE.with(|behind| *behind.borrow_mut() = Some(Box::new(step)));
 }

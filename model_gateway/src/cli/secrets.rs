@@ -1,8 +1,4 @@
-//! The secrets the command line, the environment or a file can give (the
-//! serving key, the tenant keys, the control-plane keys, the store URLs):
-//! the names of their sources and the one resolution rule, with the
-//! environment lookup as a parameter. A file is read by the library's rules
-//! (`crate::config::secrets`), the ones a reload of the keys reads it by.
+//! Resolve serving, tenant and control-plane keys and store URLs from flags, environment or files.
 
 use std::path::{Path, PathBuf};
 
@@ -16,20 +12,14 @@ use crate::{
     server::posture::SecretSource,
 };
 
-/// A secret the command line, the environment or a file can give: the
-/// names of its sources, for the resolution and for the refusals. A
-/// refusal names sources and paths; none carries a value.
+/// Flags take precedence over their environment variables for both values and file paths.
+/// Reject a value or list alongside a file. Ranking them could silently select a stale secret.
+/// Errors may name sources and paths, never secret values.
 pub(crate) struct SecretSetting {
-    /// The file's names: what the secret is, the field a bad file is
-    /// reported under, the shape of an entry.
     rules: SecretFile,
-    /// The flag taking the value.
     flag: &'static str,
-    /// The environment variable taking the value.
     env: &'static str,
-    /// The flag naming a file that holds the value.
     file_flag: &'static str,
-    /// The environment variable naming that file.
     file_env: &'static str,
 }
 
@@ -81,20 +71,14 @@ pub(crate) const REDIS_URL_SETTING: SecretSetting = SecretSetting {
     file_env: "SMG_REDIS_URL_FILE",
 };
 
-/// An environment lookup: the value of a variable, `None` when it is not
-/// set, and a refusal when it is set to bytes that are not UTF-8 (a source
-/// that is set but unusable is refused, not passed over as unset). A
-/// parameter rather than `std::env::var` so a test need not touch the
-/// process environment.
+/// Return `None` only for an unset variable. Reject non-UTF-8 values by variable name.
+/// Tests supply a lookup to avoid changing the process environment.
 pub(crate) type EnvLookup<'a> = &'a dyn Fn(&str) -> ConfigResult<Option<String>>;
 
-/// The process environment as an [`EnvLookup`].
 pub(crate) fn process_env(name: &str) -> ConfigResult<Option<String>> {
     env_value(name, std::env::var_os(name))
 }
 
-/// A variable's raw value as a string: `None` when the variable is unset,
-/// a refusal naming the variable when its bytes are not UTF-8.
 pub(crate) fn env_value(
     name: &str,
     raw: Option<std::ffi::OsString>,
@@ -110,7 +94,6 @@ pub(crate) fn env_value(
 }
 
 impl SecretSetting {
-    /// The file the flag or, failing that, the environment names.
     pub(crate) fn file(
         &self,
         flag_value: Option<&Path>,
@@ -122,8 +105,6 @@ impl SecretSetting {
         })
     }
 
-    /// The refusal for a value and a file given together: ranking them
-    /// would honour a stale secret in silence.
     fn given_twice(&self) -> ConfigError {
         ConfigError::IncompatibleConfig {
             reason: format!(
@@ -133,13 +114,8 @@ impl SecretSetting {
         }
     }
 
-    /// The value of a single-valued secret and its source: the flag's,
-    /// else the environment's, else the content of the file the flag or the
-    /// environment names ([`SecretFile::value`]: one line, trimmed, an
-    /// empty or longer file refused); the environment's value has its
-    /// surrounding whitespace dropped like the file's. A value and a file
-    /// together are refused. An empty value from the flag or the
-    /// environment passes here and is refused where the value is validated.
+    /// Trim environment values and read files with [`SecretFile::value`]. Without a file,
+    /// empty flag or environment values pass through for rejection during validation.
     pub(crate) fn resolve_value(
         &self,
         flag_value: Option<&str>,
@@ -160,14 +136,8 @@ impl SecretSetting {
         }
     }
 
-    /// The entries of a list-valued secret and their source: the flag's
-    /// occurrences, else the environment's value split at ',' and at line
-    /// ends, else the lines of the file the flag or the environment names
-    /// ([`SecretFile::entries`]); blank entries and `#` comment lines are
-    /// skipped and the whitespace around an entry dropped. Entries and a
-    /// file together are refused, and so is a source that is set but holds
-    /// no entry: the source was meant to close the routes its keys guard,
-    /// and an empty one would leave them open.
+    /// Use repeated flags as given. For environment values, split on commas and newlines
+    /// with [`entries_of`] and reject empty lists for the same reason as [`SecretFile::entries`].
     pub(crate) fn resolve_entries(
         &self,
         flag_values: &[String],

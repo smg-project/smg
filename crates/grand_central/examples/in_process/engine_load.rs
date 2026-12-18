@@ -1,20 +1,5 @@
-//! A stage of the program's own, added in code: a scorer that weighs a
-//! data-parallel engine as a whole.
-//!
-//! A stage is handed one record for each rank of such an engine. Each record
-//! states which engine of its list it is a rank of ([`Candidate::engine`]).
-//!
-//! [`EngineLoad`] adds up the requests in flight over the ranks of each
-//! engine, and scores highest the ranks of the engine that holds the fewest. A
-//! request then goes to an idle engine before it goes to an idle rank of a
-//! busy one.
-//!
-//! The sums count every rank the stage is handed, the ones a filter dropped
-//! too: a rank that is refused for its load still loads its engine.
-//!
-//! A program adds the stage to the catalog it validates its document over
-//! ([`stages`]) and names it in a profile's `score` list
-//! ([`decided_by_engine_load`]).
+//! [`EngineLoad`] favors an idle data-parallel engine over an idle rank on a busy one.
+//! Add the scorer to the spec with [`decided_by_engine_load`] and validate against [`stages`].
 
 use std::cell::RefCell;
 
@@ -24,19 +9,16 @@ use smg_grand_central::{
     stages::{Lifecycle, StageRegistry, StageRegistryError},
 };
 
-/// The name a document's `score` list names the scorer by.
 pub const ENGINE_LOAD: &str = "engine-load";
 
-/// Scores each record by the requests in flight on its whole engine. The score
-/// is `1` where the engine holds none. It is `0` for the engine that holds the
-/// most among the engines of the records scored.
+/// Each candidate represents one rank. Even filtered ranks still load their engine,
+/// so sum all requests in flight by [`Candidate::engine`] and favor lower totals.
+/// Idle engines score `1`. The busiest engine among kept ranks scores `0` unless all are idle.
 #[derive(Debug)]
 pub struct EngineLoad;
 
 thread_local! {
-    /// The sums of the decision under way, one an engine. A thread keeps
-    /// them between its decisions, so a decision allocates nothing once
-    /// its thread has decided over as many engines.
+    /// Each thread reuses the sums without allocating while the engine indices fit.
     static HELD: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -56,12 +38,10 @@ impl Scorer for EngineLoad {
     ) -> TieBand {
         let engine_of = |row: u32| candidates[row as usize].engine as usize;
         HELD.with_borrow_mut(|held| {
-            // An engine's place is below the count of its list's workers,
-            // so the sums are as many at most.
+            // Every engine index is below the list's worker count, bounding the sums needed.
             let engines = candidates.iter().map(|row| row.engine as usize + 1);
             held.clear();
             held.resize(engines.max().unwrap_or(0), 0);
-            // Every rank handed counts, kept or not.
             for row in candidates {
                 held[row.engine as usize] += facts.in_flight(row);
             }
@@ -75,8 +55,7 @@ impl Scorer for EngineLoad {
     }
 }
 
-/// The catalog a program validates its document over: the built-in stages
-/// and [`EngineLoad`].
+/// The built-in stages plus [`EngineLoad`].
 ///
 /// # Errors
 ///
@@ -87,8 +66,7 @@ pub fn stages() -> Result<StageRegistry, StageRegistryError> {
     Ok(stages)
 }
 
-/// Writes the scorer into every profile of `document`, under the picker
-/// that takes the best score. The profiles' filters stay.
+/// Append the scorer to every profile and select `best`, preserving the filters.
 pub fn decided_by_engine_load(document: &mut PolicySpec) {
     for profile in document.profiles.values_mut() {
         profile.score.push(ScoreSpec::from(ENGINE_LOAD));

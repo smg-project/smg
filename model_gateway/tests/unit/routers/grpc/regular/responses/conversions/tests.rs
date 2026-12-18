@@ -9,6 +9,8 @@ use crate::routers::grpc::common::responses::utils::{
     assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
 };
 
+mod logprobs;
+
 #[test]
 fn chat_to_responses_serializes_responses_api_usage() {
     let chat_response = ChatCompletionResponse::builder("chatcmpl_test", "test-model")
@@ -519,6 +521,139 @@ fn a_responses_request_s_sampling_knobs_reach_the_chat_request_only_when_set() {
         Some(1.1),
         "repetition_penalty crosses as set"
     );
+}
+
+#[test]
+fn the_logprobs_include_entry_asks_the_chat_request_for_logprobs() {
+    use IncludeField::{MessageOutputTextLogprobs, ReasoningEncryptedContent};
+
+    let scores = Some(vec![MessageOutputTextLogprobs]);
+    let both = Some(vec![ReasoningEncryptedContent, MessageOutputTextLogprobs]);
+    let reasoning = Some(vec![ReasoningEncryptedContent]);
+    for (include, stream, count, expected, alternatives) in [
+        (scores.clone(), None, None, true, None),
+        (scores.clone(), None, Some(0), true, None),
+        (both, Some(false), Some(2), true, Some(2)),
+        (scores.clone(), Some(true), Some(0), false, None),
+        (scores, Some(true), Some(2), false, None),
+        (reasoning, None, Some(2), false, None),
+        (None, None, Some(2), false, None),
+    ] {
+        let request = ResponsesRequest {
+            include,
+            stream,
+            top_logprobs: count,
+            ..items_request(
+                "local-model",
+                serde_json::json!([{"role": "user", "content": "What is 2+2?"}]),
+            )
+        };
+        for converted in [
+            responses_to_chat(&request),
+            responses_to_chat_in_tool_loop(&request, &[], &mut FoldedInput::default()),
+        ] {
+            let chat = converted.expect("a chat request");
+            assert_eq!(chat.logprobs, expected, "{:?}, {stream:?}", request.include);
+            assert_eq!(chat.top_logprobs, alternatives);
+        }
+    }
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn the_output_text_carries_the_list_of_token_entries_only_when_requested() {
+    use serde_json::{json, Value};
+
+    let entries = json!([{
+        "token": "Hi", "logprob": -0.25, "bytes": [72, 105],
+        "top_logprobs": [{"token": "Hey", "logprob": -1.5, "bytes": [72, 101, 121]}]
+    }]);
+    let lossy = |tokens: &[&str]| {
+        Value::Array(
+            tokens
+                .iter()
+                .map(|token| json!({"token": token, "logprob": -0.5, "top_logprobs": []}))
+                .collect(),
+        )
+    };
+    let ambiguous = lossy(&["�", "��", "�", "�"]);
+    let literal = lossy(&["��", "��", "�"]);
+    let trailing_control = lossy(&["Hi", ""]);
+    let mut unknown_candidate = entries.clone();
+    unknown_candidate[0]["top_logprobs"][0]["bytes"] = Value::Null;
+    let split_bytes = json!([
+        {"token": "�", "bytes": [0xc3], "logprob": -1.0, "top_logprobs": []},
+        {"token": "�", "bytes": [0xa9], "logprob": -2.0, "top_logprobs": []}
+    ]);
+    let scores = Some("message.output_text.logprobs");
+    let reasoning = Some("reasoning.encrypted_content");
+    let mut withheld = 0;
+    for (include, stream, text, rows, expected) in [
+        (scores, false, "Hi", &entries, Some(&entries)),
+        (scores, false, "é", &split_bytes, Some(&split_bytes)),
+        (scores, false, "Hi", &json!([]), None),
+        (scores, false, "Hi", &Value::Null, None),
+        (scores, false, "Hi", &trailing_control, None),
+        (scores, false, "Hi", &lossy(&["Hi"]), None),
+        (scores, false, "Hi", &unknown_candidate, None),
+        (scores, false, "Ho", &entries, None),
+        (scores, false, "你好", &ambiguous, None),
+        (scores, false, "�中�", &literal, None),
+        (scores, true, "Hi", &entries, None),
+        (reasoning, false, "Hi", &entries, None),
+        (None, false, "Hi", &entries, None),
+    ] {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "model": "test-model", "input": "Say hi", "include": include.map(|field| [field]),
+            "top_logprobs": 1, "stream": stream
+        }))
+        .expect("a Responses request");
+        let choice = serde_json::from_value(json!({
+            "index": 0, "message": {"role": "assistant", "content": text},
+            "logprobs": (!rows.is_null()).then(|| json!({"content": rows})), "finish_reason": "stop"
+        }))
+        .expect("a scored chat choice");
+        let output = scored_output(choice, &request);
+        let part = &output[0]["content"][0];
+        assert_eq!(part["text"], text);
+        assert_eq!(part.get("logprobs"), expected, "{output}");
+        withheld += usize::from(include == scores && !stream && expected.is_none());
+        logs_assert(|lines| {
+            log_count(
+                lines,
+                &[
+                    "DEBUG",
+                    "Withheld requested output text logprobs",
+                    "request_id=\"chat_test\"",
+                ],
+                withheld,
+            )
+        });
+    }
+}
+
+fn log_count(lines: &[&str], fields: &[&str], expected: usize) -> Result<(), String> {
+    let count = lines
+        .iter()
+        .filter(|line| fields.iter().all(|&field| line.contains(field)))
+        .count();
+    if count == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected {expected} lines with {fields:?}, got {count}"
+        ))
+    }
+}
+
+fn scored_output(choice: ChatChoice, request: &ResponsesRequest) -> serde_json::Value {
+    let chat = ChatCompletionResponse::builder("chat_test", &request.model)
+        .created(0)
+        .choices(vec![choice])
+        .build();
+    let response =
+        chat_to_responses(&chat, request, request.tools.as_deref(), None).expect("a response");
+    serde_json::to_value(response.output).expect("output items")
 }
 
 #[test]
@@ -1122,6 +1257,35 @@ fn failed_generation_does_not_complete_partial_messages_or_tool_calls() {
     }
 }
 
+/// A generation that fails while it still reasons leaves its reasoning in
+/// progress, as the streamed turn does; text or a call after the reasoning
+/// closed it, and a turn that ends well completes it.
+#[test]
+fn a_generation_that_fails_while_it_reasons_leaves_the_reasoning_in_progress() {
+    let call = serde_json::json!([{"id":"call_weather","type":"function","function":{
+        "name":"weather","arguments":"{}"}}]);
+    for (finish_reason, content, tool_calls, status) in [
+        ("failed", None, None, "in_progress"),
+        ("error", None, None, "in_progress"),
+        ("failed", Some("Partial reply"), None, "completed"),
+        ("error", None, Some(call), "completed"),
+        ("stop", None, None, "completed"),
+        ("length", None, None, "completed"),
+    ] {
+        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
+            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
+            "choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"think",
+                "content":content,"tool_calls":tool_calls},"finish_reason":finish_reason}]
+        }))
+        .unwrap();
+        let response = chat_to_responses(&chat, &ResponsesRequest::default(), None, None).unwrap();
+        let wire = serde_json::to_value(response).unwrap();
+        let reasoning = &wire["output"][0];
+        assert_eq!(reasoning["type"], "reasoning", "{wire}");
+        assert_eq!(reasoning["status"], status, "{finish_reason}: {wire}");
+    }
+}
+
 #[test]
 fn length_truncated_tool_call_preserves_earlier_completed_calls() {
     let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
@@ -1610,4 +1774,68 @@ fn a_tool_loop_turn_with_instructions_folds_as_the_whole_conversion() {
         assert_eq!(whole, kept);
     }
     assert!(!folded.messages.is_empty(), "the loop kept no list");
+}
+
+/// A Responses request to a model the gpt-oss table reads hands the chat
+/// template its effort in the three tiers the template knows, the outer
+/// tiers clamped inward, as a Chat request does.
+#[tokio::test]
+async fn a_gpt_oss_responses_request_hands_its_template_the_effort_in_three_tiers() {
+    use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
+
+    for (effort, tier) in [
+        (ReasoningEffort::None, "low"),
+        (ReasoningEffort::Minimal, "low"),
+        (ReasoningEffort::Low, "low"),
+        (ReasoningEffort::Medium, "medium"),
+        (ReasoningEffort::High, "high"),
+        (ReasoningEffort::Xhigh, "high"),
+        (ReasoningEffort::Max, "high"),
+    ] {
+        let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "input": "weather?", "reasoning": {"effort": effort.as_str()}
+        }))
+        .expect("a responses request");
+        let chat = responses_to_chat(&request).expect("the request converts");
+        assert_eq!(effort_prompt_of(chat, "gpt_oss").await, tier, "{effort:?}");
+    }
+}
+
+/// A tool loop over a message with no image whose requests come back behind
+/// each turn folds the items the last turn appended alone: a turn behind the
+/// first copies none of the four texts again, by the allocator's own count of
+/// the calling thread, and each request equals the whole conversion.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
+    use std::sync::Arc;
+
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    const TEXT: usize = 1 << 20;
+    let requests = tool_loop_requests(false, TEXT, 5);
+
+    let mut folded = FoldedInput::default();
+    for (turn, request) in requests.iter().enumerate() {
+        let whole = responses_to_chat_with_tools(request, Some(&[])).expect("the whole road");
+        let mut sent = None;
+        let bytes = bytes_allocated_during(|| {
+            sent = Some(
+                responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the loop's turn"),
+            );
+        });
+        let sent = Arc::new(sent.expect("a request"));
+        assert_eq!(
+            serde_json::to_value(&whole).expect("a chat request"),
+            serde_json::to_value(&*sent).expect("a chat request"),
+        );
+        if turn > 0 {
+            assert!(bytes < TEXT as u64, "turn {turn} allocates {bytes} bytes");
+        }
+        folded.take_back(sent);
+    }
 }

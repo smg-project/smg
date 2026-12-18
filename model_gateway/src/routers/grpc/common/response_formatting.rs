@@ -296,19 +296,20 @@ impl CompletionTokenTracker {
         self.choices.get_mut(index)
     }
 
-    /// Record tokens from a streaming chunk.
+    /// Record tokens from a streaming chunk; the choice's count through it.
     /// Delta streams accumulate the chunk's token count; cumulative streams
     /// report it in Complete instead, so a chunk of theirs only notes the
     /// running count it carries.
-    pub fn record_chunk(&mut self, chunk: &ProtoGenerateStreamChunk) {
+    pub fn record_chunk(&mut self, chunk: &ProtoGenerateStreamChunk) -> u32 {
         let Some(choice) = self.choice(chunk.index()) else {
-            return;
+            return 0;
         };
         if chunk.chunk_semantics().is_delta() {
             choice.tokens += chunk.token_ids().len() as u32;
         } else {
             choice.reported = chunk.completion_tokens();
         }
+        choice.tokens.max(choice.reported)
     }
 
     /// Record the final count from a Complete message.
@@ -331,10 +332,13 @@ impl CompletionTokenTracker {
     /// that same step still sends its Complete, recorded as usual (the same
     /// step, in the engine's own count); the Complete of a choice the engine
     /// generated past the stop carries the tail's count, and the stream does
-    /// not pass it on.
-    pub fn record_local_stop(&mut self, index: u32) {
+    /// not pass it on. A stop only the gateway matched settles at `through`,
+    /// the count through the chunk that held it, leaving out later chunks and
+    /// a Complete that counts them.
+    pub fn record_local_stop(&mut self, index: u32, through: Option<u32>) {
         if let Some(choice) = self.choice(index) {
-            choice.tokens = choice.tokens.max(choice.reported);
+            choice.tokens = through.unwrap_or_else(|| choice.tokens.max(choice.reported));
+            choice.reported = choice.tokens;
         }
     }
 

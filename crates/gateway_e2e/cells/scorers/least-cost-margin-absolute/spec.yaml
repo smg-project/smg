@@ -1,0 +1,31 @@
+# Rows within 2 of the least queue tie for the top score.
+# The setup binding's admission refuses nothing: its load limit shows the
+# queues the engine has read, and it rotates over the workers so each
+# takes one setup request.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-setup]
+  max_report_age_ms: 5000
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.queued: 1 }
+          margin: { absolute: 2 }
+          unreported: missing-as-zero
+    pick: best
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.queued }]
+bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
+  - match: { model: "*" }
+    profile: default

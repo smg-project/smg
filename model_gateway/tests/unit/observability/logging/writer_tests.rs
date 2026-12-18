@@ -11,6 +11,7 @@ use std::{
 use tracing_appender::non_blocking::DEFAULT_BUFFERED_LINES_LIMIT;
 
 use super::*;
+use crate::routers::common::bench_support::thread_allocated_bytes;
 
 /// A sink whose first `write` blocks until released: a file write that the
 /// kernel is throttling, as seen from the thread that issued it.
@@ -476,5 +477,160 @@ fn writes_per_line_on_a_steady_stream() {
              {:.3} writes per line",
         LINES as f64 / elapsed.as_secs_f64(),
         writes as f64 / LINES as f64
+    );
+}
+
+/// A sink's queue takes memory as lines wait, not when the sink starts: the
+/// library's bounded channel wrote all 128,000 of its slots (4 MiB) on the
+/// thread that made the writer, for every sink of a gateway at rest.
+#[test]
+fn a_new_sink_writer_lays_out_no_queue_of_its_bound() {
+    let Some(before) = thread_allocated_bytes() else {
+        return;
+    };
+    let (writer, guard) = non_blocking(io::sink(), "test-log-at-rest");
+    let made = thread_allocated_bytes().map_or(0, |after| after - before);
+    drop((writer, guard));
+    assert!(
+        made < 64 * 1024,
+        "making a sink writer allocated {made} bytes on the calling thread"
+    );
+}
+
+/// Says each time the writer thread enters a write, holds the first write
+/// until the gate opens, and records every write.
+struct GatedSink {
+    entered: mpsc::Sender<()>,
+    gate: Option<mpsc::Receiver<()>>,
+    writes: Writes,
+}
+
+/// Every write a [`GatedSink`] took, in order.
+type Writes = Arc<Mutex<Vec<Vec<u8>>>>;
+
+impl GatedSink {
+    fn new() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>, Writes) {
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let sink = Self {
+            entered,
+            gate: Some(gate),
+            writes: Arc::clone(&writes),
+        };
+        (sink, entered_rx, release, writes)
+    }
+}
+
+impl Write for GatedSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _ = self.entered.send(());
+        if let Some(gate) = self.gate.take() {
+            let _ = gate.recv();
+        }
+        self.writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(buf.to_vec());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// While the bound of lines waits, the next line is dropped and counted;
+/// every line inside the bound is written, in order.
+#[test]
+fn a_line_is_dropped_once_the_bound_waits() {
+    const BOUND: usize = 4;
+    let (sink, entered, release, writes) = GatedSink::new();
+    let (mut writer, guard) = lossy::lossy_with_bound(sink, "test-log-bound", BOUND);
+    let lines: Vec<Vec<u8>> = (0..=BOUND + 1)
+        .map(|at| format!("{at}\n").into_bytes())
+        .collect();
+    writer
+        .write_all(&lines[0])
+        .expect("a lossy writer reports every line as written");
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the writer thread takes the first line");
+    for line in &lines[1..] {
+        writer
+            .write_all(line)
+            .expect("a lossy writer reports every line as written");
+    }
+    assert_eq!(writer.error_counter().dropped_lines(), 1);
+    let _ = release.send(());
+    // A slot is free once the thread enters its next write, so the drop
+    // queues its end rather than waiting on a full queue.
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the writer thread takes the next line");
+    drop(guard);
+    let written = writes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(written, lines[..=BOUND].to_vec());
+}
+
+/// The end goes behind the lines queued before it: a clean end writes them
+/// all, in order, and drops none.
+#[test]
+fn every_line_queued_before_a_clean_end_is_written() {
+    let (sink, entered, release, writes) = GatedSink::new();
+    let (mut writer, guard) = non_blocking(sink, "test-log-end");
+    let lines = numbered_lines(1_000);
+    for line in &lines {
+        writer
+            .write_all(line)
+            .expect("a lossy writer reports every line as written");
+    }
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the writer thread takes the first line");
+    let _ = release.send(());
+    drop(guard);
+    let written = writes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(written, lines);
+    assert_eq!(writer.error_counter().dropped_lines(), 0);
+}
+
+/// A full queue on a stalled sink holds the guard's drop to the 0.1 s it
+/// waits for a slot, as the library's guard does: the end is not queued
+/// behind the lines and the drop does not wait for them to be written.
+#[test]
+fn the_guard_drop_does_not_wait_on_a_full_queue_of_a_stalled_sink() {
+    let (sink, entered, release, _writes) = GatedSink::new();
+    let (mut writer, guard) = non_blocking(sink, "test-log-full");
+    let lines = numbered_lines(DEFAULT_BUFFERED_LINES_LIMIT + 1);
+    writer
+        .write_all(&lines[0])
+        .expect("a lossy writer reports every line as written");
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the writer thread takes the first line");
+    for line in &lines[1..] {
+        writer
+            .write_all(line)
+            .expect("a lossy writer reports every line as written");
+    }
+    assert_eq!(
+        writer.error_counter().dropped_lines(),
+        0,
+        "the queue holds its bound"
+    );
+    let started = Instant::now();
+    drop(guard);
+    let waited = started.elapsed();
+    let _ = release.send(());
+    assert!(
+        (Duration::from_millis(100)..Duration::from_secs(1)).contains(&waited),
+        "the guard's drop waited {waited:?} on a full queue"
     );
 }

@@ -18,6 +18,7 @@ use smg_grand_central::{
     store::{GatewayId, MemoryStore, WorkerFacts},
     tracking::LeaseId,
 };
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -37,16 +38,15 @@ async fn decided(
     answers: &mut Streaming<DecideAnswer>,
     n: u32,
 ) -> Result<(WorkerId, u64), String> {
-    let request = DecideRequest {
-        request_id: n.to_be_bytes().to_vec(),
-        facts: Some(RequestFacts {
-            model: MODEL.to_owned(),
-            prompt_tokens: 64,
-            budget_micros: 1_470_000,
-            ..RequestFacts::default()
-        }),
-        ..DecideRequest::default()
-    };
+    let mut request = DecideRequest::default();
+    request.request_id = n.to_be_bytes().to_vec();
+    request.facts = Some({
+        let mut request_facts = RequestFacts::default();
+        MODEL.clone_into(&mut request_facts.model);
+        request_facts.prompt_tokens = 64;
+        request_facts.budget_micros = 1_470_000;
+        request_facts
+    });
     requests
         .send(request)
         .await
@@ -83,28 +83,25 @@ async fn reported(
     (served, lease): (WorkerId, u64),
     (status, class): (u32, Class),
 ) -> Result<(), String> {
-    let dispatched = Dispatched {
-        lease_id: lease,
-        side: Side::Single.into(),
-        since_decision_micros: 83,
-        ..Dispatched::default()
-    };
-    let completed = Completed {
-        lease_id: lease,
-        side: Side::Single.into(),
-        served: served.0,
-        status,
-        class: class.into(),
-        duration_micros: 5_000,
-        ..Completed::default()
-    };
+    let mut dispatched = Dispatched::default();
+    dispatched.lease_id = lease;
+    dispatched.side = Side::Single.into();
+    dispatched.since_decision_micros = 83;
+    let mut completed = Completed::default();
+    completed.lease_id = lease;
+    completed.side = Side::Single.into();
+    completed.served = served.0;
+    completed.status = status;
+    completed.class = class.into();
+    completed.duration_micros = 5_000;
     for frame in [
         gateway_frame::Frame::Dispatched(dispatched),
         gateway_frame::Frame::Completed(completed),
     ] {
-        let frame = GatewayFrame {
-            frame: Some(frame),
-            ..GatewayFrame::default()
+        let frame = {
+            let mut gateway_frame = GatewayFrame::default();
+            gateway_frame.frame = Some(frame);
+            gateway_frame
         };
         frames
             .send(frame)
@@ -122,7 +119,7 @@ async fn reported(
 /// Two workers serve one model under a document that takes turns between
 /// the healthy ones. A gateway's session reports each request it sent: a
 /// server's error for the worker of the first decision, a good end for
-/// the other. Behind that worker's fifth failure in a row its breaker is
+/// the other. Behind that worker's tenth failure in a row its breaker is
 /// open, and no decision sends it a request.
 #[tokio::test]
 async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
@@ -175,15 +172,14 @@ async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
             .await
             .expect("a session")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            ..Hello::default()
-        };
-        let hello = GatewayFrame {
-            frame: Some(gateway_frame::Frame::Hello(hello)),
-            ..GatewayFrame::default()
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
+        let hello = {
+            let mut built = GatewayFrame::default();
+            built.frame = Some(gateway_frame::Frame::Hello(hello));
+            built
         };
         frames.send(hello).await.expect("the Hello");
         let welcome = session.message().await.expect("a frame");
@@ -199,9 +195,10 @@ async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
             .into_inner();
 
         // The worker of the first decision fails each request it is sent,
-        // five in a row. The other worker's requests end well.
+        // up to the default failure threshold in a row. The other worker's
+        // requests end well.
         let (mut failing, mut failures, mut n) = (None, 0, 0_u32);
-        while failures < 5 {
+        while failures < CircuitBreakerConfig::DEFAULT.failure_threshold {
             let placed = decided(&requests, &mut answers, n).await;
             let placed = placed.expect("a decision");
             n += 1;
@@ -212,7 +209,7 @@ async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
             told.expect("the session takes the reports");
         }
 
-        // Its breaker is open: no decision behind the fifth failure sends
+        // Its breaker is open: no decision behind the tenth failure sends
         // it a request.
         for n in n..n + 8 {
             let placed = decided(&requests, &mut answers, n).await;

@@ -9,13 +9,11 @@ use crate::{
     config::types::RetryConfig, observability::metrics::Metrics, policies::CacheNamespace,
 };
 
-/// When a [`RequestLease`] lets go of the parsed request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReleasePoint {
     /// Retries disabled: release at dispatch, once the upstream bytes exist.
     AfterDispatch,
-    /// Retries enabled: keep the request for replay; released when the lease
-    /// drops, at retry-window close (first non-retryable response).
+    /// With retries, keep for replay until lease drop at the first non-retryable response.
     AtRetryClose,
 }
 
@@ -38,7 +36,6 @@ pub(crate) struct RoutingDerivatives {
     pub cache_namespace: Option<CacheNamespace>,
 }
 
-/// Borrowed view of the leased request and its routing derivatives.
 #[derive(Clone, Copy)]
 pub(crate) struct LeaseView<'a, T> {
     pub request: &'a T,
@@ -48,13 +45,8 @@ pub(crate) struct LeaseView<'a, T> {
     pub cache_namespace: Option<CacheNamespace>,
 }
 
-/// Single owner of a request's dispatch-phase memory: the parsed request,
-/// its routing derivatives, and the memoized serialized upstream body.
-///
-/// Invariant: the parsed request and its derivatives live exactly until the
-/// lease's release point — [`ReleasePoint::AfterDispatch`] frees them the
-/// moment the upstream bytes exist, [`ReleasePoint::AtRetryClose`] keeps them
-/// for retry replay until the lease drops.
+/// Sole owner of the parsed request and routing derivatives until [`ReleasePoint`].
+/// The lease also caches the serialized upstream body.
 pub(crate) struct RequestLease<T> {
     inner: Mutex<Inner<T>>,
     release: ReleasePoint,
@@ -77,8 +69,7 @@ enum SerializedBody {
 }
 
 impl SerializedBody {
-    /// One upstream rendering of the request; PD sides differ only in
-    /// injected fields, so the larger side stands for both.
+    /// Count one rendering in bytes. PD sides differ only by injected fields, so use the larger.
     fn released_len(&self) -> usize {
         match self {
             Self::None => 0,
@@ -103,33 +94,28 @@ impl<T> RequestLease<T> {
         self.release
     }
 
-    /// Run `f` over the leased request and derivatives. Valid only before
-    /// release; the closure keeps the borrow synchronous by construction.
+    /// Borrow synchronously under the lock, only before release.
     pub(crate) fn with_view<R>(&self, f: impl FnOnce(LeaseView<'_, T>) -> R) -> R {
         let inner = self.lock();
         f(Self::view(&inner))
     }
 
-    /// Serialize the upstream body from the leased request, memoizing the
-    /// bytes for [`Self::body`]. Calling again (a later retry attempt whose
-    /// worker may shape the body differently) refreshes the memo.
+    /// Each successful call refreshes [`Self::body`]. A retry's worker may need different bytes.
     pub(crate) fn serialize_with<E>(
         &self,
         f: impl FnOnce(LeaseView<'_, T>) -> Result<Vec<u8>, E>,
     ) -> Result<Bytes, E> {
         let mut inner = self.lock();
         let mut buf = f(Self::view(&inner))?;
-        // The frozen memo can outlive dispatch (retry replay); never let it
-        // drag growth slack along.
+        // Retry replay can keep these bytes alive past dispatch. Trim spare capacity first.
         trim_serialization_slack(&mut buf);
         let body = Bytes::from(buf);
         inner.body = SerializedBody::Single(body.clone());
         Ok(body)
     }
 
-    /// Two-side (PD) variant of [`Self::serialize_with`]: both side bodies come
-    /// from one pass over the leased request, and the closure's intermediate
-    /// trees die with it.
+    /// PD variant of [`Self::serialize_with`]. Produce both bodies in one pass so
+    /// intermediate trees can drop with the closure.
     pub(crate) fn serialize_sides_with<E>(
         &self,
         f: impl FnOnce(LeaseView<'_, T>) -> Result<(Vec<u8>, Vec<u8>), E>,
@@ -143,8 +129,7 @@ impl<T> RequestLease<T> {
         Ok(sides)
     }
 
-    /// Memoized upstream body from the last single-body serialization; the
-    /// handle is cheap and safe to hand to (re)dispatch attempts.
+    /// A cheap handle for redispatch if the cached body is a single rendering.
     #[cfg_attr(
         not(test),
         expect(
@@ -159,9 +144,8 @@ impl<T> RequestLease<T> {
         }
     }
 
-    /// Under `AfterDispatch`, free the parsed request and derivatives and
-    /// count the serialized size as released early; under `AtRetryClose` a
-    /// no-op — release happens when the lease drops.
+    /// Call once upstream bytes exist. [`ReleasePoint::AfterDispatch`] releases the request
+    /// and records its serialized size as freed early. `AtRetryClose` does nothing here.
     pub(crate) fn release_dispatch(&self) {
         if self.release != ReleasePoint::AfterDispatch {
             return;
@@ -197,8 +181,7 @@ impl<T> RequestLease<T> {
     }
 }
 
-/// Shared drop-probe idiom for release tests: a probed request type plus
-/// loopback stubs gated on the probe's weak count.
+/// Release tests gate loopback stubs on the request probe's weak count.
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/request_lease/test_probe.rs"]
 pub(crate) mod test_probe;

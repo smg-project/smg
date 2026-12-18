@@ -1,31 +1,13 @@
-//! Consistent hashing routing policy with header-based routing support
+//! `X-SMG-Target-Worker` is a zero-based index into the supplied workers. Placement
+//! counts workers available on arrival, except that its all-vetoed fallback serves the
+//! pool without reading the header.
 //!
-//! Supports two routing mechanisms via HTTP headers:
-//! - `X-SMG-Target-Worker`: Direct routing by worker index (0-based) into the
-//!   workers the caller hands the policy. Placement hands it the workers
-//!   available when the request arrives, so the index counts those and an
-//!   index past them is a miss, not another worker. The one exception is a
-//!   pool with every worker vetoed, which placement's all-vetoed fallback
-//!   serves without reading the header.
-//! - `X-SMG-Routing-Key`: Consistent hash routing for session affinity
+//! `X-SMG-Routing-Key` provides session affinity. Implicit keys must identify a client
+//! or session. `authorization` can identify a whole tenant or service account, so hashing
+//! a shared credential would send all its clients to one worker.
 //!
-//! ## Consistent Hashing
-//!
-//! Uses the hash ring of the membership generation, which placement hands
-//! with the request, where:
-//! 1. Each worker is placed at a fixed position based on hash(worker_url)
-//! 2. Keys are hashed to the ring, then walk clockwise to find first healthy worker
-//! 3. When workers scale up/down, only keys in the affected range redistribute (~1/N keys move)
-//!
-//! The ring is filled once for a generation, off the request path: until
-//! the gateway's warm task has filled it, a request walks the ring kept
-//! from another generation, and a model's first requests walk none.
-//! This ensures O(log n) lookup performance.
-//!
-//! Complexity per request: O(log n) binary search + O(k) walk where k =
-//! consecutive unhealthy workers, each probed node read for eligibility and
-//! found in the pool by one scan of its URLs; nothing is allocated for the
-//! translation.
+//! Placement may supply a ring from another membership while the next one warms, or no
+//! ring for a model's first requests. See `kept_rings`.
 
 use std::{cell::Cell, sync::Arc};
 
@@ -39,7 +21,6 @@ use crate::{
     routers::common::header_utils::{extract_routing_key_hint, extract_target_worker},
 };
 
-/// Execution branch for metrics
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Branch {
     NoHealthyWorkers,
@@ -72,7 +53,6 @@ impl ConsistentHashingPolicy {
         Self
     }
 
-    /// Check whether `worker` is eligible under the current overload-lift setting.
     #[inline]
     fn is_worker_eligible(worker: &Arc<dyn Worker>, overload_lifted: bool) -> bool {
         if overload_lifted {
@@ -82,8 +62,6 @@ impl ConsistentHashingPolicy {
         }
     }
 
-    /// Effective bounded-load cap for one worker: never exceed its advertised
-    /// in-flight capacity (`max_running_requests` / `max_num_seqs`) when present.
     #[inline]
     fn worker_bounded_cap(worker: &Arc<dyn Worker>, global_cap: usize) -> usize {
         worker
@@ -91,21 +69,15 @@ impl ConsistentHashingPolicy {
             .map_or(global_cap, |limit| global_cap.min(usize::from(limit)))
     }
 
-    /// Use consistent hashing to find a worker for the given key.
-    /// Uses pre-computed ring from SelectWorkerInfo if available.
-    ///
-    /// The ring returns a worker URL, which we then map to an index in the workers array.
-    /// This correctly handles filtered worker arrays since we match by URL, not by index.
-    ///
-    /// Complexity: O(log n) ring lookup + O(k) walk, each probed node read for
-    /// eligibility and found in the pool by a scan of its URLs (the last
-    /// eligible worker at that URL, as the map this replaced answered).
+    /// Ring indices can differ from a filtered pool's. At each probed URL, look for the
+    /// last eligible worker in one scan without allocating a map. A lifted overload veto
+    /// can keep an overloaded owner. With no ring or no eligible match, use the ring hash
+    /// modulo the eligible worker count. Return `None` if none qualify.
     fn find_by_consistent_hash(
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo,
         key: &str,
     ) -> Option<usize> {
-        // A lifted overload veto keeps an owner over the thresholds.
         let eligible = |worker: &Arc<dyn Worker>| {
             if info.overload_lifted {
                 worker.routing_state().eligible_ignoring_overload()
@@ -114,16 +86,13 @@ impl ConsistentHashingPolicy {
             }
         };
 
-        // Use pre-computed ring if available
         if let Some(ref ring) = info.hash_ring {
             let eligible_at = |url: &str| {
                 workers
                     .iter()
                     .rposition(|worker| worker.url() == url && eligible(worker))
             };
-            // The probe that accepts the ring's answer keeps the position it
-            // found: one scan and one eligibility read per probed node, and
-            // the answer cannot disagree with the probe that admitted it.
+            // Reuse the accepting probe's index so a second eligibility read cannot disagree.
             let found = Cell::new(None);
             let on_ring = ring.find_healthy_url(key, |url| {
                 found.set(eligible_at(url));
@@ -132,17 +101,8 @@ impl ConsistentHashingPolicy {
             if on_ring.is_some() {
                 return found.get();
             }
-            // No eligible worker is on the ring. The ring can be of another
-            // membership than `workers`, kept while the next ring is
-            // filled: the key is then placed below over the workers that
-            // joined since, as with no ring. On the ring of these very
-            // workers none is eligible, and the answer below is the same
-            // `None`.
         }
 
-        // No ring, as for a model's first requests, or none of its workers
-        // here: the key's position over the eligible workers (less optimal
-        // but functional).
         let healthy_indices: Vec<usize> = workers
             .iter()
             .enumerate()
@@ -153,17 +113,14 @@ impl ConsistentHashingPolicy {
             return None;
         }
 
-        // The ring's position hash, so the fallback spells a key's position
-        // as the ring does.
         let idx = (HashRing::hash_position(key) as usize) % healthy_indices.len();
         Some(healthy_indices[idx])
     }
 
-    /// Find a worker for the given key under a load bound: the ring lookup of
-    /// [`Self::find_by_consistent_hash`] over the workers below both `cap` and
-    /// their own advertised `max_running_requests`, spilling clockwise on the
-    /// ring (or over the rotated eligible workers) where the owner of the key
-    /// is hot or full.
+    /// Follow `find_by_consistent_hash` order, spilling clockwise at `cap` or the worker's
+    /// advertised `max_running_requests` (`max_num_seqs`) if lower. With no ring match, try
+    /// eligible workers in rotation from the same hash. If none meet both bounds, prefer
+    /// workers below their advertised limit or without one, then lower load.
     fn find_by_bounded_hash(
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo,
@@ -175,7 +132,6 @@ impl ConsistentHashingPolicy {
                 && worker.load() < Self::worker_bounded_cap(worker, cap)
         };
 
-        // Use pre-computed ring if available
         if let Some(ref ring) = info.hash_ring {
             let found = Cell::new(None);
             let on_ring = ring.find_healthy_url(key, |url| {
@@ -191,9 +147,6 @@ impl ConsistentHashingPolicy {
             }
         }
 
-        // No ring, as for a model's first requests, or none of its workers
-        // here: the key's position over the eligible workers (less optimal
-        // but functional).
         let healthy_indices: Vec<usize> = workers
             .iter()
             .enumerate()
@@ -204,8 +157,6 @@ impl ConsistentHashingPolicy {
             return None;
         }
 
-        // The ring's position hash, so the fallback spells a key's position
-        // as the ring does.
         let start = (HashRing::hash_position(key) as usize) % healthy_indices.len();
         let rotated = (0..healthy_indices.len())
             .map(|off| healthy_indices[(start + off) % healthy_indices.len()]);
@@ -223,8 +174,8 @@ impl ConsistentHashingPolicy {
             })
     }
 
-    /// Compute the bounded-load ceiling across eligible workers (`1` while idle workers exist,
-    /// `ceil(1.25 * (total_load + 1) / n)` once saturated), or `None` if no worker is eligible.
+    /// Return `None` for no eligible workers. Cap at 1 if their mean load is below 1,
+    /// else at 1.25 times their mean including the new request, rounded up.
     fn bounded_load_cap(workers: &[Arc<dyn Worker>], overload_lifted: bool) -> Option<usize> {
         let (n, total_load) = workers
             .iter()
@@ -244,13 +195,8 @@ impl ConsistentHashingPolicy {
         })
     }
 
-    /// The place among `workers` that the explicit target of `headers`
-    /// names. `None` where the request names no worker. `Some(None)` is a
-    /// miss: the number is no place of a worker that is healthy and
-    /// eligible, and the request moves to no other worker.
-    ///
-    /// O(1) parse + O(1) bounds check + O(1) health check. The one reading
-    /// of the header, for this policy's pick.
+    /// Read the target once per pick. `None` means no target was extracted. `Some(None)`
+    /// is a terminal miss for an invalid index or a worker that fails health or eligibility.
     #[inline(always)]
     pub(crate) fn target_among(
         workers: &[Arc<dyn Worker>],
@@ -266,10 +212,8 @@ impl ConsistentHashingPolicy {
         Some(place.filter(holds))
     }
 
-    /// The explicit session key the request hashes on. Explicit routing-key
-    /// headers outrank the rid-derived session key (populated only under the
-    /// routing-key override). Both header sides apply the hint caps: an
-    /// over-cap or non-UTF-8 key must not influence placement on any path.
+    /// Explicit routing-key headers outrank the rid key, set only under the routing-key
+    /// override. Both resolved and raw header paths must exclude over-cap and non-UTF-8 keys.
     fn session_key<'a>(info: &SelectWorkerInfo<'a>) -> Option<&'a str> {
         info.routing_key
             .or_else(|| extract_routing_key_hint(info.headers))
@@ -289,7 +233,6 @@ impl ConsistentHashingPolicy {
             return (None, Branch::NoHealthyWorkers);
         }
 
-        // Priority 1: X-SMG-Target-Worker - direct routing by worker index
         if let Some(target) = Self::target_among(workers, info.headers) {
             return match target {
                 Some(idx) => (Some(idx), Branch::TargetWorkerHit),
@@ -298,7 +241,6 @@ impl ConsistentHashingPolicy {
         }
         let routing_key = Self::session_key(info);
 
-        // Priority 2: X-SMG-Routing-Key - consistent hash routing (O(log n))
         if let Some(key) = routing_key {
             return match Self::find_by_consistent_hash(workers, info, key) {
                 Some(idx) => (Some(idx), Branch::RoutingKeyHit),
@@ -306,10 +248,6 @@ impl ConsistentHashingPolicy {
             };
         }
 
-        // Priority 3: Implicit routing key from stable headers (session affinity).
-        // Only headers that identify a client or a session qualify. A credential
-        // (`authorization`) identifies a tenant or a service account, not a
-        // session: every client sharing an API key would hash to one worker.
         let implicit_key = info.headers.and_then(|h| {
             h.get("x-forwarded-for")
                 .or_else(|| h.get("cookie"))
@@ -324,7 +262,6 @@ impl ConsistentHashingPolicy {
             };
         }
 
-        // Fallback: random selection (truly anonymous client)
         let healthy_count = workers
             .iter()
             .filter(|w| w.is_healthy_and_eligible())
@@ -344,11 +281,8 @@ impl ConsistentHashingPolicy {
         (idx, Branch::RandomFallback)
     }
 
-    /// Select a worker by the priorities of [`Self::select_worker_impl`], with a
-    /// key placed under the load bound: a key whose owner is full spills to the
-    /// next worker with room. With no key at all its random draw reads a lifted
-    /// overload veto (it then draws among overloaded workers too), which the
-    /// draw of the plain pick does not.
+    /// Follow [`Self::select_worker_impl`] priorities with bounded hashing. With no key,
+    /// only the bounded draw honors a lifted overload veto and can include overloaded workers.
     #[expect(
         clippy::unused_self,
         reason = "consistent with LoadBalancingPolicy trait pattern; may use self in future"
@@ -362,7 +296,6 @@ impl ConsistentHashingPolicy {
             return (None, Branch::NoHealthyWorkers);
         }
 
-        // Priority 1: X-SMG-Target-Worker - direct routing by worker index
         if let Some(target) = Self::target_among(workers, info.headers) {
             return match target {
                 Some(idx) => (Some(idx), Branch::TargetWorkerHit),
@@ -371,7 +304,6 @@ impl ConsistentHashingPolicy {
         }
         let routing_key = Self::session_key(info);
 
-        // Priority 2: X-SMG-Routing-Key - consistent hash routing (O(log n))
         if let Some(key) = routing_key {
             let Some(cap) = Self::bounded_load_cap(workers, info.overload_lifted) else {
                 return (None, Branch::NoHealthyWorkers);
@@ -382,10 +314,6 @@ impl ConsistentHashingPolicy {
             };
         }
 
-        // Priority 3: Implicit routing key from stable headers (session affinity).
-        // Only headers that identify a client or a session qualify. A credential
-        // (`authorization`) identifies a tenant or a service account, not a
-        // session: every client sharing an API key would hash to one worker.
         let implicit_key = info.headers.and_then(|h| {
             h.get("x-forwarded-for")
                 .or_else(|| h.get("cookie"))
@@ -403,7 +331,6 @@ impl ConsistentHashingPolicy {
             };
         }
 
-        // Fallback: random selection (truly anonymous client)
         let healthy_count = workers
             .iter()
             .filter(|w| Self::is_worker_eligible(w, info.overload_lifted))
@@ -453,10 +380,7 @@ impl LoadBalancingPolicy for ConsistentHashingPolicy {
         true
     }
 
-    /// A session key places the request on its ring owner. An explicit
-    /// target worker outranks it, and the implicit client key
-    /// (`x-forwarded-for`, `cookie`) identifies a client rather than a
-    /// session, so neither counts.
+    /// A target overrides session affinity. Implicit client keys do not count as session keys.
     fn routes_by_session_key(&self, info: &SelectWorkerInfo) -> bool {
         extract_target_worker(info.headers).is_none() && Self::session_key(info).is_some()
     }
@@ -481,7 +405,6 @@ mod tests {
         headers
     }
 
-    /// The selection info of a request carrying `headers`, routed over `ring`.
     fn with_headers_and_ring<'a>(
         headers: &'a http::HeaderMap,
         ring: &Arc<HashRing>,
@@ -492,7 +415,6 @@ mod tests {
         }
     }
 
-    /// The policy over four workers and their hash ring, the bed of the routing-key-hint tests.
     fn ring_of_four() -> (ConsistentHashingPolicy, Vec<Arc<dyn Worker>>, Arc<HashRing>) {
         let policy = ConsistentHashingPolicy::new();
         let workers = make_workers(&[
@@ -505,7 +427,6 @@ mod tests {
         (policy, workers, ring)
     }
 
-    /// The worker `key` lands on as the request's routing-key hint, with no other key present.
     fn placed_by_hint(
         policy: &ConsistentHashingPolicy,
         workers: &[Arc<dyn Worker>],
@@ -520,10 +441,6 @@ mod tests {
         policy.select_worker_impl(workers, &info).0.unwrap()
     }
 
-    /// Every consistent-hashing entry point gathers on
-    /// `is_healthy_and_eligible()`, so a vetoed worker must drop out of the
-    /// ring, out of an explicit target-worker probe, and out of the random
-    /// fallback alike (only the ring lookup honours a lifted overload veto).
     #[test]
     fn overloaded_worker_is_skipped_by_every_selection_path() {
         let policy = ConsistentHashingPolicy::new();
@@ -537,7 +454,6 @@ mod tests {
         let respilled = policy.select_worker_impl(&workers, &info).0.unwrap();
         assert_ne!(respilled, owner, "the ring must skip a vetoed worker");
 
-        // Explicit target-worker probe: an operator pin does not beat the veto.
         let target = headers_with_target_worker(owner);
         let targeted_info = with_headers(&target);
         assert_ne!(
@@ -545,7 +461,6 @@ mod tests {
             Some(owner)
         );
 
-        // Random fallback: no routing key at all.
         let fallback_info = SelectWorkerInfo::default();
         for _ in 0..32 {
             assert_ne!(
@@ -562,8 +477,6 @@ mod tests {
         );
     }
 
-    /// Only an explicit session key places a request by its owner: a target
-    /// worker outranks it, and the implicit client key does not count.
     #[test]
     fn only_an_explicit_session_key_routes_by_session_key() {
         let policy = ConsistentHashingPolicy::new();
@@ -594,7 +507,6 @@ mod tests {
         let (first_result, _) = policy.select_worker_impl(&workers, &info);
         let first_idx = first_result.unwrap();
 
-        // Same key should always route to same worker
         for _ in 0..10 {
             let (result, branch) = policy.select_worker_impl(&workers, &info);
             assert_eq!(result, Some(first_idx));
@@ -692,7 +604,6 @@ mod tests {
         let policy = ConsistentHashingPolicy::new();
         let workers = make_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
 
-        // Without routing headers, should distribute randomly across workers
         let mut distribution = HashMap::new();
         for _ in 0..100 {
             let info = SelectWorkerInfo::default();
@@ -702,7 +613,6 @@ mod tests {
             *distribution.entry(result.unwrap()).or_insert(0) += 1;
         }
 
-        // Should distribute across multiple workers (not always same one)
         assert!(
             distribution.len() > 1,
             "Random fallback should distribute across workers"
@@ -711,9 +621,6 @@ mod tests {
 
     #[test]
     fn clients_sharing_a_bearer_token_spread_across_workers() {
-        // A service's clients all present the same API key and no routing
-        // key. The credential is not a session signal: the requests must
-        // spread as anonymous ones do instead of landing on one worker.
         let policy = ConsistentHashingPolicy::new();
         let workers = make_workers(&[
             "http://w0:8000",
@@ -789,7 +696,6 @@ mod tests {
 
     #[test]
     fn test_consistent_hash_minimal_redistribution() {
-        // Test that consistent hashing moves fewer keys than random redistribution
         let policy = ConsistentHashingPolicy::new();
         let workers = make_workers(&[
             "http://w0:8000",
@@ -799,7 +705,6 @@ mod tests {
         ]);
         let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
 
-        // Record which worker each key routes to with all workers healthy
         let mut key_to_worker_before: HashMap<String, usize> = HashMap::new();
         for i in 0..100 {
             let key = format!("user-{i}");
@@ -809,10 +714,8 @@ mod tests {
             key_to_worker_before.insert(key, result.unwrap());
         }
 
-        // Mark worker 1 as unhealthy
         workers[1].set_status(WorkerStatus::NotReady);
 
-        // Record new routing and count how many keys moved
         let mut moved_count = 0;
         for i in 0..100 {
             let key = format!("user-{i}");
@@ -827,9 +730,6 @@ mod tests {
             }
         }
 
-        // With consistent hashing, approximately 1/N keys should move (N = worker count)
-        // Random redistribution would move approximately (N-1)/N = 75% of keys
-        // Verify we're significantly better than random (< 50% moved)
         let keys_on_failed_worker = key_to_worker_before.values().filter(|&&w| w == 1).count();
         assert!(
             moved_count <= keys_on_failed_worker + 5,
@@ -844,23 +744,18 @@ mod tests {
 
     #[test]
     fn test_routing_key_failover_and_recovery() {
-        // Test that when a worker fails, keys move to another worker,
-        // and when it recovers, keys return to the original worker
         let policy = ConsistentHashingPolicy::new();
         let workers = make_workers(&["http://w0:8000", "http://w1:8000", "http://w2:8000"]);
         let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
 
-        // Find which worker a key routes to when all are healthy
         let test_key = "session-abc-123";
         let headers = headers_with_routing_key(test_key);
         let info = with_headers_and_ring(&headers, &ring);
         let (result, _) = policy.select_worker_impl(&workers, &info);
         let original_idx = result.unwrap();
 
-        // Mark that worker unhealthy
         workers[original_idx].set_status(WorkerStatus::NotReady);
 
-        // Key should now route to a different healthy worker
         let (failover_result, _) = policy.select_worker_impl(&workers, &info);
         let failover_idx = failover_result.unwrap();
         assert_ne!(
@@ -872,16 +767,13 @@ mod tests {
             "Failover target should be healthy"
         );
 
-        // Failover should be consistent
         for _ in 0..5 {
             let (result, _) = policy.select_worker_impl(&workers, &info);
             assert_eq!(result, Some(failover_idx), "Failover should be consistent");
         }
 
-        // Recover the original worker
         workers[original_idx].set_status(WorkerStatus::Ready);
 
-        // Key should route back to original worker
         let (recovered_result, _) = policy.select_worker_impl(&workers, &info);
         assert_eq!(
             recovered_result,
@@ -935,7 +827,6 @@ mod tests {
         let (policy, workers, ring) = ring_of_four();
         let select_by_key = |key: &str| placed_by_hint(&policy, &workers, &ring, key);
 
-        // Find two keys that land on different workers.
         let base_idx = select_by_key("key-0");
         let other_key = (1..64)
             .map(|i| format!("key-{i}"))
@@ -959,7 +850,6 @@ mod tests {
         let (policy, workers, ring) = ring_of_four();
         let select_by_key = |key: &str| placed_by_hint(&policy, &workers, &ring, key);
 
-        // Find a header key that lands on a different worker than the rid.
         let rid_idx = select_by_key("conv");
         let other_key = (0..64)
             .map(|i| format!("key-{i}"))
@@ -1009,10 +899,6 @@ mod tests {
         assert_eq!(branch, Branch::RandomFallback);
     }
 
-    /// The ring can be of another membership than the workers a request
-    /// is placed over. Where no worker of the ring is eligible among them,
-    /// as after a fleet was replaced whole, the key is placed as with no
-    /// ring: the request is not refused while a worker is eligible.
     #[test]
     fn a_key_no_worker_of_the_ring_takes_is_placed_as_with_no_ring() {
         let policy = ConsistentHashingPolicy::new();
@@ -1029,7 +915,6 @@ mod tests {
             assert_eq!(with_ring, without, "{key}");
         }
 
-        // With no eligible worker at all the answer stays none.
         for worker in &workers {
             worker.set_status(WorkerStatus::NotReady);
         }
@@ -1045,11 +930,7 @@ mod tests {
         assert_eq!(policy.name(), "consistent_hashing");
     }
 
-    /// Sixteen workers on a ring and forty-eight session keys: every key lands
-    /// where it did when a per-request URL map translated the ring's answer,
-    /// with every worker eligible and with three of them not ready (their keys
-    /// move to the next eligible owner clockwise, the rest stay). The
-    /// placement is the ring's; the translation must not move it.
+    /// URL translation must preserve the ring's owners, including clockwise failover.
     #[test]
     fn the_recorded_key_set_lands_where_the_ring_placed_it() {
         const RECORDED_ALL_ELIGIBLE: [usize; 48] = [
@@ -1136,7 +1017,6 @@ mod tests {
         let primary = policy.select_worker_bounded(&workers, &info).unwrap();
         let other = 1 - primary;
 
-        // Legacy unbounded select_worker stays pinned on primary even when loaded.
         for _ in 0..64 {
             workers[primary].increment_load();
         }
@@ -1205,9 +1085,7 @@ mod tests {
         assert_eq!(workers[1].load(), 64);
     }
 
-    /// The plain pick reads no load and no advertised capacity: over a ring it
-    /// answers the owner of the key for every key of a table, idle or full,
-    /// where the bounded pick leaves a full owner for a worker with room.
+    /// The plain pick ignores load and advertised capacity even at a full owner.
     #[test]
     fn the_plain_pick_keeps_the_owner_where_the_bounded_pick_spills() {
         let policy = ConsistentHashingPolicy::new();
@@ -1239,7 +1117,6 @@ mod tests {
                 "idle, bounded: {key}"
             );
 
-            // The owner at its advertised capacity.
             workers[owner].increment_load();
             assert_eq!(
                 policy.select_worker(&workers, &info),
@@ -1256,9 +1133,6 @@ mod tests {
         }
     }
 
-    /// A request with no key at all has no owner to keep: under a lifted
-    /// overload veto the plain pick still draws among the workers that are
-    /// healthy and eligible, and answers none where every worker is vetoed.
     #[test]
     fn the_plain_pick_with_no_key_draws_among_eligible_workers_under_a_lifted_veto() {
         let policy = ConsistentHashingPolicy::new();
@@ -1283,9 +1157,6 @@ mod tests {
         assert_eq!(policy.select_worker(&workers, &info), None);
     }
 
-    /// The bounded pick keeps its own draw for a request with no key: under a
-    /// lifted overload veto it draws among overloaded workers too, where the
-    /// plain pick answers none.
     #[test]
     fn the_bounded_pick_with_no_key_draws_among_overloaded_workers_under_a_lifted_veto() {
         let policy = ConsistentHashingPolicy::new();

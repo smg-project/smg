@@ -6,40 +6,47 @@ use std::sync::{
 use tracing::{subscriber::DefaultGuard, Dispatch, Level};
 use tracing_subscriber::{layer::SubscriberExt, Layer, Registry};
 
-/// A test's subscriber: this thread's default until the value drops,
-/// seeing every line the thread writes meanwhile.
-///
-/// `tracing` caches per callsite whether any subscriber wants it, and
-/// while it knows of a single live dispatcher it rebuilds the entry of a
-/// callsite registered for the first time from the registering thread's
-/// default alone. A test running beside this one with no subscriber of
-/// its own, writing a line at such a callsite first, then caches it as
-/// never enabled: the macro skips the line on every thread, this one
-/// included, before any subscriber is asked, until the next dispatcher
-/// registers. The second dispatcher held here keeps every rebuild over
-/// all live dispatchers, the test's among them.
+/// This thread's default subscriber until drop.
+/// With one live dispatcher, `tracing` caches interest in a new callsite using only the
+/// registering thread's default. If a thread with no subscriber gets there first, the macro
+/// skips that callsite on every thread until another dispatcher registers. A second dispatcher
+/// keeps all live dispatchers, including this test's, in every cache rebuild.
 #[must_use = "dropping the value uninstalls the subscriber"]
 pub(crate) struct TestSubscriber {
+    dispatch: Dispatch,
     _guard: DefaultGuard,
     _second: Dispatch,
 }
 
-/// `layer` over a registry as this thread's subscriber until the value
-/// drops.
+impl TestSubscriber {
+    pub(crate) fn install<S>(subscriber: S) -> Self
+    where
+        S: tracing::Subscriber + Send + Sync + 'static,
+    {
+        let second = Dispatch::new(Registry::default());
+        let dispatch = Dispatch::new(subscriber);
+        let guard = tracing::dispatcher::set_default(&dispatch);
+        Self {
+            dispatch,
+            _guard: guard,
+            _second: second,
+        }
+    }
+
+    /// The returned hook sets the calling thread's default for that thread's lifetime.
+    pub(crate) fn on_thread_start(&self) -> impl Fn() + Send + Sync + 'static {
+        let dispatch = self.dispatch.clone();
+        move || std::mem::forget(tracing::dispatcher::set_default(&dispatch))
+    }
+}
+
 pub(crate) fn test_subscriber<L>(layer: L) -> TestSubscriber
 where
     L: Layer<Registry> + Send + Sync + 'static,
 {
-    let second = Dispatch::new(Registry::default());
-    let guard = tracing::subscriber::set_default(Registry::default().with(layer));
-    TestSubscriber {
-        _guard: guard,
-        _second: second,
-    }
+    TestSubscriber::install(Registry::default().with(layer))
 }
 
-/// A callsite first met on a thread with no subscriber, after this thread
-/// took its own, still reaches this thread's subscriber.
 #[test]
 fn a_callsite_first_met_on_another_thread_reaches_this_threads_subscriber() {
     fn span_is_live() -> bool {
@@ -55,8 +62,6 @@ fn a_callsite_first_met_on_another_thread_reaches_this_threads_subscriber() {
     );
 }
 
-/// Every event of the `smg::response` target, as (level, message): the
-/// lines the response-side middleware writes, as a test reads them.
 #[derive(Clone, Default)]
 pub(crate) struct ResponseLines(Arc<Mutex<Vec<(Level, String)>>>);
 
@@ -78,9 +83,7 @@ impl<S: tracing::Subscriber> Layer<S> for ResponseLines {
     }
 }
 
-/// Every event at WARN or ERROR, as (level, message): the lines an
-/// operator's default level shows, as a test reads them to prove which
-/// of them an answer writes.
+/// The WARN and ERROR events visible at the default log level.
 #[derive(Clone, Default)]
 pub(crate) struct LinesAtWarnOrAbove(Arc<Mutex<Vec<(Level, String)>>>);
 
@@ -102,7 +105,6 @@ impl<S: tracing::Subscriber> Layer<S> for LinesAtWarnOrAbove {
     }
 }
 
-/// `event` as (level, message).
 fn line_of(event: &tracing::Event<'_>) -> (Level, String) {
     struct Message(String);
     impl tracing::field::Visit for Message {
@@ -117,10 +119,8 @@ fn line_of(event: &tracing::Event<'_>) -> (Level, String) {
     (*event.metadata().level(), message.0)
 }
 
-/// Counts, on this thread's subscriber, the ERROR events and the refusal
-/// lines (the events carrying a `suppressed` field): what a router's tests
-/// read to prove a refusal is written at WARN within the allowance, never
-/// at ERROR.
+/// The `suppressed` field identifies refusal lines. Log refusals at WARN within the allowance
+/// and never at ERROR.
 pub(crate) struct RefusalLineCounter {
     pub(crate) errors: Arc<AtomicUsize>,
     pub(crate) refusal_lines: Arc<AtomicUsize>,
@@ -141,7 +141,6 @@ impl<S: tracing::Subscriber> Layer<S> for RefusalLineCounter {
     }
 }
 
-/// The bytes a test's log layer wrote.
 #[derive(Clone, Default)]
 pub(crate) struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
 
@@ -170,18 +169,15 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
     }
 }
 
-/// Every line this thread writes until the value drops, of every crate and
-/// at every level, in the plain line format with its fields: what a test
-/// reads to prove that a line, or a secret, is NOT written. The buffer of
-/// `traced_test` holds only the targets that begin with this crate's name,
-/// so an absence read there says nothing of what any other crate writes.
+/// Captures this thread's plain log lines and fields from every crate at every level until drop.
+/// Use this to check for absent lines or secrets. `traced_test` only buffers targets starting
+/// with this crate's name.
 #[must_use = "dropping the value uninstalls the subscriber"]
 pub(crate) struct EveryLine {
     capture: Capture,
-    _subscriber: TestSubscriber,
+    subscriber: TestSubscriber,
 }
 
-/// This thread's lines from here on, of every crate and level.
 pub(crate) fn every_line() -> EveryLine {
     let capture = Capture::default();
     let layer = tracing_subscriber::fmt::layer()
@@ -189,17 +185,20 @@ pub(crate) fn every_line() -> EveryLine {
         .with_ansi(false);
     EveryLine {
         capture,
-        _subscriber: test_subscriber(layer),
+        subscriber: test_subscriber(layer),
     }
 }
 
 impl EveryLine {
-    /// Whether a line written so far holds `text`.
+    /// See [`TestSubscriber::on_thread_start`].
+    pub(crate) fn on_thread_start(&self) -> impl Fn() + Send + Sync + 'static {
+        self.subscriber.on_thread_start()
+    }
+
     pub(crate) fn contain(&self, text: &str) -> bool {
         self.capture.text().lines().any(|line| line.contains(text))
     }
 
-    /// `judge` over the lines written so far; its error fails the test.
     pub(crate) fn assert(&self, judge: impl Fn(&[&str]) -> Result<(), String>) {
         let text = self.capture.text();
         let lines: Vec<&str> = text.lines().collect();
@@ -210,9 +209,6 @@ impl EveryLine {
 }
 
 impl Drop for EveryLine {
-    /// A test that panics prints the lines it read, as the writer of
-    /// `traced_test` prints each line it buffers; a passing test prints
-    /// nothing.
     #[expect(
         clippy::print_stdout,
         reason = "the lines of a failed test are its output"
@@ -224,7 +220,6 @@ impl Drop for EveryLine {
     }
 }
 
-/// A line of another crate's target, at TRACE, is among the lines.
 #[test]
 fn every_line_holds_a_trace_line_of_another_crates_target() {
     let logs = every_line();
@@ -233,4 +228,92 @@ fn every_line_holds_a_trace_line_of_another_crates_target() {
         [line] if line.contains("TRACE another_crate::module: a line of another crate") => Ok(()),
         _ => Err(format!("the lines read: {lines:?}")),
     });
+}
+
+/// Unit tests must use [`TestSubscriber`] for threads, futures and runtime threads.
+/// Only `#[traced_test]` sets the process-wide default.
+#[test]
+fn every_unit_test_installs_its_subscriber_through_test_subscriber() {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    /// Bare `with_default(` also matches a resolver constructor.
+    const INSTALLS: [&str; 8] = [
+        "set_default(",
+        "set_global_default(",
+        "subscriber::with_default",
+        "dispatcher::with_default",
+        ".with_subscriber(",
+        ".init()",
+        "fmt::init()",
+        "try_init()",
+    ];
+    /// Exempt only these counts for server logs, `check` output and the upstream no-op dispatcher.
+    const PRODUCTION: [(&str, &str, usize); 4] = [
+        ("src/observability/logging.rs", ".init()", 1),
+        ("src/observability/logging.rs", ".try_init()", 2),
+        (
+            "src/cli/mod.rs",
+            "tracing::subscriber::set_default(rows)",
+            1,
+        ),
+        (
+            "src/routers/http/router.rs",
+            "tracing::dispatcher::with_default(&tracing::Dispatch::none()",
+            1,
+        ),
+    ];
+
+    fn sources_under(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources_under(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let this_file = package.join("tests/unit/observability/logging/test_support.rs");
+    let mut sources = Vec::new();
+    sources_under(&package.join("src"), &mut sources);
+    sources_under(&package.join("tests/unit"), &mut sources);
+    assert!(sources.contains(&this_file), "the walk missed tests/unit");
+    for (file, call, times) in PRODUCTION {
+        let path = package.join(file);
+        let source = fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            sources.contains(&path) && source.matches(call).count() == times,
+            "the walk of {} files did not read `{call}` {times} times in {file}",
+            sources.len()
+        );
+    }
+    let installing: Vec<&Path> = sources
+        .iter()
+        .filter(|path| **path != this_file)
+        .filter(|path| {
+            let Ok(mut source) = fs::read_to_string(path) else {
+                return true;
+            };
+            for (file, call, times) in PRODUCTION {
+                if **path == package.join(file) {
+                    source = source.replacen(call, "", times);
+                }
+            }
+            INSTALLS.iter().any(|install| source.contains(install))
+        })
+        .filter_map(|path| path.strip_prefix(package).ok())
+        .collect();
+    assert!(
+        installing.is_empty(),
+        "install a test's subscriber with `TestSubscriber`, which keeps tracing's \
+         per-callsite cache from hiding its lines, in {installing:?}"
+    );
 }

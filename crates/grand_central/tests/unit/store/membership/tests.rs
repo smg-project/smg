@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{base, NotRegistrant, WorkerFactsChange, HALF};
+use super::{base, life, NotRegistrant, WorkerFactsChange, COUNT_BITS, HALF};
 use crate::{
     engine::{
         demands::DemandFacts,
@@ -48,6 +48,7 @@ fn the_rows_maker_passes_and_any_other_caller_is_told_who_made_it() -> Result<()
             id: WorkerId(1),
             facts: WorkerFacts::default(),
             status: WorkerStatus::Pending,
+            overloaded: false,
             revision: 1,
             admitted_at: Instant::now(),
         };
@@ -146,36 +147,43 @@ fn equal_facts_move_nothing_a_label_changes_in_place_and_a_role_a_wire_or_a_mode
 }
 
 /// What a worker states for a request's hard demands says which
-/// requests it can take at all, as its wires do: a registration that
-/// changes it starts another life, whichever way the number moves.
+/// requests the same worker takes. A registration that changes it
+/// changes the row in place, whichever way a number moves: the runtime,
+/// and the context window.
 #[test]
-fn a_changed_demand_fact_is_another_life() {
-    let stating = |runtime| WorkerFacts {
+fn a_changed_demand_fact_changes_the_row_in_place() {
+    let stating = |runtime, window| WorkerFacts {
         demand_facts: DemandFacts {
             runtime,
+            window,
             ..DemandFacts::default()
         },
         ..WorkerFacts::default()
     };
     for (standing, fresh) in [(7, 9), (7, 0), (0, 7)] {
         assert_eq!(
-            stating(fresh).compare_to_standing(&stating(standing)),
-            WorkerFactsChange::Another,
-            "{standing} to {fresh}"
+            stating(fresh, 0).compare_to_standing(&stating(standing, 0)),
+            WorkerFactsChange::InPlace,
+            "a runtime of {standing} to {fresh}"
+        );
+        assert_eq!(
+            stating(0, fresh).compare_to_standing(&stating(0, standing)),
+            WorkerFactsChange::InPlace,
+            "a window of {standing} to {fresh}"
         );
     }
     assert_eq!(
-        stating(7).compare_to_standing(&stating(7)),
+        stating(7, 7).compare_to_standing(&stating(7, 7)),
         WorkerFactsChange::Unmoved
     );
 }
 
-/// Whether a worker takes images says which requests it can take at
-/// all, as a demand fact does: the door reads the bit for a request
-/// that needs vision. A registration that changes it starts another
-/// life, whichever way it turns.
+/// Whether a worker takes images says which requests the same worker
+/// takes, as a demand fact does: the door reads the bit for a request
+/// that needs vision. A registration that changes it changes the row in
+/// place, whichever way it turns.
 #[test]
-fn a_changed_vision_is_another_life() {
+fn a_changed_vision_changes_the_row_in_place() {
     let seeing = |vision| WorkerFacts {
         vision,
         ..WorkerFacts::default()
@@ -183,7 +191,7 @@ fn a_changed_vision_is_another_life() {
     for (standing, fresh) in [(true, false), (false, true)] {
         assert_eq!(
             seeing(fresh).compare_to_standing(&seeing(standing)),
-            WorkerFactsChange::Another,
+            WorkerFactsChange::InPlace,
             "{standing} to {fresh}"
         );
     }
@@ -191,6 +199,66 @@ fn a_changed_vision_is_another_life() {
         seeing(true).compare_to_standing(&seeing(true)),
         WorkerFactsChange::Unmoved
     );
+}
+
+#[test]
+fn a_life_number_holds_31_bits_of_term_over_33_of_count_at_the_top_of_both() {
+    use crate::tracking::LeaseId;
+
+    assert_eq!((LeaseId::TERM_BITS, COUNT_BITS), (31, 33));
+    let last = (1 << LeaseId::TERM_BITS) - 1;
+    let number = life(last, HALF - 1, HALF - 1);
+    assert_eq!(number >> COUNT_BITS, last);
+    assert_eq!(number & ((1 << COUNT_BITS) - 1), (1 << COUNT_BITS) - 1);
+    assert_eq!(life(last, 0, 0), (last << COUNT_BITS) | 1);
+    assert!(life(last - 1, HALF - 1, HALF - 1) < life(last, 0, 0));
+}
+
+#[test]
+fn a_life_uses_the_remaining_count_bits_without_ever_wrapping() {
+    let last = (1 << 33) - 1;
+    for base in [0, 1, HALF - 1] {
+        let full = last - base;
+        for (used, expected) in [
+            (full - 2, (7 << 33) | (last - 1)),
+            (full - 1, (7 << 33) | last),
+            (full, 0),
+            (full + 1, 0),
+            (u64::MAX, 0),
+        ] {
+            assert_eq!(life(7, base, used), expected, "base {base}, used {used}");
+        }
+    }
+}
+
+#[test]
+fn only_a_higher_term_can_reset_an_incarnation_count() {
+    use super::Incarnations;
+
+    let term = (1 << 31) - 1;
+    let base = HALF - 1;
+    for room in 0..=3 {
+        let lives = Incarnations::after(u64::MAX - room);
+        for needed in 0..=4 {
+            assert_eq!(lives.fits(term, base, needed), needed <= room);
+        }
+        assert_eq!(lives.next(term - 1, base), None);
+        for left in (0..room).rev() {
+            assert_eq!(lives.next(term, base), Some(u64::MAX - left));
+        }
+        assert_eq!(lives.next(term, base), None);
+        assert_eq!(lives.next(term + 1, base), None);
+    }
+    for next in [2, 1 << 24, term] {
+        let lives = Incarnations::after((next << COUNT_BITS) - 1);
+        assert!(lives.fits(next - 1, base, 0));
+        assert!(!lives.fits(next - 1, base, 1));
+        assert_eq!(lives.next(next - 1, base), None);
+        assert!(lives.fits(next, base, HALF));
+        assert!(!lives.fits(next, base, HALF + 1));
+        assert_eq!(lives.next(next, base), Some(life(next, base, 0)));
+        assert_eq!(lives.next(next, base), Some(life(next, base, 1)));
+    }
 }
 
 #[test]
@@ -356,10 +424,10 @@ fn a_row_weighs_its_texts_as_often_as_it_tells_them() -> Result<(), ProviderKeyE
         .into(),
         ..stated()
     };
-    assert_eq!(facts.weight(&Registrant::Control), 270);
+    assert_eq!(facts.weight(&Registrant::Control), 276);
     facts.signals.scrape_interval_ms = 1;
-    assert_eq!(facts.weight(&Registrant::Control), 279);
-    assert_eq!(facts.weight(&Registrant::provider("pool", "work")?), 297);
+    assert_eq!(facts.weight(&Registrant::Control), 285);
+    assert_eq!(facts.weight(&Registrant::provider("pool", "work")?), 303);
     Ok(())
 }
 
@@ -372,9 +440,9 @@ fn a_long_list_of_model_ids_is_bounded_by_the_rows_size_alone() {
     facts.models = (0..129).map(|id| id.to_string()).collect();
     assert_eq!(facts.bounded(&maker), Ok(()));
 
-    // 186 bytes before the ids, then 62 ids of 261 bytes and one of 16.
+    // 192 bytes before the ids, then 62 ids of 261 bytes and one of 10.
     facts.models = vec!["m".repeat(256); 62];
-    facts.models.push("m".repeat(11));
+    facts.models.push("m".repeat(5));
     assert_eq!(facts.weight(&maker), 16_384);
     assert_eq!(facts.bounded(&maker), Ok(()));
     facts.models[62].push('m');
@@ -409,6 +477,7 @@ fn standing(status: WorkerStatus, admitted_at: Instant) -> Result<WorkerRow, Pro
             ..stated()
         },
         status,
+        overloaded: false,
         revision: 4,
         admitted_at,
         maker: Registrant::provider("pool", "first")?,
@@ -430,6 +499,7 @@ fn facts_laid_over_no_row_register_a_pending_row_by_their_maker() -> Result<(), 
         id,
         facts,
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: now,
         maker,
@@ -518,6 +588,7 @@ fn facts_laid_over_another_incarnation_are_the_keys_next_life() -> Result<(), Pr
                 } else {
                     WorkerStatus::Pending
                 },
+                overloaded: false,
                 revision: 1,
                 admitted_at: now,
                 maker: standing.maker.clone(),

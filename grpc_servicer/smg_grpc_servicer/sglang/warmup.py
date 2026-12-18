@@ -18,13 +18,14 @@ does: its requests carry the engine's own stand-in bootstrap (what the
 engine's warm-up sets in disaggregation mode: the fake-transfer host and room
 0), a transfer to nobody on either side, so the side warms up without its peer
 and no first request of a prompt-length class pays a kernel compile under the
-Router's prefill-liveness bound. The prefill side plans one request only,
-and the media step when the launcher asks for one
-(:attr:`WarmupInputs.prefill_only`): its decode steps run on its peer, and
-an engine release that gave no stand-in's slots back ran the side's pool
-dry under a ladder of them before its top; the one request pays the first
-forward and the transfer path, the length classes are left to the first
-request of each, as the engine's own warm-up leaves them.
+Router's prefill-liveness bound. The prefill side skips the decode staircase (:attr:`WarmupInputs.prefill_only`):
+its decode steps run on its peer. Under ``SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP``
+(default ``auto``), senders that accept an empty final KV chunk enable the
+full prefill ladder (bucket grid, length classes on ``full``, odd variants,
+multi-sequence prefill batches, logprob step, and second pass) while skipping
+the decode staircase; older or unconfirmed releases keep to one small stand-in
+request per rank (plus the media step when asked for) so held stand-in KV stays
+bounded, with ``on`` and ``off`` available as explicit overrides.
 The language side of an encode-disaggregated deployment (``--language-only``)
 plans as a single engine: a text warm-up request carries no media, so it
 reaches the scheduler untouched and the encoders see nothing of it, and the
@@ -36,7 +37,10 @@ fresh worker seconds once; so where that worker's frontend dispatches to the
 encoders, the plan ends its shapes with one image through them
 (:func:`media_warmup`: the prompt the model's own chat template renders around
 one image item, its token ids, and the engine's own minimal warm-up image as a
-data URL), the production path once, before SERVING. A template that renders
+data URL), the production path once, before SERVING. Managed EPD Prefill and
+Decode workers are the carve-out: they have no frontend encoder dispatch and
+their managed fence refuses raw ``mm_inputs``, so they plan the text stand-in
+pass alone. A template that renders
 no image placeholder leaves the media request out, and one the encoders cannot
 serve yet is a logged step, never the end of the start. The encoder-only role takes
 no plan: the engine's entrypoint runs it on its own encoder server, never on a
@@ -50,12 +54,31 @@ import logging
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from smg_grpc_servicer.sglang.compat import (
+    resolve_server_args,
+    resolved_server_args,
+    standin_kv_freed,
+)
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
-from smg_grpc_servicer.warmup import WarmupInputs, WarmupRequest, refused, unserved
+from smg_grpc_servicer.warmup import (
+    OFF_VALUES,
+    WarmupInputs,
+    WarmupRequest,
+    refused,
+    unserved,
+)
 
 logger = logging.getLogger(__name__)
 
 WARMUP_ENV = "SMG_SGLANG_SERVICER_WARMUP"
+#: Override automatic selection of the prefill ladder with on or off.
+PREFILL_STEP_ENV = "SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP"
+#: The values of :data:`PREFILL_STEP_ENV` that read as ``on`` (``off`` takes
+#: the shared :data:`~smg_grpc_servicer.warmup.OFF_VALUES`).
+PREFILL_STEP_ON_VALUES = ("on", "1", "true", "yes")
+#: The setting when :data:`PREFILL_STEP_ENV` is unset: auto-detect whether the
+#: installed SGLang accepts an empty final KV chunk.
+DEFAULT_PREFILL_STEP = "auto"
 #: The image of the media request: the engine's own minimal warm-up image (a
 #: 32x32 black PNG, what its frontend sends its vision models at start),
 #: carried as a data URL so the encoders fetch nothing.
@@ -79,17 +102,71 @@ CONTEXT_RESERVE_TOKENS = 6
 _MAX_MESSAGE_BYTES = 1024 * 1024 * 256
 
 
+def parse_prefill_step(text: str | None) -> str:
+    """Normalize the prefill override or raise ValueError for an unknown value.
+
+    Empty and unset values select ``auto``, which checks whether the stand-in
+    sender accepts an empty final KV chunk.
+    """
+    raw = (text or "").strip().lower()
+    if raw in ("", DEFAULT_PREFILL_STEP):
+        return DEFAULT_PREFILL_STEP
+    if raw in PREFILL_STEP_ON_VALUES:
+        return "on"
+    if raw in OFF_VALUES:
+        return "off"
+    raise ValueError(
+        f"{PREFILL_STEP_ENV}={text!r}: expected auto, on or off "
+        f"(the default is {DEFAULT_PREFILL_STEP})"
+    )
+
+
+def resolve_prefill_step(setting: str | bool) -> bool:
+    """Only auto mode needs to probe the installed sender."""
+    if isinstance(setting, bool):
+        setting = "on" if setting else "off"
+    if setting == DEFAULT_PREFILL_STEP:
+        enabled = standin_kv_freed()
+        reason = (
+            "SGLang accepts an empty final KV chunk"
+            if enabled
+            else "empty final KV chunk support unconfirmed"
+        )
+    elif setting in ("on", "off"):
+        enabled = setting == "on"
+        reason = "explicit override"
+    else:
+        raise ValueError(f"not a setting of {PREFILL_STEP_ENV}: {setting!r}")
+    logger.info(
+        "Prefill warm-up: %s (%s=%s, %s)",
+        "full prefill ladder enabled" if enabled else "minimal single-request stand-in",
+        PREFILL_STEP_ENV,
+        setting,
+        reason,
+    )
+    return enabled
+
+
 def warmup_inputs(
-    server_args: Any, facts: Mapping[str, Any], *, pins_ranks: bool = True
+    server_args: Any,
+    facts: Mapping[str, Any],
+    *,
+    pins_ranks: bool = True,
+    prefill_step: str | bool = DEFAULT_PREFILL_STEP,
 ) -> WarmupInputs | None:
     """What the planner needs, off the server arguments and the advertised
     model facts (``is_generation``, ``max_context_length``, ``vocab_size``):
-    the running window (``--max-running-requests``; unknown when the scheduler
-    sizes it itself), the step budget (the chunk size under chunked prefill,
-    else the prefill budget, else the engine's default), the context, and on
-    a prefill or decode side the engine's stand-in bootstrap host for the
-    requests to carry (the prefill side, which runs prefill alone, plans one
-    request only). ``None`` for a model that generates nothing and for the
+    the running window (``--max-running-requests``, divided by
+    ``attention_dp_width`` on pinned plans where each rank receives its own
+    decode staircase, and kept whole when ``pins_ranks=False`` because the
+    engine's load balancer spreads one unpinned batch across all ranks;
+    unknown when the scheduler sizes it itself), the resolved step budget (the
+    chunk size under chunked prefill, else the prefill budget, else the
+    engine's default), the context, and on a prefill or decode side the
+    engine's stand-in bootstrap host for the requests to carry (the prefill
+    side, which runs prefill alone, runs the full prefill ladder when
+    ``prefill_step`` resolves enabled and keeps to one small request per rank
+    otherwise). ``None`` for a model that generates nothing and for the
     encoder-only role, which the engine runs on its own server; the language
     side of an encode-disaggregated deployment plans as a single engine (its
     warm-up requests carry no media). On a wire that carries the rank pin
@@ -102,7 +179,9 @@ def warmup_inputs(
     data parallelism a WARNING line says so."""
     if not facts.get("is_generation", True):
         return None
-    args = EngineConfigView(server_args).server_args
+    resolve_server_args(server_args)
+    raw_args = EngineConfigView(server_args).server_args
+    args = EngineConfigView(resolved_server_args(server_args)).server_args
     if args.encoder_only:
         return None
     lone_leg_bootstrap = None
@@ -124,9 +203,22 @@ def warmup_inputs(
             ranks,
         )
         ranks = 1
+    # Read resolved chunked_prefill_size / max_prefill_tokens so GPU-memory
+    # defaults and attention-DP per-rank splits match the scheduler's budget.
     step = args.chunked_prefill_size or args.max_prefill_tokens or DEFAULT_STEP_TOKENS
+    # Under attention DP, SGLang splits --max-running-requests across the
+    # resolved attention-DP width so each rank holds max_running_requests // width
+    # slots (ServerArgsSection.attention_dp_width). Pinned plans (pins_ranks=True)
+    # run a full decode staircase on every rank, so each rank uses its share;
+    # unpinned plans (pins_ranks=False) collapse to one batch that the engine's
+    # DP load balancer spreads across all ranks, so they keep the full flag.
+    if raw_args.max_running_requests and pins_ranks:
+        window = max(1, raw_args.max_running_requests // args.attention_dp_width)
+    else:
+        window = raw_args.max_running_requests or 0
+    prefill_only = args.disaggregation_mode == "prefill"
     return WarmupInputs(
-        max_num_seqs=args.max_running_requests or 0,
+        max_num_seqs=window,
         max_num_batched_tokens=step,
         max_model_len=args.context_length or int(facts.get("max_context_length") or 0),
         vocab_size=int(facts.get("vocab_size") or 0),
@@ -135,7 +227,10 @@ def warmup_inputs(
         data_parallel_size=ranks,
         lone_leg_bootstrap=lone_leg_bootstrap,
         # The prefill side never decodes: its decode steps are its peer's.
-        prefill_only=args.disaggregation_mode == "prefill",
+        prefill_only=prefill_only,
+        prefill_only_step=prefill_only and resolve_prefill_step(prefill_step),
+        prefill_batch_warmup=True,
+        logprob_warmup=True,
     )
 
 
@@ -267,6 +362,11 @@ class GrpcWire:
         )
         if request.data_parallel_rank is not None:
             message.data_parallel_rank = request.data_parallel_rank
+        if request.return_logprob:
+            # Start at 0 so SGLang enters input-logprob normalizer processing
+            # (warming its row logsumexp kernel and eager logprob tail).
+            message.return_logprob = True
+            message.logprob_start_len = 0
         if request.lone_leg_bootstrap is not None:
             # As the engine's own warm-up sends it in disaggregation mode: the
             # stand-in host and a room, which is the request's rank (0 on one

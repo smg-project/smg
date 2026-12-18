@@ -1,11 +1,10 @@
 //! Signal cells: named values of a worker's report, read beside the rows.
 //!
-//! A signal here is a named number about one row at one instant: a value
-//! a report states under a name the document declares
-//! ([`SignalSpec`](crate::document::spec::SignalSpec)). The
-//! lifecycle's event [`Signal`](crate::tracking::Signal) is the other thing of that
-//! name: one report, health change or veto about one worker, as a stage
-//! hears it.
+//! A signal here is a named number about one row at one instant: a value a
+//! report states under a name the document declares
+//! ([`SignalSpec`](crate::document::spec::SignalSpec)). The lifecycle's
+//! event [`Signal`](crate::tracking::Signal) is the other thing of that name:
+//! one report, health change or veto about one worker, as a stage hears it.
 //!
 //! A stage resolves a signal once, when it is built
 //! ([`StageBuild::signal_column`](crate::stages::StageBuild::signal_column)), and
@@ -30,10 +29,8 @@ use crate::{
     engine::view::{Candidate, RequestFacts},
 };
 
-/// The largest magnitude of a signal's value: the bound a cost rule's own
-/// parameters are held to. A value times a coefficient then stays far
-/// inside the finite range, and so does a sum of such terms. A cost that
-/// left the range would level the score of every other row.
+/// The largest magnitude of a signal's value, the bound of a cost rule's parameters, so a sum of
+/// values times coefficients stays finite: a non-finite cost would level every other row's score.
 #[cfg(feature = "in-process")]
 const VALUE_MAGNITUDE_LIMIT: f64 = {
     use crate::document::spec::COST_PARAMETER_LIMIT;
@@ -50,14 +47,11 @@ pub(crate) fn in_range(value: f64) -> bool {
 
 /// One value and when it was sampled, in microseconds on the host's clock.
 ///
-/// A value is finite and of magnitude at most 1e15. The engine over worker
-/// lists takes no other where it reads a load report. A host that hands
-/// cells it built passes no such test, and holds its values to the same
-/// bound itself.
+/// A value is finite and of magnitude at most 1e15: the engine over worker lists takes no other
+/// from a load report. Cells a host builds pass no such test; the host holds them to that bound.
 ///
-/// The record gains fields: code outside this crate makes a cell by
-/// [`SignalCell::of`] or starts from [`SignalCell::NONE`], and a pattern of
-/// it ends with `..`.
+/// The record gains fields: code outside this crate makes a cell by [`SignalCell::of`] or starts
+/// from [`SignalCell::NONE`], and a pattern of it ends with `..`.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct SignalCell {
@@ -66,12 +60,8 @@ pub struct SignalCell {
 }
 
 impl SignalCell {
-    /// No value. A value is finite by rule, so none collides with it. The
-    /// rule is the source's: the engine over worker lists writes no other
-    /// value, and a host that hands cells it built hands finite values or
-    /// this cell. A read tests for this cell alone, since a test of every
-    /// value would stand on each read's path, and a debug build asserts
-    /// the rule there.
+    /// No value. The engine over worker lists and a host must write only finite values or this
+    /// cell, so a read tests for this cell alone; a debug build asserts the rule on the read.
     pub const NONE: Self = Self {
         value: f64::NAN,
         sampled_at_micros: 0,
@@ -213,28 +203,20 @@ impl SignalCells {
     }
 }
 
-/// The named values one load report states, as a stage is told them with
-/// the report ([`Signal::Load`](crate::tracking::Signal)): one cell a
-/// signal the document declares, in the order of the document's names,
-/// each value with its own sample instant. A name the report does not
-/// state holds the empty cell ([`SignalCell::NONE`]).
+/// The named values one load report states, as a stage is told them with the report
+/// ([`Signal::Load`](crate::tracking::Signal)): one cell a signal the document declares, in the
+/// order of the document's names; a name the report does not state holds [`SignalCell::NONE`].
+/// A stage reads a value by the column it took at its build ([`SignalColumn::told`]). The cells
+/// are lent for the call that hands them: a stage copies out what it keeps.
 ///
-/// A stage reads a value by the column it took at its build
-/// ([`SignalColumn::told`]). The cells are lent for the call that hands
-/// them: a stage copies out what it keeps, and a cell is `Copy`.
-///
-/// Two of them are equal where they hold as many cells and each cell
-/// holds the same sample instant and the same value by its bits: the
-/// empty cell equals itself, which no compare of two numbers would say.
+/// Equal where both hold as many cells and each pair has the same sample instant and the same
+/// value bits, so the empty cell equals itself.
 #[derive(Clone, Copy, Debug)]
 pub struct ReportSignals<'a>(&'a [SignalCell]);
 
 impl<'a> ReportSignals<'a> {
-    /// No named value: every column reads none. A report states it under
-    /// a document in which no stage that keeps reports keeps a signal's
-    /// column. So does a report that is not the whole of its worker
-    /// object. A host that states no named value tells every report with
-    /// it.
+    /// No named value. A report states it where no stage keeping reports keeps a signal's column,
+    /// or where the report is not the whole of its worker object; so does a host stating none.
     pub const NONE: Self = Self(&[]);
 
     /// The values in `cells`: one cell a signal the document declares, in
@@ -423,9 +405,8 @@ pub(crate) fn column_named<'a>(
 /// and its coefficient.
 pub(crate) type SignalTerm = (SignalColumn, f64);
 
-/// The most terms of a short sum. A stage seldom sums more signals, and
-/// a pass over a short sum makes this many places for its instants, not
-/// one a signal a document may declare ([`MAX_SIGNALS`]).
+/// The most terms of a short sum, whose pass makes this many places for its instants, not
+/// [`MAX_SIGNALS`]. A stage seldom sums more signals.
 const SHORT_SUM: usize = 8;
 
 /// Each term's oldest instant still read, in the terms' order. A pass

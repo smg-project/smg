@@ -38,6 +38,49 @@ fn the_lent_walk_from_a_keys_position_is_the_lookups_own() {
     LentRing::walk(&Unfilled, 7, &mut |_| panic!("nobody to ask"));
 }
 
+/// The ring stands where the wire contract records it
+/// (`RequestFacts.ring_positions` of Grand Central's `policy_plugin.proto`):
+/// over the contract's three workers each recorded value has its recorded
+/// place, and its walk asks the workers in the recorded order. A
+/// controller lays its own ring by that recipe and is held to the same
+/// answers, so a routing key has one worker in a gateway's own process and
+/// under its controller. The ring of no worker says the same places.
+#[test]
+fn the_ring_stands_where_the_wire_contract_records_it() {
+    let urls = ["http://w0:8000", "http://w1:8000", "http://w2:8000"];
+    let ring = HashRing::new(urls);
+    let (hex, effs) = ("0123456789abcdef".repeat(4), "f".repeat(64));
+    let recorded: [(&str, u64, [usize; 3]); 8] = [
+        ("", 0xa6a1_f9f5_b949_13af, [0, 2, 1]),
+        ("a", 0x53a4_69d9_dd2f_7617, [2, 0, 1]),
+        ("session-a", 0xf73b_ad05_1bc2_1359, [2, 1, 0]),
+        ("session-b", 0x1b6c_d23a_73fb_f7b4, [0, 2, 1]),
+        ("conversation-7", 0xdda2_2bac_6f8c_d08f, [0, 1, 2]),
+        ("routing-key", 0x96f9_2799_c8b2_8a93, [1, 0, 2]),
+        (&hex, 0xeaec_cbeb_bc91_2db1, [0, 2, 1]),
+        (&effs, 0xecbe_3532_3b9f_9304, [2, 1, 0]),
+    ];
+    for (text, place, order) in recorded {
+        assert_eq!(LentRing::position(&ring, text), place, "{text:?}");
+        assert_eq!(LentRing::position(&Unfilled, text), place, "{text:?}");
+        let mut walk = Vec::new();
+        LentRing::walk(&ring, place, &mut |url| {
+            walk.push(url.to_owned());
+            false
+        });
+        assert_eq!(walk, order.map(|at| urls[at]), "{text:?}");
+    }
+    // A worker's points: its first and its last.
+    assert_eq!(
+        HashRing::hash_position("http://w0:8000#0"),
+        0x001a_5042_2e0e_b1fb
+    );
+    assert_eq!(
+        HashRing::hash_position("http://w1:8000#149"),
+        0x9301_ee71_9453_d575
+    );
+}
+
 /// The engine's walk by ids names the workers of its walk by URLs, each
 /// by its URL's id and in that order: on a ring built whole, and on one
 /// reconciled from it with URLs gone, kept and added.

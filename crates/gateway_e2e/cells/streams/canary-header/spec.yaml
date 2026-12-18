@@ -1,0 +1,17 @@
+# The binding's own profile is stable, which keeps to the first healthy
+# worker; the canary, next, takes the workers in turn for the requests
+# whose x-canary header is on.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+profiles:
+  stable:
+    pick: passthrough
+  next:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    canary:
+      profile: next
+      header: { name: x-canary, values: ["on"] }

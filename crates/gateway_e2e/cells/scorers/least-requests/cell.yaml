@@ -1,0 +1,76 @@
+shows: Under a least-requests profile the gateway sends each request to the worker on which it has the fewest requests in flight, even when that worker holds the session and reports the heavier load.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  # Each serves its own context length: the label a binding pins `x-pin` requests by.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # `b` states more than `a` in every field: a scorer that read reports
+  # would pick `a`. This one reads the gateway's own count.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_resident_tokens: 1000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 5, num_waiting_reqs: 5, token_usage: 0.9, num_resident_tokens: 100000 } }
+  - until:
+      gateway_reads: { worker: a, running: 1, waiting: 0 }
+  - until:
+      gateway_reads: { worker: b, running: 5, waiting: 5 }
+  # 6,000 passes each: both stay in flight on `a`, where the first binding
+  # holds them, for the cell's whole length.
+  - send:
+      as: held
+      count: 2
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # The session `talk-1` goes to `b`, which holds no request, and stays in
+  # flight there. So `b` holds one request in flight and one session.
+  - send:
+      as: keyed
+      open: true
+      headers: { x-smg-routing-key: talk-1 }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # One pass each, sent one after the other: each finds two requests in
+  # flight on `a`, and one on `b`.
+  - send:
+      as: short
+      count: 6
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Two more stay in flight on `b`, where the second binding holds them.
+  - send:
+      as: held-on-b
+      count: 2
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # As `short`, but each finds two requests in flight on `a`, and three on `b`.
+  - send:
+      as: later
+      count: 6
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # Round robin would take the workers in turn. A scorer that counted
+  # sessions would send the first six to `a`, which holds none. A pick by
+  # the list's order alone would send all twelve to one worker.
+  - answers:
+      of: short
+      status: 200
+      worker: { b: 6 }
+  - answers:
+      of: later
+      status: 200
+      worker: { a: 6 }
+  - received: { a: 8, b: 9 }
+  # `talk-1` is still in flight on `b`.
+  - metric:
+      name: smg_worker_routing_keys_active
+      labels: { worker: "${b}" }
+      is: 1
+  # Open requests turn the retries off: the gateway streams the bodies unread.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed }
+      is: 17

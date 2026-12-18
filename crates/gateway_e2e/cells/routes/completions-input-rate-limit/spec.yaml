@@ -1,0 +1,16 @@
+# One budget of 100 input tokens a minute for the whole admission,
+# enforced.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  input:
+    rate_limits:
+      - by: admission
+        input_tokens_per_minute: 100
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: input

@@ -6,7 +6,10 @@ use std::sync::Arc;
 use openai_protocol::worker::RuntimeType;
 
 use super::State;
-use crate::engine_link::{self, load_tokenizer_once, ConnectInputs, PeerWords};
+use crate::{
+    engine_link::{self, load_tokenizer_once, ConnectInputs, PeerWords},
+    kv_events::{self, EndpointLocality},
+};
 
 /// This wire's connect: the tokenizer is loaded first (string stops need
 /// it), then [`engine_link::connect_engine`] with this wire's words; the
@@ -16,6 +19,7 @@ use crate::engine_link::{self, load_tokenizer_once, ConnectInputs, PeerWords};
 /// link's.
 pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
     load_tokenizer_once(&state.tokenizer, state.shared.tokenizer_dir.as_deref()).await;
+    let locality = EndpointLocality::from_base_url(&inputs.ipc_base_url);
 
     engine_link::connect_engine(
         &state.shared.engine,
@@ -39,6 +43,18 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
                     .tokenizer()
                     .and_then(|tokenizer| tokenizer.max_token_id()),
             );
+            // The engines this process launches inherit its environment, so
+            // their cap on distinct stop ids is read here, as vLLM's own
+            // frontend reads it.
+            if let Some(max) = super::max_stop_token_ids(
+                client.stop_token_ids_capped(),
+                std::env::var("VLLM_MAX_STOP_TOKEN_IDS").ok().as_deref(),
+            )? {
+                client.set_max_stop_token_ids(
+                    max,
+                    super::ranks_launched_here(locality, state.model.data_parallel_size_local),
+                );
+            }
             // A PD decode side's prompt KV is pulled only by a consumer of
             // a connector that acts on the request's handoff claim; elsewhere
             // the claim is ignored and the engine computes the prompt itself.
@@ -57,6 +73,19 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
             // (`info::log_engine_stats`): keep the samples from the first
             // batch on.
             client.keep_kv_transfer();
+            // Over `tcp://` (multi-node DP), the boot-time relay is deferred
+            // because each node binds and reports its own per-rank publisher
+            // address and topic at handshake. On same-host `ipc://`, keep the
+            // boot relay untouched (it already lays out rank `r` on
+            // `base_port + r`).
+            kv_events::install_handshake_relay(
+                &state.shared,
+                client,
+                locality,
+                &state.model.kv_events_endpoint,
+                &state.model.kv_events_replay_endpoint,
+                &state.model.kv_events_topic,
+            );
             Ok(())
         },
     )

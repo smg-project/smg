@@ -1,0 +1,7 @@
+kind: refused
+command: smg-grand-central --spec-file
+spec: spec.yaml
+exit: 1
+contains:
+  - "admissions.pair.load_limits.prefill[0].metrics[0].name"
+  - "a load limit of the `single` role reads it"

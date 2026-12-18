@@ -1,31 +1,11 @@
-//! The recorder of round robin's turns of a pair under a request's own
-//! rule: a prefill pool and a decode pool, every worker pairing with every
-//! worker of the other pool and holding nothing, and one round of requests
-//! placed again and again by the gateway's pair placement (`select_pair`)
-//! under round robin on both sides. A request of the round states no rule,
-//! or a candidate filter that refuses the workers at the places it names,
-//! of either pool. The pair placement recorder ([`super`]) lends its bed
-//! and its writer; the rows are of a shape of their own, on a sheet of
-//! their own.
+//! These rows record `select_pair` with round robin on both sides. Each pool applies the
+//! request's filter before its policy and excludes unready workers even without a filter.
+//! Narrowing a pool gives that candidate set its own rotation. An unchanged pool shares
+//! its rotation with plain requests.
 //!
-//! The placement narrows each side by a request's filter ahead of that
-//! side's policy (the `admitted` test of `pair_pass` in `placement.rs`),
-//! and round robin turns the rotation of the candidates it is handed
-//! (`policies/round_robin.rs`): a narrowed set turns a rotation of its own.
-//! So a pair under a rule takes no turn of the pool its rule narrows, and
-//! the pairs with no rule keep that pool's turns to themselves. On a pool
-//! its rule refuses no worker of, it takes the turn every pair takes. A
-//! worker that is not ready is no candidate, under a rule or under none.
-//!
-//! A row holds the pairs its first rounds went to, a round a line, and of
-//! each request of the round how many of the row's rounds each worker of
-//! each pool took. A fresh policy starts a set it sees first at a count
-//! all its sets share, so a rotation's first worker is this recording's
-//! own. Each row's pools and round are sized so that every share is whole
-//! wherever a rotation starts.
-//!
-//! A row is recorded twenty times from fresh pools and fresh policies and
-//! must come out the same each time. To record this sheet again:
+//! Each policy starts new rotations from a shared counter. The rows give each rotation
+//! a whole number of cycles regardless of its first worker. Recordings must agree
+//! across fresh pools and policies.
 //!
 //! ```text
 //! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
@@ -38,16 +18,11 @@ use smg_worker::identity::basic::Worker;
 use super::{member, write, Answer, Bed, Cell, State, MODEL};
 use crate::routers::common::placement::{select_pair, CandidateFilter, PlacementInputs, Stated};
 
-/// The rounds a row places.
 const ROUNDS: usize = 600;
-/// The first rounds a row writes down whole.
 const SHOWN: usize = 12;
-/// The recordings a row must come out the same in.
 const TIMES: usize = 20;
 
-/// One request of a round: it states no rule, or a candidate filter that
-/// refuses the workers at these places and no other: the prefills', then
-/// the decodes'.
+/// `None` omits the filter. `Some` refuses only the listed positions, prefill then decode.
 #[derive(Clone, Serialize)]
 struct Asked {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,10 +39,8 @@ fn ruled(prefills: &[usize], decodes: &[usize]) -> Asked {
     }
 }
 
-/// A recorded row: each pool's size, the workers that are not ready, the
-/// round, how many rounds were placed, the pairs the first of them went
-/// to, and of each request of the round how many rounds each worker took.
-/// What names a worker of each pool stands the prefills' first.
+/// Pool entries put prefill before decode. `first` keeps the first `SHOWN` rounds of pairs.
+/// `shares` counts rounds per request position, then by pool and worker.
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
@@ -80,7 +53,6 @@ struct Row {
     shares: Vec<[Vec<usize>; 2]>,
 }
 
-/// A row before its answers are recorded.
 struct Turns {
     name: &'static str,
     workers: [usize; 2],
@@ -89,9 +61,7 @@ struct Turns {
 }
 
 impl Turns {
-    /// The row's two pools as the bed takes them: each worker holds
-    /// nothing and names no transport, so every prefill pairs with every
-    /// decode.
+    /// Every worker starts idle and names no transport, so every prefill pairs with every decode.
     fn cell(&self) -> Cell {
         let pool = |side: usize| {
             let down = self.down.as_ref().map_or(&[][..], |down| &down[side][..]);
@@ -118,8 +88,6 @@ impl Turns {
         }
     }
 
-    /// Every round of the row from fresh pools under fresh policies: the
-    /// pair each request went to, the prefill's place and the decode's.
     fn placed(&self) -> Vec<Vec<[usize; 2]>> {
         let bed = Bed::new(&self.cell());
         let ask = |asked: &Asked| {
@@ -208,8 +176,6 @@ fn rows() -> Vec<Row> {
         .recorded()
     };
     vec![
-        // The two workers a rule takes of a pool share its pairs, turn
-        // about, and the other pool goes round whole.
         turns(
             "ruled-pairs-turn-among-the-prefills-their-rule-takes",
             [3, 3],
@@ -230,9 +196,6 @@ fn rows() -> Vec<Row> {
             [3, 3],
             vec![ruled(&[], &[2])],
         ),
-        // A ruled pair takes no turn of the pool its rule narrows: the
-        // pairs with no rule go round all three workers of it beside the
-        // ruled one. Both kinds turn the other pool's one rotation.
         turns(
             "a-plain-pair-and-one-ruled-on-its-prefills-keep-their-own-turns",
             [3, 3],
@@ -253,13 +216,11 @@ fn rows() -> Vec<Row> {
             [4, 3],
             vec![plain(), plain(), ruled(&[], &[0])],
         ),
-        // A filter that refuses nobody narrows nothing.
         turns(
             "a-rule-that-takes-every-worker-takes-each-pools-turn",
             [3, 3],
             vec![plain(), ruled(&[], &[])],
         ),
-        // Each narrowed set turns a rotation of its own, a pool at a time.
         turns(
             "a-rule-that-narrows-both-pools-turns-a-rotation-of-each",
             [3, 3],
@@ -280,8 +241,6 @@ fn rows() -> Vec<Row> {
             [3, 5],
             vec![plain(), ruled(&[], &[1, 3])],
         ),
-        // A worker the rule takes that is not ready is no candidate: the
-        // ones left turn in their order.
         beside_one_down(
             "a-prefill-the-rule-takes-that-is-not-ready-leaves-the-others-their-order",
             [4, 3],

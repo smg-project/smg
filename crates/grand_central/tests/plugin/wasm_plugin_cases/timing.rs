@@ -168,7 +168,6 @@ fn a_destructor_the_host_held_past_its_bound_is_not_ended() {
         stats.stalls >= 1,
         "the thread was armed: the second hold is read, and the host's: {stats:?}"
     );
-    // The next decision, not held, runs on the same instance.
     let (stats, counts, had_the_bound) = decide_and_read(3, "no hold");
     if had_the_bound && counts == ENDED {
         stopped("no hold", "ended at a tick");
@@ -265,7 +264,6 @@ fn a_score_the_host_held_that_then_traps_is_the_plugins_failure_and_no_stall() {
     tried(a_score_the_host_held_that_then_traps_is_the_plugins_failure_and_no_stall_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn a_score_the_host_held_that_then_traps_is_the_plugins_failure_and_no_stall_in_a_try(
     made: u32,
@@ -791,8 +789,7 @@ fn a_hold_short_of_late_on_an_armed_thread_is_no_slow_sample() {
 /// read alone: past half the budget by the time the score took, nowhere
 /// near it by its fuel. It is counted with the unread calls and arms the
 /// thread, and the sixty-three after it are read as the armed window's are:
-/// the ring holds one slow sample and opens nothing. Before that rule all
-/// sixty-four read slow and the window opened at its first read. A guest
+/// the ring holds one slow sample and opens nothing. A guest
 /// slow by itself is slow by those readings and opens all the same (the
 /// case of the guest slow in what fuel does not price). That the breaker
 /// stays shut is asserted under the armed case's witness. A window whose
@@ -895,8 +892,7 @@ fn an_arming_at_a_close_lasts_the_rings_length_and_no_longer() {
 /// score is a sample slow by time nothing read alone: it is counted with
 /// the unread calls and arms the thread, and the thirty-two after it are
 /// read, so the held scorer's window holds one slow sample and reads no
-/// slow median. Before that rule thirty-three of the sixty-four read slow
-/// and its own window opened it. A held decision leaves the spinner three
+/// slow median. A held decision leaves the spinner three
 /// tenths of the budget, a sample under half, so the spinner's first window
 /// reads no slow median either and its second opens it: the case decides
 /// until that opening. That the held scorer stays shut, and that the unread

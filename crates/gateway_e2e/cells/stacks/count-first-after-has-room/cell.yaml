@@ -1,0 +1,33 @@
+shows: Under has-room and count-first the worker out of room takes nothing though it holds no request in flight and has the best score.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # `a` runs four with no queue: the best score, and no room. `b` holds a
+  # short queue and `c` a long one, each running one.
+  - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
+  - until:
+      report_read: { worker: a, running: 4, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 1 }
+  - until:
+      report_read: { worker: c, running: 1, waiting: 2 }
+  # Each request is answered before the next leaves: no worker holds one.
+  - send: { as: burst, count: 20 }
+
+expect:
+  # Without the filter every request goes to `a`.
+  - answers:
+      of: burst
+      status: 200
+      worker: { b: 20 }
+  - received: { a: 0, b: 20, c: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: fewest }
+      is: 20

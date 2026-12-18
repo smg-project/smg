@@ -1,18 +1,4 @@
-//! CRDT OR-Map router.
-//!
-//! [`CrdtOrMap`] used to host both LWW and EpochMaxWins logic inline, with a
-//! per-prefix strategy table that branched at every entry point. The bug
-//! pattern in PR #1469 traced back to that shared shape: any strategy-specific
-//! invariant had to be threaded through every shared call site, and missing
-//! one site was how the same bug would resurface in a different form.
-//!
-//! `CrdtOrMap` is now a thin router over per-namespace engines (see
-//! [`engine`](super::engine)). Each registered prefix gets its own engine
-//! with its own state, log, clock, and metadata; the router just matches
-//! keys to engines by longest-prefix-match and delegates. Unregistered keys
-//! fall through to a built-in default LWW engine, preserving today's
-//! "default LWW" semantics for callers that never call
-//! `register_merge_strategy`.
+//! [`CrdtOrMap`] delegates each registered prefix to a separate namespace engine.
 
 use std::{cmp::Reverse, collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -26,35 +12,25 @@ use super::{
     replica::{LamportClock, ReplicaId},
 };
 
-/// Default tombstone grace period for [`CrdtOrMap::gc_tombstones`]. Forwarded
-/// to each engine's GC.
 pub const DEFAULT_TOMBSTONE_GRACE: Duration = Duration::from_secs(300);
 
 type EngineTable = Arc<[(String, EngineHandle)]>;
 
-/// CRDT OR-Map. Routes operations to per-namespace engines by prefix.
+/// Routes each key to its longest matching prefix. Unmatched keys use LWW so callers
+/// that register no prefixes retain the default behavior.
 #[derive(Clone)]
 pub struct CrdtOrMap {
-    /// Engines explicitly registered via `register_merge_strategy`, sorted by
-    /// `Reverse(prefix.len())` so longest-prefix-match wins.
+    /// Keep longer prefixes first so the first match wins for both local and remote operations.
     engines: Arc<RwLock<EngineTable>>,
-    /// Catch-all engine for keys not matching any registered prefix. LWW for
-    /// backward compatibility with callers that never register a prefix
-    /// (notably the in-crate tests).
     default_engine: EngineHandle,
-    /// Per-node Lamport clock, shared across every engine. Op-id
-    /// `(replica_id, timestamp)` must be unique across this node's operations
-    /// regardless of which engine produced them; otherwise a peer that routes
-    /// two op-id-colliding ops into one engine deduplicates them.
+    /// All engines must share the node's Lamport clock to keep `(replica_id, timestamp)`
+    /// unique. A peer routing two writes with the same ID to one LWW engine may drop one.
     clock: Arc<LamportClock>,
     replica_id: ReplicaId,
-    /// Cached gossip snapshot keyed by the sum of engine op-generations.
-    /// Rounds with no log mutations share one `Arc` instead of deep-cloning
-    /// every op (the log carries full values) once per second.
     op_snapshot: OpSnapshotCache,
 }
 
-/// `(generation, snapshot)` cache slot for [`CrdtOrMap::operation_log_snapshot`].
+/// Cached sum of log generations and the corresponding gossip snapshot.
 type OpSnapshotCache = Arc<RwLock<Option<(u64, Arc<OperationLog>)>>>;
 
 impl CrdtOrMap {
@@ -74,12 +50,8 @@ impl CrdtOrMap {
         }
     }
 
-    /// Register the merge strategy for a key prefix. One-shot: each prefix
-    /// must be registered exactly once over the lifetime of a `CrdtOrMap`.
-    /// `MeshKV::configure_crdt_prefix` enforces this at the public boundary;
-    /// this assert backstops in-crate callers so a re-register attempt fails
-    /// loudly instead of silently orphaning the data already routed under
-    /// that prefix.
+    /// Register each prefix exactly once per map. Like `MeshKV::configure_crdt_prefix`, this
+    /// panics on duplicates because replacing an engine would orphan its data.
     pub(crate) fn register_merge_strategy(&self, prefix: String, strategy: MergeStrategy) {
         let engine: EngineHandle = match strategy {
             MergeStrategy::LastWriterWins => {
@@ -105,8 +77,6 @@ impl CrdtOrMap {
         Arc::clone(&self.engines.read())
     }
 
-    /// Return the engine handle a key routes to. Falls back to the default
-    /// LWW engine if no registered prefix matches.
     fn engine_for_key(&self, key: &str) -> EngineHandle {
         let engines = self.engines_snapshot();
         for (prefix, engine) in engines.iter() {
@@ -117,8 +87,6 @@ impl CrdtOrMap {
         Arc::clone(&self.default_engine)
     }
 
-    /// Collect every engine (registered + default) so callers can fan reads
-    /// across all of them.
     fn all_engines(&self) -> Vec<EngineHandle> {
         let engines = self.engines_snapshot();
         let mut out = Vec::with_capacity(engines.len() + 1);
@@ -129,13 +97,8 @@ impl CrdtOrMap {
         out
     }
 
-    // ---- Local writes ----
-    //
-    // Crate-private. External callers route through `CrdtNamespace::put` /
-    // `delete`, which assert the key matches the namespace's registered
-    // prefix - making "write before register" structurally unreachable from
-    // outside the crate.
-
+    // Keep local writes crate-private so external callers must use CrdtNamespace::put
+    // or delete. Both assert that the key matches the handle's registered prefix.
     pub(crate) fn insert(&self, key: String, value: Vec<u8>) -> Option<Vec<u8>> {
         self.engine_for_key(&key).put_local(&key, value)
     }
@@ -143,8 +106,6 @@ impl CrdtOrMap {
     pub(crate) fn remove(&self, key: &str) -> Option<Vec<u8>> {
         self.engine_for_key(key).delete_local(key)
     }
-
-    // ---- Reads ----
 
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         self.engine_for_key(key).get(key)
@@ -154,9 +115,7 @@ impl CrdtOrMap {
         self.engine_for_key(key).contains_key(key)
     }
 
-    /// Mutation generation counter. Sums per-engine generations: any change
-    /// in any engine increments the sum monotonically, so callers that key
-    /// off `generation()` to detect "anything changed" still work.
+    /// Monotone counter for detecting state changes across all engines.
     pub fn generation(&self) -> u64 {
         self.all_engines().iter().map(|e| e.generation()).sum()
     }
@@ -193,8 +152,7 @@ impl CrdtOrMap {
         self.replica_id
     }
 
-    // ---- Tombstone GC ----
-
+    /// Counts metadata entries removed across engines using the default 300-second grace period.
     pub fn gc_tombstones(&self) -> usize {
         self.gc_tombstones_with_grace(DEFAULT_TOMBSTONE_GRACE)
     }
@@ -206,10 +164,7 @@ impl CrdtOrMap {
             .sum()
     }
 
-    // ---- Replication ----
-
-    /// Snapshot the operation log seen by gossip. Concatenates each engine's
-    /// log into a single [`OperationLog`].
+    /// Combines all engines' retained operations into one gossip log.
     pub fn get_operation_log(&self) -> OperationLog {
         let mut ops = Vec::new();
         for engine in self.all_engines() {
@@ -218,15 +173,12 @@ impl CrdtOrMap {
         OperationLog::from_operations(ops)
     }
 
-    /// Shared gossip snapshot of the operation log. Rebuilt only when some
-    /// engine's log mutated since the cached build; unchanged rounds return
-    /// the same `Arc` (an idle node's 1 Hz round clones nothing). A racing
-    /// mutation between the generation read and the rebuild can only make
-    /// the cached snapshot newer than its key, forcing one extra rebuild —
-    /// never a stale serve, since every mutation strictly increases the sum.
+    /// Reuses the same `Arc` across unchanged gossip rounds to avoid cloning full values.
+    /// Each log mutation increases the sum of log generations. A mutation between
+    /// reading that sum and rebuilding can leave the snapshot ahead of its cache key.
+    /// A lookup that sees the higher sum rejects that key and may rebuild the snapshot again.
     pub fn operation_log_snapshot(&self) -> Arc<OperationLog> {
-        // Sum over the engine table directly: `all_engines` would allocate a
-        // Vec of handles on every 1 Hz round just to read the counters.
+        // Avoid allocating `all_engines` just to read counters on each 1 Hz gossip round.
         let engines = self.engines_snapshot();
         let generation: u64 = engines
             .iter()
@@ -243,10 +195,8 @@ impl CrdtOrMap {
         fresh
     }
 
-    /// Merge an incoming operation log. Groups ops by destination engine
-    /// (longest-prefix-match) and hands each engine its slice. Engines
-    /// canonicalise (merge → compact → apply) internally, so dominated ops
-    /// in the incoming batch never reach live state.
+    /// Combines [`CrdtChange`] records from all engines so callers can notify
+    /// subscribers once for the whole merge.
     pub fn merge(&self, log: &OperationLog) -> Vec<CrdtChange> {
         debug!(
             "Merging {} operations into replica {}",
@@ -255,8 +205,6 @@ impl CrdtOrMap {
         );
 
         let engines = self.engines_snapshot();
-        // Bucket index: 0..engines.len() for registered prefixes,
-        // engines.len() for the default engine.
         let default_idx = engines.len();
         let mut buckets: Vec<Vec<Operation>> = (0..=default_idx).map(|_| Vec::new()).collect();
 
@@ -268,8 +216,6 @@ impl CrdtOrMap {
             buckets[idx].push(op.clone());
         }
 
-        // Concatenate each engine's changed-key deltas so the caller can fire
-        // subscribers once for the whole merge.
         let mut changes = Vec::new();
         for (idx, ops) in buckets.into_iter().enumerate() {
             if ops.is_empty() {

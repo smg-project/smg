@@ -1,0 +1,26 @@
+shows: A send counts for one millisecond under the least limit, so every request returns to the worker that took the one before it.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 3 } }
+  - until:
+      report_read: { worker: a, waiting: 0 }
+  - until:
+      report_read: { worker: b, waiting: 3 }
+  # a costs 0 against b's 3. A send still counted would cost a 4, and the
+  # next request would go to b.
+  - send: { as: first }
+  - wait: { ms: 20 }
+  - send: { as: second }
+  - wait: { ms: 20 }
+  - send: { as: third }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers: { of: second, status: 200, worker: { a: 1 } }
+  - answers: { of: third, status: 200, worker: { a: 1 } }
+  - received: { a: 3, b: 0 }

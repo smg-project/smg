@@ -20,7 +20,7 @@ use super::{super::InProcess, *};
 use crate::{
     document::spec::{
         AppliedSpec, Assignment, Capacity, FilterStage, HasRoomParams, IndexKind, IndexSpec,
-        KvPressureParams, PolicySpec, RulePlaced, ScoreSpec, ScoreStage, ShadowSpec,
+        KvPressureParams, PolicySpec, ProfileNames, RulePlaced, ScoreSpec, ScoreStage, ShadowSpec,
         WarmupSliceParams,
     },
     engine::{
@@ -35,6 +35,7 @@ use crate::{
             AffinityFacts, Candidate, Constraints, FixedFacts, Identity, RequestFacts,
             SessionCountedUnder, WireModes, WorkerId,
         },
+        PromptEntry,
     },
     policies::random::Random,
     stages::registry::StageRegistry,
@@ -51,6 +52,7 @@ mod lifecycle;
 mod no_key;
 mod no_key_ruled;
 mod no_ring_key;
+mod refused_holders;
 mod retry;
 mod selection;
 
@@ -69,12 +71,12 @@ fn preset(name: &str) -> InProcess {
 pub(crate) fn ruled_ahead(mut document: PolicySpec) -> PolicySpec {
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::Delegate;
     let mut ruled = document.bindings[0].clone();
     ruled.matcher.model = "ruled-*".to_owned();
-    ruled.sessions = Some(rule);
     document.bindings.insert(0, ruled);
+    document.set_rule(0, Some(rule));
     document
 }
 
@@ -131,6 +133,22 @@ pub(crate) fn lending_text(spec: AppliedSpec) -> (InProcess, Arc<StringTree>) {
     (engine, tree)
 }
 
+/// A caller's entry for a prompt it holds as text, in the string tree it
+/// lends: the text under no cache partition. The caller holds no token
+/// ids of the prompt.
+pub(crate) struct Words<'a>(pub(crate) &'a str);
+
+impl PromptEntry for Words<'_> {
+    fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        None
+    }
+
+    fn text_key(&self) -> Option<TextKey<'_>> {
+        let text = Cow::Borrowed(self.0);
+        Some(TextKey { text, marker: 0 })
+    }
+}
+
 /// What a lending host's document holds beyond its preset.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Also {
@@ -149,12 +167,15 @@ pub(crate) enum Also {
 pub(crate) fn lent(name: &str, also: Also) -> (InProcess, Arc<TokenTree>) {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
-    let live = document.bindings[0].profile.clone();
+    let live = document.bindings[0]
+        .profile
+        .as_ref()
+        .and_then(ProfileNames::one);
     let live = live.expect("a binding of one profile");
     match also {
         Also::Nothing => {}
         Also::Shadow => {
-            let twin = document.profiles[&live].clone();
+            let twin = document.profiles[live].clone();
             document.profiles.insert("twin".into(), twin);
             document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
         }
@@ -163,7 +184,7 @@ pub(crate) fn lent(name: &str, also: Also) -> (InProcess, Arc<TokenTree>) {
             document.signals.insert("held".into(), tokens);
             let cost =
                 r#"{"least-cost":{"terms":{"signal.held":1},"unreported":"missing-as-zero"}}"#;
-            let profile = document.profiles.get_mut(&live);
+            let profile = document.profiles.get_mut(live);
             let profile = profile.expect("the binding's profile");
             profile
                 .score
@@ -267,7 +288,7 @@ impl RequestMaker for Asks<'_> {
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         self.keyed.set(self.keyed.get() + 1);
         let tokens = Cow::Borrowed(self.key?);
-        Some(TokenKey { tokens, marker: 0 })
+        Some(TokenKey::of(tokens, 0))
     }
 
     fn text_key(&self) -> Option<TextKey<'_>> {
@@ -452,9 +473,9 @@ fn a_refused_turn_falls_to_the_kept_workers_rotation_at_every_size() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::Delegate;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     for workers in [4, DRAW_FROM, 64] {
         let spec = AppliedSpec::validate(&document).expect("the document validates");
         let engine = InProcess::new(spec);
@@ -639,7 +660,6 @@ fn the_default_policy_sends_a_prompt_back_to_the_worker_it_was_sent_to() {
     for seed in 1..32 {
         assert_eq!(sent(&asked, seed), first, "seed {seed}");
     }
-    // Sixteen other prompts are placed by their seeds, over idle workers.
     let others: Vec<u32> = (1..=16)
         .map(|at| sent(&prompt(at * 100_000), u64::from(at)))
         .collect();
@@ -665,8 +685,8 @@ fn a_pinned_key_under_round_robin_goes_back_to_its_worker() {
         let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
         let manual = PolicySpec::preset("manual").expect("a built-in preset");
         document.view.headers.clone_from(&manual.view.headers);
-        let rule = manual.bindings[0].sessions.clone();
-        document.bindings[0].sessions = Some(rule.expect("its rule"));
+        let rule = manual.rule(0).cloned();
+        document.set_rule(0, Some(rule.expect("its rule")));
         InProcess::new(AppliedSpec::validate(&document).expect("the document validates"))
     };
     let list = pool(4);
@@ -692,6 +712,7 @@ fn a_pinned_key_under_round_robin_goes_back_to_its_worker() {
                 tokens_in: 0,
                 tokens_out: 0,
                 duration_micros: 0,
+                tokens_cached: 0,
             },
             now,
         );
@@ -716,9 +737,8 @@ pub(crate) fn under_sessions(kept: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     let default = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.profiles = default.profiles;
-    let binding = &mut document.bindings[0];
-    binding.profile = Some("cache_aware".into());
-    let rule = binding.sessions.as_mut().expect("the stock rule");
+    document.bindings[0].profile = Some("cache_aware".into());
+    let rule = document.rule_mut(0).expect("the stock rule");
     rule.assignment = Assignment::Delegate;
     rule.rule_placed = kept;
     document.generation = 1;
@@ -794,9 +814,21 @@ pub(crate) fn keyed_under_sessions(kept: RulePlaced) -> AppliedSpec {
 /// lookup is named. The lookup names the deepest holders alone, so a
 /// shorter copy at another worker reads as none. The read's own answer
 /// picks nobody, so it writes nothing.
-fn recorded(engine: &InProcess, list: &[Arc<dyn Worker>], tokens: &[u32]) -> Vec<u32> {
+pub(crate) fn recorded(engine: &InProcess, list: &[Arc<dyn Worker>], tokens: &[u32]) -> Vec<u32> {
+    recorded_at(engine, list, tokens, Phase::Single)
+}
+
+/// [`recorded`] of the record that a decision of `phase` reads: a pair's
+/// side keeps its own, at the side's phase.
+pub(crate) fn recorded_at(
+    engine: &InProcess,
+    list: &[Arc<dyn Worker>],
+    tokens: &[u32],
+    phase: Phase,
+) -> Vec<u32> {
     let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
     let mut asked = request();
+    asked.facts.phase = phase;
     asked.facts.now_micros = engine.clock.micros(Instant::now());
     hashes.write_to(&mut asked.facts);
     let nobody = over_none(engine.loaded(), &asked);
@@ -899,6 +931,7 @@ fn the_default_policy_follows_a_sessions_pin_by_one_record() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -982,7 +1015,6 @@ fn the_default_policy_follows_a_sessions_pin_by_one_record() {
 fn a_retrys_followed_pin_is_recorded_by_the_rules_word() {
     for kept in [RulePlaced::Untold, RulePlaced::Told] {
         let engine = InProcess::new(keyed_under_sessions(kept));
-        // Two engines of two ranks, then two workers alone.
         let (list, engine_of) = engines(&[2, 2, 1, 1]);
         let members = PublishedList::new(Arc::clone(&list));
         let prompt = |first: u32| (first..first + 1_024).collect::<Vec<u32>>();
@@ -1016,6 +1048,7 @@ fn a_retrys_followed_pin_is_recorded_by_the_rules_word() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -1140,9 +1173,8 @@ fn a_request_its_sessions_rule_places_alone_is_recorded_by_the_rules_word() {
             let mut document = PolicySpec::preset("manual").expect("a built-in preset");
             let default = PolicySpec::preset("cache_aware").expect("a built-in preset");
             document.profiles = default.profiles;
-            let binding = &mut document.bindings[0];
-            binding.profile = Some("cache_aware".into());
-            let rule = binding.sessions.as_mut().expect("the stock rule");
+            document.bindings[0].profile = Some("cache_aware".into());
+            let rule = document.rule_mut(0).expect("the stock rule");
             rule.assignment = assignment;
             rule.rule_placed = kept;
             if shadowed {
@@ -1206,6 +1238,7 @@ fn a_request_its_sessions_rule_places_alone_is_recorded_by_the_rules_word() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -1575,8 +1608,9 @@ fn roomed_document() -> PolicySpec {
     let profile = document.profiles.get_mut("cache_aware");
     let room = HasRoomParams {
         used: BTreeMap::from([("candidate.in_flight".to_owned(), 1.0)]),
-        capacity: Capacity::Fixed(100.0),
+        capacity_per_worker: Some(Capacity::Fixed(100.0)),
         headroom: 0.0,
+        capacity: None,
     };
     let filters = &mut profile.expect("the preset's profile").filter;
     filters.push(FilterStage::HasRoom(room).into());
@@ -1771,7 +1805,7 @@ fn a_heads_holders_are_asked_the_test_of_the_profile_whose_rows_they_are() {
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
-    document.bindings[1].profile = Some("roomed".to_owned());
+    document.bindings[1].profile = Some("roomed".into());
     let sum = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
     assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");
@@ -1781,6 +1815,50 @@ fn a_heads_holders_are_asked_the_test_of_the_profile_whose_rows_they_are() {
     let said: Vec<u32> = (0..256).collect();
     let deep = sent_by_map(&engine, &members, &said, 0, None);
     // Two hundred requests in flight leave the deep holder no room.
+    (0..200).for_each(|_| list[deep as usize].increment_load());
+    let other = sharing_the_first_head();
+    let shallow = sent_by_map(&engine, &members, &other, 2, None);
+    assert_ne!(shallow, deep);
+    (0..5).for_each(|_| list[shallow as usize].increment_load());
+    for seed in 0..8 {
+        let went = sent_by_map(&engine, &members, &said, seed, None);
+        assert_eq!(went, shallow, "seed {seed}: the holder that has room");
+    }
+}
+
+/// A model one of whose bindings names a shadow asks that test too. The
+/// form that runs the binding's shadow behind the request's decision says
+/// its requests are named their holders by the request, as the form
+/// without a shadow does ([`Engine::keeps_for`]). The document is that of
+/// [`a_heads_holders_are_asked_the_test_of_the_profile_whose_rows_they_are`],
+/// and its later binding names a shadow that reads no holder. The holder
+/// over the room rule is passed for the first head's holder all the same.
+///
+/// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
+#[test]
+fn a_heads_holders_are_asked_that_profiles_test_beside_a_shadow_too() {
+    let mut document = roomed_document();
+    let stock = hashed_document(None).profiles["cache_aware"].clone();
+    let roomed = document.profiles.insert("cache_aware".to_owned(), stock);
+    let roomed = roomed.expect("the profile with the room rule");
+    document.profiles.insert("roomed".to_owned(), roomed);
+    let plain = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
+    let plain = serde_json::from_str(plain).expect("a profile");
+    document.profiles.insert("plain".to_owned(), plain);
+    let rest = document.bindings[0].clone();
+    document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
+    assert!(document.bindings[0].matcher.prompt_tokens.is_some());
+    document.bindings.push(rest);
+    document.bindings[1].profile = Some("roomed".into());
+    document.bindings[1].shadow = Some(ShadowSpec::Profile("plain".to_owned()));
+    let sum = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
+    assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");
+    let (engine, _) = lending_map_of(spec);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let said: Vec<u32> = (0..256).collect();
+    let deep = sent_by_map(&engine, &members, &said, 0, None);
     (0..200).for_each(|_| list[deep as usize].increment_load());
     let other = sharing_the_first_head();
     let shallow = sent_by_map(&engine, &members, &other, 2, None);
@@ -2017,7 +2095,6 @@ fn a_head_stands_by_the_fourth_row_of_its_address() {
     let shared = "http://worker-0:8000";
     for seed in 0..8 {
         for all_tried in [false, true] {
-            // One boundary: a head that is passed leaves no other to stand.
             let mut document = hashed_document(None);
             document.view.boundaries = vec![256];
             let (engine, map) = lending_under(&document);
@@ -2318,13 +2395,14 @@ fn under_kv_pressure_a_hash_request_goes_by_load_and_is_still_written() {
 /// Between two holders of a conversation's deepest head a turn goes to the
 /// one with the least expected wait, whatever overlap decay the settings
 /// name: beside a hash index the settings write no decay, so a decay of
-/// 0.01 and of 1.0 decide as none does. The quick holder waits on 10,000
-/// tokens at 100,000 a second, a tenth of a second. The slow one waits on
-/// 2,000 at 1,000 a second, two seconds: the shorter backlog, which a
-/// decay written into the stage would rank first. The classic policy's
-/// hash decision reads no decay: it picks among the live holders of the
-/// deepest boundary by expected wait (`select_worker_hash` and
-/// `select_final_from_affinity`, model_gateway/src/policies/cache_aware.rs).
+/// 0.01 and of 1.0 decide as none does. Regular workers drain at
+/// `default_throughput` (2,000 tokens a second): the quick holder waits on
+/// 10,000 tokens at 10% KV (about 5.5 s), while the slow one waits on 2,000
+/// at 99% KV, whose KV-pressure barrier (about 15 s) outweighs the shorter
+/// backlog (which a decay written into the stage would rank first). The
+/// classic policy's hash decision reads no decay: it picks among the live
+/// holders of the deepest boundary by expected wait (`select_worker_hash`
+/// and `select_final_from_affinity`, model_gateway/src/policies/cache_aware.rs).
 #[test]
 fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_decay() {
     use crate::document::routing_settings::{PolicySettings, RoutingSettings};
@@ -2350,22 +2428,20 @@ fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_dec
         let (engine, _map) = lending_under(&document);
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
-        // Every send is decided at one instant: a holder's lifetime is
-        // counted from it, whatever the pace of the test's run.
         let now = Instant::now();
         let (said, holders) = holders_of_one_head(&engine, &list, 2, now);
         let (quick, slow) = (holders[0], holders[1]);
         let reports = || {
             let reports = (0..4_u32).map(|at| {
-                let (queued, rate) = if at == quick {
-                    (10_000, 100_000.0)
+                let (queued, kv) = if at == quick {
+                    (10_000, 0.1)
                 } else if at == slow {
-                    (2_000, 1_000.0)
+                    (2_000, 0.99)
                 } else {
-                    (50_000, 1_000.0)
+                    (50_000, 0.5)
                 };
                 let url = format!("http://worker-{at}:8000");
-                (url, one_rank_load(queued, 0.1, rate))
+                (url, one_rank_load(queued, kv, 2_000.0))
             });
             LoadSnapshot::from_loads_for_test(reports.collect())
         };
@@ -2414,8 +2490,6 @@ fn a_long_conversation_of_text_goes_back_to_its_worker_by_the_string_tree() {
         said.push_str(&format!("turn {turn:059}"));
         assert_eq!(sent(&said, turn), first, "turn {turn}");
     }
-    // The tree is the host's to keep. With every worker taken out of it
-    // before a request, the request's seed places it.
     let moved = (0..32).any(|seed| {
         for worker in list.iter() {
             tree.remove_tenant_all(&TenantId::from(worker.url()));
@@ -2477,7 +2551,11 @@ fn a_conversation_stays_with_its_worker_beside_a_new_one_where_no_cache_event_ca
 }
 
 /// What a stage heard of a lease: the word, the worker the lease told
-/// books (the target's own at a dispatch), and the lease's index.
+/// books (the target's own at a dispatch), and the lease's index. A word
+/// of membership states the worker's id and zero. A leave of models other
+/// than the cases' model alone states which it names, a bit a model: the
+/// first for the cases' model, the next two for `model-b` and `model-c`,
+/// the highest for any other name.
 pub(in crate::engine::in_process) type Heard = Arc<Mutex<Vec<(&'static str, WorkerId, u8)>>>;
 
 /// The `random` picker, keeping what it hears of the words it names
@@ -2521,10 +2599,19 @@ impl Lifecycle for Hears {
         let heard = match *change {
             Membership::Added(id) => ("joined", id, 0),
             Membership::Removed(id) => ("left", id, 0),
-            // A leave of the cases' model, and one of any other.
+            // A leave of the cases' model alone, and any other leave of
+            // models, with a bit a model it names.
             Membership::Left { id, models } if models == [MODEL] => ("left a model", id, 0),
-            Membership::Left { id, .. } => ("left another model", id, 0),
-            // The ids that stand, one word each.
+            Membership::Left { id, models } => {
+                let bit = |model: &String| match model.as_str() {
+                    MODEL => 1,
+                    "model-b" => 2,
+                    "model-c" => 4,
+                    _ => 128,
+                };
+                let named = models.iter().map(bit).fold(0, |named, bit| named | bit);
+                ("left models", id, named)
+            }
             Membership::Snapshot(ids) => {
                 let standing = ids.iter().map(|&id| ("standing", id, 0));
                 self.heard.lock().extend(standing);
@@ -2699,6 +2786,7 @@ fn served(engine: &InProcess, asks: &Asks<'_>, now: Instant) -> Target {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     guard.completed(&outcome, now);
     target
@@ -2857,8 +2945,6 @@ fn a_conversation_stays_with_its_worker_beside_a_new_one_under_the_hash_settings
     };
     *cache_index = IndexKind::Hash;
     *cache_boundaries = vec![800, 1_000];
-    // A window of one second, so that seven workers are older than it
-    // within the case's own time.
     let settings = RoutingSettings {
         policy,
         worker_warmup_secs: 1,
@@ -2884,7 +2970,6 @@ fn a_conversation_stays_with_its_worker_beside_a_new_one_under_the_hash_settings
     let older = PublishedList::new(Arc::from(list.clone()));
     let mut said: Vec<u32> = (0..4_096).collect();
     let first = sent(&older, &said, 0);
-    // The eighth worker is admitted now, beside seven older than the window.
     list.push(ready_worker("http://worker-7:8000", MODEL));
     let members = PublishedList::new(Arc::from(list));
     let mut back = 0;

@@ -6,6 +6,18 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Changed
 
+- A GLM-5.3-Flash chat request's `max_tokens` or `max_completion_tokens` above 131,072 is no
+  longer refused under `max_tokens_out_of_range`: 131,072 is z.ai's hosted API maximum, a limit
+  of that service rather than of the model, whose window is 1,048,576 tokens. A self-hosted
+  worker bounds the budget by its window, and the hosted API refuses a larger one by itself.
+- A stop sequence longer than 1,024 bytes is refused on every request form (`stop` of a
+  chat, completion or responses request and of the generate `sampling_params`,
+  `stop_sequences` of an interactions or messages request) with the code
+  `stop_sequence_too_long`, and a `CreateMessageRequest` with more than 64 `stop_sequences`
+  is refused with `too_many_stop_sequences`; the counts of the other forms stand as they
+  were. Every stop sequence of a request is compiled into its stop matcher, so the bound
+  settles the memory and the work one stop sequence can ask of that matcher, and with the
+  count bound of a form what one request can ask.
 - A `CompletionRequest` whose `best_of` equals `n` validates: the public API gives both fields
   the default 1, so a request that states both defaults is the plain one and is no longer refused
   under `best_of_less_than_n`. A `best_of` under `n` is still refused with that code (its sentence
@@ -24,6 +36,13 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   block: `messages.1.content.0.tool_use.input: Input should be a valid dictionary (the tool_use
   block toolu_... for calc carries an array)`, so a caller who replays a streamed answer sees which
   block and what it carries.
+- A batch of more than 2,048 prompts is refused with the code `array_above_max_length`: the
+  `prompt` of a `CompletionRequest` given as an array of texts or of token id arrays, the `input`
+  of an `EmbeddingRequest` given as an array of strings, of token id arrays or of objects, and the
+  `input` of a `ClassifyRequest` given as an array of strings or of token id arrays. One array of
+  token ids is one prompt and takes no such bound. Each prompt of a batch is one more prompt the
+  workers serve (on the gRPC router its own request to a worker), so the bound settles how many
+  prompts one batch can ask of the workers.
 
 ### Added
 
@@ -47,7 +66,9 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   before. `ChatCompletionRequest` states its own: the same text with a marker of 256 characters at
   the place of each part that is no text (an image, an audio or a video clip, a part of an unknown
   kind), 32 markers a request at most, each made from a digest of the part's reference that reads
-  1,024 bytes at most. The gateway's HTTP routes key a chat request on it.
+  1,024 bytes at most. `CreateMessageRequest` and `CountMessageTokensRequest` state the same for
+  images, documents, container uploads, images and documents nested in tool and MCP tool results,
+  and web-fetch result documents. The gateway's HTTP routes key chat and Messages requests on it.
 - `into_chat_tools` and the by-value `From<CustomTool> for Tool` and `From<InputSchema> for Value`:
   a caller that owns a Messages request's tools converts them into chat tools without copying the
   schemas (the properties and the additional fields move in); the by-reference forms stay for a

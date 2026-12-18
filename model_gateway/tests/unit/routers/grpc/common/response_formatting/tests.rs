@@ -309,7 +309,7 @@ fn a_local_stop_settles_the_count_the_stream_had_reached() {
         },
     ));
     assert_eq!(tracker.total(), 0, "no settled count before the stop");
-    tracker.record_local_stop(0);
+    tracker.record_local_stop(0, None);
     assert_eq!((tracker.total(), tracker.delivered()), (41, 41));
 
     // Delta stream: the accumulated chunks.
@@ -318,12 +318,36 @@ fn a_local_stop_settles_the_count_the_stream_had_reached() {
         token_ids: vec![1, 2, 3],
         ..Default::default()
     }));
-    tracker.record_local_stop(0);
+    tracker.record_local_stop(0, None);
     assert_eq!((tracker.total(), tracker.delivered()), (3, 3));
+
+    // A stop only the gateway matched leaves out the chunks read after its own.
+    for cumulative in [false, true] {
+        let chunk = |token_ids: Vec<u32>, completion_tokens| {
+            if cumulative {
+                ProtoGenerateStreamChunk::TokenSpeed(tokenspeed::GenerateStreamChunk {
+                    token_ids,
+                    completion_tokens,
+                    ..Default::default()
+                })
+            } else {
+                ProtoGenerateStreamChunk::Vllm(vllm::GenerateStreamChunk {
+                    token_ids,
+                    ..Default::default()
+                })
+            }
+        };
+        let mut tracker = CompletionTokenTracker::new();
+        assert_eq!(tracker.record_chunk(&chunk(vec![1, 2, 3], 3)), 3);
+        assert_eq!(tracker.record_chunk(&chunk(vec![4, 5], 5)), 5);
+        tracker.record_local_stop(0, Some(3));
+        let counts = (tracker.total(), tracker.delivered());
+        assert_eq!(counts, (3, 3), "cumulative {cumulative}");
+    }
 
     // A choice that stopped before any chunk settled at zero.
     let mut tracker = CompletionTokenTracker::new();
-    tracker.record_local_stop(2);
+    tracker.record_local_stop(2, None);
     assert_eq!((tracker.total(), tracker.delivered()), (0, 0));
 
     // The Complete of an engine that ended the choice on the stop's step
@@ -336,7 +360,7 @@ fn a_local_stop_settles_the_count_the_stream_had_reached() {
             ..Default::default()
         },
     ));
-    tracker.record_local_stop(0);
+    tracker.record_local_stop(0, None);
     tracker.record_complete(&complete(0, 0, 42));
     assert_eq!(tracker.total(), 42, "the engine's own count of the step");
 }

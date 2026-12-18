@@ -190,7 +190,7 @@ fn a_built_in_rules_name_under_an_added_entry_is_refused_by_what_it_is() {
     for profile in built_in_code.profiles.values_mut() {
         profile.filter.push(spec::FilterSpec::Added {
             name: "has-room".into(),
-            written: serde_json::json!({ "used": { "load.running": 1 }, "capacity": 10 }),
+            written: serde_json::json!({ "used": { "load.running": 1 }, "capacity_per_worker": 10 }),
         });
     }
     assert_eq!(

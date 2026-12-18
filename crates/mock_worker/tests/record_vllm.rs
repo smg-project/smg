@@ -12,10 +12,12 @@ use mock_worker::{
     config::{Config, ReplayConfig, SchedulerWire},
     grpc, script,
 };
-use smg_grpc_client::{vllm_proto as vllm, TokenSpeedSchedulerClient, VllmEngineClient};
+use smg_grpc_client::{
+    vllm_proto as vllm, TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
+};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::TcpListener,
+    net::{TcpListener, TcpSocket},
 };
 use tonic_health::pb::{
     health_client::HealthClient,
@@ -210,7 +212,12 @@ async fn a_recording_on_the_vllm_wire_replays_and_shapes_the_model_of_another_wi
         server
     );
 
-    let other = start(config("the-replay", SchedulerWire::TokenSpeed, script)).await?;
+    let other = start(config(
+        "the-replay",
+        SchedulerWire::TokenSpeed,
+        script.clone(),
+    ))
+    .await?;
     let other = TokenSpeedSchedulerClient::connect(&other)
         .await
         .map_err(anyhow::Error::from_boxed)
@@ -219,6 +226,28 @@ async fn a_recording_on_the_vllm_wire_replays_and_shapes_the_model_of_another_wi
     assert!(
         format!("{stated:?}").contains("supports_vision: true"),
         "what shapes a request is the recording's on another wire: {stated:?}"
+    );
+
+    // The TensorRT-LLM wire states the recorded bounds in its own entries,
+    // whatever context length its start names.
+    let bounded = start(Config {
+        context_length: 77,
+        ..config("the-replay", SchedulerWire::Trtllm, script)
+    })
+    .await?;
+    let bounded = TrtllmServiceClient::connect(&bounded)
+        .await
+        .map_err(anyhow::Error::from_boxed)
+        .context("connect to the worker")?;
+    let stated = bounded.get_model_info().await.context("the model info")?;
+    assert_eq!(
+        [stated.max_input_len, stated.max_seq_len, stated.vocab_size],
+        [
+            model.max_req_input_len,
+            i32::try_from(model.max_context_length)?,
+            i32::try_from(model.vocab_size)?,
+        ],
+        "the bounds of the recording on the TensorRT-LLM wire"
     );
     Ok(())
 }
@@ -392,13 +421,17 @@ fn a_request_message_over_the_size_limit_reads_its_status_through_the_recorder(
 /// failed connect reads as the recorder's upstream, unavailable.
 #[tokio::test]
 async fn a_recorder_whose_engine_does_not_listen_says_so_at_the_first_call() -> anyhow::Result<()> {
-    // A port nothing listens on: bound once and let go.
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind a free port")?
-        .local_addr()
-        .context("listener address")?
-        .port();
+    // A port nothing listens on, held to the end of the case: bound and
+    // never listening, so a connect to it is refused and no other test of
+    // the process draws it as a free port to answer in the engine's place.
+    let held = TcpSocket::new_v4().context("a TCP socket")?;
+    held.bind("127.0.0.1:0".parse()?)
+        .context("bind a free port")?;
+    let closed = held.local_addr().context("the bound address")?.port();
+    assert!(
+        TcpListener::bind(("127.0.0.1", closed)).await.is_err(),
+        "no other socket can take the port while the case runs"
+    );
     let dir = tempfile::tempdir().context("temp dir")?;
     let channel = recorder(closed, None, dir.path()).await?;
     let Err(refused) = HealthClient::new(channel).check(check(String::new())).await else {
@@ -409,6 +442,7 @@ async fn a_recorder_whose_engine_does_not_listen_says_so_at_the_first_call() -> 
         refused.message().starts_with("the recorder's upstream"),
         "the failure is the recorder's to name: {refused}"
     );
+    drop(held);
     Ok(())
 }
 

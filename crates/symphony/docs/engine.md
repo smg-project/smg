@@ -159,8 +159,9 @@ is a later step).
   end on), as the object that closed at its brace does: at the model's stop for either, and at
   a cut for a literal alone, since a cut may have taken a number's next digit (`12` of `123`),
   so a number the cut found is a call the cut found open, its bytes delivered. The XML syntax
-  (MiniMax M3) ends at the model's stop where a parameter was written and every element the
-  model opened is closed, since the invoke's closing tag carries nothing of the arguments. The
+  (MiniMax M3) ends at the model's stop where a parameter was written, every element the model
+  opened is closed and every parameter the function's schema lists as `required` is written,
+  since the invoke's closing tag carries nothing of the arguments. The
   events and their order are what they were, so a driver that does not read the field sees no
   change. One that must not hand on a call the model did not finish reads it there. A block
   that named no call has no end to carry the word: the output's end that found it open refuses
@@ -261,8 +262,9 @@ loop {
   the engine fills one buffer of its own for the assembler's piece and keeps it between pieces;
   a fragment that reaches back into an earlier delta (bytes the judge held, a word being spelled),
   and the JSON a syntax writes for values given as text between tags, stay owned. The assembler's
-  own copy of the call's bytes still grows by doubling as the value lengthens: the one allocation
-  an arguments delta can still cost, now and then, with nothing per fragment.
+  own copy of the call's bytes takes room for a call object of a usual length once its first short
+  delta leaves it open, and grows by doubling past that: the one allocation an arguments delta can
+  still cost, now and then, with nothing per fragment.
 - The buffer's lifetime is the step's: `Events<'d>` cannot outlive the delta it borrows, so a
   delta's text lives with the caller, next to the buffer, and a caller that keeps events past the
   step takes them with `Event::into_owned` (or the whole buffer with `Events::into_owned`). A

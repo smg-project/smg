@@ -16,7 +16,7 @@ use tracing::{debug, error};
 use super::{proxy, RealtimeLabels, RealtimeRegistry};
 use crate::{
     header_utils::extract_auth_header,
-    metrics::{error_reason_for_refused_selection, metrics_labels, Metrics},
+    metrics::{metrics_labels, Metrics},
     worker::{redacted_url, ExternalWorker},
 };
 
@@ -41,14 +41,11 @@ pub async fn handle_realtime_ws(
     let worker = match worker {
         Ok(w) => w,
         Err(response) => {
-            Metrics::record_router_error(
-                labels.router,
-                labels.backend,
+            labels.record_refused_selection(
                 metrics_labels::CONNECTION_WEBSOCKET,
                 &model,
                 metrics_labels::ENDPOINT_REALTIME,
-                metrics_labels::ERROR_NO_WORKERS,
-                error_reason_for_refused_selection(response.status()),
+                &response,
             );
             return response;
         }
@@ -117,13 +114,14 @@ pub async fn handle_realtime_ws(
     );
 
     ws.on_upgrade(move |socket: WebSocket| async move {
-        match proxy::run_ws_proxy(
+        match proxy::run_ws_proxy_on_send(
             socket,
             &upstream_ws_url,
             &auth_str,
             realtime_registry.clone(),
             session_id.clone(),
             cancel_token,
+            || worker.on_send(),
         )
         .await
         {

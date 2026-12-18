@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::{
-    data::{DpInfo, WorkerKind, WorkerRegistrationWorkflowData},
+    data::{WorkerKind, WorkerRegistrationWorkflowData},
     host::{require_host, WorkflowHost},
     runtimes::{zmq_runtime, zmq_runtime_names, DEFAULT_RUNTIME},
     select::find_workers_by_url,
@@ -18,10 +18,12 @@ use crate::{
     health::resilience::resolve_resilience,
     identity::{
         basic::{
-            merge_labels, ConnectionMode, RuntimeType, Worker, CONTEXT_WINDOW_LABELS, WINDOW_LABELS,
+            merge_labels, BasicWorker, ConnectionMode, RuntimeType, Worker, ZmqRankDiscovery,
+            CONTEXT_WINDOW_LABELS, WINDOW_LABELS,
         },
         builder::BasicWorkerBuilder,
         endpoint::Endpoint,
+        metadata::{parse_bootstrap_port_label, DISAGGREGATION_BOOTSTRAP_PORT_LABEL},
     },
     jobs::WorkerRegistrationMode,
     labels::{has_control_character, SUPPORTS_VISION_LABEL},
@@ -49,6 +51,10 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             return Ok(StepResult::Skip);
         }
 
+        let (http_client_slot, http_request_base_url, pool_tls_policy_guard) =
+            context.data.http_slot_target_with_guard("create_worker")?;
+        let http2 = context.data.http2.unwrap_or(false);
+
         let config = &context.data.config;
         let host = require_host(context.data.host.as_ref())?;
         let registry = host.worker_registry();
@@ -62,6 +68,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         if create_only && registry.get_by_url(&config.url).is_some() {
             return Err(already_exists(&config.url));
         }
+
+        // Validate operator-supplied bootstrap port label before merging so a
+        // malformed override fails loudly instead of discarding a valid
+        // discovered port.
+        validate_bootstrap_port_label(&config.labels, &config.url, "create_worker")?;
 
         // Labels from the spec take precedence over discovered labels.
         let mut labels = merge_labels(&context.data.discovered_labels, &config.labels);
@@ -146,9 +157,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             &config.resilience,
         );
 
-        let http_client = context.data.http_client("create_worker")?;
-        let http2 = context.data.http2.unwrap_or(false);
-
         let health_config = resolve_zmq_health_config(
             config.health.apply_to(&settings.health),
             *connection_mode,
@@ -156,7 +164,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         );
         let health_endpoint = &settings.health_endpoint;
 
-        let dp_ranks = dp_rank_expansion(context.data.dp_info.as_ref());
+        let rank_aware = settings.dp_aware_for(config.worker_type);
+        let discover_zmq = rank_aware
+            && *connection_mode == ConnectionMode::Zmq
+            && config.dp_size.is_none()
+            && host.discovers_zmq_ranks();
         // The workers that stand for this address, read from the registry:
         // the plain one, and the rank workers at `{base}@{rank}`, which the
         // base address checked above does not find.
@@ -167,16 +179,45 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             return Err(already_exists(&config.url));
         }
 
+        // An upsert of the same endpoint keeps its discovered ranks. A fresh
+        // endpoint registers pending; its connection reveals the count later.
+        let existing_group = standing.iter().find_map(|worker| {
+            let basic = worker.as_any().downcast_ref::<BasicWorker>()?;
+            match &basic.zmq_rank_discovery {
+                group @ ZmqRankDiscovery::Expanded { .. } => Some((group, worker.dp_size()?)),
+                _ => None,
+            }
+        });
+        let width = if rank_aware {
+            existing_group
+                .filter(|_| discover_zmq)
+                .map(|(_, size)| size)
+                .or_else(|| context.data.dp_info.as_ref().map(|info| info.dp_size))
+        } else {
+            None
+        };
+        let dp_ranks = dp_rank_expansion(width);
+
         // Keep the spec's other fields. Set the resolved address, model,
         // labels, KV transfer fields and placement on each worker below.
         let mut spec = config.clone();
         spec.url.clone_from(&url);
         spec.dp_base_url = None;
         spec.dp_rank = None;
-        spec.dp_size = None;
+        spec.dp_size = match connection_mode {
+            // A grouped ZMQ link still awaits its explicit engine count.
+            ConnectionMode::Zmq => config.dp_size,
+            // The HTTP prefill token scheduler can pick a rank within a group.
+            // Its bootstrap room must agree with the engine's reported width.
+            ConnectionMode::Http if !rank_aware && config.worker_type == WorkerType::Prefill => {
+                context.data.dp_info.as_ref().map(|info| info.dp_size)
+            }
+            _ => None,
+        };
         spec.kv_connector = None;
         spec.kv_role = None;
         spec.kv_engine_id = None;
+        let (overrides, defaults) = settings.overload_for(&spec);
 
         // The engines of a ZMQ group dial one socket set, whichever worker
         // binds it: the group's rank workers share one connection.
@@ -192,7 +233,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     .engine_connector(host.engine_connector())
                     .runtime_type(runtime_type)
                     .circuit_breaker_config(circuit_breaker.clone())
-                    .http_client(http_client.clone())
+                    .http_client_slot(Arc::clone(&http_client_slot))
                     .http2(http2)
                     .resilience(resolved_resilience.clone())
                     .health_config(health_config.clone())
@@ -201,7 +242,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     // The request bound of the HTTP worker client, for the
                     // ZMQ link: a stream the engine leaves silent ends at it.
                     .zmq_request_timeout(zmq_request_timeout(&spec, settings.request_timeout_secs))
-                    .overload_defaults(settings.overload_defaults)
+                    .overload(overrides)
+                    .overload_defaults(defaults)
                     .labels(labels_for_rank(&labels, dp, &config.labels))
                     // Keep a copy of the report in this rank's space. A later
                     // refresh leaves every label in the spec as the operator set it.
@@ -214,6 +256,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
 
                 if let Some((rank, size)) = dp {
                     builder = builder.dp_config(rank, size);
+                    if let Some((discovery, _)) = existing_group {
+                        builder = builder.zmq_rank_discovery(discovery.clone());
+                    }
+                } else if discover_zmq {
+                    builder = builder.zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake);
                 }
                 if let Some(ref c) = kv_connector {
                     builder = builder.kv_connector(c);
@@ -226,6 +273,12 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                 }
                 if let Some(ref address) = config.zmq_handshake_address {
                     builder = builder.zmq_handshake_address(address.clone());
+                }
+                if let Some(ref req_base) = http_request_base_url {
+                    builder = builder.http_request_base_url(req_base.clone());
+                }
+                if let Some(ref guard) = pool_tls_policy_guard {
+                    builder = builder.http_client_policy_guard(guard.clone());
                 }
                 if let Some(ref slot) = zmq_rank_connection {
                     builder = builder.shared_engine_connection(Arc::clone(slot));
@@ -333,6 +386,39 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
         false
     }
+}
+
+/// An operator-supplied `disaggregation_bootstrap_port` label must parse as a
+/// non-zero `u16`: a typo would otherwise override a valid engine-reported port
+/// and silently fall back to the default port.
+pub fn validate_bootstrap_port_label(
+    labels: &HashMap<String, String>,
+    url: &str,
+    step: &str,
+) -> WorkflowResult<()> {
+    let key = DISAGGREGATION_BOOTSTRAP_PORT_LABEL;
+    let Some(value) = labels.get(key) else {
+        return Ok(());
+    };
+    if has_control_character(value) {
+        return Err(WorkflowError::StepFailed {
+            step_id: StepId::new(step),
+            message: format!(
+                "Worker {}: {key} must not contain control characters",
+                Endpoint::redacted_str(url)
+            ),
+        });
+    }
+    if parse_bootstrap_port_label(value).is_none() {
+        return Err(WorkflowError::StepFailed {
+            step_id: StepId::new(step),
+            message: format!(
+                "Worker {}: {key} must be a valid port in 1..=65535 (got {value:?})",
+                Endpoint::redacted_str(url)
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// A `constrained_decoding` label, configured, discovered or sent in a label
@@ -833,12 +919,10 @@ fn already_exists(url: &str) -> WorkflowError {
 /// advertisement (older servicers emit it as a capability signal) and a
 /// missing one both register a plain worker: there is no placement to
 /// choose, and pinning rank 0 anyway still alters engine-side scheduling.
-fn dp_rank_expansion(dp_info: Option<&DpInfo>) -> Vec<Option<(usize, usize)>> {
-    match dp_info {
-        Some(dp_info) if dp_info.dp_size > 1 => (0..dp_info.dp_size)
-            .map(|r| Some((r, dp_info.dp_size)))
-            .collect(),
-        Some(_) | None => vec![None],
+fn dp_rank_expansion(size: Option<usize>) -> Vec<Option<(usize, usize)>> {
+    match size {
+        Some(size) if size > 1 => (0..size).map(|rank| Some((rank, size))).collect(),
+        _ => vec![None],
     }
 }
 

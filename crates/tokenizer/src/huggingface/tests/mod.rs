@@ -889,12 +889,13 @@ fn settling_a_normalized_tie_keeps_decoding_and_leaves_other_vocabularies_alone(
     );
 }
 
-/// The DeepSeek V4 encoder port stands in for the encoder module those
-/// checkpoints ship in place of a chat template. A checkpoint of the
-/// architecture that ships a template of its own renders through the
-/// template, as the engine's own renderer does.
+/// The architecture alone picks the renderer, as vLLM's and SGLang's servers
+/// pick it: a DeepSeek V4 checkpoint renders with the V4 encoder even when it
+/// ships a chat template of its own (`HuggingFaceTB/nanowhale-100m` writes
+/// DeepSeek-V3's turns there). Before, a template's presence alone switched
+/// the checkpoint to it.
 #[test]
-fn a_v4_architecture_checkpoint_with_its_own_template_renders_through_it() {
+fn a_v4_architecture_checkpoint_renders_with_the_encoder_even_beside_a_template() {
     let temp = TempDir::new().unwrap();
     let tokenizer_path = temp.path().join("tokenizer.json");
     fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
@@ -904,14 +905,12 @@ fn a_v4_architecture_checkpoint_with_its_own_template_renders_through_it() {
             .to_string(),
     )
     .unwrap();
-    assert!(matches!(
-        detect_renderer_from_config(temp.path(), false),
-        Renderer::DeepseekV4
-    ));
-    assert!(matches!(
-        detect_renderer_from_config(temp.path(), true),
-        Renderer::Jinja
-    ));
+    for has_template in [false, true] {
+        assert!(matches!(
+            detect_renderer_from_config(temp.path(), has_template),
+            Renderer::DeepseekV4
+        ));
+    }
 
     fs::write(
         temp.path().join("chat_template.jinja"),
@@ -919,14 +918,90 @@ fn a_v4_architecture_checkpoint_with_its_own_template_renders_through_it() {
     )
     .unwrap();
     let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
-    assert_eq!(
+    let encoded = tokenizer
+        .apply_chat_template(
+            &[json!({"role": "user", "content": "Hi"})],
+            ChatTemplateParams::default(),
+        )
+        .unwrap();
+    assert!(encoded.contains("<｜User｜>Hi"), "{encoded}");
+}
+
+/// A replacement chat template on a GLM-5.3 checkpoint picks the renderer,
+/// as the load's template does: another template renders through Jinja,
+/// and GLM-5.3's own template brings GLM-5.3's encoder back.
+#[test]
+fn a_glm53_replacement_template_picks_the_renderer() {
+    const GLM53: &str = include_str!("../../../tests/fixtures/glm53/chat_template.jinja");
+    const PLAIN: &str = "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}";
+    let temp = TempDir::new().unwrap();
+    let tokenizer_path = temp.path().join("tokenizer.json");
+    fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        json!({"architectures": ["GlmMoeDsaForCausalLM"], "model_type": "glm_moe_dsa"}).to_string(),
+    )
+    .unwrap();
+    fs::write(temp.path().join("chat_template.jinja"), GLM53).unwrap();
+    let load = || HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+    let render = |tokenizer: &HuggingFaceTokenizer| {
         tokenizer
             .apply_chat_template(
                 &[json!({"role": "user", "content": "Hi"})],
-                ChatTemplateParams::default()
+                ChatTemplateParams::default(),
             )
+            .unwrap()
+    };
+
+    let mut tokenizer = load();
+    assert!(matches!(tokenizer.renderer, Renderer::Glm53(_)));
+    tokenizer.set_chat_template(PLAIN.into()).unwrap();
+    assert!(matches!(tokenizer.renderer, Renderer::Jinja));
+    assert_eq!(render(&tokenizer), "<user>Hi");
+    tokenizer.set_chat_template(GLM53.into()).unwrap();
+    assert!(matches!(tokenizer.renderer, Renderer::Glm53(_)));
+}
+
+/// A configuration that names only a `tool_use` template takes the
+/// processor's `chat_template.json` beside it as its default: the engine's
+/// server renders a request without tools through the processor's template
+/// and one with tools through `tool_use`, and so does the tokenizer.
+#[test]
+fn a_tool_use_only_checkpoint_takes_the_processor_template_as_its_default() {
+    let temp = TempDir::new().unwrap();
+    let tokenizer_path = temp.path().join("tokenizer.json");
+    fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"chat_template": [
+            {"name": "tool_use", "template": "tool_use:{{ tools | length }}"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("chat_template.json"),
+        json!({"chat_template": "processor:{{ messages[0]['content'] }}"}).to_string(),
+    )
+    .unwrap();
+    let messages = [json!({"role": "user", "content": "Hi"})];
+    let tools = [json!({"type": "function", "function": {"name": "f", "parameters": {}}})];
+    let with_tools = || ChatTemplateParams {
+        tools: Some(&tools),
+        ..Default::default()
+    };
+    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        tokenizer
+            .apply_chat_template(&messages, ChatTemplateParams::default())
             .unwrap(),
-        "<user>Hi"
+        "processor:Hi"
+    );
+    assert_eq!(
+        tokenizer
+            .apply_chat_template(&messages, with_tools())
+            .unwrap(),
+        "tool_use:1"
     );
 }
 
@@ -1426,6 +1501,201 @@ fn ids_read_at_the_load_ask_the_model_only_across_a_gap() {
                 asks,
                 "{name} pass={pass}: the lookups of the model"
             );
+        }
+    }
+}
+
+/// The DeepSeek V4 and V4.1 renderers write the request's response format
+/// (the gateway's `response_format` kwarg) as the encoder's
+/// `## Response Format:` block after the tools on the system message that
+/// carries them, or, without tools, on a system message at the very start
+/// (V4 puts both there in any case). The prompts compared whole (thinking off) are DeepSeek's API's
+/// for these requests (deepseek-recipe 0.2.3, whose prompt token counts the
+/// live API matched); the other checks pin where the block goes.
+/// V4 writes nothing for a `json_object`, for which the API writes a sentence
+/// of its own, and V3.2, which the API does not serve, writes nothing at all;
+/// nor does a `text` format, a `null` kwarg or an empty schema.
+#[test]
+fn the_deepseek_renderers_write_the_requests_response_format() {
+    let render = |config: &serde_json::Value,
+                  messages: &[serde_json::Value],
+                  tools: Option<&[serde_json::Value]>,
+                  format: Option<serde_json::Value>,
+                  thinking: Option<bool>|
+     -> String {
+        let temp = TempDir::new().unwrap();
+        let tokenizer_path = temp.path().join("tokenizer.json");
+        fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+        fs::write(temp.path().join("config.json"), config.to_string()).unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+        let kwargs: HashMap<String, serde_json::Value> = format
+            .into_iter()
+            .map(|format| ("response_format".to_string(), format))
+            .collect();
+        tokenizer
+            .apply_chat_template(
+                messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    thinking,
+                    tools,
+                    template_kwargs: Some(&kwargs),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let block = |schema: &str| {
+        format!(
+            "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}"
+        )
+    };
+    let schema =
+        r#"{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}"#;
+    let json_schema = json!({"type": "json_schema", "json_schema": {
+        "name": "answer",
+        "schema": {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+    }});
+    let json_object = json!({"type": "json_object"});
+    let v41 = json!({"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"});
+    let v4 = json!({"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"});
+    let v32 = json!({"architectures": ["DeepseekV32ForCausalLM"], "model_type": "deepseek_v32"});
+    let user = [json!({"role": "user", "content": "USR1 json"})];
+    let system_user = [
+        json!({"role": "system", "content": "SYS1 json"}),
+        json!({"role": "user", "content": "USR2 json"}),
+    ];
+    let off = Some(false);
+
+    // DeepSeek's API's prompts.
+    assert_eq!(
+        render(&v41, &user, None, Some(json_object.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>USR1 json<｜Assistant｜></think>",
+            block(r#"{"type": "json_object"}"#)
+        )
+    );
+    assert_eq!(
+        render(&v41, &user, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>USR1 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+    assert_eq!(
+        render(&v41, &system_user, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>SYS1 json{}<｜User｜>USR2 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+    assert_eq!(
+        render(&v4, &user, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜>{}<｜User｜>USR1 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+    assert_eq!(
+        render(&v4, &system_user, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜>SYS1 json{}<｜User｜>USR2 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+
+    // With thinking on, the block still ends the system message, after
+    // V4.1's effort line.
+    for config in [&v41, &v4] {
+        let text = render(config, &user, None, Some(json_schema.clone()), None);
+        assert!(
+            text.contains(&format!("{}<｜User｜>USR1 json", block(schema))),
+            "{config}: {text}"
+        );
+    }
+    let text = render(&v41, &user, None, Some(json_schema.clone()), None);
+    let effort_at = text.find("Reasoning Effort").expect("V4.1's effort line");
+    let format_at = text.find("## Response Format:").expect("the format block");
+    assert!(effort_at < format_at, "{text}");
+
+    // With tools, the block follows them on the same system message, also
+    // where V4.1's first system message stands past the conversation's start.
+    let tool = [
+        json!({"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}),
+    ];
+    for config in [&v41, &v4] {
+        let text = render(config, &user, Some(&tool), Some(json_schema.clone()), off);
+        let tools_at = text.find("get_weather").expect("the tools block");
+        let format_at = text.find("## Response Format:").expect("the format block");
+        assert!(tools_at < format_at, "{config}: {text}");
+        assert!(
+            text.contains(&format!("{}<｜User｜>", block(schema))),
+            "{config}: {text}"
+        );
+    }
+    let later_system = [
+        json!({"role": "user", "content": "USR1 json"}),
+        json!({"role": "system", "content": "SYS2 json"}),
+        json!({"role": "user", "content": "USR3 json"}),
+    ];
+    let text = render(
+        &v41,
+        &later_system,
+        Some(&tool),
+        Some(json_schema.clone()),
+        off,
+    );
+    let system_at = text.find("<｜System｜>SYS2 json").expect("the system turn");
+    let tools_at = text.find("get_weather").expect("the tools block");
+    let format_at = text.find("## Response Format:").expect("the format block");
+    assert!(system_at < tools_at && tools_at < format_at, "{text}");
+    assert!(
+        text.contains(&format!("{}<｜User｜>USR3 json", block(schema))),
+        "{text}"
+    );
+
+    // Without tools, V4.1's block goes on a system message at the very
+    // start, an empty one put first, even where the conversation holds a
+    // system message further on: DeepSeek's API's prompt.
+    assert_eq!(
+        render(&v41, &later_system, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>USR1 json<｜System｜>SYS2 json\
+             <｜User｜>USR3 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+
+    // Nothing is written for V4's JSON object or for V3.2.
+    assert_eq!(
+        render(&v4, &user, None, Some(json_object.clone()), off),
+        "<｜begin▁of▁sentence｜><｜User｜>USR1 json<｜Assistant｜></think>"
+    );
+    let v32_text = render(&v32, &user, Some(&tool), Some(json_schema.clone()), off);
+    assert!(v32_text.contains("get_weather"), "{v32_text}");
+    assert!(!v32_text.contains("## Response Format"), "{v32_text}");
+
+    // A text format, a `null` kwarg and an empty schema render the prompt of
+    // the request without one, no system turn added: a conversation that
+    // opens with an assistant turn shows one on V4 too, which writes no
+    // system token.
+    let empty_schema =
+        json!({"type": "json_schema", "json_schema": {"name": "answer", "schema": {}}});
+    let assistant_first = [
+        json!({"role": "assistant", "content": "ANS1 json"}),
+        json!({"role": "user", "content": "USR2 json"}),
+    ];
+    for config in [&v41, &v4] {
+        for messages in [&user[..], &assistant_first[..]] {
+            let plain = render(config, messages, None, None, off);
+            for format in [json!({"type": "text"}), json!(null), empty_schema.clone()] {
+                assert_eq!(
+                    render(config, messages, None, Some(format.clone()), off),
+                    plain,
+                    "{config} {format}"
+                );
+            }
         }
     }
 }

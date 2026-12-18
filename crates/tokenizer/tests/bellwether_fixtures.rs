@@ -1,69 +1,28 @@
-//! The tokenizer against the bellwether reference fixtures, in both
-//! directions: text to ids, and ids to text one token at a time.
+//! The tokenizer against the bellwether fixtures (smg-project/bellwether), in both directions.
 //!
-//! bellwether (smg-project/bellwether) records, for each model at a pinned
-//! Hugging Face revision, what the checkpoint's own chat template and
-//! tokenizer produce. This test reads the tokenizer's part of two fixture
-//! kinds:
-//!
-//! - A `render` line carries a rendered prompt and its token ids, the flat
-//!   encode of the text without added special tokens. Encoding the text the
-//!   way the gateway encodes a rendered prompt must give those ids.
-//! - A `parse` line carries an output's token ids and the text each id
-//!   contributes under the reference's incremental decode (tokenizers'
-//!   `DecodeStream`, special tokens kept): an empty piece for a token that
-//!   does not complete a character, the whole character on the token that
-//!   completes it. Feeding the ids one at a time through [`Sequence`], the
-//!   incremental decoder behind the gateway's stop-sequence decoder, must give
-//!   the same piece for every id, and the pieces joined must give the output
-//!   text.
-//!
-//! The run is opt-in: `BELLWETHER_FIXTURES` points at the tree `bellwether
-//! unpack` writes (`fixtures-plain/` unless `--out` names another), where
-//! every fixture set is plain JSON Lines beside each model's `manifest.toml`
-//! and `sets.toml`; without it the test prints a skip notice and passes.
-//! The tree the lists below are judged against is the one CI unpacks,
-//! bellwether at the commit `.github/versions/bellwether.ref` pins: a
-//! case's reference moves between bellwether commits, so an entry taken
-//! from another checkout's tree fails the run there as stale, or leaves a
-//! difference unlisted.
-//! bellwether's own `fixtures/` directory keeps a benchmark set as
-//! `<set>.jsonl.zst` in Git LFS, so a compressed set or a Git LFS pointer under
-//! the root fails the run and says to unpack first. Each case is compared as
-//! its line is read, and the cases read from each set must number what the
-//! model's `sets.toml` lists for it; a set the table lists that the tree lacks,
-//! or a set file the table does not list, fails the run too, so it cannot pass
-//! on part of the fixtures.
-//!
-//! The run prints one line per model: for each direction the cases compared,
-//! matching and differing, how many of the differing are listed and
-//! unlisted, and the model's stale entries of the list; under it the first
-//! unlisted differences of the model, up to [`SHOWN`]; then one count of the
-//! models without sets, and the totals. The per-case report, each set read
-//! with its count and each difference with its description and its reason
-//! when it is listed, followed by the summary and the failures, goes to a
-//! file: `bellwether_fixtures.txt` under `BELLWETHER_REPORT_DIR`, or under
-//! the build's `target/tmp` when the variable is not set, and the run says
-//! where. `BELLWETHER_VERBOSE=1` prints the per-case report on stdout too,
-//! as the run did before it went to a file.
-//!
-//! Tokenizer files come from the Hugging Face cache snapshot at the
-//! manifest's revision when it is there, else from a one-time download into
-//! `.tokenizer_cache/bellwether/<slug>/<revision>/`: `tokenizer_config.json`
-//! and the vocabulary, `tokenizer.json` or, for checkpoints that ship a
-//! tiktoken vocabulary instead (Kimi), `tiktoken.model`, plus `config.json`
-//! when the checkpoint has one. That download needs the TLS backend a
-//! workspace build enables: under `cargo test -p llm-tokenizer` alone the
-//! crate's `reqwest` dev-dependency has none, so with a cold cache run it
-//! from the workspace or fill the Hugging Face cache first. A model whose
-//! tokenizer does not load is listed when the run fails at the end, after
-//! every other model has been compared.
-//!
-//! A difference is a finding, not something to hide: every known one is listed
-//! in [`KNOWN_DIFFERENCES`] with its reason and where it is tracked, by id or
-//! by a prefix when a cause covers a model or a set wholesale; the run fails
-//! on any other, on a listed case that starts matching, and on a listed case
-//! that the loaded fixtures no longer contain, so the list cannot rot.
+//! bellwether records, per model at a pinned Hugging Face revision, what the checkpoint's own chat
+//! template and tokenizer produce. This test reads the tokenizer's part of two fixture kinds:
+//! - `render`: a rendered prompt and its token ids, the flat encode of the text without added
+//!   special tokens. Encoding the text as the gateway encodes a rendered prompt must give them.
+//! - `parse`: an output's token ids and the text each id contributes under the reference's
+//!   incremental decode (tokenizers' `DecodeStream`, special tokens kept): an empty piece for a
+//!   token that does not complete a character, the whole character on the one that does. Feeding
+//!   the ids one at a time through [`Sequence`] (the incremental decoder behind the gateway's
+//!   stop-sequence decoder) must give the same piece for every id, and the pieces joined the text.
+//! - Opt-in: `BELLWETHER_FIXTURES` points at the tree `bellwether unpack` writes (`fixtures-plain/`
+//!   unless `--out` names another); without it the test prints a skip notice and passes. Stdout
+//!   and the per-case report file are described on [`Output`].
+//! - The tree must be the one CI unpacks, bellwether at the commit that
+//!   `.github/versions/bellwether.ref` pins: a case's reference moves between commits, so an entry
+//!   from another tree fails as stale or leaves a difference unlisted.
+//! - The run fails on a compressed set (`<set>.jsonl.zst`) or a Git LFS pointer under the root
+//!   (unpack first), on a case count that differs from the model's `sets.toml`, and on a set the
+//!   table lists that the tree lacks or the reverse: it cannot pass on part of the fixtures.
+//! - Every known difference is in [`KNOWN_DIFFERENCES`]; the run fails on any other, on a listed
+//!   case that starts matching, and on one the fixtures no longer contain.
+//! - A cold cache downloads ([`tokenizer_dir`]), which needs the TLS backend a workspace build
+//!   enables: under `cargo test -p llm-tokenizer` alone the crate's `reqwest` dev-dependency has
+//!   none, so run from the workspace or fill the Hugging Face cache first.
 
 use std::{
     cell::OnceCell,
@@ -86,7 +45,7 @@ use serde_json::Value;
 
 use crate::common::hub_fetch::{
     answered, cached_download, fetch, rate_limit_wait, RATE_LIMITED_TRIES, RATE_LIMIT_WINDOW,
-    TRANSPORT_ERROR_RETRIES, TRANSPORT_ERROR_WAIT,
+    TRANSPORT_ERROR_LONGEST_WAIT, TRANSPORT_ERROR_RETRIES, TRANSPORT_ERROR_WAIT,
 };
 
 mod common;
@@ -107,41 +66,19 @@ const SHOWN: usize = 20;
 /// The fixture kinds this test reads, each a directory of sets beside a
 /// model's manifest.
 const KINDS: [&str; 2] = ["render", "parse"];
-/// The set bellwether records by hand for every model, whose cases carry
-/// names of their own (`no-generation-prompt`) where a benchmark set's are
-/// numbered (`gsm8k-17`): the tree holds it for every model, so a case name's
-/// entry is stale when it is not among the cases.
+/// The set bellwether records by hand for every model; its cases are named, not numbered like a
+/// benchmark set's (`gsm8k-17`), so a case name's entry is stale when not among the cases.
 const HAND_WRITTEN_SET: &str = "common";
 /// How a file Git LFS has not fetched begins: the pointer stands where the
 /// content would be.
 const LFS_POINTER: &[u8] = b"version https://git-lfs.github.com/spec/v1";
 
-/// Cases known to differ from the reference, each with the reason and where
-/// it is tracked: a fixture id, `<slug>/render/<name>` or `<slug>/parse/<name>`;
-/// a prefix ending in `*`, which stands for every case whose id begins with
-/// what is before it (`<slug>/render/*` for a model's whole render side,
-/// `<slug>/render/mgsm-th-*` for one of its sets); or a suffix beginning with
-/// `*`, which stands for the case of that name of every model
-/// (`*/parse/content-with-marker-in-code-fence`); or a set by its file,
-/// `<slug>/<kind>/<set>.jsonl`, for a benchmark set whole (its case ids need
-/// not begin with its name). A prefix is for a cause that covers a model or a
-/// family of sets wholesale, a reference
-/// recorded with another pre-tokenizer for instance, a suffix for one that
-/// covers a hand-written case across the models, and each is held to the rule
-/// an id is: the run fails when no loaded case under it
-/// differs any more (a differing case counts for the entry of its own id, else
-/// for the one entry that covers it and for none when several do, so an entry
-/// does not outlive its cause on the cases another entry names), and when
-/// the tree holds its set and no loaded case is
-/// under it; the entries of a benchmark set the tree omits (`bellwether unpack
-/// --sample-sets` writes one set in N, picked by its id) are left alone, an id
-/// of one of its cases among them.
+/// Known differences from the reference, each with its reason and where tracked ([`Listed`] forms).
+/// An uncovered difference or a stale entry fails the run ([`counting_entry`], [`Report::holds`]).
 const KNOWN_DIFFERENCES: &[(&str, &str)] = &[];
 
-/// Models whose tokenizer is known not to load, with the reason and where it
-/// is tracked, so the run compares the others: an unlisted model that does
-/// not load fails the run, and so does a listed one whose tokenizer loads
-/// now, so the list cannot rot.
+/// Models whose tokenizer is known not to load (reason and tracking), so the run compares the
+/// others; an unlisted model that fails to load fails the run, and so does a listed one that loads.
 const KNOWN_UNLOADED: &[(&str, &str)] = &[
     (
         "c4ai-command-a-03-2025",
@@ -289,14 +226,11 @@ fn known_reason<'a>(known: &BTreeMap<&'a str, &'a str>, id: &str, set: &str) -> 
     })
 }
 
-/// The entry of `known` a differing case `id` of the set `set` counts for
-/// when the list is held to its rule: the entry that is the id itself, else
-/// the one entry that covers it; none when the case is not listed, and none
-/// when two or more entries cover it, since such a case differs for either
-/// entry's cause and must keep neither alive (a model whose whole render side
-/// is listed has its `no-generation-prompt` case under the case-name entry as
-/// well: the header the gateway appends and the model's own cause both stand
-/// in it, so it says nothing about which of the two causes is gone).
+/// The entry of `known` a differing case `id` of the set `set` counts for when the list is held
+/// to its rule: the entry that is the id itself, else the one entry that covers it; none when the
+/// case is not listed, and none when several entries cover it: it then differs for either cause
+/// and must keep neither alive (a whole render side and the case-name entry both cover
+/// `no-generation-prompt`: the gateway's header and the model's cause both stand in it).
 fn counting_entry<'a>(known: &BTreeMap<&'a str, &'a str>, id: &str, set: &str) -> Option<&'a str> {
     if let Some((entry, _)) = known.get_key_value(id) {
         return Some(*entry);
@@ -309,12 +243,11 @@ fn counting_entry<'a>(known: &BTreeMap<&'a str, &'a str>, id: &str, set: &str) -
     covering.next().is_none().then_some(first)
 }
 
-/// What an entry of the list stands for: one fixture id; a prefix, the part
-/// before its trailing `*`, for a cause that covers a model or a family of
-/// sets wholesale; a set, named by its file `<slug>/<kind>/<set>.jsonl`, for a
-/// cause that covers a benchmark set, whose case ids need not begin with its
-/// name; or a suffix, the part after its leading `*`, for a cause that covers
-/// one case of every model (`*/render/no-generation-prompt`).
+/// A [`KNOWN_DIFFERENCES`] entry: an id (`<slug>/<kind>/<name>`) for one case; a prefix ending in
+/// `*` (`<slug>/render/*`, `<slug>/render/mgsm-th-*`) for a cause covering a model or a family of
+/// sets; a set by its file (`<slug>/<kind>/<set>.jsonl`) for a benchmark set whole, whose case ids
+/// need not begin with its name; a suffix starting with `*` (`*/render/no-generation-prompt`) for
+/// one hand-written case on every model.
 #[derive(Clone, Copy)]
 enum Listed<'e> {
     Id(&'e str),
@@ -411,9 +344,8 @@ struct Tally {
     differ: usize,
     /// How many of the differing cases [`KNOWN_DIFFERENCES`] lists.
     listed: usize,
-    /// How many of the matching cases match only once the ids inside a
-    /// normalized added-token tie of the checkpoint stand for one id (see
-    /// [`NormalizedTies`]).
+    /// Matching cases that match only once the ids inside a normalized added-token tie stand for
+    /// one id ([`NormalizedTies`]).
     settled: usize,
 }
 
@@ -443,20 +375,15 @@ impl fmt::Display for Tally {
     }
 }
 
-/// The ids of a checkpoint's added tokens that are matched after
-/// normalization and share one normalized spelling (a letter and its
-/// compatibility form under NFKC), each mapped to one id that stands for
-/// its whole group (the lowest, as a name). The checkpoint's own tokenizer
-/// encodes a text that holds such a spelling to one id of the group per
-/// process (`tokenizers` builds the automaton of normalized spellings from
-/// a hash map it iterates in a per-process order and keeps the first of two
-/// equal spellings), so a reference recorded with it carries the recording
-/// process's pick, and the crate's loader settles the group on one member
-/// (the one spelled as the normalized form, else the lowest id): a case
-/// whose ids differ only inside such groups matches, and is counted apart
-/// (`Tally::settled`). Read once per model, from the checkpoint's
-/// `tokenizer.json`, the first time a case differs; a checkpoint without the
-/// file (a tiktoken or `vocab.json` one) has no such group.
+/// Ids of a checkpoint's added tokens matched after normalization that share one normalized
+/// spelling (a letter and its NFKC compatibility form), each mapped to its group's lowest id.
+/// The checkpoint's own tokenizer encodes a text holding such a spelling to one id of the group
+/// per process (`tokenizers` builds its automaton of normalized spellings from a hash map it
+/// iterates in a per-process order and keeps the first of two equal spellings), so a reference
+/// carries the recording process's pick; the crate's loader settles the group on one member (the
+/// one spelled as the normalized form, else the lowest id). A case whose ids differ only inside
+/// such groups matches, counted apart (`Tally::settled`). Read once per model from `tokenizer.json`
+/// when a case first differs; a tiktoken or `vocab.json` checkpoint has none.
 struct NormalizedTies(HashMap<u32, u32>);
 
 impl NormalizedTies {
@@ -558,9 +485,9 @@ impl Write for Stdout {
     }
 }
 
-/// Where a run writes: the per-case report to `report`, and to `stdout` as
-/// well when the run is verbose; else `stdout` gets one line per model, the
-/// first unlisted differences of each, and the totals.
+/// Where a run writes: the per-case report to `report`, and to `stdout` as well when the run is
+/// verbose; else `stdout` gets one line per model, the first unlisted differences of each, the
+/// count of models without sets, and the totals.
 struct Output<'a> {
     stdout: &'a mut dyn Write,
     report: &'a mut dyn Write,
@@ -623,10 +550,8 @@ struct Report {
     differences: BTreeMap<String, String>,
     /// Each model whose tokenizer did not load, and why.
     unloaded: Vec<(String, String)>,
-    /// Each set whose cases read differ from what its model's `sets.toml`
-    /// lists: `<slug>/<kind>/<set>`, the cases read (none when the tree has no
-    /// file for the set) and the cases listed (none when the table does not
-    /// list it).
+    /// Sets whose cases read differ from the model's `sets.toml`: `<slug>/<kind>/<set>`, the cases
+    /// read (none when the tree has no file for it) and listed (none when the table lacks it).
     mismatches: Vec<(String, Option<usize>, Option<usize>)>,
     /// The first unlisted differences, as stdout shows them; of one model's
     /// report, not merged.
@@ -812,14 +737,11 @@ impl Report {
         }
     }
 
-    /// The entries of `known` whose compared cases all match the reference
-    /// now: the entries no differing case counts for ([`counting_entry`]: a
-    /// case with an entry of its own id counts for that entry, otherwise for
-    /// the one entry that covers it and for none when several do), so that a
-    /// prefix heals once every case under it that no other entry names
-    /// matches, and a case-name entry heals once its case matches on every
-    /// model that has no whole-side entry, whatever the whole-side models'
-    /// cases do; an entry is live while one differing case counts for it.
+    /// The entries of `known` that no differing case counts for ([`counting_entry`]): all their
+    /// compared cases match the reference. A prefix heals once every case under it that no other
+    /// entry names matches; a case-name entry heals once its case matches on every model with no
+    /// whole-side entry, whatever those models' cases do. An entry is live while one differing
+    /// case counts for it.
     fn healed<'k>(&self, known: &BTreeMap<&'k str, &'k str>) -> Vec<&'k str> {
         let live: BTreeSet<&str> = self
             .differences
@@ -846,18 +768,14 @@ impl Report {
             .collect()
     }
 
-    /// Whether the tree read holds what `listed` stands for, so that an entry
-    /// with no case under it is stale: for a case name, any loaded model; for
-    /// a set, the set read; for an id or a prefix, its model loaded and its
-    /// set read: the set whose name the id or the prefix begins with, any set
-    /// under a prefix of set names, and the hand-written set for an id of a
-    /// hand-written case's shape. A benchmark case is `<set>-<n>` and a
-    /// hand-written case a name, so an id that no read set prefixes is a
-    /// hand-written case unless it ends in `-<n>`: a benchmark set the tree
-    /// omits, the sample being one set in N picked by its id, leaves its entries alone,
-    /// an id of one of its cases among them, while an id of a hand-written
-    /// case the tree no longer has (renamed, dropped, or a typo in the entry)
-    /// is held to the hand-written set and read as gone.
+    /// Whether the tree read holds what `listed` stands for, so that an entry with no case under
+    /// it is stale: for a case name, any loaded model; for a set, the set read; for an id or a
+    /// prefix, its model loaded and its set read: the set whose name it begins with, any set under
+    /// a prefix of set names, and the hand-written set for an id of a hand-written case's shape. A
+    /// benchmark case is `<set>-<n>`, a hand-written case a name, so an id no read set prefixes is
+    /// hand-written unless it ends in `-<n>`: an id of a case of a benchmark set the tree omits
+    /// (`bellwether unpack --sample-sets` keeps one set in N, picked by id) is left alone, while an
+    /// id of a hand-written case the tree no longer has (renamed, dropped, a typo) is read as gone.
     fn holds(&self, listed: Listed<'_>) -> bool {
         let entry = match listed {
             Listed::Suffix(_) => return !self.loaded_dirs.is_empty(),
@@ -1008,13 +926,11 @@ fn capped(failure: &str, shown: usize, report: &Path) -> String {
     )
 }
 
-/// Compare each model's render and parse sets under `root` with the tokenizer
-/// `load` gives for the model, each case as its line is read, and the cases
-/// read from each set with the model's `sets.toml`. The models are compared
-/// on as many threads as the run has CPUs; what each gave is written to `out`
-/// in the manifests' order, each model as soon as it and the ones before it
-/// are done, so the report reads as a serial run's. A model whose tokenizer
-/// does not load is kept in the report and the run goes on.
+/// Compare each model's render and parse sets under `root` with the tokenizer `load` gives, each
+/// case as its line is read, and the cases read per set with the model's `sets.toml`. Models run
+/// on as many threads as the run has CPUs; `out` gets each model's result in the manifests' order
+/// as soon as it and the ones before it are done, so the report reads as a serial run's. A model
+/// whose tokenizer does not load is kept in the report and the run goes on.
 fn compare(
     root: &Path,
     manifests: &[(String, Manifest)],
@@ -1492,10 +1408,8 @@ fn read_set_table(model_dir: &Path) -> Result<Option<BTreeMap<String, usize>>, S
     Ok(Some(listed))
 }
 
-/// Each of the model's sets whose cases read differ from the cases its
-/// `sets.toml` lists: `<slug>/<kind>/<set>`, the cases read (none when the
-/// tree has no file for the set) and the cases listed (none when the table
-/// does not list it).
+/// The model's sets whose cases read differ from what its `sets.toml` lists, with both
+/// ([`counts`]).
 fn set_mismatches(
     slug: &str,
     read: &BTreeMap<String, usize>,
@@ -1567,23 +1481,19 @@ fn load_tokenizer(slug: &str, manifest: &Manifest) -> Result<(Arc<dyn Tokenizer>
     Ok((tok, dir))
 }
 
-/// The vocabulary files a checkpoint may ship, in the order they are tried:
-/// a `tokenizers` file; a tiktoken file for the models that have no
-/// `tokenizer.json` (Kimi); the `vocab.json` + `merges.txt` pair of the
-/// models that ship neither (Qwen3-Omni), which counts only whole.
+/// Tried in order: a `tokenizers` file; a tiktoken file for models without `tokenizer.json` (Kimi);
+/// `vocab.json` + `merges.txt` for models with neither (Qwen3-Omni), counted only whole.
 const VOCABULARIES: [&[&str]; 3] = [
     &["tokenizer.json"],
     &["tiktoken.model"],
     &["vocab.json", "merges.txt"],
 ];
 
-/// The checkpoint's tokenizer files at the manifest's revision: the Hugging
-/// Face cache snapshot when it is there, else a one-time download of the
-/// files the tokenizer loads: `tokenizer_config.json`, the first of
-/// [`VOCABULARIES`] the checkpoint serves whole, and `config.json` when it
-/// has one (the renderer detection reads it). A download is written beside
-/// its name and renamed into place, so an interrupted write never leaves a
-/// short file the next run would trust.
+/// The checkpoint's tokenizer files at the manifest's revision: the Hugging Face cache snapshot
+/// when it is there, else a one-time download of `tokenizer_config.json`, the first of
+/// [`VOCABULARIES`] served whole, and `config.json` when it has one (renderer detection reads it).
+/// A download is written beside its name and renamed into place, so an interrupted write never
+/// leaves a short file the next run would trust.
 fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, String> {
     if let Some(snapshot) = hf_cache_snapshot(model, revision) {
         return Ok(snapshot);
@@ -2143,10 +2053,8 @@ fn a_prefix_entry_covers_the_cases_under_it_and_must_cover_one() {
         failures[0].contains("m/render/mgsm-th-1") && failures[0].contains("m/render/mgsm-th-2"),
         "{failures:#?}"
     );
-    // A prefix under which every loaded case matches must go, and so must one
-    // under a set the tree holds that no loaded case begins with; one under a
-    // set the tree omits is left alone, since the tree holds one benchmark
-    // set in N, picked by its id.
+    // A prefix under which every loaded case matches must go, and so must one under a set the tree
+    // holds that no loaded case begins with; one under a set the tree omits is left alone.
     let stale = BTreeMap::from([
         ("m/render/common-*", "matches now"),
         ("m/render/mgsm-bn-*", "a set the tree omits"),
@@ -2196,10 +2104,9 @@ fn an_id_entry_of_an_omitted_benchmark_case_is_left_alone_and_of_a_lost_hand_wri
     let manifests = read_manifests(root.path()).unwrap();
     let report =
         compare_quietly(root.path(), &manifests, &BTreeMap::new(), |_, _| Ok(mock())).unwrap();
-    // A hand-written case that matches now, a case of a set the tree holds
-    // that is not among its cases, and a hand-written name the tree's set
-    // lacks (renamed, dropped, or a typo) are stale; a case of a set the tree
-    // omits is left alone, since the tree holds one benchmark set in N, picked by its id.
+    // A hand-written case that matches now, a case of a set the tree holds that is not among its
+    // cases, and a hand-written name the tree's set lacks (renamed, dropped, or a typo) are stale;
+    // a case of a set the tree omits is left alone.
     let stale = BTreeMap::from([
         ("m/render/bfcl-multi-turn-base-9", "no such case"),
         ("m/render/text-developer-role", "matches now"),
@@ -2297,13 +2204,8 @@ fn a_set_entry_covers_the_set_whole_and_must_cover_a_difference() {
     );
 }
 
-/// A checkpoint whose added tokens hold a letter and its compatibility form
-/// under NFKC, both matched after normalization: its own tokenizer gives the
-/// letter one of the two ids per process, so a reference carries the
-/// recording process's pick, while the crate's loader always gives the
-/// letter the letter's id and the compatibility form, spelled as such, its
-/// own. A case whose ids differ only inside the pair matches, counted apart
-/// in the summary; one whose id is outside the pair differs as any other.
+/// A case whose ids differ only inside a normalized tie (a letter and its compatibility form,
+/// see [`NormalizedTies`]) matches and is counted apart; one with an id outside it differs.
 #[test]
 fn ids_that_differ_only_inside_a_normalized_added_token_tie_match() {
     const TOKENIZER_JSON: &str = r#"{
@@ -2727,10 +2629,8 @@ fn a_rate_limited_get_is_sent_again_after_the_retry_after_wait() {
     assert_eq!(served.load(Ordering::SeqCst), RATE_LIMITED_TRIES as usize);
 }
 
-/// The wait between two tries: `Retry-After` in seconds first, else the seconds left in the
-/// hub's window from the `ratelimit` header plus one (whole seconds: a try at the boundary is
-/// limited again), else ten seconds; never more than one window (an HTTP-date `Retry-After` is
-/// not a number and falls through).
+/// The wait is [`rate_limit_wait`]'s: `Retry-After` seconds, else the window's seconds left plus
+/// one, else ten; never over one window; an HTTP-date `Retry-After` is no number and falls through.
 #[test]
 fn the_wait_after_a_rate_limit_is_what_the_answer_says_and_a_window_at_most() {
     let headers = |pairs: &[(&'static str, &str)]| {
@@ -2769,10 +2669,8 @@ fn the_wait_after_a_rate_limit_is_what_the_answer_says_and_a_window_at_most() {
     );
 }
 
-/// A cached download the hub rate-limits once lands on the second try, and a call after it
-/// reads the cache; a download that failed under the download lock (limited at every try)
-/// leaves no file and no poisoned lock behind, so the test after it downloads instead of
-/// failing on the poison.
+/// A cached download rate-limited once lands on the second try and the next call reads the cache;
+/// one that failed under the download lock (limited every try) leaves no file or poisoned lock.
 #[test]
 fn a_cached_download_outlives_a_rate_limit_and_a_failed_download_before_it() {
     const LIMITED: Reply = Reply::Head("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0");
@@ -2861,31 +2759,50 @@ fn a_download_whose_body_breaks_is_sent_again_and_lands_on_the_second_try() {
     println!("a whole first answer: 1 request, the file landed after {elapsed:?}");
 }
 
-/// `answered` is what decides whether a loader fails or skips: a body the hub cut under the read
-/// on every try is an answered error; a hub that never answers is not; and a try that fails to
-/// connect after answered tries does not turn them into a skip, since `fetch` keeps the first
-/// answered error.
+/// A short failure of the hub outlasts the first waits: a body cut four times running is sent
+/// again until it lands on the fifth try, and no part is left behind.
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "the requests counted and the times measured are test diagnostic output"
+)]
+fn a_download_whose_body_breaks_four_times_running_lands_on_the_fifth_try() {
+    const CUT_FOUR_TIMES: &[Reply] = &[
+        Reply::CutBody,
+        Reply::CutBody,
+        Reply::CutBody,
+        Reply::CutBody,
+        Reply::Head("HTTP/1.1 200 OK"),
+    ];
+    let client = common::http_client();
+    let dir = tempfile::tempdir().unwrap();
+    let (url, served) = loopback(CUT_FOUR_TIMES).unwrap();
+    let started = Instant::now();
+    let path = download(&client, &url, "org/m", "r", dir.path(), "tokenizer.json", 2)
+        .unwrap()
+        .expect("the file lands on the fifth try");
+    let elapsed = started.elapsed();
+    assert_eq!(fs::read(&path).unwrap(), b"ok");
+    assert_eq!(served.load(Ordering::SeqCst), CUT_FOUR_TIMES.len());
+    assert!(!dir
+        .path()
+        .join(format!("tokenizer.json.{}.part", std::process::id()))
+        .exists());
+    println!("a body cut four times running: 5 requests, the file landed after {elapsed:?}");
+}
+
+/// `answered` decides fail or skip: a body the hub cut on every try is answered, no answer is not,
+/// and a failed connect after an answered try is no skip: `fetch` keeps the first answered error.
 #[test]
 fn a_broken_body_reads_as_answered_and_no_answer_does_not() {
-    const CUT_EVERY_TIME: &[Reply] = &[
-        Reply::CutBody,
-        Reply::CutBody,
-        Reply::CutBody,
-        Reply::CutBody,
-    ];
-    const NO_ANSWER_EVER: &[Reply] = &[
-        Reply::NoAnswer,
-        Reply::NoAnswer,
-        Reply::NoAnswer,
-        Reply::NoAnswer,
-    ];
-    const ANSWERED_THEN_NOT: &[Reply] = &[
-        Reply::CutBody,
-        Reply::NoAnswer,
-        Reply::NoAnswer,
-        Reply::NoAnswer,
-    ];
-    assert_eq!(CUT_EVERY_TIME.len(), TRANSPORT_ERROR_RETRIES as usize + 1);
+    const TRIES: usize = TRANSPORT_ERROR_RETRIES as usize + 1;
+    const CUT_EVERY_TIME: &[Reply] = &[Reply::CutBody; TRIES];
+    const NO_ANSWER_EVER: &[Reply] = &[Reply::NoAnswer; TRIES];
+    const ANSWERED_THEN_NOT: &[Reply] = &{
+        let mut replies = [Reply::NoAnswer; TRIES];
+        replies[0] = Reply::CutBody;
+        replies
+    };
     let client = common::http_client();
     let fetch_error = |replies: &'static [Reply]| {
         let (url, served) = loopback(replies).unwrap();
@@ -2893,39 +2810,33 @@ fn a_broken_body_reads_as_answered_and_no_answer_does_not() {
         assert_eq!(served.load(Ordering::SeqCst), replies.len());
         error
     };
+    // Each fetch waits out every retry: the three run at once.
+    let [cut, no_answer, answered_then_not] = std::thread::scope(|scope| {
+        [CUT_EVERY_TIME, NO_ANSWER_EVER, ANSWERED_THEN_NOT]
+            .map(|replies| scope.spawn(move || fetch_error(replies)))
+            .map(|fetching| fetching.join().unwrap())
+    });
+    assert!(answered(&cut), "a body cut under the read is an answer");
+    assert!(!answered(&no_answer), "no connection is no answer");
     assert!(
-        answered(&fetch_error(CUT_EVERY_TIME)),
-        "a body cut under the read is an answer"
-    );
-    assert!(
-        !answered(&fetch_error(NO_ANSWER_EVER)),
-        "no connection is no answer"
-    );
-    assert!(
-        answered(&fetch_error(ANSWERED_THEN_NOT)),
+        answered(&answered_then_not),
         "the first answered error is kept past later tries that never connected"
     );
 }
 
-/// A GET that breaks below HTTP at every try (the connection closed before any answer, then the
-/// body cut short) fails after the bounded retries with the waits honoured, no file and no part
-/// left behind: the loader reports the model as not loaded instead of hanging.
+/// A GET that breaks below HTTP at every try (closed before any answer, then the body cut) fails
+/// after the bounded retries, waits honoured, leaving no file or part: not loaded, no hang.
 #[test]
 #[expect(
     clippy::print_stdout,
     reason = "the requests counted and the times measured are test diagnostic output"
 )]
 fn a_download_that_breaks_at_every_try_fails_after_the_bounded_retries() {
-    const BROKEN_EVERY_TIME: &[Reply] = &[
-        Reply::NoAnswer,
-        Reply::CutBody,
-        Reply::CutBody,
-        Reply::CutBody,
-    ];
-    assert_eq!(
-        BROKEN_EVERY_TIME.len(),
-        TRANSPORT_ERROR_RETRIES as usize + 1
-    );
+    const BROKEN_EVERY_TIME: &[Reply] = &{
+        let mut replies = [Reply::CutBody; TRANSPORT_ERROR_RETRIES as usize + 1];
+        replies[0] = Reply::NoAnswer;
+        replies
+    };
     let client = common::http_client();
     let dir = tempfile::tempdir().unwrap();
     let (url, served) = loopback(BROKEN_EVERY_TIME).unwrap();
@@ -2940,7 +2851,9 @@ fn a_download_that_breaks_at_every_try_fails_after_the_bounded_retries() {
         served.load(Ordering::SeqCst),
         TRANSPORT_ERROR_RETRIES as usize + 1
     );
-    let waits = TRANSPORT_ERROR_WAIT * (2u32.pow(TRANSPORT_ERROR_RETRIES) - 1);
+    let waits: Duration = (0..TRANSPORT_ERROR_RETRIES)
+        .map(|retry| (TRANSPORT_ERROR_WAIT * 2u32.pow(retry)).min(TRANSPORT_ERROR_LONGEST_WAIT))
+        .sum();
     assert!(
         elapsed >= waits,
         "the waits of {waits:?} in all were honoured: {elapsed:?}"

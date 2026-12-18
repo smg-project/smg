@@ -1,20 +1,10 @@
-//! The keys reloaded from their files while the gateway runs: the serving
-//! key, the tenant keys and the control-plane keys. Each file is read again
-//! by the rules the start read it by ([`crate::config::secrets`]) and parsed
-//! by the same parsers, the serving set that would be in force passes the
-//! start's rules, and each set is put in force as one swap. A file that
-//! cannot be used, unreadable, unparsable or breaking those rules, leaves
-//! every set as it was and is refused by field and path, never by content.
-//! A key the command line or the environment gave is not a file: it stays
-//! as the start read it, and a reload rebuilds the serving map from that
-//! fixed part and the files'. The admin routes' fallback, in force when no
-//! control-plane keys are configured, holds the shared key alone and follows
-//! it through a reload of its file.
+//! Reload shared, tenant and control-plane key files with the startup readers and parsers
+//! in `crate::config::secrets`. [`SecretReloader::reload`] validates before swapping any set.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -40,36 +30,27 @@ use crate::{
     server::posture::{SecretSource, SecretSources},
 };
 
-/// How often a lost watch (the key files' directory removed or moved away) is
-/// tried again.
+/// Retry interval for lost directory watches.
 const REWATCH: Duration = Duration::from_secs(1);
 
-/// The files the keys were read from at start, where a file was the
-/// source: a reload's targets. `None` where the key came from the command
-/// line or the environment, or was not given.
+/// Startup key files. `None` for absent keys or values supplied by CLI or environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SecretFiles {
-    /// The shared serving key's file.
     pub api_key: Option<PathBuf>,
-    /// The tenant keys' file.
     pub tenant_api_keys: Option<PathBuf>,
-    /// The control-plane keys' file.
     pub control_plane_api_keys: Option<PathBuf>,
 }
 
 impl SecretFiles {
-    /// Whether any key has a file.
     pub fn any(&self) -> bool {
         self.count() > 0
     }
 
-    /// How many keys have a file.
     pub fn count(&self) -> usize {
         self.paths().count()
     }
 
-    /// The names of the settings whose keys have a file, in the order a
-    /// reload reads the files.
+    /// File-backed setting names in reload order.
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.by_setting()
             .into_iter()
@@ -82,8 +63,6 @@ impl SecretFiles {
             .filter_map(|(path, _)| path.as_ref())
     }
 
-    /// Each key's file beside the name of its setting, in the order a
-    /// reload reads the files.
     fn by_setting(&self) -> [(&Option<PathBuf>, &'static str); 3] {
         [
             (&self.api_key, API_KEY_FILE.field),
@@ -94,54 +73,32 @@ impl SecretFiles {
             ),
         ]
     }
-
-    /// The files by directory: what the watch of `--secrets-auto-reload`
-    /// watches, and for which names.
-    fn by_directory(&self) -> BTreeMap<PathBuf, Vec<OsString>> {
-        let mut dirs: BTreeMap<PathBuf, Vec<OsString>> = BTreeMap::new();
-        for path in self.paths() {
-            if let Some(name) = path.file_name() {
-                dirs.entry(directory_of(path).to_path_buf())
-                    .or_default()
-                    .push(name.to_os_string());
-            }
-        }
-        dirs
-    }
 }
 
-/// One file a reload read.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FileRead {
     /// The setting the file serves, by the name its refusals use.
     pub setting: &'static str,
-    /// The file's path.
     pub path: String,
     /// The entries the file holds; one for the serving key's.
     pub entries: usize,
 }
 
-/// What a reload did: the files read, and whether each set changed.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct ReloadReport {
     /// The files read, in the order of the sets.
     pub files: Vec<FileRead>,
-    /// Whether the serving keys in force changed: a key added or removed,
-    /// or a key moved to another tenant.
+    /// A key was added, removed or reassigned to another tenant.
     pub serving_changed: bool,
-    /// Whether the control-plane keys in force changed.
     pub control_plane_changed: bool,
 }
 
-/// A file a reload could not use; every set stands as it was. The error
-/// names the field and the path, never the content.
+/// Report the field and path without exposing the file contents.
 #[derive(Debug)]
 pub struct BadFile(pub ConfigError);
 
-/// The reason of a refusal, for the file's own refusal to carry in front of
-/// its field and path: a parser's refusal names its entry's field with the
-/// value redacted, a rule its reason. A language binding that reads a key
-/// file refuses a bad entry the same way.
+/// File errors and language bindings use the same reason. Parsers name the field and redact
+/// the entry value. Keep only the reason for invalid values and validation failures.
 pub fn entry_refusal(error: ConfigError) -> String {
     match error {
         ConfigError::InvalidValue { reason, .. } | ConfigError::ValidationFailed { reason } => {
@@ -151,24 +108,18 @@ pub fn entry_refusal(error: ConfigError) -> String {
     }
 }
 
-/// The key sets the authentication layers read, which a reload swaps: the
-/// serving set, the control-plane set when control-plane authentication is
-/// on, and the admin routes' fallback when no control-plane keys are
-/// configured.
+/// Live authentication handles. Each swap reaches subsequent requests.
 pub struct KeySets {
     /// The serving set: the shared key and the tenant keys.
     pub serving: AuthConfig,
-    /// The control-plane set in force, when control-plane authentication
-    /// is on.
+    /// Present when control-plane authentication is enabled.
     pub control_plane: Option<ApiKeySet>,
-    /// The admin and worker-management routes' fallback when no
-    /// control-plane keys are configured: the shared key alone, never a
-    /// tenant key.
+    /// Without control-plane keys, admin and worker-management routes fall back to the shared
+    /// key alone, never a tenant key.
     pub admin_fallback: Option<AuthConfig>,
 }
 
 impl KeySets {
-    /// The serving set alone: no control-plane set, no admin fallback.
     pub fn serving_alone(serving: AuthConfig) -> Self {
         Self {
             serving,
@@ -178,41 +129,23 @@ impl KeySets {
     }
 }
 
-/// The reload of the keys from their files. It holds the handles the
-/// authentication layers read, so a swap reaches every request after it,
-/// and the serving keys a file did not give, by hash.
 pub struct SecretReloader {
     files: SecretFiles,
     serving: AuthConfig,
-    /// The admin and worker-management routes' fallback when no control-plane
-    /// keys are configured: the shared key alone, never a tenant key. Held
-    /// when the shared key came from a file, so a reload of that file moves
-    /// it with the serving set.
     admin_fallback: Option<AuthConfig>,
-    /// The shared key when the command line or the environment gave it:
-    /// every reload keeps it.
     fixed_api_key: Option<String>,
-    /// The tenant entries when no file gave them: every reload keeps them.
     fixed_tenants: Vec<TenantApiKeyEntry>,
     control_plane: Option<ApiKeySet>,
-    /// The keys in force as the configuration view names them: the start's
-    /// until a reload is accepted, then the last accepted reload's; a refused
-    /// reload leaves it as it was.
     in_force: RwLock<KeysInForce>,
-    /// One reload at a time: two callers would interleave their reads and
-    /// swaps.
+    /// Serialize reads and swaps across reloads.
     turn: Mutex<()>,
 }
 
 impl SecretReloader {
-    /// The reloader for a start, `None` when no key came from a file. A
-    /// file counts when its source was the file (not a value given beside
-    /// it) and, for the control-plane keys, when control-plane
-    /// authentication is on (`sets.control_plane` is its set in force).
-    /// The serving values are the start's; whichever of them a file did not
-    /// give is the fixed part every reload keeps. `sets.admin_fallback` is
-    /// the admin routes' set when no control-plane keys are configured; it
-    /// is a reload's target when the shared key came from a file.
+    /// Pass the serving values and live [`KeySets`] from startup. A path qualifies only if the
+    /// file supplied the value at startup. Control-plane files also require `sets.control_plane`.
+    /// Returns `None` if no files qualify. Non-file serving values stay fixed across reloads.
+    /// Reload [`KeySets::admin_fallback`] only when the shared key came from a file.
     pub fn new(
         files: SecretFiles,
         sources: &SecretSources,
@@ -266,25 +199,22 @@ impl SecretReloader {
         })
     }
 
-    /// The files a reload reads.
     pub fn files(&self) -> &SecretFiles {
         &self.files
     }
 
-    /// The keys in force as the configuration view names them: the start's
-    /// until a reload is accepted, then the last accepted reload's; a refused
-    /// reload leaves it as it was.
+    /// Configuration view at startup or after the last accepted reload. Rejections leave it intact.
     pub(crate) fn keys_in_force(&self) -> KeysInForce {
         self.in_force.read().clone()
     }
 
-    /// Read every file, check the serving set that would be in force by the
-    /// start's rules, then put the sets in force: a file that cannot be used
-    /// stops the reload before any swap. A request in flight finishes under
-    /// the set it took. The sets are the keys the gateway accepts: the shared
-    /// key it sends upstream to its workers is the start's until a restart,
-    /// so a secret the gateway and its workers share is rotated with a
-    /// restart of the gateway.
+    /// Read and parse all files before swapping any set. Check file and fixed serving keys
+    /// together under startup rules, including duplicates across sources. Any read, parse or
+    /// validation error leaves every set unchanged. Each set swaps separately. Requests in
+    /// flight finish under the set they took.
+    ///
+    /// Reload can change the keys the gateway accepts. Restart the gateway to rotate the shared
+    /// key it sends upstream to workers.
     pub fn reload(&self) -> Result<ReloadReport, BadFile> {
         let _turn = self.turn.lock();
         let mut report = ReloadReport::default();
@@ -341,10 +271,6 @@ impl SecretReloader {
             _ => None,
         };
 
-        // Every file is read. The serving set that would be in force, the
-        // files' part and the fixed part together, passes the start's rules
-        // before any swap: a tenant file the start would refuse, or a key a
-        // file repeats from the fixed part, puts nothing in force.
         let mut served = None;
         if api_key.is_some() || tenants.is_some() {
             let api_key = api_key.or_else(|| self.fixed_api_key.clone());
@@ -358,9 +284,7 @@ impl SecretReloader {
                 return Err(BadFile(file.bad_file(path, &entry_refusal(error))));
             }
             served = Some(KeysInForce::of(api_key.as_deref(), tenants, None));
-            // The admin routes' fallback follows the shared key alone: a
-            // tenant key never reaches it. It takes its copy of the key only
-            // when it is held, and swaps after the serving set.
+            // When present, swap the shared-key fallback after the serving set.
             let fallback = self
                 .admin_fallback
                 .as_ref()
@@ -376,8 +300,7 @@ impl SecretReloader {
             report.control_plane_changed = set.load().as_slice() != entries.as_slice();
             set.replace(entries);
         }
-        // The view's record follows the sets: the serving half when a
-        // serving file was read, the control-plane count when its set is held.
+        // Update the configuration view after its corresponding sets.
         let mut in_force = self.in_force.write();
         if let Some(served) = served {
             in_force.api_key = served.api_key;
@@ -390,14 +313,10 @@ impl SecretReloader {
     }
 }
 
-/// One reload off the runtime's threads (the files are small, but a mount
-/// can stall), its outcome logged under `trigger` (`route` or `watch`): the
-/// files read and whether each set changed, or the file that stopped it with
-/// every key in force standing. The task that reloads writes that line,
-/// under the caller's span: a caller that leaves mid-reload (the route's
-/// client gone) drops this future, not the task, and the keys put in force
-/// are still said so. `None` when the reload's task did not complete, which
-/// is logged as an error.
+/// A mount can stall, so reload off the runtime threads. The task logs the result under the
+/// caller's span and `trigger` (`route` or `watch`) even if the client leaves mid-reload.
+/// Dropping this future leaves the task running. If the task fails to complete, `reload_logged`
+/// logs an error and returns `None`.
 pub async fn reload_logged(
     reloader: Arc<SecretReloader>,
     trigger: &'static str,
@@ -431,50 +350,366 @@ pub async fn reload_logged(
     }
 }
 
-/// `--secrets-auto-reload`: the directories of the key files the start read
-/// are watched (`DirectoryWatch`), and a change runs the reload the route
-/// runs, once a burst of changes has settled. The files are read once more
-/// as the watch starts: a file rotated between the start's read and the
-/// watch raises no event, and would stay out of force until its next
-/// rotation. A directory that cannot be watched refuses the start. A
-/// directory removed or moved away is said so once and watched again once it
-/// exists, with one reload then. The task runs for the lifetime of the
-/// server.
+/// `--secrets-auto-reload` runs the route's reload after key file changes settle and on watch
+/// attachment or recovery. Non-transient watch errors on any directory and missing stable parents
+/// stop startup. Vanished targets may be retried. The task runs until aborted or server shutdown.
 pub fn start_auto_reload(reloader: Arc<SecretReloader>) -> notify::Result<task::JoinHandle<()>> {
-    let (wake, woken) = mpsc::channel(1);
-    let mut watches = Vec::new();
-    for (dir, names) in reloader.files.by_directory() {
-        let watch = DirectoryWatch::start(&dir, names.clone(), wake.clone())
-            .map_err(|error| watch_refused(&dir, error))?;
-        watches.push(Watched {
-            dir,
-            names,
-            watch: Some(watch),
-        });
+    let paths: Vec<PathBuf> = reloader.files.paths().cloned().collect();
+    spawn_file_watch_loop(paths, "key files", move || {
+        let reloader = Arc::clone(&reloader);
+        async move {
+            let _ = reload_logged(reloader, "watch").await;
+        }
+    })
+}
+
+/// Match Linux `MAXSYMLINKS` so loops cannot stall the watcher.
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+enum PathStep {
+    Prefix(OsString),
+    Root,
+    Parent,
+    Normal(OsString),
+}
+
+fn push_components_front(queue: &mut VecDeque<PathStep>, path: &Path) {
+    let steps: Vec<PathStep> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Prefix(prefix) => Some(PathStep::Prefix(prefix.as_os_str().to_os_string())),
+            Component::RootDir => Some(PathStep::Root),
+            Component::CurDir => None,
+            Component::ParentDir => Some(PathStep::Parent),
+            Component::Normal(segment) => Some(PathStep::Normal(segment.to_os_string())),
+        })
+        .collect();
+    for step in steps.into_iter().rev() {
+        queue.push_front(step);
     }
+}
+
+/// Return `(chain_paths, fully_resolved)` for intermediate and leaf symlinks and the final
+/// target. Include a missing segment if its parent exists. Watching each resolved parent and
+/// entry name catches in-place writes, atomic renames, Kubernetes `..data` swaps and directory
+/// symlink changes without duplicate inode watches.
+fn walk_symlink_chain(path: &Path) -> (Vec<PathBuf>, bool) {
+    let start = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut remaining = VecDeque::new();
+    push_components_front(&mut remaining, &start);
+
+    let mut cur = PathBuf::new();
+    let mut chain = Vec::new();
+    let mut symlinks_followed = 0usize;
+
+    while let Some(step) = remaining.pop_front() {
+        match step {
+            PathStep::Prefix(prefix) => cur.push(prefix),
+            PathStep::Root => cur.push(Component::RootDir.as_os_str()),
+            PathStep::Parent => {
+                cur.pop();
+            }
+            PathStep::Normal(segment) => {
+                cur.push(segment);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        chain.push(cur.clone());
+                        if symlinks_followed >= MAX_SYMLINK_DEPTH {
+                            return (chain, false);
+                        }
+                        symlinks_followed += 1;
+                        match std::fs::read_link(&cur) {
+                            Ok(target) => {
+                                if target.is_absolute() {
+                                    cur.clear();
+                                } else {
+                                    cur.pop();
+                                }
+                                push_components_front(&mut remaining, &target);
+                            }
+                            Err(_) => return (chain, false),
+                        }
+                    }
+                    Ok(_) => {
+                        if remaining.is_empty() {
+                            chain.push(cur.clone());
+                        }
+                    }
+                    Err(_) => {
+                        if cur.parent().is_some_and(Path::exists) {
+                            chain.push(cur.clone());
+                        }
+                        return (chain, false);
+                    }
+                }
+            }
+        }
+    }
+
+    let resolved = !chain.is_empty();
+    (chain, resolved)
+}
+
+/// Bound startup attempts if a target vanishes while watches attach during rotation.
+const STARTUP_WATCH_ATTEMPTS: usize = 4;
+
+/// Share a watch across relative and absolute paths to the same existing directory. Resolve
+/// symlinks before `..` and preserve `..` when canonicalization fails.
+fn normalize_dir_key(dir: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        return canon;
+    }
+    std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+fn configured_parent_dirs(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            let parent = directory_of(path);
+            // A symlink parent can rotate at startup. Treat its target as transient.
+            if std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return None;
+            }
+            Some(normalize_dir_key(parent))
+        })
+        .collect()
+}
+
+/// Watch each entry from `walk_symlink_chain` by directory and name. During a resolution gap,
+/// keep the last complete chain as well so a temporary unlink does not drop target watches.
+fn watch_targets_for_paths_with_history(
+    paths: &[PathBuf],
+    last_resolved: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+    update_history: bool,
+) -> BTreeMap<PathBuf, Vec<OsString>> {
+    let mut dirs: BTreeMap<PathBuf, Vec<OsString>> = BTreeMap::new();
+    let mut add = |path: &Path| {
+        if let Some(name) = path.file_name() {
+            let entry = dirs
+                .entry(normalize_dir_key(directory_of(path)))
+                .or_default();
+            let os_name = name.to_os_string();
+            if !entry.contains(&os_name) {
+                entry.push(os_name);
+            }
+        }
+    };
+    for path in paths {
+        let (chain, fully_resolved) = walk_symlink_chain(path);
+        if !fully_resolved {
+            // Keep watching dangling links and let missing configured directories fail startup.
+            add(path);
+            if let Some(prev_chain) = last_resolved.get(path) {
+                for prev in prev_chain {
+                    add(prev);
+                }
+            }
+        }
+        for entry in &chain {
+            add(entry);
+        }
+        if fully_resolved && update_history {
+            last_resolved.insert(path.clone(), chain);
+        }
+    }
+    dirs
+}
+
+fn start_initial_watches_with(
+    paths: &[PathBuf],
+    wake: &mpsc::Sender<()>,
+    last_resolved: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+    mut start_watch: impl FnMut(
+        &Path,
+        Vec<OsString>,
+        mpsc::Sender<()>,
+    ) -> notify::Result<DirectoryWatch>,
+) -> notify::Result<BTreeMap<PathBuf, Watched>> {
+    let mut watches: BTreeMap<PathBuf, Watched> = BTreeMap::new();
+
+    for attempt in 0..STARTUP_WATCH_ATTEMPTS {
+        let primary_dirs = configured_parent_dirs(paths);
+        let targets = watch_targets_for_paths_with_history(paths, last_resolved, true);
+        watches.retain(|dir, _| targets.contains_key(dir));
+
+        // Attach stable parents first to fail fast and retain mount watches across retries.
+        let ordered: Vec<(PathBuf, Vec<OsString>)> = targets
+            .iter()
+            .filter(|(dir, _)| primary_dirs.contains(*dir))
+            .chain(
+                targets
+                    .iter()
+                    .filter(|(dir, _)| !primary_dirs.contains(*dir)),
+            )
+            .map(|(dir, names)| (dir.clone(), names.clone()))
+            .collect();
+
+        let mut retry_needed = false;
+        for (dir, names) in ordered {
+            let already_current = watches
+                .get(&dir)
+                .is_some_and(|existing| existing.watch.is_some() && existing.names == names);
+            if already_current {
+                continue;
+            }
+            match start_watch(&dir, names.clone(), wake.clone()) {
+                Ok(watch) => {
+                    watches.insert(
+                        dir.clone(),
+                        Watched {
+                            dir,
+                            names,
+                            watch: Some(watch),
+                        },
+                    );
+                }
+                Err(error) => {
+                    // Fail fast on non-transient errors even on symlink targets.
+                    let vanished = matches!(
+                        &error.kind,
+                        notify::ErrorKind::Io(io_err)
+                            if io_err.kind() == std::io::ErrorKind::NotFound
+                    ) || matches!(&error.kind, notify::ErrorKind::PathNotFound)
+                        || !dir.exists();
+                    if !vanished {
+                        return Err(watch_refused(&dir, error));
+                    }
+
+                    // Ignore history here. A link above the immediate parent can rotate away
+                    // an old revision even if `dir` was classified as a configured parent.
+                    let fresh_targets =
+                        watch_targets_for_paths_with_history(paths, &mut BTreeMap::new(), false);
+                    let rotated_away = !fresh_targets.contains_key(&dir);
+                    if primary_dirs.contains(&dir) && !rotated_away {
+                        return Err(watch_refused(&dir, error));
+                    }
+
+                    if attempt + 1 < STARTUP_WATCH_ATTEMPTS {
+                        retry_needed = true;
+                        break;
+                    }
+                    if primary_dirs.contains(&dir) {
+                        return Err(watch_refused(&dir, error));
+                    }
+                    warn!(
+                        directory = %dir.display(),
+                        %error,
+                        "resolved symlink target directory vanished during watch startup; keeping stable mount watch and retrying in background"
+                    );
+                    watches.insert(
+                        dir.clone(),
+                        Watched {
+                            dir,
+                            names,
+                            watch: None,
+                        },
+                    );
+                }
+            }
+        }
+        if !retry_needed {
+            return Ok(watches);
+        }
+    }
+    Ok(watches)
+}
+
+/// Keys and TLS share this loop. At startup, fail on non-transient errors and missing stable
+/// parents. Retry vanished targets, deferring only non-primary paths to background retries.
+/// Settle bursts and re-resolve targets after reload. Retry lost watches and warn once per
+/// loss only for directories still targeted.
+/// Queue a reload on initial, updated or restored watch attachment to catch missed changes.
+pub(crate) fn spawn_file_watch_loop<F, Fut>(
+    paths: Vec<PathBuf>,
+    label: &'static str,
+    mut on_wake: F,
+) -> notify::Result<task::JoinHandle<()>>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (wake, mut woken) = mpsc::channel(1);
+    let mut last_resolved: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    let mut watches =
+        start_initial_watches_with(&paths, &wake, &mut last_resolved, |dir, names, wake| {
+            DirectoryWatch::start(dir, names, wake)
+        })?;
     info!(
-        files = reloader.files.count(),
+        files = paths.len(),
         directories = watches.len(),
-        "watching the key files; a change reloads the keys"
+        "watching {label}; a change triggers reload"
     );
-    // What changed between the start's read of the files and the watch is
-    // read now, as after a lost directory returns: no event reports it.
     let _ = wake.try_send(());
     #[expect(
         clippy::disallowed_methods,
-        reason = "the key-file watch runs for the lifetime of the server"
+        reason = "the file-watch auto-reload task runs until aborted by its owner or server shutdown"
     )]
-    let handle = task::spawn(watch_loop(reloader, wake, woken, watches));
+    let handle = task::spawn(async move {
+        let mut rewatch = time::interval(REWATCH);
+        rewatch.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                Some(()) = woken.recv() => {
+                    settle(&mut woken).await;
+                    let fresh_targets = watch_targets_for_paths_with_history(
+                        &paths,
+                        &mut last_resolved,
+                        false,
+                    );
+                    for watched in watches.values_mut() {
+                        if watched.watch.as_ref().is_some_and(DirectoryWatch::is_lost) {
+                            // Kubernetes may remove the old revision after a `..data` swap.
+                            if fresh_targets.contains_key(&watched.dir) {
+                                warn!(
+                                    directory = %watched.dir.display(),
+                                    "watched directory for {label} was removed or moved; watching it again once it exists"
+                                );
+                            }
+                            watched.watch = None;
+                        }
+                    }
+                    on_wake().await;
+                    let post_targets = watch_targets_for_paths_with_history(
+                        &paths,
+                        &mut last_resolved,
+                        true,
+                    );
+                    watches.retain(|dir, _| post_targets.contains_key(dir));
+                    for (dir, names) in post_targets {
+                        let needs_start = match watches.get(&dir) {
+                            Some(existing) => existing.names != names,
+                            None => true,
+                        };
+                        if needs_start {
+                            let watch = DirectoryWatch::start(&dir, names.clone(), wake.clone()).ok();
+                            if watch.is_some() {
+                                let _ = wake.try_send(());
+                            }
+                            watches.insert(dir.clone(), Watched { dir, names, watch });
+                        }
+                    }
+                }
+                _ = rewatch.tick(), if watches.values().any(|watched| watched.watch.is_none()) => {
+                    for watched in watches.values_mut() {
+                        if watched.watch.is_some() {
+                            continue;
+                        }
+                        if let Ok(watch) = DirectoryWatch::start(&watched.dir, watched.names.clone(), wake.clone()) {
+                            info!(directory = %watched.dir.display(), "watching directory for {label} again");
+                            watched.watch = Some(watch);
+                            let _ = wake.try_send(());
+                        }
+                    }
+                }
+            }
+        }
+    });
     Ok(handle)
 }
 
-/// The start's refusal for a key directory that cannot be watched: the flag,
-/// the directory as an absolute path, the cause, and the inotify limit behind
-/// the cause when one is known. The watch crate reports the watch limit as
-/// its own kind (its reading of `ENOSPC` from `add_watch`, the directory
-/// attached) and the instance limit as the `EMFILE` that refused the inotify
-/// handle (nothing attached); neither names the flag or the limit to raise.
-fn watch_refused(dir: &Path, error: notify::Error) -> notify::Error {
+/// Add the flag, directory (absolute when possible) and any known inotify limit to the cause.
+pub(crate) fn watch_refused(dir: &Path, error: notify::Error) -> notify::Error {
     let limit = inotify_limit(&error.kind);
     // The kind alone: a path the error carries is the directory itself.
     let cause = notify::Error::new(error.kind);
@@ -485,11 +720,9 @@ fn watch_refused(dir: &Path, error: notify::Error) -> notify::Error {
     ))
 }
 
-/// The limit to raise for an error kind an inotify limit surfaces as, or
-/// nothing: the watch limit is the crate's own kind; the instance limit is
-/// `EMFILE` ("too many open files"), which a process at its open-file limit
-/// gets as well, so both are named. The errno is Linux's, and only Linux has
-/// an inotify limit to raise: another target carries no hint.
+/// Linux only. `notify` maps `add_watch`'s `ENOSPC` to `MaxFilesWatch` with the directory
+/// attached. `EMFILE` on inotify creation has no path and can mean either the instance limit
+/// or the process's open-file limit, so name both.
 fn inotify_limit(kind: &notify::ErrorKind) -> &'static str {
     #[cfg(target_os = "linux")]
     {
@@ -509,52 +742,11 @@ fn inotify_limit(kind: &notify::ErrorKind) -> &'static str {
     }
 }
 
-/// One watched directory of key files; `watch` is `None` while the directory
-/// is gone and the watch waits to be started again.
+/// A missing `watch` means the directory awaits reattachment.
 struct Watched {
     dir: PathBuf,
     names: Vec<OsString>,
     watch: Option<DirectoryWatch>,
-}
-
-async fn watch_loop(
-    reloader: Arc<SecretReloader>,
-    wake: mpsc::Sender<()>,
-    mut woken: mpsc::Receiver<()>,
-    mut watches: Vec<Watched>,
-) {
-    let mut rewatch = time::interval(REWATCH);
-    rewatch.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            Some(()) = woken.recv() => {
-                settle(&mut woken).await;
-                for watched in &mut watches {
-                    if watched.watch.as_ref().is_some_and(DirectoryWatch::is_lost) {
-                        warn!(
-                            directory = %watched.dir.display(),
-                            "the key files' directory was removed or moved; watching it again once it exists"
-                        );
-                        watched.watch = None;
-                    }
-                }
-                let _ = reload_logged(Arc::clone(&reloader), "watch").await;
-            }
-            _ = rewatch.tick(), if watches.iter().any(|watched| watched.watch.is_none()) => {
-                for watched in &mut watches {
-                    if watched.watch.is_some() {
-                        continue;
-                    }
-                    if let Ok(watch) = DirectoryWatch::start(&watched.dir, watched.names.clone(), wake.clone()) {
-                        info!(directory = %watched.dir.display(), "watching the key files' directory again");
-                        watched.watch = Some(watch);
-                        // What changed while the directory was gone is read now.
-                        let _ = wake.try_send(());
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

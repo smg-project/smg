@@ -515,6 +515,23 @@ fn test_from_pod_invalid_ports_annotation_falls_back_to_config_port() {
 }
 
 #[test]
+fn test_from_pod_ports_annotation_past_256_entries_falls_back_to_config_port() {
+    let config = make_regular_config();
+    let listed = |count: u16| {
+        (1..=count)
+            .map(|offset| (10_000 + offset).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let at_cap = pod_with_annotations("w", &[("smg.ai/worker-ports", &listed(256))]);
+    let info = PodInfo::from_pod(&at_cap, Some(&config)).unwrap();
+    assert_eq!(info.ports.len(), 256);
+    let past_cap = pod_with_annotations("w", &[("smg.ai/worker-ports", &listed(257))]);
+    let info = PodInfo::from_pod(&past_cap, Some(&config)).unwrap();
+    assert_eq!(info.ports, vec![config.port]);
+}
+
+#[test]
 fn test_from_pod_bootstrap_broadcasts_to_all_ports() {
     let config = create_pd_config();
     let mut pod = create_pd_k8s_pod("prefill-0", "10.0.0.1", "prefill", Some(9080));

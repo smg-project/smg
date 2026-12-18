@@ -358,3 +358,112 @@ fn a_decay_past_every_number_leaves_the_floors_holder_in_front() {
         assert_eq!(scored, [0.5, 1.0], "decay {decay}");
     }
 }
+
+/// Under `proportional: true`, backlog decay scores non-leading holders by
+/// their decayed standing (`0.5 + 0.5 * stands / lead`) clamped strictly inside
+/// `(0.5, 1.0)`, covering unequal backlogs, rounding near both `1.0` and `0.5`,
+/// spilled leaders, and tree-backed standings capped at `1.0`.
+#[test]
+fn proportional_decayed_runner_ups_stay_strictly_inside_open_unit_half_interval() {
+    let stage = |decay: f32, spill: Option<SpillParams>| {
+        let params = PrefixAffinityParams {
+            decay: Some(decay),
+            proportional: Some(true),
+            spill,
+            ..PrefixAffinityParams::default()
+        };
+        PrefixAffinity::<true>::tempered(&params, Gates::of(Some(&params), None, Some(16)))
+    };
+
+    // 1. Unequal reported backlogs: 16-block (256-token) prompt, decay=0.5.
+    //    Worker 0 has 8 blocks and 0 waiting (standing = 8.0, leads).
+    //    Worker 1 has 8 blocks and 512 waiting (2 request sizes -> standing = 8 / 2 = 4.0 -> 0.75).
+    //    Worker 2 is cold (0.5).
+    let unequal = [
+        waiting(0, 0, 8, 0),
+        waiting(1, 0, 8, 512),
+        waiting(2, 0, 0, 0),
+    ];
+    let scored = scores(&stage(0.5, None), &facts(16), &unequal);
+    assert_eq!(scored[0], 1.0);
+    assert!((scored[1] - 0.75).abs() < 1e-6, "got {scored:?}");
+    assert_eq!(scored[2], 0.5);
+
+    // 2. Rounding near 1.0: two 8-block holders, backlogs [0, 1], decay = 1e-6.
+    //    Raw f64 score is 1 - 1.95e-9 which rounds to 1.0 in f32 without clamping;
+    //    the runner-up must stay strictly below 1.0 so it never ties the leader.
+    let near_one = [
+        waiting(0, 0, 8, 0),
+        waiting(1, 0, 8, 1),
+        waiting(2, 0, 0, 0),
+    ];
+    let scored_near_one = scores(&stage(1e-6, None), &facts(16), &near_one);
+    assert_eq!(scored_near_one[0], 1.0);
+    assert!(
+        scored_near_one[1] > 0.5 && scored_near_one[1] < 1.0,
+        "busier holder must stay strictly in (0.5, 1.0): {scored_near_one:?}"
+    );
+    assert_eq!(scored_near_one[2], 0.5);
+
+    // 3. Rounding near 0.5: extreme decay with positive standing must stay strictly above 0.5.
+    let near_half = [
+        waiting(0, 0, 10, 0),
+        waiting(1, 0, 10, 65_536),
+        waiting(2, 0, 0, 0),
+    ];
+    let scored_near_half = scores(&stage(1e6, None), &facts(16), &near_half);
+    assert_eq!(scored_near_half[0], 1.0);
+    assert!(
+        scored_near_half[1] > 0.5 && scored_near_half[1] < 1.0,
+        "decayed runner-up must stay strictly above 0.5: {scored_near_half:?}"
+    );
+    assert_eq!(scored_near_half[2], 0.5);
+
+    // 4. Leader spills over the gate while decayed runner-up stays eligible:
+    //    Worker 0 has 10 blocks, in_flight=20, waiting=0 (standing=10.0, spills -> 0.0).
+    //    Worker 1 has 8 blocks, in_flight=2, waiting=256 (standing=8 / (1 + 1*1) = 4.0 -> 0.70).
+    let spill = Some(SpillParams {
+        rel: Some(1.5),
+        abs: Some(8),
+        ..SpillParams::default()
+    });
+    let spill_pool = [
+        waiting(0, 20, 10, 0),
+        waiting(1, 2, 8, 256),
+        waiting(2, 2, 0, 0),
+    ];
+    let scored_spill = scores(&stage(1.0, spill), &facts(16), &spill_pool);
+    assert_eq!(
+        scored_spill[0], 0.0,
+        "leader should spill: {scored_spill:?}"
+    );
+    assert!(
+        (scored_spill[1] - 0.7).abs() < 1e-6,
+        "decayed runner-up should score 0.7, got {scored_spill:?}"
+    );
+    assert_eq!(scored_spill[2], 0.5);
+
+    // 5. Tree-backed standings capped at 1.0:
+    //    8-block (128-token) prompt, decay=0.5.
+    //    Worker 0 waits 512 tokens (4 request sizes -> standing = 1 / 3 -> 0.5 + 0.5/3 = 2/3).
+    //    Worker 1 waits 0 (standing = 1.0 -> 1.0); worker 2 cold (0.5); worker 3 no report (1.0).
+    let tree_pool = rows(&[
+        waiting(0, 0, 0, 512),
+        waiting(1, 0, 0, 0),
+        waiting(2, 0, 0, 0),
+        candidate(3, 0, 0),
+    ]);
+    let holders = [holder(0, 0), holder(1, 0), holder(3, 0)];
+    let in_tree = AffinityRows {
+        tree: Some(TreeMatch::new(96, 128)),
+        ..named(&holders, &[], false)
+    };
+    let tree_scored = scores_named(&stage(0.5, None), &facts(8), &tree_pool, in_tree);
+    assert!(
+        (tree_scored[0] - (2.0 / 3.0)).abs() < 1e-6,
+        "tree runner-up should score 2/3, got {tree_scored:?}"
+    );
+    assert_eq!(tree_scored[1], 1.0);
+    assert_eq!(tree_scored[2], 0.5);
+    assert_eq!(tree_scored[3], 1.0);
+}

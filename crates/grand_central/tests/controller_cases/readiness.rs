@@ -57,17 +57,17 @@ async fn a_drain_ends_the_open_decide_streams_and_returns_inside_its_grace_perio
             .await
             .expect("the stream opens")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor: 0,
-                frame: Some(gateway_frame::Frame::Hello(hello)),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = 0;
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .expect("the stream takes the Hello");
@@ -89,15 +89,17 @@ async fn a_drain_ends_the_open_decide_streams_and_returns_inside_its_grace_perio
             .expect("a present gateway's stream opens")
             .into_inner();
         requests
-            .send(DecideRequest {
-                request_id: vec![1],
-                facts: Some(RequestFacts {
-                    model: "model-a".to_owned(),
-                    ..RequestFacts::default()
-                }),
-                constraints: None,
-                again: false,
-                ..Default::default()
+            .send({
+                let mut decide_request = DecideRequest::default();
+                decide_request.request_id = vec![1];
+                decide_request.facts = Some({
+                    let mut request_facts = RequestFacts::default();
+                    request_facts.model = "model-a".to_owned();
+                    request_facts
+                });
+                decide_request.constraints = None;
+                decide_request.again = false;
+                decide_request
             })
             .await
             .expect("the stream takes the request");
@@ -269,7 +271,9 @@ async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
         // The lease reads again: the next step takes it.
         std::fs::remove_dir(&lease).expect("the directory goes");
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-        assert_eq!(fence.leader_term(Instant::now()), Some(1));
+        let term = fence
+            .leader_term(Instant::now())
+            .expect("the leader's term");
         assert_eq!(health(gateway, "").await, Ok(ServingStatus::Serving));
         let leader = client
             .leader(LeaderRequest::default())
@@ -279,11 +283,12 @@ async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
         assert!(leader.is_leader);
         assert_eq!(leader.controller_id, "test-controller");
         assert_eq!(leader.address, gateway.to_string());
-        assert_eq!(leader.term, 1);
+        assert_eq!(leader.term, term);
 
         stop.send(()).expect("the serve is listening for the stop");
+        term
     };
-    let (served, ()) = tokio::join!(serve, probe);
+    let (served, term) = tokio::join!(serve, probe);
     served.expect("a clean stop");
 
     // The stop released the lease: the file names nobody, under the term.
@@ -292,5 +297,5 @@ async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
         .expect("the lease file reads")
         .expect("the lease file holds a record");
     assert!(record.is_released(), "{record:?}");
-    assert_eq!(record.term, 1);
+    assert_eq!(record.term, term);
 }

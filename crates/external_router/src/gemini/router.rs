@@ -31,7 +31,6 @@ impl GeminiRouter {
     /// Create a new `GeminiRouter` from the application context.
     pub fn new(ctx: &ExternalContext) -> Self {
         let shared_components = Arc::new(SharedComponents {
-            client: ctx.client.clone(),
             workers: ctx.workers.clone(),
             request_timeout: ctx.request_timeout,
         });

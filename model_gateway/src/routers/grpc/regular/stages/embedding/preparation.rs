@@ -1,6 +1,4 @@
-//! Preparation stage for embedding and classification requests: the inputs
-//! of the request, one per member of its batch, each tokenized by the gateway
-//! or taken as the token ids the client sent.
+//! This stage accepts text or token IDs, singly or batched, for embedding and classify requests.
 
 use async_trait::async_trait;
 use axum::response::Response;
@@ -31,7 +29,6 @@ impl EmbeddingPreparationStage {
 #[async_trait]
 impl PipelineStage for EmbeddingPreparationStage {
     async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
-        // The input of an embedding or classify request (both are prepared here).
         let input = match &ctx.input.request_type {
             RequestType::Embedding(req) => &req.input,
             RequestType::Classify(req) => &req.input,
@@ -48,12 +45,11 @@ impl PipelineStage for EmbeddingPreparationStage {
         };
         let input = embedding_inputs(input)?;
 
-        // Resolve tokenizer from registry (cached for potential reuse)
+        // `resolve_tokenizer` also caches the tokenizer for possible reuse.
         let tokenizer =
             utils::resolve_tokenizer(ctx, "EmbeddingPreparationStage::execute").map_err(|e| *e)?;
 
-        // The embedding table the model's workers report, read only after an
-        // id the tokenizer does not know (the bound of a token-id input).
+        // Defer the table lookup to `first_unknown_token_id`, as for completion prompts.
         let worker_registry = &ctx.components.worker_registry;
         let model_id = ctx.input.model_id.as_str();
         let embedding_rows = || reported_embedding_rows(worker_registry, model_id);
@@ -93,28 +89,19 @@ impl PipelineStage for EmbeddingPreparationStage {
     }
 }
 
-/// The client-visible code of an input of a shape this route has no form
-/// for: an array of structured members (the fifth shape the public validator
-/// admits, for the engine's own server), or, when a request reaches the stage
-/// unvalidated, an object, a mixed array or a negative id.
+/// Unsupported input shape, such as an array of objects. Without validation this can also
+/// be an object, a mixed array or a negative ID.
 pub(crate) const INVALID_INPUT_CODE: &str = "invalid_input";
-/// The client-visible code of an input with nothing to embed: an empty text
-/// or id list, or a batch with an empty member.
+/// Empty text, ID list, batch or batch member.
 pub(crate) const EMPTY_INPUT_CODE: &str = "empty_input";
-/// The client-visible code of a token-id input with an id the model has no
-/// row for.
+/// The token ID fails the model vocabulary check (see [`reject_unknown_token_id`]).
 pub(crate) const INVALID_INPUT_TOKEN_CODE: &str = "invalid_input_token";
 
-/// The request's `input` in the four shapes of the public contract, the ones
-/// a completion's `prompt` takes: one text, a batch of texts, one input of
-/// token ids, or a batch of token-id inputs. Any other shape, an empty input
-/// and an empty member of a batch are refused by name, before a tokenizer or
-/// a worker is spoken to.
+/// Reject unsupported shapes and empty inputs or batch members by name before resolving
+/// the tokenizer or contacting a worker.
 fn embedding_inputs(input: &Value) -> Result<CompletionPrompt, Response> {
-    // The public validator admits a fifth shape on the embeddings route, an
-    // array of structured members for the engine's own server; the tokenized
-    // wire has no form for it, so it is refused by name, not as a malformed
-    // request.
+    // The embeddings validator allows structured arrays for the engine's own server.
+    // The tokenized gRPC format cannot represent them, so give a specific error.
     if matches!(input, Value::Array(members) if members.first().is_some_and(Value::is_object)) {
         return Err(error::bad_request(
             INVALID_INPUT_CODE,
@@ -148,8 +135,7 @@ fn embedding_inputs(input: &Value) -> Result<CompletionPrompt, Response> {
     }
 }
 
-/// The name of the first empty member of a batch, or of the batch itself
-/// when it has none.
+/// Name the first empty member, or `input` for an empty batch.
 fn empty_member(members: impl ExactSizeIterator<Item = bool>) -> Option<String> {
     if members.len() == 0 {
         return Some("input".to_owned());
@@ -159,9 +145,7 @@ fn empty_member(members: impl ExactSizeIterator<Item = bool>) -> Option<String> 
         .find_map(|(i, empty)| empty.then(|| format!("input[{i}]")))
 }
 
-/// The text inputs encoded with the model's special tokens (as the
-/// transformers tokenizers add them for embeddings), one input per text: one
-/// text takes the single encode, a batch the in-place pass over its texts.
+/// Include the model's special tokens to match transformers tokenizers for embeddings.
 async fn encode_inputs(
     tokenizer: &std::sync::Arc<dyn Tokenizer>,
     mut texts: Vec<String>,
@@ -170,7 +154,7 @@ async fn encode_inputs(
         [text] => utils::encode_blocking(tokenizer.clone(), text, true)
             .await
             .map(|encoding| vec![encoding]),
-        _ => utils::encode_texts_blocking(tokenizer.clone(), &texts, true).await,
+        batch => utils::encode_texts_blocking(tokenizer.clone(), batch, true).await,
     };
     let encodings = encodings.map_err(|e| {
         error!(
@@ -190,13 +174,9 @@ async fn encode_inputs(
         .collect())
 }
 
-/// An input given as token ids: it goes to the engine as given, with no
-/// encode and no text beside it, once every id is bound to a row of the
-/// model's embedding table ([`reject_unknown_token_id`], the rule the
-/// completion and `/generate` prompts apply). `field` names the input in a
-/// refusal: `input`, or `input[b]` for one member of a batch. It is written
-/// into the refusal alone, so a batch hands over the format arguments of its
-/// member's name and builds no text for a member that passes.
+/// Apply the same [`reject_unknown_token_id`] check as completions and `/generate`.
+/// Forward valid IDs unchanged without text. Pass `field` as `input` or lazy `input[b]`
+/// format arguments so only a rejection builds the name.
 fn token_input(
     tokenizer: &dyn Tokenizer,
     ids: Vec<u32>,

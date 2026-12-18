@@ -1,5 +1,4 @@
-//! A standby's snapshot and the operators' snapshot at fleets of a
-//! production row's shape: measurements, run by name.
+//! Run each fleet separately by name with `--ignored --nocapture`.
 
 use std::{io::Write as _, time::Instant};
 
@@ -8,8 +7,7 @@ use smg_grand_central::{service::proto, store::WorkerFacts};
 
 use crate::{client, facts, lays, place, replicate, shared, stated, turn, with_leader};
 
-/// A worker's facts of a production row's shape: a 53-byte address, one
-/// 36-byte model, four labels, a zone.
+/// Production shape with a 53-byte address, one 36-byte model, four labels and a zone.
 fn wide(worker: u32) -> WorkerFacts {
     let address = format!("http://engine-{worker:04}.serving-pool.example.internal:8000");
     let labels = (0..4)
@@ -24,18 +22,10 @@ fn wide(worker: u32) -> WorkerFacts {
     }
 }
 
-/// A measurement, run by name with `--ignored --nocapture`: a standby's
-/// snapshot at the design's top fleet and at 4,096 workers of a production
-/// row's shape (a 53-byte address, one 36-byte model, four labels, a
-/// zone). One line: the parts, their bytes together and the widest one,
-/// and how long a standby that asks waits for the whole (the leader's
-/// cut, its parts, the client's read), with the CPU of both ends over the
-/// eleven snapshots timed.
-/// Then the leader's memory for a held cut, which is what a watch's kept
-/// cut holds: the resident growth of 32 streams left inside their
-/// snapshots at 32 places. Each fleet is measured in a process of its
-/// own: a resident reading starts where no cut of another fleet was let
-/// go.
+/// Use a fresh process so memory freed by another fleet's snapshots cannot skew
+/// resident growth. Growth per held cut estimates the memory a watch retains.
+/// Latency includes the cut, transmission in parts and the client's read.
+/// CPU covers both ends.
 async fn snapshots_numbers(workers: u32) {
     let dir = tempfile::tempdir().expect("a temp dir");
     with_leader(shared(&dir), |leader| async move {
@@ -67,9 +57,7 @@ async fn snapshots_numbers(workers: u32) {
             micros[5]
         )
         .expect("stdout");
-        // Streams left inside their snapshots, each at a place of its own:
-        // a worker turned ready between two moves the head, so no two share
-        // a cut. Each read the word and its first part, and no further.
+        // Advance the head between streams so each holds a distinct cut after its first part.
         let mut held = Vec::new();
         let before = resident_kb();
         for id in ids.iter().take(32) {
@@ -93,23 +81,10 @@ async fn snapshots_numbers(workers: u32) {
     .await;
 }
 
-/// A measurement, run by name with `--ignored --nocapture`: the operators'
-/// snapshot of the worker rows at a fleet of a production row's shape (a
-/// 53-byte address, one 36-byte model, four labels, a zone), asked whole
-/// and under a limit of one row. Each line: the rows told and whether a
-/// bound cut them, the answer's bytes, how long the call takes over the
-/// wire (the holder's cut, the rows' build, the client's read), and how long
-/// the holder's cut takes alone: more than a membership write waits behind a
-/// snapshot that copies every row, as a call with no limit and no models
-/// does, and a call let in beside another. A lone call under a limit
-/// copies its limit's worth alone, and a third line asks one row of the
-/// widest list of models a call may state: each row's model is searched
-/// in that list in the holder's turn. A last line, with a watch
-/// open: one row asked eleven times, where each call shares the cut the
-/// feed keeps and copies nothing.
-///
-/// The cut's own figure holds its sort, which runs behind the holder's
-/// turn: a write waits for the copy of the rows, and not for the sort.
+/// Call latency includes building and reading the response. A full cut includes
+/// sorting, but membership writes wait only for the copy. Without a retained cut,
+/// overlapping calls and unlimited calls without model filters copy all rows.
+/// Here a lone limited call without a watch copies only up to its limit.
 async fn operators_snapshot_numbers(workers: u32) {
     let dir = tempfile::tempdir().expect("a temp dir");
     with_leader(shared(&dir), |leader| async move {
@@ -126,8 +101,7 @@ async fn operators_snapshot_numbers(workers: u32) {
         cuts.sort_unstable();
         let mut out = std::io::stdout();
         let mut operator = client(leader.control).await;
-        // The widest list a call may state: 127 models no row serves, then
-        // the one every row serves.
+        // Every row matches the last model in the widest allowed list, searched under lock.
         let widest: Vec<String> = (0..127)
             .map(|n| format!("organization/model-name-{n:03}-instruct"))
             .chain(["organization/model-name-70b-instruct".to_owned()])
@@ -137,11 +111,12 @@ async fn operators_snapshot_numbers(workers: u32) {
             let mut micros = Vec::new();
             let mut told = (0, false, 0);
             for _ in 0..11 {
-                let request = stated(proto::SnapshotRequest {
-                    slices: vec![proto::snapshot_request::Slice::Workers.into()],
-                    limit,
-                    models: models.clone(),
-                    ..proto::SnapshotRequest::default()
+                let request = stated({
+                    let mut built = proto::SnapshotRequest::default();
+                    built.slices = vec![proto::snapshot_request::Slice::Workers.into()];
+                    built.limit = limit;
+                    built.models.clone_from(&models);
+                    built
                 });
                 let began = Instant::now();
                 let answer = operator
@@ -164,8 +139,7 @@ async fn operators_snapshot_numbers(workers: u32) {
             )
             .expect("stdout");
         }
-        // A watch is open: the feed keeps the cut its start took, and each
-        // snapshot shares it.
+        // These calls share the open watch's cut without copying it.
         let mut gateway = client(leader.gateway).await;
         let mut watching = gateway
             .watch_workers(stated(proto::WatchWorkersRequest::default()))
@@ -179,10 +153,11 @@ async fn operators_snapshot_numbers(workers: u32) {
             .expect("a page");
         let mut micros = Vec::new();
         for _ in 0..11 {
-            let request = stated(proto::SnapshotRequest {
-                slices: vec![proto::snapshot_request::Slice::Workers.into()],
-                limit: 1,
-                ..proto::SnapshotRequest::default()
+            let request = stated({
+                let mut built = proto::SnapshotRequest::default();
+                built.slices = vec![proto::snapshot_request::Slice::Workers.into()];
+                built.limit = 1;
+                built
             });
             let began = Instant::now();
             let answer = operator
@@ -228,8 +203,7 @@ async fn the_snapshots_numbers_at_4096_workers() {
     snapshots_numbers(4_096).await;
 }
 
-/// The process's CPU time so far, user and system, in milliseconds: the
-/// kernel's two counts, in ticks of 10 ms.
+/// User and system CPU time in milliseconds, assuming 10 ms per kernel tick.
 fn cpu_ms() -> u64 {
     let stat = std::fs::read_to_string("/proc/self/stat").expect("the process's stat");
     let fields = stat.rsplit_once(')').expect("the command's name").1;

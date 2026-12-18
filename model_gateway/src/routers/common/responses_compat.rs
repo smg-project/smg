@@ -1,33 +1,15 @@
-//! Local-backend compatibility lowering for Codex / Responses API input items.
+//! Adapt hosted Responses API and Codex inputs for local backends such as SGLang
+//! `/v1/responses` and the gRPC chat pipeline. External OpenAI-compatible cloud
+//! providers bypass lowering and receive the original items.
 //!
-//! OpenAI's Responses API and Codex clients (including Codex Responses Lite and
-//! native multi-agent `spawn_agent`) emit input items that OpenAI's hosted API
-//! accepts natively but self-hosted engines (SGLang `/v1/responses`, the gRPC
-//! chat pipeline) do not implement directly:
-//!
-//! - `additional_tools`: declares tools inline at a point in `input` instead of
-//!   at the top-level `tools` field. Codex Lite also wraps default top-level
-//!   functions/custom tools in a `"functions"` namespace. For local backends,
-//!   we lift those declarations into top-level `tools` (replacing duplicate
-//!   declarations by name so the latest declaration wins), unwrapping the
-//!   default `"functions"` namespace unless the request already declares an
-//!   explicit top-level `"functions"` namespace, and keeping non-default
-//!   namespaces (e.g. `clock`, `collaboration`) intact.
-//! - `agent_message`: carries a task or peer message from a parent/peer agent
-//!   (`author`, `recipient`, `content`). For local backends, plaintext
-//!   `agent_message` items are lowered in-place to ordinary `role: "user"`
-//!   `message` items preserving order, sender/recipient metadata, and task text
-//!   without elevating the payload to a system/developer instruction. Non-
-//!   plaintext parts (such as `encrypted_content`) are rejected explicitly with
-//!   HTTP 400 rather than silently dropped.
-//! - `tool_search_output`: validates and lifts discovered tools into top-level
-//!   `tools`. The corresponding hosted search records (`tool_search_call` and
-//!   `web_search_call`) are omitted on local backends.
-//! - `function_call_output` without a call ID becomes a user message carrying
-//!   the tool name, namespace, and output. Reasoning items missing an ID get one.
-//!
-//! External OpenAI-compatible cloud providers bypass this lowering so the
-//! original wire items pass through untouched.
+//! - Lift tools from `additional_tools` and validated `tool_search_output` into top-level
+//!   `tools`. Omit hosted `tool_search_call` and `web_search_call` records.
+//! - Keep plaintext `agent_message` items in order as user messages with sender,
+//!   recipient and task text. Parent and peer messages must not gain system or developer
+//!   authority. Non-plaintext parts such as `encrypted_content` cause HTTP 400.
+//! - For `function_call_output` with a missing or empty call ID, keep all output parts
+//!   and any nonempty tool name and namespace in a user message.
+//! - Generate IDs for reasoning items with missing or empty IDs.
 
 use std::collections::{HashMap, HashSet};
 
@@ -43,19 +25,13 @@ use openai_protocol::{
 
 use crate::routers::error;
 
-/// Default namespace Codex Responses Lite uses to group top-level function and
-/// custom tools inside an `additional_tools` input item.
+/// Codex Responses Lite groups top-level functions and custom tools here in `additional_tools`.
 const DEFAULT_FUNCTION_NAMESPACE: &str = "functions";
 
-/// An allowed list of more than this many entries reads the members of the
-/// `functions` namespaces once for all its names. A shorter list and a single
-/// choice search the members for each name, and the one read compares its
-/// last names the same way: a few names are cheaper to compare than to look
-/// up in a set.
+/// Up to this many allowed entries, search per name as for a single choice. Direct
+/// comparisons beat set lookups for a few names, even at the end of a longer search.
 const SEARCHED_ALLOWED_NAMES: usize = 16;
 
-/// Header prefix used when lowering a `function_call_output` without `call_id`
-/// into a user message for local backends.
 pub(crate) fn format_call_id_less_tool_output_header(
     name: Option<&str>,
     namespace: Option<&str>,
@@ -70,9 +46,6 @@ pub(crate) fn format_call_id_less_tool_output_header(
     }
 }
 
-/// Lower a `function_call_output` that has no `call_id` into user-message
-/// content parts preserving tool identity (`namespace`/`name`) and all output
-/// parts.
 pub(crate) fn lower_call_id_less_tool_output_parts(
     name: Option<&str>,
     namespace: Option<&str>,
@@ -103,13 +76,7 @@ pub(crate) fn lower_call_id_less_tool_output_parts(
     }
 }
 
-/// Render a plaintext [`ResponseInputOutputItem::AgentMessage`] into a single
-/// user-message string that preserves sender (`author`), recipient
-/// (`recipient`), and task body text.
-///
-/// Returns `Err(part_type_name)` if any content part is non-plaintext (such as
-/// `"encrypted_content"`) so local backends refuse it explicitly instead of
-/// dropping part of the payload.
+/// Return the offending part type on non-plaintext input so callers can reject the whole item.
 pub(crate) fn format_agent_message_text(
     author: &str,
     recipient: &str,
@@ -143,10 +110,7 @@ pub(crate) fn format_agent_message_text(
     Ok(out)
 }
 
-/// Lower inline and discovered tool declarations, agent messages, unpaired
-/// function outputs, reasoning items, and hosted search records for local backends.
-///
-/// Requests that need no lowering return immediately without allocating.
+/// Requests that need no lowering return without allocating.
 pub(crate) fn lower_responses_request_for_local_backend(
     request: &mut ResponsesRequest,
 ) -> Result<(), Response> {
@@ -172,9 +136,8 @@ pub(crate) fn lower_responses_request_for_local_backend(
 
     let original_items = std::mem::take(items);
 
-    // If top-level `tools` already declares an explicit `"functions"` namespace,
-    // coalesce inline `"functions"` members into it instead of flattening so
-    // `tool_choice` and history calls targeting `"functions"` remain consistent.
+    // Flatten only the default `functions` namespace. If top-level tools declare it,
+    // merge into it instead so `tool_choice` and historical calls keep their target.
     let has_explicit_functions_namespace = request.tools.as_deref().is_some_and(|tools| {
         tools.iter().any(|tool| {
             matches!(tool, ResponseTool::Namespace(ns) if ns.name == DEFAULT_FUNCTION_NAMESPACE)
@@ -331,12 +294,8 @@ pub(crate) fn lower_responses_request_for_local_backend(
             push_or_replace_tool(target, &mut positions, tool);
         }
         if has_explicit_functions_namespace {
-            // Codex permits bare names for inline functions. A real bare
-            // declaration takes precedence when both spellings exist. The
-            // record answers for the bare declarations. A single choice and
-            // a short allowed list search the members of the `functions`
-            // namespaces for each name; a longer list reads each member
-            // once for all its names.
+            // Codex permits bare names for inline functions. For a bare choice,
+            // a top-level callable takes precedence over a `functions` member.
             let standing: &[ResponseTool] = target;
             let needs_namespace = |name: &str| {
                 !positions.callable.contains_key(name)
@@ -450,8 +409,6 @@ fn namespace_member_name(member: &NamespaceTool) -> &str {
     }
 }
 
-/// The member names of every `functions` namespace of a tool list, one after
-/// the other.
 fn default_namespace_member_names(tools: &[ResponseTool]) -> impl Iterator<Item = &str> + '_ {
     tools
         .iter()
@@ -464,11 +421,8 @@ fn default_namespace_member_names(tools: &[ResponseTool]) -> impl Iterator<Item 
         .flat_map(|namespace| namespace.tools.iter().map(namespace_member_name))
 }
 
-/// The names of `asked` that a `functions` namespace of `tools` holds as a
-/// member. One walk reads each member once, against the names still looked
-/// for: through a set while more than [`SEARCHED_ALLOWED_NAMES`] are left,
-/// one by one for the last of them, as a search for each name would compare
-/// them. The walk ends with the last name found.
+/// Search all `functions` namespaces in one pass for long allowed lists, stopping
+/// once all requested names match. See [`SEARCHED_ALLOWED_NAMES`].
 fn default_namespace_members_among<'a, 't>(
     tools: &'t [ResponseTool],
     asked: impl Iterator<Item = &'a str>,
@@ -497,10 +451,8 @@ fn default_namespace_members_among<'a, 't>(
     found
 }
 
-/// Append `tool` to `dest`, coalescing same-named `ResponseTool::Namespace`
-/// declarations and replacing duplicate callable tool names in-place so the
-/// latest inline declaration wins. `positions` is the record of `dest` and
-/// is kept with it, so no declaration reads the list to find its entry.
+/// Keep `positions` paired with `dest`. Merge same-named namespaces and let the
+/// latest inline declaration replace a duplicate callable in place.
 fn push_or_replace_tool(
     dest: &mut Vec<ResponseTool>,
     positions: &mut ToolPositions,
@@ -563,23 +515,17 @@ fn push_or_replace_tool(
     }
 }
 
-/// Where the tools of a list stand, by name, so that a declaration finds the
-/// entry it replaces without reading the list again. The record stays true
-/// because [`push_or_replace_tool`] only appends and replaces in place: an
-/// entry never moves and never changes its name.
+/// Index the first callable and first namespace of each name to avoid repeated scans.
+/// [`push_or_replace_tool`] preserves positions by appending or replacing without renaming.
 #[derive(Default)]
 struct ToolPositions {
-    /// The first callable tool of each name.
     callable: HashMap<String, usize>,
-    /// The first namespace of each name.
     namespaces: HashMap<String, usize>,
-    /// The first member of each name, for a namespace declared again, by the
-    /// position of that namespace.
+    /// First member per name, indexed by namespace position on redeclaration.
     members: HashMap<usize, HashMap<String, usize>>,
 }
 
 impl ToolPositions {
-    /// The record of a list that already holds tools, read once.
     fn of(tools: &[ResponseTool]) -> Self {
         let mut positions = Self::default();
         for (at, tool) in tools.iter().enumerate() {
@@ -609,13 +555,11 @@ thread_local! {
     static TOOLS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts one name of a tool or of a namespace member read on this thread.
 #[cfg(test)]
 fn count_tool_read() {
     TOOLS_READ.with(|count| count.set(count.get() + 1));
 }
 
-/// The names of tools and namespace members this thread read so far.
 #[cfg(test)]
 fn tools_read() -> u64 {
     TOOLS_READ.with(std::cell::Cell::get)

@@ -5,6 +5,8 @@
 //! verifier expects. Only requests entering through `ValidatedJson` reach
 //! these rules; the Responses conversion builds its chat request without them.
 
+mod endless;
+
 use std::collections::HashSet;
 
 use crate::{
@@ -16,17 +18,15 @@ use crate::{
 /// Tool names longer than this are rejected (KVV pins 257).
 const MAX_TOOL_NAME_LEN: usize = 256;
 
-/// Sampling defaults the K3 serving requirements fix to the official values;
-/// applied when the client omits the field so a self-hosted engine does not
-/// substitute its own. `max_tokens` is left to the engine: the manual's
-/// documented default is inconsistent (262144 vs 32768).
+/// K3's official sampling defaults, applied when the client omits a field so a self-hosted engine
+/// does not use its own. `max_tokens` is left to the engine: the manual's default is both 262144
+/// and 32768.
 const DEFAULT_TEMPERATURE: f32 = TEMPERATURES[2];
 const DEFAULT_TOP_P: f32 = TOP_P;
 
-/// Sampling values the verifier requires accepted (KVV tests/params
-/// IMMUTABLE_PARAMS, thinking and non-thinking sets combined); anything else
-/// must be rejected. The official API pins temperature to 1.0 alone, but the
-/// verifier asserts 0.0 and 0.6 accepted too.
+/// Sampling values the verifier requires accepted (KVV tests/params IMMUTABLE_PARAMS, thinking and
+/// non-thinking sets combined); any other is rejected. The official API pins temperature to 1.0
+/// alone, but the verifier asserts 0.0 and 0.6 accepted too.
 const TEMPERATURES: [f32; 3] = [0.0, 0.6, 1.0];
 const TOP_P: f32 = 0.95;
 
@@ -55,15 +55,14 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
     if is_k3(&req.model) {
         validate_sampling(req)?;
         validate_thinking(req)?;
+        endless::validate_strict_tools(req)?;
     }
     validate_message_tools(req)
 }
 
-/// K3 dynamic tools: the tools declared on system and developer messages, in
-/// message order. They stand next to the request-level `tools` everywhere a
-/// tool name is resolved after validation (the response spec, tool-call
-/// parsing, the `tool_choice` constraint). Malformed declarations are
-/// [`validate_message_tools`]'s business and are skipped here.
+/// K3 dynamic tools: those declared on system and developer messages, in message order. They sit
+/// beside the request-level `tools` wherever a tool name is resolved after validation. Malformed
+/// declarations are skipped here; [`validate_message_tools`] rejects them.
 pub(super) fn dynamic_tools(req: &ChatCompletionRequest) -> impl Iterator<Item = &Tool> {
     req.messages.iter().flat_map(|message| match message {
         ChatMessage::System { ext, .. } => ext

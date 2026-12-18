@@ -1,0 +1,25 @@
+shows: A prompt size range of zero to zero takes a request whose prompt is empty and leaves one of one token to the next binding.
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1 and 2: a request placed under the wrong binding moves the
+  # totals by an amount no other mistake makes.
+  - send:
+      as: empty-prompt
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: "" }] }
+  - send: { as: one-token, count: 2, prompt_tokens: 1 }
+
+expect:
+  - answers: { of: empty-prompt, status: 200 }
+  - answers: { of: one-token, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: empty }
+      is: 1
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rest }
+      is: 2
+  - received: { a: 3 }

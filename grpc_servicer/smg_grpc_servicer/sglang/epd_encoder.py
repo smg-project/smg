@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import mmap
 import os
@@ -19,6 +20,8 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import grpc
+
+logger = logging.getLogger(__name__)
 
 ARTIFACT_KEY = "__smg_rust_encoder_artifact_v1"
 ARTIFACT_V2_KEY = "__smg_rust_encoder_artifact_v2"
@@ -1092,13 +1095,329 @@ class OwnedBatchSubmitter:
         """Bind the submitter to SGLang's encoder batch scheduler."""
         self.scheduler = scheduler
 
-    async def submit(self, request):
+    async def submit(self, request, *, observe_queue_wait=None):
         """Enqueue ``request`` onto ``pending_queue`` and shield its completion future."""
         from sglang.srt.disaggregation.encoder.runtime import PendingRequest
 
-        pending = PendingRequest(request, asyncio.get_running_loop())
+        loop = asyncio.get_running_loop()
+        if observe_queue_wait is None:
+            pending = PendingRequest(request, loop)
+        else:
+            try:
+                pending = PendingRequest(request, loop, observe_queue_wait=observe_queue_wait)
+            except TypeError:
+                pending = PendingRequest(request, loop)
         self.scheduler.pending_queue.put_nowait(pending)
         return await _await_owner(pending.future)
+
+
+def _warmup_rid():
+    """Return a health-check-prefixed request id so encoder warmup bypasses caches and metrics."""
+    try:
+        from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+    except ImportError:
+        prefix = "HEALTH_CHECK"
+    else:
+        prefix = HEALTH_CHECK_RID_PREFIX
+    return f"{prefix}_smg_warmup_0"
+
+
+def _release_prepared_warmup(prepared):
+    """Best-effort immediate release of a Rust-prepared warmup artifact's SHM and CPU budget."""
+    release = getattr(prepared, "release", None)
+    if callable(release):
+        release()
+
+
+async def _release_rank0_request(
+    encoder,
+    rid,
+    *,
+    after_abandon=None,
+    require_hooks=True,
+    ignore_abandon_error=False,
+    clear_abandoned_on_error=False,
+):
+    """Release rank-0 staged encoder state and pop recorded per-request item identities.
+
+    Shared by ``NativeEncoder._finish`` and warmup teardown so both follow the same
+    ``abandon_request`` -> ``release_request`` -> ``clear_abandoned_request`` -> identity
+    pop sequence. Live callers require every release hook to be present so a missing hook
+    cannot falsely confirm safe release.
+    """
+    req_identities = None
+    try:
+        abandon = getattr(encoder, "abandon_request", None)
+        if not callable(abandon):
+            if require_hooks:
+                raise AttributeError("encoder missing abandon_request hook")
+        elif ignore_abandon_error:
+            try:
+                await abandon(rid)
+            except Exception as error:
+                logger.warning("Warm-up abandon_request failed for %s: %s", rid, error)
+        else:
+            await abandon(rid)
+        if after_abandon is not None:
+            await after_abandon()
+        release = getattr(encoder, "release_request", None)
+        if not callable(release):
+            if require_hooks:
+                raise AttributeError("encoder missing release_request hook")
+        else:
+            await release(rid)
+        if not clear_abandoned_on_error:
+            clear_abandoned = getattr(encoder, "clear_abandoned_request", None)
+            if not callable(clear_abandoned):
+                if require_hooks:
+                    raise AttributeError("encoder missing clear_abandoned_request hook")
+            else:
+                clear_abandoned(rid)
+    finally:
+        if clear_abandoned_on_error:
+            clear_abandoned = getattr(encoder, "clear_abandoned_request", None)
+            if callable(clear_abandoned):
+                clear_abandoned(rid)
+        identities_map = getattr(encoder, "_smg_req_item_identities", None)
+        if isinstance(identities_map, dict):
+            req_identities = identities_map.pop(rid, None)
+    return req_identities
+
+
+async def _cleanup_warmup_request(encoder, rid):
+    """Release rank-0 staged state and metadata left by a warmup encode without touching caches."""
+    await _release_rank0_request(
+        encoder,
+        rid,
+        require_hooks=False,
+        ignore_abandon_error=True,
+        clear_abandoned_on_error=True,
+    )
+
+
+def _build_warmup_native_request(rid, prepared):
+    """Assemble the native encoder request dict from a Rust-prepared warmup image artifact."""
+    artifact_v2_json = getattr(prepared, "artifact_v2_json", None)
+    if artifact_v2_json is not None:
+        artifact_v2 = json.loads(artifact_v2_json)
+        if artifact_v2.get("shm_name") is None:
+            inline = getattr(prepared, "inline_pixels", None)
+            artifact_v2 = {**artifact_v2, "inline_pixels": inline if inline is not None else b""}
+        first_item = {ARTIFACT_V2_KEY: artifact_v2}
+    else:
+        legacy = getattr(prepared, "legacy_proto", None)
+        if not legacy:
+            raise ValueError("warmup preprocessing produced an empty artifact")
+        first_item = {ARTIFACT_KEY: legacy}
+    return {
+        "req_id": rid,
+        "num_parts": 1,
+        "part_idx": 0,
+        "modality": "image",
+        "mm_items": [first_item],
+    }
+
+
+async def warmup_encoder(backend, server, setting, pending_tasks=None):
+    """Run one dummy image through Rust preprocessing and the encoder forward before readiness.
+
+    Uses ``HEALTH_CHECK``-prefixed request ids (with ``observe_queue_wait=False`` when
+    supported) so SGLang bypasses embedding caches, global caches, Mooncake MR staging, and
+    Prometheus metrics, while still exercising Rust media preprocessing, TP broadcast, and
+    GPU vision kernels on every rank. The budget bounds async waits around preprocessing and
+    scheduling (synchronous forward work on SGLang's event-loop scheduler finishes before
+    control returns). Warmup failures or budget expirations are logged and never block startup.
+    """
+    from smg_grpc_servicer.sglang.warmup import WARMUP_ENV, WARMUP_IMAGE_PNG_BASE64
+
+    if not setting.enabled:
+        logger.info("Planned warm-up off (%s=off)", WARMUP_ENV)
+        return False
+
+    prepare = getattr(server, "prepare_warmup_image", None)
+    if not callable(prepare):
+        logger.info(
+            "Planned warm-up skipped: ManagedEncoderServer does not expose prepare_warmup_image"
+        )
+        return False
+
+    try:
+        from sglang.srt.managers.req_types import Modality
+    except ImportError:
+        try:
+            from sglang.srt.managers.schedule_batch import Modality
+        except ImportError:
+            Modality = None
+    supports = getattr(backend.encoder, "supports_modality", None)
+    if Modality is not None and callable(supports) and not supports(Modality.IMAGE):
+        logger.info("Planned warm-up: none for this encoder (image modality is not supported)")
+        return False
+
+    started = time.monotonic()
+    deadline = started + setting.budget_secs
+    logger.info(
+        "Planned warm-up starts (managed encoder: 1 image item; level %s; budget %.0f s): "
+        "readiness is held until it ran",
+        setting.level,
+        setting.budget_secs,
+    )
+
+    image_url = f"data:image/png;base64,{WARMUP_IMAGE_PNG_BASE64}"
+
+    def _run_prepare():
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("warmup preprocessing budget exhausted before executor start")
+        return prepare(image_url, rem)
+
+    def _release_late_prepare(task):
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is None:
+                _release_prepared_warmup(task.result())
+
+    prepare_task = asyncio.create_task(asyncio.to_thread(_run_prepare))
+    try:
+        done_prep, _ = await asyncio.wait(
+            (prepare_task,), timeout=max(deadline - time.monotonic(), 0.0)
+        )
+    except asyncio.CancelledError:
+        prepare_task.add_done_callback(_release_late_prepare)
+        prepare_task.cancel()
+        raise
+
+    if prepare_task not in done_prep:
+        prepare_task.add_done_callback(_release_late_prepare)
+        elapsed = time.monotonic() - started
+        logger.warning(
+            "Warm-up step 1/1 managed encoder image: timed out after %.0f ms (preprocessing)",
+            elapsed * 1000,
+        )
+        logger.info(
+            "Planned warm-up over: 0 of 1 steps covered in %.1f s (1 failed requests); "
+            "the budget ended the pass",
+            elapsed,
+        )
+        return False
+
+    try:
+        prepared = prepare_task.result()
+    except Exception as error:
+        elapsed = time.monotonic() - started
+        logger.warning(
+            "Warm-up step 1/1 managed encoder image: failed in %.0f ms (preprocessing: %s)",
+            elapsed * 1000,
+            error,
+        )
+        logger.info(
+            "Planned warm-up over: 0 of 1 steps covered in %.1f s (1 failed requests)",
+            elapsed,
+        )
+        return False
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        _release_prepared_warmup(prepared)
+        elapsed = time.monotonic() - started
+        logger.info(
+            "Planned warm-up over: 0 of 1 steps covered in %.1f s (0 failed requests); "
+            "the budget ended the pass before managed encoder image",
+            elapsed,
+        )
+        return False
+
+    rid = _warmup_rid()
+    try:
+        native = _build_warmup_native_request(rid, prepared)
+    except Exception as error:
+        _release_prepared_warmup(prepared)
+        elapsed = time.monotonic() - started
+        logger.warning(
+            "Warm-up step 1/1 managed encoder image: failed in %.0f ms (%s)",
+            elapsed * 1000,
+            error,
+        )
+        logger.info(
+            "Planned warm-up over: 0 of 1 steps covered in %.1f s (1 failed requests)",
+            elapsed,
+        )
+        return False
+
+    submitter = OwnedBatchSubmitter(backend.scheduler)
+
+    async def run_encode():
+        try:
+            result = await submitter.submit(native, observe_queue_wait=False)
+            if isinstance(result, tuple) and len(result) >= 4 and result[3]:
+                raise RuntimeError(str(result[3]))
+        finally:
+            native.pop("mm_items", None)
+            try:
+                cleanup = asyncio.create_task(_cleanup_warmup_request(backend.encoder, rid))
+                await _await_owner(cleanup)
+            except Exception as cleanup_error:
+                logger.warning("Warm-up cleanup failed for %s: %s", rid, cleanup_error)
+            finally:
+                _release_prepared_warmup(prepared)
+
+    detached = False
+    encode_task = asyncio.create_task(run_encode())
+    if pending_tasks is not None:
+        pending_tasks.add(encode_task)
+
+    def on_done(task):
+        if pending_tasks is not None:
+            pending_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None and detached:
+                logger.warning("Detached warm-up forward finished with error: %s", exc)
+
+    encode_task.add_done_callback(on_done)
+    try:
+        done, _ = await asyncio.wait((encode_task,), timeout=remaining)
+    except asyncio.CancelledError:
+        encode_task.cancel()
+        raise
+
+    elapsed = time.monotonic() - started
+    if encode_task not in done:
+        detached = True
+        logger.warning(
+            "Warm-up step 1/1 managed encoder image: timed out after %.0f ms; "
+            "releasing when in-flight forward finishes",
+            elapsed * 1000,
+        )
+        logger.info(
+            "Planned warm-up over: 0 of 1 steps covered in %.1f s (1 failed requests); "
+            "the budget ended the pass",
+            elapsed,
+        )
+        return False
+
+    error = None
+    if encode_task.cancelled():
+        error = RuntimeError("warmup encode task was cancelled")
+    else:
+        error = encode_task.exception()
+    if error is not None:
+        logger.warning(
+            "Warm-up step 1/1 managed encoder image: failed in %.0f ms (%s)",
+            elapsed * 1000,
+            error,
+        )
+        logger.info(
+            "Planned warm-up over: 0 of 1 steps covered in %.1f s (1 failed requests)",
+            elapsed,
+        )
+        return False
+
+    logger.info("Warm-up step 1/1 managed encoder image: %.0f ms", elapsed * 1000)
+    logger.info(
+        "Planned warm-up over: 1 of 1 steps covered in %.1f s (0 failed requests)",
+        elapsed,
+    )
+    return True
 
 
 class Rejected(Exception):
@@ -1582,23 +1901,24 @@ class NativeEncoder:
         cache_resident = None
         cache_evicted = None
         req_identities = None
-        try:
-            self._wake_abandoned_sends(rid)
-            await self.backend.encoder.abandon_request(rid)
+
+        async def _wait_idle():
             if entry.active:
                 await entry.idle.wait()
-            await self.backend.encoder.release_request(rid)
-            self.backend.encoder.clear_abandoned_request(rid)
+
+        try:
+            self._wake_abandoned_sends(rid)
+            req_identities = await _release_rank0_request(
+                self.backend.encoder,
+                rid,
+                after_abandon=_wait_idle,
+            )
         except Exception as exc:
             return {"released": False, "error": _err(exc)}
         finally:
             if entry.shm_name is not None:
                 _unlink_shm_best_effort(entry.shm_name)
                 entry.shm_name = None
-            identities_map = getattr(self.backend.encoder, "_smg_req_item_identities", None)
-            req_identities = (
-                identities_map.pop(rid, None) if isinstance(identities_map, dict) else None
-            )
         cache = getattr(self.backend.encoder, "_smg_item_cache", None)
         if cache is not None:
             cache_evicted = cache.drain_evictions() or None

@@ -1,12 +1,9 @@
 use super::*;
 
-/// Whether the classes pair prefill `prefill` with decode `decode`.
 fn pairs(classes: &PartnerClasses, prefill: usize, decode: usize) -> bool {
     classes.pairs(prefill, decode)
 }
 
-/// The classes of `partners` say the pairs `partners` names, and no
-/// other, under a table the engine honours whole.
 fn says(decodes: usize, partners: &[&[u32]]) -> PartnerClasses {
     let classes = PartnerClasses::number(decodes, partners.iter().copied());
     assert_eq!(classes.table().validate(), Ok(()));
@@ -24,10 +21,8 @@ fn says(decodes: usize, partners: &[&[u32]]) -> PartnerClasses {
     classes
 }
 
-/// The classes say once, where they are built, whether their two lists
-/// are one pair: one class a side, neither of them class `0`, the two
-/// pair, and no partner goes first. A decision reads that word and no
-/// class. A list longer than its classes holds a row of no class.
+/// Each full list must share one nonzero class and the classes must pair without priority.
+/// `one_pair_over` checks the cached result and lengths since extra rows have no class.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_classes_say_at_their_build_whether_their_lists_are_one_pair() {
@@ -37,20 +32,14 @@ fn the_classes_say_at_their_build_whether_their_lists_are_one_pair() {
     assert!(all.one_pair_over(1, 2), "a list shorter than its classes");
     assert!(!all.one_pair_over(3, 3), "a prefill past the classes");
     assert!(!all.one_pair_over(2, 4), "a decode past the classes");
-    // Two groups that never pair are two classes a side.
     let apart = says(4, &[&[0, 1], &[2, 3]]);
     assert!(!apart.one_pair_over(2, 4));
-    // A decode two prefill classes share: two prefill classes.
     let shared = says(3, &[&[0, 1], &[1, 2]]);
     assert!(!shared.one_pair_over(2, 3));
-    // A decode nobody pairs with, and a prefill that pairs with nobody,
-    // are class 0, outside any pairing.
     let lone = says(3, &[&[0, 1], &[0, 1]]);
     assert!(!lone.one_pair_over(2, 3));
     let idle = says(2, &[&[0, 1], &[]]);
     assert!(!idle.one_pair_over(2, 2));
-    // A partner that goes first puts one pair ahead of another: the
-    // classes of a rule that states one, laid out as it derived them.
     let one = || Box::<[u32]>::from([1]);
     let level = PartnerClasses::derived(
         one(),
@@ -62,7 +51,6 @@ fn the_classes_say_at_their_build_whether_their_lists_are_one_pair() {
     let ahead = PartnerClasses::derived(one(), one(), [one(), one()], [one(), one()]);
     assert!(ahead.pairs_first(0, 0));
     assert!(!ahead.one_pair_over(1, 1));
-    // Empty lists hold no class.
     assert!(!PartnerClasses::default().one_pair_over(0, 0));
     let none = PartnerClasses::number(0, std::iter::empty::<&[u32]>());
     assert!(!none.one_pair_over(0, 0));
@@ -86,8 +74,7 @@ fn two_groups_that_never_pair_are_two_classes_a_side() {
     assert_eq!(classes.table().of(&2), [2]);
 }
 
-/// A decode two prefill classes name is a class of its own, and both
-/// lists name it: a worker stands once in its list.
+/// A shared decode appears once in worker order but belongs to both partner lists.
 #[test]
 fn a_decode_two_prefill_classes_share_is_named_by_both_lists() {
     let classes = says(3, &[&[0, 1], &[1, 2]]);
@@ -113,8 +100,7 @@ fn a_place_past_the_decode_list_names_no_decode() {
     assert!(pairs(&classes, 0, 1));
 }
 
-/// No prefill and no decode: no class, and no table. A decision over
-/// such classes pairs nothing, since class `0` pairs with nobody.
+/// Class zero pairs with nobody.
 #[test]
 fn empty_lists_have_no_class_and_no_table() {
     let classes = says(0, &[]);
@@ -125,7 +111,6 @@ fn empty_lists_have_no_class_and_no_table() {
     assert!(unpaired.table().is_empty());
 }
 
-/// A relation with no pattern to it: every prefill's list is kept.
 #[test]
 fn the_classes_say_the_pairs_they_were_numbered_from() {
     let lists: Vec<Vec<u32>> = (0u32..12)
@@ -139,9 +124,7 @@ fn the_classes_say_the_pairs_they_were_numbered_from() {
     says(9, &partners);
 }
 
-/// The classes of `partners`, each prefill's partners and the ones it
-/// is paired with first, say both relations and no other, and the
-/// first partners stand within the table.
+/// In the table, first partners must cover whole decode classes within the partner list.
 fn says_first(decodes: usize, partners: &[(&[u32], &[u32])]) -> PartnerClasses {
     let classes = PartnerClasses::number_first(decodes, partners.iter().copied());
     assert_eq!(classes.table().validate(), Ok(()));
@@ -158,9 +141,6 @@ fn says_first(decodes: usize, partners: &[(&[u32], &[u32])]) -> PartnerClasses {
     classes
 }
 
-/// The decodes a prefill class is paired with first stand apart from
-/// its other partners: a class's first partners are whole classes of
-/// its table.
 #[test]
 fn the_partners_a_class_takes_first_are_classes_of_their_own() {
     let classes = says_first(3, &[(&[0, 1, 2], &[0, 1])]);
@@ -170,8 +150,6 @@ fn the_partners_a_class_takes_first_are_classes_of_their_own() {
     assert_eq!(classes.first().of(1), [1]);
 }
 
-/// Two prefills with the same partners are two classes where one of
-/// them alone pairs with some of those first.
 #[test]
 fn a_prefill_with_first_partners_stands_apart_from_one_with_none() {
     let both: &[u32] = &[0, 1];
@@ -182,8 +160,7 @@ fn a_prefill_with_first_partners_stands_apart_from_one_with_none() {
     assert_eq!(classes.first().of(2), [0u32; 0]);
 }
 
-/// Every partner first is no partner first: the classes are those of
-/// the partners alone, and a decision reads no first partner.
+/// If every partner goes first, no preference remains for a decision to read.
 #[test]
 fn a_fleet_whose_every_partner_goes_first_keeps_no_first_partner() {
     let (near, far): (&[u32], &[u32]) = (&[0, 1], &[2]);
@@ -194,8 +171,7 @@ fn a_fleet_whose_every_partner_goes_first_keeps_no_first_partner() {
     assert!((0..=2).all(|class| classes.first().of(class).is_empty()));
 }
 
-/// A first partner that is no partner, or stands past the decode
-/// list, is passed over.
+/// A first choice past the decode list cannot grant priority.
 #[test]
 fn a_first_partner_outside_the_partners_is_passed_over() {
     let classes = PartnerClasses::number_first(3, [(&[0u32, 2][..], &[1u32, 2, 9][..])]);
@@ -205,8 +181,6 @@ fn a_first_partner_outside_the_partners_is_passed_over() {
     assert_eq!(classes.first().of(1), [2]);
 }
 
-/// Two relations with no pattern to them: both are kept, and the first
-/// partners stand within the table by the way they are numbered.
 #[test]
 fn the_classes_say_the_first_partners_they_were_numbered_from() {
     let pairs = |prefill: u32, decode: u32| (prefill * 7 + decode * 5 + prefill * decode) % 3 != 1;

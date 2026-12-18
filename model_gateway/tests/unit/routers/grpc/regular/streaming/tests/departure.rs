@@ -1,16 +1,10 @@
-//! What the reservation and the series of a streamed request read through
-//! its entry point (the response body with its guards, as a route returns
-//! it), by what the client does once the engine's terminal frame is on its
-//! way: a client that reads to the end settles the engine's counts and
-//! records the request's token series; a client that leaves with the
-//! stream's own terminal frames still unsent closes the reservation as
-//! reserved-only and records no series of the router. The cases of `usage`
-//! drive the same frames over a bare channel, with no body and no guard.
+//! Here the body guards the reservation, unlike the bare channel in `usage`. Once the engine's
+//! terminal frame is on its way, reading to the end settles its counts and records token series.
+//! Leaving with the stream's terminal frames unsent closes the reservation as reserved-only
+//! and records no router series.
 //!
-//! The body's guard gives an open reservation up when the body is dropped,
-//! and the first of a settlement, a close and that drop takes effect
-//! (`SharedReservationHandle`). These cases run on a current-thread runtime:
-//! the drop of the body comes before the reading it detaches is polled again.
+//! For `SharedReservationHandle`, the first settlement, close or body guard drop wins.
+//! The current-thread runtime ensures the body drops before the detached reader polls again.
 
 use std::time::Duration;
 
@@ -27,19 +21,15 @@ use super::{
 };
 use crate::rate_limit::{test_support::RecordingBackend, UsageSettlement};
 
-/// The engine's counts on the terminal frame of every case.
 const PROMPT_TOKENS: u32 = 10;
 const CACHED_TOKENS: u32 = 4;
 
-/// A delta above the bound at which a read writes its frame out
-/// (`frames::CHUNK_FLUSH_BYTES`): it leaves as a frame of its own before the
-/// read ends.
+/// Exceed `frames::CHUNK_FLUSH_BYTES` so the delta leaves in its own frame mid-read.
 const FULL_DELTA: usize = 40_000;
 
 /// How long a case waits for a frame, or for the reading's end.
 const WAIT: Duration = Duration::from_secs(10);
 
-/// The entry point a case drives.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
     Chat,
@@ -51,7 +41,6 @@ enum Shape {
 const SHAPES: [Shape; 3] = [Shape::Chat, Shape::Messages, Shape::TableMessages];
 
 impl Shape {
-    /// The delta `text` as a frame of this shape carries it.
     fn delta(self, text: &str) -> String {
         match self {
             Shape::Chat => format!(r#""content":"{text}""#),
@@ -68,33 +57,25 @@ impl Shape {
     }
 }
 
-/// What the client does once the engine's last frames are released.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Client {
-    /// Reads to the end.
     Stays,
-    /// A small delta and the engine's terminal frame come at one read, which
-    /// ends well; the stream's terminal frames wait behind the delta's
-    /// frame. The client takes that frame and leaves.
+    /// The last read succeeds with a small delta and the engine's terminal frame. The client
+    /// leaves after the delta, while the stream's terminal frames wait behind it.
     LeavesBeforeTheTerminalFrames,
-    /// A full delta, a small delta and the engine's terminal frame come at
-    /// one read; the last write of the read waits behind the full delta's
-    /// frame. The client takes that frame and leaves.
+    /// The last read includes a full delta, a small delta and the engine's terminal frame.
+    /// The client leaves after the full delta, before the read's final write.
     LeavesInsideTheLastRead,
 }
 
-/// What a case reads back.
 struct Outcome {
     settlements: Vec<UsageSettlement>,
     closes: usize,
-    /// The frames the client took once the engine's last frames were
-    /// released.
+    /// Only frames taken after the engine's last frames were released.
     frames: Vec<String>,
     scrape: String,
 }
 
-/// The engine's frames of one answer: `texts` as delta chunks, then the
-/// terminal frame with the counts of every case.
 fn engine_frames(texts: &[&str]) -> Vec<proto::GenerateResponse> {
     let output_ids: Vec<u32> = texts.concat().chars().map(u32::from).collect();
     let mut frames: Vec<_> = texts.iter().map(|text| chunk(0, text)).collect();
@@ -112,8 +93,6 @@ fn engine_frames(texts: &[&str]) -> Vec<proto::GenerateResponse> {
     frames
 }
 
-/// The response the entry point of `shape` returns for `stream`, holding
-/// `reservation`.
 async fn respond(
     shape: Shape,
     stream: ProtoStream,
@@ -124,7 +103,7 @@ async fn respond(
         dispatch_start: Instant::now(),
     };
     let dispatch = dispatch();
-    let processor = Arc::new(processor(false));
+    let processor = Arc::new(processor());
     let tokenizer = Arc::new(CharacterTokenizer::default());
     match shape {
         Shape::Chat => {
@@ -171,7 +150,6 @@ async fn respond(
     }
 }
 
-/// The next frame of `body` as text, `None` at its end.
 async fn next_frame<S, E>(body: &mut S) -> Option<String>
 where
     S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
@@ -184,9 +162,7 @@ where
     Some(String::from_utf8(frame.to_vec()).expect("UTF-8"))
 }
 
-/// One answer read through the entry point of `shape` by `client`: the first
-/// delta reaches the client alone, then the engine's last frames are
-/// released at once.
+/// Release the remaining engine frames together only after the client gets the first delta.
 async fn read_through(shape: Shape, client: Client) -> Outcome {
     let full = "a".repeat(FULL_DELTA);
     let texts = match client {
@@ -222,8 +198,7 @@ async fn read_through(shape: Shape, client: Client) -> Outcome {
             }
         }
         drop(body);
-        // The reading (detached where the client left) and the body's guard
-        // each held the reservation: ours is the last once both are gone.
+        // Wait for the guard and the reader (detached on departure) to release their handles.
         timeout(WAIT, async {
             while Arc::strong_count(&held) > 1 {
                 tokio::task::yield_now().await;
@@ -245,7 +220,6 @@ async fn read_through(shape: Shape, client: Client) -> Outcome {
     }
 }
 
-/// The one frame the client took before it left.
 fn taken_frame(shape: Shape, outcome: &Outcome) -> &str {
     let [frame] = outcome.frames.as_slice() else {
         panic!("{shape:?}: one frame taken: {:?}", outcome.frames);
@@ -253,8 +227,6 @@ fn taken_frame(shape: Shape, outcome: &Outcome) -> &str {
     frame
 }
 
-/// The reservation is closed as reserved-only, and no series of the router
-/// is recorded.
 fn assert_closed_unsettled(shape: Shape, outcome: &Outcome) {
     assert!(
         outcome.settlements.is_empty(),

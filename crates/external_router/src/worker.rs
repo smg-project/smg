@@ -26,10 +26,13 @@ pub trait ExternalWorker: Send + Sync + Debug {
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType>;
     /// Report the upstream status so health and circuit state follow it.
     fn record_outcome(&self, status_code: u16);
-    fn http_client(&self) -> &reqwest::Client;
+    fn http_client(&self) -> Arc<reqwest::Client>;
     /// Hold the worker's load for a long-lived session.
     #[must_use = "dropping the hold releases the worker's load at once"]
     fn hold_load(&self, headers: Option<&HeaderMap>) -> LoadHold;
+    /// A realtime session's request is handed to the upstream's client
+    /// now, past every check the router makes of its own.
+    fn on_send(&self) {}
 }
 
 /// What a worker selection asks for.

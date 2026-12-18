@@ -1,7 +1,6 @@
-//! The cases of a single request's words under a sessions rule: what a
-//! stage hears of a pick by who placed it and by the rule's word of what it
-//! places, asked through the engine's own entry over a list of worker
-//! objects.
+//! For single requests, `Told` (the default) lets subscribers hear issue and dispatch even when the
+//! sessions rule alone placed the request. Like the gateway's sticky map, `Untold` hides those
+//! events for such pins and assignments. Either way, dispatch pins the key to the worker used.
 
 use std::{
     sync::{
@@ -15,7 +14,7 @@ use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
 use super::holding;
 use crate::{
-    document::spec::{AppliedSpec, Assignment, PolicySpec, RulePlaced},
+    document::spec::{AppliedSpec, Assignment, PolicySpec, ProfileNames, RulePlaced},
     engine::{
         decision::{Decision, Overlap, OverlapSource, Pick, PlacedBy, Target, Targets},
         decision_engine::{Request, RequestMaker},
@@ -33,10 +32,8 @@ use crate::{
 };
 
 const MODEL: &str = "model-a";
-/// Every place of a list of three workers.
 const EVERY: [u32; 3] = [0, 1, 2];
 
-/// The issues and the dispatches a stage heard.
 #[derive(Debug, Default)]
 struct Heard {
     issued: AtomicU32,
@@ -50,7 +47,6 @@ impl Heard {
     }
 }
 
-/// The `random` picker, counting the issues and the dispatches it hears.
 #[derive(Debug)]
 struct Hears(Arc<Heard>);
 
@@ -86,17 +82,13 @@ impl Picker for Hears {
     }
 }
 
-/// The `manual` preset's document with the profiles of `stock` in place of
-/// its own, bound under the preset's sessions rule: `assignment`, a cap of
-/// two requests of a key on a worker, and `kept`, the rule's word of a
-/// request it places.
+/// The cap applies per key per worker.
 fn ruled(stock: PolicySpec, assignment: Assignment, kept: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     let name = stock.profiles.keys().next().expect("a profile").clone();
     document.profiles = stock.profiles;
-    let binding = &mut document.bindings[0];
-    binding.profile = Some(name);
-    let rule = binding.sessions.as_mut().expect("the stock rule");
+    document.bindings[0].profile = Some(ProfileNames::One(name));
+    let rule = document.rule_mut(0).expect("the stock rule");
     rule.assignment = assignment;
     rule.inflight_cap = 2;
     rule.rule_placed = kept;
@@ -104,8 +96,6 @@ fn ruled(stock: PolicySpec, assignment: Assignment, kept: RulePlaced) -> PolicyS
     document
 }
 
-/// The engine of [`ruled`] over the `random` profile, picking with
-/// [`Hears`].
 fn hearing(assignment: Assignment, kept: RulePlaced, heard: &Arc<Heard>) -> InProcess {
     let mut stages = StageRegistry::builtin();
     let counted = Arc::clone(heard);
@@ -119,7 +109,6 @@ fn hearing(assignment: Assignment, kept: RulePlaced, heard: &Arc<Heard>) -> InPr
     InProcess::new(spec.expect("the stages hold the picker"))
 }
 
-/// A request stated ahead, with the list its host hands for it.
 struct Asks<'a> {
     request: Request<'a>,
     members: &'a PublishedList,
@@ -141,15 +130,10 @@ impl LendsLists for Asks<'_> {
     }
 }
 
-/// The requests a case holds in flight.
 type Held<'e> = Vec<DecisionGuard<&'e InProcess>>;
 
-/// One request of `key`, with no key where it is empty, sent to the target
-/// at `take` of its pick as its host sends it: the dispatch is said, and
-/// the worker object counts the request and its key. Where `places` says
-/// so its host holds the request to every place of its list, which makes
-/// it the whole decision's to answer. The request stays in flight in
-/// `held`. The place it went to, and who placed it.
+/// Even a constraint listing every place forces the full decision path.
+/// `held` keeps the request in flight. Only nonempty keys count toward the per-key cap.
 fn sent<'e>(
     engine: &'e InProcess,
     list: &[Arc<dyn Worker>],
@@ -194,27 +178,12 @@ fn sent<'e>(
     (place, by)
 }
 
-/// Three workers that take requests.
 fn three_workers() -> Arc<[Arc<dyn Worker>]> {
     (0..3)
         .map(|at| ready_worker(&format!("http://worker-{at}:8000"), MODEL))
         .collect()
 }
 
-/// Under a rule that keeps what it places from the profile, a stage hears
-/// the issue and the dispatch of a request it placed, and neither of one
-/// the rule placed alone: a pin of the key followed, a key the rule's own
-/// assignment places, a pin at its cap that assignment places again, a
-/// second target of such a pick that its host takes, and a pin the whole
-/// decision follows for a request its host holds to places of its list.
-/// Under the rule's default word the stage hears every one of those. The
-/// session table hears each dispatch under either word: the key's next
-/// request follows the worker the dispatch went to, also where that
-/// dispatch moved the pin.
-///
-/// A gateway's sticky map keeps a request it places from the gateway's
-/// policy in the same way (`model_gateway/src/policies/registry.rs`, lines
-/// 543 to 546 for a pin, and 563 and 589 for the map's own assignment).
 #[test]
 fn a_stage_hears_no_issue_and_no_dispatch_of_a_request_its_rule_keeps_from_it() {
     let words = [RulePlaced::Untold, RulePlaced::Told];
@@ -226,8 +195,6 @@ fn a_stage_hears_no_issue_and_no_dispatch_of_a_request_its_rule_keeps_from_it() 
         let list = three_workers();
         let members = PublishedList::new(Arc::clone(&list));
         let mut held = Held::new();
-        // What the stage has heard by now: a request it placed, and under
-        // the rule's default word every request.
         let mut told = (0, 0);
         let mut send = |asked: (&'static str, usize, bool), placed: PlacedBy, what: &str| {
             let (place, by) = sent(&engine, &list, &members, asked, &mut held);
@@ -238,8 +205,6 @@ fn a_stage_hears_no_issue_and_no_dispatch_of_a_request_its_rule_keeps_from_it() 
             assert_eq!(heard.words(), told, "{case}: {what}");
             place
         };
-        // The key's first request: the stages place it under `delegate`,
-        // and the rule's own assignment places it otherwise.
         let own = assignment != Assignment::Delegate;
         let placed = if own {
             PlacedBy::Rule
@@ -247,30 +212,21 @@ fn a_stage_hears_no_issue_and_no_dispatch_of_a_request_its_rule_keeps_from_it() 
             PlacedBy::Stages
         };
         let first = send(("a-key", 0, false), placed, "a new key");
-        // The key's pin is followed.
         assert_eq!(
             send(("a-key", 0, false), PlacedBy::Rule, "its pin"),
             first,
             "{case}"
         );
         if own {
-            // Two requests of the key stand on its worker, the rule's cap:
-            // the rule's own assignment places the next on another worker,
-            // and that dispatch moves the pin there.
             let second = send(("a-key", 0, false), PlacedBy::Rule, "at the cap");
             assert_ne!(second, first, "{case}: at the cap");
             let next = send(("a-key", 0, false), PlacedBy::Rule, "the moved pin");
             assert_eq!(next, second, "{case}");
-            // The host takes the second target of a key the rule's
-            // assignment places: the request is the rule's as the first
-            // target's is, and its dispatch pins the key where it went.
+            // The rule still owns the pick when the host takes its second target.
             let taken = send(("b-key", 1, false), PlacedBy::Rule, "a second target");
             let next = send(("b-key", 0, false), PlacedBy::Rule, "the pin it made");
             assert_eq!(next, taken, "{case}");
         }
-        // A request held to places of its list is the whole decision's to
-        // answer: it follows the key's pin there, and the pick says the
-        // rule's word as the pin followed by one record does.
         let third = send(("c-key", 0, false), placed, "a third key");
         let held_to = send(
             ("c-key", 0, true),
@@ -278,26 +234,18 @@ fn a_stage_hears_no_issue_and_no_dispatch_of_a_request_its_rule_keeps_from_it() 
             "its pin, held to places",
         );
         assert_eq!(held_to, third, "{case}");
-        // A request with no key is the stages'.
         send(("", 0, false), PlacedBy::Stages, "no key");
     }
 }
 
-/// The end of a request moves no count of a stock stage, so the end of one
-/// its rule kept from the profile moves none: a stage hears that end with
-/// no issue and no dispatch ahead of it. Of the stock stages three count
-/// by a request's own words: the tally of sends the `least-load` scorer
-/// reads, the bookings of `bucket`, and the credit `resident-work` keeps.
-/// The tally and the credit move at a request the stages placed.
-/// `bucket` books a worker a pair's partition lists, and a document
-/// under the single plan alone has none: nothing of it moves at any word.
-/// No count of the three moves at a completion or at a release, of a
-/// request the profile was told of or of one it was not.
+/// With `Untold`, stages can hear a request end without hearing its issue or dispatch.
 #[test]
 fn the_end_of_a_request_kept_from_the_profile_moves_no_count_of_a_stock_stage() {
     let resident = PowerOfTwoMetric::ResidentTokens {
         request_tokens: 256,
     };
+    // Stage placements affect the send tally and resident credit. Neither changes on completion
+    // or release. `bucket` books workers in pair partitions, which the single plan lacks.
     let stock = [
         ("least_load", PolicySpec::preset("least_load"), true),
         ("bucket", PolicySpec::preset("bucket"), false),
@@ -314,16 +262,13 @@ fn the_end_of_a_request_kept_from_the_profile_moves_no_count_of_a_stock_stage() 
         let list = three_workers();
         let members = PublishedList::new(Arc::clone(&list));
         let mut held = Held::new();
-        // What every stage and every tally of the engine holds, with the
-        // session table: a request with no key leaves the table alone.
+        // The dump includes the session table, so use a keyless request to isolate stage counts.
         let counts = || format!("{:?}", engine.spec().engine());
         let before = counts();
         let (_, by) = sent(&engine, &list, &members, ("", 0, false), &mut held);
         assert_eq!(by, PlacedBy::Stages, "{name}");
         let moved = counts() != before;
         assert_eq!(moved, counts_singles, "{name}: a request the stages placed");
-        // Three keys: the first request of each is the stages', and its
-        // next follows the pin, which the rule keeps from the profile.
         for key in ["a-key", "b-key", "c-key"] {
             for placed in [PlacedBy::Stages, PlacedBy::Rule] {
                 let (_, by) = sent(&engine, &list, &members, (key, 0, false), &mut held);
@@ -332,10 +277,7 @@ fn the_end_of_a_request_kept_from_the_profile_moves_no_count_of_a_stock_stage() 
         }
         let standing = counts();
         let now = Instant::now();
-        // The ends, newest first, so a kept request and one the profile
-        // was told of take turns. The first and each fourth from it
-        // complete with the one before them, and the others are released:
-        // both kinds end both ways.
+        // The reverse order and four-step cycle cover both ways to end each kind of placement.
         for (nth, mut guard) in held.drain(..).rev().enumerate() {
             let served = {
                 let pick = guard.decision().pick().expect("a pick");
@@ -357,8 +299,6 @@ fn the_end_of_a_request_kept_from_the_profile_moves_no_count_of_a_stock_stage() 
     }
 }
 
-/// A decision whose pick states that its first target holds `blocks` of
-/// the request's `of`.
 fn stating(blocks: u16, of: u16) -> Decision {
     let mut targets = Targets::new();
     targets.push(Target::default());
@@ -374,11 +314,7 @@ fn stating(blocks: u16, of: u16) -> Decision {
     })
 }
 
-/// What a dispatch's worker holds of its prompt is the share its decision
-/// states, of the tokens its lease states, and never more than those. A
-/// decision that states no share states no holding. Neither does a lease
-/// of no stated tokens, nor a dispatch that took a target behind the
-/// first: the statement is of the pick's first target alone.
+/// Only the first target gets credit, up to the lease's prompt size. No share or size means zero.
 #[test]
 fn a_dispatchs_holding_is_its_decisions_share_of_the_tokens_its_lease_states() {
     let lease = |tokens: u32, target_index: u8| Lease {

@@ -1,0 +1,42 @@
+shows: Under a least-cost profile on KV usage each phase goes to the worker that states the lower usage, and the traffic follows the usage when it moves.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  # 700 thousandths against 100. The engine restates the load limit as it
+  # takes a report. Its workers less its use, 2 - 2/128, holds only once
+  # both reports are read: an aged-out report drops its worker.
+  - state_load: { worker: a, load: { num_running_reqs: 1, token_usage: 0.7 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, token_usage: 0.1 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.984375
+  - send: { as: full-a, count: 10 }
+  - state_load: { worker: a, load: { num_running_reqs: 2, token_usage: 0.1 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, token_usage: 0.7 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.96875
+  - send: { as: full-b, count: 10 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
+  - answers: { of: full-a, status: 200, worker: { b: 10 } }
+  # A cost read from the first reports would send these to b as well.
+  - answers: { of: full-b, status: 200, worker: { a: 10 } }
+  - received: { a: 11, b: 11 }

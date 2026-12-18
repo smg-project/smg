@@ -1,0 +1,76 @@
+shows: A limit read from a stated window of one holds the next two requests, and a window stated at three places both of them to run beside the first.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  - state_load: { worker: a, load: { max_running_requests: 1 } }
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 80 passes of 100 ms: it runs 8 seconds.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 80, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # One of a window of one. The mock's own window of 256 would read 1/256.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  # 60 passes each: under a window of two, the second would wait 6
+  # seconds at least for a place.
+  - send:
+      as: behind
+      count: 2
+      open: true
+      held: true
+      body: { model: mock-model, max_tokens: 60, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 2 }
+  - state_load: { worker: a, load: { max_running_requests: 3 } }
+  # Both placed by the window of three, before either could end.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 2
+      within_ms: 4000
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+  # The worker runs all three at once: neither placed request waits
+  # behind another, at the gateway or on the way to the worker.
+  - until:
+      report_read: { worker: a, running: 3 }
+      within_ms: 3000
+  # The three have ended on the worker: nothing stays open past the script.
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+      within_ms: 15000
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 2

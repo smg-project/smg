@@ -1,0 +1,16 @@
+# One budget of 1000 tokens a minute for the whole admission, enforced.
+# It counts every token of a request: its prompt and its answer.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  tokens:
+    rate_limits:
+      - by: admission
+        tokens_per_minute: 1000
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: tokens

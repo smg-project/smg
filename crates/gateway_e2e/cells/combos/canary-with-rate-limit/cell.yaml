@@ -1,0 +1,45 @@
+shows: Canary and stable requests of one binding draw on its admission's one budget, so the stable side gets what the canary left and no more.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: canary, count: 2, headers: { x-canary: "on" } }
+  - send: { as: stable, count: 3 }
+  - send: { as: canary-late, headers: { x-canary: "on" } }
+
+expect:
+  - answers:
+      of: canary
+      status: 200
+      worker: { a: 1, b: 1 }
+  # The canary took two of three: a budget for each side would pass all three.
+  - answers:
+      of: stable
+      status: { 200: 1, 429: 2 }
+  - answers:
+      of: stable
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+  - answers:
+      of: canary-late
+      status: 429
+      code: policy_rate_limit_exceeded
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 3
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      is: 1

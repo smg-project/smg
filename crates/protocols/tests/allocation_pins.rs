@@ -7,6 +7,11 @@
 //! text for every merged message, or lets the text of the evidence grow push
 //! by push, fails a test rather than moving a number inside a benchmark's
 //! noise.
+//! The drain of a part the transcription form does not read is pinned by
+//! the bytes it holds at its peak.
+//! The read of one accepted request of each family through the entry check
+//! is counted, in calls and in bytes asked, printed as a `RESULT` line and
+//! pinned at today's calls.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
@@ -38,6 +43,27 @@ use serde_json::{json, Value};
 thread_local! {
     /// Allocation and reallocation calls this thread made.
     static CALLS: Cell<usize> = const { Cell::new(0) };
+    /// Bytes this thread holds from the allocator.
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    /// The most [`LIVE`] reached since the last [`peak_held_during`] began.
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+    /// Bytes this thread asked the allocator for: the size of every
+    /// allocation and the new size of every reallocation.
+    static ASKED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Adds `bytes` to [`ASKED`].
+fn ask(bytes: usize) {
+    ASKED.with(|asked| asked.set(asked.get() + bytes));
+}
+
+/// Moves [`LIVE`] by `delta` bytes and [`PEAK`] along when it rises past it.
+fn hold(delta: isize) {
+    let live = LIVE.with(|live| {
+        live.set(live.get() + delta);
+        live.get()
+    });
+    PEAK.with(|peak| peak.set(peak.get().max(live)));
 }
 
 struct Counting;
@@ -45,17 +71,22 @@ struct Counting;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         CALLS.with(|calls| calls.set(calls.get() + 1));
+        ask(layout.size());
+        hold(layout.size() as isize);
         // SAFETY: the same layout contract as the caller's, forwarded to the system allocator.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        hold(-(layout.size() as isize));
         // SAFETY: `ptr` came from `alloc` with this layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         CALLS.with(|calls| calls.set(calls.get() + 1));
+        ask(new_size);
+        hold(new_size as isize - layout.size() as isize);
         // SAFETY: `ptr` came from `alloc` with this layout; the caller upholds `new_size`.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -69,6 +100,16 @@ fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = CALLS.with(Cell::get);
     let out = work();
     (out, CALLS.with(Cell::get) - before)
+}
+
+/// What `work` returns, and the most bytes this thread held during it
+/// beyond what it held when `work` began.
+#[cfg(feature = "axum")]
+fn peak_held_during<T>(work: impl FnOnce() -> T) -> (T, isize) {
+    let start = LIVE.with(Cell::get);
+    PEAK.with(|peak| peak.set(start));
+    let out = work();
+    (out, PEAK.with(Cell::get) - start)
 }
 
 /// An id is its prefix, an underscore and 50 lowercase hex digits, built in
@@ -244,6 +285,244 @@ fn refusing_a_body_allocates_by_the_doublings_of_its_path() {
     );
 }
 
+/// What `work` returns, the allocation calls this thread made during it and
+/// the bytes it asked for.
+#[cfg(feature = "axum")]
+fn calls_and_bytes_during<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
+    let (calls, asked) = (CALLS.with(Cell::get), ASKED.with(Cell::get));
+    let out = work();
+    (
+        out,
+        CALLS.with(Cell::get) - calls,
+        ASKED.with(Cell::get) - asked,
+    )
+}
+
+/// Reads `body` as `T` through the entry check twice on one thread, once to
+/// warm and once counted, prints the count as a `RESULT` line (the
+/// allocation calls and the bytes asked from the posted request to the
+/// parsed, normalized and validated value) and pins the calls at `pinned`,
+/// today's count. A count that falls fails as one that rises does, so a
+/// change that saves an allocation lowers the pin with it, and a read that
+/// moves to another thread, where the counters of this one do not see it,
+/// fails rather than passing as a saving. A body the check refuses is the
+/// error, as the text of its answer.
+#[cfg(feature = "axum")]
+fn entry_check_allocations<T>(family: &str, pinned: usize, body: &'static str) -> Result<(), String>
+where
+    T: serde::de::DeserializeOwned + validator::Validate + Normalizable + Send + 'static,
+{
+    use axum::{
+        body::{to_bytes, Body},
+        extract::FromRequest,
+        http::Request,
+        response::Response,
+    };
+    use openai_protocol::validated::ValidatedJson;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map_err(|err| err.to_string())?;
+    let posted = || {
+        Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .map_err(|err| err.to_string())
+    };
+    let read =
+        |request: Request<Body>| runtime.block_on(ValidatedJson::<T>::from_request(request, &()));
+    let refusal = |refused: Response| {
+        runtime
+            .block_on(to_bytes(refused.into_body(), usize::MAX))
+            .map_or_else(
+                |err| err.to_string(),
+                |answer| String::from_utf8_lossy(&answer).into_owned(),
+            )
+    };
+    // Warm: what the first read of a thread sets up is not the count's.
+    read(posted()?).map_err(refusal)?;
+    let request = posted()?;
+    let (accepted, calls, bytes) = calls_and_bytes_during(|| read(request));
+    accepted.map_err(refusal)?;
+    eprintln!("RESULT family={family} calls={calls} bytes={bytes}");
+    assert_eq!(
+        calls, pinned,
+        "a {family} request reads through the entry check in {calls} allocation calls \
+         ({bytes} bytes), {pinned} pinned: a count that falls lowers the pin with it"
+    );
+    Ok(())
+}
+
+/// A chat request of a system and a user message.
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_chat_request_through_the_entry_check() {
+    entry_check_allocations::<ChatCompletionRequest>(
+        "chat",
+        6,
+        r#"{"model":"m","messages":[{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"Hello!"}]}"#,
+    )
+    .expect("the body is accepted");
+}
+
+/// A chat request of one user message and one function tool.
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_chat_request_with_a_tool_through_the_entry_check() {
+    entry_check_allocations::<ChatCompletionRequest>(
+        "chat-tools",
+        37,
+        r#"{"model":"m","messages":[{"role":"user","content":"What is the weather like in Boston today?"}],"tools":[{"type":"function","function":{"name":"get_current_weather","description":"Get the current weather in a given location","parameters":{"type":"object","properties":{"location":{"type":"string","description":"The city and state, e.g. San Francisco, CA"},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["location"]}}}],"tool_choice":"auto"}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_completion_request_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::completion::CompletionRequest>(
+        "completion",
+        4,
+        r#"{"model":"m","prompt":"Say this is a test","max_tokens":7,"temperature":0}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_generate_request_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::generate::GenerateRequest>(
+        "generate",
+        5,
+        r#"{"model":"m","text":"The capital of France is","sampling_params":{"max_new_tokens":16,"temperature":0}}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_responses_request_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::responses::ResponsesRequest>(
+        "responses",
+        4,
+        r#"{"model":"m","input":"Tell me a three sentence bedtime story about a unicorn."}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_messages_request_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::messages::CreateMessageRequest>(
+        "messages",
+        7,
+        r#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":"Hello, world"}]}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_an_embeddings_request_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::embedding::EmbeddingRequest>(
+        "embeddings",
+        5,
+        r#"{"model":"m","input":"The food was delicious and the waiter was friendly.","encoding_format":"float"}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_rerank_request_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::rerank::RerankRequest>(
+        "rerank",
+        7,
+        r#"{"model":"m","query":"What is the capital of France?","documents":["Paris is the capital of France.","Berlin is the capital of Germany."]}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_tokenize_request_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::tokenize::TokenizeRequest>(
+        "tokenize",
+        4,
+        r#"{"model":"m","prompt":"Hello, world"}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_classify_request_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::classify::ClassifyRequest>(
+        "classify",
+        4,
+        r#"{"model":"m","input":"I loved this film."}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_an_interactions_request_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::interactions::InteractionsRequest>(
+        "interactions",
+        4,
+        r#"{"model":"m","input":"Tell me a short joke."}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_decisions_request_through_the_entry_check() {
+    entry_check_allocations::<DecisionsRequest>(
+        "decisions",
+        7,
+        r#"{"model":"m","input":"The food was delicious and the waiter was friendly.","questions":[{"type":"predicate","instructions":"Is this review positive?"}]}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_system_one_request_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::systemone::SystemOneRequest>(
+        "systemone",
+        9,
+        r#"{"model":"m","state":"The connection failed again after the update.","questions":{"urgent":{"type":"noul","instructions":"Is it urgent?"}}}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_realtime_session_request_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::realtime_session::RealtimeSessionCreateRequest>(
+        "realtime-session",
+        4,
+        r#"{"type":"realtime","model":"m"}"#,
+    )
+    .expect("the body is accepted");
+}
+
+/// An empty body of a route that reads a JSON value (the Conversations
+/// routes): what the entry check costs before a field is read.
+#[cfg(feature = "axum")]
+#[test]
+fn reading_an_empty_conversations_body_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::validated::ValueBody>(
+        "conversations-empty",
+        2,
+        "{}",
+    )
+    .expect("the body is accepted");
+}
+
 /// The call id of the `index`th call of [`history`].
 fn call_id(index: usize) -> String {
     format!("call_{index:024}")
@@ -417,4 +696,116 @@ fn reading_the_text_of_message_evidence_allocates_once() {
 
     let (none, calls) = read(json!([{"role": "user", "content": [image, empty]}]));
     assert_eq!((none.as_str(), calls), ("", 0), "no text, no buffer");
+}
+
+/// A part the transcription form does not read (here a file under another
+/// name) is drained one chunk at a time: while the body arrives frame by
+/// frame, a part sixteen times larger holds at most one frame more at the peak.
+#[cfg(feature = "axum")]
+#[test]
+fn draining_an_ignored_part_holds_a_chunk_not_the_part() {
+    use std::{
+        convert::Infallible,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use axum::{
+        body::Body,
+        extract::DefaultBodyLimit,
+        handler::Handler,
+        http::{Request, StatusCode},
+    };
+    use bytes::Bytes;
+    use openai_protocol::multipart::AudioTranscriptionMultipart;
+
+    const BOUNDARY: &str = "pinboundary";
+    const FRAME: usize = 64 << 10;
+
+    /// The form, its ignored part made frame by frame, each frame behind one
+    /// pending poll, as a body read from a connection.
+    struct Arriving {
+        head: Option<Bytes>,
+        left: usize,
+        tail: Option<Bytes>,
+        polled: bool,
+    }
+
+    impl http_body::Body for Arriving {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
+            if !self.polled {
+                self.polled = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.polled = false;
+            let frame = if let Some(head) = self.head.take() {
+                head
+            } else if self.left > 0 {
+                let len = self.left.min(FRAME);
+                self.left -= len;
+                Bytes::from(vec![b'x'; len])
+            } else if let Some(tail) = self.tail.take() {
+                tail
+            } else {
+                return Poll::Ready(None);
+            };
+            Poll::Ready(Some(Ok(http_body::Frame::data(frame))))
+        }
+    }
+
+    let form = |ignored: usize| {
+        let head = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n\
+             --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFFWAVE\r\n\
+             --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"extra\"; filename=\"x.bin\"\r\n\r\n"
+        );
+        let body = Arriving {
+            head: Some(Bytes::from(head)),
+            left: ignored,
+            tail: Some(Bytes::from(format!("\r\n--{BOUNDARY}--\r\n"))),
+            polled: false,
+        };
+        Request::builder()
+            .method("POST")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(Body::new(body))
+            .expect("the request builds")
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime of one thread");
+    let handler = (|form: AudioTranscriptionMultipart| async move {
+        assert_eq!(
+            form.audio.bytes.as_ref(),
+            b"RIFFWAVE",
+            "the audio part is read"
+        );
+        StatusCode::OK
+    })
+    .layer(DefaultBodyLimit::max(32 << 20));
+    let held = |ignored: usize| {
+        let request = form(ignored);
+        let (response, peak) =
+            peak_held_during(|| runtime.block_on(Handler::call(handler.clone(), request, ())));
+        assert_eq!(response.status(), StatusCode::OK);
+        peak
+    };
+    // Warm: what the first call of a thread sets up is not the pin's.
+    held(FRAME);
+    let (one, sixteen) = (held(1 << 20), held(16 << 20));
+    eprintln!("peak bytes held draining an ignored part of 1 MiB and 16 MiB: {one} and {sixteen}");
+    assert!(
+        sixteen <= one + FRAME as isize,
+        "a part sixteen times larger holds no more than one frame more: {sixteen} against {one}"
+    );
 }

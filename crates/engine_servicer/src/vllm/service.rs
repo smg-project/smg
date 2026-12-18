@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use smg_grpc_client::{
     common_proto as common,
+    vllm_engine::RANKED_LOGPROBS_HEADER,
     vllm_proto::{self as vllm, vllm_engine_server::VllmEngine},
 };
 use tonic::{Request, Response, Status};
@@ -29,8 +30,21 @@ impl VllmEngine for VllmEngineService {
         request: Request<vllm::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let trace_headers = trace_context::trace_headers(request.metadata());
-        let stream = generate::generate(&self.state, request.into_inner(), trace_headers).await;
-        rpc::generated(&self.state, stream)
+        let request = request.into_inner();
+        let ranked = request
+            .sampling_params
+            .as_ref()
+            .and_then(|params| params.logprobs)
+            .is_some_and(|count| count != 0);
+        let stream = generate::generate(&self.state, request, trace_headers).await;
+        let mut response = rpc::generated(&self.state, stream)?;
+        if ranked {
+            response.metadata_mut().insert(
+                RANKED_LOGPROBS_HEADER,
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
+        }
+        Ok(response)
     }
 
     async fn embed(

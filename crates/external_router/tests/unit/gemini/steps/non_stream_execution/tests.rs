@@ -9,8 +9,8 @@ use crate::{
     gemini::context::{RequestContext, SharedComponents},
     tenant::{TenantKey, TenantRequestMeta},
     test_support::{
-        answering, http_client, text_of, RefusedAddress, StubWorker, StubWorkers,
-        CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
+        answering, text_of, RefusedAddress, StubWorker, StubWorkers, CREDENTIALED_WORKER_URL,
+        MASKED_WORKER_URL,
     },
     upstream_body::{ERROR_BODY_TOO_LARGE, MAX_ERROR_RESPONSE_SIZE},
 };
@@ -19,7 +19,6 @@ use crate::{
 /// worker at `worker_url`.
 fn context_for(worker_url: &str) -> RequestContext {
     let components = SharedComponents {
-        client: http_client(),
         workers: Arc::new(StubWorkers::default()),
         request_timeout: Duration::from_secs(5),
     };

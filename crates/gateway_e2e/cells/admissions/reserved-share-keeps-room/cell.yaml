@@ -1,0 +1,88 @@
+shows: A top queue that reserves half of a limit of four holds a default-band request at two placed, and places an interactive one past it at once.
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send:
+      as: low
+      count: 2
+      open: true
+      body: { model: mock-model, max_tokens: 40, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 2 }
+  # Two of four is the whole of what the default band may take.
+  - send:
+      as: waits
+      open: true
+      held: true
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  # One word, one output token: placed at once past the held ticket,
+  # answered in one pass.
+  - send:
+      as: high
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # The room `high` left is the top queue's: `waits` stays held until `low` ends.
+  # A grant leaves `held` before its turn is counted, so both are read. `low`
+  # runs 10 s, so 3 s after a `high` that took its full 3 s is still inside it.
+  - wait: { ms: 3000 }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+      within_ms: 500
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 0
+      within_ms: 500
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 15000
+  - until:
+      metric: { name: smg_router_request_body_path_total, labels: { path: streamed }, is: 5 }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: high
+      status: 200
+      took_ms: { max: 3000 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1

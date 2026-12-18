@@ -10,7 +10,8 @@ use std::time::Duration;
 use axum::response::Response;
 use openai_protocol::common::{CachePartition, GenerationRequest};
 use serde_json::{Map, Value};
-use smg_worker::{identity::basic::Worker, labels::CACHE_PARTITION_FIELDS_LABEL};
+use smg_grand_central::engine::Demands;
+use smg_worker::{identity::basic::Worker, labels::cache_partition_support};
 use tracing::warn;
 
 use crate::{
@@ -18,10 +19,7 @@ use crate::{
     routers::{
         common::placement,
         error,
-        grpc::{
-            context::{ExecutionPlan, RequestType},
-            proto_wrapper::ProtoGenerateRequest,
-        },
+        grpc::context::{ExecutionPlan, RequestType},
     },
 };
 
@@ -134,25 +132,26 @@ impl CachePartitionDemand {
         self.cache_salt || self.extra_key
     }
 
-    /// Whether `worker` gives every field the request carries to its engine.
-    /// Its `cache_partition_fields` label must list each field. The gateway's
-    /// wire for its runtime must also carry each field.
+    /// Both the worker's label and its wire must support each field.
     pub(crate) fn met_by(self, worker: &dyn Worker) -> bool {
         if !self.any() {
             return true;
         }
-        let listed = worker
-            .metadata()
-            .spec
-            .labels
-            .get(CACHE_PARTITION_FIELDS_LABEL)
-            .map_or("", String::as_str);
-        let carried =
-            ProtoGenerateRequest::cache_partition_fields(worker.metadata().spec.runtime_type);
-        let lists = |field: &str| {
-            carried.contains(&field) && listed.split(',').any(|name| name.trim() == field)
-        };
-        (!self.cache_salt || lists(CACHE_SALT)) && (!self.extra_key || lists(EXTRA_KEY))
+        let (salt, key) = cache_partition_support(worker);
+        (!self.cache_salt || salt) && (!self.extra_key || key)
+    }
+
+    pub(crate) fn demands(self) -> Demands {
+        let mut demands = Demands::default();
+        demands.cache_salt = self.cache_salt;
+        demands.extra_key = self.extra_key;
+        demands
+    }
+
+    /// Which of the four demands this one is: the place of what the
+    /// gateway's value of a membership generation keeps a demand.
+    pub(crate) fn number(self) -> usize {
+        usize::from(self.cache_salt) + 2 * usize::from(self.extra_key)
     }
 
     fn fields(self) -> &'static str {

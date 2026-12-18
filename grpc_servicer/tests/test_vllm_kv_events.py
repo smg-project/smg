@@ -414,7 +414,10 @@ def test_pushed_loads_match_polled_loads_for_each_global_rank(shape):
         servicer.engine, vllm_engine_pb2.GetLoadsRequest(), trackers=servicer._loads
     )
     for load in response.loads:
-        assert servicer._load_record(load.dp_rank) == engine_load_from(load, queued_token_work=True)
+        expected = engine_load_from(load, queued_token_work=True)
+        if "dp_rank_count" in expected.DESCRIPTOR.fields_by_name:
+            expected.dp_rank_count = response.dp_rank_count
+        assert servicer._load_record(load.dp_rank) == expected
     assert servicer._load_record(4).waiting_uncached_tokens == 100
     assert servicer._load_record(5).waiting_uncached_tokens == 300
     assert servicer._load_record(None) is None

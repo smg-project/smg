@@ -1,0 +1,24 @@
+# Two limits of one admission, both enforced and shared: 4 requests a
+# minute, and 1000 tokens a minute. Each answers its refusal with a
+# header that names it.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  both:
+    rate_limits:
+      - shared: true
+        requests_per_minute: 4
+        mode: enforce
+        refusal:
+          headers: { x-limit: requests }
+      - shared: true
+        tokens_per_minute: 1000
+        mode: enforce
+        refusal:
+          headers: { x-limit: tokens }
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: both

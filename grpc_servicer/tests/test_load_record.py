@@ -240,15 +240,20 @@ def test_every_batch_carries_the_record_for_its_rank_numbered_in_order():
     assert first.load.running_requests == 1 and second.load.running_requests == 1
 
 
-def test_the_telemetry_rides_the_first_record_and_the_heartbeats_only():
+def test_the_telemetry_rides_each_ranks_first_record_heartbeats_and_periodic_refreshes():
     source, clock = Source(), Clock()
     recorder = _recorder(source, clock)
-    first = recorder.stamp(_batch(1))
+    first = recorder.stamp(_batch(1, rank=0))
     assert first.load.cache_hit_rate == 0.5 and first.load.max_total_num_tokens == 400
-    second = recorder.stamp(_batch(2))
+    rank1_first = recorder.stamp(_batch(2, rank=1))
+    assert rank1_first.load.cache_hit_rate == 0.5 and rank1_first.load.max_total_num_tokens == 400
+    second = recorder.stamp(_batch(3, rank=0))
     assert not second.load.HasField("cache_hit_rate")
     assert not second.load.HasField("max_total_num_tokens")
     assert second.load.token_usage == 0.25  # the core stays
+    clock.now += 1.0
+    refreshed = recorder.stamp(_batch(4, rank=0))
+    assert refreshed.load.cache_hit_rate == 0.5 and refreshed.load.max_total_num_tokens == 400
     clock.now += 1.0
     beat = recorder.heartbeat()
     assert beat is not None and beat.load.load_only

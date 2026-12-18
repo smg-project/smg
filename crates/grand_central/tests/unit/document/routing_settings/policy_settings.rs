@@ -6,14 +6,9 @@
 
 use super::*;
 
-/// The settings a configuration leaves out are those of a gateway that
-/// sets none: the `random` preset, with nothing written over it.
 #[test]
-fn the_settings_of_a_gateway_that_sets_none_mean_the_random_preset() {
-    assert_eq!(
-        RoutingSettings::default().policy_document(),
-        Ok(preset("random"))
-    );
+fn the_default_policy_without_thresholds_means_random_with_protection_off() {
+    assert_eq!(defaults().policy_document(), Ok(preset("random")));
 }
 
 #[test]
@@ -28,7 +23,7 @@ fn each_policy_name_at_its_flags_defaults_is_its_preset() {
         assert_eq!(
             config(policy).policy_document(),
             Ok(preset(name)),
-            "{name} at its flags' defaults is the preset, with nothing written over it"
+            "{name} without thresholds"
         );
     }
 }
@@ -89,7 +84,9 @@ fn power_of_two_lands_on_the_form_of_its_metric() {
     ] {
         assert_eq!(
             config(PolicySettings::PowerOfTwo { load_metric }).policy_document(),
-            Ok(PolicySpec::power_of_two(form).expect("a form of the preset")),
+            Ok(without_thresholds(
+                PolicySpec::power_of_two(form).expect("a form of the preset")
+            )),
             "{load_metric:?} is the preset in that metric's form"
         );
     }
@@ -244,7 +241,7 @@ fn the_settings_of_the_other_policies_land_in_their_stages() {
     assert_eq!(
         prefix_hash.policy_document(),
         Ok(edited(preset("prefix_hash"), |document| {
-            document["view"] = json!({ "boundaries": [256, 1024, 4096] });
+            document["view"]["boundaries"] = json!([256, 1024, 4096]);
             document["profiles"]["prefix_hash"]["score"][0] = json!({ "consistent-hash": {
                 "weight": 8.0,
                 "prefix_tokens": 512,

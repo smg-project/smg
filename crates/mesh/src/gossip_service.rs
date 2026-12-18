@@ -56,7 +56,7 @@ use super::{
             gossip_server::{Gossip, GossipServer},
             GossipMessage, NodeState, NodeStatus, NodeUpdate, Ping, PingReq, StreamMessage,
         },
-        member_transition_line, status_of, ClusterState,
+        member_transition_line, status_of, write_member, ClusterState, Probe, Write,
     },
     transport::{
         limits::MAX_MESSAGE_SIZE,
@@ -251,32 +251,31 @@ impl GossipService {
         })
     }
 
+    /// A live node raises its own version past a peer's later one so its
+    /// next leave wins. A peer that missed the leave and probed the stopped
+    /// node can have a suspicion at the same version as the leave.
     fn merge_state(&self, incoming_nodes: Vec<NodeState>) -> bool {
         let mut state = self.state.write();
         let mut updated = false;
         for node in incoming_nodes {
-            match state.get_mut(&node.name) {
-                None => {
-                    log::info!(
-                        "{}",
-                        member_transition_line(&node, "joined this node's table")
-                    );
-                    state.insert(node.name.clone(), node);
-                    updated = true;
-                }
-                Some(entry) if node.version > entry.version => {
-                    if node.status != entry.status {
-                        log::info!(
-                            "{}",
-                            member_transition_line(
-                                &node,
-                                format_args!("a peer's table; was {:?}", status_of(entry))
-                            )
-                        );
-                    }
-                    *entry = node;
-                    updated = true;
-                }
+            let Some((held, entry)) = write_member(&mut state, &self.self_name, Write::Peer(node))
+            else {
+                continue;
+            };
+            updated = true;
+            match held {
+                _ if entry.name == self.self_name => {}
+                None => log::info!(
+                    "{}",
+                    member_transition_line(&entry, "joined this node's table")
+                ),
+                Some(held) if held.status != entry.status => log::info!(
+                    "{}",
+                    member_transition_line(
+                        &entry,
+                        format_args!("a peer's table; was {:?}", status_of(&held))
+                    )
+                ),
                 Some(_) => {}
             }
         }
@@ -321,6 +320,11 @@ impl Gossip for GossipService {
             }
             Some(gossip::gossip_message::Payload::PingReq(PingReq { node: Some(node) })) => {
                 log::debug!("PingReq to node {} addr:{}", node.name, node.address);
+                if !Probe::can_relay(&self.state.read(), &self.self_name, &node) {
+                    return Err(Status::not_found(
+                        "PingReq names no member this node holds at that address",
+                    ));
+                }
                 // The probe sent on the asker's behalf carries no table: the
                 // asker's is not this node's to send, and the target's own
                 // answer is what the asker is waiting for.
@@ -423,6 +427,7 @@ impl Gossip for GossipService {
             let mut counted = None;
             let mut sequence: u64 = 0;
 
+            let mut peer_arc: Arc<str> = Arc::from("");
             while let Some(msg) = next_frame(&mut incoming, &peer_id).await {
                 // Bind peer_id to the first non-empty inbound id. A later
                 // frame whose msg.peer_id (empty or otherwise) doesn't
@@ -432,6 +437,7 @@ impl Gossip for GossipService {
                 if peer_id.is_empty() {
                     if !msg.peer_id.is_empty() {
                         peer_id = msg.peer_id.clone();
+                        peer_arc = Arc::from(peer_id.as_str());
                         counted = Some(peer_connection_opened(&peer_id));
                         *learned_peer_inbound.write() = Some(peer_id.clone());
                     }
@@ -447,7 +453,7 @@ impl Gossip for GossipService {
 
                 let frame = handle_frame(
                     msg,
-                    &peer_id,
+                    &peer_arc,
                     &self_name,
                     mesh_kv.as_deref(),
                     &acked_inbound,
@@ -473,6 +479,7 @@ impl Gossip for GossipService {
                         ..
                     } => record_ack(&peer_id, success),
                     Frame::Nack { .. } => record_nack(&peer_id),
+                    Frame::PeerMismatch => break,
                 }
             }
 

@@ -1,15 +1,6 @@
 #![expect(clippy::unwrap_used, clippy::expect_used)]
-//! Benchmark: WASM Component Instantiation Overhead
-//!
-//! Measures the per-request cost of creating a Store, WasiCtx, ResourceTable,
-//! StoreLimits and calling `Linker::instantiate_async()`  the exact hot path
-//! in `WasmThreadPool::execute_component_in_worker`.
-//!
-//! Three scenarios:
-//!   1. `cold_compile_and_instantiate` — Component::new() + Store + instantiate (first request)
-//!   2. `cached_component_instantiate` — cached Component + fresh Store + instantiate (steady state)
-//!   3. `store_creation_only` — just Store + WasiCtx + ResourceTable + StoreLimits (isolation)
-//!
+//! Model store creation and instantiation in `WasmThreadPool::execute_component_in_worker`.
+//! A cache miss adds compilation from bytes. Even a hit needs a fresh store and instance.
 
 use std::time::Duration;
 
@@ -37,12 +28,7 @@ impl WasiView for BenchWasiState {
     }
 }
 
-// Minimal valid WASM component (WAT)
-
-// A minimal component that exports two no-op functions matching the shape
-// of our middleware interface (takes a record, returns a variant).
-// We use a simple core module wrapped in a component since the real
-// middleware's guest logic is irrelevant — we're measuring instantiation.
+// The core module needs no middleware logic to measure instantiation.
 const MINIMAL_COMPONENT_WAT: &str = r#"
 (component
   (core module $m
@@ -113,10 +99,6 @@ fn make_linker(engine: &Engine) -> Linker<BenchWasiState> {
     linker
 }
 
-// Benchmarks
-
-/// Scenario 1: Cold path — compile component from WAT + create Store + instantiate.
-/// This is what happens on the very first request with a new module.
 fn bench_cold_compile_and_instantiate(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let engine = make_pooling_engine();
@@ -128,14 +110,11 @@ fn bench_cold_compile_and_instantiate(c: &mut Criterion) {
     c.bench_function("wasm_cold_compile_and_instantiate", |b| {
         b.iter(|| {
             rt.block_on(async {
-                // 1. Compile component from bytes (production does this on cache miss)
                 let component =
                     Component::new(&engine, &wasm_bytes).expect("Failed to compile component");
 
-                // 2. Create fresh Store (production does this EVERY request)
                 let mut store = make_store(&engine);
 
-                // 3. Instantiate (production does this EVERY request)
                 let _instance = linker
                     .instantiate_async(&mut store, &component)
                     .await
@@ -145,14 +124,11 @@ fn bench_cold_compile_and_instantiate(c: &mut Criterion) {
     });
 }
 
-/// Scenario 2: Steady-state  component already compiled/cached, just Store + instantiate.
-/// This is what happens on every request after the first (cache hit).
 fn bench_cached_component_instantiate(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let engine = make_pooling_engine();
     let linker = make_linker(&engine);
 
-    // Pre-compile component (this is the cached state)
     let wasm_bytes = wat::parse_str(MINIMAL_COMPONENT_WAT).expect("Failed to parse WAT");
     let component = Component::new(&engine, &wasm_bytes).expect("Failed to compile component");
 
@@ -172,8 +148,6 @@ fn bench_cached_component_instantiate(c: &mut Criterion) {
     });
 }
 
-/// Scenario 3: Isolate Store creation cost (no compilation, no instantiation).
-/// Shows how much of the per-request time is just building WasiCtx + ResourceTable.
 fn bench_store_creation_only(c: &mut Criterion) {
     let engine = make_pooling_engine();
 
@@ -184,19 +158,15 @@ fn bench_store_creation_only(c: &mut Criterion) {
     });
 }
 
-/// Scenario 4: Pooling vs standard engine instantiation comparison.
-/// Shows the benefit of PoolingAllocationStrategy.
 fn bench_standard_vs_pooling(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
 
-    // Standard engine (no pooling)
     let std_engine = make_standard_engine();
     let std_linker = make_linker(&std_engine);
     let wasm_bytes = wat::parse_str(MINIMAL_COMPONENT_WAT).expect("Failed to parse WAT");
     let std_component =
         Component::new(&std_engine, &wasm_bytes).expect("Failed to compile component");
 
-    // Pooling engine
     let pool_engine = make_pooling_engine();
     let pool_linker = make_linker(&pool_engine);
     let pool_component =
@@ -231,8 +201,7 @@ fn bench_standard_vs_pooling(c: &mut Criterion) {
     group.finish();
 }
 
-/// Scenario 5: LRU cache lookup overhead with Vec<u8> keys.
-/// Measures the cost of hashing large byte slices for cache lookups.
+/// LRU timing includes hashing the module bytes for a small hit and a simulated 500 KB miss.
 fn bench_lru_cache_lookup_overhead(c: &mut Criterion) {
     use std::num::NonZeroUsize;
 
@@ -246,10 +215,8 @@ fn bench_lru_cache_lookup_overhead(c: &mut Criterion) {
     let mut cache: LruCache<Vec<u8>, Component> = LruCache::new(cache_capacity);
     cache.push(wasm_bytes.clone(), component);
 
-    // Simulate different key sizes to show scaling
     let mut group = c.benchmark_group("wasm_lru_cache_lookup");
 
-    // Small key (our minimal WAT)
     let small_key = wasm_bytes.clone();
     group.bench_function("small_key_lookup", |b| {
         b.iter(|| {
@@ -257,7 +224,6 @@ fn bench_lru_cache_lookup_overhead(c: &mut Criterion) {
         });
     });
 
-    // Simulate a realistic 500KB WASM module key
     let large_key: Vec<u8> = vec![0u8; 500_000];
     group.bench_function("500kb_key_lookup_miss", |b| {
         b.iter(|| {

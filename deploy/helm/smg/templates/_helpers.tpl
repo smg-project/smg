@@ -141,9 +141,11 @@ the ConfigMap's key under /etc/smg/discovery, where the router pod mounts it.
 Admission config validation -- the values the gateway would refuse at
 start-up or ignore with a warning: the tenant rate limit enabled without its
 YAML (the gateway requires --tenant-rate-limit-config with the flag), and a
-rate-limit or scheduler ConfigMap without its feature enabled (the gateway
-ignores --tenant-rate-limit-config and --priority-scheduler-config without
-their enabled flags). Renders nothing.
+scheduler ConfigMap without the scheduler enabled (--priority-scheduler-config
+is ignored without --priority-scheduler-enabled). A rate-limit ConfigMap
+without its flag is not refused: the chart rendered it before this check, the
+gateway reads the limit as off and leaves the file unread, and a refusal would
+fail the upgrade of a release that names it. Renders nothing.
 */}}
 {{- define "smg.validateAdmission" -}}
 {{- if and (.Values.router.tenantRateLimit).enabled (not ((.Values.router.tenantRateLimit).configMap).name) -}}
@@ -151,9 +153,6 @@ their enabled flags). Renders nothing.
 {{- end -}}
 {{- if and ((.Values.router.priorityScheduler).configMap).name (not .Values.router.priorityScheduler.enabled) -}}
 {{- fail "router.priorityScheduler.configMap.name without router.priorityScheduler.enabled: the gateway ignores --priority-scheduler-config without --priority-scheduler-enabled" -}}
-{{- end -}}
-{{- if and ((.Values.router.tenantRateLimit).configMap).name (not .Values.router.tenantRateLimit.enabled) -}}
-{{- fail "router.tenantRateLimit.configMap.name without router.tenantRateLimit.enabled: the gateway ignores --tenant-rate-limit-config without --tenant-rate-limit-enabled" -}}
 {{- end -}}
 {{- end -}}
 
@@ -276,12 +275,9 @@ Called from the router Deployment template.
 - "--port"
 - {{ .Values.router.port | quote }}
 {{- /* The admin listener's values the gateway would refuse at start are
-     refused here: a host without the port, and a port another rendered
-     listener holds (the data and metrics ports; the mesh port when the
-     mesh is on). */}}
-{{- if and .Values.router.adminHost (not .Values.router.adminPort) -}}
-{{- fail "router.adminHost without router.adminPort: the gateway refuses --admin-host without --admin-port" -}}
-{{- end -}}
+     refused here: a port another rendered listener holds (the data and
+     metrics ports; the mesh port when the mesh is on). A host without the
+     port renders nothing: --admin-host goes out only with --admin-port. */}}
 {{- if .Values.router.adminPort }}
 {{- $admin := int .Values.router.adminPort -}}
 {{- $taken := "" -}}
@@ -323,21 +319,37 @@ Called from the router Deployment template.
 - "--grand-central-ca-cert-path"
 - "/etc/smg/grand-central-ca/ca.crt"
 {{- end }}
+{{- with .Values.router.engineCount }}
+- "--engine-count"
+- {{ . | quote }}
+{{- end }}
 {{- with .Values.router.disaggregation }}
 {{- $mode := .mode | default "" }}
 {{- /* The role flags of disaggregated serving, typed: a role given without
      its mode would be ignored by the gateway with a warning, so the chart
      refuses it at render; the encode role exists only under epd. */}}
-{{- if and (not $mode) (or .prefillPolicy .decodePolicy .encodePolicy .prefill .decode .encode) -}}
+{{- if and (not $mode) (or .prefillPolicy .decodePolicy .encodePolicy .prefillEngineCount .decodeEngineCount .encodeEngineCount .prefill .decode .encode (ne .prefillDpAware nil) (ne .decodeDpAware nil) (ne .encodeDpAware nil)) -}}
 {{- fail "router.disaggregation names a role (a policy or workers) without router.disaggregation.mode: set mode to pd or epd" -}}
 {{- end }}
-{{- if and (ne $mode "epd") (or .encodePolicy .encode) -}}
+{{- if and (ne $mode "epd") (or .encodePolicy .encodeEngineCount .encode (ne .encodeDpAware nil)) -}}
 {{- fail (printf "router.disaggregation.encodePolicy and router.disaggregation.encode need router.disaggregation.mode=epd (mode is %q)" $mode) -}}
 {{- end }}
 {{- if eq $mode "pd" }}
 - "--pd-disaggregation"
 {{- else if eq $mode "epd" }}
 - "--epd-disaggregation"
+{{- end }}
+{{- with .prefillEngineCount }}
+- "--prefill-engine-count"
+- {{ . | quote }}
+{{- end }}
+{{- with .decodeEngineCount }}
+- "--decode-engine-count"
+- {{ . | quote }}
+{{- end }}
+{{- with .encodeEngineCount }}
+- "--encode-engine-count"
+- {{ . | quote }}
 {{- end }}
 {{- if .prefillPolicy }}
 - "--prefill-policy"
@@ -350,6 +362,18 @@ Called from the router Deployment template.
 {{- if .encodePolicy }}
 - "--encode-policy"
 - {{ .encodePolicy | quote }}
+{{- end }}
+{{- if ne .prefillDpAware nil }}
+- "--prefill-dp-aware"
+- {{ .prefillDpAware | quote }}
+{{- end }}
+{{- if ne .decodeDpAware nil }}
+- "--decode-dp-aware"
+- {{ .decodeDpAware | quote }}
+{{- end }}
+{{- if ne .encodeDpAware nil }}
+- "--encode-dp-aware"
+- {{ .encodeDpAware | quote }}
 {{- end }}
 {{- range .prefill }}
 - "--prefill"
@@ -399,13 +423,16 @@ Called from the router Deployment template.
 {{/* Use K8s service discovery to find other router pods by label.
      Each router pod is annotated with the mesh port so peers can connect.
      This avoids the SocketAddr limitation that prevents DNS hostnames
-     in --mesh-peer-urls. */}}
+     in --mesh-peer-urls. The router selector names the release, as the
+     worker selector does, so another release's routers in the namespace
+     are not taken for peers. */}}
 - "--service-discovery"
 - "--selector"
 - "app.kubernetes.io/instance={{ .Release.Name }}"
 - "app.kubernetes.io/component=worker"
 - "--router-selector"
 - "app.kubernetes.io/component=router"
+- "app.kubernetes.io/instance={{ .Release.Name }}"
 - "--service-discovery-namespace"
 - {{ .Release.Namespace | quote }}
 {{- if .Values.workers }}
@@ -719,10 +746,6 @@ Called from the router Deployment template.
 {{- if .Values.router.toolCallParser }}
 - "--tool-call-parser"
 - {{ .Values.router.toolCallParser | quote }}
-{{- end }}
-{{- if .Values.router.parser }}
-- "--parser"
-- {{ .Values.router.parser | quote }}
 {{- end }}
 {{- if include "smg.authSecretName" . }}
 - "--api-key-file"
@@ -1295,38 +1318,33 @@ place: the claim's mount.
 {{- end }}
 
 {{/*
-Grand Central replication as told -- "true" when the controller's
-arguments name the replication listener among those that take identities as
-told; empty when they do not. A replica that does not lead follows its
-leader only where they do. The arguments are read whole, as the controller
-reads them: grandCentral.identityAsTold and an --identity-as-told flag
-of grandCentral.extraArgs name alike. The flag's value is the next
-argument or stands behind an equals sign, one name or several between
-commas.
+Read the pod's arguments so identityAsTold and extraArgs count alike.
 */}}
-{{- define "smg.grandCentralReplicationAsTold" -}}
+{{- define "smg.grandCentralReplicationWarning" -}}
 {{- $told := list -}}
 {{- $value := false -}}
+{{- $tls := false -}}
+{{- $clientCA := false -}}
 {{- range $argument := include "smg.grandCentralArgs" . | fromYamlArray -}}
 {{- if $value -}}
 {{- $told = concat $told (splitList "," $argument) -}}
 {{- else if hasPrefix "--identity-as-told=" $argument -}}
 {{- $told = concat $told (splitList "," (trimPrefix "--identity-as-told=" $argument)) -}}
+{{- else if or (eq $argument "--tls-cert") (hasPrefix "--tls-cert=" $argument) -}}
+{{- $tls = true -}}
+{{- else if or (eq $argument "--replication-client-ca") (hasPrefix "--replication-client-ca=" $argument) -}}
+{{- $clientCA = true -}}
 {{- end -}}
 {{- $value = eq $argument "--identity-as-told" -}}
 {{- end -}}
-{{- if has "replication" $told -}}true{{- end -}}
-{{- end }}
-
-{{/*
-Grand Central TLS -- "true" when the controller's arguments hand its
-gRPC listeners a server certificate (--tls-cert, its value the next
-argument or behind an equals sign); empty when they do not. A standby's
-dial has no credential yet, so a replica whose replication listener serves
-TLS follows no leader.
-*/}}
-{{- define "smg.grandCentralServesTls" -}}
-{{- range $argument := include "smg.grandCentralArgs" . | fromYamlArray -}}
-{{- if or (eq $argument "--tls-cert") (hasPrefix "--tls-cert=" $argument) -}}true{{- end -}}
+{{- $stated := has "replication" $told -}}
+{{- $remove := "remove replication from grandCentral.identityAsTold and --identity-as-told in grandCentral.extraArgs" -}}
+{{- if and $clientCA $stated -}}
+{{- fail (printf "To use --replication-client-ca, %s" $remove) -}}
+{{- else if and $tls (not $clientCA) -}}
+TLS replication needs --replication-client-ca
+{{- if $stated }}. To add it, {{ $remove }}{{ end -}}
+{{- else if and (not $tls) (not $stated) -}}
+grandCentral.identityAsTold does not name replication
 {{- end -}}
 {{- end }}

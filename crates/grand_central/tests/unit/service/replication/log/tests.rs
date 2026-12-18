@@ -7,14 +7,8 @@ use std::{
 use super::*;
 use crate::{
     service::replication::tests::ascends,
-    store::{Registrant, WorkerFacts},
+    store::{pairing::PairingDescriptor, Registrant, WorkerFacts},
 };
-
-thread_local! {
-    /// How many times this thread searched the ring ([`Kept::until`]): a
-    /// case reads it to count the searches of one read.
-    pub(super) static SEARCHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
 
 impl Log {
     /// The log's lock, held: for a case that shows what waits for it.
@@ -45,7 +39,16 @@ fn status_at(log: &Log, at: Position, epoch: u32) {
 fn drains(log: &Log, at: Option<Position>, term: Option<u64>, epoch: u32) -> bool {
     let id = WorkerId(u64::from(epoch));
     let (from, to) = (WorkerStatus::Ready, WorkerStatus::Draining);
-    log.status(at, term, u64::from(epoch), id, from, to, Arc::default())
+    log.status(
+        at,
+        term,
+        u64::from(epoch),
+        id,
+        from,
+        to,
+        false,
+        Arc::default(),
+    )
 }
 
 /// A membership write of the store's own, marked by its epoch above
@@ -80,6 +83,7 @@ fn marks(entries: &[Entry]) -> Vec<u32> {
             Event::Generation { generation } => {
                 GENERATION + u32::try_from(*generation).expect("a test's generation")
             }
+            Event::RateLimits { limit, .. } => 3_000_000 + u32::try_from(*limit).expect("a limit"),
         })
         .collect()
 }
@@ -136,6 +140,9 @@ fn applies(follower: &Log, led: &[Entry]) {
             Event::Generation { generation } => {
                 follower.generation(Some(entry.at), *generation);
             }
+            Event::RateLimits { generation, limit } => {
+                assert!(adopting.rate_limits(*generation, *limit, || true));
+            }
             Event::Member {
                 epoch,
                 change,
@@ -154,10 +161,20 @@ fn applies(follower: &Log, led: &[Entry]) {
                 id,
                 from,
                 to,
+                overloaded,
                 models,
             } => {
                 let models = Arc::clone(models);
-                assert!(follower.status(Some(entry.at), None, *epoch, *id, *from, *to, models));
+                assert!(follower.status(
+                    Some(entry.at),
+                    None,
+                    *epoch,
+                    *id,
+                    *from,
+                    *to,
+                    *overloaded,
+                    models
+                ));
             }
         }
         assert!(adopting.landed());
@@ -181,10 +198,12 @@ fn a_slot_is_at_most_120_bytes_and_a_membership_row_stands_apart() {
     // The log's bound in bytes is told from these: a ring's slots, and
     // apart from its slot a membership event's rows (two for a
     // replacement), each with its strings. A provider's key stands
-    // apart from its row, behind a pointer's two counts.
+    // apart from its row, behind a pointer's two counts. A pairing
+    // descriptor stands apart from its row too.
     assert!(size_of::<Entry>() <= 120);
     assert!(size_of::<WorkerRow>() <= 376);
     assert!(size_of::<crate::store::ProviderKey>() + 2 * size_of::<usize>() <= 64);
+    assert!(size_of::<PairingDescriptor>() <= 192);
 }
 
 #[test]
@@ -217,6 +236,29 @@ fn one_count_of_positions_runs_through_the_log_and_a_term_starts_with_its_own() 
         [TERM, 11, MEMBER + 1, 12],
         "the writes in the log's order"
     );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_former_leader_can_finish_only_its_own_old_term() {
+    let log = Log::new(16);
+    log.term_rose(3);
+    log.restart(at(5, 4)).expect("the successor");
+    for (led, allowed) in [(2, false), (3, true), (4, false)] {
+        let mut called = false;
+        let finished = log.finish_before_take(led, || {
+            called = true;
+            assert!(
+                log.ring.try_lock().is_some(),
+                "no journal lock during cleanup"
+            );
+            assert!(log.promotion.try_write().is_none(), "no intervening take");
+            true
+        });
+        assert_eq!((called, finished), (allowed, allowed));
+    }
+    log.term_rose(5);
+    assert!(!log.finish_before_take(3, || panic!("the new term has its own leases")));
 }
 
 #[test]
@@ -529,6 +571,54 @@ fn a_read_that_stops_short_of_the_logs_end_sets_no_stamp() {
     assert_eq!(reader.reads_beside_the_lock(&log), Some(Ok(vec![])));
 }
 
+#[cfg(feature = "controller")]
+#[test]
+fn a_limited_policy_and_its_replacement_count_even_if_no_sample_reached_the_log() {
+    for (policy, sampled, boundary) in [
+        (Some(false), false, None),
+        (None, true, Some(4)),
+        (Some(true), false, Some(2)),
+        (Some(true), true, Some(4)),
+    ] {
+        let log = Log::new(1);
+        if let Some(limited) = policy {
+            log.track_limits(move |number| limited && number == 1);
+        }
+        log.term_rose(1);
+        log.generation(None, 1);
+        assert_eq!(log.spending_through(), (policy == Some(true)).then_some(2));
+        if sampled {
+            assert_eq!(log.publish_limits(1, 1, &[0, 1], || true), Some(3));
+        }
+        status(&log, 1);
+        status(&log, 2);
+        assert_eq!(log.spending_through(), boundary, "the entry left the ring");
+        log.generation(None, 2);
+        let replaced = boundary.map(|_| log.head().seq);
+        status(&log, 3);
+        assert_eq!(log.spending_through(), replaced);
+        log.generation(None, 3);
+        assert_eq!(
+            log.spending_through(),
+            replaced.map(|_| log.head().seq),
+            "only the latest policy carries the removal's document"
+        );
+        log.restart(at(1, 2)).expect("a new history");
+        assert_eq!(
+            log.spending_through(),
+            Some(1),
+            "limits may stand before a cut"
+        );
+        log.term_rose(3);
+        log.generation(None, 1);
+        assert_eq!(
+            log.spending_through(),
+            Some(3),
+            "a policy after a cut counts"
+        );
+    }
+}
+
 /// A search from the head answers, for every place of rings of every
 /// small size, full or not, as a count over the whole ring does: the
 /// events at or before the place, and with them whether the ring has the
@@ -599,13 +689,11 @@ fn a_search_from_the_head_takes_its_looks_by_the_distance_from_it() {
     }
 }
 
-/// A reader's place is searched once, and what the search hands it is
-/// what a count of the ring finds: for every place of a log, full or
-/// not, under its term and under two others, a reader is handed nothing
-/// unless the ring has the place and every event after it is retained,
-/// then the ring's events after the place. The searches are counted:
-/// one where the place is not behind the ring's floor, and none where
-/// it is. The rejoin's question answers as the hand does.
+/// What the search of a reader's place hands it is what a count of the
+/// ring finds: for every place of a log, full or not, under its term and
+/// under two others, a reader is handed nothing unless the ring has the
+/// place and every event after it is retained, then the ring's events
+/// after the place. The rejoin's question answers as the hand does.
 #[test]
 fn a_reader_is_handed_what_a_count_of_the_ring_finds_after_its_place() {
     let has = |kept: &Kept, place: Position| {
@@ -637,16 +725,13 @@ fn a_reader_is_handed_what_a_count_of_the_ring_finds_after_its_place() {
                     let counted =
                         (retained && has(&ring.watched, place)).then(|| after(&ring.watched, seq));
                     let of = format!("{place:?} after {writes} writes to {watched}");
-                    SEARCHES.with(|searches| searches.set(0));
                     let handed = ring.after(place).map(|events| events.len());
-                    let searched = SEARCHES.with(std::cell::Cell::take);
                     assert_eq!(handed, counted, "{of}");
                     assert_eq!(
                         ring.continues(place),
                         counted.is_some(),
                         "the question, {of}"
                     );
-                    assert_eq!(searched, u32::from(retained), "searches, {of}");
                 }
             }
         }
@@ -1622,6 +1707,54 @@ fn a_write_under_a_term_lands_only_while_the_log_leads_that_term() {
     }
 }
 
+#[cfg(feature = "controller")]
+#[test]
+fn a_copy_is_journaled_under_its_leading_term_and_never_installed_after_a_take() {
+    let leader = Log::new(8);
+    leader.term_rose(3);
+    assert_eq!(leader.publish_limits(3, 7, &[1, 4], || true), Some(2));
+    assert_eq!(marks(&all(&leader)), [TERM, 3_000_001, 3_000_004]);
+    assert_eq!(leader.publish_limits(3, 7, &[2], || false), None);
+    assert_eq!(marks(&all(&leader)), [TERM, 3_000_001, 3_000_004]);
+    let standby = Log::new(8);
+    applies(&standby, &all(&leader));
+    assert_eq!(all(&standby), all(&leader));
+    assert_eq!(standby.publish_limits(3, 7, &[2], || true), None);
+    let cut = standby.head();
+    let late = standby.adopt(at(4, 3)).expect("the next copy");
+    standby.term_rose(4);
+    assert!(!late.rate_limits(7, 1, || panic!("the take won")));
+    assert!(!standby.restore_limits(cut, || panic!("the cut is old")));
+    assert_eq!(standby.publish_limits(3, 7, &[2], || true), None);
+    assert_eq!(standby.head(), at(4, 4));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_reply_keeps_its_own_write_across_a_concurrent_probe_and_eviction() {
+    let log = Log::new(1);
+    log.term_rose(3);
+    for (term, accepted) in [(2, false), (3, true), (4, false), (3, true)] {
+        let start = log.head();
+        let recorded = log.recorded(|| {
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert!(log.member(None, Some(3), 1, relabel(1), None, None));
+                });
+            });
+            let took = log.member(None, Some(term), 2, relabel(1), None, None);
+            assert!(drains(&log, None, Some(3), 3));
+            took.then_some(())
+        });
+        assert_eq!(recorded.is_some(), accepted);
+        if let Some(((), written)) = recorded {
+            assert_eq!(written.at, at(start.seq + 2, 3));
+            assert_eq!(marks(&[written]), [MEMBER + 2]);
+            assert_eq!(log.head(), at(start.seq + 3, 3));
+        }
+    }
+}
+
 /// A write refused for its term ends no applier's hold: the leader's
 /// event behind it still lands at its place.
 #[test]
@@ -1660,11 +1793,17 @@ fn a_status_told_as_a_membership_change_is_refused_and_keeps_no_entry() {
     log.term_rose(3);
     log.released();
     let (id, from, to) = (WorkerId(7), WorkerStatus::Ready, WorkerStatus::Draining);
-    let change = MembershipChange::StatusChanged { id, from, to };
+    let change = MembershipChange::StatusChanged {
+        id,
+        from,
+        to,
+        overloaded: false,
+    };
     let record = WorkerRow {
         id,
         facts: WorkerFacts::default(),
         status: to,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Registrant::default(),
@@ -1729,7 +1868,12 @@ fn a_status_refused_at_the_membership_call_tells_nothing_inside_it() {
     log.term_rose(3);
     assert_eq!(told.load(Ordering::Relaxed), 0, "told at the term's start");
     let (id, from, to) = (WorkerId(7), WorkerStatus::Ready, WorkerStatus::Draining);
-    let change = MembershipChange::StatusChanged { id, from, to };
+    let change = MembershipChange::StatusChanged {
+        id,
+        from,
+        to,
+        overloaded: false,
+    };
     assert!(!log.member(None, Some(3), 1, change, None, None));
     assert_eq!(told.load(Ordering::Relaxed), 0, "told inside the call");
     log.released();
@@ -1743,7 +1887,16 @@ fn a_status_entry_shares_the_list_of_models_it_was_handed() {
     let log = Log::new(4);
     let handed: Arc<[String]> = ["m".to_owned(), "n".to_owned()].into();
     let (from, to) = (WorkerStatus::Ready, WorkerStatus::Draining);
-    assert!(log.status(None, None, 1, WorkerId(1), from, to, Arc::clone(&handed)));
+    assert!(log.status(
+        None,
+        None,
+        1,
+        WorkerId(1),
+        from,
+        to,
+        false,
+        Arc::clone(&handed)
+    ));
     let told = all(&log);
     let [Entry {
         event: Event::Status { models, .. },

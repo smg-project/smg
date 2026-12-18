@@ -38,6 +38,17 @@ mod tests {
         );
     }
 
+    /// A float is spelled as Python's `repr` writes it: positionally from
+    /// 1e-4 up to 1e16, else an exponent with a sign and two digits at least.
+    #[test]
+    fn floats_take_the_spelling_of_python() {
+        let v = json!({"a": 1e16, "b": 1e-5, "c": 1.5e-7, "d": 0.0001, "e": 1e15, "f": -2.5e-300});
+        assert_eq!(
+            to_string(&v),
+            r#"{"a": 1e+16, "b": 1e-05, "c": 1.5e-07, "d": 0.0001, "e": 1000000000000000.0, "f": -2.5e-300}"#
+        );
+    }
+
     #[test]
     fn empty_containers() {
         assert_eq!(to_string(&json!({})), "{}");

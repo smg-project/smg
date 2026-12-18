@@ -50,11 +50,17 @@ impl ModelProcessorSpec for KimiK25VisionSpec {
         Self::pad_token_id(metadata)
     }
 
+    /// The family has no per-request image count of its own, as Kimi K3
+    /// (`super::kimi_k3`): its reference serving stack sets none, the context
+    /// length bounds it. Images stay declared without a bound of the spec's,
+    /// so a request is held to the deployment's limit where set
+    /// (`--mm-per-request-image-limit` / `SMG_IMAGE_MAX_COUNT`), never above
+    /// the limit the engine advertises, and to no count with neither.
     fn modality_limits(
         &self,
         _metadata: &ModelMetadata,
     ) -> RegistryResult<HashMap<Modality, usize>> {
-        Ok(HashMap::from([(Modality::Image, 10)]))
+        Ok(HashMap::from([(Modality::Image, usize::MAX)]))
     }
 
     fn vision_processor(
@@ -236,5 +242,49 @@ mod tests {
         let registry = ModelRegistry::new();
         let spec = registry.lookup(&metadata);
         assert!(spec.is_none(), "Should not match Kimi-K1");
+    }
+
+    /// The family bounds its images by context, not by count: an eleventh
+    /// image passes the media check of the spec (the ten it declared refused
+    /// it as "the model spec"), while a deployment's own cap still binds.
+    #[test]
+    fn kimi_k25_declares_images_without_a_count_of_its_own() {
+        use std::collections::HashMap;
+
+        use crate::{
+            registry::{ModelProcessorSpec, ModelRegistryError},
+            types::Modality,
+        };
+
+        let tokenizer = TestTokenizer::new(&[("<|media_pad|>", 163605)]);
+        let config = json!({
+            "model_type": "kimi_k25",
+            "media_placeholder_token_id": 163605
+        });
+        let metadata = ModelMetadata {
+            model_id: "moonshotai/Kimi-K2.5",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let spec = super::KimiK25VisionSpec;
+
+        assert_eq!(
+            spec.modality_limits(&metadata).unwrap(),
+            HashMap::from([(Modality::Image, usize::MAX)])
+        );
+        for count in [11, 1_000] {
+            spec.validate_media_request(&metadata, &[(Modality::Image, count)])
+                .unwrap_or_else(|error| panic!("{count} images: {error}"));
+        }
+        let capped = HashMap::from([(Modality::Image, 10)]);
+        assert_eq!(
+            spec.validate_media_request_with_limits(&metadata, &[(Modality::Image, 11)], &capped),
+            Err(ModelRegistryError::ModalityLimitExceeded {
+                spec: "kimi_k25",
+                modality: Modality::Image,
+                limit: 10,
+                requested: 11,
+            })
+        );
     }
 }

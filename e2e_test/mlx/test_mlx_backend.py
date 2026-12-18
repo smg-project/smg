@@ -47,7 +47,7 @@ WEATHER_TOOL = {
 @pytest.mark.engine("mlx")
 @pytest.mark.gpu(0)  # MLX uses unified memory, no discrete GPU
 @pytest.mark.model("mlx-community/Qwen3-0.6B-4bit")
-@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen", "--reasoning-parser", "qwen3"])
+@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen3"])
 @pytest.mark.parametrize("setup_backend", ["grpc"], indirect=True)
 class TestMlxBackend:
     """E2E tests for the MLX gRPC backend.

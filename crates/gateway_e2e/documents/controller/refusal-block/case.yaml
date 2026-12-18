@@ -1,0 +1,7 @@
+kind: refused
+command: smg-grand-central --spec-file
+spec: spec.yaml
+exit: 1
+contains:
+  - "admissions.batch.rate_limits[0].refusal"
+  - "under a host that does not answer by it"

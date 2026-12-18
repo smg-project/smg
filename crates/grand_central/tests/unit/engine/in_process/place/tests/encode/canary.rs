@@ -1,37 +1,49 @@
-//! The cases of an encode request placed under its `epd` binding's canary.
-//! The canary is its pair's: it decides the request's pair at both of its
-//! decisions or at neither, and the placement names the pair's two sides by
-//! the profiles that ran them ([`Placement::profile`],
-//! [`Placement::decode_profile`]). Each item's encoder is placed by the
-//! binding's own encode profile, whichever profile decides the pair.
-//!
-//! The classic router holds no canary, so every answer here is the
-//! engine's own.
+//! The classic router has no canary. Here the first decision fixes whether the pair follows
+//! the canary, even if the tenant changes on the later decode call. For a request it takes,
+//! the canary chooses profiles only for sides it names, possibly just encode. The binding's
+//! own profiles cover omitted sides and all sides of requests the canary leaves.
+//! Placement labels identify the profiles that ran prefill and decode.
 
 use super::{
     super::pair::canary::{canaried_under, taking, CARRIED, NEXT, OWN},
     *,
 };
-use crate::engine::{framework::DecisionScope, view::PoolFacts};
+use crate::engine::{
+    framework::DecisionScope,
+    view::{fingerprint, PoolFacts},
+};
 
-/// An engine under the encode document of [`fewest`], whose caller asks a
-/// pair's decode again behind its prefill, with a canary on its binding
-/// ([`canaried_under`]). The binding's encode profile takes the second
-/// encoder of its list.
+const NEXT_ENCODE: &str = "next-encode";
+
 fn canaried(named: [bool; 2], by: &str) -> &'static InProcess {
+    canaried_on(named, false, by)
+}
+
+/// The binding picks encoder 1. Its optional canary encode profile picks encoder 0.
+fn canaried_on(named: [bool; 2], encode: bool, by: &str) -> &'static InProcess {
     let mut catalog = StageRegistry::builtin();
     let added = catalog.picker("takes-encode", taking("takes-encode", 1));
     added.expect("a free name");
     let mut document = fewest(DecodePick::AfterPrefill);
-    let encode = document.profiles.get_mut("encode");
-    let encode = encode.expect("the encode profile");
-    encode.filter.clear();
-    encode.pick = "takes-encode".into();
+    let own = document.profiles.get_mut("encode");
+    let own = own.expect("the encode profile");
+    own.filter.clear();
+    own.pick = "takes-encode".into();
+    if encode {
+        let added = catalog.picker(NEXT_ENCODE, taking(NEXT_ENCODE, 0));
+        added.expect("a free name");
+        let mut twin = own.clone();
+        twin.pick = NEXT_ENCODE.into();
+        document.profiles.insert(NEXT_ENCODE.to_owned(), twin);
+        // `canaried_under` keeps the encode side and replaces the placeholder percentage with `by`.
+        let side = serde_json::json!({ "profile": { "encode": NEXT_ENCODE }, "percent": 1 });
+        document.bindings[0].canary = serde_json::from_value(side).ok();
+        assert!(document.bindings[0].canary.is_some(), "the canary reads");
+    }
     canaried_under(document, catalog, named, by)
 }
 
-/// What a placement shows: the labels of its pair's two sides, and the
-/// places in `three` of its prefill, its decode and each item's encoder.
+/// Pair labels and the positions of prefill, decode and each item's encoder.
 type Shown = ([Option<&'static str>; 2], (usize, usize, Vec<usize>));
 
 fn shown(three: &Three, placement: &Placement<'_>) -> Shown {
@@ -39,15 +51,6 @@ fn shown(three: &Three, placement: &Placement<'_>) -> Shown {
     (labels, three.places(placement))
 }
 
-/// An encode request's pair is its binding's canary's at both of its
-/// decisions, or the binding's own at both. The placement names each side
-/// by the label of the profile that ran it: for a request the canary takes,
-/// the canary's profile of a side the canary names and the binding's own
-/// of a side it leaves out. A request the canary leaves bears the binding's
-/// own two. A decode decided again follows its first decision, so the
-/// labels the first call wrote name the profile that ran it too. The item's
-/// encoder is the one the binding's own encode profile takes, under either
-/// pair.
 #[test]
 fn an_encode_requests_pair_is_its_canarys_at_both_decisions_or_at_neither() {
     let (carried, bare): (&dyn HeaderRead, &dyn HeaderRead) = (&CARRIED, &());
@@ -82,12 +85,43 @@ fn an_encode_requests_pair_is_its_canarys_at_both_decisions_or_at_neither() {
     }
 }
 
-/// A canary by a share takes an encode request with no key by its first
-/// decision's seed, which the placement's guard holds, as it takes a pair:
-/// the decode decided again follows that decision through the placing call.
-/// So each placement's pair is the canary's at both calls, labels and
-/// workers, or the binding's own at both. About half of the requests fall
-/// to a share of fifty.
+#[test]
+fn an_encode_requests_item_is_its_canarys_where_the_canary_names_that_side() {
+    let (carried, bare): (&dyn HeaderRead, &dyn HeaderRead) = (&CARRIED, &());
+    let cases = [
+        ([true, true], NEXT, (1, 1)),
+        ([false, true], [OWN[0], NEXT[1]], (0, 1)),
+        ([true, false], [NEXT[0], OWN[1]], (1, 0)),
+        ([false, false], OWN, (0, 0)),
+    ];
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    for (named, taken, places) in cases {
+        let engine = canaried_on(named, true, r#""header": { "name": "x-canary" }"#);
+        let three = Three::of([2, 2, 2], |_, _| false);
+        let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
+        let asked = [(carried, taken, places, 0), (bare, OWN, (0, 0), 1)];
+        for (headers, labels, at, encoder) in asked {
+            let request = PlaceRequest {
+                decode_again: true,
+                headers,
+                ..asking(three.lists(said), items)
+            };
+            let mut placement = engine.place(&request).expect("a placement");
+            let stands = (labels.map(Some), (at.0, at.1, vec![encoder]));
+            assert_eq!(shown(&three, &placement), stands, "{named:?}");
+            placement.sent(Side::Prefill);
+            assert_eq!(placement.decode_again(&request), Ok(()));
+            assert_eq!(shown(&three, &placement), stands, "{named:?}, again");
+        }
+        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    }
+}
+
+/// For an unkeyed request the placement guard keeps the first decision's seed for the split.
 #[test]
 fn an_encode_requests_later_decode_follows_its_first_decision_under_a_share() {
     let engine = canaried([true; 2], r#""percent": 50"#);
@@ -120,17 +154,51 @@ fn an_encode_requests_later_decode_follows_its_first_decision_under_a_share() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A request that asks images of its decode books its decode with its
-/// prefill, whatever its caller states: it has one decision. The canary
-/// that takes it decides both sides there, and the placement names both by
-/// the canary's profiles. Its decode never stood chosen, so no decode is
-/// decided again. A request the canary leaves is booked the same way under
-/// the binding's own two profiles.
+#[test]
+fn a_canary_by_tenants_takes_the_encode_requests_of_its_tenants() {
+    let engine = canaried([true; 2], r#""tenants": ["gold"]"#);
+    let three = Three::of([2, 2, 2], |_, _| false);
+    let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
+    let keys = [Identity::plain("item-a")];
+    let pictured = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let listed = fingerprint(b"gold");
+    let cases = [
+        (listed, NEXT, 1),
+        (fingerprint(b"silver"), OWN, 0),
+        (0, OWN, 0),
+    ];
+    for (items, encoders) in [(pictured, vec![1]), (EncodeItems::default(), vec![])] {
+        for (tenant_hash, labels, side) in cases {
+            let request = PlaceRequest {
+                decode_again: true,
+                tenant_hash,
+                ..asking(three.lists(said), items)
+            };
+            let later = PlaceRequest {
+                decode_again: true,
+                tenant_hash: if tenant_hash == listed { 0 } else { listed },
+                ..asking(three.lists(said), items)
+            };
+            let row = format!("{tenant_hash:#x}, {} item(s)", encoders.len());
+            let mut placement = engine.place(&request).expect("a placement");
+            let stands = (labels.map(Some), (side, side, encoders.clone()));
+            assert_eq!(shown(&three, &placement), stands, "{row}");
+            placement.sent(Side::Prefill);
+            assert_eq!(placement.decode_again(&later), Ok(()));
+            assert_eq!(shown(&three, &placement), stands, "{row}, again");
+        }
+    }
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// A decode that must take images is booked with prefill even when `decode_again` is set.
 #[test]
 fn an_encode_request_of_one_decision_is_its_canarys_on_both_sides() {
     let (carried, bare): (&dyn HeaderRead, &dyn HeaderRead) = (&CARRIED, &());
     let engine = canaried([true; 2], r#""header": { "name": "x-canary" }"#);
-    // Every decode and every encoder takes images.
     let three = Three::of([2, 2, 2], |list, _| list != 0);
     let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
     let keys = [Identity::plain("item-a")];
@@ -157,9 +225,7 @@ fn an_encode_request_of_one_decision_is_its_canarys_on_both_sides() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A filter of a host's own build that opens a scope over its rows, as a
-/// plugin's stage does. It keeps every row and counts the decisions that
-/// open its scope.
+/// Models a plugin that sees all rows in its scope without filtering any out.
 #[derive(Debug)]
 struct Opens(Arc<AtomicU32>);
 
@@ -185,12 +251,7 @@ impl Filter for Opens {
     }
 }
 
-/// An engine under the encode document of [`fewest`], whose caller asks a
-/// pair's decode again behind its prefill. Its binding's canary takes the
-/// pairs that carry its header and names one profile, for the side at
-/// `side` of [`OWN`]: a copy of that side's own with the stage `opens`,
-/// which is shown its rows. Beside the engine, how many decisions opened
-/// that stage's scope.
+/// Only the canary profile on `OWN[side]` opens the counted scope.
 fn showing(side: usize) -> (&'static InProcess, Arc<AtomicU32>) {
     let opened = Arc::<AtomicU32>::default();
     let counted = Arc::clone(&opened);
@@ -205,7 +266,7 @@ fn showing(side: usize) -> (&'static InProcess, Arc<AtomicU32>) {
     twin.filter.push("opens".into());
     document.profiles.insert(next.to_owned(), twin);
     let canary = serde_json::json!({
-        "profiles": { own: next },
+        "profile": { own: next },
         "header": { "name": "x-canary" },
     });
     document.bindings[0].canary = serde_json::from_value(canary).ok();
@@ -217,18 +278,7 @@ fn showing(side: usize) -> (&'static InProcess, Arc<AtomicU32>) {
     )
 }
 
-/// A canary profile of an `epd` binding may show its rows to a plugin, as
-/// a pair's may. An encode request the canary takes opens that profile's
-/// scope once at its first decision, over its side's list. Its decode
-/// decided again opens the scope of the canary's decode profile, and none
-/// of its prefill profile: that side ran. A request the canary leaves
-/// opens none at either call: the binding's own profiles decide it.
-///
-/// An encode request's first decision writes no veto into a row. So
-/// beside a veto on the list of such a profile's side, a request the
-/// canary takes is declined there under `written-rows`, as under a
-/// binding's own profile that shows its rows, and no scope opens. A
-/// request the canary leaves is placed beside that veto.
+/// For a request the canary takes, its scope reopens only on decode. Prefill has run.
 #[test]
 fn an_encode_request_its_canary_takes_opens_the_scope_of_a_profile_that_shows_its_rows() {
     let (carried, bare): (&dyn HeaderRead, &dyn HeaderRead) = (&CARRIED, &());
@@ -255,7 +305,8 @@ fn an_encode_request_its_canary_takes_opens_the_scope_of_a_profile_that_shows_it
             let again = if side == 1 { first } else { 0 };
             assert_eq!(opened(), again, "side {side}, again");
         }
-        // The first worker of that side's list is masked.
+        // The first encode decision writes no veto into a row. A veto on a side whose chosen
+        // profile exposes rows causes a `written-rows` refusal without opening the scope.
         for (headers, declined) in [(carried, true), (bare, false)] {
             let mut lists = three.lists(said);
             if side == 0 {

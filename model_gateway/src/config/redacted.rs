@@ -25,8 +25,12 @@ use crate::{
 const PLAIN: &[&str] = &[
     "connection_mode",
     "startup_worker_runtime_type",
+    "engine_count",
     "zmq_engine_count",
     "decode_zmq_engine_count",
+    "prefill_engine_count",
+    "decode_engine_count",
+    "encode_engine_count",
     "policy",
     "cache_boundaries",
     "routing_key_override",
@@ -45,6 +49,7 @@ const PLAIN: &[&str] = &[
     "header_read_timeout_secs",
     "idle_connection_timeout_secs",
     "max_connections",
+    "enable_responses_websocket",
     "admin_max_connections",
     "request_timeout_secs",
     "grpc_request_timeout_secs",
@@ -86,10 +91,16 @@ const PLAIN: &[&str] = &[
     "mm_turbojpeg",
     "mm_video_fetch_timeout_ms",
     "mm_fetch_timeout_ms",
+    "mm_fetch_max_retries",
+    "mm_fetch_initial_backoff_ms",
+    "mm_fetch_max_backoff_ms",
     "rdma_listen_ip",
     "rdma_slot_ttl_s",
     "log_mm_timing",
     "dp_aware",
+    "prefill_dp_aware",
+    "decode_dp_aware",
+    "encode_dp_aware",
     "dp_minimum_tokens_scheduler",
     "discovery",
     "metrics",
@@ -131,7 +142,6 @@ const PLAIN: &[&str] = &[
     "trust_remote_code",
     "model_aliases",
     "disable_tokenizer_autoload",
-    "parser",
     "history_backend",
     "memory",
     "reasoning_parser",
@@ -143,7 +153,9 @@ const PLAIN: &[&str] = &[
     "grand_central",
     "policy_spec_path",
     "grand_central_address",
+    "grand_central_answer_wait_ms",
     "grand_central_ca_cert_path",
+    "gateway_api",
 ];
 
 /// The fields `redacted` rewrites before they leave, as the classification
@@ -157,6 +169,7 @@ const REDACTED: &[&str] = &[
     "redis",
     "oracle",
     "ca_certificates",
+    "server_client_tls",
 ];
 
 /// The keys in force, as the view names them: the shared key by its
@@ -266,6 +279,13 @@ pub(crate) fn redacted(config: &RouterConfig, keys: &KeysInForce) -> serde_json:
             "redis" => with_masked_url(value, "url"),
             "oracle" => without(value, "password"),
             "ca_certificates" => json!(config.ca_certificates.len()),
+            "server_client_tls" => match config.server_client_tls.as_deref() {
+                Some(client_tls) => json!({
+                    "ca_certs": client_tls.ca_certs.len(),
+                    "auth_mode": config.effective_server_client_auth(),
+                }),
+                None => Value::Null,
+            },
             plain if PLAIN.contains(&plain) => value,
             _ => continue,
         };

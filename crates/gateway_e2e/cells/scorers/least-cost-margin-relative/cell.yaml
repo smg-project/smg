@@ -1,0 +1,41 @@
+shows: Under least-cost with a relative margin of 0.5, or a bare margin of 2, workers queueing 4 and 5 tie and share the requests, and one queueing 7 takes none.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # Until the load limit counts all three workers: see the README (#11676).
+  - send: { as: prime, count: 3, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
+  # Queues of 4, 5 and 7. Half the least cost is 2, so both margins
+  # reach 6: `b` ties with `a`, and `c` stands outside.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 4 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 5 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 7 } }
+  # The load limit's workers less its use, 3 - 16/192, holds once the engine
+  # has read every report.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 2.9166666667
+  - send: { as: relative, count: 20 }
+  - send: { as: bare, count: 20, headers: { x-margin: bare } }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1, c: 1 } }
+  # With no margin `a` would take all twenty of each.
+  - answers: { of: relative, status: 200, worker: { a: { min: 1 }, b: { min: 1 }, c: 0 } }
+  - answers: { of: bare, status: 200, worker: { a: { min: 1 }, b: { min: 1 }, c: 0 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: bare }
+      is: 20

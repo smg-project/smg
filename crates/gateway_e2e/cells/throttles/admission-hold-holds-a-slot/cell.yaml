@@ -1,0 +1,68 @@
+shows: A request the policy holds keeps the gateway's slot it took, so under a gateway limit of two the next request is refused by the gateway.
+
+gateway:
+  # The policy's admission runs behind the gateway's limit: a held request
+  # has its slot already.
+  args: [--max-concurrent-requests, "2", --queue-size, "0"]
+
+workers:
+  # One decode pass every 250 ms: a request of 12 output tokens runs 3 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 12, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
+  - send:
+      as: behind
+      open: true
+      held: true
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  # `ahead` running and `behind` held: both slots of the gateway are taken.
+  - until:
+      metric: { name: smg_admission_inflight, is: 2 }
+  - send: { as: third }
+  # `ahead` ends, `behind` is placed and answered: nothing stays held or open.
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+  - until:
+      metric: { name: smg_admission_inflight, is: 0 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: third
+      status: 429
+      code: admission_queue_full
+      took_ms: { max: 1000 }
+  # The gateway refused `third` before the policy was asked: band 0 counts
+  # `ahead` and `behind` alone.
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0" }
+      is: 2

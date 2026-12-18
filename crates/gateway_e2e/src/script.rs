@@ -1,0 +1,307 @@
+//! The traffic script of a cell, run step by step against its bed, and what
+//! the run saw: every answer, each worker's own count of the requests the
+//! gateway sent it, and the gateway's metrics page once the script has ended.
+
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    time::{Duration, Instant},
+};
+
+use anyhow::{bail, Context, Result};
+use reqwest::Client;
+use serde::Serialize;
+use serde_json::Value;
+use tokio::{select, task::JoinSet, time::sleep};
+
+use crate::{
+    bed::Bed,
+    cell::{Cell, Step, REQUEST_NUMBER},
+    http,
+    metrics::{self, Sample},
+};
+
+mod membership;
+mod open;
+pub(crate) mod send;
+mod spec_change;
+mod state_load;
+mod until;
+
+pub(crate) use self::send::{MODEL, ROUTED_WORKER};
+
+/// The route of a send that names none.
+pub(crate) const CHAT: &str = "/v1/chat/completions";
+/// The pause between two looks at a condition the script waits for.
+const POLL: Duration = Duration::from_millis(50);
+
+/// One answer to a request of the harness.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Answer {
+    /// The status, or 0 where no answer came: `body` then says why.
+    pub status: u16,
+    /// The headers, by their names in small letters.
+    pub headers: BTreeMap<String, String>,
+    /// The body.
+    pub body: String,
+    /// The cell's name of the worker that served the request: the worker
+    /// the gateway names in the answer, or the worker a send went to itself.
+    pub worker: Option<String>,
+    /// From the request's start to the end of the answer's body.
+    pub took_ms: u64,
+    /// Monotonic offset from the script's start when the request left.
+    #[serde(skip)]
+    pub sent_at: Duration,
+    /// Monotonic offset from the script's start when the answer ended.
+    #[serde(skip)]
+    pub ended_at: Duration,
+}
+
+impl Answer {
+    /// The answer of a request that got none.
+    fn none(why: String) -> Self {
+        Self {
+            body: why,
+            ..Self::default()
+        }
+    }
+
+    /// Whether an answer came at all.
+    pub fn came(&self) -> bool {
+        self.status != 0
+    }
+
+    /// The code in the body: `error.code` of an error's envelope.
+    pub fn code(&self) -> Option<String> {
+        error_code(&self.body)
+    }
+
+    /// The answer in a few words, for a finding.
+    pub fn in_short(&self) -> String {
+        const WIDTH: usize = 160;
+        let body: String = self.body.chars().take(WIDTH).collect();
+        if self.status == 0 {
+            format!("no answer ({body})")
+        } else {
+            format!("status {} ({body})", self.status)
+        }
+    }
+}
+
+/// The code in an error response body: `error.code` of the envelope.
+pub(crate) fn error_code(body: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    body["error"]["code"].as_str().map(str::to_string)
+}
+
+/// Gateway metrics snapshots captured around an accepted `spec` step.
+#[derive(Debug, Clone)]
+pub struct SpecEdit {
+    /// Index of the accepted `Step::Spec` in `cell.script`.
+    pub step_index: usize,
+    /// Gateway metrics scraped just before replacing the spec file.
+    pub before_page: Vec<Sample>,
+    /// Monotonic offset from the script's start after `before_page` was scraped.
+    pub before_at: Duration,
+    /// Gateway metrics scraped once the new spec took effect.
+    pub after_page: Vec<Sample>,
+    /// Monotonic offset from the script's start before `after_page` was scraped.
+    pub after_at: Duration,
+}
+
+/// What a cell's run saw.
+#[derive(Debug, Default, Serialize)]
+pub struct Seen {
+    /// The answers to each send whose answers are read, by the send's name,
+    /// in the order of its requests.
+    pub answers: BTreeMap<String, Vec<Answer>>,
+    /// How many requests of the gateway each worker says it received, by
+    /// the worker's name. The harness's own requests to a worker are left
+    /// out.
+    pub received: BTreeMap<String, u64>,
+    /// How many of the script's own requests each worker counted, by the
+    /// worker's name: `received` leaves these out.
+    pub own: BTreeMap<String, u64>,
+    /// The first gateway's metrics page once the script has ended.
+    #[serde(skip)]
+    pub metrics: Vec<Sample>,
+    /// Every other program's metrics page once the script has ended, by name.
+    #[serde(skip)]
+    pub metrics_of: BTreeMap<String, Vec<Sample>>,
+    /// The gateways' names, in the cell's order.
+    #[serde(skip)]
+    pub gateways: Vec<String>,
+    /// Elapsed monotonic time from the script's start through the metrics scrapes.
+    #[serde(skip)]
+    pub duration: Duration,
+    /// Snapshots captured around each accepted `spec` step, in script order.
+    #[serde(skip)]
+    pub spec_edits: Vec<SpecEdit>,
+}
+
+impl Seen {
+    /// The metrics page of `name`.
+    pub fn page(&self, name: &str) -> Option<&[Sample]> {
+        if self.gateways.first().map(String::as_str) == Some(name) {
+            Some(&self.metrics)
+        } else {
+            self.metrics_of.get(name).map(Vec::as_slice)
+        }
+    }
+}
+
+/// Runs the cell's script against its bed.
+pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
+    // The requests that stay open, and how many requests the script sent
+    // each worker itself, each of them counted by that worker.
+    let started = Instant::now();
+    let mut open = JoinSet::new();
+    let mut own: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut seen = Seen::default();
+    // The count of requests held before a held send, and the requests the
+    // send holds: the `until` behind it waits for that count to rise.
+    let mut held: Option<(f64, u64)> = None;
+    for (index, step) in cell.script.iter().enumerate() {
+        let at = || format!("step {} of the script", index + 1);
+        match step {
+            Step::Send(send) => {
+                send::run(
+                    send, bed, client, started, &mut open, &mut own, &mut held, &mut seen,
+                )
+                .await
+                .with_context(at)?;
+            }
+            Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
+            Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
+            Step::Spec(spec) => {
+                if let Some(edit) = spec_change::run(spec, index, started, bed, client, &mut open)
+                    .await
+                    .with_context(at)?
+                {
+                    seen.spec_edits.push(edit);
+                }
+            }
+            Step::Until(until) => {
+                until::run(until, &mut held, bed, client, &mut open)
+                    .await
+                    .with_context(at)?;
+            }
+            Step::Join(worker) => membership::join(worker, bed, &mut open)
+                .await
+                .with_context(at)?,
+            Step::Leave(worker) => membership::leave(worker, bed, &mut open)
+                .await
+                .with_context(at)?,
+            Step::Restart(worker) => membership::restart(worker, bed, &mut open)
+                .await
+                .with_context(at)?,
+            unbuilt => bail!("{}: `{}` is not supported yet", at(), unbuilt.word()),
+        }
+        bed.all_alive().with_context(at)?;
+    }
+    for worker in &bed.workers {
+        let all = bed.received(client, worker).await?;
+        let own = own.get(worker.name.as_str()).copied().unwrap_or(0);
+        seen.received
+            .insert(worker.name.clone(), gateways_share(&worker.name, all, own)?);
+        seen.own.insert(worker.name.clone(), own);
+    }
+    let gateways = bed.gateway_names();
+    if gateways.is_empty() {
+        bail!("the bed has no gateway");
+    }
+    seen.gateways = gateways.clone();
+    for (index, name) in gateways.iter().enumerate() {
+        let page = page_beside(&mut open, client, bed, Some(name)).await?;
+        if index == 0 {
+            seen.metrics = page;
+        } else {
+            seen.metrics_of.insert(name.clone(), page);
+        }
+    }
+    if let Some(controller) = bed.controller_name().map(str::to_string) {
+        let page = page_beside(&mut open, client, bed, Some(&controller)).await?;
+        seen.metrics_of.insert(controller, page);
+    }
+    seen.duration = started.elapsed();
+    open::end_open(&mut open).await?;
+    Ok(seen)
+}
+
+/// The gateway's share of the requests a worker counted: all of them less
+/// the script's own, each of which the worker had counted when its step
+/// ended. A count below the script's own would hide requests of the
+/// gateway, so it fails the run.
+fn gateways_share(worker: &str, all: u64, own: u64) -> Result<u64> {
+    all.checked_sub(own).with_context(|| {
+        format!(
+            "`{worker}` counts {all} requests, fewer than the {own} the script sent to it itself"
+        )
+    })
+}
+
+/// `text` with its placeholders filled: `${n}` with the request's number,
+/// where the text is a request's own, and `${<worker>}` with the address
+/// the gateway knows that worker by. A placeholder that names neither stays
+/// as written.
+pub fn fill(text: &str, number: Option<u32>, bed: &Bed) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("${") {
+        let Some((name, behind)) = after.split_once('}') else {
+            break;
+        };
+        out.push_str(before);
+        match (number, bed.worker(name)) {
+            (Some(number), _) if name == REQUEST_NUMBER => out.push_str(&number.to_string()),
+            (_, Ok(worker)) => out.push_str(&worker.url),
+            (_, Err(_)) => out.push_str(&format!("${{{name}}}")),
+        }
+        rest = behind;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The count of requests ever held, over every admission and band: it
+/// rises once for each request at its hold, and never falls.
+const EVER_HELD: &str = "smg_policy_admission_requests_total";
+
+/// What [`EVER_HELD`] reads on a page, with no sample read as none held.
+fn held_so_far(page: &[Sample]) -> f64 {
+    let held = BTreeMap::from([("result".to_string(), "held".to_string())]);
+    metrics::sum(page, EVER_HELD, &held).unwrap_or(0.0)
+}
+
+/// Drives `work` to its end while the open requests end beside it: one
+/// that failed ends the wait with its error, and one that ended well
+/// neither stops nor restarts `work`.
+async fn beside_open<T>(
+    open: &mut JoinSet<Result<()>>,
+    work: impl Future<Output = T>,
+) -> Result<T> {
+    tokio::pin!(work);
+    loop {
+        select! {
+            biased;
+            Some(ended) = open.join_next() => ended??,
+            done = &mut work => return Ok(done),
+        }
+    }
+}
+
+/// The metrics page of `of`, or of the first gateway where none is named,
+/// read beside the open requests.
+async fn page_beside(
+    open: &mut JoinSet<Result<()>>,
+    client: &Client,
+    bed: &Bed,
+    of: Option<&str>,
+) -> Result<Vec<Sample>> {
+    let page = beside_open(open, http::get_text(client, bed.metrics_page(of)?)).await??;
+    Ok(metrics::parse(&page))
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/script/tests.rs"]
+mod tests;

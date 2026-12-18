@@ -10,13 +10,37 @@
 //! ([`RequestEnd`]) are gone. An answer of the host's own pick keeps one
 //! empty word, and its guard is the plain guard of its worker.
 
-use std::{ops::Deref, sync::Arc};
+use std::{
+    any::Any,
+    cell::Cell,
+    fmt,
+    ops::{Deref, DerefMut},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 use parking_lot::{Mutex, MutexGuard};
-use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
+use smg_worker::identity::basic::{BasicWorker, GuardKept, RuntimeType, Worker, WorkerLoadGuard};
 
-use super::{Outcome, Placement, PlacementSide, SideEnd, TransportClass};
-use crate::{document::routing_key::ISSUED_BYTES, engine::IssuedSession};
+use super::{
+    ahead_guard::AheadGuard,
+    placement::{Encoders, SendOwed},
+    rank_credit::RankSend,
+    Outcome, Placement, PlacementSide, SideEnd, TransportClass,
+};
+#[cfg(feature = "follower")]
+use crate::engine::WithoutController;
+use crate::{
+    document::spec::routing_key::ISSUED_BYTES,
+    engine::{
+        in_process::{GuardHold, InFlightDrop, InProcess},
+        view::WorkerId,
+        IssuedSession,
+    },
+};
 
 /// What a route states of its request for the engine alone: the
 /// facts no classic policy reads, which the host's own inputs do not hold.
@@ -44,7 +68,9 @@ pub struct Stated {
     /// the limit: one answer's, whatever the request's count of samples or
     /// prompts. Zero states none.
     pub max_output_tokens: u32,
-    /// The request's priority band. A request of no class is in band zero.
+    /// The priority that the request's host states for it. Zero states
+    /// none: under a spec that states a priority or reads one, the engine
+    /// then makes the request's priority itself.
     pub priority: i32,
     /// The fingerprint of the request's tenant, as the host's own check of
     /// the caller resolved it: [`fingerprint`](crate::engine::fingerprint)
@@ -73,13 +99,15 @@ impl Stated {
     }
 
     /// The same record for a request of the tenant whose fingerprint is
-    /// `tenant` (zero: of none), in the priority band `priority`. A host
-    /// whose catalog says it states the two facts
-    /// ([`StageRegistry::stating_tenants`](crate::stages::StageRegistry::stating_tenants),
-    /// [`StageRegistry::stating_priorities`](crate::stages::StageRegistry::stating_priorities))
-    /// hands them on with its request
+    /// `tenant` (zero: of none), for which its host states the priority
+    /// band `priority` (zero: it states none). A host whose catalog says
+    /// it states a request's tenant
+    /// ([`StageRegistry::stating_tenants`](crate::stages::StageRegistry::stating_tenants))
+    /// hands the two on with its request
     /// ([`PlaceRequest::tenant_hash`](crate::engine::PlaceRequest::tenant_hash),
     /// [`PlaceRequest::priority`](crate::engine::PlaceRequest::priority)).
+    /// The engine reads the number where the request's priority header
+    /// states none, under a document that states a priority or reads one.
     #[inline]
     #[must_use]
     pub fn of_caller(mut self, tenant: u64, priority: i32) -> Self {
@@ -167,6 +195,9 @@ impl PlacedPair {
     /// A pair of which the engine is owed nothing keeps no side: its two
     /// workers are taken in place, as a single request's worker is.
     pub fn by_engine(placement: Placement<'_>, stated: Stated) -> Option<Self> {
+        // The prefill carries the count for whichever leg goes out first.
+        #[cfg(feature = "follower")]
+        let owed = placement.without_controller();
         if !placement.owes_events() {
             let Placement {
                 worker: prefill,
@@ -175,8 +206,11 @@ impl PlacedPair {
                 ..
             } = placement;
             let runtime = prefill.metadata().spec.runtime_type;
+            let prefill = Placed::by_engine(prefill, None, routing_key);
+            #[cfg(feature = "follower")]
+            let prefill = prefill.counting(owed);
             return Some(Self {
-                prefill: Placed::by_engine(prefill, None, routing_key),
+                prefill,
                 decode: Placed::stating(decode?, routing_key, stated),
                 runtime,
             });
@@ -187,8 +221,9 @@ impl PlacedPair {
         let runtime = prefill.metadata().spec.runtime_type;
         // Each side goes into its box out of the pair as the engine hands
         // it. Bound by itself first, or asked through `?`, a side is
-        // copied whole once more on the way.
-        let sides = placement.kept().sides();
+        // copied whole once more on the way. The placement names a decode
+        // worker here, so its sides are asked where a pair's are made.
+        let sides = placement.kept().pair_sides();
         let prefill_side = Box::new(sides.0);
         #[expect(
             clippy::question_mark,
@@ -198,9 +233,12 @@ impl PlacedPair {
             Some(side) => Box::new(side),
             None => return None,
         };
+        // A prefill's answer is asked nothing again.
+        let prefill = Placed::by_side(prefill, prefill_side, routing_key, Stated::nothing());
+        #[cfg(feature = "follower")]
+        let prefill = prefill.counting(owed);
         Some(Self {
-            // A prefill's answer is asked nothing again.
-            prefill: Placed::by_side(prefill, prefill_side, routing_key, Stated::nothing()),
+            prefill,
             decode: Placed::by_side(decode, decode_side, routing_key, stated),
             runtime,
         })
@@ -219,9 +257,11 @@ impl PlacedPair {
 /// [`Unsent::sent`]. A guard made of another keeps none
 /// ([`WorkerLoadGuard::replicate`]). A replica of a pair's prefill load is
 /// the exception: it keeps the first load's handle
-/// ([`Self::kept_by_replica_of`]). The handle is empty too where no stage
-/// of the engine's document takes an outcome. An empty handle holds
-/// nothing, and a report through it says nothing.
+/// ([`Self::kept_by_replica_of`]). The handle is empty too where the
+/// engine's document takes no end: none of its stages takes an outcome,
+/// none of its admissions states a rate limit of tokens, and none states a
+/// load limit beside a count of sends. An empty handle holds nothing, and a
+/// report through it says nothing.
 ///
 /// Where the handle is not empty, the engine hears the request's end once
 /// the guard and every handle are gone. It hears the status last reported,
@@ -294,6 +334,39 @@ impl RequestEnd {
         self.0.add_tokens(tokens_in, tokens_out);
     }
 
+    /// `tokens_cached` of the request's tokens came from a cache: the third
+    /// count of the outcome the engine hears ([`Outcome::tokens_cached`]).
+    /// It is a part of the tokens [`Self::add_tokens`] states as the
+    /// request's, never a number beside them. The reader of an answer
+    /// states it once, ahead of its end's report, where the answer states
+    /// one. Each call adds, saturating. A reader whose answer states none
+    /// makes no call: the request's tokens then count as uncached, whole.
+    ///
+    /// A pair states it on its decode's end alone, as it states the two.
+    ///
+    /// An empty handle pays its one test, and nothing is added for it.
+    #[inline]
+    pub fn add_cached_tokens(&self, tokens_cached: u32) {
+        self.0.add_cached_tokens(tokens_cached);
+    }
+
+    /// The answer this handle's holder read gave its first output token at
+    /// `read_at`, to a dispatch at `dispatched_at`: the time to a first token
+    /// of the outcome the engine hears ([`Outcome::ttft_micros`]). A host
+    /// that streams states it ahead of its end's report. `dispatched_at` is
+    /// no earlier than the side's send, which is where the outcome's span
+    /// runs from. The least time stated stands, at least one microsecond and
+    /// saturating at `u32::MAX`. A zero span states none; an end carrying a
+    /// stated time falls no earlier than `read_at`.
+    /// An end with no outcome reported, a client that left, is a cancel
+    /// that carries it and none of the stated tokens.
+    ///
+    /// An empty handle pays its one test, and nothing is stated for it.
+    #[inline]
+    pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
+        self.0.state_ttft(dispatched_at, read_at);
+    }
+
     /// Whether the handle is empty. A reader that would hold something for
     /// its report alone asks first, and holds nothing for an empty handle.
     #[inline]
@@ -315,9 +388,15 @@ impl RequestEnd {
         if end.0.is_empty() {
             replica
         } else {
-            replica.keeping(Box::new(end))
+            replica.keeping_with_release(Box::new(end))
         }
     }
+}
+
+struct SharedState {
+    end: RequestEnd,
+    ttft: RequestEnd,
+    open: usize,
 }
 
 /// One request's end as several readers of its answers tell it: the streams
@@ -326,19 +405,23 @@ impl RequestEnd {
 /// meets behind it. A good end takes the handle for the last reader alone:
 /// the request ended well once every reader's stream did, and a stream
 /// dropped unread leaves the request untold, as a client that left does.
-pub struct SharedEnd(Mutex<(RequestEnd, usize)>);
+pub struct SharedEnd(Mutex<SharedState>);
 
 impl SharedEnd {
     /// `end` for the readers of one request's answers. Each reader takes
     /// its share by [`Self::reader`].
     pub fn among(end: RequestEnd) -> Arc<Self> {
-        Arc::new(Self(Mutex::new((end, 0))))
+        Arc::new(Self(Mutex::new(SharedState {
+            ttft: end.clone(),
+            end,
+            open: 0,
+        })))
     }
 
     /// One more reader's share of the end. The readers counted are the
     /// ones that tell: a good end waits on each of them and on no other.
     pub fn reader(self: &Arc<Self>) -> Arc<Self> {
-        self.0.lock().1 += 1;
+        self.0.lock().open += 1;
         Arc::clone(self)
     }
 
@@ -347,7 +430,24 @@ impl SharedEnd {
     /// readers still share. A part stated behind the handle's taking is
     /// dropped: a reader's failure took the request's end with it.
     pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
-        self.0.lock().0.add_tokens(tokens_in, tokens_out);
+        self.0.lock().end.add_tokens(tokens_in, tokens_out);
+    }
+
+    /// One reader's part of the request's cached tokens, stated ahead of
+    /// its own end ([`RequestEnd::add_cached_tokens`]) as its part of the
+    /// two counts is ([`Self::add_tokens`]). A part stated behind the
+    /// handle's taking is dropped.
+    pub fn add_cached_tokens(&self, tokens_cached: u32) {
+        self.0.lock().end.add_cached_tokens(tokens_cached);
+    }
+
+    /// One reader's time to the request's first token, stated ahead of its
+    /// own end ([`RequestEnd::state_ttft`]): `dispatched_at` is no earlier
+    /// than the side's send, and the least time its readers state stands
+    /// while any reader stays open, even behind a sibling's failure taking
+    /// the handle. Once every reader has ended, a later time is dropped.
+    pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
+        self.0.lock().ttft.state_ttft(dispatched_at, read_at);
     }
 
     /// The handle for a reader that met its end, `failed` or good: the
@@ -357,13 +457,44 @@ impl SharedEnd {
     /// behind it is not told either: the request failed, whichever failure
     /// its client is handed.
     pub fn take(&self, failed: bool) -> RequestEnd {
-        let (end, open) = &mut *self.0.lock();
-        *open = open.saturating_sub(1);
-        if failed || *open == 0 {
-            std::mem::take(end)
+        let mut state = self.0.lock();
+        state.open = state.open.saturating_sub(1);
+        if state.open == 0 {
+            state.ttft = RequestEnd::default();
+        }
+        if failed || state.open == 0 {
+            std::mem::take(&mut state.end)
         } else {
             RequestEnd::default()
         }
+    }
+}
+
+impl GuardKept for RequestEnd {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+}
+
+/// Primary guard payload for a listed preemptible single request under
+/// `sent.in_flight`: notifies `GuardHold::before_release` before the worker's
+/// load decrements, then drops the placement side before the guard hold.
+struct GuardedSide {
+    side: Box<PlacementSide>,
+    hold: GuardHold,
+}
+
+impl GuardKept for GuardedSide {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn before_release(&mut self) {
+        self.hold.before_release();
+    }
+
+    fn release_with(&mut self, decrement: &mut dyn FnMut()) {
+        self.hold.release_with(decrement);
     }
 }
 
@@ -372,15 +503,16 @@ impl SharedEnd {
 /// value itself, so the caller's test loads nothing.
 #[inline(never)]
 fn kept_side_end(guard: &WorkerLoadGuard) -> SideEnd {
-    let Some(kept) = guard.kept() else {
-        return SideEnd::default();
-    };
-    if let Some(side) = kept.downcast_ref::<PlacementSide>() {
+    if let Some(side) = guard.kept_ref::<PlacementSide>() {
         return side.side_end();
+    }
+    if let Some(guarded) = guard.kept_ref::<GuardedSide>() {
+        return guarded.side.side_end();
     }
     // A replica keeps the handle of the guard it was made of
     // ([`RequestEnd::kept_by_replica_of`]): the same side.
-    kept.downcast_ref::<RequestEnd>()
+    guard
+        .kept_ref::<RequestEnd>()
         .map_or_else(SideEnd::default, |end| end.0.clone())
 }
 
@@ -447,7 +579,512 @@ pub struct Placed {
     /// the classic one: the engine names no routing value for the request,
     /// is owed none of its events, and the request stated nothing a retry
     /// reads.
-    engine: Option<Box<ByEngine>>,
+    engine: KeptSlot,
+}
+
+#[derive(Debug, Default)]
+struct KeptSlot(Option<Box<Kept>>);
+
+thread_local! {
+    static KEPT_SLOT: Cell<Option<Box<Kept>>> = const { Cell::new(None) };
+}
+
+const _: () = assert!(!std::mem::needs_drop::<OwedSend>());
+
+#[cold]
+#[inline(never)]
+fn runtime_state_absent(worker: &dyn Worker) -> bool {
+    worker.runtime_state().is_none()
+}
+
+#[inline(always)]
+fn is_unobservable(worker: &dyn Worker) -> bool {
+    let object: &dyn Any = worker;
+    !object.is::<BasicWorker>() && runtime_state_absent(worker)
+}
+
+#[inline(always)]
+fn overwrite_send(mut boxed: Box<Kept>, owed: OwedSend) -> Box<Kept> {
+    if let Kept::Send(slot) = &mut *boxed {
+        *slot = owed;
+    } else {
+        *boxed = Kept::Send(owed);
+    }
+    boxed
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_send(owed: OwedSend) -> Box<Kept> {
+    Box::new(Kept::Send(owed))
+}
+
+impl Deref for KeptSlot {
+    type Target = Option<Box<Kept>>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for KeptSlot {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl KeptSlot {
+    #[inline]
+    fn new(kept: Kept) -> Self {
+        Self(Some(Box::new(kept)))
+    }
+
+    #[inline(always)]
+    fn send(owed: OwedSend) -> Self {
+        if let Ok(Some(boxed)) = KEPT_SLOT.try_with(Cell::take) {
+            return Self(Some(overwrite_send(boxed, owed)));
+        }
+        Self(Some(alloc_send(owed)))
+    }
+}
+
+#[inline(never)]
+fn drop_kept(boxed: Box<Kept>) {
+    if matches!(*boxed, Kept::Send(_)) {
+        let _ = KEPT_SLOT.try_with(|s| s.replace(Some(boxed)));
+    }
+}
+
+impl Drop for KeptSlot {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(boxed) = self.0.take() {
+            drop_kept(boxed);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OwedSend {
+    send: SendOwed,
+    sent: AtomicBool,
+    unobservable: bool,
+}
+
+struct UnleasedEnd {
+    door: &'static InProcess,
+    sent: RankSend,
+    ends: u32,
+}
+
+impl GuardKept for UnleasedEnd {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+}
+
+impl Drop for UnleasedEnd {
+    fn drop(&mut self) {
+        self.door.sent_ended(self.sent, self.ends);
+    }
+}
+
+impl OwedSend {
+    #[inline]
+    fn of(send: SendOwed, unobservable: bool) -> Self {
+        Self {
+            send,
+            sent: AtomicBool::new(false),
+            unobservable,
+        }
+    }
+
+    fn into_slot(self, worker: Arc<dyn Worker>) -> SideSlot {
+        if self.sent.load(Ordering::Acquire) {
+            return SideSlot::Sent(Some((self.send.door(), self.send.target(), None)));
+        }
+        let mut placement = Placement::alone(worker, "");
+        placement.encoders = Encoders::from_send(self.send);
+        SideSlot::Unsent(Box::new(placement.kept().sides().0))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn attach_end(&self, guard: WorkerLoadGuard, ends: u32) -> WorkerLoadGuard {
+        guard.keeping_with_release(Box::new(UnleasedEnd {
+            door: self.send.door(),
+            sent: self.send.end_record(),
+            ends,
+        }))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn attach_in_flight_drop(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
+        let door = self.send.door();
+        let (worker, rank) = self.send.target();
+        if guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank)) {
+            return guard;
+        }
+        guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn extra_guard(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
+        let door = self.send.door();
+        let (worker, rank) = self.send.target();
+        if door.reads_in_flight() {
+            let _ = InProcess::in_flight_guard_added(door, worker, rank, None);
+        }
+        self.attach_in_flight_drop(guard)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
+        if self.sent.load(Ordering::Acquire) {
+            return WorkerLoadGuard::with_key(worker, key);
+        }
+        let door = self.send.door();
+        let (worker_id, rank) = self.send.target();
+        let (guard, _) = door.pair_primary_guard(None, Some((worker_id, rank)), true, || {
+            WorkerLoadGuard::with_key(worker, key)
+        });
+        guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
+    }
+
+    #[inline]
+    fn guard(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
+        self.send(WorkerLoadGuard::with_key(worker, key))
+    }
+
+    #[inline]
+    fn send(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
+        if self.sent.swap(true, Ordering::AcqRel) {
+            return self.extra_guard(guard);
+        }
+        let sent = self.send.sent_at(Instant::now());
+        let mut ends = 0;
+        let reads_in_flight = self.send.door().sent(|e| {
+            ends = e;
+            sent
+        });
+        if ends != 0 {
+            return self.attach_end(guard, ends);
+        }
+        if reads_in_flight || self.unobservable {
+            return self.attach_in_flight_drop(guard);
+        }
+        guard
+    }
+}
+
+/// What an answer keeps beside its worker, in the one box an answer of the
+/// engine allocates. Every reader matches on it, so an answer that owes a
+/// count alone reads as a classic one wherever it is asked.
+#[derive(Debug)]
+enum Kept {
+    /// The engine's part of the request, with the count it may owe.
+    Engine(ByEngine),
+    /// Unleased dispatch credit owed on first guard acquisition.
+    Send(OwedSend),
+    /// The count a placement made in its controller's stead owes, and
+    /// nothing else: the answer of a placement that keeps no side and
+    /// names no routing value.
+    #[cfg(feature = "follower")]
+    Count(Owed),
+}
+
+impl Kept {
+    /// The key a guard of this answer counts under: the routing value the
+    /// engine names, and the route's own `key` where it names none.
+    fn key<'a>(&'a self, key: Option<&'a str>) -> Option<&'a str> {
+        match self {
+            Self::Engine(engine) => engine.key(key),
+            Self::Send(_) => key,
+            #[cfg(feature = "follower")]
+            Self::Count(_) => key,
+        }
+    }
+
+    /// The request went out under `guard`, made under [`Self::key`].
+    #[inline(never)]
+    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
+        match self {
+            Self::Engine(engine) => engine.send(guard, keeping_end),
+            Self::Send(owed) => owed.send(guard),
+            #[cfg(feature = "follower")]
+            Self::Count(_) => guard,
+        }
+    }
+
+    /// The load guard of a request this answer placed, out of line: a
+    /// classic placement never comes here. It counts under the key
+    /// [`Self::key`] names, and is sent.
+    #[inline(never)]
+    fn guard(
+        &self,
+        worker: Arc<dyn Worker>,
+        key: Option<&str>,
+        keeping_end: bool,
+    ) -> WorkerLoadGuard {
+        match self {
+            Self::Engine(engine) => engine.guard(worker, key, keeping_end),
+            Self::Send(owed) => owed.guard(worker, key),
+            #[cfg(feature = "follower")]
+            Self::Count(_) => WorkerLoadGuard::with_key(worker, key),
+        }
+    }
+
+    /// A load guard created ahead of dispatch ([`Placed::ahead`]).
+    #[inline(never)]
+    fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
+        match self {
+            Self::Engine(engine) => engine.ahead(worker, key),
+            Self::Send(owed) => owed.ahead(worker, key),
+            #[cfg(feature = "follower")]
+            Self::Count(_) => WorkerLoadGuard::with_key(worker, key),
+        }
+    }
+
+    /// The count the answer owes.
+    fn take_count(&self) -> CountAtSend {
+        match self {
+            Self::Engine(engine) => engine.owed.take(),
+            Self::Send(_) => CountAtSend::default(),
+            #[cfg(feature = "follower")]
+            Self::Count(owed) => owed.take(),
+        }
+    }
+
+    /// The engine's part, for a reader that asks nothing of an answer
+    /// that owes a count alone.
+    fn engine(&self) -> Option<&ByEngine> {
+        match self {
+            Self::Engine(engine) => Some(engine),
+            Self::Send(_) => None,
+            #[cfg(feature = "follower")]
+            Self::Count(_) => None,
+        }
+    }
+}
+
+/// The count an answer owes where its host placed the request in its
+/// controller's stead ([`Placed::counting`]), until a send takes it
+/// ([`Placed::take_count`]). An answer that owes none pays one test of the
+/// option.
+#[cfg(feature = "follower")]
+#[derive(Debug, Default)]
+struct Owed(Option<Once>);
+
+/// [`Owed`] with no count to make: a host that runs under no controller.
+#[cfg(not(feature = "follower"))]
+#[derive(Debug, Default)]
+struct Owed(());
+
+/// A count owed, and whether a taker took it.
+#[cfg(feature = "follower")]
+#[derive(Debug)]
+struct Once {
+    count: WithoutController,
+    taken: AtomicBool,
+}
+
+#[cfg(feature = "follower")]
+impl Once {
+    fn of(count: WithoutController) -> Self {
+        Self {
+            count,
+            taken: AtomicBool::new(false),
+        }
+    }
+
+    /// The count, for the first taker alone.
+    fn take(&self) -> Option<WithoutController> {
+        (!self.taken.swap(true, Ordering::Relaxed)).then_some(self.count)
+    }
+}
+
+impl Owed {
+    #[cfg(feature = "follower")]
+    fn of(count: WithoutController) -> Self {
+        Self(Some(Once::of(count)))
+    }
+
+    /// The count, for the first send that asks.
+    #[cfg(feature = "follower")]
+    #[inline]
+    fn take(&self) -> CountAtSend {
+        CountAtSend(self.0.as_ref().and_then(Once::take).map(Owing::Alone))
+    }
+
+    #[cfg(not(feature = "follower"))]
+    #[expect(clippy::unused_self, reason = "the same call as under `follower`")]
+    #[inline]
+    fn take(&self) -> CountAtSend {
+        CountAtSend::default()
+    }
+}
+
+/// The count a request owes where its host placed it in its controller's
+/// stead, carried to the request's send. The function that hands a leg of
+/// the request to its transport calls [`Self::count`] at that line. A path
+/// that returns ahead of every send drops the value, and nothing is
+/// counted; a send that then fails to connect is counted. Empty for every
+/// other request.
+#[cfg(feature = "follower")]
+#[derive(Debug, Default)]
+pub struct CountAtSend(Option<Owing>);
+
+/// [`CountAtSend`] with no count to make: a host that runs under no
+/// controller.
+#[cfg(not(feature = "follower"))]
+#[derive(Debug, Default)]
+pub struct CountAtSend(());
+
+/// Who takes an owed count: one leg, or the first of several.
+#[cfg(feature = "follower")]
+#[derive(Debug)]
+enum Owing {
+    Alone(WithoutController),
+    Shared(Arc<Once>),
+}
+
+impl CountAtSend {
+    /// A leg of the request is handed to its transport. The only place the
+    /// count is made: once per request, by the first leg that calls this.
+    #[cfg_attr(
+        not(feature = "follower"),
+        expect(clippy::unused_self, reason = "no count is made without `follower`")
+    )]
+    #[inline]
+    pub fn count(self) {
+        #[cfg(feature = "follower")]
+        {
+            let count = match self.0 {
+                Some(Owing::Alone(count)) => Some(count),
+                Some(Owing::Shared(once)) => once.take(),
+                None => None,
+            };
+            if let Some(count) = count {
+                count.count();
+            }
+        }
+    }
+
+    /// This count, for `legs` legs that go out apart, such as a batch's
+    /// sub-requests: the first of them to call [`Self::count`] makes it. An
+    /// empty count allocates nothing.
+    #[cfg(feature = "follower")]
+    pub fn legs(self, legs: usize) -> impl Iterator<Item = Self> + Send {
+        let shared = self.0.map(|owing| match owing {
+            Owing::Alone(count) => Arc::new(Once::of(count)),
+            Owing::Shared(once) => once,
+        });
+        (0..legs).map(move |_| Self(shared.clone().map(Owing::Shared)))
+    }
+
+    /// A share of this count, for a leg that goes out beside the legs this
+    /// value goes on to: the first of them to call [`Self::count`] makes it.
+    #[must_use]
+    pub fn share(&mut self) -> Self {
+        let mut shares = std::mem::take(self).legs(2);
+        *self = shares.next().unwrap_or_default();
+        shares.next().unwrap_or_default()
+    }
+
+    /// [`Self::legs`] of an empty count.
+    #[cfg(not(feature = "follower"))]
+    #[expect(clippy::unused_self, reason = "the same call as under `follower`")]
+    pub fn legs(self, legs: usize) -> impl Iterator<Item = Self> + Send {
+        (0..legs).map(|_| Self::default())
+    }
+}
+
+/// Target retained after the first guard takes a single placement's side, so
+/// additional guards on the same [`Placed`] (such as sub-requests 2..N of a
+/// gRPC batch) notify `sent.in_flight` admission limits immediately.
+type InFlightTarget = (&'static InProcess, (WorkerId, u16), Option<u64>);
+
+/// The engine's side of a placement before its first guard sends it, then
+/// the in-process target retained for extra guards of the same placement.
+enum SideSlot {
+    Unsent(Box<PlacementSide>),
+    Sent(Option<InFlightTarget>),
+}
+
+impl fmt::Debug for SideSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsent(side) => f.debug_tuple("Unsent").field(side).finish(),
+            Self::Sent(target) => f
+                .debug_tuple("Sent")
+                .field(&target.map(|(_, rank, _)| rank))
+                .finish(),
+        }
+    }
+}
+
+impl SideSlot {
+    fn of(side: Option<Box<PlacementSide>>) -> Self {
+        match side {
+            Some(side) => Self::Unsent(side),
+            None => Self::Sent(None),
+        }
+    }
+
+    fn is_unsent(&self) -> bool {
+        matches!(self, Self::Unsent(_))
+    }
+
+    fn as_unsent(&self) -> Option<&PlacementSide> {
+        match self {
+            Self::Unsent(side) => Some(side),
+            Self::Sent(_) => None,
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    fn as_deref(&self) -> Option<&PlacementSide> {
+        self.as_unsent()
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Box<PlacementSide>> {
+        match self {
+            Self::Unsent(side) => Some(side),
+            Self::Sent(_) => None,
+        }
+    }
+
+    fn take_unsent(&mut self) -> Option<Box<PlacementSide>> {
+        if self.is_unsent() {
+            match std::mem::replace(self, Self::Sent(None)) {
+                Self::Unsent(side) => Some(side),
+                Self::Sent(_) => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    fn take_for_send(
+        &mut self,
+    ) -> Result<(Box<PlacementSide>, Option<InFlightTarget>), Option<InFlightTarget>> {
+        match std::mem::replace(self, Self::Sent(None)) {
+            Self::Unsent(side) => {
+                let target = side.in_flight_target();
+                *self = Self::Sent(target);
+                Ok((side, target))
+            }
+            Self::Sent(target) => {
+                *self = Self::Sent(target);
+                Err(target)
+            }
+        }
+    }
 }
 
 /// What a load guard takes from an answer of the engine.
@@ -457,7 +1094,7 @@ struct ByEngine {
     /// request's events, until the request's load guard takes it. One that
     /// no guard took tells the engine a release where the answer is
     /// dropped.
-    side: Mutex<Option<Box<PlacementSide>>>,
+    side: Mutex<SideSlot>,
     /// A handle on that side's end, kept from the send where the route
     /// made its guard by [`Placed::guard_keeping_end`]: the answer reports
     /// the request's outcome through it ([`Placed::ended`]) and lets it go
@@ -478,6 +1115,9 @@ struct ByEngine {
     /// reads it too ([`Placed::stated`]), so the decode a request moved to
     /// keeps what the first one kept.
     stated: Stated,
+    /// The count owed where the host placed the request in its
+    /// controller's stead ([`Placed::counting`]), until its send takes it.
+    owed: Owed,
 }
 
 /// The session id an answer's request was issued, and the header the id
@@ -563,8 +1203,44 @@ impl From<Arc<dyn Worker>> for Placed {
     fn from(worker: Arc<dyn Worker>) -> Self {
         Self {
             worker,
-            engine: None,
+            engine: KeptSlot(None),
         }
+    }
+}
+
+impl<'a> TryFrom<Placement<'a>> for Placed {
+    type Error = Placement<'a>;
+
+    /// Converts a single-worker placement into a [`Placed`] answer, returning
+    /// any paired placement intact for [`PlacedPair::by_engine`].
+    #[inline(always)]
+    fn try_from(mut placement: Placement<'a>) -> Result<Self, Self::Error> {
+        if placement.decode.is_some() {
+            return Err(placement);
+        }
+        if !placement.owes_events() {
+            #[cfg(feature = "follower")]
+            let owed = placement.without_controller();
+            let Placement {
+                worker,
+                routing_key,
+                ..
+            } = placement;
+            let placed = Self::by_engine(worker, None, routing_key);
+            #[cfg(feature = "follower")]
+            let placed = placed.counting(owed);
+            return Ok(placed);
+        }
+        if placement.held.guard().is_none() && placement.routing_key.is_none() {
+            if let Some(send) = placement.encoders.take_unsent_send() {
+                let unobservable = is_unobservable(placement.worker.as_ref());
+                return Ok(Self {
+                    worker: placement.worker,
+                    engine: KeptSlot::send(OwedSend::of(send, unobservable)),
+                });
+            }
+        }
+        Ok(Self::from_owed_placement(placement))
     }
 }
 
@@ -588,10 +1264,24 @@ impl Deref for Placed {
 }
 
 impl Placed {
+    #[inline(never)]
+    fn from_owed_placement(placement: Placement<'_>) -> Self {
+        #[cfg(feature = "follower")]
+        let owed = placement.without_controller();
+        let (worker, key) = (Arc::clone(&placement.worker), placement.routing_key);
+        let boxed = Box::new_uninit();
+        let side = Box::write(boxed, placement.kept().sides().0);
+        let placed = Self::by_engine(worker, Some(side), key);
+        #[cfg(feature = "follower")]
+        let placed = placed.counting(owed);
+        placed
+    }
+
     /// The answer for a request the engine placed: its worker, the
     /// engine's side of the request where the engine is owed the request's
     /// events, and the routing value, copied out of the request's own
     /// text. An answer that keeps neither is the answer of a classic pick.
+    #[inline]
     pub fn by_engine(
         worker: Arc<dyn Worker>,
         side: Option<Box<PlacementSide>>,
@@ -600,14 +1290,26 @@ impl Placed {
         if side.is_none() && routing_key.is_none() {
             return Self::from(worker);
         }
+        Self::by_engine_kept(worker, side, routing_key)
+    }
+
+    /// Out-of-line allocating body of [`Self::by_engine`] so plain answers pay no call
+    /// (25 instructions a decision in Callgrind).
+    #[inline(never)]
+    fn by_engine_kept(
+        worker: Arc<dyn Worker>,
+        side: Option<Box<PlacementSide>>,
+        routing_key: Option<&str>,
+    ) -> Self {
         Self {
             worker,
-            engine: Some(Box::new(ByEngine {
-                side: Mutex::new(side),
+            engine: KeptSlot::new(Kept::Engine(ByEngine {
+                side: Mutex::new(SideSlot::of(side)),
                 end: Mutex::default(),
                 named: Named::of(routing_key),
                 // A single worker's answer is asked nothing again.
                 stated: Stated::nothing(),
+                owed: Owed::default(),
             })),
         }
     }
@@ -623,11 +1325,12 @@ impl Placed {
         }
         Self {
             worker,
-            engine: Some(Box::new(ByEngine {
-                side: Mutex::new(None),
+            engine: KeptSlot::new(Kept::Engine(ByEngine {
+                side: Mutex::new(SideSlot::of(None)),
                 end: Mutex::default(),
                 named: Named::of(routing_key),
                 stated,
+                owed: Owed::default(),
             })),
         }
     }
@@ -646,12 +1349,74 @@ impl Placed {
     ) -> Self {
         Self {
             worker,
-            engine: Some(Box::new(ByEngine {
-                side: Mutex::new(Some(side)),
+            engine: KeptSlot::new(Kept::Engine(ByEngine {
+                side: Mutex::new(SideSlot::of(Some(side))),
                 end: Mutex::default(),
                 named: Named::of(routing_key),
                 stated,
+                owed: Owed::default(),
             })),
+        }
+    }
+
+    /// This answer, owing the count of a placement its host made in its
+    /// controller's stead ([`Placement::without_controller`]): its
+    /// request's send makes it ([`Self::take_count`]). An answer dropped
+    /// unsent counts nothing. `None` leaves the answer as it stands.
+    #[cfg(feature = "follower")]
+    #[inline]
+    #[must_use]
+    pub fn counting(self, owed: Option<WithoutController>) -> Self {
+        match owed {
+            None => self,
+            Some(owed) => self.counting_owed(owed),
+        }
+    }
+
+    /// Cold out-of-line body of [`Self::counting`] when a controller count is owed, keeping the
+    /// common `None` check inline (15 instructions a decision in Callgrind).
+    #[cfg(feature = "follower")]
+    #[cold]
+    #[inline(never)]
+    fn counting_owed(mut self, owed: WithoutController) -> Self {
+        let owed = Owed::of(owed);
+        match self.engine.0.as_deref_mut() {
+            None => {
+                self.engine = KeptSlot::new(Kept::Count(owed));
+                return self;
+            }
+            Some(Kept::Engine(engine)) => {
+                engine.owed = owed;
+                return self;
+            }
+            Some(Kept::Count(kept)) => {
+                *kept = owed;
+                return self;
+            }
+            Some(Kept::Send(_)) => {}
+        }
+        let slot = match self.engine.0.take().map(|b| *b) {
+            Some(Kept::Send(send)) => send.into_slot(Arc::clone(&self.worker)),
+            _ => SideSlot::of(None),
+        };
+        self.engine = KeptSlot::new(Kept::Engine(ByEngine {
+            side: Mutex::new(slot),
+            end: Mutex::default(),
+            named: Named::of(None),
+            stated: Stated::nothing(),
+            owed,
+        }));
+        self
+    }
+
+    /// The count this answer owes, for the line that hands its request to
+    /// the transport ([`CountAtSend::count`]). The first call takes it; a
+    /// later one finds it empty.
+    #[inline]
+    pub fn take_count(&self) -> CountAtSend {
+        match self.engine.as_deref() {
+            Some(kept) => kept.take_count(),
+            None => CountAtSend::default(),
         }
     }
 
@@ -671,9 +1436,10 @@ impl Placed {
     /// the attempt before: a classic retry never makes it.
     #[inline]
     pub fn stated(&self) -> Stated {
-        self.engine
-            .as_ref()
-            .map_or_else(Stated::nothing, |engine| engine.stated)
+        match self.engine.as_deref() {
+            Some(Kept::Engine(engine)) => engine.stated,
+            _ => Stated::nothing(),
+        }
     }
 
     /// This answer, with the session id its request was issued: for a
@@ -700,19 +1466,27 @@ impl Placed {
             id: *id,
             under: under.into(),
         };
-        match self.engine.as_mut() {
-            Some(engine) => engine.named.issue(issued),
-            None => {
-                let mut named = Named::of(None);
-                named.issue(issued);
-                self.engine = Some(Box::new(ByEngine {
-                    side: Mutex::new(None),
-                    end: Mutex::default(),
-                    named,
-                    stated: Stated::nothing(),
-                }));
-            }
+        if let Some(Kept::Engine(engine)) = self.engine.0.as_deref_mut() {
+            engine.named.issue(issued);
+            return self;
         }
+        // A classic answer, or one that owes a count or send alone, takes the
+        // engine's part for the id, with what it owed.
+        let (slot, owed) = match self.engine.0.take().map(|kept| *kept) {
+            Some(Kept::Send(send)) => (send.into_slot(Arc::clone(&self.worker)), Owed::default()),
+            #[cfg(feature = "follower")]
+            Some(Kept::Count(owed)) => (SideSlot::of(None), owed),
+            _ => (SideSlot::of(None), Owed::default()),
+        };
+        let mut named = Named::of(None);
+        named.issue(issued);
+        self.engine = KeptSlot::new(Kept::Engine(ByEngine {
+            side: Mutex::new(slot),
+            end: Mutex::default(),
+            named,
+            stated: Stated::nothing(),
+            owed,
+        }));
         self
     }
 
@@ -721,7 +1495,7 @@ impl Placed {
     /// an answer whose host said none.
     #[must_use]
     pub fn issued_session(&self) -> Option<&str> {
-        let issued = self.engine.as_ref()?.named.issued()?;
+        let issued = self.engine.as_deref()?.engine()?.named.issued()?;
         std::str::from_utf8(&issued.id).ok()
     }
 
@@ -730,7 +1504,7 @@ impl Placed {
     /// header. `None` where [`Self::issued_session`] is.
     #[must_use]
     pub fn issued_session_header(&self) -> Option<&str> {
-        let issued = self.engine.as_ref()?.named.issued()?;
+        let issued = self.engine.as_deref()?.engine()?.named.issued()?;
         Some(&issued.under)
     }
 
@@ -743,13 +1517,15 @@ impl Placed {
     /// where the engine names none: the count a classic policy that names
     /// no key leaves on the worker. The first guard made from an engine's
     /// answer takes the engine's side of the request and tells the engine
-    /// the dispatch. A later one is a plain guard under the same value.
+    /// the dispatch. For a single request placed in process, later guards on
+    /// the same answer also notify `sent.in_flight` admission limits while
+    /// transferring the dispatch and booking once.
     #[inline]
     pub fn guard(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
-        match &self.engine {
+        match &*self.engine {
             None => WorkerLoadGuard::with_key(worker, key),
-            Some(engine) => engine.guard(worker, key),
+            Some(kept) => kept.guard(worker, key, false),
         }
     }
 
@@ -765,9 +1541,9 @@ impl Placed {
     #[inline]
     pub fn guard_keeping_end(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
-        match &self.engine {
+        match &*self.engine {
             None => WorkerLoadGuard::with_key(worker, key),
-            Some(engine) => engine.guard_keeping_end(worker, key),
+            Some(kept) => kept.guard(worker, key, true),
         }
     }
 
@@ -778,9 +1554,9 @@ impl Placed {
     #[cfg(any(test, feature = "test-util"))]
     #[inline]
     pub fn into_guard(self, key: Option<&str>) -> WorkerLoadGuard {
-        match self.engine {
+        match &*self.engine {
             None => WorkerLoadGuard::with_key(self.worker, key),
-            Some(engine) => engine.guard(self.worker, key),
+            Some(kept) => kept.guard(self.worker, key, false),
         }
     }
 
@@ -798,9 +1574,9 @@ impl Placed {
     #[inline]
     pub fn ahead(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
-        match &self.engine {
+        match &*self.engine {
             None => WorkerLoadGuard::with_key(worker, key),
-            Some(engine) => WorkerLoadGuard::with_key(worker, engine.key(key)),
+            Some(kept) => kept.ahead(worker, key),
         }
     }
 
@@ -815,9 +1591,9 @@ impl Placed {
             ahead.counts(&self.worker),
             "a guard is sent on the answer it was made ahead of"
         );
-        match &self.engine {
+        match &*self.engine {
             None => ahead,
-            Some(engine) => engine.sent(ahead),
+            Some(kept) => kept.send(ahead, false),
         }
     }
 
@@ -835,7 +1611,12 @@ impl Placed {
     /// sends it as it does with no engine.
     #[inline]
     pub fn owed_behind_prefill(&self) -> bool {
-        self.engine.is_some()
+        match self.engine.as_deref() {
+            Some(Kept::Engine(_) | Kept::Send(_)) => true,
+            #[cfg(feature = "follower")]
+            Some(Kept::Count(_)) => false,
+            None => false,
+        }
     }
 
     /// The handle on the end of the request this answer placed, for a
@@ -846,9 +1627,12 @@ impl Placed {
     /// walked for it.
     #[inline]
     pub fn end_of(&self, ask: impl FnOnce() -> RequestEnd) -> RequestEnd {
-        match &self.engine {
+        match self.engine.as_deref() {
+            Some(Kept::Engine(_)) => ask(),
+            Some(Kept::Send(_)) => RequestEnd::default(),
+            #[cfg(feature = "follower")]
+            Some(Kept::Count(_)) => RequestEnd::default(),
             None => RequestEnd::default(),
-            Some(_) => ask(),
         }
     }
 
@@ -858,7 +1642,12 @@ impl Placed {
     /// report alone. A classic answer says no, and nothing is made for it.
     #[inline]
     pub fn tells_end(&self) -> bool {
-        self.engine.is_some()
+        match self.engine.as_deref() {
+            Some(Kept::Engine(_) | Kept::Send(_)) => true,
+            #[cfg(feature = "follower")]
+            Some(Kept::Count(_)) => false,
+            None => false,
+        }
     }
 
     /// The request this answer placed ended with `status`, as the route
@@ -871,7 +1660,7 @@ impl Placed {
     /// other guard the answer keeps no handle, and this says nothing.
     #[inline]
     pub fn ended(&self, status: u16, answered: impl FnOnce() -> bool) {
-        if let Some(engine) = &self.engine {
+        if let Some(Kept::Engine(engine)) = self.engine.as_deref() {
             engine.ended(status, answered);
         }
     }
@@ -879,11 +1668,19 @@ impl Placed {
     /// This answer's worker, and what the answer still owes its send
     /// ([`Unsent`]): for a pair's prefill, whose load is made ahead of its
     /// send as a plain guard under the route's key, and whose handle goes
-    /// on behind that load. A move, with no test of the answer: a classic
+    /// on behind that load, with the count the answer owes. A classic
     /// answer owes nothing.
     #[inline]
-    pub fn unsent(self) -> (Arc<dyn Worker>, Option<Unsent>) {
-        (self.worker, self.engine.map(Unsent))
+    pub fn unsent(self) -> (Arc<dyn Worker>, Option<Unsent>, CountAtSend) {
+        let Some(kept) = self.engine.as_deref() else {
+            return (self.worker, None, CountAtSend::default());
+        };
+        let count = kept.take_count();
+        match kept {
+            Kept::Engine(_) | Kept::Send(_) => (self.worker, Some(Unsent(self.engine)), count),
+            #[cfg(feature = "follower")]
+            Kept::Count(_) => (self.worker, None, count),
+        }
     }
 
     /// The worker alone, for a caller that sends it no request: a bench's
@@ -906,9 +1703,11 @@ impl Placed {
     #[inline]
     pub fn into_guarded_worker(self) -> Arc<dyn Worker> {
         debug_assert!(
-            self.engine
-                .as_ref()
-                .is_none_or(|engine| engine.side.lock().is_none()),
+            match self.engine.as_deref() {
+                Some(Kept::Engine(engine)) => !engine.side.lock().is_unsent(),
+                Some(Kept::Send(owed)) => owed.sent.load(Ordering::Relaxed),
+                _ => true,
+            },
             "a worker is handed on behind its guard"
         );
         self.worker
@@ -921,7 +1720,7 @@ impl Placed {
 /// Dropped unsent, it lets the side go, which the engine hears as a
 /// release.
 #[derive(Debug)]
-pub struct Unsent(Box<ByEngine>);
+pub struct Unsent(KeptSlot);
 
 impl Unsent {
     /// The request went out under `guard`, a plain guard of the answer's
@@ -933,12 +1732,28 @@ impl Unsent {
     /// of line: a classic answer leaves nothing unsent.
     #[inline(never)]
     pub fn sent(self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
-        let guard = match self.0.named.key() {
+        let Some(kept) = self.0.as_deref() else {
+            return guard;
+        };
+        let guard = match kept.key(None) {
             Some(key) => guard.under_key(key),
             None => guard,
         };
-        self.0.sent(guard)
+        kept.send(guard, false)
     }
+}
+
+/// What a pair's decode moved to ([`ByEngine::moved`]): the worker the
+/// call took and the side the first answer held, with what that answer
+/// named and stated.
+struct Moved<'a> {
+    worker: Arc<dyn Worker>,
+    side: Box<PlacementSide>,
+    /// The routing key the call read where the pair's first decision read
+    /// another.
+    key: Option<Box<str>>,
+    named: &'a Named,
+    stated: Stated,
 }
 
 impl ByEngine {
@@ -948,40 +1763,163 @@ impl ByEngine {
         self.named.key().or(key)
     }
 
-    /// The load guard of a request the engine placed, out of line:
-    /// a classic placement never comes here.
-    #[inline(never)]
-    fn guard(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
-        self.sent(WorkerLoadGuard::with_key(worker, self.key(key)))
-    }
-
-    /// [`Self::guard`] with a handle on the request's end kept by the
-    /// answer ([`Placed::guard_keeping_end`]), out of line as it is.
-    #[inline(never)]
-    fn guard_keeping_end(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
-        self.send(WorkerLoadGuard::with_key(worker, self.key(key)), true)
-    }
-
-    /// The send of a request the engine placed, out of line as
-    /// [`Self::guard`] is.
-    #[inline(never)]
-    fn sent(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
-        self.send(guard, false)
-    }
-
-    /// The first guard sent takes the engine's side of the request and
-    /// tells the engine the dispatch. With `keeping_end` the answer keeps a
-    /// handle on that side's end, for its own report.
-    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
-        match self.side.lock().take() {
-            Some(mut side) => {
+    /// Acquires a load guard and immediately sends it: for the primary guard,
+    /// moves its unsent booking's `sent.in_flight` unit into `worker.load()` in
+    /// one transfer that no read sees half of, before `side.sent()` runs any
+    /// wakeups or eviction callbacks; `Booking::sent()` then moves nothing.
+    fn guard(
+        &self,
+        worker: Arc<dyn Worker>,
+        key: Option<&str>,
+        keeping_end: bool,
+    ) -> WorkerLoadGuard {
+        let key = self.key(key);
+        let taken = self.side.lock().take_for_send();
+        match taken {
+            Ok((mut side, target)) => {
+                let booking = side.in_flight_booking_key();
+                let (guard, _) = match booking
+                    .map(|(door, _)| door)
+                    .or_else(|| target.map(|(door, ..)| door))
+                {
+                    Some(door) => door.pair_primary_guard(
+                        booking.map(|(_, key)| key),
+                        target.map(|(_, wr, _)| wr),
+                        false,
+                        || WorkerLoadGuard::with_key(worker, key),
+                    ),
+                    None => (WorkerLoadGuard::with_key(worker, key), None),
+                };
+                let primary = target.and_then(|(door, (worker_id, rank), lease)| {
+                    InProcess::primary_guard_added(door, worker_id, rank, lease)
+                });
                 side.sent();
                 if keeping_end {
                     *self.end.lock() = side.side_end();
                 }
-                guard.keeping(side)
+                match primary {
+                    Some(hold) => guard.keeping_with_release(Box::new(GuardedSide { side, hold })),
+                    None => {
+                        if target.is_some() {
+                            side.recheck_in_flight_on_drop();
+                        }
+                        guard.keeping_with_release(side)
+                    }
+                }
             }
+            Err(Some((door, (worker_id, rank), lease))) => {
+                let guard = WorkerLoadGuard::with_key(worker, key);
+                if let Some(hold) = InProcess::in_flight_guard_added(door, worker_id, rank, lease) {
+                    guard.keeping_with_release(Box::new(hold))
+                } else {
+                    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
+                }
+            }
+            Err(None) => WorkerLoadGuard::with_key(worker, key),
+        }
+    }
+
+    /// Creates a load guard ahead of dispatch. For an unsent single placement
+    /// under `sent.in_flight`, moves its booking's unsent unit into the guard
+    /// in one transfer, so no `sent.in_flight` read counts both. An unbooked
+    /// placement's guard is judged on its worker's members at once, and its
+    /// later send adds no `sent.in_flight` twice.
+    fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
+        let key = self.key(key);
+        let paired = {
+            let slot = self.side.lock();
+            slot.as_unsent()
+                .map(|side| (side.in_flight_booking_key(), side.in_flight_target()))
+        };
+        let Some((booking, target)) = paired else {
+            return WorkerLoadGuard::with_key(worker, key);
+        };
+        let door = booking
+            .map(|(door, _)| door)
+            .or_else(|| target.map(|(door, ..)| door));
+        let (guard, paired) = match door {
+            Some(door) => door.pair_primary_guard(
+                booking.map(|(_, key)| key),
+                target.map(|(_, wr, _)| wr),
+                true,
+                || WorkerLoadGuard::with_key(worker, key),
+            ),
+            None => (WorkerLoadGuard::with_key(worker, key), None),
+        };
+        let hold = target.and_then(|(door, (worker_id, rank), lease)| {
+            InProcess::primary_guard_added(door, worker_id, rank, lease)
+        });
+        let has_hold = hold.is_some();
+        let guard = match paired {
+            Some(state) => {
+                guard.keeping_with_release(Box::new(AheadGuard::new(state, target, has_hold)))
+            }
+            None => match target {
+                Some((door, (worker_id, rank), _)) if !has_hold => {
+                    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
+                }
+                _ => guard,
+            },
+        };
+        match hold {
+            Some(hold) => guard.keeping_with_release(Box::new(hold)),
             None => guard,
+        }
+    }
+
+    /// The first guard sent takes the engine's side of the request and tells
+    /// the engine the dispatch. Later guards on an in-process single answer
+    /// notify `sent.in_flight` admission limits without repeating the dispatch
+    /// or booking transfer. With `keeping_end` the answer keeps a handle on
+    /// that side's end, for its own report.
+    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
+        let taken = self.side.lock().take_for_send();
+        match taken {
+            Ok((mut side, target)) => {
+                // Record the primary guard ahead of `side.sent()` so flipping
+                // `Listed::sent` never exposes `dispatched && live_guards == 0`.
+                // Skip if `Placed::ahead` already attached a `GuardHold` for
+                // this lease.
+                let primary = target.and_then(|(door, (worker, rank), lease)| {
+                    if lease.is_some_and(|id| guard.has_kept::<GuardHold>(|h| h.lease() == id)) {
+                        None
+                    } else {
+                        InProcess::primary_guard_added(door, worker, rank, lease)
+                    }
+                });
+                side.sent();
+                if keeping_end {
+                    *self.end.lock() = side.side_end();
+                }
+                match primary {
+                    Some(hold) => guard.keeping_with_release(Box::new(GuardedSide { side, hold })),
+                    None => {
+                        if let Some((door, (worker, rank), _)) = target {
+                            if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
+                                && !guard.has_kept::<AheadGuard<InProcess>>(|a| {
+                                    a.matches(door, worker, rank)
+                                })
+                            {
+                                side.recheck_in_flight_on_drop();
+                            }
+                        }
+                        guard.keeping_with_release(side)
+                    }
+                }
+            }
+            Err(Some((door, (worker, rank), lease))) => {
+                let lease = lease.filter(|&id| !guard.has_kept::<GuardHold>(|h| h.lease() == id));
+                if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
+                    guard.keeping_with_release(Box::new(hold))
+                } else if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
+                    && !guard.has_kept::<AheadGuard<InProcess>>(|a| a.matches(door, worker, rank))
+                {
+                    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)))
+                } else {
+                    guard
+                }
+            }
+            Err(None) => guard,
         }
     }
 
@@ -1014,7 +1952,7 @@ impl ByEngine {
         &self,
         ahead: WorkerLoadGuard,
         ask: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
-    ) -> (Option<Placed>, WorkerLoadGuard) {
+    ) -> (Option<Moved<'_>>, WorkerLoadGuard) {
         let mut held = self.side.lock();
         let Some(side) = held.as_mut() else {
             return (None, ahead);
@@ -1054,8 +1992,8 @@ impl ByEngine {
         }
     }
 
-    /// Where a decode call took `taken`: the answer the request moves to,
-    /// which takes this answer's side, and `ahead` moved onto that worker.
+    /// Where a decode call took `taken`: what the request moves to, which
+    /// takes this answer's side, and `ahead` moved onto that worker.
     /// The first decode stands, with `ahead` as it came, where the call
     /// took no worker and where it took the one `ahead` counts. `key` is
     /// the routing key the call read where the pair's first decision read
@@ -1064,30 +2002,26 @@ impl ByEngine {
     #[inline(always)]
     fn moved(
         &self,
-        mut held: MutexGuard<'_, Option<Box<PlacementSide>>>,
+        mut held: MutexGuard<'_, SideSlot>,
         taken: Option<Arc<dyn Worker>>,
         ahead: WorkerLoadGuard,
         key: Option<Box<str>>,
-    ) -> (Option<Placed>, WorkerLoadGuard) {
+    ) -> (Option<Moved<'_>>, WorkerLoadGuard) {
         let Some(worker) = taken.filter(|worker| !ahead.counts(worker)) else {
             return (None, ahead);
         };
-        let Some(side) = held.take() else {
+        let Some(side) = held.take_unsent() else {
             return (None, ahead);
         };
         drop(held);
         let guard = ahead.onto(Arc::clone(&worker));
-        // The decode the request moved to is asked nothing again: the
-        // engine decides a pair's decode again once. Its answer keeps what
-        // the request stated all the same, for a retry that states it
-        // again off the answer of the attempt before ([`Placed::stated`]).
-        let routing_key = key.as_deref().or_else(|| self.named.key());
-        let mut moved = Placed::by_side(worker, side, routing_key, self.stated);
-        // The id the request was issued moves with it: its host hands the
-        // id on from the answer it holds at its response.
-        if let (Some(issued), Some(engine)) = (self.named.issued(), moved.engine.as_mut()) {
-            engine.named.issue(issued.clone());
-        }
+        let moved = Moved {
+            worker,
+            side,
+            key,
+            named: &self.named,
+            stated: self.stated,
+        };
         (Some(moved), guard)
     }
 
@@ -1114,7 +2048,7 @@ impl ByEngine {
         &self,
         ahead: WorkerLoadGuard,
         place: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
-    ) -> (Option<Placed>, WorkerLoadGuard) {
+    ) -> (Option<Moved<'_>>, WorkerLoadGuard) {
         let mut held = self.side.lock();
         let Some(side) = held.as_mut() else {
             return (None, ahead);
@@ -1166,9 +2100,12 @@ impl Placed {
         ahead: WorkerLoadGuard,
         ask: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
     ) -> (Option<Self>, WorkerLoadGuard) {
-        match &self.engine {
+        match self.engine.as_deref().and_then(Kept::engine) {
             None => (None, ahead),
-            Some(first) => first.decode_again(ahead, ask),
+            Some(first) => {
+                let (moved, ahead) = first.decode_again(ahead, ask);
+                (moved.map(Self::moved_to), ahead)
+            }
         }
     }
 
@@ -1197,7 +2134,7 @@ impl Placed {
     #[must_use = "the first half's future is awaited, and the second half takes its answer"]
     #[inline]
     pub fn decode_asked<F>(&self, ask: impl FnOnce(&PlacementSide, Stated) -> F) -> Option<F> {
-        self.engine.as_ref()?.decode_asked(ask)
+        self.engine.as_deref()?.engine()?.decode_asked(ask)
     }
 
     /// The second half of [`Self::decode_again`] for a host that runs
@@ -1235,19 +2172,45 @@ impl Placed {
         ahead: WorkerLoadGuard,
         place: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
     ) -> (Option<Self>, WorkerLoadGuard) {
-        match &self.engine {
+        match self.engine.as_deref().and_then(Kept::engine) {
             None => (None, ahead),
-            Some(first) => first.decode_placed(ahead, place),
+            Some(first) => {
+                let (moved, ahead) = first.decode_placed(ahead, place);
+                (moved.map(Self::moved_to), ahead)
+            }
         }
+    }
+
+    /// The answer a pair's decode moved to ([`ByEngine::moved`]): it keeps
+    /// the side the first answer held, under the routing key the call read
+    /// where it read another, and the first answer's where it did not.
+    #[inline(never)]
+    fn moved_to(moved: Moved<'_>) -> Self {
+        // The decode the request moved to is asked nothing again: the
+        // engine decides a pair's decode again once. Its answer keeps what
+        // the request stated all the same, for a retry that states it
+        // again off the answer of the attempt before ([`Placed::stated`]).
+        let routing_key = moved.key.as_deref().or_else(|| moved.named.key());
+        let mut placed = Self::by_side(moved.worker, moved.side, routing_key, moved.stated);
+        // The id the request was issued moves with it: its host hands the
+        // id on from the answer it holds at its response.
+        if let (Some(issued), Some(Kept::Engine(engine))) =
+            (moved.named.issued(), placed.engine.as_deref_mut())
+        {
+            engine.named.issue(issued.clone());
+        }
+        placed
     }
 
     /// Whether this answer keeps a side of the engine's placement that no
     /// guard took yet. For a case: a route reads nothing of it.
     #[cfg(any(test, feature = "test-util"))]
     pub fn keeps_side(&self) -> bool {
-        self.engine
-            .as_ref()
-            .is_some_and(|engine| engine.side.lock().is_some())
+        match self.engine.as_deref() {
+            Some(Kept::Engine(engine)) => engine.side.lock().is_unsent(),
+            Some(Kept::Send(owed)) => !owed.sent.load(Ordering::Relaxed),
+            _ => false,
+        }
     }
 }
 

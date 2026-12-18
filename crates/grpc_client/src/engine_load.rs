@@ -52,6 +52,7 @@ impl From<&vllm_proto::SchedulerLoad> for common::EngineLoad {
         Self {
             values: load.values.clone(),
             prefill_throughput: load.prefill_throughput,
+            active_token_usage: load.active_token_usage,
             cache_hit_rate: Some(load.cache_hit_rate),
             num_used_tokens: Some(load.num_used_tokens),
             max_total_num_tokens: Some(load.max_total_num_tokens),
@@ -149,6 +150,8 @@ impl From<&tokenspeed_proto::SchedulerLoad> for common::EngineLoad {
         Self {
             values: load.values.clone(),
             prefill_throughput: load.prefill_throughput,
+            estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+            estimated_prefill_token_rate: load.estimated_prefill_token_rate,
             active_token_usage: load.active_token_usage,
             num_resident_tokens: load
                 .num_resident_tokens
@@ -200,6 +203,68 @@ mod tests {
     use prost::Message;
 
     use super::*;
+
+    #[test]
+    fn legacy_tokenspeed_mixed_presence_marks_only_cold_rows() {
+        for (usage, expected) in [
+            ([Some(0.0), None], [false, true]),
+            ([Some(0.0), Some(0.0)], [false, false]),
+            ([None, None], [false, false]),
+        ] {
+            let report = openai_protocol::worker::WorkerLoadResponse::from(
+                tokenspeed_proto::GetLoadsResponse {
+                    dp_rank_count: 2,
+                    loads: usage
+                        .into_iter()
+                        .zip([0, 1])
+                        .map(
+                            |(active_token_usage, dp_rank)| tokenspeed_proto::SchedulerLoad {
+                                dp_rank,
+                                active_token_usage,
+                                ..Default::default()
+                            },
+                        )
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                report
+                    .loads
+                    .iter()
+                    .map(|row| row.is_placeholder)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(report.verified_dp_rank_count(), None);
+        }
+    }
+
+    /// Each wire preserves the distinction between a placeholder and a legacy idle rank.
+    #[test]
+    fn every_engine_preserves_the_polled_placeholder_marker() {
+        macro_rules! check {
+            ($proto:ident) => {{
+                for is_placeholder in [false, true] {
+                    let row = $proto::SchedulerLoad {
+                        is_placeholder,
+                        ..Default::default()
+                    };
+                    let wire = row.encode_to_vec();
+                    assert_eq!(wire.is_empty(), !is_placeholder);
+                    let decoded = $proto::SchedulerLoad::decode(wire.as_slice()).unwrap();
+                    assert_eq!(
+                        SchedulerLoadSnapshot::from(decoded).is_placeholder,
+                        is_placeholder
+                    );
+                }
+            }};
+        }
+        check!(sglang_proto);
+        check!(tokenspeed_proto);
+        check!(trtllm_proto);
+        check!(vllm_proto);
+    }
 
     /// Every engine's poll carries the measured input capacity the same way
     /// into the record and back to the snapshot, present or absent.
@@ -357,6 +422,7 @@ mod tests {
     /// the poll's values are set to those for the comparison.
     fn sglang_rank() -> sglang_proto::SchedulerLoad {
         sglang_proto::SchedulerLoad {
+            is_placeholder: false,
             dp_rank: 2,
             num_running_reqs: 7,
             num_waiting_reqs: 3,
@@ -431,6 +497,7 @@ mod tests {
     #[test]
     fn a_tokenspeed_rank_reads_the_same_from_the_record_as_from_the_poll() {
         let rank = tokenspeed_proto::SchedulerLoad {
+            is_placeholder: false,
             dp_rank: 1,
             num_running_reqs: 4,
             num_waiting_reqs: 2,
@@ -459,6 +526,8 @@ mod tests {
             }),
             num_resident_tokens: Some(70_000),
             values: Vec::new(),
+            estimated_running_prefill_tokens: None,
+            estimated_prefill_token_rate: None,
         };
         let polled = SchedulerLoadSnapshot::from(rank.clone());
         let record = common::EngineLoad::from(&rank);
@@ -476,6 +545,7 @@ mod tests {
     #[test]
     fn a_vllm_rank_reads_the_same_from_the_record_as_from_the_poll() {
         let rank = vllm_proto::SchedulerLoad {
+            is_placeholder: false,
             dp_rank: 0,
             num_running_reqs: 9,
             num_waiting_reqs: 0,
@@ -483,6 +553,7 @@ mod tests {
             num_used_tokens: 100_000,
             max_total_num_tokens: 676_144,
             token_usage: 0.1479,
+            active_token_usage: Some(0.0),
             gen_throughput: 2_000.0,
             prefill_throughput: None,
             cache_hit_rate: 0.33,
@@ -493,6 +564,8 @@ mod tests {
         };
         let polled = SchedulerLoadSnapshot::from(rank.clone());
         let record = common::EngineLoad::from(&rank);
+        assert_eq!(polled.active_token_usage, Some(0.0));
+        assert_eq!(record.active_token_usage, Some(0.0));
         assert!(polled.values.is_empty() && record.values.is_empty());
         assert!(record.memory.is_none() && record.queues.is_none());
         assert_eq!(
@@ -506,6 +579,7 @@ mod tests {
     #[test]
     fn a_trtllm_rank_reads_the_same_from_the_record_as_from_the_poll() {
         let rank = trtllm_proto::SchedulerLoad {
+            is_placeholder: false,
             dp_rank: 1,
             num_running_reqs: 3,
             num_waiting_reqs: 2,
@@ -601,17 +675,24 @@ mod tests {
             engine_silence_ms: Some(1_500),
             engine_reports_steps: Some(true),
             prefill_pending_tokens: Some(9),
+            dp_rank_count: Some(4),
             ..Default::default()
         };
         assert_eq!(record.age(), Duration::from_millis(40));
         assert_eq!(record.engine_silence(), Some(Duration::from_millis(1_500)));
         assert!(record.reports_every_step());
         assert_eq!(record.prefill_pending(), Some(9));
+        assert_eq!(LoadRecord::dp_rank_count(&record), Some(4));
         assert_eq!(record.snapshot().num_running_reqs, 3);
         let quiet = common::EngineLoad::default();
         assert_eq!(
-            (quiet.age(), quiet.engine_silence(), quiet.prefill_pending()),
-            (Duration::ZERO, None, None)
+            (
+                quiet.age(),
+                quiet.engine_silence(),
+                quiet.prefill_pending(),
+                LoadRecord::dp_rank_count(&quiet),
+            ),
+            (Duration::ZERO, None, None, None)
         );
         assert!(!quiet.reports_every_step());
     }

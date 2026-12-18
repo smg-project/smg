@@ -73,7 +73,7 @@ fn a_routing_flag_that_says_something_else_is_refused_with_both_values() {
     let mut document = preset("bucket");
     let profile = document.profiles.remove("bucket").expect("the profile");
     document.profiles.insert("power_of_two".to_owned(), profile);
-    document.bindings[0].profile = Some("power_of_two".to_owned());
+    document.bindings[0].profile = Some("power_of_two".into());
     let config = RoutingSettings {
         policy_spec: Some(document),
         ..config(at_flag_defaults("power_of_two"))

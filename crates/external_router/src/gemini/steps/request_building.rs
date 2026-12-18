@@ -1,7 +1,3 @@
-//! RequestBuilding step.
-//!
-//! Transition: BuildRequest → NonStreamRequest | StreamRequestWithTool | StreamRequest
-
 use axum::response::Response;
 use openai_protocol::common::to_value_exact;
 use serde_json::Value;
@@ -14,22 +10,10 @@ use crate::{
     },
 };
 
-/// Build the upstream request payload and create an MCP session if needed.
-///
-/// ## Payload transformations
-/// 1. Override `model` with `model_id` if set (e.g. from URL path).
-/// 2. Set `store: false` — the gateway handles persistence, not the worker.
-///
-/// ## MCP handling (Phase 2)
-/// When the request contains `InteractionsTool::McpServer` tools, this step will:
-/// 1. Validate MCP server connectivity via `ensure_request_mcp_client()`.
-/// 2. Create an `McpToolSession` for the request lifetime.
-/// 3. Convert MCP tool definitions to function tool definitions in the payload
-///    (via `prepare_mcp_tools_as_functions`), so the upstream worker sees only
-///    function tools.
+/// Model persistence belongs to the gateway. Reject model requests with `store=true` (501)
+/// and set `store=false` on model payloads sent upstream. Leave agent requests' `store`
+/// unchanged because the upstream API requires `true` for background agents.
 pub(crate) async fn request_building(ctx: &mut RequestContext) -> Result<StepResult, Response> {
-    // Phase 1: interaction persistence is not implemented yet.
-    // Reject store=true for model requests (agent requests proxy store to upstream).
     if ctx.input.original_request.agent.is_none() && ctx.input.original_request.store {
         return Err(error::not_implemented(
             "not_implemented",
@@ -37,22 +21,17 @@ pub(crate) async fn request_building(ctx: &mut RequestContext) -> Result<StepRes
         ));
     }
 
-    // Serialize the original request as the upstream payload, every number
-    // as the client wrote it.
+    // Avoid widening parsed `f32` values when serializing the payload.
     let mut payload = to_value_exact(ctx.input.original_request.as_ref()).map_err(|e| {
         tracing::error!(error = %e, "Failed to serialize Gemini interactions request");
         error::internal_error("internal_error", "Failed to build upstream request payload")
     })?;
 
-    // Apply payload transformations for the upstream worker.
     transform_payload(&mut payload, ctx);
 
-    // TODO (Phase 2): Check if tools contains any InteractionsTool::McpServer entries.
-    // If MCP tools present:
-    //   a. Call ensure_request_mcp_client() to validate servers.
-    //   b. Create McpToolSession.
-    //   c. Call prepare_mcp_tools_as_functions(&mut payload, &session).
-    //   d. Store session and tool_loop_state on ctx.
+    // For requests with `McpServer` tools, the plan is to validate connectivity before
+    // creating a request-scoped `McpToolSession`. Keep it and the tool loop state on the
+    // context and expose MCP tools upstream only as functions.
     let has_mcp_tools = false;
 
     ctx.processing.payload = Some(payload);
@@ -69,21 +48,17 @@ pub(crate) async fn request_building(ctx: &mut RequestContext) -> Result<StepRes
     Ok(StepResult::Continue)
 }
 
-/// Apply transformations to the upstream payload.
 fn transform_payload(payload: &mut Value, ctx: &RequestContext) {
     let Some(obj) = payload.as_object_mut() else {
         return;
     };
 
-    // Override model if this is a model request.
     if let Some(model_id) = &ctx.input.model_id {
         if ctx.input.original_request.agent.is_none() {
             obj.insert("model".to_string(), Value::String(model_id.clone()));
         }
     }
 
-    // For model requests, the gateway handles persistence — tell the worker not to store.
-    // For agent requests, the upstream API requires store: true (agent+background mode), so we leave it unchanged.
     if ctx.input.original_request.agent.is_none() {
         obj.insert("store".to_string(), Value::Bool(false));
     }

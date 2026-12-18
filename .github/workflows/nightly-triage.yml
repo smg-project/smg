@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  WATCHED_WORKFLOWS: nightly-bfcl.yml nightly-tau2.yml nightly-docker.yml nightly-engine-docker.yml nightly-pd.yml cargo-audit-nightly.yml symphony-fuzz.yml radix-tree-fuzz.yml nightly-grpc-stress.yml
+  WATCHED_WORKFLOWS: nightly-bfcl.yml nightly-tau2.yml nightly-docker.yml nightly-engine-docker.yml nightly-pd.yml cargo-audit-nightly.yml symphony-fuzz.yml nightly-grpc-stress.yml
 
 jobs:
   collect:
@@ -115,8 +115,7 @@ jobs:
                - regression: assertion/score threshold failures (bfcl/tau2
                  score drops, benchmark deltas), build breaks in our code,
                  a symphony-fuzz runner row with crashes > 0 or a named
-                 breach class, a radix-tree-fuzz divergence panic (seed and
-                 op), a gRPC stress bed whose gateway did not come up,
+                 breach class, a gRPC stress bed whose gateway did not come up,
                  failed its probe or died mid-cell (nightly-grpc-stress)
                - config/env: version conflicts, missing secrets, disk full
             4. Rerun policy (conservative): if AND ONLY IF the failure is a
@@ -126,8 +125,7 @@ jobs:
                campaign red: symphony-fuzz is a random search, so a green
                second attempt proves nothing and would turn the run's
                conclusion green, hiding the breach from the next day's
-               gather; radix-tree-fuzz is seeded, so a second attempt repeats
-               the divergence. A stress bed red whose cause is a download or
+               gather. A stress bed red whose cause is a download or
                the runner is an infra/flake like any other.
             5. Report per workflow in the rolling issue:
                - If it exists, add a comment titled with today's date holding
@@ -143,7 +141,7 @@ jobs:
             Keep each day's entry short: verdict first, then evidence.
             Do NOT edit repository files or open pull requests.
           claude_args: |
-            --model claude-opus-4-6
+            --model claude-opus-5-5
             --max-turns 60
             --allowedTools "Read,Glob,Grep,Bash,WebFetch,WebSearch,TaskCreate,TaskUpdate,TaskGet"
         env:

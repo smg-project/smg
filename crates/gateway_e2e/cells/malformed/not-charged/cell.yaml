@@ -1,0 +1,28 @@
+shows: Bodies the gateway refuses as malformed take nothing from an enforced budget of two requests a minute, so the two good requests after them pass.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: no-messages, body: { model: mock-model, max_tokens: 1 } }
+  - send:
+      as: text-tokens
+      body: { model: mock-model, max_tokens: "ten", messages: [{ role: user, content: hello }] }
+  - send: { as: null-body, body: null }
+  - send: { as: good, count: 2 }
+
+expect:
+  - answers: { of: no-messages, status: 400, code: missing_required_parameter }
+  - answers: { of: text-tokens, status: 400, code: invalid_type }
+  - answers: { of: null-body, status: 400, code: invalid_type }
+  # Had the refusals been charged, the bucket would be empty by now and
+  # both would get 429.
+  - answers:
+      of: good
+      status: 200
+      worker: { a: 2 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 2

@@ -6,70 +6,42 @@ use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqA
 use serde_json::{map::Entry, Map, Number, Value};
 use serde_path_to_error::Segment;
 
-use crate::document::spec::PolicySpec;
+use crate::document::spec::{PolicySpec, DOCUMENT_BYTES};
 
-/// The largest document a source hands over, in bytes: 128 KiB. What sets
-/// the bound is what an apply may hold beside the document, 64 MiB: the
-/// budget of one apply in a controller whose container is a few hundred
-/// mebibytes. By run a YAML document of this size holds under 56 MiB.
-/// An apply runs one at a time, and a dry run one at a time
-/// beside it when the host takes its turns. A fleet's document is far under the bound: 143 names
-/// with a binding each write 11,523 bytes.
-pub const MAX_DOCUMENT_BYTES: u64 = 128 << 10;
+/// 128 KiB per source document, sized for a controller's 64 MiB budget per apply beyond the input.
+/// A host using separate turns allows one apply at a time alongside one dry run.
+pub const MAX_DOCUMENT_BYTES: u64 = DOCUMENT_BYTES;
 
-/// A document's size, where it is over the bound.
 pub(crate) fn over_bound(document: &[u8]) -> Option<u64> {
     let len = u64::try_from(document.len()).unwrap_or(u64::MAX);
     (len > MAX_DOCUMENT_BYTES).then_some(len)
 }
 
-/// How many bytes a YAML document may build for each byte of the size bound
-/// ([`MAX_DOCUMENT_BYTES`]), as the values it is read into. A value weighs
-/// what it holds: its own size and its text, and a key its own size, its
-/// text and its place in the map. A document of the size bound that writes
-/// its values out builds under the bound: the densest form, a flow map of
-/// one-letter keys with no values (`{a,b}`), builds 65 bytes a byte. What an
-/// alias multiplies has no bound in the bytes.
-///
-/// The bound is the largest document's whatever a document's own size: a
-/// small file that shares one profile among its names by alias reads as it
-/// does written out, and no document reads as more than one of the size
-/// bound may.
+/// Bytes of value storage per byte of the input limit. Without aliases even the densest
+/// YAML flow maps (one-letter keys with null values) need only 65 bytes per input byte.
 const BUILT_A_BYTE: usize = 80;
 
-/// How many bytes of text a YAML document may read as for each byte of the
-/// size bound, its keys among them. A document that writes its text out
-/// reads as at most one and a half for each of its own (an escape of two
-/// bytes writes a character of three). Past the read a document is its text
-/// and its values, so under this bound an alias makes no document read as
-/// more text than twice the size bound.
+/// Decoded text bytes, including keys, per byte of the input limit. Without aliases YAML
+/// expands text at most 1.5 times because a two-byte escape can yield three bytes.
 const TEXT_A_BYTE: usize = 2;
 
-/// Why a document passes a bound its bytes are under: said in each refusal.
 const MULTIPLIED: &str = "an alias reads as its anchor's value at each use";
 
-/// What a value holds wherever it stands: its own size.
 const NODE: usize = size_of::<Value>();
 
-/// What a key holds beside its text: its own size, its hash and its place
-/// in the map's index.
+/// Include the hash and map index slot. Key text counts separately.
 const KEY: usize = size_of::<String>() + 4 * size_of::<usize>();
 
-/// A document's form.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Format {
-    /// A document in YAML.
     Yaml,
-    /// A document in JSON.
     Json,
 }
 
 impl Format {
-    /// A file's form by its name: a name with the extension `json`, in any
-    /// letter case, is JSON, any other name YAML. A file named only `.json`
-    /// has no extension and is YAML. The one rule for every host that starts
-    /// from a file.
+    /// Hosts starting from a file use JSON for a `json` extension (ignoring ASCII case), else YAML.
+    /// A file named just `.json` has no extension.
     pub fn of(path: &Path) -> Self {
         let json = path
             .extension()
@@ -81,7 +53,6 @@ impl Format {
         }
     }
 
-    /// The name of this form.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Yaml => "yaml",
@@ -89,37 +60,24 @@ impl Format {
         }
     }
 
-    /// The form a contract's `format` field names, as [`Format::as_str`]
-    /// writes one; none for any other name.
+    /// Only exact [`Format::as_str`] names count in the contract's `format` field.
     pub fn named(name: &str) -> Option<Self> {
         [Self::Yaml, Self::Json]
             .into_iter()
             .find(|format| format.as_str() == name)
     }
 
-    /// The document these bytes read as. A document of either form is read
-    /// once, into the values it reads as ([`read_yaml`], [`read_json`]),
-    /// and the document is built from those values alone: one typed read
-    /// for both forms. So a YAML document reads as JSON does: text that
-    /// looks like a number or a boolean is quoted where a field takes text,
-    /// and a whole number past 64 bits reads as a fraction. A number reads
-    /// one way in both forms and in every build: a whole number of 64 bits
-    /// as itself, and any other as the nearest double. A narrower field
-    /// takes it by a cast. So a number that rounds past the largest single
-    /// reads as infinite where a single stands, and the spec's check
-    /// refuses it by its field. A field the reader refuses is named by its
-    /// path, and a YAML document's refusal says what its writer does about
-    /// a plain word ([`cured`]).
+    /// Use [`Format::read`] for source bytes because `parse` skips the input size check.
+    /// Both formats parse once into values for the same typed read. In YAML text fields,
+    /// quote words that read as numbers or booleans. Typed field errors carry paths
+    /// and YAML may add advice for plain words ([`cured`]).
     ///
-    /// Three numbers read apart, by the two forms' own rules. A zero
-    /// written `-0` is the whole number zero in YAML and a fraction in
-    /// JSON, which a whole-number field refuses. A number past a double is
-    /// out of range in JSON and text in YAML, which a number's field
-    /// refuses. And a YAML whole number may be written in hex, octal or
-    /// binary.
-    ///
-    /// The size bound is not checked here: a source's bytes are read by
-    /// [`Format::read`], which checks it first.
+    /// Integers fitting `i64` or `u64` stay exact. Other numbers, including larger integers,
+    /// round to the nearest `f64` in every build. Casting to `f32` can yield infinity, which
+    /// spec validation rejects at the field. Three numeric cases differ between formats.
+    /// - YAML reads `-0` as integer zero. JSON reads a float, rejected by integer fields.
+    /// - Beyond `f64` range, JSON reports overflow. YAML reads text, rejected by numeric fields.
+    /// - Only YAML accepts hexadecimal, octal and binary integers.
     pub(super) fn parse(self, document: &[u8]) -> Result<PolicySpec, Refused> {
         match self {
             Self::Yaml => {
@@ -133,14 +91,31 @@ impl Format {
     }
 }
 
-/// The typed read of a document's values: a refusal carries the path of the
-/// field the read refused.
+const TWO_KEYS: &str =
+    "the first name of `view.runtimes`, which the document writes too: take this key out";
+
+/// Check for both runtime keys first so the error can name both. The typed read treats
+/// them as one field and would name only one.
 fn placed(values: Value) -> Result<PolicySpec, Refused> {
+    let view = values.get("view").and_then(Value::as_object);
+    if view.is_some_and(|view| view.contains_key("runtimes") && view.contains_key("engines")) {
+        return Err(Refused {
+            path: "view.engines".to_owned(),
+            message: TWO_KEYS.to_owned(),
+            item: false,
+        });
+    }
     serde_path_to_error::deserialize(values).map_err(|refused| {
         let item = matches!(refused.path().iter().next_back(), Some(Segment::Seq { .. }));
+        let renamed = renamed(refused.path());
         let path = refused.path().to_string();
         let message = refused.into_inner().to_string();
-        // The document itself has no name.
+        let message = match renamed {
+            Some((old, new)) if message.starts_with("unknown field") => {
+                format!("the key `{old}` is written `{new}`")
+            }
+            _ => message,
+        };
         let path = if path == "." { String::new() } else { path };
         Refused {
             path: wanted(path, &message),
@@ -150,11 +125,8 @@ fn placed(values: Value) -> Result<PolicySpec, Refused> {
     })
 }
 
-/// `message` with what a writer of YAML does about it, where the typed read
-/// refused a plain word. A number or a boolean where the field takes text
-/// is that text in quotes. A null is a key with nothing under it, or a list
-/// item with nothing in it where the refusal's place is one (`item`): the
-/// key or the item is taken out, or given its text, its list or its map.
+/// For YAML type errors, distinguish an empty list item from an empty key value.
+/// Both read as null but require different advice.
 fn cured(message: String, item: bool) -> String {
     let cure = message
         .strip_prefix("invalid type: ")
@@ -189,10 +161,8 @@ fn cured(message: String, item: bool) -> String {
     }
 }
 
-/// `path` ended by the key a typed read found missing. The map that wants
-/// the key raises that refusal with no key in hand, so the read places it at
-/// the map, the document itself for a key of the root, and the reader's
-/// message names the key. A key a map does not know is placed at itself.
+/// A missing field's path ends at its map (empty at the root). Only the message names
+/// the field. An unknown field already has its own path.
 fn wanted(mut path: String, message: &str) -> String {
     let missing = message
         .strip_prefix("missing field `")
@@ -206,9 +176,22 @@ fn wanted(mut path: String, message: &str) -> String {
     path
 }
 
-/// Why a reader refused a document: the path of the field, where the
-/// refusal is about one, the reader's message, and whether the place is a
-/// list's item, which has no key.
+const RENAMED: [(&str, &str); 2] = [("lines", "load_limits"), ("limits", "rate_limits")];
+
+/// Only suggest a renamed key for an unknown field directly under an admission.
+fn renamed(path: &serde_path_to_error::Path) -> Option<(&'static str, &'static str)> {
+    let mut keys = path.iter().map(|segment| match segment {
+        Segment::Map { key } => Some(key.as_str()),
+        _ => None,
+    });
+    let place = [keys.next(), keys.next(), keys.next(), keys.next()];
+    let [Some(Some("admissions")), Some(Some(_)), Some(Some(key)), None] = place else {
+        return None;
+    };
+    RENAMED.iter().copied().find(|(old, _)| *old == key)
+}
+
+/// An empty path denotes the whole document. A list item has no key for [`cured`] to name.
 pub(super) struct Refused {
     pub(super) path: String,
     pub(super) message: String,
@@ -216,7 +199,6 @@ pub(super) struct Refused {
 }
 
 impl Refused {
-    /// A refusal of the document as a whole.
     fn whole(message: impl fmt::Display) -> Self {
         Self {
             path: String::new(),
@@ -226,46 +208,18 @@ impl Refused {
     }
 }
 
-/// Reads a YAML document once, into the values it reads as, held under two
-/// bounds.
+/// Aliases repeat anchor values, so [`Left`] limits expanded values and text.
+/// The parser may reject nested aliases first. It follows at most 100 aliases per input node.
+/// Lists nest 128 deep, maps with keys 127 because reading a key takes one level.
 ///
-/// A document's bytes do not bound what it reads as: an alias reads as its
-/// anchor's value at each use, so one list of a thousand values under a
-/// thousand aliases is a million values, and one long text under a thousand
-/// aliases is a thousand copies of it. Each value is weighed as it is held,
-/// by the bytes it holds, and the read ends where the weight passes
-/// [`BUILT_A_BYTE`] for each byte of the size bound, or its text alone
-/// [`TEXT_A_BYTE`]. What is held is what was weighed (a list and a map keep
-/// no room they do not fill), and a document is built from it alone: nothing
-/// a document builds is past the bounds either.
+/// JSON has no local tags, so reject them by name on both keys and values. The parser
+/// handles global tags first. Four (`!!int`, `!!float`, `!!bool`, `!!null`) type scalars
+/// or reject invalid text. Others leave scalars as text. None change lists, maps or keys.
 ///
-/// The values are JSON's: a value or a key under a local tag, a number JSON
-/// does not write and a key written twice are each refused by name. A
-/// global tag is read as YAML reads it, by the parser and ahead of this
-/// read: one of the four that type a scalar types it or refuses its text,
-/// any other leaves a scalar its text, and none changes a list, a map or a
-/// key.
-///
-/// What an apply holds beside the file is found by run and bounded by no
-/// form: a search of the heaviest shapes finds at most 367 to 406 bytes for
-/// each byte of the size bound, by the run and the build, and holds every
-/// file under 448, 56 MiB (the measurement
-/// `what_a_file_at_the_bound_holds`, run by name; on Linux every run of the
-/// tests holds its heaviest file to the budget). Two things no bound of the
-/// read sees are the larger part. The parser lists a file's nodes whole
-/// before the first value is read, three nodes to two bytes at the most and
-/// about a hundred bytes a node. And a document's types outweigh the values
-/// they are read from: a binding of nothing is read as one value and held as
-/// a type six values wide.
-/// The heaviest file found writes bindings of nothing to the size bound
-/// beside one profile of a thousand scorers that its aliases share among a
-/// hundred names.
-///
-/// The parser has a limit of its own, a hundred aliases followed for each
-/// node a file writes: a small nest of aliases meets it before either bound
-/// and is refused in the parser's words. It bounds a nest too, in its own
-/// words: a list reads 128 deep, and a map that holds a key 127 deep, the
-/// JSON form's depth, because a key's read holds one level.
+/// `Left` excludes the nodes buffered before this read and the larger typed bindings.
+/// Measure peak memory beyond the file with `what_a_file_at_the_bound_holds`. Its search
+/// found at most 283 bytes per byte of the size limit, below its ceiling of 448 (56 MiB).
+/// On Linux a test also checks one of the heaviest files found against the apply budget.
 pub(super) fn read_yaml(document: &[u8]) -> Result<Value, String> {
     let left = Left::whole();
     Weighed(&left)
@@ -273,14 +227,8 @@ pub(super) fn read_yaml(document: &[u8]) -> Result<Value, String> {
         .map_err(|error| worded(error.to_string()))
 }
 
-/// A refusal of the YAML read, with a key that is a list or a map refused
-/// as it was where the parser's string entry read a key: it wants a key of
-/// text. A key is asked of the enum entry ([`Key`]), which words such a key
-/// as wanting a tag, and a writer who adds one is refused again.
-///
-/// The rewording is by the parser's whole phrase, for each of the two
-/// kinds: a document that writes that phrase as text of its own has it
-/// reworded in a refusal that quotes the text.
+/// The enum entry for [`Key`] asks for a tag on list and map keys, but a tag would
+/// also fail. Replacement affects even quoted input containing the exact phrase.
 fn worded(refusal: String) -> String {
     ["sequence", "map"].iter().fold(refusal, |refusal, kind| {
         refusal.replace(
@@ -290,22 +238,11 @@ fn worded(refusal: String) -> String {
     })
 }
 
-/// Reads a JSON document once, into the values it reads as, by the visitor
-/// a YAML document's values are read by ([`read_yaml`]). A key written
-/// twice is refused by name, a field's as a map's, at the place where its
-/// map ends. A JSON document has no alias, so one of the size bound is
-/// under both bounds of the read: its densest form, a list of one-digit
-/// numbers, builds one value for each two bytes. The library has a limit
-/// of its own: a document nested 128 deep is refused in the library's
-/// words.
-///
-/// The document is not built from its bytes. That read asks the JSON
-/// library for a single-precision number where a single stands, and the
-/// library answers by its build. With its exact reading it refuses a number
-/// past single precision and rounds a long number straight to a single,
-/// and without it does neither. A value is the nearest double in every
-/// build that asks for the exact reading, and this crate's manifest asks
-/// for it.
+/// Direct JSON parsing into `f32` rejects single-precision overflow and rounds long numbers
+/// straight to `f32` only with `float_roundtrip`. The manifest enables it so intermediate
+/// values round to the nearest `f64`. The parser rejects nesting at depth 128.
+/// JSON has no aliases and fits both budgets in [`Left`] within the input limit. Even a
+/// dense array of single digits builds one value per two bytes.
 fn read_json(document: &[u8]) -> Result<Value, serde_json::Error> {
     let left = Left::whole();
     let mut reader = serde_json::Deserializer::from_slice(document);
@@ -314,16 +251,15 @@ fn read_json(document: &[u8]) -> Result<Value, serde_json::Error> {
     Ok(values)
 }
 
-/// What a read has left of a document's two bounds.
+/// Both budgets use [`MAX_DOCUMENT_BYTES`] even for small files, so they can share profiles
+/// by alias. Charge values and keys for storage, and their text against both budgets.
+/// Size maps and shrink lists to avoid retaining uncounted capacity.
 struct Left {
-    /// Of the bytes it may build.
     built: Cell<usize>,
-    /// Of the text it may read as.
     text: Cell<usize>,
 }
 
 impl Left {
-    /// The two bounds, whole: those of a document of the size bound.
     fn whole() -> Self {
         let bytes = usize::try_from(MAX_DOCUMENT_BYTES).unwrap_or(usize::MAX);
         Self {
@@ -333,7 +269,6 @@ impl Left {
         }
     }
 
-    /// `bytes` more built.
     fn hold<E: de::Error>(&self, bytes: usize) -> Result<(), E> {
         let Some(left) = self.built.get().checked_sub(bytes) else {
             return Err(E::custom(format_args!(
@@ -344,7 +279,6 @@ impl Left {
         Ok(())
     }
 
-    /// `bytes` more of text, read and built.
     fn read<E: de::Error>(&self, bytes: usize) -> Result<(), E> {
         let Some(left) = self.text.get().checked_sub(bytes) else {
             return Err(E::custom(format_args!(
@@ -356,12 +290,11 @@ impl Left {
     }
 }
 
-/// One node of a document, read into its value against what the bounds have
-/// left.
+/// The shared visitor rejects nonfinite numbers by value and duplicate keys by name.
+/// In JSON the duplicate's location is the end of its map.
 struct Weighed<'a>(&'a Left);
 
 impl Weighed<'_> {
-    /// One value more, of `text` bytes of text.
     fn weigh<E: de::Error>(&self, text: usize) -> Result<(), E> {
         self.0.hold(NODE)?;
         self.0.read(text)
@@ -405,8 +338,6 @@ impl<'de> Visitor<'de> for Weighed<'_> {
             .ok_or_else(|| E::custom(format_args!("the number {value} is none JSON writes")))
     }
 
-    /// A whole number past 64 bits reads as a fraction, as the JSON form
-    /// reads it.
     fn visit_i128<E: de::Error>(self, value: i128) -> Result<Value, E> {
         self.visit_f64(value as f64)
     }
@@ -420,8 +351,6 @@ impl<'de> Visitor<'de> for Weighed<'_> {
         Ok(Value::String(text.to_owned()))
     }
 
-    /// A value under a local tag, refused by the tag's name: JSON has no
-    /// form for one. A global tag does not come here: the parser reads it.
     fn visit_enum<A: EnumAccess<'de>>(self, tagged: A) -> Result<Value, A::Error> {
         let (tag, _) = tagged.variant::<String>()?;
         Err(local_tag(&tag))
@@ -481,8 +410,6 @@ impl<'de> Visitor<'de> for Weighed<'_> {
     }
 }
 
-/// The refusal of a local tag by its name, a value's and a key's in the same
-/// words.
 fn local_tag<E: de::Error>(tag: &str) -> E {
     E::custom(format_args!(
         "the tag `!{}` is none JSON writes: take the tag out",
@@ -490,13 +417,8 @@ fn local_tag<E: de::Error>(tag: &str) -> E {
     ))
 }
 
-/// A map's key, read as its text: a key that looks like a number is its
-/// digits. A key under a local tag is refused by the tag's name, as a value
-/// under one is.
-///
-/// A parser's string entry hands a key's text and no tag. So a key is asked
-/// of the enum entry, the one entry that hands a key's tag over, and what
-/// that entry hands is read by [`KeyVariant`].
+/// Keep keys as text, even numeric keys. Only the enum entry exposes local tags so
+/// [`KeyVariant`] can reject them. The string entry would silently discard the tag.
 struct Key<'a>(&'a Left);
 
 impl<'de> DeserializeSeed<'de> for Key<'_> {
@@ -525,11 +447,8 @@ impl<'de> Visitor<'de> for Key<'_> {
     }
 }
 
-/// A key as a parser's enum entry hands it over, asked for a newtype struct
-/// to tell the two things it may be. A key with no local tag is the
-/// document's own reader, still in front of the key: the string entry reads
-/// its text ([`Key`]). A key under a local tag is the tag's name, and that
-/// is the refusal.
+/// Request a newtype to distinguish keys without a local tag (the reader is still at
+/// the key) from locally tagged keys (the string is the tag name to reject).
 struct KeyVariant<'a>(&'a Left);
 
 impl<'de> DeserializeSeed<'de> for KeyVariant<'_> {

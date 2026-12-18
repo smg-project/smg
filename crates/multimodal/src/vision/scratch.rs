@@ -1,29 +1,25 @@
 //! Recycling pools for the large per-image vision buffers.
 //!
-//! The preprocess pipeline allocates tens of MB per image (the [C, H, W] f32
-//! tensor and the batched patch buffer are each large).
-//! Freshly-allocated buffers of this size bypass the allocator's reuse paths
-//! (glibc caps non-main-arena chunks at 64 MB and mmaps anything larger or
-//! colder), so every image pays tens of thousands of minor page faults; the
-//! fault path serializes process-wide and caps the data plane's effective
-//! parallelism. Recycling keeps the pages mapped and hot.
+//! The preprocess pipeline allocates tens of MB per image (the [C, H, W] f32 tensor and the
+//! batched patch buffer are each large). Freshly allocated buffers of this size bypass the
+//! allocator's reuse paths (glibc caps non-main-arena chunks at 64 MB and mmaps anything larger or
+//! colder), so every image pays tens of thousands of minor page faults; the fault path serializes
+//! process-wide and caps the data plane's effective parallelism. Recycling keeps the pages mapped
+//! and hot.
 //!
-//! A lock-free thread-local pool serves same-thread take/give (preprocess
-//! internals run on blocking-pool threads). The pool is capped to bound
-//! residency; buffers beyond the cap are dropped. A thread keeps buffers only
-//! once it has taken from the pool: a tensor's consuming write may run on a
-//! thread that never preprocesses (a runtime worker), and a pool there would
-//! hold the storage for the life of the thread without ever handing it out.
-//!
-//! A give on such a thread lays a buffer of [`SHELF_FLOOR`] bytes or more on
-//! one shelf the process shares, and a take that its own thread's pool does
-//! not serve reads the shelf before it allocates: so a tensor preprocessed on
-//! one thread and sent from another goes round, where each request allocated
-//! one and freed it. The shelf keeps at most [`SHELF_BOUND`] bytes, beside
-//! what the buffer pool keeps, and is emptied by the same call
-//! ([`trim_if_quiet`](crate::buffer_pool::trim_if_quiet)): a buffer no take
-//! needed for a whole period is freed. A shorter buffer never reaches the
-//! shelf's lock: its give on such a thread is a plain drop.
+//! - Thread pool: lock-free and thread-local, serves same-thread take/give (preprocess internals
+//!   run on blocking-pool threads). Capped in buffers and in the bytes of each: buffers beyond the
+//!   cap are dropped, and one above [`THREAD_BUFFER_BOUND`] goes to the shelf below.
+//! - A thread keeps buffers only once it has taken from the pool: a tensor's consuming write may
+//!   run on a thread that never preprocesses (a runtime worker), and a pool there would hold the
+//!   storage for the life of the thread without ever handing it out.
+//! - Shelf: a give on such a thread lays a buffer of [`SHELF_FLOOR`] bytes or more on one shelf
+//!   the process shares, and a take that its own thread's pool does not serve reads the shelf
+//!   before it allocates, so a tensor preprocessed on one thread and sent from another goes
+//!   round. The shelf keeps at most [`SHELF_BOUND`] bytes, beside what the buffer pool keeps, and
+//!   is emptied by the same call ([`trim_if_quiet`](crate::buffer_pool::trim_if_quiet)): a buffer
+//!   no take needed for a whole period is freed. A shorter buffer never reaches the shelf's lock:
+//!   its give on such a thread is a plain drop.
 
 use std::{
     cell::RefCell,
@@ -34,10 +30,13 @@ use std::{
 
 use crate::buffer_pool;
 
-/// Max recycled buffers kept per thread per class; excess is dropped. The
-/// vision path holds at most a couple of live tensors per request, so a small
-/// cap captures same-thread reuse.
+/// Max recycled buffers kept per thread per class; excess is dropped. The vision path holds at
+/// most a couple of live tensors per request, so a small cap captures same-thread reuse.
 const MAX_THREAD_POOLED: usize = 2;
+
+/// The largest buffer a thread keeps for itself, in bytes of capacity; a larger one goes to the
+/// shelf. With [`MAX_THREAD_POOLED`] it bounds what a thread keeps for its life.
+const THREAD_BUFFER_BOUND: usize = 64 << 20;
 
 /// The shortest buffer the shelf keeps or hands out, in bytes: below it a
 /// take and a give stay on their thread and take no lock.
@@ -91,7 +90,6 @@ impl<T> Shelf<T> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The bytes a buffer of `cap` elements holds.
     const fn bytes(cap: usize) -> usize {
         cap.saturating_mul(size_of::<T>())
     }
@@ -121,9 +119,8 @@ impl<T> Shelf<T> {
         Some(buffer)
     }
 
-    /// `buffer` for a later take of any thread: kept where it holds
-    /// [`SHELF_FLOOR`] bytes or more and the bound has room, freed as
-    /// before otherwise, after the lock is released.
+    /// `buffer` for a later take of any thread: kept where it holds [`SHELF_FLOOR`] bytes or more
+    /// and the bound has room, dropped otherwise, after the lock is released.
     fn give(&self, buffer: Vec<T>) {
         let bytes = Self::bytes(buffer.capacity());
         if bytes < SHELF_FLOOR {
@@ -230,15 +227,14 @@ macro_rules! pool_impl {
             v
         }
 
-        /// Return a buffer for reuse by a later take. Kept by this thread
-        /// only where it has taken from the pool (one of its producers); on
-        /// any other thread nothing would ever take it there, so the buffer
-        /// goes to the process's shelf for the takes of the threads that
-        /// do, or is dropped where the shelf keeps no buffer of its size or
-        /// has no room. A full pool gives up its smallest buffer for a
-        /// larger one. A give that runs while the thread's locals are being
-        /// destroyed, behind the pool's own slot (a buffer dropped by another
-        /// local's destructor), drops the buffer.
+        /// Return a buffer for reuse by a later take. This thread keeps it only where it has taken
+        /// from the pool (one of its producers); on any other thread nothing would ever take it
+        /// there, so it goes to the process's shelf for the takes of the threads that do, or is
+        /// dropped where the shelf keeps no buffer of its size or has no room. A buffer of more
+        /// than [`THREAD_BUFFER_BOUND`] bytes takes the same road on a producer. A full pool gives
+        /// up its smallest buffer for a larger one. A give that runs while the thread's locals are
+        /// being destroyed, behind the pool's own slot (a buffer dropped by another local's
+        /// destructor), drops the buffer.
         pub fn $give(v: Vec<$ty>) {
             if v.capacity() == 0 {
                 return;
@@ -247,7 +243,8 @@ macro_rules! pool_impl {
             // the closure is dropped unrun, and the buffer with it.
             let _ = $local.try_with(|p| {
                 let mut p = p.borrow_mut();
-                let Some(kept) = p.as_mut() else {
+                let fits = Shelf::<$ty>::bytes(v.capacity()) <= THREAD_BUFFER_BOUND;
+                let Some(kept) = p.as_mut().filter(|_| fits) else {
                     $shelf.give(v);
                     return;
                 };
@@ -337,6 +334,23 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_keeps_no_buffer_above_its_bound() {
+        std::thread::spawn(|| {
+            drop(take_f32(16));
+            // The bound by its number, 64 MiB, so a bound that moves fails here.
+            let floats = (64 << 20) / size_of::<f32>();
+            give_f32(Vec::with_capacity(floats));
+            assert_eq!(held_f32(), 1, "a buffer of the bound is kept");
+            give_f32(Vec::with_capacity(floats + 1));
+            assert_eq!(held_f32(), 1, "a buffer above the bound is not");
+            // The shelf took it: take it back, so the shelf is left as this test found it.
+            drop(take_f32_cap(floats + 1));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn a_thread_that_never_took_keeps_nothing() {
         std::thread::spawn(|| {
             give_f32(vec![0.0; 16]);
@@ -416,9 +430,8 @@ mod tests {
         .unwrap();
     }
 
-    /// A buffer another local's destructor drops reaches the give behind the
-    /// destruction of this thread's pool: it is dropped. `LocalKey::with`
-    /// panics there, and a panic in a destructor of a local ends the process.
+    /// A buffer another local's destructor gives behind the pool's destruction is dropped:
+    /// `LocalKey::with` panics there, and a panic in a local's destructor ends the process.
     #[test]
     fn a_give_behind_the_thread_s_pool_is_a_plain_drop() {
         struct GivesAtExit(RefCell<Vec<f32>>);

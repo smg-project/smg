@@ -1,0 +1,19 @@
+shows: The generation a spec writes is the one the gateway's engine states, and the spec was applied once.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: chat }
+
+expect:
+  - answers: { of: chat, status: 200 }
+  - metric:
+      name: smg_policy_spec_generation
+      is: 7
+  # The start puts the spec in force; nothing applies another.
+  - metric:
+      name: smg_policy_spec_apply_total
+      labels: { result: applied }
+      is: 1
+  - received: { a: 1 }

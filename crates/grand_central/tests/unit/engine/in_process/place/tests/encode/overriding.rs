@@ -22,7 +22,7 @@ fn an_encode_request_that_names_its_profile_keeps_the_bindings_encode_side() {
         },
         "bindings": [{
             "plan": "epd",
-            "profiles": { "encode": "first", "prefill": "first", "decode": "first" },
+            "profile": { "encode": "first", "prefill": "first", "decode": "first" },
             "override": "allowed"
         }]
     }"#;

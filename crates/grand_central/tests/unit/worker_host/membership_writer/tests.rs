@@ -19,7 +19,7 @@ use crate::{
     },
     service::replication::{Event, Log},
     store::{
-        membership::{self, FactPastBound},
+        membership::{self, FactPastBound, Incarnations},
         HealthPolicy, MembershipChange, MemoryStore, Position, Registrant, Signals, WorkerFacts,
         WorkerRow, WorkerStatus,
     },
@@ -76,19 +76,25 @@ macro_rules! over_the_table {
     };
 }
 
+mod encode;
 mod engine_id;
 mod expectations;
 mod lives;
 mod ranks;
+mod references;
 mod removal;
 mod term;
+mod vision;
 mod window;
 
 #[cfg(feature = "controller")]
 pub(crate) use self::{
+    encode::check_encode,
     expectations::{check_event_signal, check_expectations},
     ranks::{check_one_row, check_rank_rows},
+    references::check_references,
     removal::{check_guard, check_health_scope, check_maker, check_provider},
+    vision::check_vision,
     window::check_window,
 };
 
@@ -99,6 +105,7 @@ pub(crate) use self::{
 pub(crate) struct StoreDoor {
     store: Arc<MemoryStore>,
     base: u64,
+    lives: Incarnations,
 }
 
 impl StoreDoor {
@@ -106,6 +113,7 @@ impl StoreDoor {
         Self {
             store,
             base: membership::base(),
+            lives: Incarnations::after(0),
         }
     }
 }
@@ -114,7 +122,7 @@ impl Turn for StoreDoor {
     over_the_table!(store);
 
     fn life(&self) -> Result<u64, MembershipWriteRefused> {
-        Ok(membership::life(0, self.base, self.store.epoch()))
+        Ok(self.lives.next(0, self.base).expect("room for a new life"))
     }
 
     fn room(&self, _: &WorkerFacts, _: &Registrant) -> Result<(), MembershipWriteRefused> {
@@ -141,7 +149,7 @@ impl MembershipWriter for StoreDoor {
         over: Option<Over<'_>>,
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
         stating(built, over, found::stated, |rows| {
-            lay(self, maker, expect, rows)
+            lay(self, maker, expect, rows, |_| Ok(()))
         })
     }
 
@@ -173,6 +181,7 @@ pub(crate) struct HolderDoor {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
     base: u64,
+    lives: Incarnations,
 }
 
 impl HolderDoor {
@@ -181,6 +190,7 @@ impl HolderDoor {
             store,
             objects,
             base: membership::base(),
+            lives: Incarnations::after(0),
         }
     }
 }
@@ -219,7 +229,7 @@ impl Turn for HolderDoor {
     }
 
     fn life(&self) -> Result<u64, MembershipWriteRefused> {
-        Ok(membership::life(0, self.base, self.store.epoch()))
+        Ok(self.lives.next(0, self.base).expect("room for a new life"))
     }
 
     fn room(&self, _: &WorkerFacts, _: &Registrant) -> Result<(), MembershipWriteRefused> {
@@ -246,7 +256,7 @@ impl MembershipWriter for HolderDoor {
         over: Option<Over<'_>>,
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
         stating(built, over, found::stated, |rows| {
-            lay(self, maker, expect, rows)
+            lay(self, maker, expect, rows, |_| Ok(()))
         })
     }
 
@@ -320,7 +330,7 @@ impl Rows for StoreDoor {
         expect: Precondition,
         rows: &[Stated<'_>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
-        lay(self, maker, expect, rows)
+        lay(self, maker, expect, rows, |_| Ok(()))
     }
 
     fn read(&self, id: WorkerId) -> Option<WorkerRow> {
@@ -438,6 +448,7 @@ fn a_row_awaits_its_connect_signal_with_its_checks_off_unless_ready_or_draining(
             ..WorkerFacts::default()
         },
         status,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
     };
@@ -494,7 +505,8 @@ fn a_fact_past_its_bound_writes_nothing() {
             &[Stated {
                 url: URL,
                 state: &|_| invalid.clone()
-            }]
+            }],
+            |_| Ok(())
         ),
         Err(no.clone())
     );
@@ -506,7 +518,8 @@ fn a_fact_past_its_bound_writes_nothing() {
             &[Stated {
                 url: URL,
                 state: &|_| stated()
-            }]
+            }],
+            |_| Ok(())
         ),
         Err(MembershipWriteRefused::Past(FactPastBound {
             fact: "row",
@@ -960,15 +973,14 @@ mod decided {
         assert_eq!(paired, [false, false, true, true]);
     }
 
-    /// A refresh that turns a worker's vision off starts another life,
-    /// as one that changes a demand fact does: the door reads the bit
-    /// as a hard demand. The row that took images is gone when the
-    /// write is answered. Once the holder has laid the new row, a
-    /// request that needs vision is decided over nobody, and one that
-    /// needs none is placed on the new life, which is handed the old
-    /// one's status.
+    /// A registration that turns a worker's vision off is written in
+    /// place, as one that changes a demand fact is: the door reads the
+    /// bit as a hard demand, and the worker keeps its id and its
+    /// status. Once the holder has laid the row again, a request that
+    /// needs vision is decided over nobody, and one that needs none is
+    /// placed on the same worker.
     #[test]
-    fn a_changed_vision_is_another_life_and_the_new_one_takes_no_image() {
+    fn a_changed_vision_is_written_in_place_and_the_worker_takes_no_image() {
         let (store, door) = door();
         let maker = Registrant::provider("pool", "first").expect("a maker");
         let seeing = |vision| WorkerFacts {
@@ -978,7 +990,7 @@ mod decided {
         };
         door.found(&maker, Precondition::Any, URL, &|_| seeing(true))
             .expect("registered");
-        // Its checks are on: a check's word makes the first life ready.
+        // Its checks are on: a check's word makes the row ready.
         let pending = store.by_key(URL).expect("the registered row");
         store
             .set_status(pending.id, WorkerStatus::Ready, pending.revision)
@@ -1008,17 +1020,14 @@ mod decided {
         assert_eq!(target.targets.first().map(|target| target.id), Some(old.id));
 
         let wrote = door.found(&maker, Precondition::Any, URL, &|_| seeing(false));
-        let row = store.by_key(URL).expect("the replaced row");
-        assert_eq!(
-            wrote,
-            Ok(MembershipWriteOutcome::Another {
-                old: old.id,
-                new: row.id
-            })
-        );
-        assert_eq!(store.row(old.id), None);
+        assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(old.id)));
+        let row = store.by_key(URL).expect("the row that stands");
         assert!(!row.facts.vision);
-        assert_eq!(row.status, WorkerStatus::Ready, "handed on by the store");
+        assert_eq!(
+            (row.id, row.status, row.revision),
+            (old.id, WorkerStatus::Ready, old.revision + 1),
+            "the row's own id and status"
+        );
 
         let refused = decide(true);
         assert!(
@@ -1027,6 +1036,6 @@ mod decided {
         );
         let plain = decide(false);
         let target = plain.decision.pick().expect("the request needs no vision");
-        assert_eq!(target.targets.first().map(|target| target.id), Some(row.id));
+        assert_eq!(target.targets.first().map(|target| target.id), Some(old.id));
     }
 }

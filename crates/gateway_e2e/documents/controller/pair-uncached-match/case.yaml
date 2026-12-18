@@ -1,0 +1,7 @@
+kind: refused
+command: smg-grand-central --spec-file
+spec: spec.yaml
+exit: 1
+contains:
+  - "bindings[0].match.uncached_tokens"
+  - "the uncached-tokens matcher is not in this build"

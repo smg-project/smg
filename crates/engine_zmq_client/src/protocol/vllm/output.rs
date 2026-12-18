@@ -53,9 +53,8 @@ pub enum EngineCoreFinishReason {
     /// The request was aborted by the client.
     Abort = 2,
     /// A request-level error occurred. The engine calls it retryable; from
-    /// 0.33 on it may name a cause that says whether this one is (the decoder
-    /// logs a cause it is sent and nothing where none is sent;
-    /// [`EngineCoreOutput`] does not carry it).
+    /// 0.33 on it may name a cause that says whether this one is
+    /// ([`EngineCoreOutput::error`]).
     Error = 3,
     /// A repetitive token pattern was detected.
     Repetition = 4,
@@ -123,6 +122,10 @@ pub struct EngineCoreOutput {
     /// Per-request speculative-decoding counters, on the final output only
     /// (vLLM `--per-request-spec-decode-metrics`).
     pub spec_decode_metrics: Option<Box<SpecDecodeMetrics>>,
+    /// The cause the engine names on an output it ends with
+    /// [`EngineCoreFinishReason::Error`] (vLLM 0.33 on); `None` where it
+    /// names none.
+    pub error: Option<Box<RequestError>>,
 }
 
 /// vLLM's `RequestSpecDecodeMetrics` (a dataclass, so a msgpack map): the
@@ -143,11 +146,11 @@ pub struct SpecDecodeMetrics {
 
 /// The cause an engine names on an output it ends with
 /// [`EngineCoreFinishReason::Error`]: vLLM's `RequestError` (a dataclass, so
-/// a msgpack map), sent from 0.33 on. Informational, so the wire decodes it
-/// leniently, like [`SpecDecodeMetrics`]; a map that lacks the code or the
-/// message is not this cause and reads as absent.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct RequestError {
+/// a msgpack map), sent from 0.33 on. The wire decodes it leniently, like
+/// [`SpecDecodeMetrics`]; a map that lacks the code or the message is not
+/// this cause and reads as absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestError {
     /// The engine's class of the failure (`validation_error`,
     /// `engine_paused`).
     code: String,
@@ -156,6 +159,19 @@ struct RequestError {
     /// where the map has no mark, as the engine's own default is.
     #[serde(default)]
     retryable: bool,
+}
+
+impl RequestError {
+    /// The engine's class of the failure: `validation_error` for a request
+    /// the engine refused (a constraint it could not compile), or another.
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// The engine's own account of the failure.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
 }
 
 /// Decode an informational column without failing the frame: an explicit
@@ -215,6 +231,8 @@ impl Serialize for EngineCoreOutput {
             mm_cache_miss_hashes: self.mm_cache_miss_hashes.as_deref(),
             new_sampling_mask: self.new_sampling_mask.as_deref(),
             spec_decode_metrics: self.spec_decode_metrics.as_deref(),
+            prompt_token_id_logprobs: (),
+            error: self.error.as_deref(),
         }
         .serialize(serializer)
     }
@@ -283,8 +301,7 @@ impl WireEngineCoreOutput {
     /// Resolve the wire-format logprobs using the aux frames.
     fn resolve(self, frames: &[Bytes]) -> Result<EngineCoreOutput> {
         // A vLLM release from 0.33 on names the cause of an error finish in
-        // this column. The request's status does not carry it, so it goes to
-        // the log.
+        // this column: it goes to the log and rides the output.
         if let Some(error) = &self.error {
             tracing::warn!(
                 request_id = self.request_id.as_str(),
@@ -322,6 +339,7 @@ impl WireEngineCoreOutput {
             mm_cache_miss_hashes: self.mm_cache_miss_hashes,
             new_sampling_mask: self.new_sampling_mask,
             spec_decode_metrics: self.spec_decode_metrics,
+            error: self.error,
         })
     }
 }
@@ -347,6 +365,9 @@ struct WireEngineCoreOutputRef<'a> {
     mm_cache_miss_hashes: Option<&'a [String]>,
     new_sampling_mask: Option<&'a OpaqueValue>,
     spec_decode_metrics: Option<&'a SpecDecodeMetrics>,
+    /// Never written: a nil.
+    prompt_token_id_logprobs: (),
+    error: Option<&'a RequestError>,
 }
 
 /// Raw Python/msgpack engine-core output envelope. Mirrors Python
@@ -872,7 +893,7 @@ mod tests {
             Some(&metrics)
         );
 
-        // Rewrite the encoded metrics map (the output array's last element).
+        // Rewrite the encoded metrics map (the output array's one map).
         type MapEdit = dyn Fn(&mut Vec<(Value, Value)>);
         let re_encode = |edit: &MapEdit| {
             let mut value = decode_value(&encoded_frame(&outputs)[0]).unwrap();
@@ -885,9 +906,13 @@ mod tests {
             let Value::Array(fields) = &mut items[0] else {
                 panic!("output")
             };
-            let Value::Map(map) = fields.last_mut().unwrap() else {
-                panic!("metrics map")
-            };
+            let map = fields
+                .iter_mut()
+                .find_map(|field| match field {
+                    Value::Map(map) => Some(map),
+                    _ => None,
+                })
+                .expect("metrics map");
             edit(map);
             vec![Bytes::from(encode_msgpack(&value).unwrap())]
         };
@@ -1227,7 +1252,7 @@ mod tests {
                 finish_reason: Some(EngineCoreFinishReason::Error),
                 ..Default::default()
             });
-            output.extend([rmpv::Value::Nil, error]);
+            *output.last_mut().unwrap() = error;
             let frame = Bytes::from(encode_value(&rmpv::Value::Array(output)));
             decode_within_frame(&frame, || {
                 decode_msgpack::<TrailingTolerant<WireEngineCoreOutput>>(&frame)
@@ -1483,7 +1508,7 @@ mod tests {
     fn an_output_keeps_its_rare_payloads_boxed() {
         let inline = size_of::<EngineCoreOutput>();
         assert!(
-            inline <= 288,
+            inline <= 296,
             "EngineCoreOutput is {inline} bytes inline; a payload most outputs do not carry belongs in a box"
         );
     }

@@ -10,7 +10,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+use base64::engine::{general_purpose::PAD, simd::Simd};
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+use base64::engine::{general_purpose::STANDARD, GeneralPurpose};
+use base64::Engine;
 use bytes::Bytes;
 use image::{
     codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder},
@@ -22,9 +32,10 @@ use opencv::{
     prelude::*,
     videoio,
 };
+use rand::RngExt;
 use reqwest::{header::LOCATION, redirect, Client, StatusCode};
 use tokio::{fs, io::AsyncReadExt, process::Command, task, time};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use url::Url;
 
 #[cfg(feature = "opencv-video")]
@@ -35,7 +46,7 @@ use crate::{
     data_url::{base64_payload, data_url_payload},
     fetch_policy::{MediaHostPolicy, MediaHostResolver},
     hasher::{hash_audio, hash_image_with_transparency, hash_video_with_config},
-    jpeg_turbo::{decode_jpeg_rgb, end_is_served, header_part, is_jpeg},
+    jpeg_turbo::{decode_jpeg_rgb_beside, end_is_served, header_part, is_jpeg},
     types::{ImageSize, TransparencyPolicy},
     video_seek::{FrameTable, SeekPlan, SeekSegment},
     vision::{orientation::oriented, transforms::resize_catmull_rom_rgb},
@@ -68,8 +79,9 @@ const DEFAULT_VIDEO_MAX_DECODE_PIXELS: u64 = 1_000_000_000_000;
 const SEEK_PLAN_MIN_FRAMES: usize = 1024;
 const SEEK_PLAN_MIN_FRAMES_PER_PICK: usize = 128;
 /// What is kept of a decoder or probe command's diagnostics, and what is
-/// read of a command that answers on standard output in a short text.
-const VIDEO_COMMAND_TEXT_BYTES: usize = 1024 * 1024;
+/// read of a command that answers on standard output in a short text: of
+/// the audio commands as of the video ones.
+pub(crate) const VIDEO_COMMAND_TEXT_BYTES: usize = 1024 * 1024;
 const DEFAULT_AUDIO_MAX_INPUT_BYTES: usize = 256 * 1024 * 1024;
 const _: () = assert!(DEFAULT_VIDEO_MAX_INPUT_BYTES < DEFAULT_VIDEO_MAX_DECODED_BYTES);
 static VIDEO_DECODE_BACKEND: OnceLock<Option<String>> = OnceLock::new();
@@ -101,15 +113,99 @@ use super::{
     },
 };
 
-/// Budget for one image or audio fetch by URL, from connecting to the last
-/// byte of the body.
+/// Budget for one image or audio fetch attempt by URL, from connecting to the
+/// last byte of the body.
 pub const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-/// Budget for one video fetch by URL, from connecting to the last byte of
-/// the body. A clip is many times the size of an image, and the serving
+/// Budget for one video fetch attempt by URL, from connecting to the last byte
+/// of the body. A clip is many times the size of an image, and the serving
 /// engine's own loader gives a video several times what it gives an image
 /// (30 s against 5 s): under an image-sized budget a clip the engine's own
 /// server answers times out here.
 pub const DEFAULT_VIDEO_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default retry count for transient HTTP media URL fetch failures (`0`
+/// disables retries for backwards compatibility).
+pub const DEFAULT_FETCH_MAX_RETRIES: u32 = 0;
+/// Default initial backoff delay before the first retry, in milliseconds.
+pub const DEFAULT_FETCH_INITIAL_BACKOFF_MS: u64 = 50;
+/// Default upper bound on the exponential backoff delay, in milliseconds.
+pub const DEFAULT_FETCH_MAX_BACKOFF_MS: u64 = 5_000;
+/// Default exponential backoff multiplier applied per retry attempt.
+pub const DEFAULT_FETCH_BACKOFF_MULTIPLIER: f32 = 1.5;
+/// Default symmetric jitter factor (`D' = D * (1 + U[-j, +j])`).
+pub const DEFAULT_FETCH_JITTER_FACTOR: f32 = 0.2;
+
+/// Retry policy for transient HTTP media URL fetch failures.
+///
+/// Uses exponential backoff with symmetric jitter matching the gateway's
+/// request retry backoff (`D = min(initial * multiplier^attempt, max)`,
+/// `D' = D * (1 + U[-jitter, +jitter])`, clamped to `max_backoff_ms`).
+/// Retries are disabled by default (`max_retries = 0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaFetchRetryConfig {
+    /// Maximum retries after the initial attempt fails (`0` disables retries).
+    pub max_retries: u32,
+    /// Initial backoff delay before the first retry, in milliseconds.
+    pub initial_backoff_ms: u64,
+    /// Upper bound on the computed backoff delay, in milliseconds.
+    pub max_backoff_ms: u64,
+    /// Exponential multiplier applied per retry attempt (`>= 1.0`).
+    pub backoff_multiplier: f32,
+    /// Symmetric jitter factor in `0.0..=1.0`.
+    pub jitter_factor: f32,
+}
+
+impl Default for MediaFetchRetryConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_FETCH_MAX_RETRIES,
+            initial_backoff_ms: DEFAULT_FETCH_INITIAL_BACKOFF_MS,
+            max_backoff_ms: DEFAULT_FETCH_MAX_BACKOFF_MS,
+            backoff_multiplier: DEFAULT_FETCH_BACKOFF_MULTIPLIER,
+            jitter_factor: DEFAULT_FETCH_JITTER_FACTOR,
+        }
+    }
+}
+
+impl MediaFetchRetryConfig {
+    /// Compute the backoff wait before retry `retry_index` (0-based).
+    ///
+    /// Non-finite or out-of-range multipliers and jitter factors are clamped so
+    /// delay calculation never overflows or panics, and the returned duration
+    /// never exceeds `max_backoff_ms`.
+    pub fn backoff_delay(&self, retry_index: u32) -> Duration {
+        let max_ms = self.max_backoff_ms;
+        if self.initial_backoff_ms == 0 || max_ms == 0 {
+            return Duration::ZERO;
+        }
+        let multiplier = if self.backoff_multiplier.is_finite() && self.backoff_multiplier >= 1.0 {
+            f64::from(self.backoff_multiplier)
+        } else {
+            1.0
+        };
+        let exp = multiplier.powi(retry_index.min(i32::MAX as u32) as i32);
+        let raw_ms = (self.initial_backoff_ms as f64) * exp;
+        let base_ms = if raw_ms.is_finite() && raw_ms >= 0.0 {
+            (raw_ms.round() as u64).min(max_ms)
+        } else {
+            max_ms
+        };
+
+        let jitter = if self.jitter_factor.is_finite() {
+            f64::from(self.jitter_factor).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if jitter > 0.0 {
+            let mut rng = rand::rng();
+            let scale: f64 = rng.random_range(-jitter..=jitter);
+            let delta = (base_ms as f64 * scale).round();
+            let adjusted = (base_ms as f64 + delta).clamp(0.0, max_ms as f64) as u64;
+            return Duration::from_millis(adjusted);
+        }
+
+        Duration::from_millis(base_ms)
+    }
+}
 
 #[derive(Clone)]
 pub struct MediaConnectorConfig {
@@ -126,12 +222,15 @@ pub struct MediaConnectorConfig {
     /// there is one.
     pub allow_private_hosts: bool,
     pub allowed_local_media_path: Option<PathBuf>,
-    /// Budget for one image or audio fetch by URL, connect to last byte;
-    /// zero leaves only the HTTP client's own timeout.
+    /// Per-attempt budget for an image or audio fetch by URL, connect to last
+    /// byte; zero leaves only the HTTP client's own timeout.
     pub fetch_timeout: Duration,
-    /// Budget for one video fetch by URL, connect to last byte; zero leaves
-    /// only the HTTP client's own timeout.
+    /// Per-attempt budget for a video fetch by URL, connect to last byte; zero
+    /// leaves only the HTTP client's own timeout.
     pub video_fetch_timeout: Duration,
+    /// Retry policy for transient HTTP media URL fetch failures (disabled by
+    /// default).
+    pub fetch_retry: MediaFetchRetryConfig,
 }
 
 impl Default for MediaConnectorConfig {
@@ -142,6 +241,7 @@ impl Default for MediaConnectorConfig {
             allowed_local_media_path: None,
             fetch_timeout: DEFAULT_FETCH_TIMEOUT,
             video_fetch_timeout: DEFAULT_VIDEO_FETCH_TIMEOUT,
+            fetch_retry: MediaFetchRetryConfig::default(),
         }
     }
 }
@@ -498,6 +598,7 @@ pub struct MediaConnector {
     allowed_local_media_path: Option<PathBuf>,
     fetch_timeout: Duration,
     video_fetch_timeout: Duration,
+    fetch_retry: MediaFetchRetryConfig,
     reserve_bytes: Option<Arc<ByteReservation<'static>>>,
 }
 
@@ -534,6 +635,7 @@ impl MediaConnector {
             allowed_local_media_path,
             fetch_timeout: config.fetch_timeout,
             video_fetch_timeout: config.video_fetch_timeout,
+            fetch_retry: config.fetch_retry,
             reserve_bytes: None,
         })
     }
@@ -902,18 +1004,14 @@ impl MediaConnector {
         .await
     }
 
-    /// `GET` `url` under `budget`, from connecting to the last byte of the
-    /// body, with the body held to `limit` bytes. Running out of the budget
-    /// in either phase (before the headers, or while the body arrives) is
-    /// reported as the timeout it is, with the URL and the budget.
+    /// Fetch HTTP media bytes with bounded retries on transient failures.
     ///
-    /// Every hop is held to the connector's scheme rule and admitted under
-    /// the host policy before it is connected: the URL the request named and
-    /// each redirect target, by name against the allow-list and by address
-    /// against the address policy, with the checked addresses pinned for the
-    /// client's resolver while the hop connects. A redirect the policy
-    /// refuses is reported with its target; the chain is followed at most
-    /// [`MAX_REDIRECTS`] times, under the one budget.
+    /// Runs up to `1 + fetch_retry.max_retries` attempts. Each attempt starts
+    /// from `url`, re-validates every hop under the host policy, and has its
+    /// own `budget`, with exponential backoff between failed attempts (worst-case
+    /// latency is `(1 + max_retries) * budget` plus backoff delays). Byte
+    /// reservations carry their peak across retries so a broken mid-body
+    /// transfer does not double-charge the caller's request budget.
     async fn fetch_http_bytes(
         &self,
         url: &Url,
@@ -929,6 +1027,57 @@ impl MediaConnector {
                 url.scheme().to_string(),
             ));
         }
+
+        let max_retries = self.fetch_retry.max_retries;
+        let mut reserved_peak = 0usize;
+        let mut attempt = 0u32;
+        loop {
+            match self
+                .fetch_http_bytes_once(url, budget, limit, media, &mut reserved_peak)
+                .await
+            {
+                Ok(bytes) => return Ok(bytes),
+                Err(err) if attempt < max_retries && is_retryable_fetch_error(&err) => {
+                    let delay = self.fetch_retry.backoff_delay(attempt);
+                    attempt += 1;
+                    warn!(
+                        url = %redact_url_for_log(url),
+                        media,
+                        attempt,
+                        max_retries,
+                        delay_ms = delay.as_millis() as u64,
+                        reason = %retry_error_summary(&err),
+                        "transient media fetch failure; retrying"
+                    );
+                    if !delay.is_zero() {
+                        time::sleep(delay).await;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// `GET` `url` once under `budget`, from connecting to the last byte of the
+    /// body, with the body held to `limit` bytes. Running out of the budget in
+    /// either phase (before the headers, or while the body arrives) is reported
+    /// as the timeout it is, with the URL and the budget.
+    ///
+    /// Every hop is held to the connector's scheme rule and admitted under
+    /// the host policy before it is connected: the URL the request named and
+    /// each redirect target, by name against the allow-list and by address
+    /// against the address policy, with the checked addresses pinned for the
+    /// client's resolver while the hop connects. A redirect the policy
+    /// refuses is reported with its target; the chain is followed at most
+    /// [`MAX_REDIRECTS`] times, under the one budget.
+    async fn fetch_http_bytes_once(
+        &self,
+        url: &Url,
+        budget: Duration,
+        limit: usize,
+        media: &'static str,
+        reserved_peak: &mut usize,
+    ) -> Result<Bytes, MediaConnectorError> {
         let started = Instant::now();
         let timed_out = || MediaConnectorError::Timeout {
             url: url.to_string(),
@@ -995,12 +1144,18 @@ impl MediaConnector {
             }
 
             let resp = resp.error_for_status()?;
-            return collect_http_body_with_limit(resp, limit, media, self.byte_reservation(media))
-                .await
-                .map_err(|err| match err {
-                    MediaConnectorError::Http(http) if http.is_timeout() => timed_out(),
-                    other => other,
-                });
+            return collect_http_body_with_limit_and_peak(
+                resp,
+                limit,
+                media,
+                self.byte_reservation(media),
+                reserved_peak,
+            )
+            .await
+            .map_err(|err| match err {
+                MediaConnectorError::Http(http) if http.is_timeout() => timed_out(),
+                other => other,
+            });
         }
     }
 
@@ -1263,19 +1418,36 @@ fn reserve_input_bytes(
     Ok(())
 }
 
+/// Collect an HTTP response body up to `limit` bytes, reserving input memory.
+#[cfg(test)]
 async fn collect_http_body_with_limit(
+    response: reqwest::Response,
+    limit: usize,
+    media: &'static str,
+    reserve: Option<&ByteReservation<'_>>,
+) -> Result<Bytes, MediaConnectorError> {
+    let mut reserved_peak = 0usize;
+    collect_http_body_with_limit_and_peak(response, limit, media, reserve, &mut reserved_peak).await
+}
+
+/// Collect an HTTP response body up to `limit` bytes, charging only increases
+/// over `reserved_peak` so retries after broken transfers do not double-charge.
+async fn collect_http_body_with_limit_and_peak(
     mut response: reqwest::Response,
     limit: usize,
     media: &'static str,
     reserve: Option<&ByteReservation<'_>>,
+    reserved_peak: &mut usize,
 ) -> Result<Bytes, MediaConnectorError> {
     let declared = response.content_length().unwrap_or_default();
     if declared > limit as u64 {
         return Err(MediaConnectorError::PayloadTooLarge { media, limit });
     }
     let declared = declared as usize;
-    reserve_input_bytes(reserve, declared)?;
-    let mut reserved_peak = declared;
+    if declared > *reserved_peak {
+        reserve_input_bytes(reserve, declared - *reserved_peak)?;
+        *reserved_peak = declared;
+    }
     let mut body = Vec::with_capacity(declared);
     while let Some(chunk) = response.chunk().await? {
         let total = checked_payload_length(body.len(), chunk.len(), limit, media)?;
@@ -1285,13 +1457,83 @@ async fn collect_http_body_with_limit(
             // A moving reallocation can hold both buffers. Charge only the
             // increase over this body's previously admitted peak.
             let peak = old_capacity.saturating_add(capacity);
-            reserve_input_bytes(reserve, peak.saturating_sub(reserved_peak))?;
-            reserved_peak = reserved_peak.max(peak);
+            reserve_input_bytes(reserve, peak.saturating_sub(*reserved_peak))?;
+            *reserved_peak = (*reserved_peak).max(peak);
             body.reserve_exact(capacity - body.len());
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body.into())
+}
+
+/// Whether an HTTP status from a media origin indicates a transient failure
+/// worth retrying (matching the gateway's retryable HTTP status set).
+fn is_retryable_fetch_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+/// Format a media URL for diagnostic logs without credentials, query
+/// parameters (such as presigned URL tokens), or fragments.
+fn redact_url_for_log(url: &Url) -> String {
+    let mut sanitized = url.clone();
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    sanitized.set_query(None);
+    sanitized.set_fragment(None);
+    sanitized.into()
+}
+
+/// Summarize a retryable fetch error for diagnostic logs without embedding raw
+/// URLs or query-string credentials.
+fn retry_error_summary(error: &MediaConnectorError) -> String {
+    match error {
+        MediaConnectorError::Timeout { budget, .. } => format!("timed out after {budget:?}"),
+        MediaConnectorError::Http(err) => {
+            if let Some(status) = err.status() {
+                format!("HTTP {}", status.as_u16())
+            } else if err.is_timeout() {
+                "HTTP client timeout".to_string()
+            } else if err.is_body() {
+                "HTTP body transfer error".to_string()
+            } else if err.is_decode() {
+                "HTTP response decode error".to_string()
+            } else {
+                "HTTP transport error".to_string()
+            }
+        }
+        _ => "transient fetch error".to_string(),
+    }
+}
+
+/// Whether a media HTTP fetch error is transient and eligible for retry.
+///
+/// Matches [`crate::MediaFault::Transient`] plus HTTP 408/429 and non-connect
+/// transport errors (such as stale keep-alive resets). Policy refusals,
+/// malformed URLs, unresolvable hosts, refused/TLS connect failures, size caps,
+/// byte budget exhaustion, redirect errors, and non-retryable 4xx responses are
+/// never retried.
+fn is_retryable_fetch_error(error: &MediaConnectorError) -> bool {
+    match error {
+        MediaConnectorError::Timeout { .. } => true,
+        MediaConnectorError::Http(err) => {
+            if let Some(status) = err.status() {
+                return is_retryable_fetch_status(status);
+            }
+            if err.is_builder() || err.is_redirect() || err.is_connect() {
+                return false;
+            }
+            err.is_timeout() || err.is_body() || err.is_decode() || err.is_request()
+        }
+        _ => false,
+    }
 }
 
 /// Whether the connector fetches URLs of `scheme`: the request's own URL and
@@ -1312,6 +1554,25 @@ fn checked_payload_length(
         .ok_or(MediaConnectorError::PayloadTooLarge { media, limit })
 }
 
+/// The engine a data URL's base64 payload is decoded with: the `base64`
+/// crate's SIMD engine where that crate builds one, with the standard
+/// alphabet and `STANDARD`'s configuration (padding required, trailing bits
+/// refused). It detects its instructions once and runs the standard engine
+/// on a core without them; it gives the standard engine's bytes and errors.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+static BASE64_DECODER: std::sync::LazyLock<Simd> = std::sync::LazyLock::new(|| Simd::standard(PAD));
+
+/// The standard engine, on a target the `base64` crate builds no SIMD
+/// engine for.
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+static BASE64_DECODER: GeneralPurpose = STANDARD;
+
 fn decode_base64_with_limit(
     encoded: &str,
     limit: usize,
@@ -1328,7 +1589,7 @@ fn decode_base64_with_limit(
     }
 
     reserve_input_bytes(reserve, encoded.len().div_ceil(4).saturating_mul(3))?;
-    let decoded = BASE64_STANDARD.decode(encoded)?;
+    let decoded = BASE64_DECODER.decode(encoded)?;
     checked_payload_length(0, decoded.len(), limit, media)?;
     Ok(decoded)
 }
@@ -1498,6 +1759,10 @@ async fn decode_video_frames(
         backend @ (Some("opencv") | None) => {
             #[cfg(feature = "opencv-video")]
             {
+                if !opencv_takes_client_file(&bytes) {
+                    return decode_video_bytes_with_ffmpeg(bytes, cfg, budget.map(Arc::as_ref))
+                        .await;
+                }
                 let input_bytes = bytes.len();
                 let opencv_bytes = bytes.clone();
                 let decode_budget = budget.cloned();
@@ -2186,10 +2451,12 @@ impl ActiveVideoDecode {
 
     async fn enter_async() -> Self {
         ACTIVE_VIDEO_DECODES.fetch_add(1, Ordering::AcqRel);
+        // The guard owns the count from here on, so a task stopped during the
+        // wait gives its count back.
+        let mut decode = Self { count: 0 };
         time::sleep(DECODE_BURST_COALESCE).await;
-        Self {
-            count: ACTIVE_VIDEO_DECODES.load(Ordering::Acquire),
-        }
+        decode.count = ACTIVE_VIDEO_DECODES.load(Ordering::Acquire);
+        decode
     }
 
     fn count(&self) -> usize {
@@ -2397,9 +2664,17 @@ fn torch_linspace_indices(total_frames: usize, count: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Spread the frames kept by the engine loader's budget rule.
+/// Spread the frames kept by the engine loader's budget rule: every frame
+/// where the budget covers the clip, else `numpy.linspace(0, n - 1, count,
+/// dtype=int)` with numpy's two roundings, which can land a pick one frame
+/// below the exact quotient (31 frames, 23 picks: position 11 is frame 14).
 fn up_to_frame_indices(total_frames: usize, max_frames: usize) -> Vec<usize> {
-    spread_evenly(total_frames, up_to_frame_count(total_frames, max_frames))
+    let count = up_to_frame_count(total_frames, max_frames);
+    if count < total_frames {
+        numpy_linspace_indices(0.0, (total_frames - 1) as f64, count)
+    } else {
+        spread_evenly(total_frames, count)
+    }
 }
 
 /// The loader keeps one frame even when the clip's frame count is unknown.
@@ -3450,9 +3725,11 @@ async fn decode_selected_video(
         }
     }
     // A failed selection is resampled by rate, a change of sampling rule a
-    // deployment hears of with the decoder's own words rather than by finding
-    // another frame count. A run the decoder refused (or a seek that did not
-    // land) is a property of the build and warns; a selection that came back
+    // deployment hears of from this line rather than by finding another frame
+    // count; the decoder's own words are at the debug level of the run that
+    // failed, as the error reads one fixed sentence. A run the decoder
+    // refused (or a seek that did not land) is a property of the build and
+    // warns; a selection that came back
     // short, a probed frame count past the stream's end, is a property of the
     // clip and informs.
     if is_short_selection(&selected_error) {
@@ -3781,23 +4058,77 @@ fn write_temp_video_file(
     Ok(input_file)
 }
 
+/// Whether a client video may go to the OpenCV decoder: only where its
+/// leading bytes read as a container [`video_container_suffix`] names, each
+/// one a demuxer of [`CLIENT_FILE_FORMATS`]. Every other file takes the
+/// `ffmpeg` path, which opens no demuxer outside that list.
+#[cfg(any(feature = "opencv-video", test))]
+fn opencv_takes_client_file(bytes: &[u8]) -> bool {
+    video_container_suffix(bytes).is_some()
+}
+
 fn video_temp_suffix(bytes: &[u8]) -> &'static str {
+    video_container_suffix(bytes).unwrap_or(".video")
+}
+
+/// The file suffix of the container a video's leading bytes read as: MP4 or
+/// QuickTime (`ftyp`), QuickTime by another first atom, Matroska or WebM,
+/// AVI, Ogg, an MPEG program stream, GIF, an MPEG transport stream (its sync
+/// byte at the spacing of 188 or 192 byte packets), FLV, ASF.
+fn video_container_suffix(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && bytes.get(4..8) == Some(b"ftyp") {
-        return ".mp4";
+        return Some(".mp4");
+    }
+    if bytes.len() >= 12
+        && matches!(
+            bytes.get(4..8),
+            Some(
+                b"moov"
+                    | b"mdat"
+                    | b"wide"
+                    | b"free"
+                    | b"skip"
+                    | b"pnot"
+                    | b"udta"
+                    | b"junk"
+                    | b"pict"
+                    | b"uuid"
+            )
+        )
+    {
+        return Some(".mov");
     }
     if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
-        return ".webm";
+        return Some(".webm");
     }
     if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"AVI ") {
-        return ".avi";
+        return Some(".avi");
     }
     if bytes.starts_with(b"OggS") {
-        return ".ogv";
+        return Some(".ogv");
     }
     if bytes.starts_with(&[0x00, 0x00, 0x01, 0xba]) {
-        return ".mpg";
+        return Some(".mpg");
     }
-    ".video"
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(".gif");
+    }
+    let synced = |first: usize, spacing: usize| {
+        (0..3).all(|packet| bytes.get(first + packet * spacing) == Some(&0x47))
+    };
+    if synced(0, 188) || synced(4, 192) {
+        return Some(".ts");
+    }
+    if bytes.starts_with(b"FLV\x01") {
+        return Some(".flv");
+    }
+    if bytes.starts_with(&[
+        0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce,
+        0x6c,
+    ]) {
+        return Some(".asf");
+    }
+    None
 }
 
 fn video_process_timeout() -> Duration {
@@ -3811,7 +4142,10 @@ fn video_process_timeout() -> Duration {
     })
 }
 
-fn video_max_decoded_bytes() -> usize {
+/// Bytes the decoded frames of one video may hold, and the most the
+/// `nemotron_omni` processor reserves for one clip's patches
+/// (`SMG_VIDEO_MAX_DECODED_BYTES`).
+pub(crate) fn video_max_decoded_bytes() -> usize {
     env_byte_limit(
         &VIDEO_MAX_DECODED_BYTES,
         "SMG_VIDEO_MAX_DECODED_BYTES",
@@ -4028,7 +4362,7 @@ fn is_out_of_memory(error: &MediaConnectorError) -> bool {
 
 /// The error of a reservation the allocator refused, which is this process's:
 /// a command's output, the joined output of the seek runs, the raw runner's
-/// frame records, the OpenCV loader's output and frame records.
+/// frame records, the OpenCV loader's output and frame records, decoded audio.
 pub(crate) fn out_of_memory(message: String) -> MediaConnectorError {
     MediaConnectorError::DecodeIo(std::io::Error::new(
         std::io::ErrorKind::OutOfMemory,
@@ -4108,20 +4442,6 @@ async fn run_video_command_output_with_reservation(
     stdout_limit: usize,
     reservation: Option<VideoOutputReservation<'_>>,
 ) -> Result<Output, MediaConnectorError> {
-    async fn read_pipe(
-        pipe: &mut Option<impl AsyncReadExt + Unpin>,
-        bytes: &mut Vec<u8>,
-        limit: usize,
-    ) -> Result<(), MediaConnectorError> {
-        if let Some(pipe) = pipe {
-            pipe.take(u64::try_from(limit).unwrap_or(u64::MAX))
-                .read_to_end(bytes)
-                .await
-                .map_err(MediaConnectorError::DecodeIo)?;
-        }
-        Ok(())
-    }
-
     let mut stdout = Vec::new();
     stdout.try_reserve_exact(stdout_bytes).map_err(|e| {
         out_of_memory(format!(
@@ -4163,21 +4483,7 @@ async fn run_video_command_output_with_reservation(
             }
             Ok(())
         },
-        async {
-            read_pipe(&mut stderr_pipe, &mut stderr, VIDEO_COMMAND_TEXT_BYTES).await?;
-            match &mut stderr_pipe {
-                // A text that fills what is kept may go on: the rest is read
-                // and dropped, as a full pipe nobody reads holds the command
-                // until the timeout.
-                Some(rest) if stderr.len() >= VIDEO_COMMAND_TEXT_BYTES => {
-                    tokio::io::copy(rest, &mut tokio::io::sink())
-                        .await
-                        .map(|_| ())
-                        .map_err(MediaConnectorError::DecodeIo)
-                }
-                _ => Ok(()),
-            }
-        },
+        read_decoder_text(&mut stderr_pipe, &mut stderr),
     );
     let timeout = video_process_timeout();
     let ended = time::timeout(timeout, run).await;
@@ -4195,9 +4501,52 @@ async fn run_video_command_output_with_reservation(
     }
 }
 
+/// Reads `pipe` to its end, or to `limit` bytes, into `bytes`.
+pub(crate) async fn read_pipe(
+    pipe: &mut Option<impl AsyncReadExt + Unpin>,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), MediaConnectorError> {
+    if let Some(pipe) = pipe {
+        pipe.take(u64::try_from(limit).unwrap_or(u64::MAX))
+            .read_to_end(bytes)
+            .await
+            .map_err(MediaConnectorError::DecodeIo)?;
+    }
+    Ok(())
+}
+
+/// Reads the diagnostics of a decoder command into `text`: the first
+/// [`VIDEO_COMMAND_TEXT_BYTES`] are kept. A text that fills what is kept may
+/// go on: the rest is read and dropped, as a full pipe nobody reads holds
+/// the command until the timeout.
+pub(crate) async fn read_decoder_text(
+    pipe: &mut Option<impl AsyncReadExt + Unpin>,
+    text: &mut Vec<u8>,
+) -> Result<(), MediaConnectorError> {
+    read_pipe(pipe, text, VIDEO_COMMAND_TEXT_BYTES).await?;
+    match pipe {
+        Some(rest) if text.len() >= VIDEO_COMMAND_TEXT_BYTES => {
+            tokio::io::copy(rest, &mut tokio::io::sink())
+                .await
+                .map(|_| ())
+                .map_err(MediaConnectorError::DecodeIo)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What a client reads of an external decoder that exited with a failure,
+/// one sentence for a video and an audio input alike. The decoder's own
+/// text stays in the caller's log line.
+pub(crate) fn external_decode_failed(program: &str) -> String {
+    format!("{program} could not decode the input")
+}
+
 /// [`run_video_command_output`] for a command whose exit status is the
 /// decoder's verdict on the clip: a failure is the media's
-/// ([`MediaConnectorError::VideoDecode`]), with the decoder's stderr.
+/// ([`MediaConnectorError::VideoDecode`]) and reads
+/// [`external_decode_failed`]; the decoder's stderr goes to a debug line.
 async fn run_video_command_checked(
     command: Command,
     program: &'static str,
@@ -4214,9 +4563,13 @@ async fn run_video_command_checked(
     )
     .await?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(MediaConnectorError::VideoDecode(format!(
-            "{program} failed: {stderr}"
+        debug!(
+            program,
+            stderr = %String::from_utf8_lossy(&output.stderr),
+            "external video decode failed"
+        );
+        return Err(MediaConnectorError::VideoDecode(external_decode_failed(
+            program,
         )));
     }
     Ok(output)
@@ -4452,7 +4805,7 @@ async fn decode_video_with_ffmpeg_png(
     for png in pngs {
         let image = if let Some(budget) = budget {
             let mut limits = image::Limits::default();
-            let mut decoder = PngDecoder::with_limits(std::io::Cursor::new(png), limits.clone())?;
+            let mut decoder = PngDecoder::with_limits(PngInput::new(png), limits.clone())?;
             let bytes = decoder.total_bytes();
             limits.reserve(bytes)?;
             decoder.set_limits(limits)?;
@@ -4465,7 +4818,10 @@ async fn decode_video_with_ffmpeg_png(
             budget.admit(pixel_storage, output.stdout.capacity())?;
             image::DynamicImage::from_decoder(decoder)?
         } else {
-            image::load_from_memory(png)?
+            image::ImageReader::new(PngInput::new(png))
+                .with_guessed_format()
+                .map_err(image::ImageError::IoError)?
+                .decode()?
         };
         let frame_size = rawvideo_frame_size(image.width(), image.height())?;
         decoded_bytes = decoded_bytes.checked_add(frame_size).ok_or_else(|| {
@@ -4626,9 +4982,8 @@ async fn probe_video_info(input_path: &Path) -> Result<ProbedVideoInfo, MediaCon
             return Ok(answer);
         }
     }
-    let mut command = Command::new("ffprobe");
-    command
-        .args([
+    let command = ffprobe_command(
+        &[
             "-v",
             "error",
             "-select_streams",
@@ -4637,8 +4992,9 @@ async fn probe_video_info(input_path: &Path) -> Result<ProbedVideoInfo, MediaCon
             "stream=width,height,duration,duration_ts,time_base,r_frame_rate,avg_frame_rate,nb_frames:format=duration",
             "-of",
             "json",
-        ])
-        .arg(input_path);
+        ],
+        input_path,
+    );
     let output =
         run_video_command_checked(command, "ffprobe", 0, VIDEO_COMMAND_TEXT_BYTES, None).await?;
 
@@ -4648,9 +5004,8 @@ async fn probe_video_info(input_path: &Path) -> Result<ProbedVideoInfo, MediaCon
 /// The frames the video stream decodes to, counted by decoding it: what the
 /// engine's loader finds when it reads a stream to its end.
 async fn probe_decoded_frame_count(input_path: &Path) -> Result<usize, MediaConnectorError> {
-    let mut command = Command::new("ffprobe");
-    command
-        .args([
+    let command = ffprobe_command(
+        &[
             "-v",
             "error",
             "-select_streams",
@@ -4660,8 +5015,9 @@ async fn probe_decoded_frame_count(input_path: &Path) -> Result<usize, MediaConn
             "stream=nb_read_frames",
             "-of",
             "json",
-        ])
-        .arg(input_path);
+        ],
+        input_path,
+    );
     let output =
         run_video_command_checked(command, "ffprobe", 0, VIDEO_COMMAND_TEXT_BYTES, None).await?;
 
@@ -4687,9 +5043,8 @@ async fn probe_frame_table(
     input_path: &Path,
     frames: usize,
 ) -> Result<Option<FrameTable>, MediaConnectorError> {
-    let mut command = Command::new("ffprobe");
-    command
-        .args([
+    let command = ffprobe_command(
+        &[
             "-v",
             "error",
             "-select_streams",
@@ -4698,8 +5053,9 @@ async fn probe_frame_table(
             "packet=pts,flags:stream=time_base:format=start_time",
             "-of",
             "csv",
-        ])
-        .arg(input_path);
+        ],
+        input_path,
+    );
     // A packet's line (`packet,<pts>,<flags>`) fits 32 bytes; a listing
     // past a quarter of the largest clip is of no stream a plan serves.
     let listing_limit = frames
@@ -5293,8 +5649,9 @@ impl FrameSelection {
     ///
     /// `None` unless it picks out exactly the selection it is standing in for,
     /// so a selection it cannot describe still gets the explicit list and the
-    /// caller's existing fallback. Two spreads are described: the floored one
-    /// (`Even`) and the nearest-frame one (`EvenRounded`). The connector
+    /// caller's existing fallback. Three spreads are described: the floored one
+    /// (`Even`), the nearest-frame one (`EvenRounded`) and numpy's truncated
+    /// one (`UpTo`, below). The connector
     /// rounds the nearest frame's ties to even, as the reference does, where
     /// ffmpeg's `round` is half away from zero, and a tie whose floor is even
     /// is common (about one clip in five between 101 and 767 picks), so the
@@ -5303,7 +5660,13 @@ impl FrameSelection {
     /// Its position is `step * (last / denom)`, the picker's own arithmetic
     /// (`i * step` with the stride rounded once, as the reference's linspace
     /// computes it): `(step * last) / denom` lands on the other side of a tie
-    /// for some steps, and ffmpeg evaluates in the same doubles.
+    /// for some steps, and ffmpeg evaluates in the same doubles. The truncated
+    /// expression floors the same position and takes the last frame itself at
+    /// the last step, as numpy does, since the product can fall just short of
+    /// it (`200 * (402 / 200)` is `401.99999999999994`). It finds a frame's
+    /// step by `ceil`, not `round`: a pick truncation moved one frame down sits
+    /// `1 / stride` of a step below its own, more than half a step where the
+    /// stride is under 2, and `round` would land on the step before it.
     fn spread_select_filter(&self) -> Option<String> {
         let unique: Vec<usize> = self.unique_frames.iter().map(|(index, _)| *index).collect();
         let last = self.total_frames.checked_sub(1).filter(|last| *last > 0)?;
@@ -5312,9 +5675,10 @@ impl FrameSelection {
             .len()
             .checked_sub(1)
             .filter(|steps| *steps > 0)?;
-        // The spread of `denom` steps over the stream, as the floored and the
-        // nearest-frame formula, matched against `selected`: exact, or with a
-        // few explicit frames beyond it; `bound` closes the expression.
+        // The spread of `denom` steps over the stream, as the floored, the
+        // nearest-frame and the truncated formula, matched against `selected`:
+        // exact, or with a few explicit frames beyond it; `bound` closes the
+        // expression.
         let spread = |denom: usize, selected: &[usize], bound: &str| {
             let floored = |step: f64| (step * last as f64 / denom as f64).floor() as usize;
             let stride = last as f64 / denom as f64;
@@ -5325,14 +5689,28 @@ impl FrameSelection {
             let nearest_expr = format!(
                 "eq(n\\,floor({x})+gt({x}-floor({x})\\,0.5)+eq({x}-floor({x})\\,0.5)*mod(floor({x})\\,2)){bound}"
             );
-            let floored_extra = spread_misses(selected, last, denom, floored);
-            let nearest_extra = spread_misses(selected, last, denom, nearest_to_even);
-            match (floored_extra, nearest_extra) {
-                (Some(extra), _) if extra.is_empty() => Some((floored_expr, extra)),
-                (_, Some(extra)) if extra.is_empty() => Some((nearest_expr, extra)),
-                (Some(extra), _) => Some((floored_expr, extra)),
-                (_, Some(extra)) => Some((nearest_expr, extra)),
-                (None, None) => None,
+            let truncated = |step: f64| {
+                if step as usize == denom {
+                    last
+                } else {
+                    (step * stride).floor() as usize
+                }
+            };
+            let step = format!("ceil(n*{denom}/{last})");
+            let truncated_expr = format!(
+                "eq(n\\,max(floor({step}*({last}/{denom}))\\,eq({step}\\,{denom})*{last})){bound}"
+            );
+            let floored_extra = spread_misses(selected, last, denom, floored, f64::round);
+            let nearest_extra = spread_misses(selected, last, denom, nearest_to_even, f64::round);
+            let truncated_extra = spread_misses(selected, last, denom, truncated, f64::ceil);
+            match (floored_extra, nearest_extra, truncated_extra) {
+                (Some(extra), _, _) if extra.is_empty() => Some((floored_expr, extra)),
+                (_, Some(extra), _) if extra.is_empty() => Some((nearest_expr, extra)),
+                (_, _, Some(extra)) if extra.is_empty() => Some((truncated_expr, extra)),
+                (Some(extra), _, _) => Some((floored_expr, extra)),
+                (_, Some(extra), _) => Some((nearest_expr, extra)),
+                (_, _, Some(extra)) => Some((truncated_expr, extra)),
+                (None, None, None) => None,
             }
         };
         // The picker's own spread (its steps over the whole stream).
@@ -5362,7 +5740,8 @@ impl FrameSelection {
                 let (own_last, own_denom) = (unique[kept - 1], kept - 1);
                 let own_floored =
                     |step: f64| (step * own_last as f64 / own_denom as f64).floor() as usize;
-                let extra = spread_misses(&unique[..kept], own_last, own_denom, own_floored)?;
+                let extra =
+                    spread_misses(&unique[..kept], own_last, own_denom, own_floored, f64::round)?;
                 extra.is_empty().then(|| {
                     (
                         format!(
@@ -5403,16 +5782,18 @@ impl FrameSelection {
 }
 
 /// The frames of `selected` (ascending) that the spread
-/// `eq(n, frame_at(round(n * denom / last)))` over the stream misses, when it
+/// `eq(n, frame_at(step_at(n * denom / last)))` over the stream misses, when it
 /// misses at most [`FFMPEG_SPREAD_EXTRA_TERMS`] of them and picks no frame
 /// outside `selected`; `None` otherwise. Empty when the spread is the selection.
+/// `step_at` is the expression's own step finder (`round` or `ceil`).
 fn spread_misses(
     selected: &[usize],
     last: usize,
     denom: usize,
     frame_at: impl Fn(f64) -> usize,
+    step_at: fn(f64) -> f64,
 ) -> Option<Vec<usize>> {
-    let step_of = |index: usize| (index as f64 * denom as f64 / last as f64).round();
+    let step_of = |index: usize| step_at(index as f64 * denom as f64 / last as f64);
     // A fixed point is by definition something the formula produces, and the
     // formula produces one frame per step, so the candidates are counted by
     // the frames asked for rather than by the frames the file claims to hold.
@@ -5503,6 +5884,40 @@ impl FfmpegFrameArgs {
     }
 }
 
+/// The demuxers an ffmpeg or ffprobe run may open a client file with: the
+/// single-file containers the media pipeline takes.
+const CLIENT_FILE_FORMATS: &str =
+    "mov,matroska,avi,ogg,mpeg,mpegts,wav,flac,mp3,aiff,caf,aac,flv,asf,amr,dsf,gif";
+
+/// The options ahead of every client file an ffmpeg or ffprobe run reads:
+/// the file protocol alone and the demuxers of [`CLIENT_FILE_FORMATS`].
+const CLIENT_FILE_INPUT: [&str; 4] = [
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    CLIENT_FILE_FORMATS,
+];
+
+/// `ffprobe` on a client file: `args`, then [`CLIENT_FILE_INPUT`] and the
+/// file.
+pub(crate) fn ffprobe_command(args: &[&str], input_path: &Path) -> Command {
+    let mut command = Command::new("ffprobe");
+    command.args(args).args(CLIENT_FILE_INPUT).arg(input_path);
+    command
+}
+
+/// `ffmpeg` with a client file as its input: `args`, then
+/// [`CLIENT_FILE_INPUT`] and the file; the caller appends the output.
+pub(crate) fn ffmpeg_input_command(args: &[&str], input_path: &Path) -> Command {
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(args)
+        .args(CLIENT_FILE_INPUT)
+        .arg("-i")
+        .arg(input_path);
+    command
+}
+
 /// An ffmpeg decode command whose decoder threads stay within the shared
 /// budget; the caller appends the input path.
 fn ffmpeg_decode_command(threads: i32, autorotate: bool) -> Command {
@@ -5563,7 +5978,7 @@ fn ffmpeg_decode_command_from(threads: i32, autorotate: bool, seek: Option<&str>
     if let Some(seek) = seek {
         command.args(["-ss", seek, "-copyts"]);
     }
-    command.arg("-i");
+    command.args(CLIENT_FILE_INPUT).arg("-i");
     command
 }
 
@@ -5666,10 +6081,7 @@ async fn probe_video_duration_seconds(input_path: &Path) -> Result<f64, MediaCon
 async fn probe_video_duration_seconds_with_ffmpeg(
     input_path: &Path,
 ) -> Result<f64, MediaConnectorError> {
-    let mut command = Command::new("ffmpeg");
-    command
-        .args(["-hide_banner", "-nostdin", "-i"])
-        .arg(input_path);
+    let command = ffmpeg_input_command(&["-hide_banner", "-nostdin"], input_path);
     let output = run_video_command_output(command, "ffmpeg", 0, VIDEO_COMMAND_TEXT_BYTES).await?;
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -5961,7 +6373,8 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
 /// An icon file is read as the PNG its chosen entry holds, when it holds one
 /// (`ico_png_entry`). AVIF is not decoded: no decoder for it is among the
 /// crate's dependencies, and such a file is refused with a typed error that
-/// names the format.
+/// names the format. OpenEXR, Radiance HDR and farbfeld are refused the same
+/// way: their decoders are left out of the build.
 ///
 /// `header_orientation` is the tag [`read_image_header`] read from these
 /// bytes, when the caller holds it: the JPEG path then applies it without
@@ -5976,9 +6389,12 @@ pub(crate) fn decode_frame_bytes(
     // (`ico_png_entry`): the entry's own colour type and chunks then drive
     // the rules below, as they do for a PNG on its own.
     let bytes = ico_png_entry(bytes).unwrap_or(bytes);
+    // Either decoder holds a JPEG's coefficients beside its pixels where it
+    // decodes the frame whole, and holds both to its limit.
+    let held = decode_coefficients(bytes);
     // The orientation tag is applied the way the engine's own loader applies
     // it, so a photo stored sideways reaches the model upright on both paths.
-    let mut image = match decode_jpeg_rgb(bytes) {
+    let mut image = match decode_jpeg_rgb_beside(bytes, held) {
         Some(image) => {
             // libjpeg-turbo yields pixels only; the tag comes from the header.
             oriented(
@@ -6015,11 +6431,42 @@ pub(crate) fn decode_frame_bytes(
                     // metadata chunk, read as the fallback decoder reads it.
                     oriented(image, webp_orientation(bytes))
                 }
-                None => {
+                None if bytes.starts_with(&PNG_SIGNATURE) => {
+                    // A PNG goes to its decoder directly, as it reads it
+                    // (`PngInput`), reserved and decoded as by the arm below.
+                    let mut decoder =
+                        PngDecoder::with_limits(PngInput::new(bytes), image::Limits::default())?;
+                    let mut limits = image::Limits::default();
+                    limits.reserve(decoder.total_bytes())?;
+                    decoder.set_limits(limits)?;
+                    let orientation = decoder
+                        .orientation()
+                        .unwrap_or(image::metadata::Orientation::NoTransforms);
+                    oriented(eight_bit_into_pool(decoder, false)?, orientation)
+                }
+                None if bytes.starts_with(&ICO_SIGNATURE) => {
+                    // An icon goes to the crate's decoder as it reads it
+                    // (`PngInput::icon`), or as a cursor where nothing of it
+                    // is left out.
+                    let input = PngInput::icon(bytes);
+                    if input.entry.is_some() {
+                        decoded_icon(input)?
+                    } else {
+                        decoded_icon(std::io::Cursor::new(bytes))?
+                    }
+                }
+                None => 'general: {
                     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
                         .with_guessed_format()
                         .map_err(MediaConnectorError::Io)?;
-                    let is_png = reader.format() == Some(image::ImageFormat::Png);
+                    // A GIF is read by its palette indices, or by the
+                    // decoder below where `gif_by_palette_indices` hands it
+                    // back.
+                    if reader.format() == Some(image::ImageFormat::Gif) {
+                        if let Some(image) = gif_by_palette_indices(bytes, transparency)? {
+                            break 'general image;
+                        }
+                    }
                     let is_bmp = reader.format() == Some(image::ImageFormat::Bmp);
                     let mut decoder = reader.into_decoder()?;
                     // `ImageReader::decode` reserves the decoded buffer against the
@@ -6027,9 +6474,11 @@ pub(crate) fn decode_frame_bytes(
                     // decodes; `into_decoder` does not, so the reservation is made
                     // here. A file whose header declares more than the limit (a
                     // decompression bomb, or a JPEG the turbojpeg path handed over
-                    // for its size) is refused without the allocation.
+                    // for its size) is refused without the allocation. The
+                    // coefficients a JPEG decode holds beside the buffer are
+                    // reserved with it.
                     let mut limits = image::Limits::default();
-                    limits.reserve(decoder.total_bytes())?;
+                    limits.reserve(decoder.total_bytes().saturating_add(held as u64))?;
                     decoder.set_limits(limits)?;
                     let orientation = decoder
                         .orientation()
@@ -6042,17 +6491,13 @@ pub(crate) fn decode_frame_bytes(
                     } else {
                         None
                     };
-                    let image = if is_png {
-                        // The PNG decoder writes every byte of the image
-                        // it reports.
-                        eight_bit_into_pool(decoder, false)?
-                    } else if let Some(image) = plain_bmp {
+                    let image = if let Some(image) = plain_bmp {
                         image
                     } else {
-                        // No other decoder is held to that (a GIF pixel
-                        // beyond its colour table is never written): its
-                        // buffer arrives zeroed, as the crate's own vector
-                        // does.
+                        // No decoder here is held to write every byte of
+                        // the image it reports (a GIF pixel beyond its
+                        // colour table is never written): its buffer
+                        // arrives zeroed, as the crate's own vector does.
                         eight_bit_into_pool(decoder, true)?
                     };
                     oriented(image, orientation)
@@ -6069,6 +6514,352 @@ pub(crate) fn decode_frame_bytes(
     image = apply_transparency(image, bytes, transparency);
     image = apply_max_long_side_pixel(image, max_long_side_pixel);
     Ok(image)
+}
+
+/// A GIF decoded as the general arm of [`decode_frame_bytes`] decodes it
+/// through the `image` crate (an RGBA image of the logical screen, holding
+/// the first frame at its place), with `policy` applied
+/// ([`apply_transparency`]). The `gif` crate is asked for the frame's
+/// palette indices, and each is written once as the colour that index takes
+/// under `policy`, where the `image` crate's decoder has the `gif` crate
+/// expand every index to four bytes before the policy reads them.
+///
+/// The screen outside the frame is the transparent black that decoder
+/// writes there, and an index past the palette is the zero it leaves; both
+/// go through `policy` with the palette's colours. The decoder's options,
+/// the reservations against the allocation limit (the screen's RGBA image,
+/// and the frame's where that decoder reads the frame apart from the
+/// screen) and each refusal come as that decoder makes them, in its order;
+/// so does its answer to a first frame of no pixels ([`gif_empty_read`]).
+/// `None` for such a frame where the `gif` crate does not refuse that read:
+/// the general arm then decodes the file.
+fn gif_by_palette_indices(
+    bytes: &[u8],
+    policy: TransparencyPolicy,
+) -> Result<Option<image::DynamicImage>, MediaConnectorError> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::Indexed);
+    let mut decoder = options
+        .read_info(std::io::Cursor::new(bytes))
+        .map_err(gif_error)?;
+    let (width, height) = (decoder.width(), decoder.height());
+    // The reservation the general arm makes for the decoder's RGBA image.
+    let mut limits = image::Limits::default();
+    limits.reserve(u64::from(width) * u64::from(height) * 4)?;
+    let Some(frame) = decoder.next_frame_info().map_err(gif_error)? else {
+        return Err(
+            image::ImageError::Parameter(image::error::ParameterError::from_kind(
+                image::error::ParameterErrorKind::NoMoreData,
+            ))
+            .into(),
+        );
+    };
+    let place = FramePlace {
+        left: usize::from(frame.left),
+        top: usize::from(frame.top),
+        width: usize::from(frame.width),
+        rows: usize::from(frame.height),
+    };
+    let transparent = frame.transparent;
+    // That decoder reads a frame of no pixels into an empty buffer, which its
+    // `gif` decoder refuses, except an interlaced frame of no rows: no row is
+    // read and the screen stays blank.
+    if (place.width == 0 || place.rows == 0) && !(frame.interlaced && place.rows == 0) {
+        return match gif_empty_read() {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(None),
+        };
+    }
+    // That decoder reads a frame that starts at the screen's left edge, spans
+    // its width and ends inside its height straight into the screen's image;
+    // any other frame into an RGBA buffer of its own, reserved first against
+    // what the screen's image left of the limit.
+    let in_place = place.left == 0
+        && place.width == usize::from(width)
+        && place.top + place.rows <= usize::from(height);
+    if !in_place {
+        let frame_bytes = place
+            .width
+            .checked_mul(place.rows)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(image::ImageError::Limits(
+                image::error::LimitError::from_kind(
+                    image::error::LimitErrorKind::InsufficientMemory,
+                ),
+            ))?;
+        limits.reserve_usize(frame_bytes)?;
+    }
+    // The colour of each index under `policy`, and behind them the colour of
+    // a pixel outside the frame: the policy itself maps them, as it maps the
+    // RGBA pixels the `image` crate's decoder writes.
+    let palette = decoder.palette().map_err(gif_error)?;
+    let mut entries = image::RgbaImage::new(257, 1);
+    for ((index, &[red, green, blue]), entry) in (0..=u8::MAX)
+        .zip(palette.as_chunks::<3>().0)
+        .zip(entries.pixels_mut())
+    {
+        let alpha = if transparent == Some(index) { 0 } else { 255 };
+        entry.0 = [red, green, blue, alpha];
+    }
+    let colors = apply_transparency(image::DynamicImage::ImageRgba8(entries), bytes, policy);
+    let (width, height) = (u32::from(width), u32::from(height));
+    // At most 65,535 a side, four bytes a pixel: the reservations above hold
+    // the screen and the frame under the allocation limit.
+    let channels = usize::from(colors.color().bytes_per_pixel());
+    let mut pixels = buffer_pool::take(width as usize * height as usize * channels);
+    let table = colors.as_bytes();
+    if in_place {
+        // The frame's rows are whole rows of the screen: its indices are read
+        // into the back of the bytes those rows take in the image and spread
+        // from the front, so no buffer beside the image is taken.
+        let row = width as usize * channels;
+        let (above, rest) = pixels.split_at_mut(row * place.top);
+        let (frame_rows, below) = rest.split_at_mut(row * place.rows);
+        let pixel_count = place.width * place.rows;
+        let tail = frame_rows.len() - pixel_count;
+        if let Err(error) = decoder.read_into_buffer(&mut frame_rows[tail..]) {
+            buffer_pool::recycle(pixels);
+            return Err(gif_error(error).into());
+        }
+        if channels == 4 {
+            spread_indices_in_place::<4>(table, frame_rows, [above, below]);
+        } else {
+            spread_indices_in_place::<3>(table, frame_rows, [above, below]);
+        }
+    } else {
+        let mut indices = buffer_pool::take(place.width * place.rows);
+        if let Err(error) = decoder.read_into_buffer(&mut indices) {
+            buffer_pool::recycle(indices);
+            buffer_pool::recycle(pixels);
+            return Err(gif_error(error).into());
+        }
+        if channels == 4 {
+            compose_indices::<4>(table, &indices, &mut pixels, width as usize, place);
+        } else {
+            compose_indices::<3>(table, &indices, &mut pixels, width as usize, place);
+        }
+        buffer_pool::recycle(indices);
+    }
+    // The image is already under `policy`: the policy mapped the colour
+    // table, so applying it again to this image (RGB without alpha, or the
+    // RGBA it keeps) returns it as it is.
+    let image = if channels == 4 {
+        image::RgbaImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageRgba8)
+    } else {
+        image::RgbImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageRgb8)
+    };
+    #[expect(
+        clippy::expect_used,
+        reason = "pixels holds exactly width * height * channels bytes by construction"
+    )]
+    Ok(Some(image.expect("buffer matches image dimensions")))
+}
+
+/// A GIF of one pixel whose frame has no columns: read as RGBA into an empty
+/// buffer, as the `image` crate's decoder reads a frame of no pixels.
+const GIF_OF_AN_EMPTY_FRAME: &[u8] = &[
+    b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0x80, 0, 0, // screen, two colours
+    0, 0, 0, 255, 255, 255, // the colours
+    0x2C, 0, 0, 0, 0, 0, 0, 1, 0, 0, // a frame 0 wide, 1 high
+    2, 0, // its LZW data: none
+    0x3B,
+];
+
+/// The refusal the `image` crate's decoder gives a frame of no pixels: the
+/// `gif` crate's refusal of an empty RGBA read, which the `gif` crate offers
+/// no way to build but to make it refuse that read. It is made once a
+/// process, from [`GIF_OF_AN_EMPTY_FRAME`] (32 bytes), and shared
+/// ([`SharedGifError`]): a later call makes no decoder and reads no file. A
+/// call that arrives while another thread makes it waits for it once
+/// (`OnceLock`), the length of that one read. `None` where the `gif` crate
+/// does not refuse that read, or refuses before it.
+fn gif_empty_read() -> Option<image::ImageError> {
+    static REFUSAL: OnceLock<Option<Arc<gif::DecodingError>>> = OnceLock::new();
+    let refusal = REFUSAL.get_or_init(|| {
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        let mut decoder = options.read_info(GIF_OF_AN_EMPTY_FRAME).ok()?;
+        decoder.next_frame_info().ok()??;
+        decoder.read_into_buffer(&mut []).err().map(Arc::new)
+    });
+    // The `gif` crate refuses an empty read in its `Format` variant, which
+    // `gif_error` puts in a decoding error with the GIF hint.
+    debug_assert!(
+        matches!(
+            refusal.as_deref(),
+            None | Some(gif::DecodingError::Format(_))
+        ),
+        "an empty read refused otherwise would need gif_error's mapping"
+    );
+    let refusal = SharedGifError(Arc::clone(refusal.as_ref()?));
+    Some(image::ImageError::Decoding(
+        image::error::DecodingError::new(image::ImageFormat::Gif.into(), refusal),
+    ))
+}
+
+/// A refusal of the `gif` crate held once and shared: its text, its `Debug`
+/// and its sources are those of the refusal it holds.
+struct SharedGifError(Arc<gif::DecodingError>);
+
+impl std::fmt::Debug for SharedGifError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::fmt::Display for SharedGifError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::error::Error for SharedGifError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// Spreads the indices at the back of `frame_rows` (one a pixel, its last
+/// `len / N` bytes) into the colour `table` gives each (257 colours of `N`
+/// bytes), in place, from the first pixel on. Pixel `i` writes bytes `N * i`
+/// to `N * i + N`, and index `i` sits at byte `tail + i`: a run of pixels is
+/// written while its bytes end at or before the first index not yet read;
+/// when no run fits any more, the indices left (fewer than 256) are copied
+/// out, and their pixels are written from the copy.
+/// Each of `outside` takes the colour behind the 256 of the indices.
+fn spread_indices_in_place<const N: usize>(
+    table: &[u8],
+    frame_rows: &mut [u8],
+    outside: [&mut [u8]; 2],
+) {
+    /// Indices copied out at the end, more than the last runs could reach.
+    const LAST: usize = 128;
+    #[expect(
+        clippy::expect_used,
+        reason = "the table holds a colour for each of the 256 indices and one behind them"
+    )]
+    let colors: &[[u8; N]; 257] = table.as_chunks::<N>().0.first_chunk().expect("257 colours");
+    let count = frame_rows.len() / N;
+    let tail = frame_rows.len() - count;
+    debug_assert_eq!(frame_rows.len(), N * count, "whole pixels of N bytes");
+    let mut next = 0;
+    // A run from pixel `next` of `run` pixels ends at byte `N * (next + run)`,
+    // at or before index `next`'s byte `tail + next`.
+    while count - next > LAST {
+        let run = (tail + next - N * next) / N;
+        if run < LAST {
+            break;
+        }
+        let (written, unread) = frame_rows.split_at_mut(tail + next);
+        let pixels = written[N * next..N * (next + run)].as_chunks_mut::<N>().0;
+        for (pixel, &index) in pixels.iter_mut().zip(&unread[..run]) {
+            *pixel = colors[usize::from(index)];
+        }
+        next += run;
+    }
+    let mut last = [0_u8; 2 * LAST];
+    let left = count - next;
+    last[..left].copy_from_slice(&frame_rows[tail + next..]);
+    let pixels = frame_rows[N * next..].as_chunks_mut::<N>().0;
+    for (pixel, &index) in pixels.iter_mut().zip(&last[..left]) {
+        *pixel = colors[usize::from(index)];
+    }
+    for part in outside {
+        part.as_chunks_mut::<N>().0.fill(colors[256]);
+    }
+}
+
+/// Where a GIF's frame stands on its logical screen, in pixels.
+#[derive(Clone, Copy)]
+struct FramePlace {
+    left: usize,
+    top: usize,
+    width: usize,
+    rows: usize,
+}
+
+/// Writes a screen `screen_width` pixels wide into `pixels`: each pixel the
+/// frame at `place` covers takes the colour `table` gives its index of
+/// `indices` (the frame's rows, top first), every other pixel the colour
+/// behind the 256 of the indices. `table` holds 257 colours of `N` bytes.
+fn compose_indices<const N: usize>(
+    table: &[u8],
+    indices: &[u8],
+    pixels: &mut [u8],
+    screen_width: usize,
+    place: FramePlace,
+) {
+    #[expect(
+        clippy::expect_used,
+        reason = "the table holds a colour for each of the 256 indices and one behind them"
+    )]
+    let colors: &[[u8; N]; 257] = table.as_chunks::<N>().0.first_chunk().expect("257 colours");
+    let blank = colors[256];
+    debug_assert_eq!(
+        indices.len(),
+        place.width * place.rows,
+        "one index for each pixel of the frame: fewer shift every row behind \
+         the first short one"
+    );
+    // A screen of no columns has no pixel, and no row to walk.
+    if screen_width == 0 {
+        return;
+    }
+    // The columns of the frame that stand on the screen.
+    let start = place.left.min(screen_width);
+    let end = (place.left + place.width).min(screen_width);
+    // A frame of no rows holds no index, whatever its width.
+    let mut frame_rows = indices.chunks_exact(place.width.max(1));
+    for (y, row) in pixels
+        .as_chunks_mut::<N>()
+        .0
+        .chunks_mut(screen_width)
+        .enumerate()
+    {
+        let frame_row = if y >= place.top {
+            frame_rows.next()
+        } else {
+            None
+        };
+        let Some(frame_row) = frame_row else {
+            row.fill(blank);
+            continue;
+        };
+        let (before, rest) = row.split_at_mut(start);
+        let (inside, after) = rest.split_at_mut(end - start);
+        before.fill(blank);
+        for (pixel, &index) in inside.iter_mut().zip(frame_row) {
+            *pixel = colors[usize::from(index)];
+        }
+        after.fill(blank);
+    }
+}
+
+/// The error the `image` crate makes of a refusal of its GIF decoder.
+fn gif_error(error: gif::DecodingError) -> image::ImageError {
+    match error {
+        gif::DecodingError::Io(error) => image::ImageError::IoError(error),
+        other => image::ImageError::Decoding(image::error::DecodingError::new(
+            image::ImageFormat::Gif.into(),
+            other,
+        )),
+    }
+}
+
+/// An icon file read through `input` by the crate's decoder, reserved,
+/// decoded and oriented as the general arm of [`decode_frame_bytes`] does.
+fn decoded_icon<R: std::io::BufRead + std::io::Seek>(
+    input: R,
+) -> Result<image::DynamicImage, MediaConnectorError> {
+    let mut decoder =
+        image::ImageReader::with_format(input, image::ImageFormat::Ico).into_decoder()?;
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    Ok(oriented(eight_bit_into_pool(decoder, true)?, orientation))
 }
 
 /// What `DynamicImage::from_decoder` returns for an image of an eight-bit
@@ -6108,7 +6899,7 @@ fn eight_bit_into_pool(
     let mut pixels = if zeroed {
         buffer_pool::take_zeroed(len)
     } else {
-        buffer_pool::take(len)
+        buffer_pool::take_kept(len)
     };
     if let Err(error) = decoder.read_image(&mut pixels) {
         // A refused decode hands its buffer back; the next take is warm.
@@ -6320,10 +7111,9 @@ where
 /// conversion is the clip with the key ignored, while the decoder here
 /// expands the key into an alpha channel. So a greyscale-with-alpha layout
 /// from a PNG whose header declares no alpha channel (`bytes`, colour type
-/// 0) drops that alpha and clips. (The loader's conversion to RGBA is not
-/// matched: it keys the clipped samples on the key's low byte; a reference
-/// that converts such an image to RGBA itself would need the key read from
-/// `tRNS` and applied to the clipped value.) A PNG that stores greyscale with
+/// 0) drops that alpha and clips. (The loader's conversion to RGBA keys the
+/// clipped samples on the key's low byte: [`apply_transparency`] reads the
+/// key from `tRNS` for a policy that composites.) A PNG that stores greyscale with
 /// alpha (colour type 4) is another layout to that loader, unpacked by its
 /// high bytes: it is left to [`narrow_sixteen_bit_colour`].
 fn clip_sixteen_bit_grey(image: image::DynamicImage, bytes: &[u8]) -> image::DynamicImage {
@@ -6369,37 +7159,78 @@ fn clip_sixteen_bit_grey(image: image::DynamicImage, bytes: &[u8]) -> image::Dyn
 /// to its stored colour, or kept. The composite is the compositing loader's:
 /// per channel `out = (src * a + 255 * (255 - a) + 127) / 255`, the integer
 /// paste-through-mask blend (exact rounding of the real blend, checked
-/// against the reference for every value and alpha), and a truecolour PNG
-/// whose `tRNS` chunk names a colour key keeps its stored RGB, as that loader
-/// returns such an image (its mode is already RGB, the key never becomes
-/// alpha) while the decoder here expands the key into an alpha channel.
+/// against the reference for every value and alpha). A truecolour PNG whose
+/// `tRNS` chunk names a colour key is composited too: that loader takes an
+/// image with a transparency key to RGBA first; at 16 bits a sample it keys
+/// the samples it narrowed or clipped (see [`lay_sixteen_bit_key_over_white`]).
 /// `bytes` is the encoded image the pixels came from.
 pub(crate) fn apply_transparency(
     image: image::DynamicImage,
     bytes: &[u8],
     policy: TransparencyPolicy,
 ) -> image::DynamicImage {
+    let image = if policy == TransparencyPolicy::CompositeOverWhite {
+        lay_sixteen_bit_key_over_white(image, bytes)
+    } else {
+        image
+    };
     if !image.color().has_alpha() {
         return image;
     }
     let flattened = match policy {
         TransparencyPolicy::KeepAlpha => return image,
-        TransparencyPolicy::DropAlpha => image.to_rgb8(),
-        TransparencyPolicy::CompositeOverWhite => {
-            if png_colour_type(bytes) == Some(PNG_COLOUR_TYPE_TRUECOLOUR) {
-                image.to_rgb8()
-            } else {
-                match &image {
-                    image::DynamicImage::ImageRgba8(rgba) => composite_over_white(rgba),
-                    other => composite_over_white(&other.to_rgba8()),
-                }
-            }
-        }
+        TransparencyPolicy::DropAlpha => match &image {
+            image::DynamicImage::ImageLumaA8(la) => drop_luma_a_alpha(la),
+            _ => image.to_rgb8(),
+        },
+        TransparencyPolicy::CompositeOverWhite => match &image {
+            image::DynamicImage::ImageRgba8(rgba) => composite_over_white(rgba),
+            image::DynamicImage::ImageLumaA8(la) => composite_luma_a_over_white(la),
+            other => composite_over_white(&other.to_rgba8()),
+        },
     };
     // The frame holds the flattened image from here on, so nothing later
     // would return the decoder's buffer to the pool.
     buffer_pool::recycle_image(image);
     image::DynamicImage::ImageRgb8(flattened)
+}
+
+/// A 16-bit PNG with a `tRNS` colour key flattened as the compositing loader
+/// flattens it: that loader compares each sample it narrowed (truecolour: the
+/// high byte) or clipped (greyscale: to 255) with the low byte of the key's,
+/// a test the key's own pixels need not meet, while the decoder here keys the
+/// whole sample. Each pixel that meets the loader's test is laid over white
+/// and every other keeps its stored colour; any other image is returned as
+/// it is.
+fn lay_sixteen_bit_key_over_white(image: image::DynamicImage, bytes: &[u8]) -> image::DynamicImage {
+    if !png_is_sixteen_bit(bytes) {
+        return image;
+    }
+    match (png_colour_type(bytes), png_transparency_chunk(bytes), image) {
+        (
+            Some(PNG_COLOUR_TYPE_GREYSCALE),
+            Some(&[_, key]),
+            image::DynamicImage::ImageLuma8(mut grey),
+        ) => {
+            for sample in grey.iter_mut() {
+                if *sample == key {
+                    *sample = 255;
+                }
+            }
+            image::DynamicImage::ImageLuma8(grey)
+        }
+        (Some(PNG_COLOUR_TYPE_TRUECOLOUR), Some(&[_, red, _, green, _, blue]), image) => {
+            let mut rgb = image.to_rgb8();
+            for pixel in rgb.pixels_mut() {
+                if pixel.0 == [red, green, blue] {
+                    pixel.0 = [255; 3];
+                }
+            }
+            buffer_pool::recycle_image(image);
+            image::DynamicImage::ImageRgb8(rgb)
+        }
+        (_, _, image) => image,
+    }
 }
 
 /// The eight-byte PNG signature.
@@ -6409,6 +7240,21 @@ const PNG_COLOUR_TYPE_GREYSCALE: u8 = 0;
 /// PNG colour type 2: truecolour without an alpha channel.
 const PNG_COLOUR_TYPE_TRUECOLOUR: u8 = 2;
 
+/// Whether a PNG's IHDR chunk declares 16 bits a sample; `false` for any
+/// other container.
+fn png_is_sixteen_bit(bytes: &[u8]) -> bool {
+    png_colour_type(bytes).is_some() && bytes.get(24) == Some(&16)
+}
+
+/// The data of a PNG's `tRNS` chunk, which stands ahead of the image data;
+/// `None` without one, or for any other container.
+fn png_transparency_chunk(bytes: &[u8]) -> Option<&[u8]> {
+    png_colour_type(bytes)?;
+    let chunk = next_chunk(bytes, 0, PNG_SIGNATURE.len(), *b"tRNS")?;
+    // The data stands between the length and type and the CRC.
+    bytes.get(chunk.start + 8..chunk.end - 4)
+}
+
 /// The colour type from a PNG's IHDR chunk; `None` for any other container.
 fn png_colour_type(bytes: &[u8]) -> Option<u8> {
     let is_png = bytes.starts_with(&PNG_SIGNATURE) && bytes.get(12..16) == Some(&b"IHDR"[..]);
@@ -6416,6 +7262,233 @@ fn png_colour_type(bytes: &[u8]) -> Option<u8> {
         bytes.get(25).copied()
     } else {
         None
+    }
+}
+
+/// The first chunk of `kind` (its length, type, data and CRC) from the chunk
+/// that starts at `at` on, of the PNG that starts at `start` in `bytes`: its
+/// chunks are walked by their lengths up to the image data, and a chunk whose
+/// length runs past the input ends the walk.
+fn next_chunk(
+    bytes: &[u8],
+    start: usize,
+    mut at: usize,
+    kind: [u8; 4],
+) -> Option<std::ops::Range<usize>> {
+    let header = start.checked_add(PNG_SIGNATURE.len())?;
+    if !bytes
+        .get(start..)
+        .is_some_and(|png| png.starts_with(&PNG_SIGNATURE))
+    {
+        return None;
+    }
+    while let Some(&[l0, l1, l2, l3, k0, k1, k2, k3]) = bytes.get(at..at.checked_add(8)?) {
+        let found = [k0, k1, k2, k3];
+        if (at == header && &found != b"IHDR") || &found == b"IDAT" || &found == b"IEND" {
+            return None;
+        }
+        // The length, the type, the data and the CRC.
+        let end = usize::try_from(u32::from_be_bytes([l0, l1, l2, l3]))
+            .ok()
+            .and_then(|length| at.checked_add(12)?.checked_add(length))
+            .filter(|&end| end <= bytes.len())?;
+        if found == kind {
+            return Some(at..end);
+        }
+        at = end;
+    }
+    None
+}
+
+/// The offset of the entry the `image` crate's ICO decoder picks (see
+/// [`PngInput::icon`]); `None` when the bytes are not an ICO or that decoder
+/// refuses the directory before it seeks.
+fn ico_decoder_entry(bytes: &[u8]) -> Option<usize> {
+    const DIRECTORY_HEADER: usize = 6;
+    const ENTRY: usize = 16;
+    if !bytes.starts_with(&ICO_SIGNATURE) {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes(bytes.get(4..6)?.try_into().ok()?));
+    let directory = bytes.get(DIRECTORY_HEADER..DIRECTORY_HEADER.checked_add(count * ENTRY)?)?;
+    // The depth and the area as that decoder reads them: a plane count or a
+    // depth above 256 fails the directory; a zero side stands for 256.
+    let score = |entry: &[u8; ENTRY]| {
+        let planes = u16::from_le_bytes([entry[4], entry[5]]);
+        let depth = u16::from_le_bytes([entry[6], entry[7]]);
+        let side = |byte: u8| if byte == 0 { 256 } else { u32::from(byte) };
+        (planes <= 256 && depth <= 256).then(|| (depth, side(entry[0]) * side(entry[1])))
+    };
+    let (last, rest) = directory.as_chunks::<ENTRY>().0.split_last()?;
+    let mut best = last;
+    let mut best_score = score(last)?;
+    for entry in rest {
+        let entry_score = score(entry)?;
+        if entry_score > best_score {
+            best = entry;
+            best_score = entry_score;
+        }
+    }
+    usize::try_from(u32::from_le_bytes([best[12], best[13], best[14], best[15]])).ok()
+}
+
+/// An encoded image as the PNG decoder reads it: in place, with each colour
+/// profile chunk ahead of the image data left out.
+///
+/// The decoder inflates the first profile it meets while it parses the
+/// header, and nothing here reads a profile; leaving out one profile would
+/// hand it the next. Each is found by a walk of the chunks that goes on
+/// behind it as the reading passes it, so the reader holds one chunk and four
+/// offsets whatever the input. Every other byte reads as it stands. An icon
+/// file ([`PngInput::icon`]) reads so for the PNG entry its decoder picks.
+struct PngInput<'a> {
+    bytes: &'a [u8],
+    /// Where the PNG starts whose profile chunks are left out.
+    png: Option<usize>,
+    /// The next profile chunk ahead of `at`, left out.
+    next: Option<std::ops::Range<usize>>,
+    /// The offset in `bytes` of the next byte read; never the start of a
+    /// left-out chunk.
+    at: usize,
+    /// The position in the bytes as read.
+    position: u64,
+    /// For an icon file: where the PNG entry its decoder picks starts, where
+    /// that entry holds a profile chunk; its chunks are left out once the
+    /// decoder seeks there.
+    entry: Option<usize>,
+}
+
+impl<'a> PngInput<'a> {
+    /// `bytes` as the PNG decoder reads them. Where they are a PNG, its
+    /// chunks are walked from the header up to the image data and each
+    /// profile chunk met is left out; a chunk whose length runs past the
+    /// input ends the walk, and it and all behind it read as they stand.
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            png: Some(0),
+            next: next_chunk(bytes, 0, PNG_SIGNATURE.len(), *b"iCCP"),
+            at: 0,
+            position: 0,
+            entry: None,
+        }
+    }
+
+    /// An icon file as the `image` crate's ICO decoder reads it. That decoder
+    /// reads its whole directory, picks the entry of the most bits per pixel,
+    /// then of the largest area (the last listed where it ties the best, else
+    /// the first of the best), and seeks to it; a PNG entry runs from there to
+    /// the end of the file. Every byte reads as it stands until that seek, and
+    /// the entry's PNG reads from it on as [`PngInput::new`] reads a PNG.
+    fn icon(bytes: &'a [u8]) -> Self {
+        let entry = ico_decoder_entry(bytes).filter(|&start| {
+            next_chunk(
+                bytes,
+                start,
+                start.saturating_add(PNG_SIGNATURE.len()),
+                *b"iCCP",
+            )
+            .is_some()
+        });
+        Self {
+            bytes,
+            png: None,
+            next: None,
+            at: 0,
+            position: 0,
+            entry,
+        }
+    }
+
+    /// The first left-out chunk from the chunk that starts at `at` on, or
+    /// from the PNG's header.
+    fn left_out_from(&self, at: Option<usize>) -> Option<std::ops::Range<usize>> {
+        let png = self.png?;
+        next_chunk(
+            self.bytes,
+            png,
+            at.unwrap_or_else(|| png.saturating_add(PNG_SIGNATURE.len())),
+            *b"iCCP",
+        )
+    }
+
+    /// Moves `at` past each left-out chunk that starts at or ahead of it,
+    /// the walk going on behind each.
+    fn pass_left_out(&mut self) {
+        while let Some(chunk) = self.next.clone().filter(|chunk| chunk.start <= self.at) {
+            self.at = self.at.saturating_add(chunk.len());
+            self.next = self.left_out_from(Some(chunk.end));
+        }
+    }
+
+    /// The bytes from `at` up to the next left-out chunk.
+    fn readable(&self) -> &'a [u8] {
+        let end = self
+            .next
+            .as_ref()
+            .map_or(self.bytes.len(), |chunk| chunk.start);
+        self.bytes.get(self.at..end).unwrap_or_default()
+    }
+}
+
+impl std::io::Read for PngInput<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let readable = self.readable();
+        let n = readable.len().min(buf.len());
+        buf[..n].copy_from_slice(&readable[..n]);
+        std::io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+impl std::io::BufRead for PngInput<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        Ok(self.readable())
+    }
+
+    fn consume(&mut self, amount: usize) {
+        let amount = amount.min(self.readable().len());
+        self.at += amount;
+        self.position += amount as u64;
+        self.pass_left_out();
+    }
+}
+
+impl std::io::Seek for PngInput<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let position = match to {
+            std::io::SeekFrom::Start(position) => Some(position),
+            std::io::SeekFrom::End(offset) => {
+                let mut left_out = 0;
+                let mut next = self.left_out_from(None);
+                while let Some(chunk) = next {
+                    left_out += chunk.len();
+                    next = self.left_out_from(Some(chunk.end));
+                }
+                ((self.bytes.len() - left_out) as u64).checked_add_signed(offset)
+            }
+            std::io::SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+        }
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek to a negative or overflowing position",
+            )
+        })?;
+        // An icon's PNG entry starts ahead of every chunk of it left out, so
+        // a position there reads the same before and behind its chunks go.
+        if self.entry.is_some_and(|start| start as u64 == position) {
+            self.png = self.entry.take();
+        }
+        self.at = usize::try_from(position).unwrap_or(usize::MAX);
+        self.next = self.left_out_from(None);
+        self.pass_left_out();
+        self.position = position;
+        Ok(position)
+    }
+
+    fn stream_position(&mut self) -> std::io::Result<u64> {
+        Ok(self.position)
     }
 }
 
@@ -6475,16 +7548,224 @@ fn blend_over_white_by_arithmetic(pixels: &[[u8; 4]], out: &mut [u8]) {
 
 /// The blend of [`composite_over_white`]. `multiversion` compiles it with
 /// AVX2 and without and selects the clone at the first call. With AVX2 the
-/// arithmetic takes fewer instructions than the table reads; in the narrower
-/// vectors of the clone without AVX2 it takes more, so that clone reads the
-/// table. A build with AVX2 on for all of its code runs the arithmetic in
-/// both clones and never reads the table.
+/// whole groups of eight pixels take [`blend_avx2::blend_eights`], called
+/// from that clone without a second detection or dispatch, and the pixels
+/// behind them the arithmetic, both fewer instructions than the table reads;
+/// under eight pixels the kernel is not called at all. In the narrower
+/// vectors of the clone without AVX2 the arithmetic takes more, so that clone
+/// reads the table. A build with AVX2 on for all of its code runs the
+/// arithmetic over every pixel in both clones and never reads the table
+/// (`kernel_or_plain!` says why it calls no kernel).
 #[cfg(target_arch = "x86_64")]
 #[multiversion::multiversion(targets("x86_64+avx2"))]
 fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
     multiversion::target::match_target! {
-        "x86_64+avx2" => blend_over_white_by_arithmetic(pixels, out),
+        "x86_64+avx2" => {
+            if pixels.len() < 8 {
+                blend_over_white_by_arithmetic(pixels, out);
+                return;
+            }
+            let done = crate::vision::rgb_runs::avx2::kernel_or_plain!(
+                blend_avx2::blend_eights(pixels, out),
+                0
+            );
+            // `3 * done` is at most `out.len()`: the kernel writes whole
+            // groups within `out` alone.
+            let (_, rest) = pixels.split_at(done);
+            let (_, rest_out) = out.split_at_mut(3 * done);
+            blend_over_white_by_arithmetic(rest, rest_out);
+        },
         _ => blend_over_white_by_table(pixels, out),
+    }
+}
+
+/// The blend of [`blend_over_white_by_arithmetic`] eight pixels to a 256-bit
+/// word: each pixel's four bytes widen to sixteen-bit lanes where they stand,
+/// its alpha is copied into the lanes of its three colors, the sum and its
+/// quotient by 255 are those of the arithmetic, and the color bytes of each
+/// half of the word are packed together and written as the twelve bytes of
+/// its four pixels. No `unsafe`: the words move through `bytemuck` casts of
+/// exact-size arrays.
+///
+/// A build with AVX2 on for all of its code calls no kernel:
+/// `kernel_or_plain!` says why.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 on for all of its code calls no kernel"
+    )
+)]
+mod blend_avx2 {
+    use core::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_mulhi_epu16, _mm256_mullo_epi16, _mm256_packus_epi16,
+        _mm256_set1_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
+        _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm256_xor_si256,
+    };
+
+    /// [`blend_eights`] for the tests, selected as
+    /// [`blend_over_white`](super::blend_over_white) selects its clone: the
+    /// pixels done on a core with AVX2; zero, with nothing written, on a core
+    /// without it and in a build with AVX2 on for all of its code.
+    #[cfg(test)]
+    #[multiversion::multiversion(targets("x86_64+avx2"))]
+    pub(super) fn in_eights(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
+        crate::vision::rgb_runs::avx2::kernel_or_plain!(blend_eights(pixels, out), {
+            let _ = (pixels, out);
+            0
+        })
+    }
+
+    /// In each half of a word of two pixels in sixteen-bit lanes, every lane
+    /// takes its pixel's alpha (lanes 3 and 7, bytes 6-7 and 14-15 of the
+    /// half; a byte shuffle reads within its half).
+    const ALPHA_LANES: [u8; 32] = {
+        let mut mask = [0u8; 32];
+        let mut byte = 0;
+        while byte < 32 {
+            let in_half = byte % 16;
+            mask[byte] = (in_half / 8 * 8 + 6 + in_half % 2) as u8;
+            byte += 1;
+        }
+        mask
+    };
+
+    /// In each half of a word of four packed pixels, the three color bytes
+    /// of each pixel moved to the front (twelve bytes), the alpha bytes
+    /// behind them dropped.
+    const COLORS_FIRST: [u8; 32] = {
+        let mut mask = [0x80u8; 32];
+        let mut half = 0;
+        while half < 2 {
+            let mut i = 0;
+            while i < 12 {
+                mask[16 * half + i] = (i / 3 * 4 + i % 3) as u8;
+                i += 1;
+            }
+            half += 1;
+        }
+        mask
+    };
+
+    /// Each sixteen-bit lane of `colors` (a channel value) blended over
+    /// white at the alpha in the same lane of `alpha`. The arithmetic's sum
+    /// `value * alpha + 255 * (255 - alpha) + 127` is
+    /// `65,152 - alpha * (255 - value)`, and `255 - value` is `value ^ 255`
+    /// in a lane holding a byte: the product is at most 65,025, so the low
+    /// half `mullo` keeps is all of it, and the sum lies in 127..=65,152
+    /// within a lane. For every sixteen-bit `x`, `x / 255` is the high half
+    /// of `x * 0x8081` shifted right by 7. The lanes holding the alpha
+    /// itself blend it too; the caller drops them.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn over_white(colors: __m256i, alpha: __m256i) -> __m256i {
+        let below_white =
+            _mm256_mullo_epi16(_mm256_xor_si256(colors, _mm256_set1_epi16(255)), alpha);
+        let sum = _mm256_sub_epi16(
+            _mm256_set1_epi16((255 * 255 + 127_u16).cast_signed()),
+            below_white,
+        );
+        _mm256_srli_epi16::<7>(_mm256_mulhi_epu16(
+            sum,
+            _mm256_set1_epi16(0x8081_u16.cast_signed()),
+        ))
+    }
+
+    /// The leading whole groups of eight pixels of `pixels` blended over
+    /// white into `out`, three bytes a pixel; returns the pixels done, the
+    /// rest (fewer than eight) is the caller's. `out` holds three bytes for
+    /// each pixel of `pixels`.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn blend_eights(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
+        // `3 * len` cannot overflow: a slice of four-byte pixels is under
+        // `isize::MAX` bytes.
+        debug_assert_eq!(
+            out.len(),
+            3 * pixels.len(),
+            "the blend writes three bytes a pixel: a shorter `out` drops the \
+             groups behind its end without a word, a longer one keeps bytes \
+             nobody wrote"
+        );
+        let (groups, _) = pixels.as_chunks::<8>();
+        let (outs, _) = out.as_chunks_mut::<24>();
+        let alpha_lanes: __m256i = bytemuck::must_cast(ALPHA_LANES);
+        let colors_first: __m256i = bytemuck::must_cast(COLORS_FIRST);
+        let zero = _mm256_setzero_si256();
+        let mut done = 0;
+        for (group, rgb) in groups.iter().zip(outs) {
+            // Pixels 0-1 and 4-5 widen into `low`, 2-3 and 6-7 into `high`.
+            let word: __m256i = bytemuck::must_cast(*group);
+            let low = _mm256_unpacklo_epi8(word, zero);
+            let high = _mm256_unpackhi_epi8(word, zero);
+            let low = over_white(low, _mm256_shuffle_epi8(low, alpha_lanes));
+            let high = over_white(high, _mm256_shuffle_epi8(high, alpha_lanes));
+            // Each half holds pixels 0-3 (and 4-7) in order again.
+            let packed = _mm256_shuffle_epi8(_mm256_packus_epi16(low, high), colors_first);
+            let [first, second]: [[u8; 16]; 2] = bytemuck::must_cast(packed);
+            rgb[..12].copy_from_slice(&first[..12]);
+            rgb[12..].copy_from_slice(&second[..12]);
+            done += 8;
+        }
+        done
+    }
+
+    /// [`blend_luma_a_sixteens`] for the tests, selected as
+    /// [`blend_luma_a_over_white`](super::blend_luma_a_over_white) selects its
+    /// clone: the pixels done on a core with AVX2; zero otherwise.
+    #[cfg(test)]
+    #[multiversion::multiversion(targets("x86_64+avx2"))]
+    pub(super) fn luma_a_in_sixteens(pixels: &[[u8; 2]], out: &mut [u8]) -> usize {
+        crate::vision::rgb_runs::avx2::kernel_or_plain!(blend_luma_a_sixteens(pixels, out), {
+            let _ = (pixels, out);
+            0
+        })
+    }
+
+    /// Spreads the first six blended grey levels of each 128-bit half (bytes
+    /// 0, 2, 4, 6, 8, 10) into the first sixteen RGB bytes (pixels 0-4 whole
+    /// and the first byte of pixel 5).
+    const SPREAD_LO: [u8; 32] = [
+        0, 0, 0, 2, 2, 2, 4, 4, 4, 6, 6, 6, 8, 8, 8, 10, 0, 0, 0, 2, 2, 2, 4, 4, 4, 6, 6, 6, 8, 8,
+        8, 10,
+    ];
+
+    /// Spreads the remaining bytes of each half's eight grey levels (the last
+    /// two bytes of pixel 5 and pixels 6-7, in bytes 10, 12, 14) into eight
+    /// RGB bytes at the front of each half.
+    const SPREAD_HI: [u8; 32] = [
+        10, 10, 12, 12, 12, 14, 14, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 10, 10, 12,
+        12, 12, 14, 14, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    ];
+
+    /// The leading whole groups of sixteen `[luma, alpha]` pixels blended over
+    /// white into `out`, three equal RGB bytes a pixel; returns the pixels
+    /// done, leaving fewer than sixteen for the caller.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn blend_luma_a_sixteens(pixels: &[[u8; 2]], out: &mut [u8]) -> usize {
+        debug_assert_eq!(out.len(), 3 * pixels.len());
+        let (groups, _) = pixels.as_chunks::<16>();
+        let (outs, _) = out.as_chunks_mut::<48>();
+        let lo_byte = _mm256_set1_epi16(0x00ff);
+        let spread_lo: __m256i = bytemuck::must_cast(SPREAD_LO);
+        let spread_hi: __m256i = bytemuck::must_cast(SPREAD_HI);
+        let mut done = 0;
+        for (group, rgb) in groups.iter().zip(outs) {
+            let word: __m256i = bytemuck::must_cast(*group);
+            let luma = _mm256_and_si256(word, lo_byte);
+            let alpha = _mm256_srli_epi16::<8>(word);
+            let blended = over_white(luma, alpha);
+            let [lo0, lo1]: [[u8; 16]; 2] =
+                bytemuck::must_cast(_mm256_shuffle_epi8(blended, spread_lo));
+            let [hi0, hi1]: [[u8; 16]; 2] =
+                bytemuck::must_cast(_mm256_shuffle_epi8(blended, spread_hi));
+            rgb[..16].copy_from_slice(&lo0);
+            rgb[16..24].copy_from_slice(&hi0[..8]);
+            rgb[24..40].copy_from_slice(&lo1);
+            rgb[40..48].copy_from_slice(&hi1[..8]);
+            done += 16;
+        }
+        done
     }
 }
 
@@ -6499,8 +7780,9 @@ fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
 /// integer blend ([`blend_over_white`]). A full alpha blends to the value it
 /// is given, so the leading blocks in which every pixel is opaque keep their
 /// stored colour without that blend, and the blend takes the image from the
-/// first block that holds a transparent pixel. The output is a buffer of the
-/// pool, and every pixel of the image writes its three bytes.
+/// first block that holds a transparent pixel; an image opaque throughout
+/// calls no blend. The output is a buffer of the pool, and every pixel of the
+/// image writes its three bytes.
 fn composite_over_white(rgba: &image::RgbaImage) -> image::RgbImage {
     let (width, height) = rgba.dimensions();
     let (pixels, _) = rgba.as_raw()[..4 * width as usize * height as usize].as_chunks::<4>();
@@ -6508,7 +7790,9 @@ fn composite_over_white(rgba: &image::RgbaImage) -> image::RgbImage {
     let lead = opaque_lead(pixels, &mut out);
     let (_, blended) = pixels.split_at(lead);
     let (_, rest) = out.split_at_mut(3 * lead);
-    blend_over_white(blended, rest);
+    if !blended.is_empty() {
+        blend_over_white(blended, rest);
+    }
     #[expect(
         clippy::expect_used,
         reason = "out holds exactly width * height * 3 bytes by construction"
@@ -6551,6 +7835,130 @@ fn opaque_lead(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
     lead
 }
 
+/// Writes each `[luma, alpha]` pixel composited over opaque white into `out`
+/// (three equal RGB bytes per pixel) via [`OVER_WHITE`].
+#[cfg_attr(
+    all(target_arch = "x86_64", target_feature = "avx2", not(test)),
+    expect(
+        dead_code,
+        reason = "with AVX2 on for all of the build only the tests call this loop"
+    )
+)]
+fn blend_luma_a_by_table(pixels: &[[u8; 2]], out: &mut [u8]) {
+    for (rgb, &[luma, alpha]) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+        let v = OVER_WHITE[usize::from(alpha)][usize::from(luma)];
+        *rgb = [v, v, v];
+    }
+}
+
+/// The bytes of [`blend_luma_a_by_table`] without the table: exact sixteen-bit
+/// quotient `(sum + 1 + (sum >> 8)) >> 8` for `sum = luma * alpha + 255 * (255 - alpha) + 127`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn blend_luma_a_by_arithmetic(pixels: &[[u8; 2]], out: &mut [u8]) {
+    for (rgb, &[luma, alpha]) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+        let a = u16::from(alpha);
+        let sum = u16::from(luma) * a + 255 * (255 - a) + 127;
+        let v = ((sum + 1 + (sum >> 8)) >> 8) as u8;
+        *rgb = [v, v, v];
+    }
+}
+
+/// The blend of [`composite_luma_a_over_white`]: sixteen-pixel AVX2 groups
+/// plus the exact arithmetic tail on AVX2 cores, or [`OVER_WHITE`] without
+/// AVX2.
+#[cfg(target_arch = "x86_64")]
+#[multiversion::multiversion(targets("x86_64+avx2"))]
+fn blend_luma_a_over_white(pixels: &[[u8; 2]], out: &mut [u8]) {
+    multiversion::target::match_target! {
+        "x86_64+avx2" => {
+            if pixels.len() < 16 {
+                blend_luma_a_by_arithmetic(pixels, out);
+                return;
+            }
+            let done = crate::vision::rgb_runs::avx2::kernel_or_plain!(
+                blend_avx2::blend_luma_a_sixteens(pixels, out),
+                0
+            );
+            let (_, rest) = pixels.split_at(done);
+            let (_, rest_out) = out.split_at_mut(3 * done);
+            blend_luma_a_by_arithmetic(rest, rest_out);
+        },
+        _ => blend_luma_a_by_table(pixels, out),
+    }
+}
+
+/// The blend of [`composite_luma_a_over_white`] on targets without the AVX2
+/// kernel: [`OVER_WHITE`].
+#[cfg(not(target_arch = "x86_64"))]
+fn blend_luma_a_over_white(pixels: &[[u8; 2]], out: &mut [u8]) {
+    blend_luma_a_by_table(pixels, out);
+}
+
+/// Writes the stored grey level (three equal RGB bytes) of leading blocks of
+/// `pixels` whose every pixel has full alpha (255), returning how many pixels
+/// those blocks hold.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn opaque_lead_luma_a(pixels: &[[u8; 2]], out: &mut [u8]) -> usize {
+    let mut lead = 0;
+    for (block, stored) in pixels
+        .chunks(OPAQUE_BLOCK)
+        .zip(out.chunks_mut(3 * OPAQUE_BLOCK))
+    {
+        let [_, alpha] = block
+            .iter()
+            .fold(u16::MAX, |all, px| all & u16::from_ne_bytes(*px))
+            .to_ne_bytes();
+        if alpha != u8::MAX {
+            break;
+        }
+        for (rgb, &[luma, _]) in stored.as_chunks_mut::<3>().0.iter_mut().zip(block) {
+            *rgb = [luma, luma, luma];
+        }
+        lead += block.len();
+    }
+    lead
+}
+
+/// Composite straight-alpha `ImageLumaA8` over opaque white directly into a
+/// pooled `RgbImage` without expanding to `RGBA8`: identical bytes to
+/// `composite_over_white(&la.to_rgba8())` for every `(luma, alpha)` pair.
+fn composite_luma_a_over_white(la: &image::GrayAlphaImage) -> image::RgbImage {
+    let (width, height) = la.dimensions();
+    let (pixels, _) = la.as_raw()[..2 * width as usize * height as usize].as_chunks::<2>();
+    let mut out = buffer_pool::take(3 * pixels.len());
+    let lead = opaque_lead_luma_a(pixels, &mut out);
+    let (_, blended) = pixels.split_at(lead);
+    let (_, rest) = out.split_at_mut(3 * lead);
+    if !blended.is_empty() {
+        blend_luma_a_over_white(blended, rest);
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "out holds exactly width * height * 3 bytes by construction"
+    )]
+    image::RgbImage::from_raw(width, height, out).expect("buffer matches image dimensions")
+}
+
+/// Drop the alpha channel of `ImageLumaA8` directly into a pooled `RgbImage`
+/// without going through `image::DynamicImage::to_rgb8()`.
+fn drop_luma_a_alpha(la: &image::GrayAlphaImage) -> image::RgbImage {
+    let (width, height) = la.dimensions();
+    let (pixels, _) = la.as_raw()[..2 * width as usize * height as usize].as_chunks::<2>();
+    let mut out = buffer_pool::take(3 * pixels.len());
+    for (rgb, &[luma, _]) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+        *rgb = [luma, luma, luma];
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "out holds exactly width * height * 3 bytes by construction"
+    )]
+    image::RgbImage::from_raw(width, height, out).expect("buffer matches image dimensions")
+}
+
 /// [`decode_frame_bytes`] for bytes whose header nobody read first.
 #[cfg(test)]
 pub(crate) fn decode_image_bytes(
@@ -6575,14 +7983,21 @@ fn read_image_header(
     // and the orientation tag. Where that part does not read, the whole file
     // is read and its answer stands, a refusal too.
     let header = header_part(bytes).and_then(|part| header_of(part).ok());
-    let ((width, height), orientation, color) = match header {
+    let ImageHeader {
+        size: (stored_width, stored_height),
+        orientation,
+        color,
+        coefficient_bytes,
+        decode_frame,
+        four_components,
+    } = match header {
         Some(header) => header,
         None => header_of(bytes)?,
     };
     let (width, height) = if orientation_swaps_axes(orientation) {
-        (height, width)
+        (stored_height, stored_width)
     } else {
-        (width, height)
+        (stored_width, stored_height)
     };
     let resized = max_long_side_pixel.and_then(|cap| capped_dimensions(width, height, cap));
     if reserve.is_some() {
@@ -6591,32 +8006,62 @@ fn read_image_header(
                 .saturating_mul(h as usize)
                 .saturating_mul(bytes_per_pixel)
         };
+        // A term on the stored sides of the frame the decoder reports, or the
+        // larger where the JPEG decode reads another frame ([`ImageHeader`]).
+        let larger = |term: &dyn Fn((u32, u32)) -> usize| {
+            decode_frame
+                .map_or(0, term)
+                .max(term((stored_width, stored_height)))
+        };
         // Native JPEG can emit RGB from a grayscale header.
         let bytes_per_pixel = usize::from(color.bytes_per_pixel()).max(3);
-        let source_bytes = pixel_bytes(width, height, bytes_per_pixel);
+        let pixels = |bytes_per_pixel: usize| larger(&|(w, h)| pixel_bytes(w, h, bytes_per_pixel));
+        // The pixels of the frame the decode reads, which libjpeg-turbo writes
+        // four bytes a pixel for a frame of four components before it narrows
+        // them.
+        let source_bytes = pixels(if four_components {
+            bytes_per_pixel.max(4)
+        } else {
+            bytes_per_pixel
+        });
         let flatten = color.has_alpha() && transparency != TransparencyPolicy::KeepAlpha;
-        let resize_bytes = resized.map_or(0, |(w, h)| {
-            let rgb = flatten || matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgb16);
-            // The RGB fast path filters one f32 RGB row at a time. The
-            // generic resize holds a vertically filtered RGBA32F image.
-            let scratch = if rgb {
-                pixel_bytes(width, 1, 12)
+        let resize_bytes = larger(&|(frame_width, frame_height)| {
+            let (width, height) = if orientation_swaps_axes(orientation) {
+                (frame_height, frame_width)
             } else {
-                pixel_bytes(width, h, 16)
+                (frame_width, frame_height)
             };
-            pixel_bytes(w, h, if flatten { 3 } else { bytes_per_pixel }).saturating_add(scratch)
+            max_long_side_pixel
+                .and_then(|cap| capped_dimensions(width, height, cap))
+                .map_or(0, |(w, h)| {
+                    let rgb = flatten
+                        || matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgb16);
+                    // The RGB fast path filters one f32 RGB row at a time. The
+                    // generic resize holds a vertically filtered RGBA32F image.
+                    let scratch = if rgb {
+                        pixel_bytes(width, 1, 12)
+                    } else {
+                        pixel_bytes(width, h, 16)
+                    };
+                    pixel_bytes(w, h, if flatten { 3 } else { bytes_per_pixel })
+                        .saturating_add(scratch)
+                })
         });
         let orientation_bytes = if orientation == image::metadata::Orientation::NoTransforms {
             0
         } else {
-            source_bytes
+            pixels(bytes_per_pixel)
         };
         let alpha_bytes = if !flatten {
             0
         } else if transparency == TransparencyPolicy::CompositeOverWhite
             && !matches!(color, image::ColorType::Rgba8 | image::ColorType::Rgba16)
         {
-            // Other alpha layouts first expand to RGBA8 before compositing.
+            // Other alpha layouts are charged as if they expanded to RGBA8
+            // first. `La8` and `La16` do not (`composite_luma_a_over_white`), but
+            // keep the charge: its slack stands in for what `scratch` misses for
+            // them (pinned by
+            // `gray_alpha_and_keyed_16bit_gray_reservations_match_main`).
             pixel_bytes(width, height, 7)
         } else {
             pixel_bytes(width, height, 3)
@@ -6627,9 +8072,14 @@ fn read_image_header(
             0
         };
         let transform_bytes = orientation_bytes.max(alpha_bytes).max(narrow_bytes);
+        let coefficient_bytes = coefficients_held(
+            coefficient_bytes,
+            (stored_width, stored_height),
+            decode_frame,
+        );
         reserve_input_bytes(
             reserve,
-            source_bytes.saturating_add(resize_bytes.max(transform_bytes)),
+            source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes)),
         )?;
     }
     let (width, height) = resized.unwrap_or((width, height));
@@ -6649,10 +8099,88 @@ pub(crate) fn encoded_image_size(
     )
 }
 
-/// The dimensions, orientation tag and pixel color type read by the image decoder.
-fn header_of(
-    bytes: &[u8],
-) -> Result<((u32, u32), image::metadata::Orientation, image::ColorType), MediaConnectorError> {
+/// What the image decoder reads of an encoded image's header, and what its
+/// decode holds beside the pixels.
+struct ImageHeader {
+    /// The stored width and height.
+    size: (u32, u32),
+    orientation: image::metadata::Orientation,
+    /// The pixel color type.
+    color: image::ColorType,
+    /// A JPEG's coefficients; `None` for a JPEG whose frame the walk did not
+    /// read.
+    coefficient_bytes: Option<usize>,
+    /// The stored sides of the frame the JPEG decode reads, which libjpeg-turbo
+    /// finds by the segment lengths, where they differ from `size`. Either
+    /// decoder may run, and what each holds follows the shape of its frame,
+    /// not the pixel count: the input charge takes each term at the larger of
+    /// the two frames.
+    decode_frame: Option<(u32, u32)>,
+    /// Whether the frame the JPEG decode reads holds four components, which
+    /// libjpeg-turbo writes four bytes a pixel before it narrows them.
+    four_components: bool,
+}
+
+/// The coefficients a JPEG decode holds for its whole frame beside the pixels
+/// until it ends, from what [`header_of`] read: the walk's count. Where the
+/// walk read no frame of a JPEG, the most that any frame of its stored `size`
+/// holds stands for them: the frame is decoded before it is turned. The walk
+/// does not count a frame the JPEG decode reads in its place: the most that
+/// frame holds stands where it is larger.
+fn coefficients_held(
+    walked: Option<usize>,
+    size: (u32, u32),
+    decode_frame: Option<(u32, u32)>,
+) -> usize {
+    let most = |(width, height): (u32, u32)| JpegFrame::most_coefficient_bytes(width, height);
+    walked
+        .unwrap_or_else(|| most(size))
+        .max(decode_frame.map_or(0, most))
+}
+
+/// [`coefficients_held`] for the decode of `bytes`, as the header read charges
+/// them: none for an image that is not a JPEG, or whose header does not read
+/// (its decoder refuses it).
+fn decode_coefficients(bytes: &[u8]) -> usize {
+    if !is_jpeg(bytes) {
+        return 0;
+    }
+    header_part(bytes)
+        .and_then(|part| header_of(part).ok())
+        .or_else(|| header_of(bytes).ok())
+        .map_or(0, |header| {
+            coefficients_held(header.coefficient_bytes, header.size, header.decode_frame)
+        })
+}
+
+/// The [`ImageHeader`] of an encoded image.
+fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
+    // A PNG goes to its decoder directly, as it reads it (`PngInput`), with
+    // the limits the image reader gives it.
+    if bytes.starts_with(&PNG_SIGNATURE) {
+        let mut decoder = PngDecoder::with_limits(PngInput::new(bytes), image::Limits::default())?;
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        return Ok(ImageHeader {
+            size: decoder.dimensions(),
+            orientation,
+            color: decoder.color_type(),
+            coefficient_bytes: Some(0),
+            decode_frame: None,
+            four_components: false,
+        });
+    }
+    // An icon goes to the crate's decoder as it reads it (`PngInput::icon`),
+    // or as a cursor where nothing of it is left out.
+    if bytes.starts_with(&ICO_SIGNATURE) {
+        let input = PngInput::icon(bytes);
+        return if input.entry.is_some() {
+            icon_header(input)
+        } else {
+            icon_header(std::io::Cursor::new(bytes))
+        };
+    }
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(MediaConnectorError::Io)?;
@@ -6660,18 +8188,53 @@ fn header_of(
     // rules its decoder parses by, the walk states what that decoder would
     // and the decoder is not built: it copies what it is handed and builds a
     // lookup table for each Huffman definition, which no decode here reads.
-    let walked = if reader.format() == Some(image::ImageFormat::Jpeg) {
+    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
+    let walked = if jpeg {
         walked_jpeg_header(bytes)
     } else {
         None
     };
+    // The JPEG decode reads the frame that libjpeg-turbo finds by the
+    // segment lengths, which need not be the frame the walk or this decoder
+    // reads: libjpeg-turbo takes a restart marker for one with no length.
+    let read = jpeg
+        .then(|| crate::jpeg_turbo::frame_header_end(bytes))
+        .flatten();
+    // The walk's count stands for that frame alone: where its header ends
+    // elsewhere, the count is of another frame, of the same sides or not.
+    let coefficient_bytes = if jpeg {
+        walked
+            .filter(|header| read.is_none_or(|(_, end)| header.frame_end == Some(end)))
+            .and_then(|header| header.coefficient_bytes)
+    } else {
+        Some(0)
+    };
+    let decode_frame = |size: (u32, u32)| {
+        read.and_then(|(frame, _)| {
+            Some((
+                u32::try_from(frame.width).ok()?,
+                u32::try_from(frame.height).ok()?,
+            ))
+        })
+        .filter(|&frame| frame != size)
+    };
+    let four_components = read.is_some_and(|(frame, _)| frame.components == 4);
     if let Some(WalkedJpegHeader {
         size: Some(size),
         orientation,
         color,
+        four_components: walked_four_components,
+        ..
     }) = walked
     {
-        return Ok((size, orientation, color));
+        return Ok(ImageHeader {
+            size,
+            orientation,
+            color,
+            coefficient_bytes,
+            decode_frame: decode_frame(size),
+            four_components: walked_four_components || four_components,
+        });
     }
     let mut decoder = reader.into_decoder()?;
     // The decoder has parsed a JPEG's header by now; its own orientation call
@@ -6680,7 +8243,35 @@ fn header_of(
         .map(|header| header.orientation)
         .or_else(|| decoder.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms);
-    Ok((decoder.dimensions(), orientation, decoder.color_type()))
+    let size = decoder.dimensions();
+    Ok(ImageHeader {
+        size,
+        orientation,
+        color: decoder.color_type(),
+        coefficient_bytes,
+        decode_frame: decode_frame(size),
+        four_components,
+    })
+}
+
+/// The [`ImageHeader`] of an icon file read through `input` by the crate's
+/// decoder, with the limits the image reader gives it.
+fn icon_header<R: std::io::BufRead + std::io::Seek>(
+    input: R,
+) -> Result<ImageHeader, MediaConnectorError> {
+    let mut decoder =
+        image::ImageReader::with_format(input, image::ImageFormat::Ico).into_decoder()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    Ok(ImageHeader {
+        size: decoder.dimensions(),
+        orientation,
+        color: decoder.color_type(),
+        coefficient_bytes: Some(0),
+        decode_frame: None,
+        four_components: false,
+    })
 }
 
 /// The EXIF orientation of a JPEG, from its header alone; absent or
@@ -6720,6 +8311,16 @@ struct WalkedJpegHeader {
     size: Option<(u32, u32)>,
     /// The decoder's pixel layout when the walk supplies the size.
     color: image::ColorType,
+    /// What the decode of the frame holds beside its pixels
+    /// ([`JpegFrame::coefficient_bytes`]); `None` where the walk read no
+    /// frame.
+    coefficient_bytes: Option<usize>,
+    /// The offset in the bytes behind the frame header the walk read; `None`
+    /// where it read none.
+    frame_end: Option<usize>,
+    /// Whether the frame holds four components; `false` where the walk read
+    /// no frame.
+    four_components: bool,
 }
 
 /// The orientation tag and the frame size of a JPEG, read by a walk of its
@@ -6740,13 +8341,14 @@ struct WalkedJpegHeader {
 /// and so loses the marker behind it: the caller asks the decoder then. The
 /// tag stands only with a size or behind a header parse that succeeded: the
 /// parse refuses segments this walk steps over, and each of them takes the
-/// size away ([`jpeg_segment_parses`]).
+/// size away ([`jpeg_segment_parses`]), not the frame read behind it.
 fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
     use image::metadata::Orientation;
     let mut exif = None;
     // Whether the parse would take the header so far, and the frame it read.
     let mut parses = bytes.starts_with(&[0xFF, 0xD8]);
     let mut frame: Option<JpegFrame> = None;
+    let mut frame_end = None;
     let mut color = image::ColorType::Rgb8;
     let mut last = 0;
     // The two bytes of the SOI are behind.
@@ -6774,6 +8376,9 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
                         .filter(|frame| parses && frame.takes_scan(scan))
                         .map(|frame| frame.size),
                     color,
+                    coefficient_bytes: frame.map(|frame| frame.coefficient_bytes(scan)),
+                    frame_end,
+                    four_components: frame.is_some_and(|frame| frame.count == 4),
                 });
             }
             // The length counts its own two bytes.
@@ -6792,7 +8397,15 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
                     }
                 }
             }
-            parses = parses && jpeg_segment_parses(byte, body, &mut frame);
+            // The frame is read behind a segment the parse refuses or leaves
+            // to the decoder too: where the decoder takes the header, its
+            // coefficients are those of that frame.
+            let had_frame = frame.is_some();
+            let segment_parses = jpeg_segment_parses(byte, body, &mut frame);
+            if !had_frame && frame.is_some() {
+                frame_end = Some(at + length);
+            }
+            parses = parses && segment_parses;
             // The frame header sets grayscale for one component. A later Adobe
             // transform changes the layout that image exposes to RGB.
             if byte == 0xEE && body.starts_with(b"Adobe") {
@@ -6814,6 +8427,11 @@ struct JpegFrame {
     /// The identifiers of its components, `count` of the four.
     components: [u8; 4],
     count: usize,
+    /// Each component's sampling factors as the header packs them: the
+    /// horizontal one in the high four bits.
+    sampling: [u8; 4],
+    /// Whether the frame is progressive (`SOF2`).
+    progressive: bool,
 }
 
 impl JpegFrame {
@@ -6822,7 +8440,7 @@ impl JpegFrame {
     /// empty side, one to four components that fill the segment, each with a
     /// horizontal factor of 1, 2 or 4, a vertical factor of 1 to 4 and a
     /// quantization table of 0 to 3.
-    fn read(body: &[u8]) -> Option<Self> {
+    fn read(body: &[u8], progressive: bool) -> Option<Self> {
         let (&[precision, h0, h1, w0, w1, count], components) = body.split_first_chunk::<6>()?;
         let (width, height) = (u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1]));
         let count = usize::from(count);
@@ -6835,19 +8453,80 @@ impl JpegFrame {
             return None;
         }
         let mut identifiers = [0; 4];
+        let mut factors = [0; 4];
         let components = components.as_chunks::<3>().0;
-        for (identifier, &[id, sampling, table]) in identifiers.iter_mut().zip(components) {
+        for ((identifier, factor), &[id, sampling, table]) in
+            identifiers.iter_mut().zip(&mut factors).zip(components)
+        {
             let (horizontal, vertical) = (sampling >> 4, sampling & 0x0F);
             if !matches!(horizontal, 1 | 2 | 4) || !(1..=4).contains(&vertical) || table > 3 {
                 return None;
             }
             *identifier = id;
+            *factor = sampling;
         }
         Some(Self {
             size: (u32::from(width), u32::from(height)),
             components: identifiers,
             count,
+            sampling: factors,
+            progressive,
         })
+    }
+
+    /// The coefficients a decoder holds for the whole frame until its last
+    /// scan, where `scan` holds the bytes behind the marker of the first scan
+    /// header: two bytes each, 64 a block, each component's blocks at its
+    /// sampling factors, rounded up to whole multiples of them. They stand for
+    /// a progressive frame and for a frame whose first scan does not name
+    /// every component; any other frame is decoded a row of blocks at a time:
+    /// none.
+    fn coefficient_bytes(&self, scan: &[u8]) -> usize {
+        let every_component_first = scan
+            .get(2)
+            .is_some_and(|&count| usize::from(count) == self.count);
+        if !self.progressive && every_component_first {
+            return 0;
+        }
+        let factors = &self.sampling[..self.count];
+        let largest = |factor: fn(u8) -> u8| {
+            usize::from(
+                factors
+                    .iter()
+                    .map(|&packed| factor(packed))
+                    .max()
+                    .unwrap_or(1),
+            )
+        };
+        let (most_across, most_down) = (
+            largest(|packed| packed >> 4),
+            largest(|packed| packed & 0x0F),
+        );
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        factors
+            .iter()
+            .map(|&packed| {
+                let (across, down) = (usize::from(packed >> 4), usize::from(packed & 0x0F));
+                let columns = (width * across)
+                    .div_ceil(8 * most_across)
+                    .next_multiple_of(across);
+                let rows = (height * down)
+                    .div_ceil(8 * most_down)
+                    .next_multiple_of(down);
+                columns * rows * 128
+            })
+            .sum()
+    }
+
+    /// The most [`Self::coefficient_bytes`] counts for any frame of `width`
+    /// x `height` that decoder takes: four components, each at the largest
+    /// sampling factors, so every component's blocks are padded to whole
+    /// groups of four across and of three or four down.
+    fn most_coefficient_bytes(width: u32, height: u32) -> usize {
+        let across = (width as usize).div_ceil(8).next_multiple_of(4);
+        let down = (height as usize).div_ceil(8);
+        let down = down.next_multiple_of(3).max(down.next_multiple_of(4));
+        across.saturating_mul(down).saturating_mul(4 * 128)
     }
 
     /// Whether that decoder parses the scan header whose bytes behind the
@@ -6905,7 +8584,7 @@ fn jpeg_segment_parses(marker: u8, body: &[u8], frame: &mut Option<JpegFrame>) -
             if frame.is_some() {
                 return false;
             }
-            *frame = JpegFrame::read(body);
+            *frame = JpegFrame::read(body, marker == 0xC2);
             frame.is_some()
         }
         0xC4 => huffman_definitions_parse(body),

@@ -13,9 +13,8 @@ use tracing::{info, warn};
 
 use crate::{endpoints::conversations::parse_item_include_query, routers::error};
 
-/// The response stored under `id` as a caller of `tenant` may see it: `None`
-/// for an id that is not stored and for one stored under another tenant, the
-/// same answer, so an id tells a caller nothing about another tenant's records.
+/// Return `None` for both missing and other tenants' responses so an id cannot reveal
+/// another tenant's records.
 async fn visible_response(
     response_storage: &Arc<dyn ResponseStorage>,
     id: &ResponseId,
@@ -27,23 +26,17 @@ async fn visible_response(
         .filter(|stored| stored.is_visible_to(tenant)))
 }
 
-/// The code a stored-response route refuses a query value under: the one the
-/// models list uses for a parameter the contract does not take, the parameter
-/// named first in the message.
+/// Match the models list error code and name the offending parameter first in the message.
 const INVALID_QUERY_PARAMETER: &str = "invalid_query_parameter";
 
 fn invalid_query_parameter(message: String) -> Response {
     error::bad_request(INVALID_QUERY_PARAMETER, message)
 }
 
-/// The query of `GET /v1/responses/{id}`: `include` (the Responses API's
-/// includable fields, the set the conversation item routes take; the stored
-/// object already carries everything the gateway kept of the response, so a
-/// valid value changes nothing) and `stream`. The gateway keeps no event
-/// stream to join for a stored response, so `stream=true` is refused by name
-/// instead of being answered with a JSON object a stream client cannot read;
-/// `stream=false` and an absent `stream` read the object. Parameters the
-/// contract does not name are ignored.
+/// Validate `include` as on conversation items. Valid values change nothing because the stored
+/// object already contains everything the gateway kept. Ignore unknown parameters.
+/// Omit `stream` or send `false`. Reject `true` because there is no stored event stream
+/// and a stream client cannot read the single JSON object.
 pub fn parse_response_read_query(query: Option<&str>) -> Result<(), Response> {
     parse_item_include_query(query)?;
     let streams = url::form_urlencoded::parse(query.unwrap_or("").as_bytes())
@@ -68,13 +61,10 @@ pub fn parse_response_read_query(query: Option<&str>) -> Result<(), Response> {
     Ok(())
 }
 
-/// The query of `GET /v1/responses/{id}/input_items`: `limit` (1 to 100, 20 by
-/// default), `order` (`asc`, the order the request gave the items, or `desc`,
-/// the default) and `after` (the id of an item; the page is the one after it
-/// in that order; an id the list does not hold starts the page at its first
-/// item, as the conversation item list answers such a cursor). `include` is
-/// validated as on the object read. Parameters the contract does not name
-/// are ignored.
+/// `GET /v1/responses/{id}/input_items` accepts `limit` (1–100, default 20) and `order`
+/// (`asc` for request order, `desc` by default). Start after the `after` id in that order.
+/// An unknown id starts at the first item, as on conversation item lists.
+/// Validate `include` as in [`parse_response_read_query`] and ignore unknown parameters.
 #[derive(Debug)]
 pub struct InputItemsQuery {
     limit: usize,
@@ -83,14 +73,10 @@ pub struct InputItemsQuery {
 }
 
 impl InputItemsQuery {
-    /// The page size when the query names none.
     pub const DEFAULT_LIMIT: usize = 20;
-    /// The largest page the public API serves.
     pub const MAX_LIMIT: usize = 100;
 
-    /// The query of a request's URI (`None` or empty: the defaults); a value
-    /// the contract does not take is refused with the parameter named, an
-    /// `include` value as the conversation item routes refuse one.
+    /// An absent or empty query uses the defaults. Errors identify the invalid parameter.
     pub fn parse(query: Option<&str>) -> Result<Self, Response> {
         parse_item_include_query(query)?;
         let mut parsed = Self {
@@ -130,8 +116,7 @@ impl InputItemsQuery {
         Ok(parsed)
     }
 
-    /// The page of `items` (given in the order the request gave them) this
-    /// query asks for, and whether items follow it.
+    /// Pass items in request order. The flag indicates whether more items follow the page.
     fn page(&self, mut items: Vec<Value>) -> (Vec<Value>, bool) {
         if self.order == SortOrder::Desc {
             items.reverse();
@@ -147,8 +132,7 @@ impl InputItemsQuery {
     }
 }
 
-/// `GET /v1/responses/{id}` for a caller of `tenant`, under `query` (see
-/// [`parse_response_read_query`]).
+/// `GET /v1/responses/{id}` for `tenant` under [`parse_response_read_query`].
 pub async fn get_response(
     response_storage: &Arc<dyn ResponseStorage>,
     tenant: Option<&str>,
@@ -201,14 +185,8 @@ pub async fn delete_response(
     }
 }
 
-/// `GET /v1/responses/{id}/input_items` for a caller of `tenant`: the page
-/// of the stored input that `query` asks for (see [`InputItemsQuery`]). An
-/// item stored without an id or with an empty one (a record from before ids were minted at store
-/// time) is listed under the id `listing_id` derives from the response id and
-/// the item's position, the same on every read, so a page's `last_id` is
-/// found by the next request whichever item it names; a cursor the list does
-/// not hold starts the page at its first item, as the conversation item list
-/// answers such a cursor.
+/// Page the stored input for `tenant` using [`InputItemsQuery`]. For objects without a nonempty
+/// string id, assign a stable `listing_id` before applying the requested order.
 pub async fn list_response_input_items(
     response_storage: &Arc<dyn ResponseStorage>,
     tenant: Option<&str>,
@@ -267,11 +245,8 @@ pub async fn list_response_input_items(
     }
 }
 
-/// The listing id of the item at `position` of a stored response's input
-/// when the item was stored without one: the response id's body under the
-/// `msg` prefix the store mints, with the position, so every read of the
-/// record answers the same id and a page's `last_id` is found by the next
-/// request.
+/// Use the store's `msg` prefix, the response id body and the original input position so
+/// `last_id` still identifies the same item on the next read.
 fn listing_id(response_id: &ResponseId, position: usize) -> String {
     let body = response_id
         .0

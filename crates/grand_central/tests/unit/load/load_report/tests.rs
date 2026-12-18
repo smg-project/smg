@@ -31,6 +31,88 @@ fn report(loads: Vec<SchedulerLoadSnapshot>) -> WorkerLoadResponse {
     }
 }
 
+pub(crate) fn ranked_load(at: Instant, ranks: &[(i32, Option<Instant>)]) -> WorkerLoadResponse {
+    let row = |(dp_rank, &(num_waiting_reqs, sampled_at))| SchedulerLoadSnapshot {
+        dp_rank,
+        num_waiting_reqs,
+        sampled_at,
+        ..Default::default()
+    };
+    WorkerLoadResponse {
+        sampled_at: Some(at),
+        ..report((0..).zip(ranks).map(row).collect())
+    }
+}
+
+type Publication = (Option<WorkerLoadResponse>, Option<(u32, Instant)>);
+
+/// Each publication and the sum a reader should accept, if any.
+pub(crate) fn poll_steps(pushed: Instant) -> impl Iterator<Item = Publication> {
+    let quiet = pushed - Duration::from_millis(20);
+    let live = (2, Some(pushed));
+    let both = |queued, at| ranked_load(pushed, &[live, (queued, at)]);
+    let mut reversed = both(3, Some(quiet));
+    reversed.loads.reverse();
+    let mut partial = ranked_load(pushed, &[live]);
+    partial.dp_rank_count = 2;
+    let mut other = partial.clone();
+    other.loads[0].dp_rank = 1;
+    let later = pushed + Duration::from_nanos(1);
+    let mut refreshed = both(7, Some(later));
+    refreshed.loads.reverse();
+    let earlier = ranked_load(quiet, &[live, (7, Some(later))]);
+    let idle = ranked_load(pushed, &[(0, Some(pushed)), (0, Some(quiet))]);
+    let busy = ranked_load(pushed, &[(0, Some(pushed)), (5, Some(pushed))]);
+    [
+        (Some(both(3, Some(quiet))), Some((5, quiet))),
+        (Some(reversed), None),
+        (Some(both(4, None)), Some((6, pushed))),
+        (Some(both(4, None)), None),
+        (Some(both(4, Some(pushed))), Some((6, pushed))),
+        (Some(refreshed.clone()), Some((9, pushed))),
+        (Some(refreshed), None),
+        (Some(both(7, Some(later))), None),
+        (Some(both(8, Some(later))), None),
+        (Some(earlier), Some((9, pushed))),
+        (Some(ranked_load(pushed, &[live])), Some((2, pushed))),
+        (Some(partial), Some((2, pushed))),
+        (Some(other), Some((2, pushed))),
+        (Some(ranked_load(pushed, &[])), Some((0, pushed))),
+        (Some(ranked_load(pushed, &[])), None),
+        (Some(both(4, None)), Some((6, pushed))),
+        (Some(idle.clone()), Some((0, quiet))),
+        (None, None),
+        (Some(idle), None),
+        (None, None),
+        (Some(busy.clone()), Some((5, pushed))),
+        (Some(busy), None),
+    ]
+    .into_iter()
+}
+
+#[test]
+fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
+    let at = Instant::now();
+    let mut report = ranked_load(at, &[(1, None); 3]);
+    let mut samples = Vec::new();
+    let orders = [[2, 1, 0], [1, 0, 2], [0, 1, 2]];
+    for (step, order) in orders.into_iter().enumerate() {
+        for (rank, id) in report.loads.iter_mut().zip(order) {
+            rank.dp_rank = id;
+        }
+        assert_eq!(report_samples(&report, at, &mut samples), step == 0);
+        let expected = order.map(|id| ReportSample::Rank {
+            id,
+            at: None,
+            excluded: false,
+        });
+        assert_eq!(samples[1..], expected);
+        let storage = samples.as_ptr();
+        assert!(!report_samples(&report, at, &mut samples));
+        assert_eq!(samples.as_ptr(), storage);
+    }
+}
+
 #[test]
 fn counts_add_over_the_ranks_and_ratios_average() {
     let now = Instant::now();
@@ -197,6 +279,28 @@ fn the_age_is_the_decision_instant_less_the_sample_instant() {
     );
     assert_eq!(row.report_age_ms, 1_500);
     assert_eq!(row.source, SignalSource::Scrape);
+}
+
+#[test]
+fn a_summed_row_ages_from_the_oldest_rank_in_any_position() {
+    let now = Instant::now() + Duration::from_secs(1);
+    let ago = |ms| now - Duration::from_millis(ms);
+    let sampled_at = ago(50);
+    for (ages, expected) in [
+        (vec![Some(400), Some(50)], 400),
+        (vec![Some(50), Some(400)], 400),
+        (vec![None, Some(400), Some(10)], 400),
+        (vec![Some(10), None], 50),
+        (vec![Some(10), Some(20)], 20),
+        (vec![Some(400)], 400),
+        (vec![None], 50),
+        (vec![], 50),
+    ] {
+        let ranks: Vec<_> = ages.iter().map(|age| (1, age.map(ago))).collect();
+        let stated = ranked_load(sampled_at, &ranks);
+        let row = load_row(&stated, Role::Single, now, sampled_at, SignalSource::Poll);
+        assert_eq!(row.report_age_ms, expected, "rank ages {ages:?}");
+    }
 }
 
 #[test]
@@ -450,4 +554,123 @@ fn the_fixed_token_counts_are_offered_under_their_names() {
         made(&report(vec![rank(0)]), &columns, received),
         [value("kv_tokens_used", "tokens", 0.0, 50)]
     );
+}
+
+#[test]
+fn a_rank_a_newer_poll_left_out_adds_nothing_to_the_row() {
+    let now = Instant::now();
+    let mut withdrawn = rank(2, 8, 0.9, 50.0, Some(500.0));
+    withdrawn.verdict_excluded = true;
+    let mut idle = rank(0, 0, 0.1, 0.0, Some(400.0));
+    idle.dp_rank = 1;
+    let row = load_row(
+        &report(vec![withdrawn, idle]),
+        Role::Prefill,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    assert_eq!((row.running, row.queued), (0, 0));
+    assert_eq!(row.kv_usage_permille, 100);
+    assert!(!row.resident_counted, "the row lacks the rank's tokens");
+    assert_eq!(row.live_rate, 0, "the row lacks the rank's rate");
+}
+
+#[test]
+fn a_rank_a_newer_poll_left_out_states_no_signal_value() {
+    let received = Instant::now() + Duration::from_secs(5);
+    let columns = columns(&[("depth", "items", AcrossRanks::Max)]);
+    // Each rank of the report, left out or not, and whether the row has a value.
+    let cases: [(&[bool], bool); 5] = [
+        (&[false], true),
+        (&[true], false),
+        (&[false, false], true),
+        (&[true, false], false),
+        (&[false, true], false),
+    ];
+    for (left_out, valued) in cases {
+        let ranks = left_out.iter().map(|&out| {
+            let mut rank = stating(vec![stated("depth", "items", 3.0, None)]);
+            rank.verdict_excluded = out;
+            rank
+        });
+        let made = made(&report(ranks.collect()), &columns, received);
+        assert_eq!(!made.is_empty(), valued, "{left_out:?}");
+    }
+}
+
+#[test]
+fn report_samples_notices_a_verdict_exclusion_change() {
+    let at = Instant::now();
+    let mut live = rank(0, 8, 0.5, 0.0, None);
+    live.sampled_at = Some(at);
+    let mut excluded = live.clone();
+    excluded.verdict_excluded = true;
+    let mut previous = Vec::new();
+    assert!(report_samples(&report(vec![live]), at, &mut previous));
+    assert!(
+        report_samples(&report(vec![excluded.clone()]), at, &mut previous),
+        "flipping verdict_excluded changes the sample"
+    );
+    assert!(!report_samples(&report(vec![excluded]), at, &mut previous));
+}
+
+#[test]
+fn a_queue_baseline_requires_a_complete_rank_listing() {
+    let now = Instant::now();
+    for (ids, accepted) in [
+        ([3, 1], true),
+        ([1, 1], false),
+        ([65, 66], true),
+        ([66, 65], false),
+        ([-1, 1], false),
+    ] {
+        let report = report(
+            ids.into_iter()
+                .map(|dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let row = load_row(&report, Role::Single, now, now, SignalSource::Poll);
+        assert_eq!(
+            row.complete_queue_tokens(),
+            accepted.then_some(0),
+            "{ids:?}"
+        );
+    }
+}
+
+#[test]
+fn a_partially_measured_queue_is_not_a_baseline() {
+    let now = Instant::now();
+    let mut report = report(vec![
+        SchedulerLoadSnapshot {
+            num_waiting_reqs: 1,
+            num_waiting_uncached_tokens: 16,
+            ..Default::default()
+        },
+        SchedulerLoadSnapshot {
+            dp_rank: 1,
+            num_waiting_reqs: 1,
+            ..Default::default()
+        },
+    ]);
+    let queue = |report: &WorkerLoadResponse| {
+        load_row(report, Role::Single, now, now, SignalSource::Poll).complete_queue_tokens()
+    };
+    assert_eq!(queue(&report), None);
+    report.loads[1].num_waiting_reqs = 0;
+    assert_eq!(queue(&report), Some(16));
+    report.dp_rank_count_unverified = true;
+    assert_eq!(queue(&report), None);
+    report.dp_rank_count_unverified = false;
+    report.loads[1].worker = Some("another-upstream-worker".to_owned());
+    assert_eq!(queue(&report), None);
+    report.loads[1].worker = None;
+    report.loads[1].num_waiting_uncached_tokens = 4096;
+    assert_eq!(queue(&report), None, "tokens without a queued request");
+    report.loads[1].num_waiting_uncached_tokens = -1;
+    assert_eq!(queue(&report), None);
 }

@@ -13,7 +13,7 @@ use smg_mesh::MeshServerConfig;
 use smg_service_discovery::{FileProviderConfig, Roles, RuntimeDiscoveryConfig};
 
 use super::{beside_a_controller, startup, ServerConfig};
-use crate::config::RouterConfig;
+use crate::{config::RouterConfig, mesh::discovery::MeshDiscoveryConfig};
 
 /// The words every refusal of the address begins with: its field and its
 /// value.
@@ -85,6 +85,31 @@ fn a_start_under_an_address_refuses_the_discovery_and_the_mesh_beside_it() {
         ..ServerConfig::minimal(RouterConfig::default())
     };
     assert_eq!(refusal(&plain), None);
+}
+
+/// A watch of router pods that a caller hands in beside an address is
+/// refused: the controller alone states the count of gateways.
+#[test]
+fn a_start_under_an_address_refuses_a_watch_of_router_pods() {
+    let selecting = MeshDiscoveryConfig {
+        router_selector: [("role".to_owned(), "router".to_owned())].into(),
+        ..MeshDiscoveryConfig::default()
+    };
+    let watching = ServerConfig {
+        mesh_discovery_config: Some(selecting),
+        ..ServerConfig::minimal(under())
+    };
+    assert_eq!(
+        refusal(&watching),
+        Some(format!(
+            "{REFUSED}the controller counts the gateways: remove --router-selector"
+        ))
+    );
+    let unselected = ServerConfig {
+        mesh_discovery_config: Some(MeshDiscoveryConfig::default()),
+        ..ServerConfig::minimal(under())
+    };
+    assert_eq!(refusal(&unselected), None);
 }
 
 /// The start itself refuses a mesh beside an address, in those words, before

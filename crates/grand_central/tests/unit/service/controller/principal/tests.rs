@@ -2,7 +2,7 @@ use tonic::{Code, Request};
 
 use super::{as_told, principal, Principal, ENTRY, NAME_MAX};
 use crate::{
-    service::proto::principal::Method,
+    service::{proto::principal::Method, protocol::gateway_id},
     store::{token, GatewayId, Registrant},
 };
 
@@ -118,4 +118,19 @@ fn a_call_that_states_two_names_passes_with_no_principal() {
     for joined in ["gateway-a,gateway-b", "gateway-a,", ",gateway-a", ","] {
         assert!(principal(&as_told(stating(joined))).is_err(), "{joined}");
     }
+}
+
+/// The store's key of a gateway is one function's on both ends: what a
+/// controller makes of a call's principal is what a host makes of the
+/// subject its welcome echoes. A session whose hello names another id
+/// than its principal is refused, so the two name one gateway. The key
+/// is never the embedded mode's own.
+#[test]
+fn a_controllers_key_of_a_subject_is_the_key_a_host_makes_of_that_subject() {
+    for name in ["gateway-a", "gateway-b", "a"] {
+        let key = told(name).gateway();
+        assert_eq!(key, gateway_id(name));
+        assert_ne!(key, GatewayId::LOCAL);
+    }
+    assert_ne!(told("gateway-a").gateway(), told("gateway-b").gateway());
 }

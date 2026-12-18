@@ -1,59 +1,40 @@
-//! A form estimates over the set it compares. The power-of-two picker draws
-//! two workers, the count-first picker takes the fewest in flight, and the
-//! least-load scorer under either estimates from the workers it is handed:
-//! the rate that stands in for a missing one, and the start a worker with no
-//! report takes from its best reporting peer. The gateway's policies narrow
-//! first and estimate after, so a worker they passed over moves neither.
+//! The gateway narrows the pool before estimating load. The least-load scorer uses only
+//! the two draws or the workers tied for fewest requests in flight to fill in missing rates
+//! and give unreported workers a starting point from the best reporting peer. Pickers
+//! comparing waits use the scorer's 1 µs tie band.
 //!
-//! Each cell here is a pool of two to four workers under one form of the
-//! `power_of_two` preset as the spec builds it: the expected wait or the
-//! requests over two draws, or the least requests. A cell is decided 6,000
-//! times from the starting state, one seed a decision. The expected counts
-//! were recorded by running the gateway's policy code at 058a0c016 over the
-//! same pool, 6,000 single decisions each from a fresh policy. A drawn cell
-//! is one sample, so the two are compared as the recorded rows' replay
-//! compares them: share for share.
+//! Reference counts come from gateway revision `058a0c016`, with a fresh policy for each
+//! of 6,000 decisions per case on the same pool. Compare shares with `one_distribution`.
+//! The gateway's regular workers in that sample used `live_rate`. Prefill reproduces that
+//! drain here because `Single` uses `default_throughput`.
 //!
-//! The pools of one count hold the tie band. The gateway draws among waits
-//! within a microsecond of each other, so a picker that compares scores
-//! reads the band the scorers hand it.
+//! Two rules differ from the gateway.
 //!
-//! Two rules of the gateway's are left, each with its reason.
-//!
-//! Under its count form the tie follows the pool's order: the least wait is
-//! a running one, and a worker listed before the least stays in the draw
-//! when it lay within a
-//! microsecond of the least so far, however far behind the last. This crate
-//! draws among the workers within a microsecond of the least alone, so an
-//! outcome does not depend on the order a host lists its workers in. The two
-//! part where three or more waits chain across more than a microsecond. The
-//! last pool is such a chain: its count-first cell is held to the rule of
-//! this crate, and the gateway's counts for it are named beside.
-//!
-//! They also part at the score's own resolution, and no pool here is that
-//! slow. A score is a 32-bit float: where a wait compared, or the span of
-//! the set compared, passes about 16 s, it holds no microsecond and its
-//! rounding decides the tie, drawn where two waits round together and the
-//! lesser where they round apart.
+//! - For `LeastRequests`, the gateway keeps workers within 1 µs of the running minimum
+//!   when considered. We use the final minimum so pool order cannot change eligibility.
+//!   The rules can diverge when three or more waits chain across more than 1 µs.
+//! - Beyond about 16 s of wait or span across the compared set, `f32` scores lose
+//!   microsecond resolution. Equal rounded scores tie, otherwise the lesser wins.
+//!   None of these pools reaches that range.
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 
 use smg_grand_central::{
     document::PolicySpec,
-    engine::{Candidate, Constraints, Engine, LoadRow, PoolFacts, RequestFacts, Scratch, WorkerId},
+    engine::{
+        Candidate, Constraints, Engine, LoadRow, PoolFacts, RequestFacts, Role, Scratch, WorkerId,
+    },
     policies::power_of_two::PowerOfTwoMetric::{self, ExpectedWait, LeastRequests, Requests},
 };
 
 const DRAWS: u32 = 6_000;
 
-/// A worker's report: the requests it runs and the tokens a second it
-/// drains (`0`: it sends no rate).
+/// Throughput is in tokens per second. Zero means the worker supplied no rate.
 #[derive(Clone, Copy)]
 struct Report {
     running: u32,
     throughput: u32,
 }
 
-/// One worker: the requests the host holds on it and its report, if any.
 #[derive(Clone, Copy)]
 struct Worker {
     in_flight: u32,
@@ -70,8 +51,6 @@ const fn reporting(in_flight: u32, throughput: u32) -> Worker {
     }
 }
 
-/// The preset's form under `metric`, as the spec builds it: the least-load
-/// scorer under the two-draw picker, or under one of the two count pickers.
 fn form(metric: PowerOfTwoMetric) -> Engine {
     PolicySpec::power_of_two(metric)
         .expect("the preset's form")
@@ -79,9 +58,7 @@ fn form(metric: PowerOfTwoMetric) -> Engine {
         .expect("the form validates")
 }
 
-/// How often each worker leads over [`DRAWS`] decisions for a prompt of
-/// `prompt_tokens` from the starting state: nothing is dispatched, so the
-/// engine holds no credit between them.
+/// Nothing is dispatched, so no decision carries credit into the next.
 fn counts(metric: PowerOfTwoMetric, workers: &[Worker], prompt_tokens: u32) -> Vec<u32> {
     let engine = form(metric);
     let clock = 1_000;
@@ -93,6 +70,7 @@ fn counts(metric: PowerOfTwoMetric, workers: &[Worker], prompt_tokens: u32) -> V
             row.position = i as u32;
             row.id = WorkerId(1_000 + i as u64);
             row.key = 1_000 + i as u32;
+            row.role = Role::Prefill;
             row.health.healthy = true;
             row.in_flight = worker.in_flight;
             row.load = worker.report.map(|report| {
@@ -129,10 +107,8 @@ fn counts(metric: PowerOfTwoMetric, workers: &[Worker], prompt_tokens: u32) -> V
     counts
 }
 
-/// Whether two count lists are one distribution, by the rule of the recorded
-/// rows' replay: a worker never picked on one side is never picked on the
-/// other, and any other pair of shares lies within four standard deviations
-/// of the difference of two samples of [`DRAWS`].
+/// The replay requires matching zeros. Other shares may differ by up to four standard
+/// deviations of the difference between two samples of `DRAWS` decisions.
 fn one_distribution(here: &[u32], recorded: &[u32]) -> bool {
     let share = |count: u32| f64::from(count) / f64::from(DRAWS);
     here.len() == recorded.len()
@@ -146,8 +122,6 @@ fn one_distribution(here: &[u32], recorded: &[u32]) -> bool {
         })
 }
 
-/// The cells of one pool: the form and the counts it is held to, the
-/// gateway's recorded ones wherever the pool names no rule left.
 fn hold(
     pool: &str,
     workers: &[Worker],
@@ -164,10 +138,7 @@ fn hold(
     assert!(parted.is_empty(), "{pool}:\n{}", parted.join("\n"));
 }
 
-/// Two workers hold one request each, one of them with no report; a third
-/// holds five and drains a thousand times faster. The fast worker is no
-/// peer of the two when they are compared: the worker with no report starts
-/// from the reporting worker beside it and never wins that pair.
+/// When the two workers with one request compete on wait, the one without a report loses.
 #[test]
 fn a_fast_worker_passed_over_lifts_no_worker_without_a_report() {
     let workers = [
@@ -190,8 +161,6 @@ fn a_fast_worker_passed_over_lifts_no_worker_without_a_report() {
     );
 }
 
-/// The same pool with the third worker as slow as the first: the worker
-/// with no report still never wins a comparison of waits.
 #[test]
 fn a_slow_worker_passed_over_changes_nothing_either() {
     let workers = [
@@ -214,9 +183,7 @@ fn a_slow_worker_passed_over_changes_nothing_either() {
     );
 }
 
-/// A worker that sends no rate takes the rate of the workers it is compared
-/// with: beside a worker of its own count and rate unknown to it, the two
-/// tie and are drawn; a fast worker that was passed over lends it nothing.
+/// The two workers with one request tie when compared together because they use the same rate.
 #[test]
 fn a_missing_rate_stands_in_from_the_workers_compared() {
     let workers = [reporting(1, 0), reporting(1, 100), reporting(5, 100_000)];
@@ -232,11 +199,7 @@ fn a_missing_rate_stands_in_from_the_workers_compared() {
     );
 }
 
-/// Two workers of one count whose waits lie a tenth of a microsecond apart:
-/// each runs one request, and their rates differ by one token a second in a
-/// hundred thousand. The gateway cannot tell them apart and draws, under
-/// each form; a picker that compared their scores exactly would hand the
-/// faster one every decision.
+/// An exact comparison would give the faster worker every decision in all three forms.
 #[test]
 fn waits_within_a_microsecond_are_one_tie_and_drawn() {
     let workers = [reporting(1, 100_000), reporting(1, 100_001)];
@@ -252,8 +215,6 @@ fn waits_within_a_microsecond_are_one_tie_and_drawn() {
     );
 }
 
-/// The same two with rates a tenth apart: their waits differ by hundreds
-/// of microseconds, and the faster worker takes every decision.
 #[test]
 fn waits_further_apart_are_no_tie() {
     let workers = [reporting(1, 100_000), reporting(1, 110_000)];
@@ -269,15 +230,8 @@ fn waits_further_apart_are_no_tie() {
     );
 }
 
-/// Four workers of one count whose waits step four tenths of a microsecond
-/// apart, listed with the slowest second and the least third: a chain across
-/// more than a microsecond. The two-draw forms compare a pair and replay: a
-/// pair within a microsecond is drawn, and the one pair further apart goes
-/// to the faster. The count form is the rule left. The gateway's tie follows
-/// this order and gives each worker a quarter (it recorded
-/// `[1511, 1459, 1524, 1506]`). Here the slowest, more than a microsecond
-/// behind the least, takes no decision, and the three within a microsecond
-/// of the least share them.
+/// With 0.4 µs steps only the extremes fall outside the tie band as a pair. For `LeastRequests`,
+/// the gateway includes the slowest in this order, recording `[1511, 1459, 1524, 1506]`.
 #[test]
 fn a_chain_of_waits_is_drawn_within_a_microsecond_of_the_least() {
     let workers = [

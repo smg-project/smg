@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     observability::metrics::test_support::render_with_recorder,
-    routers::{common::snapshot::WorkerRegistry, grpc::regular::processor::ResponseProcessor},
+    routers::grpc::regular::processor::ResponseProcessor,
 };
 
 const MODEL: &str = "generate-tokens-test";
@@ -73,6 +73,7 @@ fn streamed_scrape(with_logprobs: bool) -> String {
                 model: MODEL.to_string(),
                 expected_choices: 2,
                 dispatch_wait: None,
+                selection: None,
             };
             let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
             let (tx, rx) = sse_channel();
@@ -133,25 +134,22 @@ fn a_collected_generate_answer_counts_its_prompt_and_cache_hit_once_per_request(
                 model: MODEL.to_string(),
                 created: 1,
                 weight_version: None,
+                selection: None,
             };
-            let responses = ResponseProcessor::new(
-                ToolParserFactory::new(),
-                ReasoningParserFactory::new(),
-                utils::ParserResolver::with_flags(Arc::new(WorkerRegistry::new()), None, None),
-            )
-            .process_non_streaming_generate_response(
-                context::ExecutionResult::Single {
-                    stream,
-                    dispatch_start: Instant::now(),
-                },
-                dispatch,
-                &mut decoder,
-                false,
-                Instant::now(),
-                metrics_labels::ENDPOINT_GENERATE,
-            )
-            .await
-            .unwrap_or_else(|response| panic!("{}", response.status()));
+            let responses = ResponseProcessor::new()
+                .process_non_streaming_generate_response(
+                    context::ExecutionResult::Single {
+                        stream,
+                        dispatch_start: Instant::now(),
+                    },
+                    dispatch,
+                    &mut decoder,
+                    false,
+                    Instant::now(),
+                    metrics_labels::ENDPOINT_GENERATE,
+                )
+                .await
+                .unwrap_or_else(|response| panic!("{}", response.status()));
             server.abort();
             // The figures the scrape counts are the ones every choice's
             // `meta_info` reports to the client.

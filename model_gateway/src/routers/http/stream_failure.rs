@@ -1,20 +1,8 @@
-//! A relayed streaming response whose upstream body ended with an error
-//! before its natural end: what the client is told and what the gateway
-//! counts. The HTTP relay's counterpart of the gRPC path's `stream_failure`,
-//! shared by the regular relay and the disaggregated router's decode relay.
-//!
-//! Once the response head is out, a failure cannot change the status code.
-//! The relay ends an SSE response the way the gRPC path ends one: a typed
-//! error event in the shape of the route's API, then the body's own end, so
-//! the transfer closes cleanly and the client reads why the stream stopped
-//! instead of a truncated transfer. A streamed body of any other type is cut
-//! as before, so a partial document is never taken for a complete one. Either
-//! way the failure is counted the way a failed dispatch of the same kind is:
-//! the worker's circuit breaker samples the status, the worker-error and
-//! router-error families count it under one `error_type`, and one WARN names
-//! the worker, the route and the cause.
+//! Once a successful HTTP head goes out, a body error cannot change the status.
+//! As in gRPC, a typed SSE error event lets the transfer close cleanly. Cut non-SSE
+//! transfers short so clients can distinguish a partial document from a complete one.
 
-use std::{error::Error as _, sync::Arc};
+use std::{error::Error as _, fmt::Write as _, sync::Arc};
 
 use axum::{http::StatusCode, response::Response};
 use bytes::Bytes;
@@ -31,47 +19,31 @@ use crate::{
     },
 };
 
-/// The route whose streams end with the Messages API's own error event.
 const MESSAGES_ROUTE: &str = "/v1/messages";
 
-/// Response extension: the worker's circuit breaker takes its sample of a
-/// streamed response with a successful head from the relay (the head's
-/// success before the relay task is spawned where the breaker is not closed,
-/// the stream's one sample at its end where it is), so the caller does not
-/// record the head (a second success sample would count twice toward closing
-/// a half-open breaker, and a closed breaker's would erase the failures a
-/// cut counts into).
+/// The relay owns breaker sampling for this successful head. A duplicate success could
+/// close a half-open breaker early or reset a closed breaker's failure streak.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HeadSuccessRecorded;
 
-/// Mark `response` as a streamed response whose successful head its relay
-/// samples (see [`HeadSuccessRecorded`]).
 pub(crate) fn mark_head_success_recorded(response: &mut Response) {
     response.extensions_mut().insert(HeadSuccessRecorded);
 }
 
-/// Whether the successful head of `response` is its relay's to sample, so
-/// its caller must not record it.
+/// If [`HeadSuccessRecorded`] is present, skip recording the head even if sampling is deferred.
 pub(crate) fn head_success_recorded(response: &Response) -> bool {
     response.extensions().get::<HeadSuccessRecorded>().is_some()
 }
 
-/// An upstream body error, classed the way a failed dispatch of it is: the
-/// client's timeout expiring mid-body is a gateway timeout, as it is when it
-/// expires before the head; any other error (the connection reset or closed
-/// before the body's end, a transfer the worker left malformed) is a bad
-/// gateway. Both are the worker's failure.
+/// Count upstream body errors against the worker as for a failed dispatch.
+/// A timeout counts as 504 and other errors as 502.
 pub(crate) struct UpstreamCut {
     status: StatusCode,
     cause: String,
-    /// The code the event that ends an OpenAI-style stream names the cut
-    /// with, when the cut has one of its own: the request timeout's, the
-    /// code of the 504 the same request gets unary.
     code: Option<&'static str>,
 }
 
 impl UpstreamCut {
-    /// The class and the cause of `error`.
     pub(crate) fn of(error: &reqwest::Error) -> Self {
         let status = if error.is_timeout() {
             StatusCode::GATEWAY_TIMEOUT
@@ -85,41 +57,35 @@ impl UpstreamCut {
         }
     }
 
-    /// The status the cut is accounted and answered under.
     pub(crate) fn status(&self) -> StatusCode {
         self.status
     }
 }
 
-/// `error` and its sources, outermost first, without the request's URL: a
-/// body error reads "error decoding response body" on its own, and keeps the
-/// transport's reason (the connection reset, the transfer closed before its
-/// end) in the chain; the URL reqwest names in the outer error ("error sending
-/// request for url (...)") is the worker's address, which the gateway logs and
-/// a client's answer does not carry. The detail a side's failure below HTTP is
-/// answered with (see `pd_router`), and the HTTP router's for a call it made.
+/// Client-facing transport errors in both HTTP routers include the sources, outermost
+/// first, since the cause may be buried in the chain. Strip reqwest's URL suffix from
+/// the outer error to keep the worker address out of the response.
 pub(crate) fn cause(error: &reqwest::Error) -> String {
     let mut text = error.to_string();
     if let Some(url) = error.url() {
-        // reqwest's Display ends with the URL, after the kind's words.
-        let suffix = format!(" for url ({url})");
-        if text.ends_with(&suffix) {
-            text.truncate(text.len() - suffix.len());
+        let kept = text
+            .strip_suffix(')')
+            .and_then(|rest| rest.strip_suffix(url.as_str()))
+            .and_then(|rest| rest.strip_suffix(" for url ("))
+            .map(str::len);
+        if let Some(len) = kept {
+            text.truncate(len);
         }
     }
     let mut source = error.source();
     while let Some(inner) = source {
-        text.push_str(": ");
-        text.push_str(&inner.to_string());
+        let _ = write!(text, ": {inner}");
         source = inner.source();
     }
     text
 }
 
-/// Where a relayed response comes from, kept by the relay task for the
-/// accounting of a failure after the response head went out: the worker,
-/// and the `worker_type` and `backend_type` labels its failure is counted
-/// under.
+/// The relay keeps the worker and its metric labels for failures after the head.
 pub(crate) struct RelaySource {
     model: String,
     route: &'static str,
@@ -129,8 +95,7 @@ pub(crate) struct RelaySource {
 }
 
 impl RelaySource {
-    /// The response to `route` for `model`, read from `worker` by the regular
-    /// relay.
+    /// Defaults to the regular worker and backend labels.
     pub(crate) fn new(model: &str, route: &'static str, worker: Arc<dyn Worker>) -> Self {
         Self::with_labels(
             model,
@@ -141,9 +106,7 @@ impl RelaySource {
         )
     }
 
-    /// The response to `route` for `model`, read from the decode side `worker`
-    /// of a disaggregated prefill/decode pair: a cut is the decode worker's
-    /// failure, counted under the disaggregated router's labels.
+    /// Charge a decode stream's cut to its decode worker under the PD backend.
     pub(crate) fn decode_side(model: &str, route: &'static str, worker: Arc<dyn Worker>) -> Self {
         Self::with_labels(
             model,
@@ -170,29 +133,19 @@ impl RelaySource {
         }
     }
 
-    /// The worker the response is read from.
     pub(crate) fn worker(&self) -> &dyn Worker {
         self.worker.as_ref()
     }
 
-    /// Log and count `cut`, the upstream body error that ended the response
-    /// after `bytes_relayed` bytes of a successful head: the worker's circuit
-    /// breaker samples the status of its class, the worker-error and
-    /// router-error families count it under the source's labels and the
-    /// class's `error_type`, and one WARN names the worker, its type, the
-    /// route, how far the response had come and
-    /// the cause. The task runs under the request's span, so the line carries
-    /// the request's id as every line of the request does.
-    ///
-    /// The breaker sample sits outside the request's attempt ledger on
-    /// purpose: the relay task outlives the attempt that produced the head.
-    /// The shared relay (`routers::http::stream_relay`) samples a closed
-    /// breaker once a stream, so the cut is that stream's one sample; on a
-    /// breaker that is not closed it records a successful head before it
-    /// spawns its task. Both hold for the regular router and the PD router's
-    /// decode side alike, so the cut is never erased by the head's success.
-    /// A request retried onto the same worker after a failed head is charged
-    /// for that head and for the cut.
+    /// The route the response answers: its API shapes the answer's usage.
+    pub(crate) fn route(&self) -> &'static str {
+        self.route
+    }
+
+    /// Count a cut after a successful head under the same `error_type` for worker and router.
+    /// The relay can outlive the attempt, so record the breaker outcome outside its ledger.
+    /// A retry on the same worker can therefore count both a failed head and a later cut.
+    /// The request span supplies the request ID for the warning.
     pub(crate) fn account(&self, cut: &UpstreamCut, bytes_relayed: u64) {
         let error_type = error_type_from_status(cut.status);
         let reason = error_reason_from_status(cut.status);
@@ -224,19 +177,13 @@ impl RelaySource {
         );
     }
 
-    /// The SSE event that ends a response `cut` by the worker, in the shape
-    /// of the route's API. An OpenAI-style stream (Chat Completions,
-    /// Completions, generate, Responses) gets the error event the gRPC path
-    /// writes for a stream the worker failed, typed `stream_error`, under the
-    /// request timeout's code when that is what cut the body, then `[DONE]`;
-    /// a Messages stream gets the API's own `error` event, typed
-    /// `api_error` as the gRPC path types a worker's failure there, and no
-    /// `[DONE]`, which the protocol does not have.
+    /// Use the gRPC path's SSE error types for worker failures.
+    /// - Messages uses `api_error` in an `error` event. Its protocol has no `[DONE]`.
+    /// - OpenAI-style routes (Chat Completions, Completions, generate, Responses) use
+    ///   `stream_error` then `[DONE]`. Only the request's own timeout gets the unary 504 code.
     pub(crate) fn error_event(&self, cut: &UpstreamCut) -> Bytes {
         let message = format!("Stream error: {}", cut.cause);
         if self.route == MESSAGES_ROUTE {
-            // The Messages API's error body: `{"type": "error", "error":
-            // {"type", "message"}}`, the shape of the protocol's error event.
             let event = json!({
                 "type": "error",
                 "error": {"type": MESSAGES_API_ERROR_TYPE, "message": message},
@@ -252,12 +199,8 @@ impl RelaySource {
         }
     }
 
-    /// [`Self::error_event`] written on its own frame: when `sent_tail` (the
-    /// last bytes relayed, kept by [`note_sent`]) does not stand on a frame
-    /// boundary, a blank line opens one first, so a cut inside a frame
-    /// leaves the partial line as it is and the event parses on its own.
-    /// The regular relay and the disaggregated router's decode relay end a
-    /// cut SSE body with it.
+    /// Pass the tail kept by [`note_sent`]. Start [`Self::error_event`] on a fresh frame
+    /// so a cut mid-line cannot merge the partial line with the error.
     pub(crate) fn error_event_on_its_own_frame(
         &self,
         cut: &UpstreamCut,
@@ -274,18 +217,12 @@ impl RelaySource {
     }
 }
 
-/// Whether a relayed SSE body stands on a frame boundary after `tail`, the
-/// last bytes sent: nothing yet, or a blank line. The error event that ends
-/// a cut body is written on its own frame, so a cut that lands inside a
-/// frame (a reset mid-write, an intermediary that re-chunks) does not merge
-/// the partial line and the event into one line a client cannot parse.
+/// Treat an empty tail as the start of the stream, already on a frame boundary.
 pub(crate) fn on_frame_boundary(tail: &[u8]) -> bool {
     tail.is_empty() || tail.ends_with(b"\n\n") || tail.ends_with(b"\r\n\r\n")
 }
 
-/// The last four bytes of what was sent: enough to recognise a blank line
-/// whatever chunking the bytes arrived in, kept in place (a `Vec` for them
-/// was one allocation per streamed response).
+/// Four inline bytes suffice to detect a blank line even when `\r\n\r\n` spans chunks.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SentTail {
     bytes: [u8; 4],
@@ -299,7 +236,6 @@ impl SentTail {
     }
 }
 
-/// Keep the last four bytes of what was sent.
 pub(crate) fn note_sent(tail: &mut SentTail, bytes: &[u8]) {
     let fresh = &bytes[bytes.len().saturating_sub(4)..];
     let keep = (4 - fresh.len()).min(tail.len);

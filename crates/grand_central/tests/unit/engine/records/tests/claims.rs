@@ -10,9 +10,8 @@ fn turns_under_a_rule_that_delegates() -> AppliedSpec {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     let turns = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.profiles = turns.profiles;
-    let binding = &mut document.bindings[0];
-    binding.profile = Some("round_robin".into());
-    let rule = binding.sessions.as_mut().expect("the preset's rule");
+    document.bindings[0].profile = Some("round_robin".into());
+    let rule = document.rule_mut(0).expect("the preset's rule");
     rule.assignment = Assignment::Delegate;
     applied_of(document)
 }

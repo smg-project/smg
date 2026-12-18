@@ -1,0 +1,20 @@
+# A canary by a header beside a sessions rule: both sides take the workers
+# in turn, and the rule keeps a key on one worker.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary, x-session-id]
+profiles:
+  stable:
+    pick: round-robin
+  next:
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    sessions: sticky
+    canary:
+      profile: next
+      header: { name: x-canary, values: ["on"] }
