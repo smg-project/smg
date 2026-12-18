@@ -25,7 +25,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{hash_map::Entry, BTreeSet},
     fmt, hint,
     sync::{
         atomic::{
@@ -1574,7 +1574,6 @@ struct Held {
     /// One row if a limit names a signal, empty until a report is read.
     cells: SignalCells,
     valid_through: u64,
-    last_ready: Option<bool>,
     of: Vec<Member>,
 }
 
@@ -1590,7 +1589,6 @@ impl Held {
             samples: Vec::new(),
             cells: SignalCells::default(),
             valid_through: u64::MAX,
-            last_ready: None,
             of: Vec::new(),
         }
     }
@@ -1652,10 +1650,10 @@ impl Held {
         wake_sized: bool,
     ) -> bool {
         let worker = &self.worker;
+        let ready = object_stated(&**worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
-        let mut last_ready = None;
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
@@ -1677,9 +1675,6 @@ impl Held {
             #[cfg(test)]
             tests::look::run_the_look_step();
             // Read `sent.in_flight` live at judgment when required. It stays out of the part.
-            let (health, _) = object_stated(&**worker);
-            let ready = health.routable_ignoring_overload();
-            last_ready = Some(ready);
             let mut is = if ready { 0 } else { NOT_READY };
             let mut near = (i64::MAX, i64::MAX, i64::MAX);
             let mut prev_parts = [None; put_out::RULES];
@@ -1792,10 +1787,14 @@ impl Held {
                 reopened_for_waiters = true;
             }
         }
-        if let Some(ready) = last_ready {
-            self.last_ready = Some(ready);
-        }
         reopened_for_waiters
+    }
+
+    fn readiness_changed(&self) -> bool {
+        let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
+        self.of
+            .iter()
+            .any(|member| (member.since.load.over.load(Relaxed) & NOT_READY == 0) != ready)
     }
 
     fn holds(&self, worker: &Arc<dyn Worker>) -> bool {
@@ -1974,16 +1973,44 @@ fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u
     }
 }
 
-fn take_expired(expiries: &mut BTreeSet<(u64, Key)>, now_micros: u64) -> Vec<Key> {
-    let mut due = Vec::new();
-    while let Some(&(at, key)) = expiries.first() {
-        if at != 0 && now_micros <= at {
-            break;
+fn index_url(by_url: &mut FxHashMap<Box<str>, Vec<Key>>, url: &str, key: Key) {
+    if let Some(keys) = by_url.get_mut(url) {
+        if !keys.contains(&key) {
+            keys.push(key);
         }
-        expiries.pop_first();
-        due.push(key);
+    } else {
+        by_url.insert(url.into(), vec![key]);
     }
-    due
+}
+
+fn unindex_url(by_url: &mut FxHashMap<Box<str>, Vec<Key>>, url: &str, key: Key) {
+    if let Some(keys) = by_url.get_mut(url) {
+        if let Some(pos) = keys.iter().position(|&k| k == key) {
+            keys.swap_remove(pos);
+        }
+        if keys.is_empty() {
+            by_url.remove(url);
+        }
+    }
+}
+
+fn rebind_held(
+    held: &mut Held,
+    worker: &Arc<dyn Worker>,
+    key: Key,
+    wake: Option<&InFlightWake>,
+    by_url: &mut FxHashMap<Box<str>, Vec<Key>>,
+    expiries: &mut BTreeSet<(u64, Key)>,
+) {
+    let old_valid = held.valid_through;
+    let new_url = worker.url();
+    if held.worker.url() != new_url {
+        unindex_url(by_url, held.worker.url(), key);
+        index_url(by_url, new_url, key);
+    }
+    held.stand_as(worker, key, wake);
+    held.valid_through = 0;
+    update_expiry(expiries, key, old_valid, 0);
 }
 
 enum Update<'a> {
@@ -2519,6 +2546,8 @@ impl Admitted {
         let Kept {
             known,
             workers: held,
+            by_url,
+            expiries,
             ..
         } = &mut *kept;
         let Some(known) = known
@@ -2537,13 +2566,22 @@ impl Admitted {
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
         for ((_, key), worker) in members {
-            let held = held.entry(key).or_insert_with(|| Held::of(worker));
-            if !held.holds(worker) {
-                // The last list asked wins, even an older registration. While unready it
-                // does not count. After its list drops, a whole pass can restore the current
-                // object. A sweep reads no report, so a later snapshot must supply it.
-                held.stand_as(worker, key, wake);
-            }
+            let held = match held.entry(key) {
+                Entry::Occupied(entry) => {
+                    let held = entry.into_mut();
+                    if !held.holds(worker) {
+                        // The last list asked wins, even an older registration. While unready it
+                        // does not count. After its list drops, a whole pass can restore the current
+                        // object. A sweep reads no report, so a later snapshot must supply it.
+                        rebind_held(held, worker, key, wake, by_url, expiries);
+                    }
+                    held
+                }
+                Entry::Vacant(entry) => {
+                    index_url(by_url, worker.url(), key);
+                    entry.insert(Held::of(worker))
+                }
+            };
             held.join(load_limits, pool, key, wake);
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
@@ -2778,22 +2816,34 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        held.stand_as(stands, *key, self.in_flight_wake.get());
+                        rebind_held(
+                            held,
+                            stands,
+                            *key,
+                            self.in_flight_wake.get(),
+                            by_url,
+                            expiries,
+                        );
+                        if published.is_none() {
+                            *last_cursor = LoadCursor::default();
+                        }
                     }
                 }
                 for member in leave {
                     member.since.gone();
                 }
             }
-            workers.retain(|_, held| held.in_a_pool());
+            workers.retain(|&key, held| {
+                if held.in_a_pool() {
+                    return true;
+                }
+                unindex_url(by_url, held.worker.url(), key);
+                update_expiry(expiries, key, held.valid_through, u64::MAX);
+                false
+            });
             let mut senders = Senders::default();
-            by_url.clear();
             for (key, held) in workers.iter() {
                 senders.extend(held.senders(*key));
-                by_url
-                    .entry(held.worker.url().into())
-                    .or_default()
-                    .push(*key);
             }
             // Publish before reading credit. A send writes credit before reading this table.
             // Sequential consistency across all four operations ensures a send missed by the
@@ -2805,7 +2855,6 @@ impl Admitted {
         } else {
             (given, published)
         };
-        let mut through = u64::MAX;
         let mut reopened = false;
         let stale_gens: Vec<u64> = if whole
             && known
@@ -2848,10 +2897,8 @@ impl Admitted {
                 *last_cursor = loads.cursor();
             }
             reopened |= self.restate_expired(workers, expiries, now_micros);
-            through = expiries.first().map_or(u64::MAX, |&(at, _)| at);
         } else if !whole && published.is_none() {
             reopened |= self.restate_expired(workers, expiries, now_micros);
-            through = expiries.first().map_or(u64::MAX, |&(at, _)| at);
         } else {
             let force_all = whole
                 && (!is_sweep
@@ -2859,28 +2906,21 @@ impl Admitted {
                     || !stale_gens.is_empty()
                     || self.reads_sends
                     || self.reads_window);
-            if is_sweep {
+            if force_all {
                 *share_changed = false;
             }
-            expiries.clear();
-            for (key, held) in workers.iter_mut() {
+            for (&key, held) in workers.iter_mut() {
+                let old = held.valid_through;
                 let new = held.read(given, published, clock, &self.columns);
-                let changed = new
-                    || force_all
-                    || (is_sweep
-                        && held.last_ready
-                            != Some(object_stated(&*held.worker).0.routable_ignoring_overload()));
+                let changed = new || force_all || (is_sweep && held.readiness_changed());
                 let (until, woke) = held.refresh_until(
-                    *key,
+                    key,
                     now_micros,
                     self.max_age_micros,
                     &self.columns,
                     changed,
                 );
-                if until != u64::MAX {
-                    expiries.insert((until, *key));
-                }
-                through = through.min(until);
+                update_expiry(expiries, key, old, until);
                 reopened |= woke;
             }
             if !whole {
@@ -2889,6 +2929,7 @@ impl Admitted {
                 }
             }
         }
+        let through = expiries.first().map_or(u64::MAX, |&(at, _)| at);
         for (known, stale_gen) in known.iter().zip(stale_gens) {
             if stale_gen != 0 && known.load_limits.clear_unobservable_stale(stale_gen) {
                 reopened = true;
@@ -2906,15 +2947,25 @@ impl Admitted {
         now_micros: u64,
     ) -> bool {
         let mut reopened = false;
-        for key in take_expired(expiries, now_micros) {
+        let mut reinsert_zero = Vec::new();
+        while let Some(&(at, key)) = expiries.first() {
+            if at != 0 && now_micros <= at {
+                break;
+            }
+            expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
                 let (until, woke) =
                     held.refresh_until(key, now_micros, self.max_age_micros, &self.columns, false);
-                if until != u64::MAX {
+                if until == 0 {
+                    reinsert_zero.push(key);
+                } else if until != u64::MAX {
                     expiries.insert((until, key));
                 }
                 reopened |= woke;
             }
+        }
+        for key in reinsert_zero {
+            expiries.insert((0, key));
         }
         reopened
     }

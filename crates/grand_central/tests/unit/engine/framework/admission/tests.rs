@@ -12,9 +12,17 @@ use std::{
 
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
-    load::state::{one_rank_load_reqs_only, LoadSnapshot},
-    test_support::{no_health_check, ready_worker},
-    worker::{WorkerSpec, WorkerStatus},
+    load::{
+        port::{LoadSink, PollMode, PolledMember, PolledRanks},
+        state::{one_rank_load_reqs_only, LoadSnapshot},
+    },
+    test_support::{
+        counting_url_reads, no_health_check, ready_worker, WorkerMonitor, WorkerRegistry,
+    },
+    worker::{
+        LoadRecord, LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerSpec,
+        WorkerStatus,
+    },
 };
 
 use super::{
@@ -2098,70 +2106,58 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
     assert_eq!(loads(), [[3.0], [3.0]], "an unbooked send reaches both");
 }
 
+struct IncrementalSink;
+
+impl LoadSink for IncrementalSink {
+    fn record(&self, _: &Arc<dyn Worker>, _: i32, _: &WorkerLoadResponse, _: Instant, _: Instant) {}
+    fn poll_mode(&self, _: &Arc<dyn Worker>, _: Instant, _: Duration) -> PollMode {
+        PollMode::Suppressed
+    }
+    fn report(&self, _: &[PolledMember<'_>], _: Instant) -> PolledRanks {
+        PolledRanks::default()
+    }
+    fn report_empty(&self, _: &[PolledMember<'_>], _: Instant) -> Vec<i32> {
+        Vec::new()
+    }
+    fn fetch_failed(&self, _: &[Arc<dyn Worker>], _: Instant) {}
+    fn forget(&self, _: &Arc<dyn Worker>) {}
+    fn reset(&self) {}
+}
+
+struct QueuedSample(i32);
+
+impl LoadRecord for QueuedSample {
+    fn age(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn telemetry(&self) -> LoadTelemetry {
+        LoadTelemetry::all()
+    }
+    fn fields(&self) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            num_waiting_reqs: self.0,
+            ..Default::default()
+        }
+    }
+    fn values_sent(&self) -> usize {
+        0
+    }
+    fn engine_silence(&self) -> Option<Duration> {
+        None
+    }
+    fn reports_every_step(&self) -> bool {
+        false
+    }
+    fn prefill_pending(&self) -> Option<u64> {
+        None
+    }
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
     use std::sync::atomic::AtomicUsize;
-
-    use smg_worker::{
-        load::port::{LoadSink, PollMode, PolledMember, PolledRanks},
-        test_support::{counting_url_reads, WorkerMonitor, WorkerRegistry},
-        worker::{LoadRecord, LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse},
-    };
-
-    struct NoopSink;
-    impl LoadSink for NoopSink {
-        fn record(
-            &self,
-            _: &Arc<dyn Worker>,
-            _: i32,
-            _: &WorkerLoadResponse,
-            _: Instant,
-            _: Instant,
-        ) {
-        }
-        fn poll_mode(&self, _: &Arc<dyn Worker>, _: Instant, _: Duration) -> PollMode {
-            PollMode::Suppressed
-        }
-        fn report(&self, _: &[PolledMember<'_>], _: Instant) -> PolledRanks {
-            PolledRanks::default()
-        }
-        fn report_empty(&self, _: &[PolledMember<'_>], _: Instant) -> Vec<i32> {
-            Vec::new()
-        }
-        fn fetch_failed(&self, _: &[Arc<dyn Worker>], _: Instant) {}
-        fn forget(&self, _: &Arc<dyn Worker>) {}
-        fn reset(&self) {}
-    }
-
-    struct Sample(i32);
-    impl LoadRecord for Sample {
-        fn age(&self) -> Duration {
-            Duration::ZERO
-        }
-        fn telemetry(&self) -> LoadTelemetry {
-            LoadTelemetry::all()
-        }
-        fn fields(&self) -> SchedulerLoadSnapshot {
-            SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 1,
-                num_waiting_reqs: self.0,
-                ..Default::default()
-            }
-        }
-        fn values_sent(&self) -> usize {
-            0
-        }
-        fn engine_silence(&self) -> Option<Duration> {
-            None
-        }
-        fn reports_every_step(&self) -> bool {
-            false
-        }
-        fn prefill_pending(&self) -> Option<u64> {
-            None
-        }
-    }
 
     const FLEET: usize = 64;
     let registry = Arc::new(WorkerRegistry::new());
@@ -2179,7 +2175,7 @@ async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
     }
     let monitor = Arc::new(WorkerMonitor::with_sink(
         registry,
-        Arc::new(NoopSink),
+        Arc::new(IncrementalSink),
         60,
         false,
         false,
@@ -2187,7 +2183,7 @@ async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
     let clock = DecisionClock::new();
     let now = Instant::now();
     for worker in &workers {
-        monitor.apply_pushed_load(worker, 0, &Sample(1), now);
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), now);
     }
     monitor.flush_pushed_for_test();
     let initial = monitor.load_snapshot();
@@ -2216,7 +2212,7 @@ async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
 
     // Push a single worker's load past its ceiling and reset read counters before intake.
     let later = now + Duration::from_millis(10);
-    monitor.apply_pushed_load(&workers[0], 0, &Sample(6), later);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(6), later);
     monitor.flush_pushed_for_test();
     let next = monitor.load_snapshot();
     for count in &reads {
@@ -2237,7 +2233,7 @@ async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
     // Coalesced snapshots within the delta window read only the workers changed across them.
     let t2 = later + Duration::from_millis(10);
     for idx in [2, 3, 4] {
-        monitor.apply_pushed_load(&workers[idx], 0, &Sample(6), t2);
+        monitor.apply_pushed_load(&workers[idx], 0, &QueuedSample(6), t2);
         monitor.flush_pushed_for_test();
     }
     let coalesced = monitor.load_snapshot();
@@ -2262,8 +2258,10 @@ async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
 
     // Skipping past the delta window falls back to a full scan and applies every change.
     let t3 = t2 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[1], 0, &QueuedSample(1), t3);
+    monitor.flush_pushed_for_test();
     for worker in &workers[5..15] {
-        monitor.apply_pushed_load(worker, 0, &Sample(6), t3);
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(6), t3);
         monitor.flush_pushed_for_test();
     }
     let gapped = monitor.load_snapshot();
@@ -2273,21 +2271,324 @@ async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
         assert_eq!(verdicts.overloaded(Role::Single, (id, 0)), Some(true));
     }
 
-    // Expiry during refresh() restates only expired workers without scanning fresh ones.
-    let t4 = t3 + MAX_AGE - Duration::from_millis(5);
-    monitor.apply_pushed_load(&workers[0], 0, &Sample(1), t4);
+    // Publish worker 0's fresh sample well before t3's reports expire (accounting for the 20 ms
+    // HTTP pushed-sample margin), then assert refresh() expires worker 1 without restating 0.
+    let t4 = t3 + MAX_AGE - Duration::from_millis(50);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t4);
     monitor.flush_pushed_for_test();
     admitted.reported(&monitor.load_snapshot(), &clock, t4);
+    let verdicts = admitted.verdicts(&load_limits, Some(-100));
+    assert_eq!(
+        verdicts.overloaded(Role::Single, (ids[1], 0)),
+        Some(false),
+        "worker 1 must still be fresh before refresh"
+    );
+    let restates_0 = admitted
+        .member_of(&load_limits, 0, (ids[0], 0))
+        .expect("member 0")
+        .load
+        .restating
+        .load(Relaxed);
+    let restates_1 = admitted
+        .member_of(&load_limits, 0, (ids[1], 0))
+        .expect("member 1")
+        .load
+        .restating
+        .load(Relaxed);
     let after_expiry = t3 + MAX_AGE + Duration::from_millis(1);
     for count in &reads {
         count.store(0, Relaxed);
     }
     admitted.refresh(&clock, after_expiry);
-    assert_eq!(
-        reads[0].load(Relaxed),
-        0,
-        "fresh worker must not be re-read when older workers expire"
-    );
     let verdicts = admitted.verdicts(&load_limits, Some(-100));
+    assert_eq!(
+        verdicts.overloaded(Role::Single, (ids[1], 0)),
+        Some(true),
+        "expired worker must become overloaded across refresh"
+    );
     assert_eq!(verdicts.overloaded(Role::Single, (ids[0], 0)), Some(false));
+    assert!(
+        admitted
+            .member_of(&load_limits, 0, (ids[1], 0))
+            .expect("member 1")
+            .load
+            .restating
+            .load(Relaxed)
+            > restates_1,
+        "expired worker must be restated by refresh"
+    );
+    assert_eq!(
+        admitted
+            .member_of(&load_limits, 0, (ids[0], 0))
+            .expect("member 0")
+            .load
+            .restating
+            .load(Relaxed),
+        restates_0,
+        "fresh worker must not be restated by refresh"
+    );
+    assert_eq!(reads[0].load(Relaxed), 0);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_worker_restored_by_a_sweep_reads_its_report_at_the_next_unrelated_publish() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let a2 = ready_worker("http://restore-0:8000", MODEL);
+    let other = ready_worker("http://restore-1:8000", MODEL);
+    let a1 = ready_worker("http://restore-0:8000", MODEL);
+    assert!(registry.register(Arc::clone(&a2)).is_some());
+    assert!(registry.register(Arc::clone(&other)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&a2, 0, &QueuedSample(6), t0);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(1, max_age);
+    admitted.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission on");
+    let current_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a2), Arc::clone(&other)]);
+    let current_ids = [worker_id(&*a2), worker_id(&*other)];
+    admitted.staffed(
+        &load_limits,
+        0,
+        (&current_list, &current_ids, None),
+        Some(&s0),
+        &clock,
+        t0,
+    );
+    admitted.reported(&s0, &clock, t0);
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, Some(-100))
+            .overloaded(Role::Single, (current_ids[0], 0)),
+        Some(true)
+    );
+
+    // An older list naming a1 wins until it drops and a sweep restores a2 without reading a snapshot.
+    let t1 = t0 + Duration::from_millis(10);
+    let old_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a1)]);
+    let old_ids = [worker_id(&*a1)];
+    admitted.staffed(
+        &load_limits,
+        0,
+        (&old_list, &old_ids, None),
+        None,
+        &clock,
+        t1,
+    );
+    drop(old_list);
+    admitted.swept(&clock, t1);
+
+    // The next publish changes only `other`; a2 must still recover its overloaded report.
+    let t2 = t1 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(2), t2);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t2);
+    assert_eq!(
+        admitted
+            .verdicts(&load_limits, Some(-100))
+            .overloaded(Role::Single, (current_ids[0], 0)),
+        Some(true),
+        "restored worker must recover its report on the next unrelated publish"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn joining_an_empty_or_new_list_does_not_rebuild_existing_workers_url_index() {
+    use std::sync::atomic::AtomicUsize;
+
+    const EXISTING: usize = 16;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(EXISTING);
+    let mut reads: Vec<Arc<AtomicUsize>> = Vec::with_capacity(EXISTING);
+    for at in 0..EXISTING {
+        let count = Arc::new(AtomicUsize::new(0));
+        let w = counting_url_reads(
+            ready_worker(&format!("http://join-existing-{at}:8000"), MODEL),
+            Arc::clone(&count),
+        );
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        workers.push(w);
+        reads.push(count);
+    }
+    let extra = ready_worker("http://join-extra:8000", "model-b");
+    assert!(registry.register(Arc::clone(&extra)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), now);
+    }
+    monitor.flush_pushed_for_test();
+    let initial = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit(
+        "batch-a",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "batch-b",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [1],
+    );
+    let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
+    let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&list_a, &*ids_a, None),
+        Some(&initial),
+        &clock,
+        now,
+    );
+
+    for count in &reads {
+        count.store(0, Relaxed);
+    }
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, now);
+    let empty_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
+    assert_eq!(
+        empty_reads, 0,
+        "joining an empty list must not rebuild the URL index for existing workers"
+    );
+
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&extra)]);
+    let ids_b = [worker_id(&*extra)];
+    admitted.staffed(&lim_b, 0, (&list_b, &ids_b, None), None, &clock, now);
+    let new_list_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
+    assert_eq!(
+        new_list_reads, 0,
+        "joining a new list must not rebuild the URL index for existing workers"
+    );
+
+    // Incremental publication after incremental joins still routes updates via `by_url`.
+    admitted.reported(&initial, &clock, now);
+    let later = now + Duration::from_millis(10);
+    monitor.apply_pushed_load(&extra, 0, &QueuedSample(6), later);
+    monitor.flush_pushed_for_test();
+    for count in &reads {
+        count.store(0, Relaxed);
+    }
+    admitted.reported(&monitor.load_snapshot(), &clock, later);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (ids_b[0], 0)),
+        Some(true)
+    );
+    let incremental_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
+    assert_eq!(incremental_reads, 0);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_health_flip_mid_restate_leaves_no_membership_stale_across_a_sweep() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker = ready_worker("http://flip-0:8000", MODEL);
+    assert!(registry.register(Arc::clone(&worker)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &QueuedSample(1), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit(
+        "adm-0",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "adm-1",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [1],
+    );
+    let lim0 = admitted.load_limits(0, MODEL).expect("adm-0");
+    let lim1 = admitted.load_limits(1, "model-b").expect("adm-1");
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    admitted.staffed(&lim0, 0, (&list, &ids, None), Some(&s0), &clock, t0);
+    admitted.staffed(&lim1, 0, (&list, &ids, None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+
+    // Flip worker health between the first and second membership during restate.
+    let t1 = t0 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&worker, 0, &QueuedSample(2), t1);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    let flipped = Arc::clone(&worker);
+    let mut once = true;
+    between(move || {
+        if once {
+            once = false;
+            flipped.set_status(WorkerStatus::NotReady);
+        }
+    });
+    admitted.reported(&s1, &clock, t1);
+    BETWEEN.with(|slot| *slot.borrow_mut() = None);
+
+    // A report-only sweep must reconcile every membership to NotReady.
+    admitted.swept(&clock, t1 + Duration::from_secs(1));
+    let m0 = admitted
+        .member_of(&lim0, 0, (ids[0], 0))
+        .expect("member in adm-0");
+    let m1 = admitted
+        .member_of(&lim1, 0, (ids[0], 0))
+        .expect("member in adm-1");
+    assert_ne!(
+        m0.load.over.load(Relaxed) & super::NOT_READY,
+        0,
+        "first membership must observe NotReady after sweep"
+    );
+    assert_ne!(
+        m1.load.over.load(Relaxed) & super::NOT_READY,
+        0,
+        "second membership must observe NotReady after sweep"
+    );
 }

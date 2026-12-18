@@ -312,11 +312,11 @@ pub(super) struct Follow {
     lost: Vec<Lost>,
     /// Joined workers indexed by address for O(changed) load tellings.
     by_address: FxHashMap<Box<str>, Vec<ObjectId>>,
-    /// Joined workers added or replaced since the last load telling.
-    pub(super) untold: Vec<ObjectId>,
+    /// Live joined workers added or replaced since the last load telling.
+    pub(super) untold: FxHashSet<ObjectId>,
     /// Cursor of the last load snapshot delivered by `tell_loads`.
     pub(super) told_cursor: LoadCursor,
-    /// Set by `read_whole` so the next `tell_loads` visits every joined worker.
+    /// Set when membership changes require the next `tell_loads` to visit every joined worker.
     pub(super) tell_all: bool,
 }
 
@@ -552,7 +552,7 @@ impl InProcess {
                     listing: Vec::new(),
                     lost: Vec::new(),
                     by_address: FxHashMap::default(),
-                    untold: Vec::new(),
+                    untold: FxHashSet::default(),
                     told_cursor: LoadCursor::default(),
                     tell_all: false,
                 })
@@ -855,8 +855,10 @@ impl InProcess {
                 .or_default()
                 .push(object.clone());
             if !follow.tell_all {
-                follow.untold.push(object);
+                follow.untold.insert(object);
             }
+        } else {
+            follow.untold.remove(&object);
         }
         if let Some(was) = previous {
             if !counted {
@@ -889,6 +891,7 @@ impl InProcess {
         }
         if let Some(was) = follow.workers.remove(object) {
             follow.unindex_address(object, was.joined.as_ref());
+            follow.untold.remove(object);
             follow.states(was.first.as_deref(), false);
             self.unnamed(follow, was.id, was.models);
         }
@@ -902,6 +905,10 @@ impl InProcess {
         match follow.under.get_mut(&was) {
             Some(held) if *held > 1 => {
                 *held -= 1;
+                if *held == 1 {
+                    follow.tell_all = true;
+                    follow.untold.clear();
+                }
                 follow.lost.extend(named.map(|named| (was, None, named)));
             }
             _ => {
