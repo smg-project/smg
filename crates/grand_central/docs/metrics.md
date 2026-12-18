@@ -148,6 +148,7 @@ A spec source adds the four spec series.
 After a failed poll, the engine load gauges disappear if every rank last reported zero running and waiting requests.
 If any rank reported work, they keep their last values.
 The controller drops that report when the worker answers again or leaves, or on the first poll that finds the sample at least 30 seconds old.
+A rank the load report excludes (omitted by a newer poll with no push since) shows no engine load gauges and adds nothing to a gateway rollup.
 
 The `worker` label masks URL user information and drops the query and fragment.
 When this changes the URL, the controller appends the registry ID in brackets to distinguish workers with the same masked address.
