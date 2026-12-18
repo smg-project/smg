@@ -140,10 +140,20 @@ async fn collect_receipts_reads_every_live_worker_and_reports_the_first_failure(
     assert_eq!(receipts.workers_of(&id_a), ["a"]);
     assert_eq!(receipts.workers_of(&id_b), ["b"]);
 
+    let id_before = receipts.issue("burst", 2, None, false, None, None);
+    bed.workers[1].prior_receipts = vec![Receipt {
+        worker: "b".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 50,
+        request_id: String::new(),
+        x_request_id: Some(id_before.clone()),
+    }];
     with_admin(&mut bed, "b", &hanging_up(""), "http:7002");
     let (records, status) = bed.collect_receipts(&client).await;
     assert!(status.is_err());
     receipts.ingest(records);
     assert_eq!(receipts.workers_of(&id_a), ["a"]);
+    assert_eq!(receipts.workers_of(&id_before), ["b"]);
     assert_eq!(receipts.attempts(&id_b), 0);
 }

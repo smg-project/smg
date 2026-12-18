@@ -243,7 +243,11 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
     let worker_port = port_of(&worker_addr);
 
     let listener = format!("http:{worker_port}");
-    let receipts_now = Arc::new(Mutex::new(vec!["req-1".to_string()]));
+    let receipts_now = Arc::new(Mutex::new(vec![
+        "req-1".to_string(),
+        "req-2".to_string(),
+        "req-3".to_string(),
+    ]));
     let admin_starts = starts.clone();
     let admin_need = Arc::clone(&need_lines);
     let admin_count = Arc::clone(&count);
@@ -322,12 +326,19 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
     assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 3);
     assert_eq!(
         receipt_ids(bed.receipts(&client, &bed.workers[0]).await.unwrap()),
-        vec![Some("req-1".to_string())]
+        vec![
+            Some("req-1".to_string()),
+            Some("req-2".to_string()),
+            Some("req-3".to_string()),
+        ]
     );
 
     // Simulate 2 more requests, then restart a second time to catch double-counting.
     count.store(2, Ordering::SeqCst);
-    receipts_now.lock().unwrap().push("req-2".to_string());
+    receipts_now
+        .lock()
+        .unwrap()
+        .extend(["req-4".to_string(), "req-5".to_string()]);
     assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 5);
 
     flip_on_read.store(true, Ordering::SeqCst);
@@ -335,11 +346,22 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
     assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 5);
     assert_eq!(
         receipt_ids(bed.receipts(&client, &bed.workers[0]).await.unwrap()),
-        vec![Some("req-1".to_string()), Some("req-2".to_string())]
+        vec![
+            Some("req-1".to_string()),
+            Some("req-2".to_string()),
+            Some("req-3".to_string()),
+            Some("req-4".to_string()),
+            Some("req-5".to_string()),
+        ]
     );
 
     count.store(4, Ordering::SeqCst);
-    receipts_now.lock().unwrap().push("req-3".to_string());
+    receipts_now.lock().unwrap().extend([
+        "req-6".to_string(),
+        "req-7".to_string(),
+        "req-8".to_string(),
+        "req-9".to_string(),
+    ]);
     assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 9);
     assert_eq!(
         receipt_ids(bed.receipts(&client, &bed.workers[0]).await.unwrap()),
@@ -347,6 +369,12 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
             Some("req-1".to_string()),
             Some("req-2".to_string()),
             Some("req-3".to_string()),
+            Some("req-4".to_string()),
+            Some("req-5".to_string()),
+            Some("req-6".to_string()),
+            Some("req-7".to_string()),
+            Some("req-8".to_string()),
+            Some("req-9".to_string()),
         ]
     );
     assert_eq!(bed.workers[0].url, worker_url);
@@ -556,4 +584,63 @@ async fn until_listed_reports_last_row_and_error_on_timeout() {
     assert_eq!(last_row(r#"{"workers":[]}"#, url), "absent");
     assert_eq!(last_row("{}", url), "unexpected `{}`");
     assert_eq!(last_row("not json", url), "unexpected `not json`");
+}
+
+#[tokio::test]
+async fn restart_fails_without_stopping_worker_when_receipts_do_not_match_received_count() {
+    let root = tempfile::tempdir().unwrap();
+    let worker_addr = serving(|_| json!({}));
+    let worker_port = port_of(&worker_addr);
+    let listener = format!("http:{worker_port}");
+    let (admin_addr, _) = mock_server(move |first, _| {
+        if first.starts_with("GET /admin/received/") {
+            return ok(&json!({
+                "records": [{
+                    "seq": 3,
+                    "arrived_unix_ns": 300,
+                    "role": null,
+                    "request_id": "",
+                    "x_request_id": "req-3",
+                }],
+                "next": 3
+            })
+            .to_string());
+        }
+        ok(&json!({ "workers": [{ "worker": listener, "requests": 3 }] }).to_string())
+    });
+    let admin_port = port_of(&admin_addr);
+    let worker_url = format!("http://{HOST}:{worker_port}");
+    let listed_url = worker_url.clone();
+    let gateway_addr = serving(
+        move |_| json!({ "workers": [{ "id": "wid-a", "url": listed_url, "is_healthy": true }] }),
+    );
+    let mock = stand_in(root.path(), "mock", "exec sleep 60");
+
+    let mut bed = bed_of(&[("a", &worker_url)]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = mock.clone();
+    with_admin(&mut bed, "a", &admin_addr, &format!("http:{worker_port}"));
+    bed.workers[0].place.ports = (worker_port, admin_port);
+    bed.spawn(
+        "worker-a".to_string(),
+        tokio::process::Command::new(&mock),
+        root.path(),
+    )
+    .await
+    .unwrap();
+
+    let err = bed
+        .restart_worker("a")
+        .await
+        .expect_err("evicted receipts must fail restart before stopping the worker");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("3 received") && text.contains("1 receipt"),
+        "{text}"
+    );
+    bed.all_alive().expect("worker stays running on refusal");
+    assert_eq!(bed.workers[0].prior_received, 0);
+    assert!(bed.workers[0].prior_receipts.is_empty());
+    bed.stop().await;
 }
