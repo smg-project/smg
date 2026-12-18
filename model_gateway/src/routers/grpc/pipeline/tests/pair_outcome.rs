@@ -1045,16 +1045,32 @@ async fn a_prefill_that_falls_silent_is_told_its_timeout_through_its_load() {
         let (pipeline, components, heard, _workers) =
             hearing(shape, silent_stream(), GatedScheduler::default()).await;
 
-        let response = complete(&pipeline, &components, completion_request(false), None).await;
+        // A late poll voids a silence round for up to another bound, so do not race `CASE_CAP`.
+        let response = pipeline
+            .execute_completion(
+                completion_request(false),
+                None,
+                MODEL.to_string(),
+                Arc::clone(&components),
+                None,
+                None,
+                None,
+            )
+            .await;
 
         assert_eq!(
             response.status(),
             http::StatusCode::GATEWAY_TIMEOUT,
             "{shape:?}"
         );
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "prefill_worker_silent",
+            "{shape:?}"
+        );
         assert!(!bears_untold_end(&response), "{shape:?}");
         assert_eq!(
-            ends_at(&heard, 2).await,
+            ends(&heard),
             sorted([decode_end, "completed Prefill Timeout 504"]),
             "{shape:?}"
         );

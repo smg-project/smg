@@ -1,19 +1,15 @@
-//! The Unigram section of a tokenizer file, read with the scores the
-//! reference reads.
+//! The Unigram section of a tokenizer file, read with the scores the reference reads.
 //!
-//! A Unigram model splits a stretch of text where its pieces' scores add up
-//! highest. A long run of one character has many splits whose sums are equal
-//! or one bit apart, so the split that wins rests on the last bit of every
-//! score: on how the decimal text of a score becomes a float. The
-//! `tokenizers` crate leaves that to `serde_json`, and the reference's own
-//! builds take `serde_json` as it comes: the digits of a number as one
-//! integer, scaled by one power of ten, which lands one bit beside the
-//! nearest float for many 17-digit scores. Built with `float_roundtrip`,
-//! which this crate asks for so that a tool call's numbers render exactly,
-//! the same parser reads the nearest float, ties fall another way, and ids
-//! differ from the reference's. So this crate reads the section itself:
-//! every score by the plain parser's rule, whatever features the build's
-//! parser has.
+//! A Unigram model splits text where its pieces' scores add up highest. A long run of one
+//! character has many splits whose sums are equal or one bit apart, so the winner rests on the
+//! last bit of every score: on how the decimal text of a score becomes a float. The `tokenizers`
+//! crate leaves that to `serde_json`, and the reference's own builds take `serde_json` as it
+//! comes: the digits of a number as one integer, scaled by one power of ten, which lands one bit
+//! beside the nearest float for many 17-digit scores. Built with `float_roundtrip`, which this
+//! crate asks for so that a tool call's numbers render exactly, the same parser reads the nearest
+//! float, ties fall another way, and ids differ from the reference's. So this crate reads the
+//! section itself: every score by the plain parser's rule, whatever features the build's parser
+//! has.
 
 use std::fmt;
 
@@ -26,13 +22,12 @@ use serde::{
 use serde_json::{value::RawValue, Value};
 use tokenizers::models::{unigram::Unigram, ModelWrapper};
 
-/// Reads a Unigram section from the entries of `map`: what the caller read
-/// of the section before it knew the kind, put back in front, then the
-/// rest. `vocab` is the vocabulary when the caller has read it already
-/// ([`VocabShape`]). These are the entries the `tokenizers` crate's reader
-/// takes (`unk_id`, `vocab`, `byte_fallback`; any other is skipped), handed
-/// to the crate's own builder, so the model is the one that crate builds
-/// from the same file when its parser has no `float_roundtrip`.
+/// Reads a Unigram section from the entries of `map`: what the caller read of the section before
+/// it knew the kind, put back in front, then the rest. `vocab` is the vocabulary when the caller
+/// has read it already ([`VocabShape`]). The entries are those the `tokenizers` crate's reader
+/// takes (`unk_id`, `vocab`, `byte_fallback`; any other is skipped), handed to the crate's own
+/// builder, so the model is the one that crate builds from the same file when its parser has no
+/// `float_roundtrip`.
 pub(crate) fn section<'de, A: MapAccess<'de>>(
     mut vocab: Option<Vec<(String, Score)>>,
     mut map: A,
@@ -151,12 +146,11 @@ impl<'de> Deserialize<'de> for Score {
     }
 }
 
-/// A JSON number as `serde_json` reads it without `float_roundtrip` (its
-/// `parse_integer`, `parse_decimal`, `parse_exponent` and `f64_from_parts`,
-/// step for step): the digits gathered into one `u64` for as long as they
-/// fit, the rest dropped, and that integer scaled by one power of ten, a
-/// multiplication or a division that rounds a second time. `None` is a text
-/// that parser refuses: no number, or one out of an `f64`'s range.
+/// A JSON number as `serde_json` reads it without `float_roundtrip` (its `parse_integer`,
+/// `parse_decimal`, `parse_exponent` and `f64_from_parts`, step for step): the digits gathered
+/// into one `u64` while they fit, the rest dropped, scaled by one power of ten (a multiplication
+/// or division that rounds a second time). `None` is a text that parser refuses: no number, or
+/// out of an `f64`'s range.
 fn read(text: &str) -> Option<f64> {
     let (negative, text) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -317,11 +311,9 @@ mod tests {
     use super::read;
     use crate::{huggingface::HuggingFaceTokenizer, traits::Encoder, word_cache::LateBoundModel};
 
-    /// Each text with the float `serde_json` reads from it when built
-    /// without `float_roundtrip`, as bits; `None` is a number it refuses.
-    /// The values are that parser's own, read off a build of the
-    /// `tokenizers` crate that has it so. The twelfth is one bit beside the
-    /// nearest float; the fifteenth takes a fraction digit after it dropped
+    /// Each text with the float `serde_json` reads from it without `float_roundtrip`, as bits
+    /// (`None`: refused), read off a build of the `tokenizers` crate that has it so. The twelfth
+    /// is one bit beside the nearest float; the fifteenth takes a fraction digit after it dropped
     /// a whole one.
     const READ: &[(&str, Option<u64>)] = &[
         ("0", Some(0x0000_0000_0000_0000)),
@@ -354,14 +346,12 @@ mod tests {
         ("-1.5e-400", Some(0x8000_0000_0000_0000)),
     ];
 
-    /// A Unigram section in which "a" twice scores exactly what "aa" scores
-    /// under the plain rule: the second literal is twice the float the first
-    /// reads as. The nearest float to the first literal is one bit closer
-    /// to zero, and read that way "a" twice scores higher.
+    /// "a" twice scores exactly what "aa" scores under the plain rule: the second literal is
+    /// twice the float the first reads as. The nearest float to the first literal is one bit
+    /// closer to zero, and read that way "a" twice scores higher.
     const TIED: &str = r#"{"type":"Unigram","unk_id":0,"vocab":[["<unk>",0.0],["a",-1.1695698339729451],["aa",-2.3391396679458905]],"byte_fallback":false}"#;
 
-    /// The same section in the form of a file written before the
-    /// `tokenizers` crate named the kind: no `type` entry.
+    /// The same section as a file written before the `tokenizers` crate named the kind: no `type`.
     const TIED_OLD: &str = r#"{"unk_id":0,"vocab":[["<unk>",0.0],["a",-1.1695698339729451],["aa",-2.3391396679458905]]}"#;
 
     /// Loads a tokenizer file that holds nothing but the model section.
@@ -477,8 +467,8 @@ mod tests {
 
     #[test]
     fn merges_in_front_of_type_leave_the_scores_of_a_unigram_section() {
-        // The merges hand the section to the `tokenizers` reader: behind a
-        // key of another kind, and alone.
+        // The merges hand the section to the `tokenizers` reader: behind a key of another kind,
+        // and alone.
         for section in [
             TIED.replacen('{', r#"{"dropout":null,"merges":[],"#, 1),
             TIED.replacen('{', r#"{"merges":[["a","a"]],"#, 1),
@@ -491,9 +481,8 @@ mod tests {
 
     #[test]
     fn a_vocabulary_in_front_of_type_leaves_the_scores_of_a_unigram_section() {
-        // Behind a key of another kind the vocabulary hands the section to
-        // the `tokenizers` reader: with `type` behind the vocabulary, and
-        // with no `type` at all.
+        // Behind a key of another kind the vocabulary hands the section to the `tokenizers`
+        // reader: with `type` behind the vocabulary, and with no `type` at all.
         let vocab = ENTRIES[2];
         for section in [
             format!(r#"{{"unk_token":"<unk>","unk_id":0,{vocab},"type":"Unigram"}}"#),
@@ -540,8 +529,8 @@ mod tests {
 
     #[test]
     fn a_section_in_any_key_order_has_the_same_scores() {
-        // The four entries of a section, then the three and the two of a
-        // file written before the kind was named.
+        // The four entries of a section, then the three and the two of a file written before the
+        // kind was named.
         let named = orders(&ENTRIES);
         let unnamed = orders(&ENTRIES[1..]);
         let oldest = orders(&ENTRIES[1..3]);
