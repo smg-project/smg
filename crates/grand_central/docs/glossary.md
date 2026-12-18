@@ -230,7 +230,7 @@ Every word here is one the crate's own pages use.
 | Term | What it means | Not to be confused with |
 |---|---|---|
 | fault | A panic that Grand Central caught and counted, in `smg_policy_faults_total`: a decision's, an event's or an upkeep step's. | |
-| circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. The service's breaker opens for 30 seconds after five failures in a row. | Each gateway's own breaker, with its own settings. |
+| circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. The service's breaker opens for 60 seconds after ten failures in a row. | Each gateway's own breaker, with its own settings. |
 | veto | Something that keeps a worker out of a decision: the overload veto, a liveness veto, or the veto a gateway sends the service while its own breaker is open. | |
 | unproven worker list | A leader's worker list that began empty. Until workers register and it stops changing, at most 120 seconds, gateways that kept an older list get `Busy` and decide requests themselves. | |
 | `again` | The mark on a request that a gateway sends again because its stream ended before the answer came. It ends the earlier lease where that still waits for dispatch. | |
