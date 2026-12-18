@@ -19,10 +19,10 @@ use rustc_hash::FxBuildHasher;
 use smg_grpc_client::common_proto::{kv_cache_event, KvEventBatch};
 use smg_worker::{
     identity::endpoint::Endpoint,
-    kv_events::apply::{apply_cleared, store_width, WorkerIndexCounters, WorkerIndexState},
+    kv_events::apply::{store_width, WorkerIndexCounters, WorkerIndexState},
     metrics::writers::Metrics,
 };
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use super::{
     admission::{self, RankTarget, WorkerStreamState},
@@ -31,11 +31,12 @@ use super::{
 };
 use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
 
-/// The sink's name for one worker's row: made at [`IndexSink::open`] and
+/// The sink's name for one engine's row: made at [`IndexSink::open_engine`] and
 /// given back by the collector on every call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RowId(u64);
 
+/// Per-engine row state: queued sibling members before open, or the active [`RowId`].
 enum EngineRow {
     Pending(Vec<(String, Option<usize>)>),
     Open(RowId),
@@ -50,8 +51,7 @@ struct Row {
     worker_url: String,
     engine_key: String,
     model_id: String,
-    /// Locked for the length of one call. One task feeds a row, so the lock
-    /// is never waited on.
+    /// Locked for one call by the stream task, or briefly by member attach/remove.
     state: Mutex<WorkerStreamState>,
 }
 
@@ -236,9 +236,25 @@ impl IndexSink {
         let worker_id = match index.intern_worker(worker_url) {
             Ok(id) => id,
             Err(err) => {
-                let mut engine_rows = self.engine_rows.lock();
-                if matches!(engine_rows.get(engine_key), Some(EngineRow::Pending(_))) {
-                    engine_rows.remove(engine_key);
+                let dropped = {
+                    let mut engine_rows = self.engine_rows.lock();
+                    if matches!(engine_rows.get(engine_key), Some(EngineRow::Pending(_))) {
+                        match engine_rows.remove(engine_key) {
+                            Some(EngineRow::Pending(members)) => members,
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for (member_url, _) in dropped {
+                    warn!(
+                        worker_url = %Endpoint::redacted_str(&member_url),
+                        engine = %Endpoint::redacted_str(engine_key),
+                        error = %err,
+                        "Dropping queued KV-event member because carrier failed to intern"
+                    );
+                    Metrics::record_kv_event_subscription_failure(&member_url, "intern_failed");
                 }
                 return Err(err);
             }
@@ -252,6 +268,9 @@ impl IndexSink {
             model_id: model_id.to_string(),
             state: Mutex::new(WorkerStreamState::of_rank(rank)),
         });
+        // Hold row.state across publishing Open(id) so a concurrent remove_member
+        // waits until queued pending members are attached instead of missing them.
+        let mut state = row.state.lock();
         self.rows.insert(id, Arc::clone(&row));
         let pending = match self
             .engine_rows
@@ -261,12 +280,10 @@ impl IndexSink {
             Some(EngineRow::Pending(members)) => members,
             _ => Vec::new(),
         };
-        if !pending.is_empty() {
-            let mut state = row.state.lock();
-            for (url, member_rank) in pending {
-                Self::attach_target(&row, &mut state, &url, member_rank);
-            }
+        for (url, member_rank) in pending {
+            Self::attach_target(&row, &mut state, &url, member_rank);
         }
+        drop(state);
         Ok(OpenRow {
             sink: Arc::clone(self),
             id,
@@ -280,6 +297,11 @@ impl IndexSink {
         rank: Option<usize>,
     ) -> bool {
         let Some(dp_rank) = rank.and_then(|r| i32::try_from(r).ok()) else {
+            warn!(
+                worker_url = %Endpoint::redacted_str(worker_url),
+                ?rank,
+                "Cannot attach KV-event member without a valid DP rank"
+            );
             return false;
         };
         if row.worker_url == worker_url
@@ -290,7 +312,7 @@ impl IndexSink {
         {
             return false;
         }
-        let already_seen = state.ranks.contains_key(&dp_rank);
+        let already_seen = state.ranks.contains_key(&dp_rank) || state.saw_unranked;
         match row.index.intern_worker(worker_url) {
             Ok(worker_id) => {
                 state.extra_ranks.insert(
@@ -301,6 +323,7 @@ impl IndexSink {
                         index: WorkerIndexState::default(),
                     },
                 );
+                already_seen
             }
             Err(e) => {
                 error!(
@@ -310,9 +333,9 @@ impl IndexSink {
                      not feed cache-aware routing"
                 );
                 Metrics::record_kv_event_subscription_failure(worker_url, "intern_failed");
+                false
             }
         }
-        already_seen
     }
 
     /// Attach a sibling rank worker; returns `true` if batches for this rank
@@ -331,9 +354,21 @@ impl IndexSink {
                 return false;
             }
             Some(EngineRow::Open(id)) => *id,
-            None => return false,
+            None => {
+                warn!(
+                    engine = %Endpoint::redacted_str(engine_key),
+                    worker_url = %Endpoint::redacted_str(worker_url),
+                    "Cannot attach KV-event member: engine row not found"
+                );
+                return false;
+            }
         };
         let Some(row) = self.row(open_id) else {
+            warn!(
+                engine = %Endpoint::redacted_str(engine_key),
+                worker_url = %Endpoint::redacted_str(worker_url),
+                "Cannot attach KV-event member: engine row already closed"
+            );
             return false;
         };
         let mut state = row.state.lock();
@@ -460,29 +495,9 @@ impl KvEventSink for IndexSink {
             return;
         };
         let mut state = row.state.lock();
-        if let Some(asked) = rank {
+        if let (Some(asked), Some(mine)) = (rank, state.rank) {
             let asked_rank = i32::from(asked);
-            let matches_primary = state.rank.is_none_or(|mine| mine == asked_rank);
-            let in_extra = state.extra_ranks.contains_key(&asked_rank);
-            if !matches_primary && !in_extra {
-                return;
-            }
-            if reason == ResyncReason::SnapshotAbandoned {
-                state.abandon_snapshot();
-                return;
-            }
-            if state.rank.is_some() && !state.extra_ranks.is_empty() {
-                let (wid, url, idx) = match state.extra_ranks.get_mut(&asked_rank) {
-                    Some(t) => (t.worker_id, t.worker_url.as_str(), &mut t.index),
-                    None => (row.worker_id, row.worker_url.as_str(), &mut state.index),
-                };
-                apply_cleared(wid, row.index.as_ref(), idx);
-                Metrics::set_kv_index_blocks(url, 0);
-                Metrics::record_kv_event_resync(url, reason.as_str());
-                Metrics::set_kv_event_degraded_ranks(url, 0);
-                if let Some(cursor) = state.ranks.get_mut(&asked_rank) {
-                    cursor.reset();
-                }
+            if asked_rank != mine && !state.extra_ranks.contains_key(&asked_rank) {
                 return;
             }
         }

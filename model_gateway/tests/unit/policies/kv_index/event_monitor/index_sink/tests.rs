@@ -255,7 +255,7 @@ fn a_registrations_block_size_is_provisional() {
 }
 
 /// One engine row indexes all four attached DP ranks with zero `other_rank` drops,
-/// isolates per-rank resyncs and member removals, and flags late-joining ranks for resync.
+/// guards resyncs, isolates member removals, and flags late-joining ranks for resync.
 #[test]
 fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -294,16 +294,27 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
             "no other_rank drops across four attached ranks"
         );
 
-        // Per-rank resync clears only rank 1.
-        sink.resync(id, Some(1), ResyncReason::DataLoss);
-        assert_eq!(
-            index.worker_block_count(index.worker_id(&urls[1]).unwrap()),
-            0
-        );
-        for rank in [0, 2, 3] {
-            let wid = index.worker_id(&urls[rank]).unwrap();
-            assert_eq!(index.worker_block_count(wid), 1, "rank {rank} kept");
+        // Resync guards against unattached ranks and resets the whole row for an attached rank.
+        sink.resync(id, Some(9), ResyncReason::DataLoss);
+        for url in &urls {
+            let wid = index.worker_id(url).unwrap();
+            assert_eq!(index.worker_block_count(wid), 1, "unattached rank ignored");
         }
+        sink.resync(id, Some(1), ResyncReason::DataLoss);
+        for (rank, url) in urls.iter().enumerate() {
+            let wid = index.worker_id(url).unwrap();
+            assert_eq!(index.worker_block_count(wid), 0, "rank {rank} cleared");
+        }
+
+        // Re-populate rank 3 so snapshot chunk 0 proves it clears all ranks before chunk 0 & 1 populate 0 and 2.
+        assert_eq!(
+            admit(&sink, id, &stored(2, 4_000, Some(3))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            index.worker_block_count(index.worker_id(&urls[3]).unwrap()),
+            1
+        );
 
         // Snapshot chunk 0 clears all ranks, then chunk 0 & 1 populate ranks 0 and 2.
         let chunk0 = KvEventBatch {
@@ -362,4 +373,78 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
             assert!(index.worker_id(url).is_none(), "{url} purged");
         }
     });
+}
+
+/// A rank joining after unranked batches already moved cursor 0 must request a resync.
+#[test]
+fn a_late_joining_rank_after_unranked_batches_requests_resync() {
+    let engine = "grpc://dp-unranked:9000";
+    let rank0 = format!("{engine}@0");
+    let rank1 = format!("{engine}@1");
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    sink.prepare_engine(engine);
+    let _row = sink
+        .open_engine(Arc::clone(&index), "m", engine, &rank0, Some(0))
+        .expect("intern rank 0");
+    assert_eq!(
+        admit(&sink, _row.id, &stored(1, 1_000, None)),
+        BatchOutcome::Applied
+    );
+    assert!(
+        sink.enroll_member(engine, &rank1, Some(1)),
+        "late rank joining after unranked batches must request resync"
+    );
+}
+
+/// `open_engine` holds `row.state` before publishing `Open(id)` so a concurrent
+/// `remove_member` waits until pending members are attached and cannot leave them behind.
+#[test]
+fn open_engine_holds_row_state_before_publishing_open_so_concurrent_remove_member_cannot_miss() {
+    let engine = "grpc://dp-race:9000";
+    let rank0 = format!("{engine}@0");
+    let rank1 = format!("{engine}@1");
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    sink.prepare_engine(engine);
+    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+
+    let engine_guard = sink.engine_rows.lock();
+    let open_handle = {
+        let sink = Arc::clone(&sink);
+        let index = Arc::clone(&index);
+        let rank0 = rank0.clone();
+        std::thread::spawn(move || sink.open_engine(index, "m", engine, &rank0, Some(0)))
+    };
+
+    let row = loop {
+        if let Some(entry) = sink.rows.iter().next() {
+            break Arc::clone(entry.value());
+        }
+        std::thread::yield_now();
+    };
+    let locked_before_open = row.state.try_lock().is_none();
+    let remove_handle = {
+        let sink = Arc::clone(&sink);
+        let rank1 = rank1.clone();
+        std::thread::spawn(move || sink.remove_member(engine, &rank1))
+    };
+    drop(engine_guard);
+
+    let _open_row = open_handle
+        .join()
+        .expect("open_engine thread completes")
+        .expect("intern rank 0");
+    remove_handle
+        .join()
+        .expect("remove_member thread completes");
+
+    assert!(
+        locked_before_open,
+        "open_engine must hold row.state before publishing Open(id)"
+    );
+    assert!(index.worker_id(&rank1).is_none());
+    assert!(row.state.lock().extra_ranks.is_empty());
 }

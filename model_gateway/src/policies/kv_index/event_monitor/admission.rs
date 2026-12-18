@@ -22,26 +22,26 @@ use crate::policies::kv_index::{
 
 /// Index state for an additional DP rank worker sharing one engine stream.
 pub(super) struct RankTarget {
+    /// Interned worker id in the model's [`KvIndex`].
     pub(super) worker_id: u32,
+    /// Rank worker URL used for logs and per-worker metrics.
     pub(super) worker_url: String,
+    /// Per-rank block index state.
     pub(super) index: WorkerIndexState<WorkerBlocks>,
 }
 
-/// A worker's subscription state: one admission cursor per data-parallel
-/// rank (every publisher numbers its own batches) over the worker's one
-/// index state, whose copies are pooled across ranks (see
-/// [`WorkerIndexState`]). Cursors and copy counts never mix.
+/// One stream's subscription state: one admission cursor per data-parallel
+/// rank over the carrier's index state and any attached sibling targets in
+/// `extra_ranks` (see [`WorkerIndexState`]). Cursors and copy counts never mix.
 #[derive(Default)]
 pub(super) struct WorkerStreamState {
     pub(super) ranks: HashMap<i32, RankState>,
     pub(super) index: WorkerIndexState<WorkerBlocks>,
     /// A relay snapshot whose chunks are still arriving on the stream.
     pub(super) snapshot: Option<SnapshotProgress>,
-    /// The data-parallel rank this worker stands for, where it is a rank
-    /// worker: `None` for a worker that stands for its whole engine. An engine's
-    /// stream names every rank's batches: all of them move their rank's
-    /// cursor and the snapshot bookkeeping, only this rank's (and the
-    /// unranked, which are every rank's) enter the index or clear it.
+    /// Primary DP rank for this row (`None` for an unpinned engine worker).
+    /// Batches for this rank, attached `extra_ranks`, or unranked batches enter
+    /// their target indexes; other ranks advance cursors without indexing.
     pub(super) rank: Option<i32>,
     /// Whether a batch that names no rank has ridden rank 0's cursor: such a
     /// batch is every rank's and is indexed by this worker, so that cursor
@@ -70,8 +70,8 @@ impl WorkerStreamState {
         }
     }
 
-    /// Whether a batch's blocks are this worker's cache: its own rank's, or
-    /// unranked (every rank's). Another rank's are counted, not indexed.
+    /// Whether a batch's blocks enter an index on this row: the primary rank's,
+    /// an attached sibling rank's, or unranked. Other ranks are counted, not indexed.
     fn indexes(&self, batch: &KvEventBatch) -> bool {
         match (self.rank, batch.dp_rank) {
             (Some(mine), Some(theirs)) => mine == theirs || self.extra_ranks.contains_key(&theirs),
@@ -104,6 +104,7 @@ impl WorkerStreamState {
         self.degraded_ranks_for(self.rank)
     }
 
+    /// Degraded cursors affecting `target_rank` (its own, plus rank 0 once unranked batches arrive).
     pub(super) fn degraded_ranks_for(&self, target_rank: Option<i32>) -> usize {
         self.ranks
             .iter()
@@ -185,8 +186,9 @@ impl KvEventMonitor {
         match admission {
             Admission::Apply => {}
             Admission::Stale => {
-                debug!(worker_url = %Endpoint::redacted_str(worker_url), rank, received = seq, "Skipping stale KV event batch");
-                Metrics::record_kv_event_batch(worker_url, "stale");
+                let target_url = Self::target_url(worker_url, state, batch.dp_rank);
+                debug!(worker_url = %Endpoint::redacted_str(target_url), rank, received = seq, "Skipping stale KV event batch");
+                Metrics::record_kv_event_batch(target_url, "stale");
                 return BatchOutcome::Skipped;
             }
             Admission::Restart if indexed => {
@@ -226,13 +228,14 @@ impl KvEventMonitor {
                 degraded_changed = true;
             }
             Admission::Replay { expected } => {
+                let target_url = Self::target_url(worker_url, state, batch.dp_rank);
                 // A sighting, not a loss: the replay may bring every batch of
                 // the gap, so nothing is counted missed at the request. The
                 // loss is counted once where it is known: on the unrecovered
                 // outcome, or where a pending replay is dropped (`reset_worker`
                 // when the resume is refused, `clear_worker` when a publisher
                 // starts over or a gap is cleared, on this rank or another).
-                Metrics::record_kv_event_gap(worker_url, "replay_requested", 0);
+                Metrics::record_kv_event_gap(target_url, "replay_requested", 0);
                 return BatchOutcome::Gap {
                     expected,
                     received: seq,
@@ -345,14 +348,18 @@ impl KvEventMonitor {
             }
             apply_cleared(worker_id, indexer, &mut state.index);
             Metrics::set_kv_index_blocks(worker_url, 0);
+            Metrics::record_kv_event_resync(worker_url, ResyncReason::Snapshot.as_str());
             for target in state.extra_ranks.values_mut() {
                 apply_cleared(target.worker_id, indexer, &mut target.index);
                 Metrics::set_kv_index_blocks(&target.worker_url, 0);
+                Metrics::record_kv_event_resync(
+                    &target.worker_url,
+                    ResyncReason::Snapshot.as_str(),
+                );
             }
             for cursor in state.ranks.values_mut() {
                 cursor.reset();
             }
-            Metrics::record_kv_event_resync(worker_url, ResyncReason::Snapshot.as_str());
             state.snapshot = Some(SnapshotProgress {
                 count: chunk.count.max(1),
                 applied: 0,
@@ -475,8 +482,8 @@ impl KvEventMonitor {
         }
     }
 
-    /// Clear only the affected rank target for pinned streams; clear the pooled
-    /// index and sibling cursors for unpinned workers or unranked batches.
+    /// Clear only the affected rank target for shared pinned streams; preserve
+    /// `clear_worker` (pooled index and sibling cursors) for single-target or unpinned rows.
     fn clear_target(
         worker_id: u32,
         indexer: &KvIndex,
@@ -484,6 +491,9 @@ impl KvEventMonitor {
         dp_rank: Option<i32>,
         rank: i32,
     ) -> u64 {
+        if state.extra_ranks.is_empty() {
+            return Self::clear_worker(worker_id, indexer, state, rank);
+        }
         match (state.rank, dp_rank) {
             (Some(mine), Some(r)) if mine == r => {
                 apply_cleared(worker_id, indexer, &mut state.index);
@@ -544,16 +554,23 @@ impl KvEventMonitor {
         for target in state.extra_ranks.values_mut() {
             apply_cleared(target.worker_id, indexer, &mut target.index);
         }
-        let pending: u64 = state.ranks.values().map(RankState::pending_gap).sum();
-        for cursor in state.ranks.values_mut() {
+        let mut primary_pending = 0_u64;
+        for (&r, cursor) in &mut state.ranks {
+            let pending = cursor.pending_gap();
             cursor.reset();
+            if let Some(target) = state.extra_ranks.get(&r) {
+                Metrics::record_kv_event_missed_batches(&target.worker_url, pending);
+            } else {
+                primary_pending += pending;
+            }
         }
         state.snapshot = None;
-        Metrics::record_kv_event_missed_batches(worker_url, pending);
+        Metrics::record_kv_event_missed_batches(worker_url, primary_pending);
         Metrics::record_kv_event_resync(worker_url, reason.as_str());
         Metrics::set_kv_event_degraded_ranks(worker_url, 0);
         Metrics::set_kv_index_blocks(worker_url, indexer.worker_block_count(worker_id));
         for target in state.extra_ranks.values() {
+            Metrics::record_kv_event_resync(&target.worker_url, reason.as_str());
             Metrics::set_kv_event_degraded_ranks(&target.worker_url, 0);
             Metrics::set_kv_index_blocks(
                 &target.worker_url,

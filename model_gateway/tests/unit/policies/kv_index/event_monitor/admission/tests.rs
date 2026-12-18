@@ -1636,3 +1636,141 @@ fn a_shared_stream_isolates_rank_restarts_and_broadcasts_unranked_batches() {
     assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
     assert_eq!(sim.indexer.worker_block_count(rank1_id), 2);
 }
+
+/// On a single-target pinned row, an own-rank restart resets sibling cursors so a
+/// subsequent unranked batch at seq 1 is applied rather than triggering a second clear.
+#[test]
+fn a_pinned_single_target_restart_resets_sibling_cursors_so_unranked_store_does_not_re_clear() {
+    let mut sim = Sim::new();
+    sim.state.rank = Some(1);
+
+    assert_eq!(
+        sim.feed(&batch(5, None, vec![stored(None, &[1])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(5, Some(1), vec![stored(None, &[2])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+
+    // Rank 1 restarts at seq 1: clears old blocks, stores block 10, and resets cursor 0.
+    assert_eq!(
+        sim.feed(&batch(1, Some(1), vec![stored(None, &[10])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.state.ranks[&0].cursor(), Cursor::Initial);
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 1);
+
+    // Unranked store at seq 1 sees cursor 0 at Initial and keeps block 10 beside block 20.
+    assert_eq!(
+        sim.feed(&batch(1, None, vec![stored(None, &[20])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+}
+
+/// On a shared engine row, a sibling rank's stale, replay-request, snapshot-resync,
+/// and reset metrics are recorded under the sibling's worker URL.
+#[test]
+fn a_shared_stream_records_sibling_stale_replay_and_resync_metrics_on_sibling_url() {
+    use super::RankTarget;
+
+    let counters = GapCounters::new();
+    metrics::with_local_recorder(&counters.recorder, || {
+        let mut sim = Sim::new();
+        sim.state.rank = Some(0);
+        let rank1_url = "grpc://w1:9000@1";
+        let rank1_label = format!("worker=\"{rank1_url}\"");
+        let rank1_id = sim.indexer.intern_worker(rank1_url).unwrap();
+        sim.state.extra_ranks.insert(
+            1,
+            RankTarget {
+                worker_id: rank1_id,
+                worker_url: rank1_url.to_string(),
+                index: WorkerIndexState::default(),
+            },
+        );
+
+        assert_eq!(
+            sim.feed(&batch(1, Some(1), vec![stored(None, &[101])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(1, Some(1), vec![stored(None, &[101])])),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(
+            sim.feed(&batch(5, Some(1), vec![stored(None, &[105])])),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 5
+            }
+        );
+
+        KvEventMonitor::reset_worker(
+            &sim.indexer,
+            sim.worker,
+            &mut sim.state,
+            "grpc://w1:9000",
+            ResyncReason::DataLoss,
+        );
+
+        let chunk0 = KvEventBatch {
+            snapshot: Some(KvSnapshotChunk {
+                index: 0,
+                count: 1,
+                blocks: 1,
+                ..Default::default()
+            }),
+            ..batch(10, Some(0), vec![stored(None, &[201])])
+        };
+        assert_eq!(sim.feed(&chunk0), BatchOutcome::Applied);
+
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_batches_total",
+                &[&rank1_label, "disposition=\"stale\""],
+            ),
+            Some(1.0),
+            "stale batch recorded under sibling URL"
+        );
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_gaps_total",
+                &[&rank1_label, "outcome=\"replay_requested\""],
+            ),
+            Some(1.0),
+            "replay_requested recorded under sibling URL"
+        );
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_missed_batches_total",
+                &[&rank1_label],
+            ),
+            Some(3.0),
+            "pending gap missed batches attributed to sibling URL"
+        );
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank1_label, "reason=\"data_loss\""],
+            ),
+            Some(1.0),
+            "reset_worker resync recorded under sibling URL"
+        );
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank1_label, "reason=\"snapshot\""],
+            ),
+            Some(1.0),
+            "snapshot resync recorded under sibling URL"
+        );
+    });
+}
