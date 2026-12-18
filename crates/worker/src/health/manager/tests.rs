@@ -4596,13 +4596,12 @@ fn count_schedule_visits<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, after - before)
 }
 
+/// Join, leave, and overdue-backlog lookups stay constant-work across fleet sizes.
 #[tokio::test(start_paused = true)]
 async fn health_schedule_due_and_sleep_do_not_scan_whole_fleet() {
     let config = test_config();
     let default_interval = Duration::from_secs(config.default_check_interval_secs);
-    let mut join_due_512 = 0;
-    let mut join_sleep_512 = 0;
-    let mut leave_sleep_512 = 0;
+    let mut counts = Vec::new();
 
     for fleet_size in [8usize, 64, 512] {
         let registry = Arc::new(WorkerRegistry::new());
@@ -4690,25 +4689,39 @@ async fn health_schedule_due_and_sleep_do_not_scan_whole_fleet() {
             next_check.next_sleep_until(now, &in_flight, true, default_interval)
         });
 
-        if fleet_size == 512 {
-            join_due_512 = join_due_visits;
-            join_sleep_512 = join_sleep_free.max(join_sleep_full);
-            leave_sleep_512 = leave_sleep_visits.max(leave_due_visits);
-        }
+        // Put `fleet_size - 1` workers overdue and keep one strictly in the future.
+        let future_deadline = now + Duration::from_secs(60);
+        next_check.insert(ids[fleet_size - 1].clone(), future_deadline);
+        let backlog_now = now + Duration::from_secs(31);
+        let backlog_in_flight: HashSet<WorkerId> = ids[..3].iter().cloned().collect();
+        let (backlog_due, backlog_due_visits) =
+            count_schedule_visits(|| next_check.take_due(backlog_now, &backlog_in_flight, 4));
+        assert_eq!(backlog_due, ids[3..7].to_vec());
+        let (backlog_wake, backlog_sleep_full) = count_schedule_visits(|| {
+            next_check.next_sleep_until(backlog_now, &backlog_in_flight, false, default_interval)
+        });
+        assert_eq!(backlog_wake, future_deadline);
+
+        counts.push((
+            join_due_visits,
+            join_sleep_free,
+            join_sleep_full,
+            leave_due_visits,
+            leave_sleep_visits,
+            backlog_due_visits,
+            backlog_sleep_full,
+        ));
     }
 
-    assert!(
-        join_due_512 <= 16,
-        "queue_due_probes on 512 workers visited {join_due_512} entries (linear scan)"
+    assert_eq!(
+        counts[1], counts[0],
+        "visit counts grew between 8 and 64 workers"
     );
-    assert!(
-        join_sleep_512 <= 16,
-        "next_sleep_until on 512 workers visited {join_sleep_512} entries (linear scan)"
+    assert_eq!(
+        counts[2], counts[0],
+        "visit counts grew between 8 and 512 workers"
     );
-    assert!(
-        leave_sleep_512 <= 16,
-        "leave schedule pass on 512 workers visited {leave_sleep_512} entries (linear scan)"
-    );
+    assert_eq!(counts[2], (1, 1, 1, 0, 1, 7, 1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -4730,6 +4743,8 @@ async fn deadline_schedule_handles_ties_in_flight_full_slots_and_bring_forward()
         schedule.next_sleep_until(now, &in_flight, true, default_interval),
         now
     );
+    assert!(schedule.take_due(now, &in_flight, 0).is_empty());
+    assert_eq!(schedule.take_due(now, &in_flight, 1), vec![b.clone()]);
     assert_eq!(schedule.take_due(now, &in_flight, 4), vec![b.clone()]);
 
     // With no slot free, all `<= now` entries are skipped in favor of `c`.
@@ -4740,6 +4755,12 @@ async fn deadline_schedule_handles_ties_in_flight_full_slots_and_bring_forward()
 
     // Removing one tied entry leaves the other intact.
     schedule.remove(&b);
+    assert_eq!(schedule.get(&a), Some(&now), "the other tied entry stays");
+    assert_eq!(
+        schedule.take_due(now, &HashSet::new(), 4),
+        vec![a.clone()],
+        "the other tied entry is still due"
+    );
     assert_eq!(
         schedule.next_sleep_until(now, &in_flight, true, default_interval),
         now + Duration::from_secs(15)
@@ -4756,5 +4777,43 @@ async fn deadline_schedule_handles_ties_in_flight_full_slots_and_bring_forward()
     assert_eq!(
         schedule.next_sleep_until(now, &in_flight, false, default_interval),
         now + default_interval
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lagged_registry_event_clears_stale_schedule_and_rebuilds() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let pending = registered_at(&registry, "http://pending:1", WorkerStatus::Pending, 7);
+    let ready = registered_at(&registry, "http://ready:1", WorkerStatus::Ready, 7);
+    let stale = WorkerId::from_string("stale-worker".to_string());
+
+    let now = tokio::time::Instant::now();
+    let mut next_check = DeadlineSchedule::from([(stale.clone(), now), (ready.clone(), now)]);
+
+    assert!(apply_registry_event(
+        Err(broadcast::error::RecvError::Lagged(4)),
+        &registry,
+        &mut next_check,
+        &test_config(),
+    )
+    .is_continue());
+
+    assert!(!next_check.contains_key(&stale));
+    assert_eq!(
+        next_check.take_due(now, &HashSet::new(), 4),
+        vec![pending.clone()]
+    );
+    assert_eq!(
+        next_check.next_sleep_until(
+            now,
+            &HashSet::from([pending.clone()]),
+            true,
+            Duration::from_secs(60)
+        ),
+        now + Duration::from_secs(7)
+    );
+    assert_eq!(
+        next_check,
+        DeadlineSchedule::from([(pending, now), (ready, now + Duration::from_secs(7))])
     );
 }

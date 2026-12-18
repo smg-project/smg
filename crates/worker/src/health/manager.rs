@@ -534,14 +534,7 @@ impl ProbeSlot {
     }
 }
 
-/// Writes `worker_id`'s slot. A probed worker is due at once (`immediate`: a
-/// registration or replacement is probed without waiting an interval, so is
-/// a demoted worker a contact brings forward, a worker the bootstrap finds
-/// without a verdict, and one a status change puts back in a probed state
-/// with no deadline held) or after its interval; any other slot
-/// leaves the schedule. (A demoted worker's passing probe short of
-/// its success threshold brings the next read to a probe timeout away, or
-/// leaves an earlier deadline standing; that write is the health loop's own.)
+/// Schedule entry ordered by `(deadline, worker_id)`; `After` is a range bound only.
 #[derive(Clone, Eq, PartialEq)]
 #[cfg_attr(test, derive(Debug))]
 enum DeadlineKey {
@@ -571,8 +564,8 @@ impl PartialOrd for DeadlineKey {
     }
 }
 
-/// Indexed health-probe deadline schedule: O(log n) updates and next-sleep
-/// lookup, and O(k + in_flight) due extraction without scanning the fleet.
+/// Indexed health-probe deadline schedule (`deadlines` and `ordered` hold
+/// the same `(worker_id, deadline)` entries; `After` is never stored).
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct DeadlineSchedule {
@@ -590,8 +583,10 @@ impl DeadlineSchedule {
             if old == deadline {
                 return;
             }
-            self.ordered
+            let removed = self
+                .ordered
                 .remove(&DeadlineKey::Entry(old, worker_id.clone()));
+            debug_assert!(removed, "ordered index out of sync with deadlines");
         }
         self.ordered.insert(DeadlineKey::Entry(deadline, worker_id));
     }
@@ -609,8 +604,10 @@ impl DeadlineSchedule {
 
     fn remove(&mut self, worker_id: &WorkerId) {
         if let Some(old) = self.deadlines.remove(worker_id) {
-            self.ordered
+            let removed = self
+                .ordered
                 .remove(&DeadlineKey::Entry(old, worker_id.clone()));
+            debug_assert!(removed, "ordered index out of sync with deadlines");
         }
     }
 
@@ -685,20 +682,20 @@ impl DeadlineSchedule {
         in_flight: &HashSet<WorkerId>,
         capacity: usize,
     ) -> Vec<WorkerId> {
-        let mut due = Vec::new();
-        for key in self.ordered.range(..DeadlineKey::After(now)) {
-            #[cfg(test)]
-            note_schedule_visit();
-            if let DeadlineKey::Entry(_, worker_id) = key {
-                if !in_flight.contains(worker_id) {
-                    due.push(worker_id.clone());
-                    if due.len() == capacity {
-                        break;
+        self.ordered
+            .range(..DeadlineKey::After(now))
+            .filter_map(|key| {
+                #[cfg(test)]
+                note_schedule_visit();
+                match key {
+                    DeadlineKey::Entry(_, worker_id) if !in_flight.contains(worker_id) => {
+                        Some(worker_id.clone())
                     }
+                    _ => None,
                 }
-            }
-        }
-        due
+            })
+            .take(capacity)
+            .collect()
     }
 }
 
@@ -712,6 +709,14 @@ fn note_schedule_visit() {
     SCHEDULE_VISITS.with(|c| c.set(c.get() + 1));
 }
 
+/// Writes `worker_id`'s slot. A probed worker is due at once (`immediate`: a
+/// registration or replacement is probed without waiting an interval, so is
+/// a demoted worker a contact brings forward, a worker the bootstrap finds
+/// without a verdict, and one a status change puts back in a probed state
+/// with no deadline held) or after its interval; any other slot
+/// leaves the schedule. (A demoted worker's passing probe short of
+/// its success threshold brings the next read to a probe timeout away, or
+/// leaves an earlier deadline standing; that write is the health loop's own.)
 fn schedule_at(
     next_check: &mut DeadlineSchedule,
     worker_id: WorkerId,
