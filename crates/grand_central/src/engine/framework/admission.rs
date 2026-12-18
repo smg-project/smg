@@ -1956,7 +1956,7 @@ struct Kept {
     last_cursor: LoadCursor,
     known: Vec<Known>,
     workers: FxHashMap<Key, Held>,
-    by_url: FxHashMap<Box<str>, Vec<Key>>,
+    by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: BTreeSet<(u64, Key)>,
     share_changed: bool,
 }
@@ -1973,21 +1973,17 @@ fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u
     }
 }
 
-fn index_url(by_url: &mut FxHashMap<Box<str>, Vec<Key>>, url: &str, key: Key) {
+fn index_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: Key) {
     if let Some(keys) = by_url.get_mut(url) {
-        if !keys.contains(&key) {
-            keys.push(key);
-        }
+        keys.insert(key);
     } else {
-        by_url.insert(url.into(), vec![key]);
+        by_url.insert(url.into(), FxHashSet::from_iter([key]));
     }
 }
 
-fn unindex_url(by_url: &mut FxHashMap<Box<str>, Vec<Key>>, url: &str, key: Key) {
+fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: Key) {
     if let Some(keys) = by_url.get_mut(url) {
-        if let Some(pos) = keys.iter().position(|&k| k == key) {
-            keys.swap_remove(pos);
-        }
+        keys.remove(&key);
         if keys.is_empty() {
             by_url.remove(url);
         }
@@ -1999,7 +1995,7 @@ fn rebind_held(
     worker: &Arc<dyn Worker>,
     key: Key,
     wake: Option<&InFlightWake>,
-    by_url: &mut FxHashMap<Box<str>, Vec<Key>>,
+    by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
 ) {
     let old_valid = held.valid_through;
