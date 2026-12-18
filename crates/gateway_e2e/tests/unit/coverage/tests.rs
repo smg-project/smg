@@ -290,6 +290,7 @@ script:
   - join: a
   - leave: a
   - restart: a
+  - replace: a
   - pause: a
   - resume: a
   - kill: a

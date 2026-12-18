@@ -7,8 +7,8 @@ Its gateways follow that controller and place no request by themselves while it 
 
 1. The mock workers, as in every cell.
 2. The leading replica, named by the first entry of `controller.replicas`.
-   It reads the cell's `spec.yaml` and a manifest of the workers, `workers.json` in the run folder.
-   Its file discovery registers each worker once.
+   It reads the cell's `spec.yaml` and watches a manifest of the workers, `workers.json` in the run folder.
+   Its file discovery reconciles the manifest at startup and on every `join`, `leave` or `replace` step.
    It reads each worker's load every 100 ms over HTTP.
 3. Each gateway of `gateways`, in order, with `--grand-central-address` and the same spec file.
    It is given no worker and reads no load: it follows the controller's worker list.
