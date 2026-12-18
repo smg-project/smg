@@ -1241,7 +1241,8 @@ impl Deciding {
                     let decided =
                         frame_decision::decide(store, world, objects, &taken, frames, loads, own);
                     made(decided, caught).map(|(decision, booked)| {
-                        let filed = filing::issue(store, world, &taken, term, &decision, booked);
+                        let filed =
+                            filing::issue(store, world, objects, &taken, term, &decision, booked);
                         (decision, filed, FiledBeside::Alone)
                     })
                 }
@@ -1538,12 +1539,13 @@ fn prefill(
         frame_decision::decide_pair(store, world, objects, taken, frames, loads, own)
     };
     let (decision, booked) = made(decided, caught)?;
-    let (filed, beside) = match filing::issue_pair(store, world, taken, term, &decision, booked) {
-        Ok(Some((prefill, Some(decode)))) => (Ok(Some(prefill)), FiledBeside::Decode(decode)),
-        Ok(Some((prefill, None))) => (Ok(Some(prefill)), FiledBeside::Alone),
-        Ok(None) => (Ok(None), FiledBeside::Alone),
-        Err(refused) => (Err(refused), FiledBeside::Alone),
-    };
+    let (filed, beside) =
+        match filing::issue_pair(store, world, objects, taken, term, &decision, booked) {
+            Ok(Some((prefill, Some(decode)))) => (Ok(Some(prefill)), FiledBeside::Decode(decode)),
+            Ok(Some((prefill, None))) => (Ok(Some(prefill)), FiledBeside::Alone),
+            Ok(None) => (Ok(None), FiledBeside::Alone),
+            Err(refused) => (Err(refused), FiledBeside::Alone),
+        };
     Ok((decision, filed, beside))
 }
 
@@ -1562,7 +1564,7 @@ fn stands_alone(
 ) -> Result<(Decision, Filed, FiledBeside), Reason> {
     let decided = frame_decision::decide_alone(store, world, objects, taken, frames, loads, own);
     let (decision, booked) = made(decided, caught)?;
-    let filed = filing::issue(store, world, taken, term, &decision, booked);
+    let filed = filing::issue(store, world, objects, taken, term, &decision, booked);
     Ok((decision, filed, FiledBeside::Alone))
 }
 
@@ -1627,7 +1629,7 @@ fn decode_call(
     let decided =
         frame_decision::decide_decode(store, world, objects, taken, held, frames, loads, own);
     let (decision, booked) = made(decided, caught)?;
-    let issued = filing::issue_decode(store, world, taken, lease, &decision, booked);
+    let issued = filing::issue_decode(store, world, objects, taken, lease, &decision, booked);
     Ok(match issued {
         Ok(Some((side, issue))) => (decision, Ok(Some(side)), FiledBeside::Issue(issue)),
         Ok(None) => (decision, Ok(None), FiledBeside::Alone),

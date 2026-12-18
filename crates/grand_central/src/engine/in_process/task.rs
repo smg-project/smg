@@ -12,7 +12,10 @@ use std::{
     fmt,
     future::pending,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -43,6 +46,8 @@ pub(super) struct Loads {
     feed: Mutex<(u64, Option<LoadReceiver>)>,
     /// Only [`InProcess::run`] writes this, under every spec.
     newest: ArcSwapOption<LoadSnapshot>,
+    /// Flips once on the first channel handover, even if the initial snapshot is empty.
+    has_loads: AtomicBool,
 }
 
 impl fmt::Debug for Loads {
@@ -59,6 +64,11 @@ impl Loads {
     #[inline]
     pub(super) fn newest(&self) -> Guard<Option<Arc<LoadSnapshot>>> {
         self.newest.load()
+    }
+
+    #[inline]
+    pub(super) fn newest_if(&self, reads: bool) -> Option<Guard<Option<Arc<LoadSnapshot>>>> {
+        (reads && self.has_loads.load(Ordering::Acquire)).then(|| self.newest.load())
     }
 
     /// A spec change requires a fresh handover even if the channel is unchanged.
@@ -78,6 +88,7 @@ impl Loads {
         if let Some(feed) = feed {
             let newest = Arc::clone(&feed.borrow_and_update());
             tell(&newest);
+            self.has_loads.store(true, Ordering::Release);
             self.newest.store(Some(newest));
         }
     }
