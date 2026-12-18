@@ -4388,7 +4388,7 @@ pub(crate) mod tests {
                 assert!(!dec.step_into(idx as u32, &mut out).expect("withhold"));
                 assert_eq!(validated_bytes() - before, 0, "Token 1 must skip from_utf8");
                 assert_eq!(dec.pending(), raw.as_slice());
-                assert!(dec.pending.bytes.is_empty());
+                assert_eq!(dec.pending.bytes.capacity(), 0);
                 assert_eq!(usize::from(dec.deferred_len), raw.len());
                 assert_eq!(dec.pending.checked, entry.start());
                 assert_eq!(dec.checked_bytes(), 0);
@@ -4401,6 +4401,7 @@ pub(crate) mod tests {
                 seeded.seed(&[idx as u32]).expect("seed incomplete");
                 assert_eq!(validated_bytes() - before_s, 0, "seed must skip from_utf8");
                 assert_eq!(seeded.pending(), raw.as_slice());
+                assert_eq!(seeded.pending.bytes.capacity(), 0);
                 assert_eq!(seeded.fast_limit, 0);
                 // Rejected step after seeding an incomplete token keeps suppression intact.
                 assert!(seeded.step_into(u32::MAX, &mut out).is_err());
@@ -4637,8 +4638,8 @@ pub(crate) mod tests {
         assert_eq!(out, "\u{FFFD}aa");
     }
 
-    /// Deferred two-token splits match reference decode across all six topologies, multi-way
-    /// splits, invalid scalars, `finish_into`, `reset`, special/unknown policies, and ASCII.
+    /// Deferred multi-token splits match reference decode across all 11 split topologies,
+    /// invalid scalars, `finish_into`, `reset`, special/unknown policies, and plain ASCII.
     #[test]
     fn deferred_split_covers_topologies_invalid_scalars_finish_reset_and_policies() {
         let mut b = ByteLevelTableBuilder::with_limits(64, 4096, 16);
@@ -4747,18 +4748,21 @@ pub(crate) mod tests {
             let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
             let mut out = String::new();
             assert!(!dec.step_into(seq[0], &mut out).expect("t1"));
-            assert!(dec.pending.bytes.is_empty());
+            assert_eq!(dec.pending.bytes.capacity(), 0, "hold cap seq={seq:?}");
             assert_ne!(dec.deferred_len, 0);
             let before = validated_bytes();
             assert!(dec.step_into(seq[1], &mut out).expect("t2"));
             assert_eq!(validated_bytes() - before, exp_val, "seq={seq:?}");
             assert_eq!(out, want, "seq={seq:?}");
             assert_eq!(dec.deferred_len, 0);
+            assert_eq!(dec.pending.bytes.capacity(), 0, "done cap seq={seq:?}");
             assert!(!dec.finish_into(&mut out).expect("fin"));
 
             let mut owned = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
             assert_eq!(owned.step(seq[0]).expect("o1"), "");
+            assert_eq!(owned.pending.bytes.capacity(), 0, "o1 cap seq={seq:?}");
             assert_eq!(owned.step(seq[1]).expect("o2"), want);
+            assert_eq!(owned.pending.bytes.capacity(), 0, "o2 cap seq={seq:?}");
         }
 
         // 2. Three- and four-way splits stay deferred without heap or from_utf8,
@@ -4781,7 +4785,7 @@ pub(crate) mod tests {
                 out.clear();
                 for &id in &seq[..seq.len() - 1] {
                     assert!(!dec.step_into(id, &mut out).expect("hold"));
-                    assert!(dec.pending.bytes.is_empty(), "seq={seq:?}");
+                    assert_eq!(dec.pending.bytes.capacity(), 0, "hold cap seq={seq:?}");
                 }
                 assert!(dec
                     .step_into(*seq.last().expect("last"), &mut out)
@@ -4789,6 +4793,7 @@ pub(crate) mod tests {
                 assert_eq!(out, want, "seq={seq:?}");
                 assert_eq!(dec.deferred_len, 0);
                 assert_eq!(dec.deferred_extra_len, 0);
+                assert_eq!(dec.pending.bytes.capacity(), 0, "done cap seq={seq:?}");
             }
             assert_eq!(validated_bytes() - before, 0, "seq={seq:?}");
         }
@@ -4825,7 +4830,8 @@ pub(crate) mod tests {
             assert_eq!(out, "a");
         }
 
-        // 3. Invalid scalars (surrogate, overlong, >U+10FFFF) and literal U+FFFD match main.
+        // 3. Invalid scalars (surrogate, overlong, >U+10FFFF) emit per-byte U+FFFD,
+        //    and literal U+FFFD settles only when followed by a non-U+FFFD scalar.
         for &(seq, want) in &[
             (&[ed, ba0_80, plain_a][..], "\u{FFFD}\u{FFFD}\u{FFFD}a"),
             (&[ed_a0, b80, plain_a][..], "\u{FFFD}\u{FFFD}\u{FFFD}a"),
@@ -4869,7 +4875,8 @@ pub(crate) mod tests {
             assert_eq!(out, want_fin);
         }
 
-        // 4. `finish_into` with deferred span held clears the span and matches main.
+        // 4. `finish_into` on a deferred span drops the cut tail, emits any valid
+        //    prefix, and clears deferred state.
         for &(t1, exp_fin, exp_flag) in &[
             (c3, "", false),
             (p_c3, "p", true),
@@ -4987,6 +4994,5 @@ pub(crate) mod tests {
             assert_eq!(dec.fast_limit, active_limit(true));
             assert_eq!(validated_bytes() - before, 0);
         }
-        let _ = (b8f, b9f);
     }
 }
