@@ -4,9 +4,9 @@ In every package, each `.rs` file under `tests` is loaded by a target of the
 package: the library, a binary, a test program, a bench or an example, as the
 manifest names it or as cargo finds it by itself where the manifest leaves that
 on (see `targets_of`). A file that no target loads is built by nobody, and its
-cases run nowhere. A never-true cfg (such as `cfg(any())` or `cfg(false)`, or a
-test-gated item that also requires `not(test)`) on a `mod` line, an `include!`,
-or at a test file's head is a fault. Any other cfg loads its file, and a `mod`
+cases run nowhere. A never-true cfg (`cfg(any())`, `cfg(false)`, or `not(test)`
+on a test-gated item) on a `mod` line or an `include!` that loads a test file,
+or at a test file's head, is a fault. Any other cfg loads its file, and a `mod`
 line each file that a `cfg_attr` names under a cfg that can hold, so a test
 file under a cfg that no CI job builds stays out of this check's reach. No macro
 is expanded: a line that only an expansion writes is not read, and a line in a
@@ -88,7 +88,6 @@ QUOTING = re.compile(r"\b(?:macro_rules\s*!\s*" + IDENT + r"|stringify\s*!)\s*[(
 PATH_ITEM = re.compile(rf'\s*{RAW_PREFIX}path\s*=\s*(?=r#*"|")')
 CFG_ATTR = re.compile(rf"\s*{RAW_PREFIX}cfg_attr\s*\(")
 CFG_ITEM = re.compile(rf"\s*{RAW_PREFIX}cfg\s*\(")
-CFG = re.compile(rf"#\[\s*{RAW_PREFIX}cfg\s*\(")
 # No leading `\b`, so a search scans for the word fast; `Source` checks where it starts.
 INCLUDE = re.compile(r'include\s*!\s*[({\[]\s*(?=r#*"|")')
 # The word of a `mod` line or an `include!`, as a text holds it even where a
@@ -256,13 +255,14 @@ def only_in_tests(predicate):
 
 
 def gates_to_tests(attribute):
-    """Whether an attribute holds its item to test builds alone."""
+    """Whether an attribute (`#[...]` or `#![...]`) holds its item to test builds alone."""
     code = blanked(attribute)
-    head = CFG.match(code)
-    if not head:
+    inner = code[code.index("[") + 1 : -1]
+    items = call_items(CFG_ITEM, inner)
+    if not items or len(items) != 1:
         return False
-    predicate = "".join(code[head.end() :].split())
-    return predicate.endswith(")]") and only_in_tests(predicate[:-2])
+    start, stop = items[0]
+    return only_in_tests("".join(inner[start:stop].split()))
 
 
 def call_items(pattern, code):
@@ -576,10 +576,9 @@ class Source:
         """Where a never-true inner cfg opens this file, as (place, text), or None."""
         if "#!" not in self.text or "cfg" not in self.text:
             return None
-        return next(
-            ((at, text) for at, text in self.inner_attributes(0) if never_holds(text)),
-            None,
-        )
+        spans = self.inner_attributes(0)
+        in_test = any(gates_to_tests(text) for _, text in spans)
+        return next(((at, text) for at, text in spans if never_holds(text, in_test)), None)
 
     def disabled_gate(self, at):
         """The outermost never-true cfg covering the item at `at` (on an
@@ -589,7 +588,9 @@ class Source:
             if start < at < end:
                 spans += self.attribute_spans(head) + self.inner_attributes(start + 1)
         spans += self.attribute_spans(at)
-        in_test = any(gates_to_tests(text) for _, text in spans)
+        in_test = any(gates_to_tests(text) for _, text in spans) or any(
+            gates_to_tests(text) for _, text in self.inner_attributes(0)
+        )
         return next(((place, text) for place, text in spans if never_holds(text, in_test)), None)
 
 

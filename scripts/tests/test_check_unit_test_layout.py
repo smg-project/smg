@@ -910,6 +910,11 @@ def test_a_never_true_cfg_on_a_raw_include_is_a_fault(tmp_path, call):
             "//! doc\n#![allow(dead_code)]\n#![r#cfg(false)]\n", 3, id="after-doc-and-attr"
         ),
         pytest.param("#!/usr/bin/env rust\n#![cfg(any())]\n", 2, id="after-shebang"),
+        pytest.param("#![cfg(test)]\n#![cfg(not(test))]\n", 2, id="inner-stacked-test-not-test"),
+        pytest.param(
+            "#![cfg(test,)]\n#![cfg(not(test))]\n", 2, id="inner-trailing-comma-test-not-test"
+        ),
+        pytest.param("#![cfg(all(test, not(test)))]\n", 1, id="inner-all-test-not-test"),
     ],
 )
 def test_a_test_file_opening_with_a_never_true_inner_cfg_is_a_fault(tmp_path, head, line):
@@ -970,6 +975,31 @@ def test_a_contradictory_test_gate_on_a_unit_test_pointer_is_a_fault(tmp_path):
     )
     assert faults(tmp_path / "cfg-attr", cfg_attr_dead) == [
         f"src/view.rs:2: {DISABLED_LOAD} tests/unit/view/tests.rs"
+    ]
+
+
+def test_a_contradictory_test_gate_with_trailing_comma_or_inner_cfg_is_a_fault(tmp_path):
+    trailing_comma = {
+        "tests/suite/main.rs": "#[cfg(test,)]\n#[cfg(not(test))]\nmod cases;\n",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "trailing-comma", trailing_comma) == [
+        f"tests/suite/main.rs:2: {DISABLED_LOAD} tests/suite/cases.rs"
+    ]
+    inline_inner = {
+        "tests/suite/main.rs": "mod outer {\n    #![cfg(test)]\n    #[cfg(not(test))]\n"
+        "    mod inner;\n}\n",
+        "tests/suite/outer/inner.rs": "",
+    }
+    assert faults(tmp_path / "inline-inner", inline_inner) == [
+        f"tests/suite/main.rs:3: {DISABLED_LOAD} tests/suite/outer/inner.rs"
+    ]
+    file_inner = {
+        "tests/suite/main.rs": "#![cfg(test)]\n#[cfg(not(test))]\nmod cases;\n",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "file-inner", file_inner) == [
+        f"tests/suite/main.rs:2: {DISABLED_LOAD} tests/suite/cases.rs"
     ]
 
 
@@ -1082,6 +1112,11 @@ def test_a_never_true_cfg_on_a_unit_test_pointer_or_file_is_a_fault(tmp_path):
     dead_parent["src/lib.rs"] = "#[cfg(any())]\nmod view;\n"
     found = faults(tmp_path / "dead-parent", dead_parent)
     assert found[0].startswith(f"src/view.rs:5: {COMPILES_NOTHING}"), found
+    assert found[1] == f"tests/unit/view/tests.rs: {UNNAMED}", found
+    dead_source = dict(VIEW)
+    dead_source["src/view.rs"] = "#![cfg(any())]\n" + VIEW["src/view.rs"]
+    found = faults(tmp_path / "dead-source", dead_source)
+    assert found[0].startswith(f"src/view.rs:6: {COMPILES_NOTHING}"), found
     assert found[1] == f"tests/unit/view/tests.rs: {UNNAMED}", found
 
 
