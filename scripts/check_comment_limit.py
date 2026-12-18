@@ -416,16 +416,19 @@ class FileBlock(NamedTuple):
 
 class Continued:
     """Which old length each new block continues. The rule: a new block continues one old block of
-    its kind at most and holds lines of it that no other new block holds; its old length is the
-    lines it holds, then a share of the lines of that block no block holds, up to its own length.
-    Only lines counted towards a block's length are held or shared, and every pass ranks a pair by
-    the lines the new block would hold at the moment it is paired. A block that keeps comment lines
-    of old blocks of its kind continues one of them: one with the same words first, holding all of
+    its kind at most, and an old line one new block carries is no other block's; its old length is
+    the lines it holds, then a share of the lines of that block no block holds, up to its own
+    length. A block carries the lines it keeps, whichever block it continues, the lines whose words
+    it has when moved, and when rewritten in its file what is left of the block it continues. Only
+    lines counted towards a block's length are held or shared, and every pass ranks a pair by the
+    lines the new block would hold at the moment it is paired. A block that keeps comment lines of
+    old blocks of its kind continues one of them: one with the same words first, holding all of
     it, then the one it keeps the most lines of. A block that keeps none continues one the change
     removed whole with the same words (moved code); else, over its cap, one anywhere whose unheld
     lines share the words of more than half of its lines that have words (moved and edited), else
     what is left of one its own file lost, so that the most new blocks over their cap continue one
-    at least as long."""
+    at least as long. A block under its cap that is moved and edited goes last: it is never
+    reported, so it takes only what the blocks over their cap leave."""
 
     def __init__(self, sides: list[Side]) -> None:
         self.held: dict[FileBlock, int] = {}  # new block to the number of old lines it holds
@@ -466,14 +469,17 @@ class Continued:
         ):
             same = new.block.words == old.block.words
             self.pair(new, old, old.block.lines if same else kept.get((new, old), []))
+        for (new, old), lines in kept.items():
+            for at in lines:
+                self.unheld[old].pop(at, None)
         self.pair_copies(whole_old, whole_new)
-        over = [
-            n
-            for n in whole_new
-            if n.block.counted > BLOCK_CAPS[n.block.style] and n not in self.held
-        ]
+        over, under = [], []
+        for n in whole_new:
+            if n not in self.held:
+                (over if n.block.counted > BLOCK_CAPS[n.block.style] else under).append(n)
         self.pair_edited_moves(every_old, over)
         self.pair_in_file(every_old, over)
+        self.pair_edited_moves(every_old, under)
         self.was: dict[FileBlock, int] = {}  # new block to the old length it continues
         for old, news in self.continuing.items():
             spare = len(self.unheld[old])
@@ -516,7 +522,7 @@ class Continued:
 
     def pair_in_file(self, old: list[FileBlock], over: list[FileBlock]) -> None:
         """Pairs each new block over its cap that continues none with what is left of a block of
-        its file."""
+        its file, and holds as much of it as its own length."""
         left: dict[tuple[Side, str], tuple[list[tuple[int, FileBlock]], list[FileBlock]]] = {}
         for o in old:
             if room := self.room(o):
@@ -532,41 +538,49 @@ class Continued:
             unfit, fitted = [], 0
             for room, o in olds:
                 if fitted < len(news) and room >= news[fitted].block.counted:
-                    self.pair(news[fitted], o, ())
+                    self.pair(news[fitted], o, list(self.unheld[o])[: news[fitted].block.counted])
                     fitted += 1
                 else:
-                    unfit.append(o)
-            for n, o in zip(reversed(news[fitted:]), reversed(unfit)):
-                self.pair(n, o, ())
+                    unfit.append((room, o))
+            for n, (room, o) in zip(reversed(news[fitted:]), reversed(unfit)):
+                self.pair(n, o, list(self.unheld[o])[:room])
 
     def pair_edited_moves(self, old: list[FileBlock], new: list[FileBlock]) -> None:
         """Pairs each new block with a block of its kind anywhere whose lines no block holds share
         the words of more than half of its lines with words: code moved and edited in its new
-        place. The most lines shared go first, counted when paired, then the longer old block,
-        then the diff's order."""
+        place. The most lines shared go first, then the old block with the most room up to the new
+        block's length, both counted when paired, then the longer old block, then the diff's
+        order."""
         holding: dict[tuple[str, str], list[FileBlock]] = {}
         for o in old:
             for said in set(self.unheld[o].values()) - {""}:
                 holding.setdefault((o.block.style, said), []).append(o)
         position = {o: at for at, o in enumerate(old)}
         worded = [[w for w in n.counted_words().values() if w] for n in new]
+
+        def rank(at: int, o: FileBlock) -> tuple[int, int, list[int]] | None:
+            lines = self.sharing(worded[at], o)
+            if 2 * len(lines) <= len(worded[at]):
+                return None
+            return -len(lines), -min(self.room(o), new[at].block.counted), lines
+
         queue = []
         for at, n in enumerate(new):
             for o in dict.fromkeys(
                 o for w in worded[at] for o in holding.get((n.block.style, w), ())
             ):
-                queue.append((-len(self.sharing(worded[at], o)), -o.block.counted, at, position[o]))
+                if ranked := rank(at, o):
+                    queue.append((*ranked[:2], -o.block.counted, at, position[o]))
         heapq.heapify(queue)
         while queue:
-            rank, longer, at, o_at = heapq.heappop(queue)
-            lines = self.sharing(worded[at], old[o_at])
-            if new[at] in self.held or 2 * len(lines) <= len(worded[at]):
+            shared, room, longer, at, o_at = heapq.heappop(queue)
+            if new[at] in self.held or not (ranked := rank(at, old[o_at])):
                 continue
-            if len(lines) < -rank:
-                # an earlier move holds some of them now
-                heapq.heappush(queue, (-len(lines), longer, at, o_at))
+            if ranked[:2] > (shared, room):
+                # an earlier pair holds some of its lines or needs them now
+                heapq.heappush(queue, (*ranked[:2], longer, at, o_at))
             else:
-                self.pair(new[at], old[o_at], lines)
+                self.pair(new[at], old[o_at], ranked[2])
 
     def sharing(self, said: list[str], old: FileBlock) -> list[int]:
         """The lines of ``old`` no block holds whose words are in ``said``, each at most as many

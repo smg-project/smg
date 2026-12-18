@@ -674,6 +674,48 @@ CONTINUED = {
         },
         [],
     ),
+    "split by moves to two files, the half over its cap made longer": (
+        {"src/a.rs": joined("fn keep() {}\n", letters("abcdefghij"), FN)},
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": joined(letters("abcde"), FN),
+            "src/c.rs": joined(letters("fghijk"), FN),
+        },
+        [("src/c.rs", 1, 6, 5)],
+    ),
+    "moved and edited, its blank lines kept": (
+        {"src/a.rs": joined("fn keep() {}\n", "// a\n// b\n//\n// c\n// d\n//\n// e\n// f\n", FN)},
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": joined("// a\n// b\n//\n// c\n// d\n//\n// x\n// y\n", FN),
+        },
+        [],
+    ),
+    "two blocks joined, a new block added below": (
+        {
+            "src/a.rs": joined(
+                letters("abcdef"), "fn x() {}\n", letters("ghijkl"), FN, "fn z() {}\n"
+            )
+        },
+        {
+            "src/a.rs": joined(
+                letters("abcdef"), letters("ghijkl"), FN, letters("mnopqr"), "fn z() {}\n"
+            )
+        },
+        [("src/a.rs", 1, 12, 6), ("src/a.rs", 14, 6, 0)],
+    ),
+    "moved and edited, its words as many in a block shortened in place": (
+        {
+            "src/a.rs": joined(letters("abcdefghij"), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("ghijkl"), "fn b() {}\n"),
+        },
+        {
+            "src/a.rs": joined(letters("abcdef"), FN),
+            "src/b.rs": "fn keep() {}\n",
+            "src/c.rs": joined(letters("ghijxy"), "fn b() {}\n"),
+        },
+        [],
+    ),
     "a block comment moved past a removed block as long, a body line added": (
         {"src/a.rs": joined(STARRED, "fn a() {}\n", SIX, "fn b() {}\n", functions(10))},
         {
