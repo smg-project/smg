@@ -195,6 +195,28 @@ async fn transient_internal_and_unavailable_refusals_keep_retrying_events_withou
     }
 }
 
+async fn drive_to_unavailable<F>(worker: &Arc<dyn Worker>, loop_fut: &mut std::pin::Pin<&mut F>)
+where
+    F: std::future::Future<Output = bool>,
+{
+    // Avoid timers while waiting on the process-wide `SINK_REMOVAL_PERMITS` so
+    // the paused clock stays at zero until `set_unavailable` enters backoff.
+    tokio::select! {
+        biased;
+        reopen = &mut *loop_fut => panic!("loop ended before backoff started: {reopen}"),
+        () = async {
+            while !worker
+                .runtime_state()
+                .and_then(|state| state.kv_event_totals())
+                .is_some_and(|totals| totals.unavailable)
+            {
+                std::thread::yield_now();
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+}
+
 /// Without a load sink, relay-failure reopen honors the backoff instead of waking on traffic contacts.
 #[tokio::test(start_paused = true)]
 async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() {
@@ -220,6 +242,8 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
         );
         tokio::pin!(loop_fut);
 
+        drive_to_unavailable(&worker, &mut loop_fut).await;
+
         // Advance past RECONNECT_FLOOR (100 ms) while pulsing contact wakes, staying below 400 ms.
         let early = tokio::select! {
             reopen = &mut loop_fut => Some(reopen),
@@ -242,6 +266,72 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
     };
     assert!(reopen, "no-load-sink relay failure asks to reopen events");
     assert_eq!(backoff.delay_ms(), 800, "backoff grows after full wait");
+}
+
+/// A contact noted during the no-load-sink relay backoff must be drained before
+/// reopening so it cannot cancel the next subscribe call at `SUBSCRIBE_RETRY_GRACE`.
+#[tokio::test(start_paused = true)]
+async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
+    let (worker, engine) = connected(Script::Sequence(vec![
+        Script::Refuse(Status::failed_precondition("SubscribeKvEvents: relay down")),
+        Script::Hang,
+    ]));
+    let sink = Arc::new(Said::default());
+    let (_leave, mut leaving) = oneshot::channel();
+    let mut backoff = Backoff::new();
+    backoff.grow();
+    backoff.grow();
+
+    let reopen = {
+        let loop_fut = Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            Some((Arc::clone(&sink), 7)),
+            "m".to_string(),
+            &mut leaving,
+            None,
+            &mut backoff,
+        );
+        tokio::pin!(loop_fut);
+
+        drive_to_unavailable(&worker, &mut loop_fut).await;
+
+        tokio::select! {
+            reopen = &mut loop_fut => reopen,
+            () = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                liveness::on_contact(&worker);
+                std::future::pending::<()>().await;
+            } => unreachable!(),
+        }
+    };
+    assert!(reopen, "no-load-sink relay failure asks to reopen events");
+
+    let wake = worker.runtime_state().map(|state| state.contact_wake());
+    assert!(wake.is_some(), "worker carries a contact wake notifier");
+    let sub = WorkerSubscription {
+        worker: &worker,
+        worker_url: worker.url(),
+        role: Role::Index {
+            sink: Arc::as_ref(&sink),
+            id: 8,
+        },
+        model_id: "m",
+        load_sink: None,
+        wake: wake.as_ref(),
+    };
+    let started = tokio::time::Instant::now();
+    let round = Rounds::subscription_round(&sub, &mut backoff, &mut leaving).await;
+    assert!(
+        matches!(round, Round::Backoff),
+        "stale backoff contact must not cut the reopened subscribe short as Round::Again"
+    );
+    assert!(
+        started.elapsed() >= SUBSCRIBE_DEADLINE,
+        "reopened subscribe must wait the full SUBSCRIBE_DEADLINE, elapsed {:?}",
+        started.elapsed()
+    );
+    assert_eq!(engine.calls().len(), 2);
 }
 
 /// A subsequent `FAILED_PRECONDITION` refusal after reopen logs its reason at debug level.
@@ -280,9 +370,28 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
         .await
     );
 
-    assert!(logs_contain("relay endpoint A unreachable"));
-    assert!(
-        logs_contain("relay endpoint B unreachable"),
-        "changed relay-failure reason after reopen must still reach logs"
-    );
+    logs_assert(|lines: &[&str]| {
+        let first: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("relay endpoint A unreachable"))
+            .collect();
+        match first.as_slice() {
+            [line] if line.contains("WARN") => Ok(()),
+            first => Err(format!(
+                "the first refusal must be one WARN line, got {first:?}"
+            )),
+        }
+    });
+    logs_assert(|lines: &[&str]| {
+        let second: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("relay endpoint B unreachable"))
+            .collect();
+        match second.as_slice() {
+            [line] if line.contains("DEBUG") => Ok(()),
+            second => Err(format!(
+                "the changed reason after reopen must be one DEBUG line, got {second:?}"
+            )),
+        }
+    });
 }

@@ -463,6 +463,7 @@ impl Rounds {
             );
         }
         if !retry_loads && !sleep_or_shutdown(backoff.delay(), None, shutdown_rx).await {
+            drain_contact(wake.as_ref());
             backoff.grow();
             return true;
         }
