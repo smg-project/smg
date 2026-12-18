@@ -312,6 +312,22 @@ pub(crate) fn try_take_f32_cap(cap: usize) -> Result<Vec<f32>, TryReserveError> 
     Ok(v)
 }
 
+/// Takes a `Vec<f32>` of at least `cap` capacity from [`F32_SHELF`] without
+/// touching `F32_LOCAL`, or reserves fresh storage. Returned elements up to
+/// `len` may hold stale values: whole-write callers truncate/resize and append
+/// callers clear.
+pub(crate) fn try_take_f32_from_shelf(cap: usize) -> Result<Vec<f32>, TryReserveError> {
+    let mut v = F32_SHELF.take(cap).unwrap_or_default();
+    if v.capacity() < cap {
+        v.try_reserve_exact(cap - v.len())?;
+    }
+    Ok(v)
+}
+
+/// Serializes tests that assert exact `F32_SHELF` pointer reuse or lock state.
+#[cfg(test)]
+pub(crate) static SHELF_TEST_GUARD: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,5 +555,71 @@ mod tests {
         assert_eq!(shelf.trim_if_quiet(), 2 * MIB, "the one set aside is freed");
         assert_eq!(shelf.held(), 0, "the shelf at rest is empty");
         assert_eq!(shelf.trim_if_quiet(), 0);
+    }
+    /// Pins cross-thread shelf reuse without zero-fill or `F32_LOCAL` init.
+    #[test]
+    fn shelf_take_reuses_dirty_buffer_without_touching_thread_pool() {
+        let _guard = SHELF_TEST_GUARD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let len = (SHELF_FLOOR / size_of::<f32>()) + 32_771;
+        let dirty_ptr = std::thread::spawn(move || {
+            let dirty = vec![f32::NAN; len];
+            let ptr = dirty.as_ptr() as usize;
+            give_f32(dirty);
+            ptr
+        })
+        .join()
+        .unwrap();
+
+        let reused = std::thread::spawn(move || {
+            let v = try_take_f32_from_shelf(len).unwrap();
+            assert!(
+                F32_LOCAL.with(|p| p.borrow().is_none()),
+                "shelf take must not initialize F32_LOCAL"
+            );
+            assert_eq!(v.as_ptr() as usize, dirty_ptr, "must reuse shelf buffer");
+            assert_eq!(v.len(), len);
+            assert!(v[0].is_nan(), "shelf take must not zero-fill dirty storage");
+            v
+        })
+        .join()
+        .unwrap();
+
+        // Returning on another thread feeds the shelf again; a shorter take reuses it.
+        std::thread::spawn(move || give_f32(reused)).join().unwrap();
+        let short_len = len - 16_000;
+        std::thread::spawn(move || {
+            let v = try_take_f32_from_shelf(short_len).unwrap();
+            assert!(F32_LOCAL.with(|p| p.borrow().is_none()));
+            assert_eq!(v.as_ptr() as usize, dirty_ptr);
+            assert!(v.len() >= short_len && v[0].is_nan());
+        })
+        .join()
+        .unwrap();
+        trim_shelf_if_quiet();
+        trim_shelf_if_quiet();
+    }
+
+    /// Pins that a shelf take below [`SHELF_FLOOR`] never acquires the shelf lock.
+    #[test]
+    fn shelf_take_below_floor_never_locks_shelf() {
+        use std::{sync::mpsc, time::Duration};
+
+        let _guard = SHELF_TEST_GUARD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let held = F32_SHELF.kept();
+        let (tx, rx) = mpsc::channel();
+        let jh = std::thread::spawn(move || {
+            let v = try_take_f32_from_shelf(16).unwrap();
+            assert!(v.capacity() >= 16);
+            assert!(F32_LOCAL.with(|p| p.borrow().is_none()));
+            let _ = tx.send(());
+        });
+        let finished = rx.recv_timeout(Duration::from_millis(200)).is_ok();
+        drop(held);
+        jh.join().unwrap();
+        assert!(finished, "take below SHELF_FLOOR must not lock F32_SHELF");
     }
 }
