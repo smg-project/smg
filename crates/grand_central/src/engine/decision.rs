@@ -277,11 +277,11 @@ impl Targets {
     }
 
     /// Pair the fresh decode list with `prefill` in order. The sides decide independently, so
-    /// a sessions rule may place just one: each pair takes the list's placement and the
-    /// binding's `canary` choice, and only the first takes `decode` ([`Pair::decode_verdict`]).
-    /// The list takes the prefill's `placed` and drops decode overlap so `InProcess` can
-    /// record prefill overlap. As with [`Self::clear`], accessors must ignore untouched
-    /// entries beyond the count.
+    /// a sessions rule may place just one. Each pair takes the list's placement and the
+    /// binding's `canary` choice for that decision; only the first takes `decode`
+    /// ([`Pair::decode_verdict`]). The list takes the prefill's `placed` and drops decode
+    /// overlap so `InProcess` can record prefill overlap. As with [`Self::clear`], accessors
+    /// must ignore untouched entries beyond the count.
     pub(crate) fn pair_under(
         &mut self,
         prefill: &Target,
@@ -791,7 +791,7 @@ impl DecodePlacing {
     }
 
     /// The controller restores the first decision's canary choice from its
-    /// lease file for a held decode.
+    /// lease file for a held decode. A false argument leaves the byte unchanged.
     #[cfg(feature = "controller")]
     #[must_use]
     pub(crate) const fn decided_under(self, canary: bool) -> Self {
@@ -866,7 +866,7 @@ impl Pick {
     }
 
     /// Whether the decode placement shared by all pairs, read from the first, is untold;
-    /// [`Self::untold`] without a pair.
+    /// [`Self::untold`] if the first target has no pair.
     #[cfg(any(test, feature = "in-process"))]
     #[inline]
     pub(crate) fn decode_untold(&self) -> bool {
