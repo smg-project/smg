@@ -192,6 +192,15 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
             .unwrap();
         assert_eq!(allow.issue, "#12016", "{cell}");
     }
+    for flat_cell in ["pick-best-sample", "compose-least-load-sample"] {
+        assert!(
+            !growth.full_pass.iter().any(|cell| cell == flat_cell)
+                && growth
+                    .allow_for(flat_cell, "valgrind_instructions_per_decision")
+                    .is_none(),
+            "{flat_cell} must stay covered by the flat growth gate"
+        );
+    }
 }
 
 #[test]
