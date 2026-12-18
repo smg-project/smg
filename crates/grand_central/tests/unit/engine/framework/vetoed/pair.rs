@@ -568,7 +568,10 @@ fn a_decode_asked_again_is_a_first_partner_while_one_is_open() {
     let prefills = [classed(free(0, 0), 2), classed(free(1, 0), 1)];
     let asked = |held: usize, decodes: &[Candidate]| {
         let (pool, cx) = (PoolFacts::default(), Constraints::default());
-        let (pools, id) = (first_pools(&prefills, decodes), prefills[held].id);
+        let (pools, id) = (
+            first_pools(&prefills, decodes),
+            (prefills[held].id, prefills[held].position),
+        );
         engine.decide_decode(&facts(1), &pool, pools, id, None, &cx, &mut Scratch::new())
     };
     let open = [classed(free(0, 0), 2), classed(free(1, 0), 1)];
@@ -603,7 +606,10 @@ fn a_decode_asked_again_is_a_first_partner_while_one_is_open() {
     let turned = [classed(free(0, 0), 1), classed(free(1, 0), 2)];
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
     for (decodes, first) in [(&open, 1), (&turned, 0)] {
-        let (pools, held) = (first_pools(&prefills, decodes), prefills[1].id);
+        let (pools, held) = (
+            first_pools(&prefills, decodes),
+            (prefills[1].id, prefills[1].position),
+        );
         let scratch = &mut Scratch::new();
         let again = engine.decide_decode(&req, &pool, pools, held, None, &cx, scratch);
         assert_eq!(pair_of(&again), (1, first));
@@ -650,7 +656,10 @@ fn first_partners_outside_the_table_stop_a_debug_build_at_a_decode_asked_again()
     let engine = pair_engine(false);
     let (prefills, decodes) = ([classed(free(0, 0), 1)], [classed(free(0, 0), 1)]);
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
-    let (pools, held) = (stray_pools(&prefills, &decodes), prefills[0].id);
+    let (pools, held) = (
+        stray_pools(&prefills, &decodes),
+        (prefills[0].id, prefills[0].position),
+    );
     let scratch = &mut Scratch::new();
     let again = engine.decide_decode(&facts(1), &pool, pools, held, None, &cx, scratch);
     panic!("first partners outside the table answered {again:?}");
@@ -809,7 +818,7 @@ fn given(
         ..Constraints::default()
     };
     let first = engine.decide_pair(&req, &pool, pools, &cx, &reached, &mut Scratch::new());
-    let (held, fresh) = (prefills[0].id, &mut Scratch::new());
+    let (held, fresh) = ((prefills[0].id, prefills[0].position), &mut Scratch::new());
     let again = engine.decide_decode(&req, &pool, pools, held, None, &reached, fresh);
     let named = |decision: &Decision| {
         assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
@@ -1007,7 +1016,7 @@ fn a_decode_asked_for_a_held_prefill_is_put_to_the_rule() {
             &facts(1),
             &PoolFacts::default(),
             pools,
-            prefills[0].id,
+            (prefills[0].id, prefills[0].position),
             None,
             &Constraints::default(),
             &mut Scratch::new(),
@@ -1070,7 +1079,7 @@ fn a_held_prefills_partners_over_their_limits_are_saturated() {
                 &facts(1),
                 &PoolFacts::default(),
                 pools,
-                prefills[0].id,
+                (prefills[0].id, prefills[0].position),
                 None,
                 &cx,
                 &mut Scratch::new(),
@@ -1285,7 +1294,7 @@ fn an_overloaded_decode_asked_again_keeps_its_first_decode() {
             ..PairPools::default()
         };
         let first = Some((decodes[named].id, decodes[named].dp_rank));
-        let held = prefills[0].id;
+        let held = (prefills[0].id, prefills[0].position);
         let again = engine.decide_decode(
             &facts(1),
             &pool,

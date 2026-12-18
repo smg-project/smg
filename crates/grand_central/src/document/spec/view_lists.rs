@@ -8,22 +8,21 @@ use rustc_hash::FxHashMap;
 
 use super::{selector, ViewSpec};
 
-/// The lists a generation declares, as the writer of a worker's candidate
-/// row ([`Candidate`](crate::engine::view::Candidate)) reads them: the row names its
-/// engine family and its zone by a position from 1, and holds one bit for
-/// each label selector the worker meets. Built once, at validation.
+/// The lists a generation declares, as the writer of a worker's candidate row
+/// ([`Candidate`](crate::engine::view::Candidate)) reads them: the row names its engine family
+/// and zone by a position from 1, and holds one bit for each label selector the worker meets.
+/// Built once, at validation.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ViewLists {
-    /// The label selectors in their keys' order, each with its bit: a
-    /// worker's labels are in their keys' order too, so one pass over the
-    /// two finds every selector the worker meets.
+    /// The label selectors in key order, each with its bit: a worker's labels are in key order
+    /// too, so one pass over both finds every selector the worker meets.
     labels: Vec<LabelSelector>,
     zones: FxHashMap<Box<str>, u16>,
     engines: FxHashMap<Box<str>, u16>,
 }
 
-/// One label selector: its key, the value it asks for when it names one,
-/// and its bit, which is its place in the document's list.
+/// One label selector: its key, the value it asks for when it names one, and its bit, its place
+/// in the spec's list.
 #[derive(Debug, PartialEq, Eq)]
 struct LabelSelector {
     key: Box<str>,
@@ -69,15 +68,15 @@ impl ViewLists {
         }
     }
 
-    /// Whether the generation declares no list: every row reads 0 in the
-    /// three fields, and a store looks nothing up.
+    /// Whether the generation declares no list: every row reads 0 in the three fields, and a
+    /// store looks nothing up.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.labels.is_empty() && self.zones.is_empty() && self.engines.is_empty()
     }
 
-    /// Whether these lists can leave a worker outside them: they name an
-    /// engine family or a zone. Label selectors alone leave none outside.
+    /// Whether these lists can leave a worker outside them: they name an engine family or a
+    /// zone. Label selectors alone leave none outside.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(
@@ -90,9 +89,9 @@ impl ViewLists {
         !self.zones.is_empty() || self.names_a_family()
     }
 
-    /// Whether these lists name an engine family. A list of families that
-    /// holds no entry leaves no worker outside it, whatever the worker
-    /// names: a caller that reads a worker's family at a cost asks first.
+    /// Whether these lists name an engine family. A list of families with no entry leaves no
+    /// worker outside it, whatever the worker names: a caller that reads a worker's family at a
+    /// cost asks first.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(
@@ -105,8 +104,8 @@ impl ViewLists {
         !self.engines.is_empty()
     }
 
-    /// A worker's three fields under these lists, from the engine family,
-    /// the zone and the labels of its registration.
+    /// A worker's three fields under these lists, from the engine family, zone and labels of its
+    /// registration.
     #[must_use]
     pub fn positions(
         &self,
@@ -121,9 +120,8 @@ impl ViewLists {
         }
     }
 
-    /// Whether a worker's engine family and its zone stand outside these
-    /// lists, the family first: the worker names one, and its list holds
-    /// entries and not that one. No label is read.
+    /// Whether a worker's engine family and its zone are outside these lists, the family first:
+    /// the worker names one, and its list holds entries and not that one. No label is read.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(
@@ -136,17 +134,16 @@ impl ViewLists {
         (self.engine(engine).1, self.zone(zone).1)
     }
 
-    /// The position of an engine family, and whether it stands outside the
-    /// list: the worker names one, and the list holds entries and not that
-    /// one.
+    /// The position of an engine family, and whether it is outside the list: the worker names
+    /// one, and the list holds entries and not that one.
     fn engine(&self, engine: &str) -> (Option<u16>, bool) {
         let at = self.engines.get(engine).copied();
         let outside = at.is_none() && !engine.is_empty() && !self.engines.is_empty();
         (at, outside)
     }
 
-    /// The position of a zone and whether it stands outside the list, as
-    /// [`Self::engine`] reads a family. An empty zone is no zone.
+    /// The position of a zone and whether it is outside the list, as [`Self::engine`] reads a
+    /// family. An empty zone is no zone.
     fn zone(&self, zone: Option<&str>) -> (Option<u16>, bool) {
         let zone = zone.filter(|zone| !zone.is_empty());
         let at = zone.and_then(|zone| self.zones.get(zone).copied());
@@ -154,8 +151,7 @@ impl ViewLists {
         (at, outside)
     }
 
-    /// The bits of the selectors a worker's labels meet, in one pass over
-    /// the two, each in its keys' order.
+    /// The bits of the selectors a worker's labels meet, in one pass over both in key order.
     fn met(&self, labels: &BTreeMap<String, String>) -> u64 {
         let mut bits = 0;
         let mut wanted = self.labels.iter().peekable();
