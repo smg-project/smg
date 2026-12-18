@@ -217,8 +217,9 @@ fn the_join_hands_on_the_mean_of_the_drawn_rows_counts() {
         &pool,
         &mut |_: &Candidate| true,
         &mut kept,
+        LoadReportCutoff::ANY_AGE,
     );
-    assert_eq!(mean, 4.0);
+    assert_eq!(mean, (4.0, false));
 }
 
 /// A named row past the pool names no candidate: the join passes over
@@ -245,6 +246,7 @@ fn the_join_passes_over_a_row_named_past_the_pool() {
         &pool,
         &mut keep,
         &mut kept,
+        LoadReportCutoff::ANY_AGE,
     );
     assert_eq!(kept, [0, 1, 3], "the pool's rows a filter keeps join");
     assert_eq!(
