@@ -232,6 +232,11 @@ fn lookup_baseline(
         .find(|r| r.fixture == name && r.skip == skip)
 }
 
+fn block_range(block: usize, total_rows: usize) -> Option<std::ops::Range<usize>> {
+    let start = block.checked_mul(CHECKPOINT_BLOCK)?;
+    (start < total_rows).then(|| start..start.saturating_add(CHECKPOINT_BLOCK).min(total_rows))
+}
+
 fn baseline_mismatch_report(
     kind: BaselineKind,
     f: &VocabFixture,
@@ -245,23 +250,34 @@ fn baseline_mismatch_report(
         return None;
     }
     let regen_cmd = "cargo test -p llm-tokenizer --test odd_piece_streams -- --ignored --nocapture diagnose_main_baseline_digests";
+    if got_rows != rec.rows || got_blocks.len() != rec.blocks.len() {
+        return Some(format!(
+            "[{} {} skip={skip}] baseline row/block count moved (rows {got_rows} vs {}, blocks {} vs {}); regenerate with `{regen_cmd}`",
+            kind.label(),
+            f.name,
+            rec.rows,
+            got_blocks.len(),
+            rec.blocks.len(),
+        ));
+    }
     if let Some(bad_block) = got_blocks
         .iter()
         .zip(rec.blocks.iter())
         .position(|(a, b)| a != b)
     {
-        let start = bad_block * CHECKPOINT_BLOCK;
-        let end = ((bad_block + 1) * CHECKPOINT_BLOCK).min(rows.len());
+        let range = block_range(bad_block, rows.len()).expect("differing block within rows");
+        let (start, end) = (range.start, range.end);
         let twin_hint = f
             .window_twin
             .as_ref()
-            .filter(|_| start < end)
             .and_then(|twin| {
-                rows[start..end].iter().enumerate().find_map(|(off, (seed, ids))| {
+                rows[range].iter().enumerate().find_map(|(off, (seed, ids))| {
                     let mut a = BlockDigestTracker::new();
                     let mut b = BlockDigestTracker::new();
-                    let (_, sa, ma, wa) = observe_stream(&f.tok, seed, ids, skip, false, Some(&mut a));
-                    let (_, sb, mb, wb) = observe_stream(twin, seed, ids, skip, false, Some(&mut b));
+                    let (_, sa, _, ma, wa) =
+                        observe_stream(&f.tok, seed, ids, skip, false, Some(&mut a), None);
+                    let (_, sb, _, mb, wb) =
+                        observe_stream(twin, seed, ids, skip, false, Some(&mut b), None);
                     (a.finish().1 != b.finish().1).then(|| {
                         format!(
                             " first twin diff at row {} seed={seed:?} ids={ids:?} head=({sa:?},mm={ma},w={wa:?}) twin=({sb:?},mm={mb},w={wb:?});",
@@ -277,16 +293,6 @@ fn baseline_mismatch_report(
             f.name,
             kind.label(),
             f.name,
-        ));
-    }
-    if got_rows != rec.rows || got_blocks.len() != rec.blocks.len() {
-        return Some(format!(
-            "[{} {} skip={skip}] baseline row/block count moved (rows {got_rows} vs {}, blocks {} vs {}); regenerate with `{regen_cmd}`",
-            kind.label(),
-            f.name,
-            rec.rows,
-            got_blocks.len(),
-            rec.blocks.len(),
         ));
     }
     Some(format!(
@@ -698,10 +704,19 @@ fn quirk_space_lists(sp_bos: u32) -> Vec<Vec<u32>> {
     lists
 }
 
-/// Runs one `(seed, ids)` stream, asserting `append_token_into`'s returned
-/// bool matches buffer growth on every step (and `append_token` parity when
-/// `check_own_vs_into`), computing whole `decode`, and folding every observable
-/// output into `tracker`.
+fn make_sequence(tok: &Arc<dyn TokenizerTrait>, seed: &[u32], skip: bool) -> Sequence {
+    if seed.is_empty() {
+        Sequence::new_with_options(Arc::clone(tok), skip)
+    } else {
+        Sequence::with_tokens_and_options(Arc::clone(tok), seed.to_vec(), skip)
+    }
+}
+
+type StepLog = (Vec<(String, bool, u32)>, usize);
+
+/// Runs one `(seed, ids)` stream into one cumulative buffer, checking prefix
+/// preservation and `append_token_into`'s bool on every step, and optionally
+/// recording into `tracker` and/or `step_log` (`(steps, max_prefix_len)`).
 fn observe_stream(
     tok: &Arc<dyn TokenizerTrait>,
     seed: &[u32],
@@ -709,19 +724,10 @@ fn observe_stream(
     skip: bool,
     check_own_vs_into: bool,
     mut tracker: Option<&mut BlockDigestTracker>,
-) -> (Sequence, String, u32, String) {
-    let mut seq_into = if seed.is_empty() {
-        Sequence::new_with_options(Arc::clone(tok), skip)
-    } else {
-        Sequence::with_tokens_and_options(Arc::clone(tok), seed.to_vec(), skip)
-    };
-    let mut seq_own = check_own_vs_into.then(|| {
-        if seed.is_empty() {
-            Sequence::new_with_options(Arc::clone(tok), skip)
-        } else {
-            Sequence::with_tokens_and_options(Arc::clone(tok), seed.to_vec(), skip)
-        }
-    });
+    mut step_log: Option<&mut StepLog>,
+) -> (Sequence, String, String, u32, String) {
+    let mut seq_into = make_sequence(tok, seed, skip);
+    let mut seq_own = check_own_vs_into.then(|| make_sequence(tok, seed, skip));
     if let Some(t) = tracker.as_deref_mut() {
         t.begin_row(seed, ids);
     }
@@ -753,6 +759,10 @@ fn observe_stream(
         if let Some(t) = tracker.as_deref_mut() {
             t.record_step(added, appended, mm);
         }
+        if let Some((steps, max_pfx)) = step_log.as_deref_mut() {
+            *max_pfx = (*max_pfx).max(before_len);
+            steps.push((added.to_owned(), appended, mm));
+        }
     }
     let fin = seq_into.finish().expect("finish");
     let final_mm = seq_into.prefix_mismatches();
@@ -772,7 +782,25 @@ fn observe_stream(
     if let Some(t) = tracker {
         t.end_row(&fin, final_mm, &whole);
     }
-    (seq_into, out, final_mm, whole)
+    (seq_into, out, fin, final_mm, whole)
+}
+
+fn format_dump_row(
+    idx: usize,
+    tok: &Arc<dyn TokenizerTrait>,
+    seed: &[u32],
+    ids: &[u32],
+    skip: bool,
+) -> (String, usize) {
+    let mut log = (Vec::with_capacity(ids.len()), 0usize);
+    let (_, _, fin, mm, whole) = observe_stream(tok, seed, ids, skip, false, None, Some(&mut log));
+    let (steps, max_prefix) = log;
+    (
+        format!(
+            "ROW {idx} seed={seed:?} ids={ids:?} steps={steps:?} fin={fin:?} mm={mm} whole={whole:?}"
+        ),
+        max_prefix,
+    )
 }
 
 /// GPT-2 `bytes_to_unicode` mapping so a `ByteLevel` vocabulary can hold any
@@ -822,7 +850,7 @@ fn trailing_incomplete_utf8_start(bytes: &[u8]) -> usize {
 /// Stream `ids` through both `Sequence::append_token` and
 /// `Sequence::append_token_into`, returning `(stream_text, prefix_mismatches)`.
 fn run_unseeded(tok: &Arc<dyn TokenizerTrait>, ids: &[u32], skip: bool) -> (String, u32) {
-    let (_, out, mm, _) = observe_stream(tok, &[], ids, skip, true, None);
+    let (_, out, _, mm, _) = observe_stream(tok, &[], ids, skip, true, None, None);
     (out, mm)
 }
 
@@ -942,16 +970,18 @@ impl VocabFixture {
     }
 
     /// Compares full step-by-step trace against `window_twin` whenever present.
-    fn assert_window_twin(&self, ids: &[u32], skip: bool) {
+    fn assert_window_twin(&self, seed: &[u32], ids: &[u32], skip: bool) {
         if let Some(ref twin) = self.window_twin {
             let mut a = BlockDigestTracker::new();
             let mut b = BlockDigestTracker::new();
-            let (_, sa, ma, wa) = observe_stream(&self.tok, &[], ids, skip, false, Some(&mut a));
-            let (_, sb, mb, wb) = observe_stream(twin, &[], ids, skip, false, Some(&mut b));
+            let (_, sa, _, ma, wa) =
+                observe_stream(&self.tok, seed, ids, skip, false, Some(&mut a), None);
+            let (_, sb, _, mb, wb) =
+                observe_stream(twin, seed, ids, skip, false, Some(&mut b), None);
             assert_eq!(
                 (a.finish().1, sa, ma, wa),
                 (b.finish().1, sb, mb, wb),
-                "[{} skip={skip}] trace drift vs window twin: ids={ids:?}",
+                "[{} skip={skip}] trace drift vs window twin: seed={seed:?} ids={ids:?}",
                 self.name
             );
         }
@@ -962,10 +992,11 @@ impl VocabFixture {
     /// (per-step text/bool/mismatches, finish, final mismatches, and whole
     /// decode) into `tracker`.
     fn assert_unseeded(&self, ids: &[u32], skip: bool, tracker: Option<&mut BlockDigestTracker>) {
-        self.assert_window_twin(ids, skip);
+        self.assert_window_twin(&[], ids, skip);
 
         let has_tracker = tracker.is_some();
-        let (_, stream, mm, whole) = observe_stream(&self.tok, &[], ids, skip, true, tracker);
+        let (_, stream, _, mm, whole) =
+            observe_stream(&self.tok, &[], ids, skip, true, tracker, None);
         if stream == whole {
             return;
         }
@@ -1901,20 +1932,9 @@ fn exercise_call_sequences(f: &VocabFixture) -> (usize, usize) {
         let rows = baseline_rows(f, BaselineKind::Seeded, skip);
         let mut tracker = BlockDigestTracker::new();
         for (seed, tail) in &rows {
-            let (mut seq, _, _, _) =
-                observe_stream(&f.tok, seed, tail, skip, true, Some(&mut tracker));
-            if let Some(ref twin) = f.window_twin {
-                let mut a = BlockDigestTracker::new();
-                let mut b = BlockDigestTracker::new();
-                let (_, sa, ma, _) = observe_stream(&f.tok, seed, tail, skip, false, Some(&mut a));
-                let (_, sb, mb, _) = observe_stream(twin, seed, tail, skip, false, Some(&mut b));
-                assert_eq!(
-                    (a.finish().1, sa, ma),
-                    (b.finish().1, sb, mb),
-                    "[{} skip={skip}] seeded drift vs window twin: seed={seed:?} tail={tail:?}",
-                    f.name
-                );
-            }
+            let (mut seq, _, _, _, _) =
+                observe_stream(&f.tok, seed, tail, skip, true, Some(&mut tracker), None);
+            f.assert_window_twin(seed, tail, skip);
             seq_checks += 1;
             folded_runs += 1;
 
@@ -2199,7 +2219,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
                 let (out, mm) = run_unseeded(&f.tok, ids, skip);
                 assert_eq!(out, expect_out, "[{name} skip={skip}] ids={ids:?}");
                 assert_eq!(mm, expect_mm, "[{name} skip={skip}] ids={ids:?}");
-                f.assert_window_twin(ids, skip);
+                f.assert_window_twin(&[], ids, skip);
             }
 
             if strip {
@@ -2209,38 +2229,34 @@ fn byte_fallback_odd_piece_adversarial_cases() {
                 } else {
                     "<s>\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
                 };
-                let (out_bos, mm_bos) = run_unseeded(&f.tok, &bos_run, skip);
-                assert_eq!(out_bos, expect_bos, "[{name} skip={skip}] [11, bos, 36*4]");
-                assert_eq!(mm_bos, 0, "[{name} skip={skip}] [11, bos, 36*4]");
-                f.assert_window_twin(&bos_run, skip);
-
-                // Leading `<0x20>` stays in the window so `[11, 7, 15]` keeps both spaces.
-                let (s_tri, mm_tri) = run_unseeded(&f.tok, &[11, 7, 15], skip);
-                assert_eq!(s_tri, "  ", "[{name} skip={skip}] [11, 7, 15]");
-                assert_eq!(mm_tri, 0, "[{name} skip={skip}] [11, 7, 15]");
-                f.assert_window_twin(&[11, 7, 15], skip);
-                let (s_mid, mm_mid) = run_unseeded(&f.tok, &[1, 11, 7, 15], skip);
-                assert_eq!(s_mid, "x  ", "[{name} skip={skip}] [1, 11, 7, 15]");
-                assert_eq!(mm_mid, 0, "[{name} skip={skip}] [1, 11, 7, 15]");
-                f.assert_window_twin(&[1, 11, 7, 15], skip);
+                for (ids, expect) in [
+                    (&bos_run[..], expect_bos),
+                    (&[11u32, 7, 15][..], "  "),
+                    (&[1u32, 11, 7, 15][..], "x  "),
+                ] {
+                    let (out, mm) = run_unseeded(&f.tok, ids, skip);
+                    assert_eq!(out, expect, "[{name} skip={skip}] ids={ids:?}");
+                    assert_eq!(mm, 0, "[{name} skip={skip}] ids={ids:?}");
+                    f.assert_window_twin(&[], ids, skip);
+                }
             }
 
             // Byte-ended seed `[1, 6, 2, 11, 9, 3, 15, 16]` + tail `[17, 1]` must
             // stream only `"日x"` (`mm = 0`), never replaying settled prompt text.
-            let seed = vec![1u32, 6, 2, 11, 9, 3, 15, 16];
-            let mut s_seed = Sequence::with_tokens_and_options(Arc::clone(&f.tok), seed, skip);
-            let mut seed_out = s_seed.append_token(17).expect("seed step 17");
-            seed_out.push_str(&s_seed.append_token(1).expect("seed step 1"));
-            seed_out.push_str(&s_seed.finish().expect("seed finish"));
+            let (_, seed_out, _, seed_mm, _) = observe_stream(
+                &f.tok,
+                &[1, 6, 2, 11, 9, 3, 15, 16],
+                &[17, 1],
+                skip,
+                true,
+                None,
+                None,
+            );
             assert_eq!(
                 seed_out, "\u{65E5}x",
                 "[{name} skip={skip}] byte-ended seed"
             );
-            assert_eq!(
-                s_seed.prefix_mismatches(),
-                0,
-                "[{name} skip={skip}] byte-ended seed mm"
-            );
+            assert_eq!(seed_mm, 0, "[{name} skip={skip}] byte-ended seed mm");
         }
     }
 
@@ -2380,7 +2396,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
                     let (out, mm) = run_unseeded(&f.tok, ids, skip);
                     assert_eq!(out, expect, "[{name} skip={skip}] ids={ids:?}");
                     assert_eq!(mm, expect_mm, "[{name} skip={skip}] ids={ids:?}");
-                    f.assert_window_twin(ids, skip);
+                    f.assert_window_twin(&[], ids, skip);
                 }
             }
         }
@@ -2677,7 +2693,7 @@ fn byte_fallback_quirk_space_matches_main_baseline() {
             let rows = baseline_rows(f, BaselineKind::Quirk, skip);
             let mut tracker = BlockDigestTracker::new();
             for (seed, ids) in &rows {
-                let _ = observe_stream(&f.tok, seed, ids, skip, false, Some(&mut tracker));
+                let _ = observe_stream(&f.tok, seed, ids, skip, false, Some(&mut tracker), None);
             }
             verify_baseline(BaselineKind::Quirk, f, skip, &rows, tracker);
             total += rows.len();
@@ -2686,34 +2702,74 @@ fn byte_fallback_quirk_space_matches_main_baseline() {
     assert_eq!(total, 99_640);
 }
 
-/// Verifies `baseline_mismatch_report` reports an inconsistent aggregate digest
-/// without slicing past checkpoints or panicking.
+/// Verifies `baseline_mismatch_report` handles row-count, block, and
+/// aggregate-only drift cleanly, and that `format_dump_row` uses one buffer.
 #[test]
-fn baseline_mismatch_report_handles_aggregate_only_drift() {
+fn baseline_harness_classification_and_dump_row_invariants() {
     let f = build_byte_fallback("byte_fallback_replace_direct", false, false, false);
     let rows = baseline_rows(&f, BaselineKind::Seeded, false);
     let rec = lookup_baseline(BaselineKind::Seeded, f.name, false).expect("recorded baseline");
     assert_eq!(rows.len(), rec.rows);
     assert_eq!(rec.blocks.len(), 1);
-    let doctored = RecordedBaseline {
-        fixture: rec.fixture,
-        skip: rec.skip,
-        rows: rec.rows,
+
+    // 1. Aggregate-only drift (only digest.1 changed): names no block.
+    let doctored_agg = RecordedBaseline {
         digest: (rec.digest.0, rec.digest.1 ^ 1),
-        blocks: rec.blocks,
+        ..*rec
     };
-    let msg = baseline_mismatch_report(
+    let agg_msg = baseline_mismatch_report(
         BaselineKind::Seeded,
         &f,
         false,
         &rows,
         (rec.rows, rec.digest, rec.blocks),
-        &doctored,
+        &doctored_agg,
     )
-    .expect("aggregate mismatch must be reported");
-    assert!(msg.contains("aggregate digest moved"), "msg={msg}");
-    assert!(msg.contains("no block moved"), "msg={msg}");
-    assert!(msg.contains("diagnose_main_baseline_digests"), "msg={msg}");
+    .expect("aggregate mismatch reported");
+    assert!(agg_msg.contains("aggregate digest moved"), "msg={agg_msg}");
+    assert!(agg_msg.contains("no block moved"), "msg={agg_msg}");
+    assert!(!agg_msg.contains("at block"), "msg={agg_msg}");
+
+    // 2. Added row (104 -> 105 in 1 block): reports both counts, not drift from main.
+    let mut rows_plus1 = rows.clone();
+    rows_plus1.push((Vec::new(), vec![1]));
+    let bad_blk = [rec.blocks[0] ^ 1];
+    let cnt_msg = baseline_mismatch_report(
+        BaselineKind::Seeded,
+        &f,
+        false,
+        &rows_plus1,
+        (rec.rows + 1, (rec.digest.0 ^ 1, rec.digest.1), &bad_blk),
+        rec,
+    )
+    .expect("row count mismatch reported");
+    assert!(cnt_msg.contains("rows 105 vs 104"), "msg={cnt_msg}");
+    assert!(!cnt_msg.contains("drifted from main"), "msg={cnt_msg}");
+
+    // 3. Block drift: named block stays inside `block_range`.
+    let blk_msg = baseline_mismatch_report(
+        BaselineKind::Seeded,
+        &f,
+        false,
+        &rows,
+        (rec.rows, (rec.digest.0 ^ 1, rec.digest.1), &bad_blk),
+        rec,
+    )
+    .expect("block mismatch reported");
+    assert!(
+        blk_msg.contains("at block 0 (rows 0..104)"),
+        "msg={blk_msg}"
+    );
+    assert_eq!(block_range(0, rows.len()), Some(0..104));
+    assert_eq!(block_range(1, rows.len()), None);
+
+    // 4. `format_dump_row` uses one cumulative buffer (non-empty prefix on step 2).
+    let (line, max_prefix) = format_dump_row(8, &f.tok, &[], &[1, 11], false);
+    assert_eq!(
+        line,
+        "ROW 8 seed=[] ids=[1, 11] steps=[(\"x\", true, 0), (\" \", true, 0)] fin=\"\" mm=0 whole=\"x \""
+    );
+    assert_eq!(max_prefix, 1);
 }
 
 /// Regenerates all three `main` (`66a5ed7bd`) digest tables unchanged on the
@@ -2721,38 +2777,7 @@ fn baseline_mismatch_report_handles_aggregate_only_drift() {
 #[test]
 #[ignore]
 fn diagnose_main_baseline_digests() {
-    let dump_spec = std::env::var("ODD_PIECE_DUMP_BLOCK").ok();
-    let dump_row = |idx: usize,
-                    tok: &Arc<dyn TokenizerTrait>,
-                    seed: &[u32],
-                    ids: &[u32],
-                    skip: bool| {
-        let mut seq = if seed.is_empty() {
-            Sequence::new_with_options(Arc::clone(tok), skip)
-        } else {
-            Sequence::with_tokens_and_options(Arc::clone(tok), seed.to_vec(), skip)
-        };
-        let mut steps = Vec::with_capacity(ids.len());
-        for &id in ids {
-            let mut buf = String::new();
-            let appended = seq.append_token_into(id, &mut buf).expect("step");
-            steps.push((buf, appended, seq.prefix_mismatches()));
-        }
-        let fin = seq.finish().expect("finish");
-        let mm = seq.prefix_mismatches();
-        let whole = if seed.is_empty() {
-            tok.decode(ids, skip).expect("whole")
-        } else {
-            let mut c = seed.to_vec();
-            c.extend_from_slice(ids);
-            tok.decode(&c, skip).expect("whole")
-        };
-        println!(
-            "ROW {idx} seed={seed:?} ids={ids:?} steps={steps:?} fin={fin:?} mm={mm} whole={whole:?}"
-        );
-    };
-
-    if let Some(ref spec) = dump_spec {
+    if let Ok(spec) = std::env::var("ODD_PIECE_DUMP_BLOCK") {
         let parts: Vec<&str> = spec.split(':').collect();
         assert_eq!(parts.len(), 4, "expected <kind>:<fixture>:<skip>:<block>");
         let kind = match parts[0] {
@@ -2774,15 +2799,13 @@ fn diagnose_main_baseline_digests() {
             .find(|f| f.name == parts[1])
             .expect("fixture not found");
         let rows = baseline_rows(f, kind, skip);
-        let start = block * CHECKPOINT_BLOCK;
-        assert!(
-            start < rows.len(),
-            "block {block} out of range for {} rows",
-            rows.len()
-        );
-        let end = ((block + 1) * CHECKPOINT_BLOCK).min(rows.len());
-        for (idx, (seed, ids)) in rows[start..end].iter().enumerate() {
-            dump_row(start + idx, &f.tok, seed, ids, skip);
+        let range = block_range(block, rows.len()).expect("block out of range");
+        let start = range.start;
+        for (idx, (seed, ids)) in rows[range].iter().enumerate() {
+            println!(
+                "{}",
+                format_dump_row(start + idx, &f.tok, seed, ids, skip).0
+            );
         }
         return;
     }
@@ -2821,7 +2844,7 @@ fn diagnose_main_baseline_digests() {
                 let rows = baseline_rows(f, kind, skip);
                 let mut tracker = BlockDigestTracker::new();
                 for (seed, ids) in &rows {
-                    let _ = observe_stream(&f.tok, seed, ids, skip, false, Some(&mut tracker));
+                    let _ = observe_stream(&f.tok, seed, ids, skip, false, Some(&mut tracker), None);
                 }
                 let (n, (h0, h1), blocks) = tracker.finish();
                 println!(
@@ -2838,19 +2861,15 @@ fn diagnose_main_baseline_digests() {
                 }
                 println!("        ] }},");
                 if let Some(rec) = lookup_baseline(kind, f.name, skip) {
-                    if rec.rows != n || rec.digest != (h0, h1) || rec.blocks != blocks.as_slice() {
-                        let bad = blocks
-                            .iter()
-                            .zip(rec.blocks.iter())
-                            .position(|(a, b)| a != b)
-                            .unwrap_or_else(|| blocks.len().min(rec.blocks.len()));
-                        moved_notes.push(format!(
-                            "MOVED [{} {} skip={skip}] first differing block {bad} (rows {}..{})",
-                            kind.label(),
-                            f.name,
-                            bad * CHECKPOINT_BLOCK,
-                            ((bad + 1) * CHECKPOINT_BLOCK).min(n)
-                        ));
+                    if let Some(msg) = baseline_mismatch_report(
+                        kind,
+                        f,
+                        skip,
+                        &rows,
+                        (n, (h0, h1), blocks.as_slice()),
+                        rec,
+                    ) {
+                        moved_notes.push(format!("MOVED {msg}"));
                     }
                 }
             }
