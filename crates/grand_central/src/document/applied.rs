@@ -85,6 +85,8 @@ pub struct AppliedSpec {
     unreached_preemptible: Box<[Box<str>]>,
     #[cfg(feature = "in-process")]
     held_under: u64,
+    #[cfg(feature = "in-process")]
+    held_base: u64,
     names_target: bool,
     limits_tokens: bool,
     #[cfg(feature = "in-process")]
@@ -212,6 +214,8 @@ impl AppliedSpec {
             unreached_preemptible: document.unreached_preemptible(),
             #[cfg(feature = "in-process")]
             held_under: 0,
+            #[cfg(feature = "in-process")]
+            held_base: 0,
             key_sources,
             #[cfg(feature = "in-process")]
             refusals: Arc::new(Refusals::of(document)),
@@ -297,6 +301,8 @@ impl AppliedSpec {
             unreached_preemptible: Box::default(),
             #[cfg(feature = "in-process")]
             held_under: 0,
+            #[cfg(feature = "in-process")]
+            held_base: 0,
             names_target: false,
             limits_tokens: false,
             #[cfg(feature = "in-process")]
@@ -656,10 +662,18 @@ impl AppliedSpec {
         self.held_under
     }
 
+    /// Base document number this spec belongs to (its own `held_under`, or its parent's for a
+    /// named profile override).
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn held_base(&self) -> u64 {
+        self.held_base
+    }
+
     /// Call once when the engine takes the generation (see [`Self::held_under`]).
     #[cfg(feature = "in-process")]
-    pub(crate) fn hold_under(&mut self, number: u64) {
+    pub(crate) fn hold_under(&mut self, number: u64, base: u64) {
         self.held_under = number;
+        self.held_base = base;
     }
 
     /// True if any binding's sessions rule sets `issue_session_id` and a source accepts
