@@ -2,7 +2,6 @@
 
 #![expect(
     clippy::print_stdout,
-    clippy::print_stderr,
     reason = "a command-line tool reports on its standard streams"
 )]
 
@@ -11,6 +10,10 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
 };
 
@@ -24,7 +27,7 @@ use gateway_e2e::{
     suite::{self, Outcome, Run, RunFolder, Settings},
 };
 use tokio::{
-    runtime::Builder,
+    runtime::{Builder, Runtime},
     signal::unix::{signal, Signal, SignalKind},
 };
 
@@ -165,12 +168,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let runtime = Builder::new_current_thread().enable_all().build()?;
             let (out, made, outcomes) =
                 runtime.block_on(documents::run_with(&programs, &names, out.as_deref(), jobs))?;
-            let code = report(&outcomes);
-            match suite::close_run_folder(&out, made, &outcomes) {
-                Ok(Some(line)) => println!("{line}"),
-                Ok(None) => {}
-                Err(error) => eprintln!("gateway-e2e: {error:#}"),
-            }
+            let code = report(&outcomes)?;
+            let _ = close_folder(
+                suite::close_run_folder(&out, made, &outcomes),
+                &mut io::stdout(),
+                &mut io::stderr(),
+            );
             Ok(code)
         }
     }
@@ -231,11 +234,13 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         (cores / 2).clamp(1, 8)
     });
     let named = |cell: &&Loaded| suite::named(cell, &args.names);
-    println!(
+    ignore_broken_pipe(writeln!(
+        io::stdout(),
         "{}, {jobs} at once; the run folder: {}",
         counted(cells.iter().filter(named).count()),
         out.display()
-    );
+    ))
+    .context("writing run banner")?;
     let settings = Settings {
         programs,
         out: out.clone(),
@@ -245,20 +250,97 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         .enable_all()
         .build()
         .context("building the async runtime")?;
-    let result = runtime.block_on(run_until_signal(cells, &args.names, settings))?;
-    Ok(ExitCode::from(finish_run(
-        result,
-        &out,
-        made,
-        &mut io::stdout(),
-        &mut io::stderr(),
-    )))
+    let (signals, result) = runtime.block_on(run_until_signal(cells, &args.names, settings))?;
+    Ok(finish_interruptibly(
+        runtime,
+        signals,
+        move |interrupted| match result {
+            Ok(result) => finish_run(
+                result,
+                &out,
+                made,
+                &interrupted,
+                &mut io::stdout(),
+                &mut io::stderr(),
+            ),
+            Err(error) => {
+                let _ = writeln!(io::stderr(), "gateway-e2e: {error:#}");
+                NO_RUN
+            }
+        },
+    ))
+}
+
+fn ignore_broken_pipe(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
+// A folder that could not be removed leaves the run's verdict as it is.
+fn close_folder(
+    closed: Result<Option<String>>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> bool {
+    match closed {
+        Ok(Some(line)) => {
+            if let Err(error) =
+                ignore_broken_pipe(writeln!(stdout, "{line}").and_then(|()| stdout.flush()))
+            {
+                let _ = writeln!(stderr, "gateway-e2e: writing report: {error}\n{line}");
+                return false;
+            }
+            true
+        }
+        Ok(None) => true,
+        Err(error) => {
+            let _ = writeln!(stderr, "gateway-e2e: {error:#}");
+            true
+        }
+    }
+}
+
+fn finish_interruptibly(
+    runtime: Runtime,
+    mut signals: Signals,
+    finish: impl FnOnce(Arc<AtomicBool>) -> u8 + Send + 'static,
+) -> ExitCode {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&interrupted);
+    let (code, stopped) = runtime.block_on(async move {
+        let mut task = tokio::task::spawn_blocking(move || finish(flag));
+        tokio::select! {
+            result = &mut task => (
+                match result {
+                    Ok(code) => code,
+                    Err(error) => {
+                        let _ = writeln!(io::stderr(), "gateway-e2e: reporting failed: {error}");
+                        NO_RUN
+                    }
+                },
+                false,
+            ),
+            signal = signals.next() => {
+                interrupted.store(true, Ordering::SeqCst);
+                (signal.exit_code(), true)
+            }
+        }
+    });
+    // Reporting may still be blocked on an undrained pipe after a signal; exit
+    // without waiting for that blocking thread to return.
+    if stopped {
+        runtime.shutdown_background();
+    }
+    ExitCode::from(code)
 }
 
 fn finish_run(
     result: Run<StopSignal>,
     out: &Path,
     made: Option<RunFolder>,
+    interrupted: &AtomicBool,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> u8 {
@@ -267,29 +349,46 @@ fn finish_run(
             outcomes,
             cleanup_errors,
         } => {
-            let code = report_to(&outcomes, stdout);
-            if cleanup_errors.is_empty() {
-                // A folder that could not be removed leaves the cells' verdict as it is.
-                match suite::close_run_folder(out, made, &outcomes) {
-                    Ok(Some(line)) => {
-                        let _ = writeln!(stdout, "{line}");
+            let report_error = match report_to(&outcomes, stdout) {
+                Ok(code) => {
+                    if cleanup_errors.is_empty() {
+                        if interrupted.load(Ordering::SeqCst) {
+                            return code;
+                        }
+                        if close_folder(
+                            suite::close_run_folder(out, made, &outcomes),
+                            stdout,
+                            stderr,
+                        ) || code != suite::ALL_PASSED
+                        {
+                            return code;
+                        }
+                        return NO_RUN;
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        let _ = writeln!(stderr, "gateway-e2e: {error:#}");
-                    }
+                    None
                 }
-                code
-            } else {
+                Err(error) => Some(error),
+            };
+            if let Some(error) = &report_error {
+                let _ = writeln!(stderr, "gateway-e2e: writing report: {error}");
+            }
+            if !cleanup_errors.is_empty() {
                 // Keep the run folder so retained .pid files and logs remain for recovery.
                 let _ = writeln!(
                     stderr,
                     "gateway-e2e: failed to clean up every bed program:\n{}",
                     cleanup_errors.join("\n")
                 );
-                let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
-                suite::CLEANUP_FAILED
+                if report_error.is_some() {
+                    let _ = writeln!(stderr, "the run folder is kept: {}", out.display());
+                } else {
+                    let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
+                }
+                return suite::CLEANUP_FAILED;
             }
+            // Keep the run folder when the report could not be written so logs are not lost.
+            let _ = writeln!(stderr, "the run folder is kept: {}", out.display());
+            NO_RUN
         }
         Run::Stopped {
             signal,
@@ -356,15 +455,32 @@ impl Signals {
             _ = self.terminate.recv() => StopSignal::Terminate,
         }
     }
+
+    async fn drain(&mut self) {
+        tokio::select! {
+            biased;
+            _ = self.interrupt.recv() => {}
+            () = std::future::ready(()) => {}
+        }
+        tokio::select! {
+            biased;
+            _ = self.terminate.recv() => {}
+            () = std::future::ready(()) => {}
+        }
+    }
 }
 
 async fn run_until_signal(
     cells: Vec<Loaded>,
     names: &[String],
     settings: Settings,
-) -> Result<Run<StopSignal>> {
+) -> Result<(Signals, Result<Run<StopSignal>>)> {
     let mut signals = Signals::install()?;
-    suite::run_until(cells, names, settings, signals.next()).await
+    let result = suite::run_until(cells, names, settings, signals.next()).await;
+    if matches!(result, Ok(Run::Stopped { .. })) {
+        signals.drain().await;
+    }
+    Ok((signals, result))
 }
 
 /// The programs a run of `cells` starts. A run of no cell under a controller
@@ -394,38 +510,44 @@ fn program(named: Option<&Path>, default: &str) -> Result<PathBuf> {
 
 /// Prints one line a cell and each finding, then the count, and gives the
 /// run's exit code.
-fn report(outcomes: &[Outcome]) -> ExitCode {
-    ExitCode::from(report_to(outcomes, &mut io::stdout()))
+fn report(outcomes: &[Outcome]) -> Result<ExitCode> {
+    let code = report_to(outcomes, &mut io::stdout()).context("writing report")?;
+    Ok(ExitCode::from(code))
 }
 
-fn report_to(outcomes: &[Outcome], out: &mut impl Write) -> u8 {
+fn report_to(outcomes: &[Outcome], out: &mut impl Write) -> io::Result<u8> {
+    ignore_broken_pipe(write_report(outcomes, out))?;
+    Ok(suite::exit_code(outcomes))
+}
+
+fn write_report(outcomes: &[Outcome], out: &mut impl Write) -> io::Result<()> {
     for outcome in outcomes {
         let word = if outcome.passed() { "ok  " } else { "FAIL" };
-        let _ = writeln!(
+        writeln!(
             out,
             "{word} {} ({:.1} s)",
             outcome.name,
             outcome.took.as_secs_f64()
-        );
+        )?;
         for finding in &outcome.findings {
-            let _ = writeln!(out, "     - {finding}");
+            writeln!(out, "     - {finding}")?;
         }
         if !outcome.passed() {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "     its logs and what it saw: {}",
                 outcome.dir.display()
-            );
+            )?;
         }
     }
     let failed = outcomes.iter().filter(|outcome| !outcome.passed()).count();
-    let _ = writeln!(
+    writeln!(
         out,
         "{}: {} passed, {failed} failed",
         counted(outcomes.len()),
         outcomes.len() - failed
-    );
-    suite::exit_code(outcomes)
+    )?;
+    out.flush()
 }
 
 /// A count of cells, in words.
