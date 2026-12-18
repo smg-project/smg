@@ -1,11 +1,19 @@
 //! Startup, worker registration and API requests should use this workflow so validation,
 //! deduplication and caching agree.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock,
+    },
+    task::Poll,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
-use futures::stream::{FuturesUnordered, StreamExt};
 use llm_tokenizer::{
     cache::{CacheConfig, CachedTokenizer},
     chat_template::ChatTemplateLoadError,
@@ -319,12 +327,33 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
 /// Per-attempt timeout for the tokenizer registration step (5 min for HuggingFace downloads).
 const TOKENIZER_STEP_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Extra headroom beyond [`smg_grpc_client::GET_TOKENIZER_TIMEOUT`] so a single slow healthy
+/// worker keeps its full RPC window plus time to unpack and parse the bundle.
+const WORKER_INSTALL_MARGIN: Duration = Duration::from_secs(30);
+
 /// Upper bound on the gRPC worker `GetTokenizer` fetch-and-install phase so stalled worker
-/// RPCs or bundle installs cannot exhaust [`TOKENIZER_STEP_TIMEOUT`]. Matches the per-RPC
-/// `GetTokenizer` timeout (120s); hedging keeps slow healthy workers running across replicas.
-const WORKER_FETCH_BUDGET: Duration = Duration::from_secs(120);
+/// RPCs or bundle installs cannot exhaust [`TOKENIZER_STEP_TIMEOUT`].
+const WORKER_FETCH_BUDGET: Duration = Duration::from_secs(
+    smg_grpc_client::GET_TOKENIZER_TIMEOUT.as_secs() + WORKER_INSTALL_MARGIN.as_secs(),
+);
+
+/// Maximum wait before hedging the next candidate worker, so a stalled primary leaves the next
+/// replica a full RPC window within [`WORKER_FETCH_BUDGET`].
+const MAX_HEDGE_DELAY: Duration = Duration::from_secs(15);
+
+/// Cap on concurrent in-flight worker fetches and blocking bundle installs to bound partial
+/// stream memory and blocking-pool work across large fleets.
+const MAX_IN_FLIGHT_WORKER_FETCHES: usize = 3;
 
 const _: () = assert!(WORKER_FETCH_BUDGET.as_secs() < TOKENIZER_STEP_TIMEOUT.as_secs());
+const _: () = assert!(
+    MAX_HEDGE_DELAY.as_secs() + smg_grpc_client::GET_TOKENIZER_TIMEOUT.as_secs()
+        <= WORKER_FETCH_BUDGET.as_secs()
+);
+const _: () = assert!(MAX_IN_FLIGHT_WORKER_FETCHES >= 2);
+
+static BUNDLE_INSTALL_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_WORKER_FETCHES)));
 
 /// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
 /// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
@@ -543,43 +572,64 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
     ready
 }
 
+type LoadedBundle = (Arc<dyn Tokenizer>, Option<MultimodalModelConfig>);
+type InFlightFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+type WorkerAttemptResult<T> = (usize, Arc<dyn Worker>, WorkerAttempt<T>);
+
+enum WorkerAttempt<T> {
+    Loaded(T),
+    FetchFailed(String),
+    InstallFailed(String),
+}
+
+async fn next_completed<T>(in_flight: &mut Vec<InFlightFuture<'_, T>>) -> Option<T> {
+    std::future::poll_fn(|cx| {
+        for i in 0..in_flight.len() {
+            if let Poll::Ready(val) = in_flight[i].as_mut().poll(cx) {
+                drop(in_flight.remove(i));
+                return Poll::Ready(Some(val));
+            }
+        }
+        if in_flight.is_empty() {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
 async fn fetch_tokenizer_from_worker(
     app_context: &AppContext,
     tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    fetch_tokenizer_from_worker_with(
+    let (tokenizer, mm_config) = fetch_tokenizer_from_worker_with(
         app_context,
         model_id,
         WORKER_FETCH_BUDGET,
         |worker| async move { fetch_bundle(worker.as_ref()).await },
-        |bundle| async move {
-            install_bundle(
-                app_context,
-                tokenizer_id,
-                model_id,
-                bundle,
-                chat_template_path,
-            )
-            .await
-        },
+        |bundle| parse_bundle(app_context, bundle, chat_template_path),
     )
-    .await
+    .await?;
+    publish_multimodal_config(app_context, tokenizer_id, model_id, mm_config);
+    Ok(tokenizer)
 }
 
-async fn fetch_tokenizer_from_worker_with<F, Fut, I, InstallFut>(
+async fn fetch_tokenizer_from_worker_with<T, F, Fut, I, InstallFut>(
     app_context: &AppContext,
     model_id: &str,
     total_budget: Duration,
     mut fetch: F,
-    mut install: I,
-) -> Result<Arc<dyn Tokenizer>, String>
+    install: I,
+) -> Result<T, String>
 where
+    T: Send,
     F: FnMut(Arc<dyn Worker>) -> Fut,
-    Fut: Future<Output = Result<StreamBundle, String>>,
-    I: FnMut(StreamBundle) -> InstallFut,
-    InstallFut: Future<Output = Result<Arc<dyn Tokenizer>, String>>,
+    Fut: Future<Output = Result<StreamBundle, String>> + Send,
+    I: Fn(StreamBundle) -> InstallFut + Sync,
+    InstallFut: Future<Output = Result<T, String>> + Send,
 {
     let workers = tokenizer_workers(&app_context.worker_registry, model_id);
 
@@ -602,7 +652,8 @@ where
     };
     let worker_count = workers.len();
     let deadline = tokio::time::Instant::now() + total_budget;
-    let mut in_flight = FuturesUnordered::new();
+    let mut in_flight: Vec<InFlightFuture<'_, WorkerAttemptResult<T>>> =
+        Vec::with_capacity(MAX_IN_FLIGHT_WORKER_FETCHES);
     let mut next_idx = 0usize;
     let mut latest_launched: Option<usize> = None;
     let mut next_hedge_at: Option<tokio::time::Instant> = None;
@@ -620,6 +671,12 @@ where
                 break;
             }
 
+            if in_flight.len() >= MAX_IN_FLIGHT_WORKER_FETCHES {
+                // Retain the earliest surviving attempt at index 0 so a slow-but-healthy
+                // primary keeps its full RPC window; retire the oldest hedge.
+                drop(in_flight.remove(1));
+            }
+
             let idx = next_idx;
             next_idx += 1;
             let worker = Arc::clone(&workers[idx]);
@@ -630,13 +687,23 @@ where
                 runtime
             );
             let fut = fetch(Arc::clone(&worker));
-            in_flight.push(async move { (idx, worker, fut.await) });
+            let install_ref = &install;
+            in_flight.push(Box::pin(async move {
+                let attempt = match fut.await {
+                    Ok(bundle) => match install_ref(bundle).await {
+                        Ok(loaded) => WorkerAttempt::Loaded(loaded),
+                        Err(e) => WorkerAttempt::InstallFailed(e),
+                    },
+                    Err(failure) => WorkerAttempt::FetchFailed(failure),
+                };
+                (idx, worker, attempt)
+            }));
             latest_launched = Some(idx);
 
             if next_idx < worker_count {
                 let remaining = deadline.saturating_duration_since(now);
                 let remaining_workers = u32::try_from(worker_count - idx).unwrap_or(u32::MAX);
-                let turn = remaining / remaining_workers;
+                let turn = (remaining / remaining_workers).min(MAX_HEDGE_DELAY);
                 next_hedge_at = Some(now + turn);
             } else {
                 next_hedge_at = None;
@@ -648,35 +715,21 @@ where
         }
 
         let wait_until = next_hedge_at.map_or(deadline, |hedge| hedge.min(deadline));
-        match tokio::time::timeout_at(wait_until, in_flight.next()).await {
-            Ok(Some((idx, worker, Ok(bundle)))) => {
+        match tokio::time::timeout_at(wait_until, next_completed(&mut in_flight)).await {
+            Ok(Some((_idx, _worker, WorkerAttempt::Loaded(loaded)))) => return Ok(loaded),
+            Ok(Some((idx, worker, WorkerAttempt::InstallFailed(e)))) => {
                 let runtime = worker.metadata().spec.runtime_type;
-                match tokio::time::timeout_at(deadline, install(bundle)).await {
-                    Ok(Ok(tokenizer)) => return Ok(tokenizer),
-                    Ok(Err(e)) => {
-                        let failure =
-                            format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
-                        if !load_warned {
-                            load_warned = true;
-                            warn!("Tokenizer fetch for model '{model_id}': {failure}");
-                        }
-                        keep_first(failure);
-                        if latest_launched == Some(idx) && next_idx < worker_count {
-                            next_hedge_at = None;
-                        }
-                    }
-                    Err(_) => {
-                        let failure = format!(
-                            "worker {} (runtime: {runtime}) bundle install exceeded fetch budget ({total_budget:?})",
-                            worker.redacted_url(),
-                        );
-                        warn!("{failure}");
-                        keep_first(failure);
-                        break;
-                    }
+                let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
+                if !load_warned {
+                    load_warned = true;
+                    warn!("Tokenizer fetch for model '{model_id}': {failure}");
+                }
+                keep_first(failure);
+                if latest_launched == Some(idx) && next_idx < worker_count {
+                    next_hedge_at = None;
                 }
             }
-            Ok(Some((idx, _worker, Err(failure)))) => {
+            Ok(Some((idx, _worker, WorkerAttempt::FetchFailed(failure)))) => {
                 keep_first(failure);
                 if latest_launched == Some(idx) && next_idx < worker_count {
                     next_hedge_at = None;
@@ -767,21 +820,27 @@ async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
     Ok(bundle)
 }
 
-/// Unpack and parse on the blocking pool, as for local sources. Register any multimodal
-/// configuration under the tokenizer ID.
-async fn install_bundle(
+/// Unpack and parse on the blocking pool under a bounded permit without publishing
+/// multimodal configuration yet, so only the winning hedge updates shared registries.
+async fn parse_bundle(
+    app_context: &AppContext,
+    bundle: StreamBundle,
+    chat_template_path: Option<&str>,
+) -> Result<LoadedBundle, String> {
+    let chat_template_path = chat_template_path.map(str::to_owned);
+    let trust_remote_code = app_context.router_config.trust_remote_code;
+    run_bounded_blocking(Arc::clone(&BUNDLE_INSTALL_PERMITS), move || {
+        load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
+    })
+    .await
+}
+
+fn publish_multimodal_config(
     app_context: &AppContext,
     tokenizer_id: &str,
     model_id: &str,
-    bundle: StreamBundle,
-    chat_template_path: Option<&str>,
-) -> Result<Arc<dyn Tokenizer>, String> {
-    let chat_template_path = chat_template_path.map(str::to_owned);
-    let trust_remote_code = app_context.router_config.trust_remote_code;
-    let (tokenizer, mm_config) = on_the_pool(move || {
-        load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
-    })
-    .await?;
+    mm_config: Option<MultimodalModelConfig>,
+) {
     if let Some(cfg) = mm_config {
         app_context
             .multimodal_config_registry
@@ -792,12 +851,71 @@ async fn install_bundle(
             "Preloaded multimodal config from GetTokenizer bundle"
         );
     }
+}
+
+#[cfg(test)]
+async fn install_bundle(
+    app_context: &AppContext,
+    tokenizer_id: &str,
+    model_id: &str,
+    bundle: StreamBundle,
+    chat_template_path: Option<&str>,
+) -> Result<Arc<dyn Tokenizer>, String> {
+    let (tokenizer, mm_config) = parse_bundle(app_context, bundle, chat_template_path).await?;
+    publish_multimodal_config(app_context, tokenizer_id, model_id, mm_config);
     Ok(tokenizer)
 }
 
-/// Propagate a panic to the caller so the engine ends the attempt without retrying.
-async fn on_the_pool<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(work)
+struct CancelBlockingOnDrop {
+    abort: tokio::task::AbortHandle,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for CancelBlockingOnDrop {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.abort.abort();
+    }
+}
+
+/// Hold a bounded permit inside the blocking closure until it finishes, so a timed-out or
+/// dropped future cannot accumulate unbounded blocking extractions across retries.
+async fn run_bounded_blocking<T, F>(
+    permits: Arc<tokio::sync::Semaphore>,
+    work: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let permit = permits
+        .acquire_owned()
+        .await
+        .map_err(|_| "bundle installation semaphore closed".to_string())?;
+    on_the_pool(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .unwrap_or_else(|| Err("bundle installation cancelled".to_string()))
+}
+
+/// Run `work` on the blocking pool, cancelling queued work if the caller drops before it
+/// starts, and propagate panics so the engine ends the attempt without retrying.
+async fn on_the_pool<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_in_task = Arc::clone(&cancelled);
+    let handle = tokio::task::spawn_blocking(move || {
+        if cancelled_in_task.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(work())
+    });
+    let _cancel_guard = CancelBlockingOnDrop {
+        abort: handle.abort_handle(),
+        cancelled,
+    };
+    handle
         .await
         .unwrap_or_else(|ended| std::panic::resume_unwind(ended.into_panic()))
 }

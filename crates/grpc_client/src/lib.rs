@@ -60,6 +60,9 @@ use tonic::{codegen::http::uri::PathAndQuery, metadata::MetadataMap};
 pub use trtllm_service::{proto as trtllm_proto, TrtllmServiceClient};
 pub use vllm_engine::{proto as vllm_proto, VllmEngineClient};
 
+/// Local deadline for the `GetTokenizer` streaming RPC (handshake and bundle collection).
+pub const GET_TOKENIZER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Shared `get_tokenizer()` implementation for all engine clients.
 ///
 /// Each engine's generated proto client has a `get_tokenizer` RPC method
@@ -80,7 +83,7 @@ macro_rules! impl_get_tokenizer {
             $crate::tokenizer_bundle::collect_bundle_from_rpc(
                 client.get_tokenizer(request),
                 |chunk| (chunk.data, chunk.sha256),
-                std::time::Duration::from_secs(120),
+                $crate::GET_TOKENIZER_TIMEOUT,
             )
             .await
         }
