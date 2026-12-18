@@ -1,6 +1,10 @@
-//! The lazy `init` of a cold slot: its bound on the wall clock, what it
-//! charges the decision that pays it, and where its time and its frame stand
-//! in that decision's sample.
+//! The lazy `init` of a cold slot: its bound on the wall clock, what it charges the decision that
+//! pays it, and where its time and its frame stand in that decision's sample.
+//!
+//! A runner-sensitive test runs under [`tried`]: a try the runner held says so ([`made_again`]) and
+//! is made again, [`TRIES`] at most. The try that stands, the last included, asserts every other
+//! read. Where a claim holds only if no cold decision's thread had a share of the budget on the CPU
+//! (the `excused` call says which), it is asserted only then.
 
 use std::sync::{
     atomic::{AtomicU8, Ordering},
@@ -32,10 +36,8 @@ struct Took {
     /// On the wall clock: the clock that bounds a cold slot's `init`, and a
     /// term of its charge.
     on_the_wall: std::time::Duration,
-    /// The same time less what the thread's own clock counted
-    /// ([`bound_clock`]). Where the host has a thread clock that is the
-    /// time the thread was off the CPU: the steered clock's naps, and what
-    /// a runner held it.
+    /// The wall time less what the thread's own clock counted ([`bound_clock`]). Where the host has
+    /// a thread clock: the time off the CPU (the steered clock's naps, a runner's hold).
     off_the_cpu: std::time::Duration,
 }
 
@@ -115,12 +117,8 @@ fn an_ended_init_leaves_the_budget_spent(cold: &Plugin, neighbour: &Plugin, made
     );
 }
 
-/// An `init` its fuel does not end is ended at its bound on the wall clock.
-/// Nothing watches an `init` (a cold slot's is charged the time it took), so
-/// its deadline ends it: the arm every call takes on a host with no thread
-/// clock. The guest's `init` spins without end under a calibration that gives
-/// its frame of a hundred milliseconds the fuel of seconds: the load fails on
-/// the clock, no sooner than the frame and long before the fuel.
+/// An `init` its fuel does not end is ended at its bound on the wall clock, the arm every call
+/// takes on a host with no thread clock: nothing watches an `init`, so its deadline ends it.
 #[test]
 fn an_init_its_fuel_does_not_end_is_ended_at_its_bound_on_the_wall_clock() {
     // The clock's answer of two makes the guest's `init` spin.
@@ -136,31 +134,17 @@ fn an_init_its_fuel_does_not_end_is_ended_at_its_bound_on_the_wall_clock() {
         matches!(&err, LoadError::Trap { reason, .. } if reason.contains("interrupt")),
         "ended on the clock, not on its fuel: {err}"
     );
-    // No sooner than its frame on the wall clock, and long before its fuel:
-    // the fuel is seconds of spinning, read on the thread's own clock, which
-    // a runner's hold of the thread does not move.
+    // No sooner than its 100 ms frame on the wall clock, long before its fuel: seconds of spinning,
+    // read on the thread's own clock, which a runner's hold does not move.
     assert!(
         took >= std::time::Duration::from_millis(100) && spun < std::time::Duration::from_secs(2),
         "at its frame of a hundred milliseconds on the wall clock: {took:?} on the wall, {spun:?} on the thread's clock"
     );
 }
 
-/// A cold slot's `init` that is long on the clock and cheap in fuel: one host
-/// call the host takes 20 ms to answer, under a 10 ms decision. The budget is
-/// wall time for `init` as for a call, so the decision's budget is spent: the
-/// plugin's own constructor and the neighbour opened behind it find no
-/// remainder. The instance is kept and nothing counts on the breaker.
-///
-/// The 10 ms are that `init`'s deadline on the wall clock too. Behind its one
-/// host call the guest runs no loop and calls no function, so nothing reads
-/// the deadline there: an `init` that reaches the call is kept, however long
-/// the host takes to answer. One the runner held ahead of the call is ended
-/// at the deadline and leaves the slot to the close, which begins a second
-/// instantiation: two begun for the one the case pays, in a decision that
-/// took its budget or more on the wall clock past the steered clock's naps.
-/// Such a try says so and is made again ([`tried`]), behind what such an
-/// `init` leaves ([`an_ended_init_leaves_the_budget_spent`]). Every read is
-/// asserted in the try that stands, the last one too.
+/// A cold slot's `init` long on the clock and cheap in fuel (one host call the host takes 20 ms to
+/// answer, under a 10 ms decision) is the decision's budget spent: the plugin's own constructor and
+/// the neighbour find no remainder. The instance is kept; the breaker counts nothing.
 #[test]
 fn a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent() {
     tried(a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent_in_a_try);
@@ -187,9 +171,12 @@ fn a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent_in_a_try(made: u3
     let s = cold.stats();
     let begun = s.instantiations - before;
     let budget = std::time::Duration::from_micros(u64::from(FRAME_MICROS));
-    // Every open of the decision reads the steered clock, and so does an
-    // `init` that reaches its host call: the clock's naps are no hold of the
-    // runner's, and what the decision took past them is the witness's time.
+    // Every open reads the steered clock, as does an `init` that reaches its host call: the naps
+    // are no hold of the runner's, and what the decision took past them is the witness's time.
+    // Nothing reads the deadline behind that one call, so an `init` that reaches it is kept however
+    // long the host takes. One a runner held ahead of it is ended at the deadline and the close
+    // begins a second instantiation (two begun for the one paid) in a decision that took its budget
+    // or more past the naps.
     let past_the_naps = took.saturating_sub(NAP * naps.load(Ordering::Relaxed));
     if begun == 2 && past_the_naps >= budget && made < TRIES {
         an_ended_init_leaves_the_budget_spent(&cold, &neighbour, made);
@@ -222,12 +209,8 @@ fn a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent_in_a_try(made: u3
     true
 }
 
-/// A cold slot opened under a budget an earlier open spent makes no
-/// instance. The plugin in front is the one of the case above, whose `init`
-/// outlasts the 10 ms decision. The neighbour's slot is cold at its open:
-/// the open is the decision's budget spent, no `init` runs under nothing,
-/// and the close has no slot of the decision's to rebuild. Nothing counts
-/// on the breaker, and the slot stays as cold as the open found it.
+/// A cold slot opened under a budget an earlier open spent makes no instance. The plugin in front
+/// is the previous case's: its `init` outlasts the 10 ms decision.
 #[test]
 fn a_cold_slot_opened_under_a_spent_budget_makes_no_instance() {
     let (clock, runtime, cold) = plugin_whose_init_asks(20, |_| {});
@@ -284,19 +267,10 @@ fn a_lazy_init_that_fails_long_on_the_clock_is_the_decisions_budget_spent_too() 
     );
 }
 
-/// The fuel side of the same rule, at a calibration a thousand times below
-/// this host's speed: an `init` that spins its whole frame out in a moment of
-/// wall time is charged its fuel at the calibration, the 100 ms of the init
-/// frame, which is the whole of a 100 ms decision. One failure on the breaker
-/// (the frame it ran out under was its own), and the neighbour's open finds
-/// the remainder gone. The plugin itself counts no budget spent: its `init`
-/// was granted its whole frame, so no clamp ended it, though its charge took
-/// all that was left. An `init` its deadline on the wall clock ended burnt
-/// no frame, whatever its thread had of the CPU: a decision that took the
-/// init frame or more on that clock, with the frame unburnt, says so and is
-/// made again, [`TRIES`] at most. Its fuel alone is not asserted: the charge
-/// is the larger of the fuel and the time, so every other read stands in
-/// that try as behind a frame burnt out, and is asserted in each.
+/// The fuel side of the same rule, at a calibration a thousand times below this host's speed: an
+/// `init` that spins its frame out in a moment of wall time is charged its fuel at the calibration,
+/// the whole 100 ms of the init frame and of the decision. One failure on the breaker (the frame it
+/// ran out under was its own); the neighbour finds no remainder.
 #[test]
 fn a_lazy_init_that_burns_its_frame_out_is_charged_its_fuel_at_the_calibration() {
     let mut made = 0;
@@ -315,15 +289,19 @@ fn a_lazy_init_that_burns_its_frame_out_is_charged_its_fuel_at_the_calibration()
         let before = cold.stats().fuel_used;
         let took = decide_on_a_cold_slot(&clock, 3, &cold, &neighbour, 100_000).on_the_wall;
         let s = cold.stats();
-        // The init spins its frame out in a moment of wall time unless its
-        // deadline on the wall clock comes first: then it ends with its fuel
-        // unburnt, on the CPU or off it.
+        // The init spins its frame out in a moment of wall time unless its deadline on the wall
+        // clock comes first: then it ends with its fuel unburnt, on the CPU or off it. The charge
+        // is the larger of fuel and time, so only the fuel read is excused in that try; every other
+        // read holds. A decision that took the init frame or more with the frame unburnt is made
+        // again.
         let ended_on_the_clock =
             s.fuel_used - before < 99_000 && took >= INIT_FRAME && made < TRIES;
         assert!(
             ended_on_the_clock || s.fuel_used - before >= 99_000,
             "the fuel the failed init burnt is in the plugin's count (try {made}, the decision {took:?} on the wall clock): {s:?}"
         );
+        // The plugin counts no budget spent: its `init` was granted its whole frame, so no clamp
+        // ended it, though its charge took all that was left.
         assert_eq!(
             (
                 s.lazy_instantiations,
@@ -355,22 +333,10 @@ fn a_lazy_init_that_burns_its_frame_out_is_charged_its_fuel_at_the_calibration()
     }
 }
 
-/// The fuel side on the arm that keeps its instance, at a calibration a
-/// hundred times below this host's speed: a decision whose whole budget is
-/// the fuel an `init` of eight fixed loops takes, which the load measured.
-/// The init fits and is kept; its fuel at the calibration is the whole
-/// budget, a hundred times its moment on the clock, so the plugin's own
-/// constructor and the neighbour behind it find no remainder.
-///
-/// The budget is that `init`'s bound on the wall clock too, as it is all the
-/// decision has left. An `init` the host ended at that deadline leaves the
-/// slot to the close, which begins a second instantiation under the full
-/// frame: two begun for the one the case pays, and no third, in a decision
-/// that took its budget or more on that clock. Such a try says so and is
-/// made again ([`tried`]), behind what such an `init` leaves: the budget
-/// spent by the plugin's own count, the remainder gone for the neighbour,
-/// and the slot rebuilt unless the host says that it ended that `init` too.
-/// Every read is asserted in the try that stands, the last one too.
+/// The fuel side on the arm that keeps its instance, at a calibration a hundred times below this
+/// host's speed: a budget of the fuel an `init` of eight fixed loops took at load fits it, and its
+/// fuel at the calibration (a hundred times its time on the clock) is the whole budget, so the
+/// plugin's own constructor and the neighbour find no remainder.
 #[test]
 fn a_kept_lazy_init_is_charged_its_fuel_at_the_calibration() {
     tried(a_kept_lazy_init_is_charged_its_fuel_at_the_calibration_in_a_try);
@@ -396,6 +362,9 @@ fn a_kept_lazy_init_is_charged_its_fuel_at_the_calibration_in_a_try(made: u32) -
     let s = cold.stats();
     let begun = s.instantiations - loaded.instantiations;
     let budget = std::time::Duration::from_micros(u64::from(init_micros));
+    // The budget is the `init`'s bound on the wall clock too: one the host ended at that deadline
+    // leaves the slot to the close, which begins a second instantiation under the full frame (two
+    // begun, no third) in a decision that took its budget or more on that clock.
     if begun == 2 && took >= budget && made < TRIES {
         an_ended_init_leaves_the_budget_spent(&cold, &neighbour, made);
         made_again(
@@ -427,12 +396,10 @@ fn a_kept_lazy_init_is_charged_its_fuel_at_the_calibration_in_a_try(made: u32) -
     true
 }
 
-/// The rule's operator on the same arm: the larger of the two terms, not
-/// their sum. At a calibration a hundred times below this host's speed an
-/// `init` that burns eight fixed loops costs its fuel, far above the 20 ms
-/// it waits for the host. Under a budget of that fuel and half the wait the
-/// decision has the half left, so the plugin's own calls and the neighbour
-/// answer; charged the sum of the two it would have none.
+/// The charge on the same arm is the larger of the two terms, not their sum: an `init` of eight
+/// fixed loops costs its fuel at a calibration a hundred times below this host's speed, far above
+/// the 20 ms it waits. Under that fuel plus half the wait the decision has half the wait left and
+/// the plugin's calls and the neighbour answer; a sum would leave none.
 #[test]
 fn a_kept_lazy_init_is_charged_the_larger_of_its_terms_not_their_sum() {
     const CASE: &str = "a kept lazy init is charged the larger of its terms";
@@ -455,10 +422,9 @@ fn a_kept_lazy_init_is_charged_the_larger_of_its_terms_not_their_sum() {
         );
         let off_the_cpu =
             decide_on_a_cold_slot(&clock, 1, &cold, &neighbour, init_micros + 10_000).off_the_cpu;
-        // The init's time on the wall clock is its other term, and a runner that
-        // holds the thread adds to it. What the thread was off the CPU past the
-        // clock's naps is that hold: half of what the fuel term has over the
-        // wait brings the two terms near.
+        // A runner that holds the thread adds to the init's time on the wall clock. What the thread
+        // was off the CPU past the clock's naps is that hold: half of what the fuel term has over
+        // the wait brings the two terms near.
         let over_the_wait =
             std::time::Duration::from_micros(u64::from(init_micros)).saturating_sub(WAIT);
         let held =
@@ -494,19 +460,13 @@ fn a_kept_lazy_init_is_charged_the_larger_of_its_terms_not_their_sum() {
     });
 }
 
-/// A lazy init's time is part of its decision's latency sample, however the
-/// init ends, at its two ends like a call's. This `init` waits 3 ms on a
-/// host call on every cold slot, under a 4 ms budget: nothing watches an
-/// `init`, so on a thread nothing armed its sample is the time it took,
-/// past half the budget, and its low end is its fuel, nowhere near it. The
-/// first is slow by time nothing read alone: counted with the unread calls,
-/// it arms the thread, and the thread's clock is read around the sixty-three
-/// after it, whose time is what the thread had. The window of sixty-four
-/// holds one slow sample and opens nothing, over inits that keep their
-/// instance and over inits that refuse (a threshold of a hundred failures
-/// keeps their count out of it). That it stays
-/// shut is asserted where no cold decision's thread had half the budget on
-/// the CPU: an `init` that long by a reading is slow by it.
+/// A lazy init's time is in its decision's latency sample, however it ends, at both ends like a
+/// call's. This `init` waits 3 ms on a host call per cold slot under a 4 ms budget: nothing watches
+/// it, so on an unarmed thread its sample is the time it took (past half the budget), its low end
+/// its fuel, nowhere near it. The first is slow by time nothing read: counted unread, it arms the
+/// thread, and the sixty-three after it are read on the thread's clock. The window of sixty-four
+/// holds one slow sample and opens nothing, for inits that keep their instance and ones that refuse
+/// (a threshold of a hundred keeps their count out).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_lazy_init_the_host_holds_on_every_cold_slot_is_one_slow_sample_however_it_ends() {
@@ -555,17 +515,12 @@ fn a_lazy_init_the_host_holds_on_every_cold_slot_is_one_slow_sample_however_it_e
     }
 }
 
-/// The second half of that rule alone: on an armed thread an `init` is read
-/// like a call. A score the host holds past its frame is late and unread,
-/// and it arms the thread by the late call's own rule, whatever a sample
-/// says. Each of the sixty-three cold slots after it waits 3 ms on a host
-/// call in `init`, under a 4 ms budget: the thread's clock is read around
-/// each, its time is what the thread had, and none is a slow sample. The
-/// window of sixty-four opens nothing and the unread tally stays at the one
-/// late call. Without the reading each is sampled at the time it took, past
-/// half the budget, and the window opens at its first read. That it stays
-/// shut is asserted where no cold decision's thread had half the budget on
-/// the CPU: an `init` that long by a reading is slow by it.
+/// The second half of that rule alone: on an armed thread an `init` is read like a call. A score
+/// the host holds past its frame is late and unread and arms the thread, whatever a sample says.
+/// Each of the sixty-three cold slots after it waits 3 ms on a host call in `init` under a 4 ms
+/// budget: the thread's clock is read around each, none is a slow sample, the window opens nothing
+/// and the unread tally stays at the one late call. Without the reading each would be sampled at
+/// the time it took and the window would open at its first read.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_held_init_on_a_thread_a_late_call_armed_is_no_slow_sample() {
@@ -632,13 +587,11 @@ fn a_held_init_on_a_thread_a_late_call_armed_is_no_slow_sample() {
     }
 }
 
-/// The other side: an `init` slow by its own fuel. At a calibration that
-/// prices this guest's `init` at three quarters of the decision's budget
-/// every cold slot's sample is past half the budget at both its ends: no
-/// time nothing read made it slow, so it arms nothing, and a reading (where
-/// a hold of the runner's armed the thread) says no less than its fuel. The
-/// window of sixty-four reads slow at its first evaluation and opens the
-/// breaker, as before.
+/// The other side: an `init` slow by its own fuel. At a calibration that prices this guest's `init`
+/// at three quarters of the budget, every cold sample is past half the budget at both ends: no time
+/// nothing read made it slow, so it arms nothing, and a reading (where a runner's hold armed the
+/// thread) says no less than its fuel. The window of sixty-four reads slow at its first evaluation
+/// and opens the breaker.
 #[test]
 fn a_lazy_init_slow_by_its_own_fuel_on_every_cold_slot_opens_the_window() {
     const CALIBRATION: u64 = 10;
@@ -678,20 +631,10 @@ fn a_lazy_init_slow_by_its_own_fuel_on_every_cold_slot_opens_the_window() {
     );
 }
 
-/// A lazy `init` a decision pays is in the decision's sample, and the init
-/// frame is in what the sample is taken over. Under a request that states
-/// no budget this guest pays its `init` in every one of sixty-four
-/// decisions, and its own frame is about four tenths of that `init`: against
-/// the frames of its calls alone each sample would read slow, and with the
-/// init frame beside them none does.
-///
-/// Each of the sixty-four is a lazy `init`, on the wall clock: one the host
-/// ended at its frame's deadline is an instantiation begun and no instance
-/// made, in a decision that took the frame or more on that clock. A try
-/// that counts fewer instances than it began, where each decision that made
-/// none took that long, says so and is made again ([`tried`]). Every
-/// decision's pick is asserted in each try, and every other read in the
-/// try that stands, the last one too.
+/// A lazy `init` a decision pays is in the decision's sample, and the init frame is in what the
+/// sample is taken over. Under a request that states no budget this guest pays its `init` in each
+/// of sixty-four decisions, and its own frame is about four tenths of that `init`: over the frames
+/// of its calls alone each sample would read slow, with the init frame beside them none does.
 #[test]
 fn a_lazy_init_is_read_against_the_init_frame_under_a_request_with_no_budget() {
     const CASE: &str = "a lazy init under a request with no budget";
@@ -714,8 +657,11 @@ fn a_lazy_init_is_read_against_the_init_frame_under_a_request_with_no_budget() {
         let engine = plugin_engine(&plugin);
         let before = plugin.stats();
         let candidates = pool(4);
-        // The shortest any decision took on the wall clock whose `init` made
-        // no instance: none where each made one.
+        // The shortest any decision took on the wall clock whose `init` made no instance: none
+        // where each made one. An `init` the host ended at its frame's deadline is an instantiation
+        // begun and no instance made, in a decision that took the frame or more on that clock: a
+        // try that counts fewer instances than it began, where each decision that made none took
+        // that long, is made again.
         let mut made_none: Option<std::time::Duration> = None;
         for seed in 1..=64 {
             plugin.forget_instance();
@@ -759,12 +705,10 @@ fn a_lazy_init_is_read_against_the_init_frame_under_a_request_with_no_budget() {
     });
 }
 
-/// A lazy `init` is in the sample of the decision that paid it, and in no
-/// later one. This `init` is three quarters of the decision's budget by its
-/// fuel; one cold decision pays it and sixty-four warm ones follow on the
-/// thread. The window of sixty-four holds one slow sample and opens nothing.
-/// An `init` time carried from one decision into the next would make every
-/// sample slow, and the window's first read would open the breaker.
+/// A lazy `init` is in the sample of the decision that paid it, and in no later one. This `init` is
+/// three quarters of the budget by its fuel; one cold decision pays it and sixty-four warm ones
+/// follow on the thread, so the window of sixty-four holds one slow sample and opens nothing. An
+/// `init` time carried into the next decision would make every sample slow and open the breaker.
 #[test]
 fn a_lazy_inits_time_is_in_the_sample_of_the_decision_that_paid_it_alone() {
     const CALIBRATION: u64 = 10;
@@ -799,14 +743,12 @@ fn a_lazy_inits_time_is_in_the_sample_of_the_decision_that_paid_it_alone() {
     );
 }
 
-/// A lazy `init`'s frame is in the frames of the decision that paid it, and
-/// in no later one. A guest whose three stages each burn nine tenths of
-/// their frame pays its `init` in one cold decision, and sixty-four warm
-/// ones follow on the thread, under a request that states no budget. Each
-/// warm sample is past half of the four frames of its own calls, and the
-/// ring's first read opens the breaker. Read over those frames and the first
-/// decision's init frame, 100 ms more, each would be under half of them, and
-/// nothing would open.
+/// A lazy `init`'s frame is in the frames of the decision that paid it, and in no later one. A
+/// guest whose three stages each burn nine tenths of their frame pays its `init` in one cold
+/// decision, then sixty-four warm ones follow on the thread under a request that states no budget.
+/// Each warm sample is past half of the four frames of its own calls and the ring's first read
+/// opens the breaker; read over those frames plus the first decision's 100 ms init frame, each
+/// would be under half and nothing would open.
 #[test]
 fn a_lazy_inits_frame_is_in_the_frames_of_the_decision_that_paid_it_alone() {
     let runtime = runtime();
@@ -858,14 +800,12 @@ fn a_lazy_inits_frame_is_in_the_frames_of_the_decision_that_paid_it_alone() {
     );
 }
 
-/// A decision that pays an `init` and charges no call is read over the init
-/// frame alone, whatever the calls of an earlier decision left on its
-/// thread. One warm decision makes four calls under one-second frames. Then
-/// the `init` of sixty-four cold slots spins its frame out, the plugin's own
-/// failure each time under a threshold of a hundred: 100 ms of the init
-/// frame's 100 ms. The ring's first read opens the breaker by its latency
-/// rule. Read over the four seconds of the first decision's frames beside
-/// the init frame, no sample would be slow.
+/// A decision that pays an `init` and charges no call is read over the init frame alone, whatever
+/// calls an earlier decision left on its thread. One warm decision makes four calls under
+/// one-second frames; then the `init` of sixty-four cold slots each spins its frame out (the
+/// plugin's own failure, under a threshold of a hundred): 100 ms of 100 ms. The ring's first read
+/// opens the breaker by its latency rule; read over the first decision's four seconds of frames
+/// beside the init frame, no sample would be slow.
 #[test]
 fn an_inits_sample_is_read_over_the_init_frame_alone_behind_a_decision_that_charged_calls() {
     let (clock, _runtime, plugin) = plugin_whose_init_asks(0, |row| {
@@ -915,30 +855,13 @@ fn an_inits_sample_is_read_over_the_init_frame_alone_behind_a_decision_that_char
     );
 }
 
-/// A call its own bound ended marks its decision, and no later one. A cold
-/// slot's first decision ends a score that spins at the plugin's own bound:
-/// the plugin's failure. Its sample is under half of its frames at both its
-/// ends, the init frame among them, so it arms nothing. The next decision
-/// on the thread pays an `init` the host holds past half the budget: its
-/// sample is slow by time nothing read alone, and it is counted with the
-/// unread calls. That holds where the held `init` keeps its instance and its
-/// calls follow under what the budget has left, and where it refuses and is
-/// all the decision pays. Read with the earlier decision's mark, neither
-/// would be counted.
-///
-/// The first decision's score ends on the clock. A runner that keeps its
-/// thread off the CPU as long as the plugin's frame makes that sample one
-/// slow by time nothing read, which arms the thread: such a try says so and
-/// is made again, [`TRIES`] at most.
-///
-/// The first decision's instance is a lazy `init`, on the wall clock: one
-/// the host ended at its frame's deadline is the one instantiation the
-/// decision began and no instance made, and no score runs. Such a try says
-/// so and is made again as well. The count tells it from a try that stands:
-/// the clock reads the init frame's length or more for both, as a score
-/// that ran takes the plugin's own frame, which is as long. A close's
-/// rebuild is a second instantiation, behind a score that ran: no part of
-/// this witness.
+/// A call its own bound ended marks its decision, and no later one. A cold slot's first decision
+/// ends a score that spins at the plugin's own bound (the plugin's failure); its sample is under
+/// half its frames at both ends, the init frame among them, so it arms nothing. The next decision
+/// on the thread pays an `init` the host holds past half the budget: slow by time nothing read, so
+/// it is counted unread, whether the held `init` keeps its instance (its calls follow under what
+/// the budget has left) or refuses and is all the decision pays. Read with the earlier mark,
+/// neither would be counted.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_call_its_own_bound_ended_marks_no_later_decision() {
@@ -982,8 +905,13 @@ fn a_call_its_own_bound_ended_marks_no_later_decision() {
                 );
                 (on_the_wall, off_the_cpu)
             };
-            // The score spins a whole frame of its own, under a request
-            // that states no budget.
+            // The score spins a whole frame of its own, under a request that states no budget. The
+            // first decision's instance is a lazy `init` on the wall clock: one the host ended at
+            // its frame's deadline is the one instantiation begun and no instance made, and no
+            // score runs. The count tells it from a try that stands: the clock reads the init
+            // frame's length or more for both, as a score that ran takes the plugin's own frame. A
+            // close's rebuild is a second instantiation behind a score that ran: no part of this
+            // witness.
             let stood = plugin.stats();
             let (took, off_the_cpu) = decide_cold(1, u32::MAX);
             let first = plugin.stats();
@@ -1002,6 +930,8 @@ fn a_call_its_own_bound_ended_marks_no_later_decision() {
                 return false;
             }
             let frame = std::time::Duration::from_micros(u64::from(OWN_FRAME_MICROS));
+            // A runner that keeps the thread off the CPU as long as the plugin's frame makes the
+            // first sample slow by time nothing read, which arms the thread.
             if off_the_cpu >= frame && made < TRIES {
                 made_again(
                     CASE,
@@ -1029,25 +959,13 @@ fn a_call_its_own_bound_ended_marks_no_later_decision() {
     }
 }
 
-/// A sample slow by time nothing read is in its window as it is: the rule
-/// keeps a second one out, it excuses none. This `init` burns the same fuel
-/// on every cold slot, and a decision's budget sets what share of it that
-/// is. The first decision's `init` also waits on a host call past half its
-/// budget, with its fuel a third of it: slow at its high end alone, the
-/// sample is counted with the unread calls and arms the thread. Thirty-two
-/// decisions follow whose `init` is three quarters of the budget by its
-/// fuel, then thirty-one where it is a quarter. The window of sixty-four
-/// holds thirty-three slow samples and the held one is its median: it
-/// reads slow, and the breaker opens at the sixty-fourth. Taken at its low
-/// end the held sample would leave thirty-two, and the window would open
-/// nothing.
-///
-/// Every sample of the window is an `init` on the wall clock. A runner that
-/// keeps a decision's thread off the CPU half its budget can end that
-/// `init` there, or make its sample a second one slow by time nothing read:
-/// the window then holds one slow sample less and opens nothing. Such a try
-/// says so and is made again, [`TRIES`] at most. The last try asserts
-/// whatever it read.
+/// A sample slow by time nothing read is in its window as it is: the rule keeps a second one out,
+/// it excuses none. The first decision's `init` waits on a host call past half its budget with its
+/// fuel a third of it: slow at its high end alone, it is counted unread and arms the thread.
+/// Thirty-two decisions follow whose `init` is three quarters of the budget by fuel, then
+/// thirty-one where it is a quarter. The window of sixty-four holds thirty-three slow samples and
+/// the held one is its median: it reads slow and the breaker opens at the sixty-fourth. Taken at
+/// its low end the held sample would leave thirty-two and nothing would open.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_sample_slow_by_time_nothing_read_is_in_its_window_as_it_is() {
@@ -1112,6 +1030,9 @@ fn a_sample_slow_by_time_nothing_read_is_in_its_window_as_it_is() {
         let opens_before_the_last = plugin.stats().breaker_opens;
         held |= decide_cold(64, 0, quarter) >= micros(quarter / 2);
         let s = plugin.stats();
+        // A runner that keeps a decision's thread off the CPU half its budget can end an `init`
+        // there, or make its sample a second one slow by time nothing read: the window then holds
+        // one slow sample less and opens nothing.
         if held && made < TRIES {
             made_again(CASE, "a decision's thread was off the CPU half its budget");
             return false;
@@ -1133,23 +1054,14 @@ fn a_sample_slow_by_time_nothing_read_is_in_its_window_as_it_is() {
     });
 }
 
-/// A cold slot's `init` the remainder clamps, held by the host as well: a
-/// 2 ms decision whose `init` waits 4 ms for the host, so the wall bound's
-/// tick ends it under its clamp when the wait returns. The draw is the
-/// whole remainder; the plugin's sample is the time of this `init` as of
-/// any other, at its two ends. On a thread nothing armed that is its clock,
-/// twice the budget, over a fuel nowhere near it: slow by time nothing read
-/// alone, it is counted with the unread calls and arms the thread. The
-/// second such `init` is read, and its time is what its thread had, a
-/// fraction of the budget: the wait is the host's. So two such decisions in
-/// a window of sixty-four are one sample past the budget, and the ring's
-/// tail, its second-slowest sample, opens nothing; before that rule they
-/// were two, and it opened. The close's rebuild waits as long and is no
-/// sample. That the breaker stays shut is asserted where neither cold
-/// decision's thread had the budget on the CPU. A rebuild is an `init`, on
-/// the wall clock: a try whose counts read otherwise, where the host says
-/// its frame's deadline ended one, says so and is made again ([`tried`]),
-/// and the last try asserts.
+/// A cold slot's `init` the remainder clamps, held by the host as well: a 2 ms decision whose
+/// `init` waits 4 ms for the host, so the wall bound's tick ends it under its clamp when the wait
+/// returns. The draw is the whole remainder. On a thread nothing armed, the sample is the time of
+/// this `init` at both ends: its clock, twice the budget, over a fuel nowhere near it, so it is
+/// slow by time nothing read and arms the thread. The second such `init` is read, and its time is
+/// what its thread had, a fraction of the budget (the wait is the host's). So two such decisions in
+/// a window of sixty-four are one sample past the budget, and the ring's tail, its second-slowest
+/// sample, opens nothing. The close's rebuild waits as long and is no sample.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn two_clamped_inits_the_host_holds_are_one_slow_sample() {
@@ -1253,29 +1165,20 @@ fn runtime_steered_for(steer: &Arc<AtomicU8>, asks: &Arc<AtomicU8>) -> Arc<Runti
     )
 }
 
-/// A cold slot's `init` that traps at once, and would not trap again, while
-/// the decision has less than the init frame left: its charge stays below
-/// the remainder, so the clamp did not end it. It is the `init`'s own
-/// failure, as under its full frame: one count on the breaker, the charge
-/// drawn, and the neighbour opened behind it is asked on what the decision
-/// has left. No budget is spent and the close rebuilds nothing, so a trap
-/// the rebuild would not meet again is counted all the same. The slack is
-/// the 90 ms decision: an instantiation that takes that long on the wall
-/// clock reads as the clamp's, whether a runner held its thread off its
-/// core or slowed it there. The thread's own clock can count that time the
-/// thread's ([`loaded`] says where), so the witness is read on the wall
-/// clock, a term of the `init`'s charge. A try says so and is made again
-/// ([`tried`]) where one of its two decisions took half its budget or more
-/// on that clock and the cold plugin counted the budget spent, or behind
-/// the first decision its neighbour. Every other read is asserted, and so
-/// is the last try's.
+/// A cold slot's `init` that traps at once, and would not trap again, while the decision has less
+/// than the init frame left: its charge stays below the remainder, so the clamp did not end it. It
+/// is the `init`'s own failure, as under its full frame: one count on the breaker, the charge
+/// drawn, and the neighbour is asked on what the decision has left. No budget is spent and the
+/// close rebuilds nothing, so a trap the rebuild would not meet again is counted all the same.
 #[test]
 fn a_cold_init_that_traps_short_of_its_clamp_is_its_own_failure() {
     const CASE: &str = "a cold init that traps short of its clamp";
     const HELD: &str = "a plugin counted the decision's budget spent, and the decision took half its budget or more on the wall clock";
     const BUDGET_MICROS: u32 = 90_000;
-    // Charges by time spend a budget of 90 ms no sooner than 90 ms have
-    // passed on the wall clock: the witness asks for half of them.
+    // Charges by time spend a 90 ms budget no sooner than 90 ms have passed on the wall clock; the
+    // witness asks for half. An instantiation that takes that long reads as the clamp's, whether a
+    // runner held the thread off its core or slowed it there, and the thread's own clock can count
+    // that time as the thread's (see `loaded`): so it is read on the wall clock.
     let half = std::time::Duration::from_micros(u64::from(BUDGET_MICROS) / 2);
     tried(|made| {
         let clock = Arc::new(AtomicU8::new(0));

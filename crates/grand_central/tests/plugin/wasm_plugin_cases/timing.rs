@@ -1,6 +1,15 @@
-//! The clock on a call: a hold of the host excuses lateness and never a
-//! fault, what a hold short of late leaves of the budget and of a window, an
-//! arming and its length, and a destructor's own bound.
+//! The clock on a call: a hold of the host excuses lateness and never a fault, what a hold short of
+//! late leaves of the budget and of a window, an arming and its length, and a destructor's own
+//! bound.
+//!
+//! In these cases the first held call on an unarmed thread has no reading of its start: it is
+//! counted unread and arms the thread. Later held calls on an armed thread are read, and the host's
+//! stall. Counts of failures are exact; the `unread` and `stalls` tallies are floors unless a test
+//! says otherwise, since a hold of the runner's own is a hold too. A claim that holds only where
+//! the thread's own clock shows the runner did not intervene (a share of the budget on the CPU, a
+//! hold past the case's own) is asserted only there, and otherwise `excused`. A stop of the whole
+//! process that lands inside the case's own hold makes that sleep end on the CPU: the thread's
+//! clock moves by about the hold, and that time is the call's by any reading.
 
 use std::sync::Arc;
 
@@ -61,23 +70,18 @@ fn a_slow_destructor_within_its_own_bound_opens_nothing() {
     assert!(plugin.is_warm());
 }
 
-/// A destructor the host holds past its bound is not ended: the bound counts
-/// the time its thread had the CPU. The guest's log line is a host call, and
-/// the case holds the thread in it for four bounds, off the CPU whatever the
-/// load, in two decisions. The promise is exact in both: the destructor
-/// finishes, the instance stays, the pick is the guest's, and nothing counts
-/// on the breaker (one failure would open it). The two tallies are floors,
-/// for a hold of the runner's own is a hold too: the first hold has no
-/// reading of its start, so it is unread and arms the thread; the second is
-/// read, and is the host's.
+/// A destructor the host holds past its bound is not ended: the bound counts the time its thread
+/// had the CPU. The guest's log line is a host call, and the case holds the thread in it for four
+/// bounds, off the CPU whatever the load, in two decisions. In both the destructor finishes, the
+/// instance stays, the pick is the guest's, and nothing counts on the breaker (one failure would
+/// open it).
 ///
-/// A runner that stops the whole process makes another lawful world: the
-/// kernel's stop path runs on each stopped thread's own clock (about this
-/// destructor's whole bound in a process of two hundred threads), so the
-/// held destructor is a call whose thread had its bound. The case reads its
-/// thread's clock across each decision: where the clock says the thread had
-/// the bound, that world's two outcomes are asserted by their counts and the
-/// run says which in one line; a count off anywhere else fails.
+/// A runner that stops the whole process makes another lawful world: the kernel's stop path runs on
+/// each stopped thread's own clock (about this destructor's whole bound in a process of two hundred
+/// threads), so the held destructor is a call whose thread had its bound. The case reads its
+/// thread's clock across each decision: where the clock says the thread had the bound, that world's
+/// two outcomes are asserted by their counts and the run says which in one line; a count off
+/// anywhere else fails.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_destructor_the_host_held_past_its_bound_is_not_ended() {
@@ -176,17 +180,13 @@ fn a_destructor_the_host_held_past_its_bound_is_not_ended() {
     kept(counts, &stats, "no hold");
 }
 
-/// A stage call the host holds past its frame is not ended, so the instance
-/// stays and nothing fails. Three scores are held, three budgets each. The
-/// first has no reading of its start: it is unread, its decision's sample is
-/// the time it took, and it arms the thread. The other two are read: each is
-/// the host's, and its decision's sample is the plugin's own time, never the
-/// hold. So the ring of sixty-four holds one slow sample and opens nothing;
-/// sampled by the wall clock the three are its slowest, and the second
-/// slowest opens the breaker. The decision's deadline stays real: the pick
-/// after a held score finds the budget spent and falls back, nobody's
-/// failure. The promise is exact; the tallies are floors, for a hold of the
-/// runner's own is a hold too.
+/// A stage call the host holds past its frame is not ended, so the instance stays and nothing
+/// fails. Three scores are held, three budgets each. The first is unread, its decision's sample is
+/// the time it took, and it arms the thread. The other two are read: each is the host's, and its
+/// decision's sample is the plugin's own time, never the hold. So the ring of sixty-four holds one
+/// slow sample and opens nothing; sampled by the wall clock the three would be its slowest, and the
+/// second slowest would open the breaker. The decision's deadline stays real: the pick after a held
+/// score finds the budget spent and falls back, nobody's failure.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_stage_the_host_held_past_its_frame_fails_nothing_and_opens_nothing() {
@@ -239,25 +239,14 @@ fn a_stage_the_host_held_past_its_frame_fails_nothing_and_opens_nothing() {
     );
 }
 
-/// A hold excuses lateness, never a fault. A score the host holds past its
-/// frame that then traps by itself is the plugin's failure: the trap is
-/// counted, the instance goes and the breaker is told, both times, and the
-/// breaker opens at its threshold of two. The first held score has no
-/// reading of its start: it is unread and arms the thread, as any late call
-/// no reading covers. The second is read, the host held it, and its trap is
-/// still its own: no stall is counted for it. That count is exact where the
-/// case's own witness says no hold but the case's two fell in its decisions:
-/// a hold of the runner's own on a call that answered is a stall too. The
-/// two decisions run under the helper's budget, which no hold spends: the
-/// score's bound is still the plugin's frame, so the case's hold makes it
-/// late.
-///
-/// The first trap is short of the breaker's threshold, so its decision's
-/// close rebuilds the slot: an `init`, on the wall clock. One the host ended
-/// at the init frame's deadline leaves the slot cold, where the second
-/// decision would begin an instantiation of its own. Such a try says so and
-/// is made again ahead of that decision ([`the_close_rebuilt`]). Each
-/// decision's hold is asked ahead of it, so such a try leaves none standing.
+/// A hold excuses lateness, never a fault. A score the host holds past its frame that then traps by
+/// itself is the plugin's failure: the trap is counted, the instance goes and the breaker is told,
+/// both times, and the breaker opens at its threshold of two. The second score is read and the host
+/// held it, but its trap is still its own: no stall is counted for it. That count is exact where
+/// the case's own witness says no hold but the case's two fell in its decisions: a hold of the
+/// runner's own on a call that answered is a stall too. The two decisions run under the helper's
+/// budget, which no hold spends: the score's bound is still the plugin's frame, so the case's hold
+/// makes it late.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_score_the_host_held_that_then_traps_is_the_plugins_failure_and_no_stall() {
@@ -308,8 +297,12 @@ fn a_score_the_host_held_that_then_traps_is_the_plugins_failure_and_no_stall_in_
             (traps, 0, 2),
             "decision {seed}: the held score's trap is the plugin's and its instance went (try {made}): {stats:?}"
         );
-        // The first decision's close rebuilds the slot; the second opens the
-        // breaker, and its close makes none.
+        // The first trap is short of the breaker's threshold, so its decision's close rebuilds the
+        // slot: an `init`, on the wall clock. One the host ended at the init frame's deadline
+        // leaves the slot cold, where the second decision would begin an instantiation of its own:
+        // such a try is made again ahead of that decision (`the_close_rebuilt`), and each
+        // decision's hold is asked ahead of it, so it leaves none standing. The second decision
+        // opens the breaker, and its close makes no rebuild.
         if seed == 1 && !the_close_rebuilt(CASE, &plugin, off_the_cpu, made) {
             return false;
         }
@@ -338,14 +331,11 @@ fn a_score_the_host_held_that_then_traps_is_the_plugins_failure_and_no_stall_in_
     true
 }
 
-/// One decision of a plugin at the slow calibration whose score the host
-/// holds for `held` inside its log line and whose pick then burns. A burn is
-/// 117 ms of fuel-time there, more than `held` leaves of the decision's
-/// `budget_micros`, so the pick runs out under the decision's remainder. One
-/// failure opens the plugin's breaker: an opening is a failure the breaker
-/// was told. Returns the plugin, its engine and the case's own witness: the
-/// decision took no longer than the hold and half of what the hold leaves,
-/// so a remainder reached the pick and the route is the case's to assert.
+/// One decision at the slow calibration: the score is held for `held` inside its log line and the
+/// pick then burns 117 ms of fuel-time, more than `held` leaves of `budget_micros`, so it runs out
+/// under the remainder. One failure opens the breaker, so an opening is a failure it was told.
+/// Returns the plugin, its engine and the witness: the decision took no longer than the hold and
+/// half of what the hold leaves, so a remainder reached the pick and the route is the case's.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn burn_after_a_hold(
     name: &str,
@@ -384,16 +374,13 @@ fn burn_after_a_hold(
     (plugin, engine, took < held + left / 2)
 }
 
-/// Whether the close rebuilt the instance a run-out dropped. Two other
-/// worlds are lawful, and a run in either asserts that world's counts here,
-/// says so, and asserts no more. A host that holds the decision's thread
-/// past the case's own hold can end the budget inside the score: the pick
-/// has no grant and is not called, nothing runs out and the instance stays.
-/// Only a run whose witness is silent can be that one (`quiet`: a remainder
-/// reached the pick). And the rebuild is an `init`, judged under its own
-/// frame on the wall clock: one the host holds for that frame fails, and
-/// that failure is the breaker's, where the run-out itself told it nothing.
-/// That run says so with the host's own line.
+/// Whether the close rebuilt the instance a run-out dropped. Two other lawful worlds assert their
+/// own counts here, say so, and assert no more. In one the host held the decision's thread past the
+/// case's own hold and the budget ended inside the score: the pick has no grant and is not called,
+/// nothing runs out and the instance stays; only a run with `quiet` false can be that one (`quiet`:
+/// a remainder reached the pick). In the other the rebuild, an `init` judged under its own frame on
+/// the wall clock, is held for that frame and fails: the failure is the breaker's, where the
+/// run-out told it nothing, and the run says so with the host's own line.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rebuilt(case: &str, plugin: &Plugin, quiet: bool) -> bool {
     let stats = plugin.stats();
@@ -428,24 +415,18 @@ fn rebuilt(case: &str, plugin: &Plugin, quiet: bool) -> bool {
     false
 }
 
-/// Time nothing read draws the decision's remainder, never the plugin's own
-/// spend. A score the host holds for nearly half of the decision's budget is
-/// short of late, so nothing reads the thread's clock for it and its own
-/// spend is its fuel, not the time it took. The pick's burn then needs more
-/// than the hold left and runs out: the decision's budget is spent, the
-/// interrupted instance goes and the breaker is told nothing, for the plugin
-/// spent a burn's fuel of a budget the host's hold ended. Charged the hold,
-/// the plugin's spend with the grant reached the budget and the run-out was
-/// its own failure. Nothing said whether the time before the run-out was a
-/// hold or the plugin's own past its fuel, so the run-out is counted with
-/// the calls nothing read and arms the thread: a second score, held past its
-/// bound this time, has a reading of its start and is the host's stall,
-/// where a thread that was not armed counts it unread too. The promise is
-/// exact in every run where the pick ran out and the close rebuilt the
-/// dropped instance (a hold past the whole budget leaves the pick no call,
-/// and a rebuild that fails is a failure of `init`, the breaker's: either
-/// run says so); the route is asserted where the case's witness says a
-/// remainder reached the pick.
+/// Time nothing read draws the decision's remainder, never the plugin's own spend. A score the host
+/// holds for nearly half of the decision's budget is short of late, so nothing reads the thread's
+/// clock for it and its own spend is its fuel, not the time it took. The pick's burn then needs
+/// more than the hold left and runs out: the decision's budget is spent, the interrupted instance
+/// goes and the breaker is told nothing, for the plugin spent a burn's fuel of a budget the host's
+/// hold ended. Charged the hold, the plugin's spend with the grant would reach the budget and the
+/// run-out would be its own failure. Nothing says whether the time before the run-out was a hold or
+/// the plugin's own past its fuel, so the run-out is counted with the calls nothing read and arms
+/// the thread: a second score, held past its bound this time, has a reading of its start and is the
+/// host's stall, where a thread that was not armed counts it unread too. The count is exact in
+/// every run where the pick ran out and the close rebuilt the dropped instance (`rebuilt` names the
+/// two other runs); the route is asserted where the witness says a remainder reached the pick.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_burn_that_runs_out_under_what_a_hold_short_of_late_left_is_the_decisions_budget_spent() {
@@ -563,13 +544,10 @@ fn a_burn_that_runs_out_under_what_an_unread_late_hold_left_is_the_decisions_bud
     }
 }
 
-/// A hold excuses a decline as it does an answer: the guest said the stage
-/// does not apply, late because the host held it. Two scores the host holds
-/// past the frame, each declining after its log line: both are declines,
-/// nothing fails, the instance is kept and the breaker is told nothing. The
-/// first has no reading of its start and is unread; the second is read, and
-/// the host's stall. The decline count is exact; the two late tallies are
-/// floors, for a hold of the runner's own is a hold too.
+/// A hold excuses a decline as it does an answer: the guest said the stage does not apply, late
+/// because the host held it. Two scores the host holds past the frame each decline after their log
+/// line: both are declines, nothing fails, the instance is kept and the breaker is told nothing.
+/// The first is unread; the second is read, and the host's stall. The decline count is exact.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_score_the_host_held_that_then_declines_is_a_decline_and_the_hosts_stall() {
@@ -616,19 +594,10 @@ fn a_score_the_host_held_that_then_declines_is_a_decline_and_the_hosts_stall() {
     );
 }
 
-/// Sixty-four decisions of a plugin whose score the host holds inside its
-/// log line for six tenths of the decision's budget, short of late. With
-/// `arm`, the first is held past the frame instead: unread, it arms the
-/// thread. Returns the plugin and the case's two witnesses. The thread's own
-/// clock across each decision says none had a quarter of the budget on the
-/// CPU. The same clock says whether the window's faults are the runner's:
-/// each fell in a decision held short whose thread was off the CPU for its
-/// hold and half of what the hold leaves of the budget, where the calls
-/// after the score run out under what is left. The case's hold is off the
-/// CPU and a decision's own work is not: a call that work ends is the
-/// host's fault, however long its decision took. A budget spent with no
-/// call failed is the runner's wherever the time went: the hold leaves
-/// four tenths of the budget, and the clock alone took the rest.
+/// Sixty-four decisions of a plugin whose score the host holds inside its log line for six tenths
+/// of the decision's budget, short of late; with `arm`, the first is held past the frame instead:
+/// unread, it arms the thread. Returns the plugin and two witnesses: by the thread's own clock no
+/// decision had a quarter of the budget on the CPU, and the window's faults are the runner's.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn one_window_of_short_holds(name: &str, arm: bool) -> (Arc<Plugin>, bool, bool) {
     let runtime = runtime();
@@ -647,10 +616,11 @@ fn one_window_of_short_holds(name: &str, arm: bool) -> (Arc<Plugin>, bool, bool)
     } else {
         hold(name, short, 64);
     }
-    // What a short hold leaves of the budget bounds the calls after the
-    // score. A decision whose thread was off the CPU for its hold and half
-    // of that again was held by the runner too, and a call that runs out in
-    // it ran out under what the runner left.
+    // What a short hold leaves of the budget bounds the calls after the score. A decision whose
+    // thread was off the CPU for its hold and half of that again was held by the runner too, and a
+    // call that runs out in it ran out under what the runner left. The case's hold is off the CPU
+    // and a decision's own work is not: a call that work ends is the host's fault, however long the
+    // decision took.
     let late = short + (frame - short) / 2;
     // Such a call is the decision's budget spent and no fault of the
     // plugin's, so the witness reads that count beside the two faults. The
@@ -692,11 +662,10 @@ fn one_window_of_short_holds(name: &str, arm: bool) -> (Arc<Plugin>, bool, bool)
     (plugin, cheap, by_the_runner > 0 && by_the_host == 0)
 }
 
-/// How many windows of short holds a case makes at most. A window is
-/// sixty-four decisions, each with its budget on the wall clock: on a host
-/// loaded past its cores the runner spends a budget in one window of a few,
-/// and three such windows in a row are not rare there. Twelve are, and a
-/// host that spends a budget in every window still fails the case.
+/// How many windows of short holds a case makes at most. Each decision's budget runs on the wall
+/// clock: where the runner spends a budget in a window, three such windows in a row are not rare on
+/// a host loaded past its cores; twelve are. A host that does so in every window still fails the
+/// case.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const WINDOWS: u32 = 12;
 
@@ -725,25 +694,18 @@ fn a_window_of_short_holds(case: &str, name: &str, arm: bool) -> (Arc<Plugin>, b
     }
 }
 
-/// A reading gives a call one time, late or not. On an armed thread a score
-/// the host holds for six tenths of the decision's budget is short of late,
-/// and its time is what its thread had, not the hold: sixty-three such
-/// decisions are no slow samples. The ring of sixty-four holds one slow
-/// sample, the unread call that armed the thread, and opens nothing. The
-/// unread tally is one: the event that arms a thread is counted once, at
-/// the arming, and on an armed thread nothing is counted again, a hold of
-/// the runner's own included (it is read).
-/// That the breaker stays shut is asserted where the case's witness says no
-/// decision had a quarter of the budget on the CPU: a stop of the whole
-/// process is off the CPU by the thread's own clock, but one that lands
-/// inside the case's own hold makes that sleep end on the CPU: the clock
-/// moves by about the hold, and that time is the call's by any reading.
-/// A call that runs out is the host's fault unless its decision's thread
-/// was off the CPU for its short hold and half of what the hold leaves of
-/// the budget: a hold of the runner's own past that reaches the remainder
-/// the later calls run under. A decision's budget spent with no call failed
-/// is the runner's too. A window whose faults are all the runner's says so
-/// and is made again, [`WINDOWS`] windows at most.
+/// A reading gives a call one time, late or not. On an armed thread a score the host holds for six
+/// tenths of the decision's budget is short of late, and its time is what its thread had, not the
+/// hold: sixty-three such decisions are no slow samples, so the ring of sixty-four holds one slow
+/// sample (the unread call that armed the thread) and opens nothing. The unread tally is one:
+/// nothing on an armed thread is counted again, a hold of the runner's own included (it is read).
+///
+/// That the breaker stays shut is asserted where the case's witness says no decision had a quarter
+/// of the budget on the CPU. A call that runs out is the host's fault unless its decision's thread
+/// was off the CPU for its short hold and half of what the hold leaves of the budget: a hold of the
+/// runner's own past that reaches the remainder the later calls run under. A decision's budget
+/// spent with no call failed is the runner's too. A window whose faults are all the runner's is
+/// made again, [`WINDOWS`] windows at most.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_hold_short_of_late_on_an_armed_thread_is_no_slow_sample() {
@@ -781,19 +743,16 @@ fn a_hold_short_of_late_on_an_armed_thread_is_no_slow_sample() {
     }
 }
 
-/// The other end of the same interval. On a thread nothing armed no reading
-/// covers a call, and nothing tells a hold of the host from a guest slow in
-/// what its fuel does not price that answers in time: the ring takes the
-/// time the call took. So the first of the same sixty-four scores, held for
-/// six tenths of the budget and not late, is a sample slow by time nothing
-/// read alone: past half the budget by the time the score took, nowhere
-/// near it by its fuel. It is counted with the unread calls and arms the
-/// thread, and the sixty-three after it are read as the armed window's are:
-/// the ring holds one slow sample and opens nothing. A guest
-/// slow by itself is slow by those readings and opens all the same (the
-/// case of the guest slow in what fuel does not price). That the breaker
-/// stays shut is asserted under the armed case's witness. A window whose
-/// faults are the runner's by the same reading is made again.
+/// The other end of the same interval. On a thread nothing armed no reading covers a call, and
+/// nothing tells a hold of the host from a guest slow in what its fuel does not price: the ring
+/// takes the time the call took. So the first of the same sixty-four scores, held for six tenths of
+/// the budget and not late, is a sample slow by time nothing read alone: past half the budget by
+/// the time the score took, nowhere near it by its fuel. It is counted with the unread calls and
+/// arms the thread, and the sixty-three after it are read as the armed window's are: the ring holds
+/// one slow sample and opens nothing. A guest slow by itself is slow by those readings and opens
+/// all the same (the case of the guest slow in what fuel does not price). That the breaker stays
+/// shut is asserted under the armed case's witness; a window whose faults are the runner's by the
+/// same reading is made again.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_window_of_holds_short_of_late_on_a_thread_nothing_armed_is_one_slow_sample() {
@@ -830,14 +789,12 @@ fn a_window_of_holds_short_of_late_on_a_thread_nothing_armed_is_one_slow_sample(
     }
 }
 
-/// An arming at a decision's close lasts the ring's own length and no
-/// longer: the sample that armed the thread and the 127 after it, so the
-/// next sample no reading covers overwrites the first. A score the host
-/// holds for six tenths of the budget is short of late. At the first
-/// decision its sample is slow by time nothing read: counted, it arms the
-/// thread. At the 128th the thread is still armed: the hold is read and
-/// counts nothing. At the 129th the arm has fallen: the same hold is
-/// counted again, and arms again.
+/// An arming at a decision's close lasts the ring's own length and no longer: the sample that armed
+/// the thread and the 127 after it, so the next sample no reading covers overwrites the first. A
+/// score held for six tenths of the budget is short of late. At the first decision its sample is
+/// slow by time nothing read: counted, it arms the thread. At the 128th the thread is still armed:
+/// the hold is read and counts nothing. At the 129th the arm has fallen: the same hold is counted
+/// again, and arms again.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_arming_at_a_close_lasts_the_rings_length_and_no_longer() {
@@ -885,22 +842,16 @@ fn an_arming_at_a_close_lasts_the_rings_length_and_no_longer() {
     );
 }
 
-/// Where the host reads a thread's clock, no hold opens a neighbour's
-/// breaker either. A scorer the host holds inside its log line for seven
-/// tenths of the budget, short of late, in thirty-three of its first
-/// sixty-four decisions, in front of a scorer that spins. The first held
-/// score is a sample slow by time nothing read alone: it is counted with
-/// the unread calls and arms the thread, and the thirty-two after it are
-/// read, so the held scorer's window holds one slow sample and reads no
-/// slow median. A held decision leaves the spinner three
-/// tenths of the budget, a sample under half, so the spinner's first window
-/// reads no slow median either and its second opens it: the case decides
-/// until that opening. That the held scorer stays shut, and that the unread
-/// tally is the one arming, is asserted where no held decision's thread had
-/// the hold's own length on the CPU: the spinner behind a hold has what the
-/// hold left and two ticks, and a stop of the whole process that lands
-/// inside the case's own hold makes that sleep end on the CPU, where the
-/// time is the call's by any reading.
+/// Where the host reads a thread's clock, no hold opens a neighbour's breaker either. A scorer the
+/// host holds inside its log line for seven tenths of the budget, short of late, in thirty-three of
+/// its first sixty-four decisions, sits in front of a scorer that spins. The first held score is
+/// counted with the unread calls and arms the thread, and the thirty-two after it are read, so the
+/// held scorer's window holds one slow sample and reads no slow median. A held decision leaves the
+/// spinner three tenths of the budget, a sample under half, so the spinner's first window reads no
+/// slow median either and its second opens it: the case decides until that opening. That the held
+/// scorer stays shut, and that the unread tally is the one arming, is asserted where no held
+/// decision's thread had the hold's own length on the CPU: the spinner behind a hold has what the
+/// hold left and two ticks.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_scorer_held_short_of_late_through_half_a_window_before_a_spinner_stays_shut() {
@@ -982,22 +933,16 @@ fn a_scorer_held_short_of_late_through_half_a_window_before_a_spinner_stays_shut
     );
 }
 
-/// The ring's tail is its second-slowest sample, so two samples past the
-/// budget open a window. Under a budget that is no whole number of ticks a
-/// score the host holds past the budget and short of late (the budget in
-/// whole ticks) is no late call, and on a thread nothing armed its decision
-/// is sampled at the time the score took. The first such sample is slow by
-/// time nothing read alone: it is counted with the unread calls and arms
-/// the thread. The second held score is read, and its time is what its
-/// thread had. So a window of sixty-four with two held scores holds one
-/// slow sample and opens nothing; before that rule it held two, and opened.
-/// A hold the runner stretches to late arms the thread by the late call's
-/// own rule, and the counts are the same. That nothing ran out and the
-/// breaker stays shut is asserted where no decision's thread had half the
-/// budget on the CPU: a stop of the whole process that lands inside the
-/// case's own hold makes that sleep end on the CPU, the thread's clock
-/// moves by about the hold, and a held score that had its bound by that
-/// reading is ended as the plugin's own.
+/// The ring's tail is its second-slowest sample, so two samples past the budget open a window.
+/// Under a budget that is no whole number of ticks, a score the host holds past the budget and
+/// short of late (the budget in whole ticks) is no late call, and on a thread nothing armed its
+/// decision is sampled at the time the score took. The first such sample is slow by time nothing
+/// read alone: it is counted with the unread calls and arms the thread. The second held score is
+/// read, and its time is what its thread had. So a window of sixty-four with two held scores holds
+/// one slow sample and opens nothing. A hold the runner stretches to late arms the thread by the
+/// late call's own rule, and the counts are the same. That nothing ran out and the breaker stays
+/// shut is asserted where no decision's thread had half the budget on the CPU: a held score that
+/// had its bound by that reading is ended as the plugin's own.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn two_scores_held_past_a_small_budget_and_short_of_late_are_one_slow_sample() {
@@ -1147,17 +1092,14 @@ fn least_ticker_wait_since(
         .min()
 }
 
-/// The most a thread can have had outside the kernel of `had`, its CPU
-/// time over a span in which `/proc` counted `outside` ticks outside the
-/// kernel and `inside` ticks inside it. The two counts are whole ticks,
-/// where the host counts each time by itself: the time outside is then
-/// under one tick more than its count, and the time inside over one tick
-/// less. So it is `had` in the proportion of one tick more outside to the
-/// two counts' sum, which needs no tick's length, and all of `had` where no
-/// tick was counted inside the kernel. A host that splits a thread's whole
-/// time by the side each of its timer ticks found the thread on gives an
-/// estimate of the two, and this is then no bound: over a few ticks it can
-/// read under what the thread had outside the kernel.
+/// The most a thread can have had outside the kernel of `had`, its CPU time over a span in which
+/// `/proc` counted `outside` ticks outside the kernel and `inside` ticks inside it. The counts are
+/// whole ticks, so the time outside is under one tick more than its count and the time inside over
+/// one tick less: it is `had` in the proportion of one tick more outside to the two counts' sum,
+/// which needs no tick's length, and all of `had` where no tick was counted inside the kernel. A
+/// host that splits a thread's whole time by the side each of its timer ticks found the thread on
+/// gives an estimate of the two, and this is then no bound: over a few ticks it can read under what
+/// the thread had outside the kernel.
 fn outside_the_kernel_at_most(
     had: std::time::Duration,
     (outside, inside): (u32, u32),
@@ -1223,34 +1165,27 @@ fn other_world(case: &str, what: &str) {
     println!("{case}: this run asserted another lawful world: {what}");
 }
 
-/// A destructor that fills its memory without end: little fuel per fill, so
-/// its fuel frame never ends it. Its bound on the clock is its own, in
-/// milliseconds, not the decision's frame: a decision at a 100 ms budget is
-/// not stretched by one; the run-out drops the instance and the close
-/// rebuilds it. A destructor is a watched call: its bound counts the time
-/// its thread had the CPU, so the case reads the clock the bound counts.
-/// It ends at a tick, and a ticker ticks once a millisecond while a call is
-/// in flight: a destructor far past its bound had no tick for that long. A
-/// ticker the runner kept from the CPU was runnable all that time, and the
-/// kernel counts what a thread waits on a runqueue: a decision whose ticker
-/// waited half of what the destructor had says so and is made again,
-/// [`TRIES`] at most. A ticker its host parked, never woke or left asleep
-/// waited on none: by that witness the run is red at once. The last try is
-/// red whatever its ticker waited: a ticker that shares its destructor's
-/// core waits there and ticks all the same.
+/// A destructor that fills its memory without end: little fuel per fill, so its fuel frame never
+/// ends it. Its bound on the clock is its own, in milliseconds, not the decision's frame: a
+/// decision at a 100 ms budget is not stretched by one; the run-out drops the instance and the
+/// close rebuilds it. The bound counts the time its thread had the CPU, so the case reads the clock
+/// the bound counts. It ends at a tick, and a ticker ticks once a millisecond while a call is in
+/// flight: a destructor far past its bound had no tick for that long.
 ///
-/// The clock the case reads runs over the whole decision, and the close's
-/// rebuild is in it: an `init`, bounded by the init frame on the wall
-/// clock. A rebuild the host says it ended at that frame's deadline had the
-/// frame, and its try is made again ([`the_close_rebuilt`]). A rebuild that
-/// succeeds leaves no word of the host, however slow it was on its core,
-/// and the thread's clock does not tell its time from the fill's. The case
-/// reads one thing more: the fill is the guest's own work, outside the
-/// kernel. A decision past the limit whose thread can have had less than
-/// the limit outside the kernel, by `/proc`'s whole ticks, had the rest
-/// elsewhere than in the fill: it says so and is made again as well. A
-/// rebuild slow outside the kernel reads as the fill, and that try is red.
-/// The last try is red whatever the kernel had.
+/// A try is made again, [`TRIES`] at most, where:
+/// - the decision took the limit or more and its ticker waited on a runqueue for half of what the
+///   destructor had (the runner kept it from the CPU, and the kernel counts that wait).
+/// - the decision took the limit or more and its thread can have had less than the limit outside
+///   the kernel, by `/proc`'s whole ticks: the fill is the guest's own work, outside the kernel,
+///   so the rest was elsewhere.
+/// - the host says it ended the close's rebuild, an `init`, at the init frame's deadline on the
+///   wall clock ([`the_close_rebuilt`]); the clock the case reads runs over the rebuild too.
+///
+/// A ticker its host parked, never woke or left asleep waited on none: by that witness the run is
+/// red. A rebuild that succeeds leaves no word of the host and its time is not told from the
+/// fill's: one slow outside the kernel reads as the fill, and that try is red. The last try is red
+/// whatever its ticker waited or the kernel had: a ticker that shares its destructor's core waits
+/// there and ticks all the same.
 #[test]
 fn a_destructors_bound_is_its_own_not_the_decisions_frame() {
     const CASE: &str = "a destructor's bound";
