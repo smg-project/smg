@@ -530,9 +530,9 @@ async fn lag_recovery_and_clear_do_not_recreate_series_or_reintern_a_removed_wor
         assert!(is_interned(url_recover));
 
         registry.remove(&id);
-        drop(worker);
         assert!(series.is_retired(url_recover));
         assert!(!is_interned(url_recover));
+        drop(worker);
         series.run_upkeep();
         assert!(!series.is_retired(url_recover));
 

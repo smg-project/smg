@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     identity::basic::Worker,
     metrics::{
-        intern_model_label,
+        intern_model_label, series,
         writers::{engine_pd_mask, intern_string, registered_engine_role, Metrics},
     },
     registry::{worker_model_ids, Generation, WorkerRegistry},
@@ -53,15 +53,18 @@ impl EngineGauges {
 
     pub(super) fn clear_url<G: Generation>(&mut self, registry: &WorkerRegistry<G>, url: &str) {
         if let Some((url, prev)) = self.written.remove_entry(url) {
-            if let Some(_live) = live_worker(registry, &url) {
+            let live = live_worker(registry, &url);
+            if live.is_some() || series::installed().is_none() {
                 clear_written(&url, &prev);
             }
         }
     }
 
     pub(super) fn clear_all<G: Generation>(&mut self, registry: &WorkerRegistry<G>) {
+        let plain_recorder = series::installed().is_none();
         for (url, prev) in self.written.drain() {
-            if let Some(_live) = live_worker(registry, &url) {
+            let live = live_worker(registry, &url);
+            if live.is_some() || plain_recorder {
                 clear_written(&url, &prev);
             }
         }
