@@ -108,8 +108,9 @@ async fn a_name_that_is_no_rule_refuses_the_start() {
 }
 
 /// The connection of a worker to its engine, as a case scripts it: whether
-/// this side refuses the engine's certificate as things stand, and whether
-/// a handshake with it passes the rules in use.
+/// this side refuses the engine's certificate as things stand, whether a
+/// handshake with it passes the rules in use, and whether the engine then
+/// serves the gateway.
 #[derive(Clone, Default)]
 struct Engine(Arc<Script>);
 
@@ -125,6 +126,8 @@ struct Script {
     panics: AtomicBool,
     /// Whether the next look at the refusal clears it.
     cleared_at_a_look: AtomicBool,
+    /// Whether the engine refuses the gateway's certificate.
+    refuses_the_gateway: AtomicBool,
 }
 
 impl Engine {
@@ -180,6 +183,13 @@ impl Engine {
     fn admit_after_the_next_look(&self) {
         self.0.cleared_at_a_look.store(true, Ordering::Release);
     }
+
+    /// Whether the engine refuses the gateway's certificate from here on.
+    /// Its rules are its own: this side's handshake passes all the same,
+    /// and the engine ends the connection under the call.
+    fn refuse_the_gateway(&self, refuses: bool) {
+        self.0.refuses_the_gateway.store(refuses, Ordering::Release);
+    }
 }
 
 #[async_trait]
@@ -206,8 +216,9 @@ impl EngineConnection for Engine {
     }
 
     /// A health call dials. A handshake that passes clears the refusal, as
-    /// the channel's does, and the engine then refuses the call itself:
-    /// its method list for the gateway holds no health check.
+    /// the channel's does. An engine that refuses the gateway then ends
+    /// the connection under the call. One that serves it refuses the call
+    /// itself: its method list for the gateway holds no health check.
     async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
         self.0.dials.fetch_add(1, Ordering::AcqRel);
         assert!(
@@ -226,6 +237,11 @@ impl EngineConnection for Engine {
             ));
         }
         self.stand(None);
+        if self.0.refuses_the_gateway.load(Ordering::Acquire) {
+            return Err(tonic::Status::unavailable(
+                "the connection was closed under the call",
+            ));
+        }
         Err(tonic::Status::permission_denied(
             "the gateway may not call the health check",
         ))
@@ -344,11 +360,11 @@ async fn is_put_back(worker: &Arc<dyn Worker>, within: Duration) -> bool {
     .is_ok()
 }
 
-/// A worker whose health checks are off is put back by the first handshake
-/// that passes, whatever its engine then answers: here the engine refuses
-/// the health call itself. The worker is back at that handshake, and not
-/// one interval later. While this side refuses the engine's certificate,
-/// each dial leaves the worker out.
+/// A worker whose health checks are off is put back by the first call its
+/// engine answers over a handshake that passes, whatever the answer: here
+/// the engine refuses the health call itself. The worker is back at that
+/// call, and not one interval later. While this side refuses the engine's
+/// certificate, each dial leaves the worker out.
 #[tokio::test(start_paused = true)]
 async fn a_handshake_that_passes_puts_the_worker_back_whatever_its_engine_answers() {
     let engine = Engine::refused();
@@ -375,10 +391,11 @@ async fn a_handshake_that_passes_puts_the_worker_back_whatever_its_engine_answer
 /// A dial that this side refuses fails as a lost connection does, for
 /// whoever dialled: the worker's event stream and its load poll among them.
 /// So a refusal of a few seconds leaves the worker vetoed as unreachable.
-/// The step that puts the worker back ends that veto, or the worker would
-/// be ready and never chosen: this engine sends nothing unasked and refuses
-/// the gateway's health call, so nothing else is heard from it. The same
-/// holds where another's handshake passed first and the wait dialled none.
+/// The answer that puts the worker back ends that veto, or the worker
+/// would be ready and never chosen: this engine sends nothing unasked and
+/// refuses the gateway's health call, so nothing else is heard from it. The
+/// same holds where another's handshake passed first: the wait finds no
+/// refusal, and asks the engine all the same.
 #[tokio::test(start_paused = true)]
 async fn a_worker_put_back_is_no_longer_vetoed_as_unreachable() {
     for passed_at_anothers_dial in [false, true] {
@@ -397,10 +414,7 @@ async fn a_worker_put_back_is_no_longer_vetoed_as_unreachable() {
         }
         waits.rules_changed();
         assert!(is_put_back(&worker, every(&worker) / 2).await);
-        assert_eq!(
-            engine.dials() - dials,
-            usize::from(!passed_at_anothers_dial)
-        );
+        assert_eq!(engine.dials() - dials, 1);
         assert_eq!(
             worker.stall_reason(),
             None,
@@ -408,6 +422,85 @@ async fn a_worker_put_back_is_no_longer_vetoed_as_unreachable() {
         );
         assert!(worker.is_available());
     }
+}
+
+/// This side's rules pass the engine again, and the engine refuses the
+/// gateway: its own rules ask for another certificate. In TLS 1.3 this
+/// side's handshake passes all the same, and clears the refusal. The engine
+/// ends the connection under the call, which fails as a lost connection
+/// does. Nothing was heard from the engine: the worker stays out and
+/// vetoed, and is asked again at each round. The first call the engine
+/// answers puts the worker back and ends the veto.
+#[tokio::test(start_paused = true)]
+async fn an_engine_that_refuses_the_gateway_leaves_its_worker_out_until_it_answers() {
+    let engine = Engine::refused();
+    let (registry, _id, worker) = registry_over(&engine);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
+    assert!(!is_put_back(&worker, 2 * every(&worker)).await);
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+
+    engine.admit();
+    engine.refuse_the_gateway(true);
+    let dials = engine.dials();
+    waits.rules_changed();
+    assert!(
+        !is_put_back(&worker, 3 * every(&worker)).await,
+        "the worker is back in service, and its engine serves the gateway no call"
+    );
+    assert_eq!(worker.peer_refusal(), None, "this side's handshake passed");
+    assert!(engine.dials() - dials >= 3, "the engine is asked again");
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+
+    // The engine's rules are corrected: no file of this side changes, and
+    // the wait's next round finds the answer.
+    engine.refuse_the_gateway(false);
+    assert!(is_put_back(&worker, 2 * every(&worker)).await);
+    assert_eq!(worker.stall_reason(), None);
+    assert!(worker.is_available());
+}
+
+/// The mesh states the worker ready while the wait's call runs, after a
+/// handshake passed at another's dial. The engine then answers the wait.
+/// The worker is the wait's no more, and the status is the mesh's word.
+/// The answer is heard all the same: it ends the veto the refused dials
+/// left, which nothing else would end for an engine that sends nothing
+/// unasked.
+#[tokio::test(start_paused = true)]
+async fn an_answer_ends_the_veto_of_a_worker_another_put_in_service() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
+    assert!(!is_put_back(&worker, 2 * every(&worker)).await);
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+
+    // The wait's call is held on its way.
+    let dials = engine.dials();
+    engine.admit();
+    engine.hold();
+    waits.rules_changed();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(engine.dials() - dials, 1);
+
+    // Another's handshake passes, and the mesh's pass states the worker
+    // ready, before the engine answers the wait.
+    engine.stand(None);
+    registry.transition_status(&id, WorkerStatus::Ready);
+    assert!(!worker.is_available(), "ready, and vetoed still");
+    engine.let_go();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    assert_eq!(
+        worker.stall_reason(),
+        None,
+        "the engine answered, and its worker is vetoed as unreachable still"
+    );
+    assert!(worker.is_available());
+    assert!(
+        waits.waiting.lock().is_empty(),
+        "the wait goes on over a worker another put in service"
+    );
 }
 
 /// The mesh raises the revision of a worker in place while the wait runs,
@@ -920,8 +1013,8 @@ fn a_wait_looks_at_its_worker_after_the_step_that_takes_it_out() {
 /// The step that puts a worker back ends its wait, under the worker's lock.
 /// The mesh takes the worker out for its health in the moment after, before
 /// the wait looks at it again. The worker is the wait's no more: a wait
-/// that went on would put it back at its next round, with no handshake
-/// asked, as nothing refuses its certificate. And when the rules refuse the
+/// that went on would put it back at its next round, where its engine
+/// answers and nothing refuses its certificate. And when the rules refuse the
 /// worker again, no count is left of the wait that ended: one starts.
 #[tokio::test(start_paused = true)]
 async fn the_step_that_puts_a_worker_back_ends_its_wait() {

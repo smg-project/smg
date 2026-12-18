@@ -18,9 +18,9 @@
 //! chooses it, and neither does the fallback for a pool whose every worker
 //! is vetoed. Its health probes dial under the rules in use, so the first
 //! probes that pass put it back. A worker whose health checks are off has
-//! no probe: it is dialled here instead, at each change of the rules and at
-//! its health check interval, and the first handshake that passes puts it
-//! back (`readmit`), whatever its engine answers: it was in service
+//! no probe: its engine is asked here instead, at each change of the rules
+//! and at its health check interval, and the first call the engine answers
+//! puts it back (`readmit`), whatever the answer: it was in service
 //! unasked before. A model left with no worker for this reason answers
 //! 503 `no_trusted_workers`.
 //!
@@ -43,7 +43,7 @@ use std::{
 
 use openai_protocol::worker::WorkerStatus;
 use parking_lot::Mutex;
-use smg_grpc_client::{require_tls, set_tls_dial, unset_tls_dial, TLS_ALPN};
+use smg_grpc_client::{is_transport_failure, require_tls, set_tls_dial, unset_tls_dial, TLS_ALPN};
 use smg_peer_tls::{Names, PeerTrust, Watch, POST_QUANTUM};
 use smg_worker::{
     health::liveness,
@@ -56,7 +56,7 @@ use smg_worker::{
 use tokio::{
     runtime::Handle,
     sync::{broadcast, watch},
-    time::sleep,
+    time::{sleep, timeout},
 };
 use tracing::{debug, info, warn};
 
@@ -168,8 +168,8 @@ impl Counted {
     /// of it. The mesh may take it out for its health a moment later. A
     /// wait that looked at its worker then, and went on for a worker out
     /// of service, would put it back at its next round: nothing refuses
-    /// the certificate, so no handshake is asked, and the mesh's word
-    /// would be undone.
+    /// the certificate, its engine answers, and the mesh's word would be
+    /// undone.
     fn ends(&self) {
         self.ended.store(true, Ordering::Release);
         self.forget();
@@ -488,7 +488,7 @@ fn demote_if_refused(
         worker = worker.redacted_url(),
         refusal,
         "the worker's certificate does not pass the rules of grpcs:// workers: \
-         it is out of service until a handshake with it passes"
+         it is out of service until it passes them and its engine answers"
     );
     if !health.disable_health_check {
         return;
@@ -543,9 +543,29 @@ fn under_its_lock<T>(
 }
 
 /// Puts back in service a worker that [`demote_refused`] took out and that
-/// no health probe will: its health checks are off. The worker is dialled
-/// at each change of the rules and every `every`, under the rules in use,
-/// and the first handshake that passes makes it ready again.
+/// no health probe will: its health checks are off. The worker's engine is
+/// asked at each change of the rules and every `every`, over a dial under
+/// the rules in use, and the first call it answers makes the worker ready
+/// again ([`engine_answers`]).
+///
+/// A handshake that passes is not enough. In TLS 1.3 this side's handshake
+/// is over before the engine has read the gateway's certificate, and an
+/// engine that refuses the gateway ends the connection under the first
+/// call. The handshake says that this side's rules pass the engine. Only
+/// an answer says that the engine serves the gateway. A call that ends
+/// with no answer leaves the worker out, and its engine is asked again at
+/// the next round.
+///
+/// An answer counts as a health probe that passed
+/// ([`liveness::on_probe_passed`]), whoever states the worker's status.
+/// Each dial this side refused failed as a lost connection does, for the
+/// worker's event stream and its load poll too, and a few seconds of those
+/// leave the worker vetoed as unreachable. A stream that connects again
+/// ends no such veto before it delivers. An engine that sends nothing
+/// unasked, and whose method list refuses the gateway's other calls, would
+/// stay vetoed: ready, and never chosen. The answer ends the veto and
+/// promotes no worker: the status is written under the worker's lock
+/// ([`put_back`]).
 ///
 /// The wait ends with the step that puts its worker back ([`put_back`]).
 /// It ends too with the worker `demoted`: once it is gone, another is laid
@@ -579,19 +599,20 @@ async fn readmit(
         if counted.is_over(&registry, &worker) {
             return;
         }
-        // The health check of a refused worker dials, whatever its
-        // settings, and a dial that passes clears the refusal. What the
-        // engine answers is not asked: the worker's health checks are off,
-        // and it was in service unasked until the rules refused it.
-        let _ = worker.check_health_async().await;
-        if put_back(&registry, &counted, &worker) == Dialled::PutBack {
-            info!(
-                worker = worker.redacted_url(),
-                "the worker's certificate passes the rules of grpcs:// workers again: \
-                 it is back in service"
-            );
+        // What the engine answers is not weighed: the worker's health
+        // checks are off, and it was in service unasked until the rules
+        // refused it.
+        if engine_answers(&worker).await {
+            liveness::on_probe_passed(&worker);
+            if put_back(&registry, &counted, &worker) == Dialled::PutBack {
+                info!(
+                    worker = worker.redacted_url(),
+                    "the worker's certificate passes the rules of grpcs:// workers again: \
+                     it is back in service"
+                );
+            }
         }
-        // Asked again, whatever the dial left. A wait that put its worker
+        // Asked again, whatever the call left. A wait that put its worker
         // back, or found it its own no more, is over with that step. One
         // whose worker was stated ready by another, and is refused still,
         // goes on.
@@ -601,10 +622,41 @@ async fn readmit(
     }
 }
 
-/// What a dial of [`readmit`] left of its worker.
+/// Whether the engine of `worker` answers a call: its health call, asked
+/// on the worker's connection whatever the worker's settings, within the
+/// worker's health timeout. The call dials where the connection is refused
+/// or gone, and a handshake that passes clears the refusal.
+///
+/// An answer is the engine's verdict, of either kind, or its own refusal
+/// of the call. An engine whose method list for the gateway holds no
+/// health check answers `PERMISSION_DENIED`: it served the gateway's
+/// connection to say so.
+///
+/// No answer is a call that ended with its connection: a dial that failed
+/// or that this side refused, a connection the engine closed under the
+/// call, a call that ran out of time. The code tells a connection that is
+/// gone ([`liveness::is_connection_code`]): an engine that answers
+/// `UNAVAILABLE` itself reads as gone too, as it does for its polls and
+/// its streams. The status's source tells a failure below gRPC that tonic
+/// gave a code of the engine's own ([`is_transport_failure`]).
+async fn engine_answers(worker: &Arc<dyn Worker>) -> bool {
+    let Ok(Some(engine)) = worker.engine_connection().await else {
+        return false;
+    };
+    let within = Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
+    match timeout(within, engine.health_answer()).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(status)) => {
+            !liveness::is_connection_code(status.code()) && !is_transport_failure(&status)
+        }
+        Err(_) => false,
+    }
+}
+
+/// What a round of [`readmit`] whose engine answered left of its worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dialled {
-    /// A handshake passed: the worker is ready again.
+    /// Nothing refuses the worker: it is ready again.
     PutBack,
     /// This side still refuses the worker's certificate: it waits.
     Waits,
@@ -630,14 +682,6 @@ enum Dialled {
 /// taken out for its health in between, and would put it back. So the step
 /// is never dropped for a revision raised ahead of the lock
 /// ([`under_its_lock`]).
-///
-/// A worker put back counts as heard from ([`liveness::on_contact`]). Each
-/// dial this side refused failed as a lost connection does, for the
-/// worker's event stream and its load poll too, and a few seconds of those
-/// leave the worker vetoed as unreachable. A stream that connects again
-/// ends no such veto before it delivers. An engine that sends nothing
-/// unasked, and whose method list refuses the gateway's other calls, would
-/// stay vetoed: ready, and never chosen.
 fn put_back(registry: &WorkerRegistry, counted: &Counted, worker: &Arc<dyn Worker>) -> Dialled {
     let dialled = under_its_lock(registry, &counted.id, worker, |standing| {
         if !Arc::ptr_eq(standing, worker) {
@@ -659,14 +703,10 @@ fn put_back(registry: &WorkerRegistry, counted: &Counted, worker: &Arc<dyn Worke
         }
     });
     // No worker stands under the id, or another does.
-    let dialled = dialled.unwrap_or_else(|| {
+    dialled.unwrap_or_else(|| {
         counted.ends();
         Dialled::Moved
-    });
-    if dialled == Dialled::PutBack {
-        liveness::on_contact(worker);
-    }
-    dialled
+    })
 }
 
 #[cfg(test)]

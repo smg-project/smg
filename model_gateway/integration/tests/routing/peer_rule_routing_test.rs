@@ -589,9 +589,9 @@ async fn a_worker_is_chosen_again_after_a_handshake_that_passes() {
 }
 
 /// A worker whose health checks are off has no probe to bring it back. The
-/// rules' follower dials it instead: while the deny list holds it, it stays
-/// out, and off the list it is chosen again at the first handshake that
-/// passes.
+/// rules' follower asks its engine instead: while the deny list holds it,
+/// it stays out, and off the list it is chosen again at the first call its
+/// engine answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_without_health_checks_is_chosen_again_after_a_handshake_that_passes() {
     let engine = Engine::start(MODEL).await;
