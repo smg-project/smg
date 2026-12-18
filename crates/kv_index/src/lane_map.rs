@@ -2,17 +2,15 @@
 //! keeps them for the chain index, and the place a block lives ([`BlockRef`]).
 //!
 //! An open-addressing table of 16-byte slots (engine hash, run id, offset) with a one-byte tag
-//! per slot beside them: a keyed home slot, linear probing over the tags (dense, so a probe
-//! run of several slots reads one cache line and touches a slot only when its tag matches), at
-//! most three quarters full so every probe run ends at an empty tag, doubling growth, and
-//! backward-shift deletion so steady churn (an engine storing and evicting at the same rate for
-//! hours) never accumulates tombstones. Removals and insertions come in batches of an event's
-//! blocks: the home slots of the next keys are prefetched a few keys ahead so their cache misses
-//! overlap instead of serialising.
+//! per slot beside them:
+//! - a keyed home slot, then linear probing over the tags; the tags are dense, so a probe run of
+//!   several slots reads one cache line and a slot is touched only when its tag matches;
+//! - at most three quarters full, so every probe run ends at an empty tag; doubling growth;
+//! - backward-shift deletion, so steady churn never accumulates tombstones;
+//! - batches (an event's blocks) prefetch the home slots a few keys ahead, so misses overlap.
 //!
 //! Semantics match a hash map: a key maps to at most one place, `insert` replaces, `remove` of an
-//! absent key is a no-op, iteration yields every entry once. A differential test against a hash
-//! map model under random operations keeps the backshift right.
+//! absent key is a no-op, iteration yields every entry once.
 
 use crate::{block::SequenceHash, keyed, prefetch::prefetch_read};
 
@@ -118,7 +116,7 @@ impl ChainBlockMap {
     }
 
     /// [`Self::probe`] given the mixed `key`, which an insert keeps for the tag of the slot it
-    /// fills. Walks the tags; a slot is read only when its tag matches.
+    /// fills.
     #[inline]
     fn probe_mixed(&self, key: u64, mixed: u64) -> Result<usize, usize> {
         let mask = self.mask();
@@ -250,8 +248,7 @@ impl ChainBlockMap {
         Some(removed)
     }
 
-    /// Ask the cache for the home slot of a key, given its mixed form, before the key is used:
-    /// a prefetch hint, so the misses of a batch overlap instead of serialising.
+    /// Prefetch hint for the home slot of a mixed key, so the misses of a batch overlap.
     #[inline]
     fn touch(&self, mixed: u64) {
         if !self.slots.is_empty() {
@@ -261,9 +258,9 @@ impl ChainBlockMap {
         }
     }
 
-    /// Remove every key of a batch, reporting each present one's location, with the home slots
-    /// touched `AHEAD` keys early. Each key is mixed once, at its touch, and waits in a ring of
-    /// `AHEAD` words until its turn.
+    /// Remove every key of a batch, reporting each present one's location. Home slots are touched
+    /// `AHEAD` keys early; each key is mixed once, at its touch, and waits in a ring of `AHEAD`
+    /// words.
     pub(crate) fn remove_all(
         &mut self,
         keys: &[SequenceHash],
@@ -289,11 +286,11 @@ impl ChainBlockMap {
         }
     }
 
-    /// Insert `count` consecutive blocks starting at `first` for the keys given, with the home
-    /// slots touched `AHEAD` keys early and each key mixed once, as in [`Self::remove_all`]: the
-    /// lane map writes of one store. A key already present moves to its new place and `on_moved`
-    /// sees its old and new places (a block the engine stored again at the same place passes
-    /// through here unchanged).
+    /// Insert consecutive blocks starting at `first` for the keys given: the lane map writes of one
+    /// store. Home slots and mixing are batched as in [`Self::remove_all`]. A key already present
+    /// moves to its new place and `on_moved` sees its old and new places; a key stored again at
+    /// the same `BlockRef` gets no call. A changed `BlockRef` need not be a move (a split forwards
+    /// places), so the caller filters with `forwards_to`.
     pub(crate) fn insert_run(
         &mut self,
         keys: impl ExactSizeIterator<Item = SequenceHash> + Clone,

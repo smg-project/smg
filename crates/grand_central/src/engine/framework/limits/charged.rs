@@ -19,12 +19,11 @@ pub(super) enum Again {
     Unsized = 1 << (LIMIT_BITS + 2),
 }
 
-/// Body size and a 16-bit cached estimate capped at the body size.
-/// The cached part is exact for bodies under 65,536 tokens. For longer bodies,
-/// round down in units that double for each extra bit of body size ([`shift`]).
-/// The rounding error is at most one part in 32,768 of the body.
-/// Charge the rounded part as cached and the rest to the costlier uncached budget so
-/// settlement can correct each input budget against exactly what was charged.
+/// Body size and a 16-bit cached estimate capped at the body size. The cached part is exact
+/// for bodies under 65,536 tokens; for longer bodies it rounds down in units that double per
+/// extra bit of body size ([`shift`]), an error of at most 1/32,768 of the body. Charge the rounded part as
+/// cached and the rest to the costlier uncached budget, so settlement corrects each input
+/// budget against exactly what was charged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Held {
     tokens: u32,
@@ -54,9 +53,9 @@ const fn shift(tokens: u32) -> u32 {
     (u32::BITS - tokens.leading_zeros()).saturating_sub(u16::BITS)
 }
 
-/// A 16-byte record of one admission's token charge. For a previously charged request,
-/// later decisions of the call, retries and ticket turns receive no original record.
-/// [`Self::again`] rebuilds it without a second charge.
+/// A 16-byte record of one admission's token charge. Later decisions of a charged call,
+/// retries and ticket turns receive no original record; [`Self::again`] rebuilds it without
+/// a second charge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Charged {
     /// Tenant fingerprint used as the counter key, zero if the request names no tenant.
@@ -246,9 +245,8 @@ pub(crate) fn true_up(
 }
 
 /// `charged` is the cached portion of the charge in tokens, or `None` where the budgets take
-/// none of the prompt; usage by kind still counts it. [`true_up`] skips an end with no tokens.
-/// Plain limits read only the total adjustment, `delta`. Limits by kind also settle
-/// each budget and count usage by kind even when [`Again::Taking`] suppresses refunds.
+/// none of the prompt; usage by kind still counts it. Limits by kind settle each budget and
+/// count usage by kind even when [`Again::Taking`] suppresses refunds.
 #[inline(never)]
 fn true_up_by_kind(
     limits: &[Limit],

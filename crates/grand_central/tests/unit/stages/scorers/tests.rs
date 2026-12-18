@@ -191,6 +191,12 @@ fn a_report_age_limit_preserves_the_stages_methods() {
         fn front_wise(&self) -> bool {
             true
         }
+        fn orders_by_its_rows(&self) -> bool {
+            true
+        }
+        fn orders_by_its_rows_at(&self, phase: Phase) -> bool {
+            phase == Phase::Prefill
+        }
         fn owns(&self) -> bool {
             true
         }
@@ -315,6 +321,15 @@ fn a_report_age_limit_preserves_the_stages_methods() {
     assert!(bare.weighs_every_holder());
     assert!(wrapped.weighs_every_holder());
     assert_eq!(wrapped.front_wise(), bare.front_wise());
+    assert!(bare.orders_by_its_rows());
+    assert!(wrapped.orders_by_its_rows());
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        assert_eq!(
+            wrapped.orders_by_its_rows_at(phase),
+            bare.orders_by_its_rows_at(phase),
+            "{phase:?}"
+        );
+    }
     assert_eq!(wrapped.owns(), bare.owns());
     assert_eq!(own(wrapped.as_ref()), own(&bare));
     assert_eq!(wrapped.spread(), bare.spread());

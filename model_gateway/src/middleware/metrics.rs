@@ -1,12 +1,11 @@
 //! HTTP metrics collection (SMG Layer 1 metrics).
 //!
-//! `HttpMetricsLayer` wraps the inner service to record per-request duration plus the in-flight
-//! connection count via `InFlightRequestTracker`. The path label is the matched axum route
-//! template (or `"other"` when unmatched) to bound metric cardinality. It is the outermost layer
-//! with a duty that ends with the response body, and the one that wraps the body: the
-//! `EdgeBody` it builds carries this layer's in-flight guard and response count with what the
-//! layers inside hand it (the request span, the admission permit, the SSE keep-alive), so a
-//! streamed frame crosses one wrapper.
+//! `HttpMetricsLayer` records per-request duration and the in-flight connection count via
+//! `InFlightRequestTracker`. The path label is the matched axum route template (or `"other"` when
+//! unmatched) to bound metric cardinality. It is the outermost layer with a duty that ends with
+//! the response body, and the one that wraps the body: the `EdgeBody` it builds carries this
+//! layer's in-flight guard and response count with what the inner layers hand it (the request
+//! span, the admission permit, the SSE keep-alive), so a streamed frame crosses one wrapper.
 //!
 //! `smg_http_responses_total` counts a request once, when its outcome is known:
 //! - the response's status once the response has gone out in full (see `BodyProgress`);
@@ -76,10 +75,9 @@ fn error_code_label(response: &Response) -> &str {
 pub const CLIENT_CLOSED_REQUEST_STATUS: u16 = 499;
 pub const CLIENT_CLOSED_REQUEST_CODE: &str = "client_closed_request";
 
-/// The `error_code` of a response whose body failed after its head was out: the sample keeps
-/// the head's status; a gateway error code the head carried stays, else this code names the
-/// failure. Shared with the type the SSE error event gives a stream the worker failed, so the
-/// two names cannot drift.
+/// The `error_code` of a response whose body failed after its head was out (a gateway error code
+/// the head carried stays). Shared with the SSE error event's type for a stream the worker
+/// failed, so the two names cannot drift.
 pub const BODY_FAILED_CODE: &str = STREAM_ERROR_TYPE;
 
 /// The length a response declares for its body: its `Content-Length`, else what the body
@@ -110,18 +108,16 @@ impl BodyProgress {
         }
     }
 
-    /// The length the response declared, when it did.
     pub(super) fn declared(&self) -> Option<u64> {
         self.declared
     }
 
-    /// The data bytes out so far.
     pub(super) fn sent(&self) -> u64 {
         self.sent
     }
 
-    /// A frame went out; `at_end` is the body's own word (`is_end_stream`) after it. Whether
-    /// the body has now gone out in full.
+    /// A frame went out; `at_end` is the body's `is_end_stream` after it. Whether the body has
+    /// now gone out in full.
     pub(crate) fn frame_out(&mut self, frame: &http_body::Frame<Bytes>, at_end: bool) -> bool {
         if let Some(data) = frame.data_ref() {
             self.sent = self.sent.saturating_add(data.len() as u64);
@@ -137,7 +133,6 @@ impl BodyProgress {
     }
 }
 
-/// Tower Layer for HTTP metrics collection (SMG Layer 1 metrics)
 #[derive(Clone)]
 pub struct HttpMetricsLayer {
     tracker: Arc<InFlightRequestTracker>,
@@ -160,7 +155,6 @@ impl<S> Layer<S> for HttpMetricsLayer {
     }
 }
 
-/// Tower Service for HTTP metrics collection
 #[derive(Clone)]
 pub struct HttpMetricsMiddleware<S> {
     inner: S,
@@ -191,15 +185,13 @@ where
         let tracker = Arc::clone(&self.in_flight_request_tracker);
         let guard = tracker.track_from(start);
         Metrics::set_http_connections_active(tracker.len());
-        // Counted once the outcome is known. Dropped with the future before the handler
-        // answered (what the server does with a request whose client closed the connection),
-        // it counts the request as closed by the client.
+        // Dropped with the future before the handler answered (what the server does when the
+        // client closed the connection), it counts the request as closed by the client.
         let outcome = ResponseOutcome::pending(path);
-        // The inner service is called here, not from the future, so the layer keeps no clone of
-        // the stack inside it per request (a clone of a route is a heap copy of the service in
-        // it) and boxes nothing around the route's future. The call runs under the stamp's sync
-        // scope and the future under its scoped future: the layers inside read the stamp from
-        // either.
+        // Called here, not from the future, so no per-request clone of the stack inside is kept
+        // (a clone of a route is a heap copy of its service) and nothing boxes the route's
+        // future. The call runs under the stamp's sync scope and the future under its scoped
+        // future: the layers inside read the stamp from either.
         DutyFuture::new(
             started.scope(started.sync_scope(|| self.inner.call(req))),
             EdgeDuty {
@@ -217,10 +209,9 @@ where
 /// local, with the edge's bookkeeping as its duty.
 pub type HttpMetricsFuture<F> = DutyFuture<F, EdgeDuty>;
 
-/// What the metrics layer holds for a request between its arrival and the route's answer: the
-/// edge's bookkeeping of the answer (the duration, the response head counted, the one body
-/// wrapper). Dropped with the future before the answer, it counts the request as closed by the
-/// client and releases its in-flight guard, setting the gauge from the tracker (`unanswered`).
+/// What the metrics layer holds for a request between its arrival and the route's answer.
+/// Dropped with the future before the answer, it counts the request as closed by the client and
+/// releases its in-flight guard, setting the gauge from the tracker (`unanswered`).
 pub struct EdgeDuty {
     method: &'static str,
     start: Instant,
@@ -243,7 +234,6 @@ impl Duty for EdgeDuty {
         let mut response = match answer {
             Ok(response) => response,
             Err(e) => {
-                // Decrement on error too.
                 drop(guard);
                 Metrics::set_http_connections_active(tracker.len());
                 outcome.forget();
@@ -256,8 +246,7 @@ impl Duty for EdgeDuty {
         // Hold the in-flight guard for the response BODY's lifetime, not the handler's:
         // streaming handlers return their response immediately and keep generating from a
         // detached task, and the guard is what `wait_for_drain()` and the age histogram
-        // observe. The outcome rides along: the response counts when its body ends, and as a
-        // client-closed request when the body is dropped before that.
+        // observe.
         let progress = BodyProgress::new(&response);
         let duties = BodyDuties::take(&mut response);
         // The head went out: at the access-log layer's stamp when that layer is in the stack
@@ -275,9 +264,9 @@ impl Duty for EdgeDuty {
         Ok(Response::from_parts(parts, body))
     }
 
-    /// The route never answered: the request's future was dropped (what the server does with a
-    /// request whose client closed the connection). The in-flight guard goes and the gauge
-    /// follows it; the outcome, dropped with the rest, counts the request as closed by the client.
+    /// The route never answered: the request's future was dropped (what the server does when the
+    /// client closed the connection). The guard goes and the gauge follows; the outcome, dropped
+    /// with the rest, counts the request as closed by the client.
     fn unanswered(self) {
         let Self { tracker, guard, .. } = self;
         // Drop before reading len() so the gauge reflects the decrement.
@@ -305,7 +294,6 @@ impl ResponseOutcome {
         }
     }
 
-    /// The path label the response counts under.
     pub(super) fn path(&self) -> &str {
         self.path.as_str()
     }
@@ -372,9 +360,9 @@ impl ResponseOutcome {
 
 impl Drop for ResponseOutcome {
     fn drop(&mut self) {
-        // Still pending at drop: the request's future went away before the handler answered,
-        // as the server does with a request whose client closed the connection (and, rarely,
-        // one whose handler panicked or that a forced shutdown cut: the module doc).
+        // Still pending at drop: the request's future went away before the handler answered, as
+        // the server does when the client closed the connection (and, rarely, when a handler
+        // panicked or a forced shutdown cut it: the module doc).
         self.client_closed();
     }
 }
@@ -401,7 +389,6 @@ pub(super) enum PathLabel {
 }
 
 impl PathLabel {
-    /// The label of a request: its matched route, or `"other"`.
     pub(super) fn of(extensions: &http::Extensions) -> Self {
         extensions
             .get::<MatchedPath>()
