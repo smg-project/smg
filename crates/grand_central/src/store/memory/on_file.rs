@@ -10,18 +10,15 @@
 //! left it.
 //!
 //! Under a turn the pass does one compare a side, and one lookup more where the caller names
-//! workers. It copies a kept side's plain fields into a heap sized before the first turn. It
-//! builds no row, allocates nothing and takes no other lock.
+//! workers; it builds no row, allocates nothing and takes no other lock.
 //!
-//! The pass reads a file as far as [`SIDES_A_TURN`] sides, so the hold is bounded whatever the
-//! file holds. A longer file is read that far, from its table's start and in its table's order: no
-//! read goes on where another stopped. That order is no order of age, and it moves as leases are
-//! filed and leave. The rest of the file is not seen, and the read says so: the longest on file
-//! are then those of the part read.
+//! A file longer than [`SIDES_A_TURN`] sides is read that far, from its table's start and in its
+//! table's order: no read goes on where another stopped. That order is no order of age, and it
+//! moves as leases are filed and leave. The rest of the file is not seen, and the read says so:
+//! the longest on file are then those of the part read.
 //!
 //! One more read, by no pass: each gateway's leases in flight, which every file keeps as its
-//! leases are filed and end ([`MemoryStore::in_flight_by_gateway`]). Under a file's turn it looks
-//! up the gateways it is asked, one at a time, [`GATEWAYS_A_TURN`] of them a hold.
+//! leases are filed and end ([`MemoryStore::in_flight_by_gateway`]).
 
 use std::{cmp::Ordering, collections::BinaryHeap, time::Instant};
 
@@ -34,8 +31,8 @@ use crate::{
     tracking::lease::{Lease, Side},
 };
 
-/// Most sides one pass reads of a file under one hold of its turn: a single's record counts one, a
-/// pair's two, whatever state they are in. A pass this far was measured under a millisecond.
+/// Most sides one pass reads of a file under one hold of its turn: a single's record counts one,
+/// a pair's two, whatever state they are in. A pass this far was measured under a millisecond.
 pub(crate) const SIDES_A_TURN: usize = 4_096;
 
 /// How many gateways one hold of a file's turn looks up in its count of leases in flight: as many
@@ -48,15 +45,13 @@ pub(crate) struct SideOnFile {
     /// When the side's lease was issued: a pair's two sides share it.
     pub(crate) issued_at: Instant,
     pub(crate) gateway: GatewayId,
-    /// The side's own lease.
     pub(crate) lease: Lease,
     /// The fingerprint of the request's id.
     pub(crate) request: u64,
     /// The worker the side books and the rank it books there.
     pub(crate) worker: WorkerId,
     pub(crate) dp_rank: u16,
-    /// The dispatch deadline of a side that waits for its dispatch, and none for a dispatched
-    /// side.
+    /// The dispatch deadline of a side that waits for its dispatch, none for a dispatched side.
     pub(crate) waits_until: Option<Instant>,
 }
 
@@ -198,11 +193,11 @@ impl<'a> Kept<'a> {
 
 impl MemoryStore {
     /// The sides in flight on file, the longest on file first: `most` of them at most, and
-    /// whether one was left out. Sides issued at one instant come by gateway, then by lease id, a
-    /// pair's prefill side first. With `workers`, the sides on those workers alone.
+    /// whether one was left out. Sides issued at one instant come in `Place` order. With
+    /// `workers`, the sides on those workers alone.
     ///
-    /// Operator snapshots and the standby's refund check take one turn per file.
-    /// With `(0, None)`, any live side or incomplete pass must still set `left_out`.
+    /// Operator snapshots and the standby's refund check take one turn per file. With `(0, None)`,
+    /// any live side or incomplete pass must still set `left_out`.
     pub(crate) fn longest_on_file(
         &self,
         most: usize,
