@@ -39,31 +39,26 @@ pub enum RemovalOrder {
     },
 }
 
-/// The bound of a step that waits a settle window. The window is a worker's
-/// own setting, known only at run time. A step with no timeout of its own
-/// runs under the workflow's default, and a window longer than that default
-/// would end the removal there and leave its workers draining. This bound is
-/// one day, and a longer window ends the removal at it.
-///
-/// A host that waits for a removal waits at least this long. A host that
-/// gave up earlier would report a failure while its run went on to remove
-/// the worker.
+/// The timeout of a step that waits a settle window: one day, where a longer window ends the
+/// removal. The window is a worker's own setting, known only at run time; under the workflow's
+/// default step timeout a longer one would end the removal there and leave its workers draining.
+/// A host that waits for a removal waits at least this long, or it would report a failure while
+/// its run went on to remove the worker.
 pub const SETTLE_STEP_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Builds the worker steps of a removal. Each step has one attempt.
 ///
-/// Use [`RemovalOrder::Registry`] when the registry owns membership. Add
-/// the host's cleanup steps after [`REMOVE_FROM_WORKER_REGISTRY_STEP`].
+/// Use [`RemovalOrder::Registry`] when the registry owns membership; add the host's cleanup
+/// steps after [`REMOVE_FROM_WORKER_REGISTRY_STEP`].
 ///
-/// Use [`RemovalOrder::Door`] when the host's store owns membership. The
-/// worker steps select workers and wait for them to settle. The host owns
-/// all writes to the registry and to worker status in this order.
+/// Use [`RemovalOrder::Door`] when the host's store owns membership. The worker steps select
+/// workers and wait for them to settle; the host owns all writes to the registry and to
+/// worker status in this order.
 ///
 /// Use [`StepDefinition::depends_on`] to add the host's drain after
-/// [`FIND_WORKERS_TO_REMOVE_STEP`] and the host's removal after
-/// [`SETTLE_DRAINED_WORKERS_STEP`]. The named drain must be present at
-/// registration and must fill [`WorkerRemovalWorkflowData::drained_workers`]
-/// with the workers it marked.
+/// [`FIND_WORKERS_TO_REMOVE_STEP`] and the host's removal after [`SETTLE_DRAINED_WORKERS_STEP`].
+/// The named drain must be present at registration and must fill
+/// [`WorkerRemovalWorkflowData::drained_workers`] with the workers it marked.
 pub fn worker_removal_workflow<H: WorkflowHost>(
     order: RemovalOrder,
 ) -> WorkflowDefinition<WorkerRemovalWorkflowData<H>> {
@@ -77,8 +72,6 @@ pub fn worker_removal_workflow<H: WorkflowHost>(
             .with_timeout(Duration::from_secs(10))
             .with_retry(single_attempt()),
         );
-    // Each wait carries its own bound: the window is known only at run
-    // time, and the workflow's default timeout would cut a longer one.
     match order {
         RemovalOrder::Registry => workflow
             .add_step(
@@ -326,9 +319,8 @@ mod tests {
         }
     }
 
-    /// A drain window longer than the workflow's default step timeout
-    /// still ends in the removal: the worker leaves the registry once the
-    /// window is over.
+    /// A drain window longer than the default step timeout still ends in the removal: the
+    /// worker leaves the registry once the window is over.
     #[tokio::test(start_paused = true)]
     async fn a_drain_window_past_the_default_step_timeout_ends_in_the_removal() {
         let registry = Arc::new(WorkerRegistry::new());
@@ -360,8 +352,8 @@ mod tests {
         assert!(registry.get_by_url(URL).is_none());
     }
 
-    /// The same window in the door's order: the host's removal runs once
-    /// the window of the workers its drain marked is over.
+    /// The same window in the door's order: the host's removal runs once the window of the
+    /// workers its drain marked is over.
     #[tokio::test(start_paused = true)]
     async fn a_settle_window_past_the_default_step_timeout_reaches_the_hosts_removal() {
         let registry = Arc::new(WorkerRegistry::new());
