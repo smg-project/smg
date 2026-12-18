@@ -124,7 +124,9 @@ use crate::{
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
         port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks, PolledReport},
-        state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, Replaced},
+        state::{
+            partial_covers_rank, LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, Replaced,
+        },
     },
     metrics::{
         intern_model_label,
@@ -1004,8 +1006,8 @@ fn ranks_past(report: &WorkerLoadResponse, width: usize) -> impl Iterator<Item =
 /// under each of the worker's models, and its pair series, which carry no
 /// model. `ended` is the report or the row that ends with the worker's
 /// feed, where there is one. A series a live writer writes is left: the
-/// writer asks `live` whether a live writer holds an entry of the rank
-/// that passes the series' test, under a model's label or, given none,
+/// writer asks `live` whether a live writer's report passes the series'
+/// test for this rank, under a model's label or, given none,
 /// under any ([`Metrics::remove_engine_rank_metrics`]). Its callers hold
 /// the lock of the reports, under which every series is written.
 #[cold]
@@ -1691,7 +1693,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let clear_pushed_width = !stale_version && width.complete;
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
-        let series_held = file.series_held;
         let mut pushed = 0;
         let mut excluded = false;
         let mut newly_excluded_ranks = Vec::new();
@@ -1729,9 +1730,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     if !sample.verdict_excluded {
                         excluded = true;
                         sample.verdict_excluded = true;
-                        if !series_held {
-                            newly_excluded_ranks.push(row.dp_rank);
-                        }
+                        newly_excluded_ranks.push(row.dp_rank);
                     }
                     row.verdict_excluded = true;
                 }
@@ -2003,25 +2002,41 @@ impl<G: Generation> WorkerMonitor<G> {
     #[cold]
     fn clear_departed_ranks(&self, worker: &Arc<dyn Worker>, old: &WorkerLoadResponse) {
         let current = self.load_state.current_engine_load(worker);
-        let mut departed: Vec<i32> = old
-            .current_ranks()
+        let live_ranks: FxHashSet<i32> = current
+            .as_deref()
+            .into_iter()
+            .flat_map(WorkerLoadResponse::current_ranks)
             .map(|load| load.dp_rank)
-            .filter(|&rank| {
-                !current
-                    .as_ref()
-                    .is_some_and(|live| live.current_ranks().any(|load| load.dp_rank == rank))
-            })
             .collect();
-        if departed.is_empty() {
-            return;
-        }
-        departed.sort_unstable();
-        departed.dedup();
+        let check_surviving = !old.ranks_are_dp_ranks()
+            || current
+                .as_deref()
+                .is_some_and(|live| !live.ranks_are_dp_ranks());
+        let mut seen = FxHashSet::default();
+        let mut models = None;
         let url = worker.url();
-        let models = worker_model_ids(worker);
         let role = registered_engine_role(*worker.worker_type());
-        for rank in departed {
-            Metrics::remove_engine_rank_metrics(url, &models, rank, role, |_, _| false);
+        for load in old.current_ranks() {
+            let rank = load.dp_rank;
+            if !seen.insert(rank) {
+                continue;
+            }
+            let alive = live_ranks.contains(&rank);
+            if alive && !check_surviving {
+                continue;
+            }
+            if !alive
+                && current
+                    .as_deref()
+                    .is_some_and(|live| partial_covers_rank(live, rank))
+            {
+                continue;
+            }
+            let models = models.get_or_insert_with(|| worker_model_ids(worker));
+            Metrics::remove_engine_rank_metrics(url, models, rank, role, |_, test| {
+                alive
+                    && (!test(old, role) || current.as_deref().is_some_and(|live| test(live, role)))
+            });
         }
     }
 
@@ -2720,10 +2735,11 @@ impl<G: Generation> WorkerMonitor<G> {
     /// worker's series with the row it publishes. Another worker whose
     /// report stands at the URL with no record held is one for what that
     /// report carries, under its own model. A series is a live writer's
-    /// where an entry of the rank in its load carries the series' figure,
-    /// and a load can name a rank more than once: every entry is asked.
+    /// when its whole report passes the series' test over `current_ranks()`
+    /// (for an annotated rollup's capacity gauge, every current row of the
+    /// rank must be sized).
     /// The pair series carry the engine's role and no model: one is a live
-    /// writer's under the role such an entry reports, whatever its model.
+    /// writer's under the role a current row of the rank reports, whatever its model.
     /// A load series carries its model's label, and two models share one
     /// past the label cap: a writer's model is matched by that label.
     /// A report with a held record is no live writer: its worker was not

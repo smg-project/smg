@@ -1872,22 +1872,22 @@ impl Metrics {
     /// no-ops the writes that follow, this one included.
     ///
     /// A series a live writer writes is left. The writer asks `live`,
-    /// series by series: does a live writer at the URL hold an entry of
-    /// this rank that passes the series' test, under a model's label for
+    /// series by series: does a live writer at the URL hold a report that
+    /// passes the series' test for this rank, under a model's label for
     /// the load gauges and under any (`None`) for the pair gauges? A load
     /// series carries its model's label, and two models share one past
-    /// the label cap ([`intern_model_label`]). The tests are
-    /// [`Self::record_engine_rank_load`]'s own conditions: any entry of a
-    /// writer registered in the same role for the five core gauges, one
-    /// that carries the capacity for the capacity gauge, one that reports
-    /// the role and carries the figure for a pair gauge. A load series
-    /// carries its worker's registered role, so `role` is the ended
-    /// worker's and the test of a live writer's entry is told that
-    /// writer's ([`LoadTest`]): a successor registered in another role
-    /// writes other series and keeps no sentinel from these. The collector
-    /// answers over every entry of the rank its live writers hold: a
-    /// rollup's row names a rank once a downstream worker, and a poll
-    /// writes each. The label sets must
+    /// the label cap ([`intern_model_label`]). Each [`LoadTest`] inspects
+    /// the whole report over `current_ranks()`, matching
+    /// [`Self::record_engine_load`]: any current row of a writer registered
+    /// in the same role for the five core gauges; `rank_has_capacity` for
+    /// the capacity gauge (for an annotated rollup, every current row of
+    /// the rank must carry positive capacity, matching `rank_load_metrics`,
+    /// since a rollup poll writes one aggregate per rank); any current row
+    /// reporting the role and carrying the figure for a pair gauge. A load
+    /// series carries its worker's registered role, so `role` is the ended
+    /// worker's and the test is told the live writer's registered role: a
+    /// successor registered in another role writes other series and keeps
+    /// no sentinel from these. The label sets must
     /// match that writer's exactly, or a fresh series is created instead
     /// of overwriting the live one. One call a rank: no rank between two
     /// is written, and the rank's label is built once.

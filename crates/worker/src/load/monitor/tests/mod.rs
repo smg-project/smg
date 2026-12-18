@@ -4719,6 +4719,282 @@ async fn a_partial_poll_that_excludes_a_pushed_rank_clears_its_engine_gauges() {
     }
 }
 
+#[tokio::test]
+async fn consecutive_rollup_polls_clear_dropped_capacity_and_pd_without_touching_pushes() {
+    let row = |worker: &str,
+               dp_rank: i32,
+               running: i32,
+               waiting: i32,
+               token_usage: f64,
+               capacity: i32| SchedulerLoadSnapshot {
+        worker: Some(worker.to_string()),
+        dp_rank,
+        num_running_reqs: running,
+        num_waiting_reqs: waiting,
+        token_usage,
+        max_total_num_tokens: capacity,
+        ..Default::default()
+    };
+    let with_pd = |mut snap: SchedulerLoadSnapshot,
+                   mode: &str,
+                   latency: Option<f64>,
+                   speed: Option<f64>,
+                   prefill_q: Option<i32>,
+                   decode_q: Option<i32>| {
+        snap.disagg_mode = Some(mode.to_string());
+        snap.kv_transfer_latency_ms = latency;
+        snap.kv_transfer_speed_gb_s = speed;
+        snap.prefill_queue_reqs = prefill_q;
+        snap.decode_queue_reqs = decode_q;
+        snap
+    };
+    let full = WorkerLoadResponse {
+        dp_rank_count: 3,
+        loads: vec![
+            with_pd(
+                row("http://a:1", 0, 3, 1, 0.25, 1000),
+                "prefill",
+                Some(2.0),
+                Some(10.0),
+                Some(4),
+                Some(1),
+            ),
+            with_pd(
+                row("http://b:1", 0, 9, 40, 0.75, 3000),
+                "prefill",
+                Some(6.0),
+                Some(20.0),
+                Some(6),
+                Some(3),
+            ),
+            with_pd(
+                row("http://a:1", 1, 2, 8, 0.4, 2000),
+                "decode",
+                None,
+                None,
+                None,
+                Some(5),
+            ),
+        ],
+        ..Default::default()
+    };
+    let partial = WorkerLoadResponse {
+        dp_rank_count: 3,
+        loads: vec![
+            row("http://a:1", 0, 3, 1, 0.25, 1000),
+            row("http://b:1", 0, 9, 40, 0.75, 0),
+            with_pd(
+                row("http://a:1", 1, 2, 8, 0.4, 2000),
+                "decode",
+                None,
+                None,
+                None,
+                Some(5),
+            ),
+        ],
+        ..Default::default()
+    };
+
+    use crate::metrics::handles;
+
+    for keep in [false, true] {
+        let rendered = render_with_recorder(|| {
+            handles::force_on_this_thread(Some(keep));
+            let (registry, monitor) = build_monitor();
+            let gw = ready_worker("http://w:1", "m");
+            registry.register(Arc::clone(&gw)).unwrap();
+            polled(&monitor, &gw, full.clone());
+            polled(&monitor, &gw, partial.clone());
+            handles::force_on_this_thread(None);
+        });
+        assert!(
+            series_with(&rendered, "smg_engine_token_usage", "model=\"m\"").ends_with(" 0.5"),
+            "keep={keep}:\n{rendered}"
+        );
+        assert!(
+            series_with(&rendered, "smg_engine_kv_capacity_tokens", "model=\"m\"").ends_with(" -1"),
+            "keep={keep}:\n{rendered}"
+        );
+        for pd_metric in [
+            "smg_engine_pd_kv_transfer_latency_ms",
+            "smg_engine_pd_kv_transfer_speed_gb_s",
+            "smg_engine_pd_prefill_queue_reqs",
+            "smg_engine_pd_decode_queue_reqs",
+        ] {
+            assert!(
+                series_with(&rendered, pd_metric, "role=\"prefill\"").ends_with(" -1"),
+                "keep={keep} metric={pd_metric}:\n{rendered}"
+            );
+        }
+        assert!(
+            !rendered.lines().any(|l| l.starts_with("smg_engine_pd_")
+                && l.contains("dp_rank=\"0\"")
+                && (l.contains("role=\"decode\"") || l.contains("role=\"null\""))),
+            "keep={keep} must not create never-exported PD series:\n{rendered}"
+        );
+        let rank1_cap = rendered
+            .lines()
+            .find(|l| {
+                l.starts_with("smg_engine_kv_capacity_tokens{")
+                    && l.contains("http://w:1")
+                    && l.contains("dp_rank=\"1\"")
+            })
+            .unwrap_or_else(|| panic!("missing rank 1 capacity:\n{rendered}"));
+        assert!(rank1_cap.ends_with(" 2000"), "keep={keep}:\n{rendered}");
+        let rank1_pd = rendered
+            .lines()
+            .find(|l| {
+                l.starts_with("smg_engine_pd_decode_queue_reqs{")
+                    && l.contains("http://w:1")
+                    && l.contains("role=\"decode\"")
+                    && l.contains("dp_rank=\"1\"")
+            })
+            .unwrap_or_else(|| panic!("missing rank 1 decode queue:\n{rendered}"));
+        assert!(rank1_pd.ends_with(" 5"), "keep={keep}:\n{rendered}");
+    }
+
+    let partial_only = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let gw = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&gw)).unwrap();
+        polled(&monitor, &gw, partial.clone());
+        polled(&monitor, &gw, partial);
+    });
+    assert!(
+        !partial_only
+            .lines()
+            .any(|l| l.starts_with("smg_engine_kv_capacity_tokens{")
+                && l.contains("dp_rank=\"0\"")),
+        "partial-only polls must not create capacity series:\n{partial_only}"
+    );
+    assert!(
+        !partial_only
+            .lines()
+            .any(|l| l.starts_with("smg_engine_pd_") && l.contains("dp_rank=\"0\"")),
+        "partial-only polls must not create PD series:\n{partial_only}"
+    );
+
+    let pushed_retained = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let worker = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        let now = Instant::now();
+        let full_push = pushed(3)
+            .total_tokens(2048)
+            .disaggregation(1.5, 9.0, 7, 2, "prefill");
+        monitor.apply_pushed_load(&worker, 0, &full_push, now);
+        monitor.flush_pushed();
+        monitor.apply_pushed_load(&worker, 0, &pushed(5), now + Duration::from_millis(10));
+        monitor.flush_pushed();
+    });
+    assert!(
+        series_with(
+            &pushed_retained,
+            "smg_engine_kv_capacity_tokens",
+            "model=\"m\""
+        )
+        .ends_with(" 2048"),
+        "{pushed_retained}"
+    );
+    assert!(
+        prefill_queue_series(&pushed_retained).ends_with(" 7"),
+        "{pushed_retained}"
+    );
+}
+
+#[tokio::test]
+async fn a_partial_poll_clears_a_ready_pushed_rank_while_an_earlier_rank_is_held() {
+    let rendered = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let worker = ready_worker("http://w:1", "m");
+        let id = registry.register(Arc::clone(&worker)).unwrap();
+        registry.transition_status(&id, WorkerStatus::NotReady);
+        let now = Instant::now();
+        let before = now - Duration::from_secs(1);
+        monitor.apply_pushed_load(&worker, 0, &pushed(1), before);
+        registry.transition_status(&id, WorkerStatus::Ready);
+        monitor.apply_pushed_load(&worker, 1, &pushed(8), before);
+
+        let mut partial = answer_of(0, 2);
+        partial.dp_rank_count = 2;
+        let engine = vec![(Arc::clone(&worker), Some(partial))];
+        let run = monitor.polls.lock().run;
+        let members = std::slice::from_ref(&worker);
+        assert!(monitor.publish_polled(
+            run,
+            worker.model_id(),
+            members,
+            vec![PollAnswer::new(now, None, engine)]
+        ));
+    });
+    assert!(
+        running_series_of(&rendered, 0).ends_with(" 2"),
+        "{rendered}"
+    );
+    assert!(
+        running_series_of(&rendered, 1).ends_with(" -1"),
+        "{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn a_partial_pushed_flush_does_not_clear_a_poll_only_rank() {
+    let rendered = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w:1")
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).unwrap();
+        let t0 = Instant::now();
+        monitor.apply_pushed_load(&worker, 0, &pushed(1), t0);
+        monitor.flush_pushed();
+
+        let fallback = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 2,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let run = monitor.polls.lock().run;
+        let members = std::slice::from_ref(&worker);
+        assert!(monitor.publish_polled(
+            run,
+            worker.model_id(),
+            members,
+            vec![PollAnswer::new(
+                t0 + Duration::from_secs(1),
+                None,
+                vec![(Arc::clone(&worker), Some(fallback))],
+            )]
+        ));
+
+        monitor.apply_pushed_load(&worker, 0, &pushed(5), t0 + Duration::from_secs(2));
+        monitor.flush_pushed();
+    });
+    assert!(
+        running_series_of(&rendered, 0).ends_with(" 5"),
+        "{rendered}"
+    );
+    assert!(
+        running_series_of(&rendered, 1).ends_with(" 0"),
+        "{rendered}"
+    );
+}
+
 /// A rollup's row names a rank once for each downstream worker that holds
 /// it. The sentinel walks a rank once, however often the ended row names
 /// it: a rank past the width is asked about as often as the width's own.

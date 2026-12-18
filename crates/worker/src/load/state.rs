@@ -661,7 +661,9 @@ impl<G: Generation> LoadState<G> {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
                         departed = earlier.state != SampleState::Starting
-                            && has_departed_rank(&earlier.load, &report.load);
+                            && (!earlier.load.ranks_are_dp_ranks()
+                                || !report.load.ranks_are_dp_ranks()
+                                || has_departed_rank(&earlier.load, &report.load));
                     }
                     Some(report)
                 }
@@ -869,6 +871,16 @@ impl<G: Generation> LoadState<G> {
     }
 }
 
+pub(crate) fn partial_covers_rank(new: &WorkerLoadResponse, rank: i32) -> bool {
+    new.ranks_are_dp_ranks()
+        && !new.lists_every_rank()
+        && new.current_ranks().next().is_some()
+        && !new
+            .loads
+            .iter()
+            .any(|row| row.dp_rank == rank && row.verdict_excluded)
+}
+
 fn has_departed_rank(old: &WorkerLoadResponse, new: &WorkerLoadResponse) -> bool {
     let mut new_mask = 0u64;
     let mut new_has_wide = false;
@@ -882,12 +894,11 @@ fn has_departed_rank(old: &WorkerLoadResponse, new: &WorkerLoadResponse) -> bool
         new_has_wide = true;
     }
     old.current_ranks().any(|prev| {
-        if let Ok(bit) = u32::try_from(prev.dp_rank) {
-            if bit < 64 {
-                return (new_mask & (1u64 << bit)) == 0;
-            }
-        }
-        !new_has_wide || !new.current_ranks().any(|curr| curr.dp_rank == prev.dp_rank)
+        let present = match u32::try_from(prev.dp_rank) {
+            Ok(bit) if bit < 64 => (new_mask & (1u64 << bit)) != 0,
+            _ => new_has_wide && new.current_ranks().any(|curr| curr.dp_rank == prev.dp_rank),
+        };
+        !present && !partial_covers_rank(new, prev.dp_rank)
     })
 }
 
@@ -1670,6 +1681,15 @@ mod tests {
             ],
             ..Default::default()
         }));
+        let partial = LoadOutcome::report(Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
         let shrunk = LoadOutcome::report(Arc::new(WorkerLoadResponse {
             dp_rank_count: 1,
             loads: vec![SchedulerLoadSnapshot {
@@ -1680,6 +1700,15 @@ mod tests {
             ..Default::default()
         }));
 
+        assert!(state
+            .publish(vec![(Arc::clone(&worker), wide.clone())])
+            .is_empty());
+        assert!(
+            state
+                .publish(vec![(Arc::clone(&worker), partial)])
+                .is_empty(),
+            "a partial single-engine report does not retire unlisted ranks"
+        );
         assert!(state.publish(vec![(Arc::clone(&worker), wide)]).is_empty());
         let replaced = state.publish(vec![(Arc::clone(&worker), shrunk)]);
         assert_eq!(replaced.len(), 1);
