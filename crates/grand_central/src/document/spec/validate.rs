@@ -14,7 +14,10 @@ use std::{
 };
 
 use self::{
-    admission::{check_admissions, check_admissions_alike, check_binding_admission, Host},
+    admission::{
+        check_admissions, check_admissions_alike, check_binding_admission, load_limit_reads_sent,
+        Host,
+    },
     canary::{canary_by, canary_lacks, canary_sides, check_canary, check_shadow},
     profile::{accounting_of, check_own_rings, check_profile},
     sessions::{check_issued_id, check_session_rules, check_sessions, session_rule},
@@ -2370,10 +2373,15 @@ impl PolicySpec {
         // order, and whether one of those is reached by no request.
         let (mut ring_ahead, mut lone_ahead) = (false, false);
         for (name, profile) in &self.profiles {
-            let (built, by_key, asked) =
-                check_profile(name, profile, &self.view, from, &mut depth, |settings| {
-                    build.sent_under(settings)
-                })?;
+            let (built, by_key, asked) = check_profile(
+                name,
+                profile,
+                &self.view,
+                from,
+                &mut depth,
+                load_limit_reads_sent(self, name),
+                |settings| build.sent_under(settings),
+            )?;
             let within = accounting_of(profile);
             // A host with a maker of its own states a request's place on a
             // lent ring by what it asks of the request's model alone. For
