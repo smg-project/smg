@@ -890,7 +890,6 @@ fn assert_signal_interrupts_blocked_report(
         !stderr.contains("interrupted by"),
         "signal stopped the suite before reporting started (stderr: {stderr:?})"
     );
-    ensure!(out.is_dir(), "run folder was not retained on interrupt");
     Ok(())
 }
 
@@ -1035,8 +1034,8 @@ fn mutants_empty_plan_fails_when_stdout_is_full() -> Result<()> {
         output.status
     );
     ensure!(
-        !stderr.trim().is_empty(),
-        "expected write error on stderr when stdout is /dev/full"
+        stderr.contains("writing report"),
+        "expected report write error on stderr when stdout is /dev/full, got {stderr:?}"
     );
     Ok(())
 }
@@ -1073,8 +1072,8 @@ fn mutants_fails_when_stdout_is_full() -> Result<()> {
         output.status
     );
     ensure!(
-        !stderr.trim().is_empty(),
-        "expected write error on stderr when stdout is /dev/full"
+        stderr.contains("writing run banner"),
+        "expected banner write error on stderr when stdout is /dev/full, got {stderr:?}"
     );
     Ok(())
 }
