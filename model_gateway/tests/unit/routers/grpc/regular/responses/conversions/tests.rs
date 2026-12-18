@@ -401,7 +401,8 @@ fn a_streamed_mixed_client_and_mcp_turn_replays_as_one_assistant_generation() {
 /// A streamed mixed turn that emits assistant text after the client call stores
 /// `[C, msg, A, B]`: merging `msg` into `C`'s assistant turn keeps the client
 /// call open so `A` and `B` stay in that generation, whereas a non-assistant
-/// turn or a later assistant message after a deferred MCP result closes it.
+/// message (including a folded `developer` message) or a later assistant
+/// message after a deferred MCP result closes it.
 #[test]
 fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
     let text_after_client_call = serde_json::json!([
@@ -427,6 +428,36 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
         {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
          "arguments": "{\"q\":\"second\"}", "output": "res_b", "status": "completed"}
     ]);
+    let developer_closes_open_client_call = |with_stale_output: bool| {
+        let mut items = vec![
+            serde_json::json!({"type": "message", "role": "user", "content": "Check weather."}),
+            serde_json::json!({"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "user_tool",
+             "arguments": "{\"city\":\"Paris\"}"}),
+            serde_json::json!({"type": "message", "role": "developer",
+             "content": [{"type": "input_text", "text": "Answer in French."}]}),
+            serde_json::json!({"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
+             "arguments": "{\"q\":\"first\"}", "output": "res_a", "status": "completed"}),
+            serde_json::json!({"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
+             "arguments": "{\"q\":\"second\"}", "output": "res_b", "status": "completed"}),
+        ];
+        if with_stale_output {
+            items.push(serde_json::json!(
+                {"type": "function_call_output", "call_id": "call_c", "output": "sunny"}
+            ));
+        }
+        serde_json::Value::Array(items)
+    };
+    let simple_developer_closes_open_client_call = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Check weather."},
+        {"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "user_tool",
+         "arguments": "{\"city\":\"Paris\"}"},
+        {"role": "developer", "content": "Answer in French."},
+        {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
+         "arguments": "{\"q\":\"first\"}", "output": "res_a", "status": "completed"},
+        {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
+         "arguments": "{\"q\":\"second\"}", "output": "res_b", "status": "completed"},
+        {"type": "function_call_output", "call_id": "call_c", "output": "sunny"}
+    ]);
     let assistant_after_deferred_mcp = serde_json::json!([
         {"type": "message", "role": "user", "content": "Check weather."},
         {"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "user_tool",
@@ -436,7 +467,9 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
         {"type": "message", "id": "msg_2", "role": "assistant",
          "content": [{"type": "output_text", "text": "Later.", "annotations": []}]},
         {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
-         "arguments": "{}", "output": "r2", "status": "completed"}
+         "arguments": "{}", "output": "r2", "status": "completed"},
+        {"type": "mcp_call", "id": "mcp_d", "name": "search", "server_label": "wiki",
+         "arguments": "{}", "output": "r3", "status": "completed"}
     ]);
     for model in ["deepseek-flash", "gpt-4o"] {
         let req = items_request(model, text_after_client_call.clone());
@@ -474,12 +507,41 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
         assert_eq!(issued_call_ids(&after_user, 5), ["mcp_b"]);
         assert_eq!(answered_call_id(&after_user, 6), "mcp_b");
 
+        let after_developer = responses_to_chat(&items_request(
+            model,
+            developer_closes_open_client_call(false),
+        ))
+        .expect("developer message closes open client call");
+        assert_eq!(
+            after_developer.messages.len(),
+            6,
+            "{model}: {:?}",
+            after_developer.messages
+        );
+        assert_eq!(issued_call_ids(&after_developer, 2), ["call_c", "mcp_a"]);
+        assert_eq!(answered_call_id(&after_developer, 3), "mcp_a");
+        assert_eq!(issued_call_ids(&after_developer, 4), ["mcp_b"]);
+        assert_eq!(answered_call_id(&after_developer, 5), "mcp_b");
+
+        for dev_with_stale_output in [
+            developer_closes_open_client_call(true),
+            simple_developer_closes_open_client_call.clone(),
+        ] {
+            let err = responses_to_chat(&items_request(model, dev_with_stale_output))
+                .expect_err("stale client output after developer message must be rejected")
+                .to_string();
+            assert_eq!(
+                err, "No tool call found for function call output with call_id 'call_c'",
+                "{model}"
+            );
+        }
+
         let after_deferred =
             responses_to_chat(&items_request(model, assistant_after_deferred_mcp.clone()))
                 .expect("assistant message after deferred MCP flushes and closes turn");
         assert_eq!(
             after_deferred.messages.len(),
-            5,
+            7,
             "{model}: {:?}",
             after_deferred.messages
         );
@@ -494,6 +556,8 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
         ));
         assert_eq!(issued_call_ids(&after_deferred, 3), ["mcp_b"]);
         assert_eq!(answered_call_id(&after_deferred, 4), "mcp_b");
+        assert_eq!(issued_call_ids(&after_deferred, 5), ["mcp_d"]);
+        assert_eq!(answered_call_id(&after_deferred, 6), "mcp_d");
     }
 }
 
@@ -713,11 +777,13 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
                 {"type": "reasoning", "id": "rs_2", "summary": [],
                  "content": [{"type": "reasoning_text", "text": "Next step."}]},
                 {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
-                 "arguments": "{}", "output": "r2", "status": "completed"}
+                 "arguments": "{}", "output": "r2", "status": "completed"},
+                {"type": "mcp_call", "id": "mcp_d", "name": "search", "server_label": "wiki",
+                 "arguments": "{}", "output": "r3", "status": "completed"}
             ]),
         ))
         .expect("reasoning flushes pending MCP result and closes client call");
-        assert_eq!(with_reasoning_boundary.messages.len(), 5, "{model}");
+        assert_eq!(with_reasoning_boundary.messages.len(), 7, "{model}");
         assert_eq!(
             issued_call_ids(&with_reasoning_boundary, 1),
             ["call_c", "mcp_a"]
@@ -725,6 +791,8 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
         assert_eq!(answered_call_id(&with_reasoning_boundary, 2), "mcp_a");
         assert_eq!(issued_call_ids(&with_reasoning_boundary, 3), ["mcp_b"]);
         assert_eq!(answered_call_id(&with_reasoning_boundary, 4), "mcp_b");
+        assert_eq!(issued_call_ids(&with_reasoning_boundary, 5), ["mcp_d"]);
+        assert_eq!(answered_call_id(&with_reasoning_boundary, 6), "mcp_d");
     }
 
     let turn_0 = items_request(

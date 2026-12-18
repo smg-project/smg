@@ -315,6 +315,15 @@ fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
     )
 }
 
+fn continues_assistant_turn(item: &ResponseInputOutputItem) -> bool {
+    match item {
+        ResponseInputOutputItem::Reasoning { .. } => true,
+        ResponseInputOutputItem::Message { role, .. }
+        | ResponseInputOutputItem::SimpleInputMessage { role, .. } => role == "assistant",
+        _ => false,
+    }
+}
+
 /// Fold one Responses input item into the chat messages: a message for its
 /// role, a tool call of the history (and its result, once it ran), a
 /// reasoning item as the assistant's thought, a tool output as a tool
@@ -326,9 +335,12 @@ fn push_item(
     client_call_open: &mut bool,
     item: &ResponseInputOutputItem,
 ) -> Result<(), ConversionError> {
-    if !keeps_pending_results(item) && !pending_results.is_empty() {
+    if !keeps_pending_results(item) {
+        let flushed = !pending_results.is_empty();
         messages.append(pending_results);
-        *client_call_open = false;
+        if flushed || !continues_assistant_turn(item) {
+            *client_call_open = false;
+        }
     }
     match item {
         ResponseInputOutputItem::AdditionalTools { .. }
@@ -517,9 +529,6 @@ fn push_item(
                 "Programmatic tool calling item reached chat conversion",
             ));
         }
-    }
-    if !matches!(messages.last(), Some(ChatMessage::Assistant { .. })) {
-        *client_call_open = false;
     }
     Ok(())
 }
