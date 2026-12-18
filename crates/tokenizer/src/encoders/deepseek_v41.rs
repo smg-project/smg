@@ -822,7 +822,7 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages_cow(Cow::Borrowed(messages), None, None, thinking_mode, *params)
+    render_messages(Cow::Borrowed(messages), None, None, thinking_mode, params)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
@@ -835,27 +835,11 @@ pub fn encode_messages(
     reason = "borrows `params` as `encode_messages` does"
 )]
 pub(crate) fn render_messages(
-    messages: Vec<Value>,
-    request_tools: Option<&[Value]>,
-    request_response_format: Option<Value>,
-    thinking_mode: ThinkingMode,
-    params: &EncodeParams,
-) -> Result<PromptScratchHold, DsEncodingError> {
-    render_messages_cow(
-        Cow::Owned(messages),
-        request_tools,
-        request_response_format,
-        thinking_mode,
-        *params,
-    )
-}
-
-fn render_messages_cow(
     mut messages: Cow<'_, [Value]>,
     request_tools: Option<&[Value]>,
     request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
-    params: EncodeParams,
+    params: &EncodeParams,
 ) -> Result<PromptScratchHold, DsEncodingError> {
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
@@ -1823,9 +1807,15 @@ mod tests {
     }
 
     fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {
-        render_messages(messages, tools, None, ThinkingMode::Chat, &params(None))
-            .unwrap()
-            .to_owned()
+        render_messages(
+            Cow::Owned(messages),
+            tools,
+            None,
+            ThinkingMode::Chat,
+            &params(None),
+        )
+        .unwrap()
+        .to_owned()
     }
 
     fn weather_tools() -> Vec<Value> {
