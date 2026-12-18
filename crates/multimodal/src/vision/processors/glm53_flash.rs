@@ -87,7 +87,7 @@ impl RgbSource for RgbFrameRef<'_> {
     }
 
     fn is_valid_rgb(&self) -> bool {
-        validate_rgb(self.width as usize, self.height as usize, self.data.len()).is_ok()
+        checked_rgb_len(self.width as usize, self.height as usize) == Some(self.data.len())
     }
 
     fn rgb(&self) -> Result<Cow<'_, [u8]>, TransformError> {
@@ -1212,15 +1212,24 @@ impl ImageOutputs {
     }
 }
 
+/// Expected byte length of an interleaved RGB frame, or `None` on overflow.
+fn checked_rgb_len(width: usize, height: usize) -> Option<usize> {
+    width.checked_mul(height)?.checked_mul(3)
+}
+
 fn rgb_len(width: usize, height: usize) -> Result<usize, TransformError> {
-    product(&[width, height, 3], "GLM RGB byte length")
+    checked_rgb_len(width, height).ok_or_else(|| overflow_error("GLM RGB byte length"))
 }
 
 fn product(values: &[usize], label: &str) -> Result<usize, TransformError> {
     values
         .iter()
         .try_fold(1usize, |total, value| total.checked_mul(*value))
-        .ok_or_else(|| shape(format!("{label} overflow")))
+        .ok_or_else(|| overflow_error(label))
+}
+
+fn overflow_error(label: &str) -> TransformError {
+    shape(format!("{label} overflow"))
 }
 
 fn validate_rgb(width: usize, height: usize, actual: usize) -> Result<(), TransformError> {
