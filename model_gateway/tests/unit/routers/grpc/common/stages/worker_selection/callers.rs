@@ -4,6 +4,7 @@
 use axum::http::StatusCode;
 use openai_protocol::model_card::ModelCard;
 use smg_grand_central::document::PolicySpec;
+use smg_grpc_client::vllm_proto as vllm;
 use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
 
 use super::{
@@ -20,8 +21,13 @@ use crate::{
                 unmatched_engine_on, Said, OWN_TENANT,
             },
             placement::{hold::limited_spec, tests::engine_on, POLICY_RATE_LIMIT_CODE},
+            rate_limit_cell::RateLimitCell,
         },
-        grpc::backend_client::BasicWorkerBuilder,
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            context::ExecutionPlanKind,
+            proto_wrapper::{ProtoEmbedRequest, ProtoGenerateRequest},
+        },
     },
     tenant::TenantKey,
 };
@@ -294,4 +300,187 @@ async fn a_labelled_places_requests_take_its_worker_until_the_limit_refuses_one(
     assert_eq!(code, POLICY_RATE_LIMIT_CODE);
     assert!(refused.headers().contains_key(RETRY_AFTER));
     assert!(late.state.workers.is_none());
+}
+
+fn token_limit_document(generation: u64, budget: Option<u32>) -> PolicySpec {
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+        "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+        "bindings":[{{"match":{{"model":"*"}},"profile":"turns"}}]}}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    match budget {
+        Some(tokens) => limited_spec(
+            document,
+            serde_json::json!([
+                { "by": "admission", "tokens_per_minute": tokens, "mode": "enforce" }
+            ]),
+        ),
+        None => document,
+    }
+}
+
+fn token_limited_stage(budget: u32) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let text = serde_json::to_string(&token_limit_document(1, Some(budget))).expect("spec json");
+    hosting(&text)
+}
+
+fn assert_rate_limited(refused: &Response) {
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        error::extract_error_code_from_response(refused),
+        POLICY_RATE_LIMIT_CODE
+    );
+}
+
+fn retained_generate(ids: &[u32]) -> ProtoGenerateRequest {
+    ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+        request_id: "retained".to_string(),
+        input: Some(vllm::generate_request::Input::Tokenized(
+            vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: ids.to_vec(),
+            },
+        )),
+        ..Default::default()
+    }))
+}
+
+fn retained_embed(ids: &[u32]) -> ProtoEmbedRequest {
+    ProtoEmbedRequest::Vllm(Box::new(vllm::EmbedRequest {
+        request_id: "retained".to_string(),
+        tokenized: Some(vllm::TokenizedInput {
+            original_text: String::new(),
+            input_ids: ids.to_vec(),
+        }),
+    }))
+}
+
+/// Regular retries state the retained plan's total input tokens under a token limit,
+/// matching the first attempt across single and batched plans and staying zero when uncharged.
+#[tokio::test]
+async fn a_retry_states_its_bodys_tokens_under_a_token_limit() {
+    let (stage, registry) = token_limited_stage(6);
+    let mut first = prepared_ctx(Arc::clone(&registry), None);
+    first.input.tenant_request_meta = Some(caller(OWN_TENANT));
+    first.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
+    stage
+        .execute(&mut first)
+        .await
+        .expect("first attempt (3/6)");
+
+    let mut retry = Box::new(first).into_dispatch().expect("the build");
+    let plan = retained_plan(&[1, 2, 3]);
+    stage
+        .reselect(&mut retry, &plan)
+        .await
+        .expect("first retry (6/6)");
+    let Err(refused) = stage.reselect(&mut retry, &plan).await else {
+        panic!("second retry (9/6) must be refused by the token limit");
+    };
+    assert_rate_limited(&refused);
+    assert!(refused.headers().contains_key(RETRY_AFTER));
+
+    // Batched completion/decisions plans sum every prompt, not just the first.
+    let (stage, registry) = token_limited_stage(9);
+    let mut first = prepared_ctx(Arc::clone(&registry), None);
+    first.input.tenant_request_meta = Some(caller(OWN_TENANT));
+    first.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
+    first.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![1, 2, 3, 4, 5],
+    });
+    stage
+        .execute(&mut first)
+        .await
+        .expect("first attempt (5/9)");
+    let mut retry = Box::new(first).into_dispatch().expect("the build");
+    let batch = ExecutionPlan::Batch {
+        kind: ExecutionPlanKind::Single,
+        shared_request_id: "batch".to_string(),
+        requests: vec![retained_generate(&[1, 2]), retained_generate(&[3, 4, 5])],
+    };
+    let Err(refused) = stage.reselect(&mut retry, &batch).await else {
+        panic!("batched retry (10/9) must be refused by the token limit");
+    };
+    assert_rate_limited(&refused);
+
+    // Batched embedding plans sum every input.
+    let (stage, registry) = token_limited_stage(9);
+    let mut first = prepared_ctx(Arc::clone(&registry), None);
+    first.input.tenant_request_meta = Some(caller(OWN_TENANT));
+    first.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
+    first.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![1, 2, 3, 4, 5],
+    });
+    stage
+        .execute(&mut first)
+        .await
+        .expect("first attempt (5/9)");
+    let mut retry = Box::new(first).into_dispatch().expect("the build");
+    let embed_batch = ExecutionPlan::EmbedBatch {
+        shared_request_id: "embed-batch".to_string(),
+        requests: vec![retained_embed(&[1, 2]), retained_embed(&[3, 4, 5])],
+    };
+    let Err(refused) = stage.reselect(&mut retry, &embed_batch).await else {
+        panic!("embed-batch retry (10/9) must be refused by the token limit");
+    };
+    assert_rate_limited(&refused);
+
+    // Uncharged routes (no rate_limit_cell or no caller) state 0 tokens, as on first attempt.
+    for (has_cell, has_caller) in [(false, true), (true, false)] {
+        let (stage, registry) = token_limited_stage(3);
+        let mut first = prepared_ctx(Arc::clone(&registry), None);
+        first.input.tenant_request_meta = has_caller.then(|| caller(OWN_TENANT));
+        first.input.rate_limit_cell = has_cell.then(|| Arc::new(RateLimitCell::new()));
+        first.state.preparation = Some(PreparationOutput::Generate {
+            original_text: None,
+            token_ids: vec![1, 2, 3, 4, 5],
+        });
+        stage.execute(&mut first).await.expect("uncharged first");
+        let mut retry = Box::new(first).into_dispatch().expect("the build");
+        stage
+            .reselect(&mut retry, &retained_plan(&[1, 2, 3, 4, 5]))
+            .await
+            .expect("uncharged retry states 0 tokens");
+    }
+}
+
+/// First attempt runs under a spec without a token limit; retry runs behind a pushed token limit.
+#[tokio::test]
+async fn a_retry_behind_a_pushed_token_limit_spec_states_its_bodys_tokens() {
+    let text = serde_json::to_string(&token_limit_document(1, None)).expect("spec json");
+    let (stage, registry) = hosting(&text);
+    let mut first = prepared_ctx(Arc::clone(&registry), None);
+    first.input.tenant_request_meta = Some(caller(OWN_TENANT));
+    first.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
+    stage.execute(&mut first).await.expect("first attempt");
+    let mut retry = Box::new(first).into_dispatch().expect("the build");
+
+    let document = token_limit_document(2, Some(4));
+    let config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        connection_mode: ConnectionMode::Grpc,
+        ..RouterConfig::default()
+    };
+    let table = config.stage_table(None);
+    let spec = config
+        .hosted_policy(&document, &table)
+        .expect("hosted policy");
+    let engine = stage.policy_registry.engine().expect("engine");
+    stage
+        .policy_registry
+        .put_pushed(engine, &registry, document, spec)
+        .expect("push token-limited spec");
+
+    let plan = retained_plan(&[1, 2, 3]);
+    stage
+        .reselect(&mut retry, &plan)
+        .await
+        .expect("first retry (3/4)");
+    let Err(refused) = stage.reselect(&mut retry, &plan).await else {
+        panic!("second retry (6/4) behind pushed spec must be refused");
+    };
+    assert_rate_limited(&refused);
 }

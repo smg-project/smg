@@ -870,6 +870,18 @@ impl ExecutionPlan {
         }
     }
 
+    /// Total input token count across every item in the plan.
+    pub(crate) fn total_input_token_count(&self) -> usize {
+        match self {
+            Self::Single(request) => request.token_ids().len(),
+            Self::PrefillDecode(request) | Self::EncodePrefillDecode { request } => {
+                request.token_ids().len()
+            }
+            Self::Batch { requests, .. } => requests.iter().map(|r| r.token_ids().len()).sum(),
+            Self::EmbedBatch { requests, .. } => requests.iter().map(|r| r.token_ids().len()).sum(),
+        }
+    }
+
     /// Every generate request in the plan, for per-attempt re-stamping.
     pub(crate) fn generate_requests_mut(
         &mut self,

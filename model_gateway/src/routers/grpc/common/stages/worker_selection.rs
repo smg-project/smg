@@ -839,6 +839,22 @@ impl<'a> SelectionInputs<'a> {
     }
 }
 
+#[inline]
+fn state_caller(
+    policies: &PolicyRegistry,
+    meta: Option<&crate::middleware::TenantRequestMeta>,
+    charged: bool,
+    tokens: impl FnOnce() -> usize,
+) -> placement::Stated {
+    let stated = placement::Stated::nothing();
+    let callers = policies.callers();
+    if !charged || meta.is_none() {
+        return callers.states(stated, meta);
+    }
+    let size = || u32::try_from(tokens()).unwrap_or(u32::MAX);
+    callers.states_sized(stated, meta, size)
+}
+
 impl WorkerSelectionStage {
     /// The selection behind [`Self::execute`]; a refusal it returns
     /// is reported there by [`Self::report_refusal`]. The request's inputs are
@@ -915,14 +931,12 @@ impl WorkerSelectionStage {
         // by this one call.
         let (policies, input) = (&self.policy_registry, &ctx.input);
         let caller = move || {
-            let meta = &input.tenant_request_meta;
-            let stated = placement::Stated::nothing();
-            let callers = policies.callers();
-            if input.rate_limit_cell.is_none() || meta.is_none() {
-                return callers.states(stated, meta.as_ref());
-            }
-            let size = || u32::try_from(prep.total_input_token_count()).unwrap_or(u32::MAX);
-            callers.states_sized(stated, meta.as_ref(), size)
+            state_caller(
+                policies,
+                input.tenant_request_meta.as_ref(),
+                input.rate_limit_cell.is_some(),
+                || prep.total_input_token_count(),
+            )
         };
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
@@ -1398,10 +1412,13 @@ impl WorkerSelectionStage {
                 // the meta the build kept, under the spec in force at this
                 // attempt. The placement makes this call only where the
                 // engine decides.
-                let (policies, caller) = (&self.policy_registry, ctx.caller.as_ref());
+                let (policies, caller, charged) = (
+                    &self.policy_registry,
+                    ctx.caller.as_ref(),
+                    ctx.rate_limit_cell.is_some(),
+                );
                 let restated = move || {
-                    let stated = placement::Stated::nothing();
-                    policies.callers().states(stated, caller)
+                    state_caller(policies, caller, charged, || plan.total_input_token_count())
                 };
                 // The registry's engine is read once, as at a first
                 // attempt. A gateway that started none is under no
