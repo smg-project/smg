@@ -16,7 +16,7 @@
 //! 3,000 instructions per id (25 ms for a vocabulary of 30 thousand ids, a few MB and a fraction of
 //! a second for one of 250 thousand). A tokenizer that only encodes carries it unused.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use anyhow::Result;
 use tokenizers::{
@@ -82,25 +82,15 @@ const fn kept_limit(skip_special_tokens: bool) -> u8 {
     }
 }
 
-/// One id's later-token span and classification in 8 bytes. `flag` leads as its own byte so
-/// `render_into` tests skipped tokens with one byte compare, not an 8-byte load. For
-/// `TEXT_OVERFLOW` and `SPECIAL_OVERFLOW`, `start` indexes [`TokenTextTable::overflow`].
+/// One id's later-token span and classification packed into one `u64`: bits
+/// `0..8` hold the flag, bits `8..32` the length (`<= 16 MiB - 1`), and bits
+/// `32..64` the start offset (`start + len <= u32::MAX`). For `*_OVERFLOW`,
+/// bits `8..64` index [`TokenTextTable::overflow`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(C)]
-struct Later {
-    flag: u8,
-    len_lo: u8,
-    len_hi: u16,
-    start: u32,
-}
+struct Later(u64);
 
 impl Later {
-    const ABSENT: Self = Self {
-        flag: ABSENT,
-        len_lo: 0,
-        len_hi: 0,
-        start: 0,
-    };
+    const ABSENT: Self = Self(ABSENT as u64);
 
     #[inline(always)]
     fn is_plain(text: &str) -> bool {
@@ -122,56 +112,55 @@ impl Later {
             (Token::Special, false) => SPECIAL_ODD,
             (Token::Absent, _) => ABSENT,
         };
-        let len_u32 = len as u32;
-        Some(Self {
-            flag,
-            len_lo: len_u32 as u8,
-            len_hi: (len_u32 >> 8) as u16,
-            start: start as u32,
-        })
+        Some(Self(
+            u64::from(flag) | ((len as u64) << 8) | ((start as u64) << 32),
+        ))
     }
 
     fn overflow(kind: Token, side_index: usize) -> Self {
-        let Ok(idx) = u32::try_from(side_index) else {
-            assert!(
-                side_index <= u32::MAX as usize,
-                "token-text overflow list exceeds u32 index"
-            );
-            // Unreachable: the assert above panics when `try_from` fails. This return is not a
-            // fallback; it only satisfies the crate's `-D clippy::panic` / `unreachable` lints.
-            return Self::ABSENT;
-        };
+        const MAX_OVERFLOW_INDEX: u64 = u64::MAX >> 8;
+        let idx = side_index as u64;
+        assert!(
+            idx <= MAX_OVERFLOW_INDEX,
+            "token-text overflow list exceeds 56-bit index"
+        );
         let flag = match kind {
             Token::Text => TEXT_OVERFLOW,
             Token::Special => SPECIAL_OVERFLOW,
             Token::Absent => ABSENT,
         };
-        Self {
-            flag,
-            len_lo: 0,
-            len_hi: 0,
-            start: idx,
-        }
+        Self(u64::from(flag) | (idx << 8))
     }
 
     #[inline(always)]
     const fn flag(self) -> u8 {
-        self.flag
+        self.0 as u8
     }
 
     #[inline(always)]
     const fn start(self) -> usize {
-        self.start as usize
+        (self.0 >> 32) as usize
     }
 
     #[inline(always)]
     const fn len(self) -> usize {
-        (self.len_lo as usize) | ((self.len_hi as usize) << 8)
+        ((self.0 as u32) >> 8) as usize
+    }
+
+    #[inline(always)]
+    const fn span(self) -> Range<usize> {
+        let start = self.start();
+        start..start + self.len()
+    }
+
+    #[inline(always)]
+    const fn overflow_index(self) -> usize {
+        (self.0 >> 8) as usize
     }
 
     #[inline(always)]
     const fn is_kept(self, skip_special_tokens: bool) -> bool {
-        self.flag <= kept_limit(skip_special_tokens)
+        self.flag() <= kept_limit(skip_special_tokens)
     }
 }
 
@@ -376,11 +365,9 @@ impl TokenTextTable {
     /// overflow (sound whenever `overflow` is empty or `later` is packed plain).
     #[inline(always)]
     fn packed_text_of(&self, (start, end): (u32, u32)) -> &str {
-        // The spans were cut at the ends of whole texts and of slices found
-        // by `str::find`: character boundaries.
-        self.text
-            .get(start as usize..end as usize)
-            .unwrap_or_default()
+        // `build_inner` constructs every packed span from `append_pair` character
+        // boundaries inside `self.text` (`0..0` for empty spans).
+        &self.text[start as usize..end as usize]
     }
 
     #[inline(always)]
@@ -391,19 +378,17 @@ impl TokenTextTable {
         self.packed_text_of((start, end))
     }
 
-    /// Reads a non-overflow [`Later`] entry's slice from its inline span.
+    /// Reads a non-overflow [`Later`] entry's slice directly; `build_inner`
+    /// establishes every packed span at UTF-8 boundaries inside `self.text`.
     #[inline(always)]
     fn packed_later_text(&self, entry: Later) -> &str {
-        let start = entry.start();
-        self.text
-            .get(start..start + entry.len())
-            .unwrap_or_default()
+        &self.text[entry.span()]
     }
 
     #[inline(always)]
     fn later_text(&self, entry: Later) -> &str {
-        if entry.flag.wrapping_sub(TEXT_ODD) >= 4 {
-            return self.overflow_text(entry.start());
+        if entry.flag().wrapping_sub(TEXT_ODD) >= 4 {
+            return self.overflow_text(entry.overflow_index());
         }
         self.packed_later_text(entry)
     }
@@ -463,7 +448,7 @@ impl TokenTextTable {
             let Some(entry) = self.later.get(index) else {
                 continue;
             };
-            if entry.flag > limit {
+            if entry.flag() > limit {
                 continue;
             }
             let piece = if at_start {
@@ -493,7 +478,7 @@ impl TokenTextTable {
             let Some(entry) = self.later.get(index) else {
                 continue;
             };
-            if entry.flag > limit {
+            if entry.flag() > limit {
                 continue;
             }
             let piece = if at_start {
@@ -711,7 +696,13 @@ impl IncrementalDecoder for TokenTextStream {
             .and_then(|index| self.table.later.get(index))
         {
             if entry.flag().wrapping_sub(TEXT_PLAIN) < self.fast_limit {
-                out.push_str(self.table.packed_later_text(entry));
+                let text = self.table.packed_later_text(entry);
+                // Never taken: `TEXT_PLAIN`/`SPECIAL_PLAIN` admit only non-empty pieces.
+                // Kept for codegen: drops register spills around `push_str` on this fast path.
+                if text.is_empty() {
+                    return Ok(false);
+                }
+                out.push_str(text);
                 return Ok(true);
             }
         }
@@ -3149,5 +3140,157 @@ pub(crate) mod tests {
             .step_into(1, &mut out)
             .expect("fresh step after failed seed"));
         assert_eq!(out, "hi", "fresh step renders as first token (unspaced)");
+    }
+
+    /// `Later(u64)` keeps 8-byte size/align, round-trips every bit-field boundary,
+    /// and rejects lengths past 24 bits or ends past `u32::MAX`.
+    #[test]
+    fn later_u64_packing_round_trips_at_field_limits_and_rejects_past_them() {
+        assert_eq!(size_of::<Later>(), 8);
+        assert_eq!(align_of::<Later>(), 8);
+        assert_eq!(Later::ABSENT.flag(), ABSENT);
+        assert_eq!(Later::ABSENT.span(), 0..0);
+        assert!(!Later::ABSENT.is_kept(false));
+
+        let u32_max = u32::MAX as usize;
+        for (kind, start, end, text, want_flag) in [
+            (Token::Text, 0, 0, "", TEXT_ODD),
+            (Token::Special, 0, 0, "", SPECIAL_ODD),
+            (Token::Text, 0, 1, "a", TEXT_PLAIN),
+            (Token::Special, 7, 10, "[S]", SPECIAL_PLAIN),
+            (Token::Text, 0, MAX_LATER_LEN, "x", TEXT_PLAIN),
+            (
+                Token::Text,
+                u32_max - MAX_LATER_LEN,
+                u32_max,
+                "x",
+                TEXT_PLAIN,
+            ),
+            (Token::Special, u32_max - 1, u32_max, "s", SPECIAL_PLAIN),
+            (Token::Text, u32_max, u32_max, "", TEXT_ODD),
+            (Token::Text, 12, 15, "\u{FFFD}", TEXT_ODD),
+            (Token::Special, 12, 15, "\u{FFFD}", SPECIAL_ODD),
+        ] {
+            let entry = Later::try_new(kind, start, end, text).expect("fits inline");
+            assert_eq!(entry.flag(), want_flag);
+            assert_eq!(entry.start(), start);
+            assert_eq!(entry.len(), end - start);
+            assert_eq!(entry.span(), start..end);
+            assert!(entry.is_kept(false));
+            assert_eq!(entry.is_kept(true), kind == Token::Text);
+        }
+
+        assert!(Later::try_new(Token::Text, 0, MAX_LATER_LEN + 1, "x").is_none());
+        assert!(Later::try_new(Token::Text, 5, 4, "x").is_none());
+        if usize::BITS > 32 {
+            assert!(Later::try_new(Token::Text, u32_max, u32_max + 1, "x").is_none());
+            assert!(Later::try_new(Token::Text, u32_max + 1, u32_max + 2, "x").is_none());
+        }
+
+        for (kind, flag) in [
+            (Token::Text, TEXT_OVERFLOW),
+            (Token::Special, SPECIAL_OVERFLOW),
+        ] {
+            for idx in [0usize, 1, u32_max, (u64::MAX >> 8) as usize] {
+                let entry = Later::overflow(kind, idx);
+                assert_eq!(entry.flag(), flag);
+                assert_eq!(entry.overflow_index(), idx);
+            }
+        }
+    }
+
+    /// Direct slicing stays panic-free on single-piece, empty-first/last,
+    /// arena-end, gap, special, and out-of-range ids across WordPiece and Metaspace.
+    #[test]
+    fn token_text_direct_slice_handles_edge_tables_and_hostile_ids() {
+        let single_ms = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {"type": "WordLevel", "unk_token": "solo", "vocab": {"solo": 0}},
+            "decoder": {"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "always", "split": true}
+        });
+        let edge_wp = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "[S]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {"##": 0, "mid": 1, "[S]": 2, "[UNK]": 3, "end\u{FFFD}": 4, "tail": 6, "": 7}
+            },
+            "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": true}
+        });
+        let edge_ms = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 2, "content": "<sp>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "<unk>",
+                "vocab": {"\u{2581}": 0, "\u{2581}hi": 1, "<sp>": 2, "<unk>": 3, "z\u{FFFD}": 4, "last": 6, "": 7}
+            },
+            "decoder": {"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "always", "split": true}
+        });
+
+        for (label, json, streams) in [
+            (
+                "single-piece metaspace",
+                single_ms,
+                vec![
+                    vec![0u32],
+                    vec![0, 0],
+                    vec![1, 0, u32::MAX, 0],
+                    vec![u32::MAX],
+                ],
+            ),
+            (
+                "edge wordpiece (empty first & last, gap, arena end)",
+                edge_wp,
+                vec![
+                    vec![0, 1, 7],
+                    vec![7, 0, 2, 5, 6, 4, 6, u32::MAX, 7],
+                    vec![2, 0, 3, 6, 0, 7],
+                    vec![4, 0, 7],
+                ],
+            ),
+            (
+                "edge metaspace (empty first & last, gap, arena end)",
+                edge_ms,
+                vec![
+                    vec![0, 1, 7],
+                    vec![7, 0, 2, 5, 6, 4, 6, u32::MAX, 7],
+                    vec![2, 0, 3, 6, 0, 7],
+                    vec![4, 0, 7],
+                ],
+            ),
+        ] {
+            let hf =
+                HfTokenizer::from_bytes(serde_json::to_vec(&json).expect("json")).expect("tok");
+            let table = TokenTextTable::build(&hf).expect("table");
+            let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+            for skip in [false, true] {
+                for ids in &streams {
+                    let full_table = table.render(ids, skip);
+                    let full_smg = smg.decode(ids, skip).expect("decode");
+                    assert_eq!(full_table, full_smg, "{label} full skip={skip} ids={ids:?}");
+                    let (want_steps, want_tail) = window_stream(smg.as_ref(), &[], ids, skip);
+                    let mut stream = TokenTextStream::new(Arc::clone(&table), skip);
+                    let got_steps: Vec<(bool, String)> = ids
+                        .iter()
+                        .map(|&id| {
+                            let mut out = String::new();
+                            (stream.step_into(id, &mut out).expect("step"), out)
+                        })
+                        .collect();
+                    let mut tail = String::new();
+                    let _ = stream.finish_into(&mut tail).expect("finish");
+                    assert_eq!(
+                        got_steps, want_steps,
+                        "{label} step skip={skip} ids={ids:?}"
+                    );
+                    assert_eq!(tail, want_tail, "{label} tail skip={skip} ids={ids:?}");
+                }
+            }
+        }
     }
 }
