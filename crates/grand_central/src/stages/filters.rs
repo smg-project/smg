@@ -7,8 +7,7 @@ use crate::{
     document::spec::Needs,
     engine::{
         framework::Filter,
-        id_set::{needs_index, with_id_sets, IdSets},
-        view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts, WorkerId},
+        view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts},
     },
     load::signals::{SignalColumn, SignalSums, SignalTerm},
     stages::cost_terms::{Coefficients, CostTerm},
@@ -725,33 +724,12 @@ impl Filter for NotTried {
         if Self::names_none(facts, cx) {
             return;
         }
-        if needs_index(facts.tried, cx.excluded) && kept.len() > 8 {
-            retain_not_tried(facts.tried, cx.excluded, candidates, kept);
-            return;
-        }
         kept.retain(|&i| self.keep(facts, &candidates[i as usize], cx));
     }
 
     fn soft(&self) -> bool {
         true
     }
-}
-
-#[inline(never)]
-fn retain_not_tried(
-    tried: &[WorkerId],
-    excluded: &[WorkerId],
-    candidates: &[Candidate],
-    kept: &mut Vec<u32>,
-) {
-    with_id_sets(tried, excluded, |ids| match ids {
-        Some(IdSets::One(set)) => kept.retain(|&i| !set.contains(candidates[i as usize].id)),
-        Some(ids) => kept.retain(|&i| !ids.contains(candidates[i as usize].id, tried, excluded)),
-        None => kept.retain(|&i| {
-            let id = candidates[i as usize].id;
-            !tried.contains(&id) && !excluded.contains(&id)
-        }),
-    });
 }
 
 /// The filters of this file as one test of a row: the set of them a
@@ -853,40 +831,9 @@ impl RowTests {
     /// Whether the set holds the test of the workers a retry tried. A
     /// profile that does not list that filter keeps those workers, so a
     /// pass that leaves them itself does not stand for its decision.
+    #[cfg(feature = "in-process")]
     pub(crate) const fn tests_tried(self) -> bool {
         self.0 & Self::NOT_TRIED != 0
-    }
-
-    /// The set without the tried/excluded test, for passes that test an
-    /// indexed exclusion set alongside the row-word bitmask.
-    pub(crate) const fn without_tried(self) -> Self {
-        Self(self.0 & !Self::NOT_TRIED)
-    }
-
-    /// Drops the linear tried check when indexed [`IdSets`] are available;
-    /// leaves `self` unchanged when `tried` is `None`.
-    #[inline(always)]
-    pub(crate) const fn for_tried(self, tried: Option<IdSets<'_>>) -> Self {
-        if tried.is_some() {
-            self.without_tried()
-        } else {
-            self
-        }
-    }
-
-    /// Like [`Self::keeps`], consulting `tried` in O(1) when present and
-    /// falling back to the full row tests when `None`. Callers pair this with
-    /// [`Self::for_tried`] outside their loop.
-    #[inline(always)]
-    pub(crate) fn keeps_with(
-        self,
-        facts: &RequestFacts<'_>,
-        c: &Candidate,
-        cx: &Constraints<'_>,
-        tried: Option<IdSets<'_>>,
-    ) -> bool {
-        self.keeps(facts, c, cx)
-            && tried.is_none_or(|ids| !ids.contains(c.id, facts.tried, cx.excluded))
     }
 
     /// The test of a row's health bits the set leaves out, by its filter's
