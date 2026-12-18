@@ -275,7 +275,7 @@ def joined(*parts: list[str] | str) -> str:
 
 # Each row: the files before, the files after, and the blocks reported as (path, line, length,
 # was). A block is compared with the longest old block of its kind that it continues. A removed
-# block is continued once at most: by a move first, else in its order within its hunk.
+# block is continued once at most: by a move first, else longest with longest in the whole change.
 CONTINUED = {
     "left alone": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC, FN, "fn b() {}\n")}, []),
     "made longer inside": (
@@ -346,7 +346,7 @@ CONTINUED = {
     "moved and made longer": (
         {"src/a.rs": joined("fn keep() {}\n", DOC, FN)},
         {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(DOC, ADDED, FN)},
-        [("src/b.rs", 1, 16, 0)],
+        [("src/b.rs", 1, 16, 15)],
     ),
     "moved to two files": (
         {"src/a.rs": joined("fn keep() {}\n", SIX, "fn b() {}\n")},
@@ -415,7 +415,7 @@ CONTINUED = {
         {"src/a.rs": joined(block("// a", 6), "fn a() {}\n", block("// b", 8), "fn b() {}\n")},
         [("src/a.rs", 8, 8, 6)],
     ),
-    "moved over a block as long, a new one written in its place": (
+    "moved over a block as long, a new one as long written in its place": (
         {
             "src/a.rs": joined(SIX, "fn a() {}\n", SEVEN, "fn b() {}\n"),
             "src/b.rs": joined(block("// c", 7), "fn c() {}\n"),
@@ -424,12 +424,12 @@ CONTINUED = {
             "src/a.rs": joined(NEW_SIX, "fn a() {}\n", block("// n", 7), "fn b() {}\n"),
             "src/b.rs": joined(SEVEN, "fn c() {}\n"),
         },
-        [("src/a.rs", 8, 7, 0)],
+        [],
     ),
     "one block rewritten as two longer ones": (
         {"src/a.rs": joined(SIX, "fn b() {}\n")},
         {"src/a.rs": joined(block("// x", 7), "fn x() {}\n", block("// y", 8), "fn b() {}\n")},
-        [("src/a.rs", 1, 7, 6), ("src/a.rs", 9, 8, 0)],
+        [("src/a.rs", 1, 7, 0), ("src/a.rs", 9, 8, 6)],
     ),
     "copied to two files, the first over a longer block": (
         {
@@ -453,6 +453,68 @@ CONTINUED = {
             "src/b.rs": joined("fn keep() {}\n", NEW_SIX, "fn b() {}\n"),
             "src/c.rs": "fn keep() {}\nfn c() {}\n",
         },
+        [],
+    ),
+    "a module unwrapped, a block shortened and the next made longer": (
+        {
+            "src/a.rs": joined(
+                "mod m {\n    // a 0\n    fn a() {}\n",
+                block("    // b", 7),
+                "    fn b() {}\n",
+                block("    // c", 2),
+                "    fn c() {}\n}\n",
+            )
+        },
+        {
+            "src/a.rs": joined(
+                "// a 0\nfn a() {}\n", block("// b", 6), "fn b() {}\n", block("// c", 6), FN
+            )
+        },
+        [("src/a.rs", 10, 6, 2)],
+    ),
+    "the head of a block cut off at a kept blank line, the rest reworded": (
+        {"src/a.rs": joined("fn keep() {}\n", block("// h", 2), "\n", SIX, FN)},
+        {"src/a.rs": joined("fn keep() {}\n\n", NEW_SIX, FN)},
+        [],
+    ),
+    "reworded to a copy in a.rs, the copy reindented": (
+        {
+            "src/a.rs": joined("mod m {\n", block("    // y", 6), "    fn y() {}\n}\n"),
+            "src/b.rs": joined(SIX, "fn b() {}\n"),
+        },
+        {
+            "src/a.rs": joined(block("// y", 6), "fn y() {}\n"),
+            "src/b.rs": joined(block("// y", 6), "fn b() {}\n"),
+        },
+        [],
+    ),
+    "reworded to a copy in b.rs, the copy reindented": (
+        {
+            "src/a.rs": joined(SIX, "fn a() {}\n"),
+            "src/b.rs": joined("mod m {\n", block("    // y", 6), "    fn y() {}\n}\n"),
+        },
+        {
+            "src/a.rs": joined(block("// y", 6), "fn a() {}\n"),
+            "src/b.rs": joined(block("// y", 6), "fn y() {}\n"),
+        },
+        [],
+    ),
+    "an if unwrapped, its first block removed and its second shortened": (
+        {
+            "src/a.rs": joined(
+                "fn f() {\n    if x {\n",
+                block("        // s", 6),
+                "        a();\n",
+                block("        // t", 8),
+                "        b();\n    }\n}\n",
+            )
+        },
+        {"src/a.rs": joined("fn f() {\n", block("    // t", 7), "    b();\n}\n")},
+        [],
+    ),
+    "a block of each length rewritten in the other's place": (
+        {"src/a.rs": joined(SIX, "fn a() {}\n", SEVEN, FN)},
+        {"src/a.rs": joined(block("// n", 7), "fn a() {}\n", NEW_SIX, FN)},
         [],
     ),
 }
@@ -481,7 +543,7 @@ def test_two_paths_that_print_alike_are_two_files(tree, tmp_path: Path) -> None:
     first, second = os.fsdecode(b"src/\xfe.rs"), os.fsdecode(b"src/\xff.rs")
     code = "".join(f"fn f{i}() {{}}\n" for i in range(6))
     base = commit({first: joined(code, FN), second: joined(SIX, "fn b() {}\n")}, tree.base)
-    head = commit({first: joined(NEW_SIX, FN), second: "fn b() {}\n"}, base)
+    head = commit({first: joined(NEW_SIX, FN), second: joined(NEW_SIX, "fn b() {}\n")}, base)
     result = limit.measure(tree.root, base, head)
     assert [(b.line, b.length, b.was) for b in result.blocks] == [(1, 6, 0)]
 
@@ -507,14 +569,14 @@ def test_a_text_has_the_lines_git_numbers(text, lines) -> None:
 
 
 # Each row: the file before and after (None: absent), and its comment and code lines added and
-# removed.
+# removed; a change of whitespace alone counts for neither.
 FINAL_NEWLINE = {
-    "a final newline added": ("fn a() {}\nfn b() {}", "fn a() {}\nfn b() {}\n", (0, 0, 1, 1)),
-    "a final newline removed": ("fn a() {}\nfn b() {}\n", "fn a() {}\nfn b() {}", (0, 0, 1, 1)),
-    "removed, with no final newline": ("fn a() {}\n// b", None, (0, 1, 0, 1)),
-    "added, with no final newline": (None, "fn a() {}\n// b", (1, 0, 1, 0)),
-    "emptied": ("fn a() {}\n", "", (0, 0, 0, 1)),
-    "a byte order mark alone replaced": ("\ufeff", block("//", 6).rstrip("\n"), (6, 0, 0, 0)),
+    "a final newline added": ("fn a() {}\nfn b() {}", "fn a() {}\nfn b() {}\n", []),
+    "a final newline removed": ("fn a() {}\nfn b() {}\n", "fn a() {}\nfn b() {}", []),
+    "removed, with no final newline": ("fn a() {}\n// b", None, [(0, 1, 0, 1)]),
+    "added, with no final newline": (None, "fn a() {}\n// b", [(1, 0, 1, 0)]),
+    "emptied": ("fn a() {}\n", "", [(0, 0, 0, 1)]),
+    "a byte order mark alone replaced": ("\ufeff", block("//", 6).rstrip("\n"), [(6, 0, 0, 0)]),
 }
 
 
@@ -523,10 +585,10 @@ def test_a_file_is_read_with_or_without_a_final_newline(tree, before, after, cou
     if before is not None:
         tree.write({"src/a.rs": before})
         tree.base = tree.commit("before")
-    [count] = tree.measure({"src/a.rs": after}).files
-    assert (count.comments_added, count.comments_removed, count.code_added, count.code_removed) == (
-        counts
-    )
+    files = tree.measure({"src/a.rs": after}).files
+    assert [
+        (f.comments_added, f.comments_removed, f.code_added, f.code_removed) for f in files
+    ] == (counts)
 
 
 def test_a_moved_file_counts_only_what_changed_in_it(tree) -> None:

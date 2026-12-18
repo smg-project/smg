@@ -10,11 +10,11 @@ are told apart by the lexer of ci_comments_only.py.
 A block is a run of comment lines of one kind (`//!` or `/*!`, `///` or `/**`, `//` or `/*`);
 blank lines inside it do not end it. A block is reported when it is over its cap and longer than
 the longest old block of its kind it continues: one it keeps a comment line of; for a block that
-keeps none, one the change removed whole: with the same words anywhere (moved code), else the one
-in the same order among the blocks of its kind its hunk removed. A removed block is continued once
-at most, and moves pair first. A block the change leaves alone, shortens or moves is never
-reported. One that was over its cap before is reported with both lengths: not growing it is
-enough.
+keeps none, one the change removed whole: with the same words anywhere (moved code), else one of
+its kind left anywhere in the change, longest with longest. A removed block is continued once at
+most, and moves pair first. A block the change leaves alone, shortens or moves is never reported.
+One that was over its cap before is reported with both lengths: not growing it is enough. A line
+whose whitespace alone changed is kept.
 
 The lines of a fenced code block inside a doc comment are tests and count for neither rule. A
 `// SAFETY:` comment, to the end of its block, and the `# Safety`, `# Errors` and `# Panics`
@@ -37,13 +37,11 @@ over them under --warn; 1 = over a limit; 2 = the commits or files could not be 
 from __future__ import annotations
 
 import argparse
-import bisect
 import os
 import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from functools import cached_property
 from pathlib import Path
 from typing import NamedTuple
 
@@ -271,7 +269,8 @@ def unquote(path: bytes) -> str:
 
 
 def diffs(repository: Path, base: str, head: str) -> list[FileDiff]:
-    """Every changed Rust file with its blobs and hunks; a moved file is paired with its old self."""
+    """Every changed Rust file with its blobs and hunks; a moved file is paired with its old self,
+    and a change of whitespace alone is no change."""
     out = git(
         repository,
         "-c",
@@ -279,6 +278,7 @@ def diffs(repository: Path, base: str, head: str) -> list[FileDiff]:
         "diff",
         "-U0",
         "-M",
+        "--ignore-all-space",
         "--full-index",
         "--no-color",
         "--text",
@@ -390,22 +390,8 @@ class Side:
         return [b for b in blocks(self.old) if kept.isdisjoint(b.lines)]
 
     def added_whole(self) -> list[Span]:
-        """The new blocks over their cap the change kept no line of."""
-        return [
-            b
-            for b in blocks(self.new)
-            if b.counted > BLOCK_CAPS[b.style] and all(self.kept[n] is None for n in b.lines)
-        ]
-
-    @cached_property
-    def starts(self) -> tuple[list[int], list[int]]:
-        """The first old and the first new line of each hunk."""
-        return [h.old_start for h in self.hunks], [h.new_start for h in self.hunks]
-
-    def hunk(self, line: int, old: bool) -> int:
-        """The index of the hunk that removed (``old``) or added ``line``."""
-        old_starts, new_starts = self.starts
-        return bisect.bisect_right(old_starts if old else new_starts, line) - 1
+        """The new blocks the change kept no line of."""
+        return [b for b in blocks(self.new) if all(self.kept[n] is None for n in b.lines)]
 
     def grown_blocks(self, removed: RemovedBlocks) -> list[Block]:
         """The blocks of the new text over their cap that are longer than the old blocks they
@@ -435,40 +421,36 @@ class FileBlock(NamedTuple):
     block: Span
     old: bool
 
-    def place(self) -> tuple[Side, int, str]:
-        """Its file, the hunk of its first line and its kind."""
-        return self.side, self.side.hunk(self.block.lines[0], self.old), self.block.style
-
 
 class RemovedBlocks:
     """The old blocks the change kept no comment line of, each continued by one new block at most
-    of those over their cap that keep none. A block with the same words continues one anywhere
-    (moved code), and moves pair first; the rest pair in their order within each hunk. Of identical
-    copies, a move takes first those whose hunk has no other block of their kind to pair with."""
+    of those that keep none. A block with the same words continues one anywhere (moved code); the
+    rest pair longest with longest, in the whole change and by kind, so that where a block stood
+    and how git cut the hunks around it change nothing."""
 
     def __init__(self, sides: list[Side]) -> None:
-        removed = [FileBlock(side, b, True) for side in sides for b in side.removed_whole()]
-        added = [FileBlock(side, b, False) for side in sides for b in side.added_whole()]
-        removed_at = {r.place() for r in removed}
-        added_at = {a.place() for a in added}
         copies: dict[tuple[str, tuple[str, ...]], list[FileBlock]] = {}
-        for r in sorted(removed, key=lambda r: r.place() in added_at):
-            copies.setdefault((r.block.style, r.block.words), []).append(r)
-        free = {words: iter(found) for words, found in copies.items()}
+        for side in sides:
+            for b in side.removed_whole():
+                copies.setdefault((b.style, b.words), []).append(FileBlock(side, b, True))
         self.pairs: dict[FileBlock, FileBlock] = {}  # new block to old
-        for a in sorted(added, key=lambda a: a.place() in removed_at):
-            if copy := next(free.get((a.block.style, a.block.words), iter(())), None):
-                self.pairs[a] = copy
-        moved = set(self.pairs.values())
-        in_place: dict[tuple[Side, int, str], tuple[list[FileBlock], list[FileBlock]]] = {}
-        for r in removed:
-            if r not in moved:
-                in_place.setdefault(r.place(), ([], []))[0].append(r)
-        for a in added:
-            if a not in self.pairs:
-                in_place.setdefault(a.place(), ([], []))[1].append(a)
-        for old_blocks, new_blocks in in_place.values():
-            self.pairs.update(zip(new_blocks, old_blocks))
+        rewritten = []
+        for side in sides:
+            for b in side.added_whole():
+                new = FileBlock(side, b, False)
+                if found := copies.get((b.style, b.words)):
+                    self.pairs[new] = found.pop()
+                else:
+                    rewritten.append(new)
+        longest_first: dict[str, list[FileBlock]] = {}
+        for old in sorted(
+            (old for found in copies.values() for old in found), key=lambda o: -o.block.counted
+        ):
+            longest_first.setdefault(old.block.style, []).append(old)
+        free = {style: iter(found) for style, found in longest_first.items()}
+        for new in sorted(rewritten, key=lambda n: -n.block.counted):
+            if old := next(free.get(new.block.style, iter(())), None):
+                self.pairs[new] = old
 
     def continued(self, side: Side, block: Span) -> int:
         """The length of the old block paired with ``block``; 0 when there is none."""
