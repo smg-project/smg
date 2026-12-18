@@ -2211,18 +2211,21 @@ fn basic_worker_card_provider_index_tracks_spec_and_overrides() {
     );
     assert_eq!(cloned.known_card_provider("explicit-none"), Some(None));
 
+    // Resetting while a conflicting override and an active-only card are present
+    // must clear both from the active index.
+    worker.set_models(vec![]);
+    assert_eq!(
+        cloned.known_card_provider("model-a"),
+        Some(Some(ProviderType::OpenAI))
+    );
+    assert_eq!(cloned.known_card_provider("added"), None);
+
+    // An active card with provider `None` must not downgrade a spec provider.
     worker.set_models(vec![ModelCard::new("model-a")]);
     assert_eq!(
         worker.known_card_provider("model-a"),
         Some(Some(ProviderType::OpenAI))
     );
-
-    worker.set_models(vec![]);
-    assert_eq!(
-        worker.known_card_provider("model-a"),
-        Some(Some(ProviderType::OpenAI))
-    );
-    assert_eq!(worker.known_card_provider("added"), None);
 
     let uniform = BasicWorkerBuilder::new("http://proxy:8001")
         .models(vec![

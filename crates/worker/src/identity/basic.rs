@@ -923,7 +923,9 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().provider_for_model(model_id)
     }
 
-    /// Provider recorded for `model_id` across active and spec cards (O(1) on `BasicWorker`).
+    /// Recorded provider for `model_id`: `None` if no card names it, `Some(None)` if a card
+    /// has no provider, or `Some(Some(p))`. Default reads the first matching spec card only;
+    /// `BasicWorker` checks active then spec cards in O(1) (override if overriding `set_models`).
     fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
         self.metadata()
             .find_model(model_id)
@@ -1213,6 +1215,7 @@ pub(crate) enum ZmqRankDiscovery {
     },
 }
 
+/// Precomputed spec and active card-provider indexes kept in step with `models_override`.
 pub(crate) struct CardProviders {
     spec: HashMap<String, Option<ProviderType>>,
     active: ArcSwap<HashMap<String, Option<ProviderType>>>,
@@ -1301,8 +1304,9 @@ pub struct BasicWorker {
     pub connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
     /// Runtime-mutable models override (for lazy discovery).
     /// When not `Wildcard`, overrides metadata.models for routing decisions.
-    /// Uses `ArcSwap` for lock-free reads on the hot path (`supports_model`).
+    /// Lock-free reads (`supports_model`); update via `set_models` so `card_providers` stays in sync.
     pub models_override: Arc<ArcSwap<WorkerModels>>,
+    /// O(1) provider index for spec and active cards; updated alongside `models_override` by `set_models`.
     pub(crate) card_providers: Arc<CardProviders>,
     /// The KV transfer engine id in force, seeded from the spec and replaced
     /// when a recovered engine reports a new one (see

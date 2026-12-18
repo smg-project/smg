@@ -139,10 +139,6 @@ pub fn infer_model_type_from_id(id: &str) -> ModelType {
 }
 
 pub(crate) fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
-    if openai_protocol::profile::is_openai_vendor_model(id) {
-        return Some(ProviderType::OpenAI);
-    }
-
     let id_lower = id.to_lowercase();
 
     if id_lower.starts_with("gpt")
@@ -169,6 +165,10 @@ pub(crate) fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
 
     if id_lower.starts_with("gemini") {
         return Some(ProviderType::Gemini);
+    }
+
+    if openai_protocol::profile::is_openai_vendor_model(id) {
+        return Some(ProviderType::OpenAI);
     }
 
     None
