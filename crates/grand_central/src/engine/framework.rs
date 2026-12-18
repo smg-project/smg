@@ -1908,6 +1908,9 @@ struct Buffers {
     /// between those two asks.
     #[cfg(feature = "in-process")]
     left: Option<DrawLeft>,
+    /// Whether every row carried a load report in the last [`run_drawn_written`] fallback.
+    #[cfg(feature = "in-process")]
+    fallback_reported: bool,
 }
 
 /// A draw that made no decision for a host that asks to be asked again
@@ -6454,6 +6457,21 @@ impl Drawn {
     }
 }
 
+/// Live and shadow draw descriptors found by [`Engine::drawn_for_shadow`].
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShadowDrawn {
+    live: Drawn,
+    shadow: Drawn,
+}
+
+#[cfg(feature = "in-process")]
+impl ShadowDrawn {
+    pub(crate) const fn live(self) -> Drawn {
+        self.live
+    }
+}
+
 /// What the draw of a retry is, as [`Engine::drawn_retried`] found it.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
@@ -6486,6 +6504,20 @@ fn unwritten(fixed: &Candidate) -> Candidate {
     row
 }
 
+#[cfg(all(debug_assertions, feature = "in-process"))]
+thread_local! {
+    /// Set by [`Engine::shadow_drawn`] right before its [`run_drawn_written`] call and consumed by
+    /// that call: the shadow runs over the rows live just wrote and skips rows already stamped for
+    /// the decision, so resetting unasked rows to [`unwritten`] would wipe live's rows.
+    static KEEP_DRAWN_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "in-process"))]
+thread_local! {
+    /// Counts full-pool fallback scans executed by [`run_drawn_written`].
+    pub(crate) static DRAWN_FALLBACK_SCANS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// [`run_drawn`] for a host that keeps the fixed half of its rows and
 /// writes a row's record when the decision asks about the row: the picker
 /// draws over `fixed`, the rows as they stand with no live value, and the
@@ -6504,7 +6536,8 @@ fn unwritten(fixed: &Candidate) -> Candidate {
 /// whole: the same draws of the seed's stream, the same test of each row
 /// drawn, the same scores of the rows kept. A row the draw did not ask
 /// about holds whatever an earlier decision of the thread left in `rows`;
-/// a debug build overwrites it first ([`unwritten`]).
+/// a debug build overwrites it first ([`unwritten`]), except when
+/// [`Engine::shadow_drawn`] keeps live's rows ([`KEEP_DRAWN_ROWS`]).
 ///
 /// The host hands it no request held to places ([`Engine::decide_drawn`]):
 /// the whole pass opens its set with them, so no draw answers such a
@@ -6571,6 +6604,8 @@ fn run_drawn_written<const AGAIN: bool>(
     // before this word. The order is counted: with the seed's stream
     // opened ahead of the reserve, a draw paid 2 instructions more for
     // each row named, counted with Callgrind.
+    #[cfg(debug_assertions)]
+    let keep_drawn_rows = KEEP_DRAWN_ROWS.with(|keep| keep.replace(false));
     let left = if AGAIN {
         buf.draw_left(profile, facts, fixed)
     } else {
@@ -6578,8 +6613,10 @@ fn run_drawn_written<const AGAIN: bool>(
     };
     if left.is_none() {
         #[cfg(debug_assertions)]
-        for (row, fixed) in rows.iter_mut().zip(fixed) {
-            *row = unwritten(fixed);
+        if !keep_drawn_rows {
+            for (row, fixed) in rows.iter_mut().zip(fixed) {
+                *row = unwritten(fixed);
+            }
         }
         buf.reserve_empty(fixed.len());
     }
@@ -6722,11 +6759,14 @@ fn run_drawn_written<const AGAIN: bool>(
     // The draw says nothing of the pool: the whole pass reads every row,
     // and the pool's facts say of the rows written what a host that wrote
     // them first says ([`PoolFacts::reported`]).
+    #[cfg(test)]
+    DRAWN_FALLBACK_SCANS.with(|scans| scans.set(scans.get() + 1));
     let mut reported = true;
     for (row, fixed) in rows.iter_mut().zip(fixed) {
         write(fixed, row);
         reported &= row.load.is_some();
     }
+    buf.fallback_reported = reported;
     let pool = &PoolFacts { reported, ..*pool };
     let set = Set {
         candidates: rows,
@@ -13810,10 +13850,10 @@ impl Engine {
         self.row_tests[usize::from(drawn.index)].is_some()
     }
 
-    /// [`Self::decide`] for a decision that is a draw's ([`Self::drawn_for`]
-    /// said so of these facts and this pool), by a host that keeps the
-    /// fixed half of its rows and writes a row's record when the decision
-    /// asks about the row.
+    /// [`Self::decide`] for a decision that is a draw's ([`Self::drawn_for`],
+    /// [`Self::drawn_for_canary`], or [`Self::drawn_for_shadow`] said so of
+    /// these facts and this pool), by a host that keeps the fixed half of its
+    /// rows and writes a row's record when the decision asks about the row.
     ///
     /// `fixed` are the pool's rows with no live value, in the pool's order,
     /// and `rows` is the host's buffer of as many rows. `write` is handed a
@@ -14104,6 +14144,154 @@ impl Engine {
             }
         }
         Some(decision)
+    }
+
+    /// Whether profile `index` draws first over `rows`, mirroring [`Self::drawn_as`] and the draw
+    /// arms of `decide_as` and `shadow_as`. When `unnamed` is true, the request is treated as
+    /// naming no rows (`JOINED` and `EVERY_HOLDER` are excluded). Rotation profiles decline
+    /// retries so they keep the whole-write path and its cached `say_whole` key.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(super) fn profile_draws(
+        &self,
+        index: u16,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+        unnamed: bool,
+    ) -> bool {
+        let at = usize::from(index);
+        if rows < self.written_from.get(at).copied().unwrap_or(usize::MAX) {
+            return false;
+        }
+        let marks = self.marks[at];
+        if !marks.asks_nothing_first()
+            || (marks.first() & (Marks::ENGINES | Marks::OWNS) != 0 && !pool.engines.is_empty())
+            || ((facts.attempt != 0 || !facts.tried.is_empty())
+                && (marks.turns() || self.set_turns[at]))
+        {
+            return false;
+        }
+        let ahead = marks.ahead();
+        ahead == Marks::DRAWS_FIRST
+            || (!unnamed && facts.named.is_some() && ahead & Marks::JOINED != 0)
+            || (!unnamed && ahead & Marks::EVERY_HOLDER != 0 && self.within_sample(at, facts))
+    }
+
+    /// Both draws for `binding` when both live and shadow draw first from [`DRAW_FROM`] rows up.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn drawn_for_shadow(
+        &self,
+        binding: u32,
+        unnamed: bool,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+    ) -> Option<ShadowDrawn> {
+        if rows < DRAW_FROM || !facts.affinity.is_empty() {
+            return None;
+        }
+        let (entry, live_index, _) = self.resolve_lent(facts)?;
+        let at = binding as usize;
+        let (shadow_entry, &(placing, shadow_vetoed)) =
+            self.bindings.get(at).zip(self.shadow_rules.get(at))?;
+        if !std::ptr::eq(entry, shadow_entry) {
+            return None;
+        }
+        placing?;
+        let shadow_index = entry.binding.shadow?;
+        let b = &entry.binding;
+        if (b.sessions.is_some() && !facts.session_key.is_none())
+            || matches!((b.plan, facts.phase), (Plan::Epd { .. }, Phase::Encode))
+            || !self.profile_draws(live_index, facts, pool, rows, false)
+            || !self.profile_draws(shadow_index, facts, pool, rows, unnamed)
+        {
+            return None;
+        }
+        Some(ShadowDrawn {
+            live: Drawn {
+                index: live_index,
+                vetoed: entry.vetoed,
+                claims: false,
+            },
+            shadow: Drawn {
+                index: shadow_index,
+                vetoed: shadow_vetoed,
+                claims: false,
+            },
+        })
+    }
+
+    /// Runs the shadow half of a [`ShadowDrawn`] over live's `rows`, with no pool word. When
+    /// `all_written` is true (live fell back and populated every row), reuses `rows` and the saved
+    /// `reported` flag via [`run_drawn`] instead of rescanning the candidate list.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one shadow draw's inputs, as decide_drawn takes them"
+    )]
+    pub(crate) fn shadow_drawn(
+        &self,
+        drawn: ShadowDrawn,
+        all_written: bool,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        let unlent = self.unlent(
+            drawn.shadow.index,
+            std::slice::from_ref(&drawn.live.index),
+            facts,
+        );
+        let facts = unlent.as_ref().unwrap_or(facts);
+        if all_written {
+            let pool = &PoolFacts {
+                word: None,
+                reported: scratch.single.fallback_reported,
+                ..*pool
+            };
+            let set = Set {
+                candidates: rows,
+                class: None,
+                partnered: None,
+                fold: None,
+                encode: false,
+                vetoed: drawn.shadow.vetoed,
+            };
+            return run_drawn(
+                self,
+                drawn.shadow.index,
+                facts,
+                pool,
+                set,
+                cx,
+                &mut scratch.single,
+            );
+        }
+        let pool = &PoolFacts {
+            word: None,
+            ..*pool
+        };
+        #[cfg(debug_assertions)]
+        KEEP_DRAWN_ROWS.with(|keep| keep.set(true));
+        run_drawn_written::<false>(
+            self,
+            drawn.shadow.index,
+            drawn.shadow.vetoed,
+            facts,
+            pool,
+            fixed,
+            rows,
+            write,
+            cx,
+            &mut scratch.single,
+        )
     }
 
     /// The body of the entries. `KEEPS` is the keeping entry's form.
