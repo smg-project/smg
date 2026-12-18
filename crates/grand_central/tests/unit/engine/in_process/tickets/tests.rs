@@ -1434,3 +1434,52 @@ fn an_asked_ticket_tracks_unstaffed_close_apply_and_abandonment() {
         [(-100, TicketEnd::Abandoned, Duration::from_secs(1))]
     );
 }
+
+/// Closing after a list-ask wake keeps the ticket's charge recognized and refuses
+/// its retry even when the pool has room.
+#[test]
+fn a_closed_asked_ticket_refuses_retry_even_with_room() {
+    let now = Instant::now();
+
+    let (tickets, spec) = (Tickets::default(), Spec::of(0));
+    let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now);
+    assert_eq!(tickets.close(&spec, now), Some(1));
+    spec.pool().free.set(1);
+    assert!(tickets.local_charged(id, ADMISSION, MODEL, 1).is_some());
+    assert!(tickets.local_charged(id, "other", MODEL, 1).is_none());
+    let again = Asked {
+        ticket: Some(id),
+        ..asked(-100, 1)
+    };
+    assert!(matches!(
+        tickets.admit(&again, spec.pool(), &spec, now),
+        Admitted::Closed { returned: true, .. }
+    ));
+    assert!(tickets.waiter(id).is_none());
+
+    let (tickets, spec) = (Tickets::default(), Spec::of(0));
+    let gw = GatewayId(9);
+    let remote = Asked {
+        gateway: gw,
+        ..asked(-100, 1)
+    };
+    let id = held(tickets.admit(&remote, spec.pool(), &spec, now));
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now);
+    assert_eq!(tickets.close(&spec, now), Some(1));
+    assert_eq!(tickets.turned_of(gw).take(), Vec::<u64>::new());
+    spec.pool().free.set(1);
+    assert!(tickets.own_for(id, gw, ADMISSION, MODEL, 1));
+    assert!(!tickets.own_for(id, gw, "other", MODEL, 1));
+    let again = Asked {
+        ticket: Some(id),
+        ..remote
+    };
+    assert!(matches!(
+        tickets.admit(&again, spec.pool(), &spec, now),
+        Admitted::Closed { returned: true, .. }
+    ));
+    assert!(tickets.waiter(id).is_none());
+}

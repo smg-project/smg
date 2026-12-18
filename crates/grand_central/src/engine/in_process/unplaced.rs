@@ -55,8 +55,9 @@ pub enum GivenUp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Turn {
-    /// The ticket's turn came: its host places the request again, with
-    /// the ticket.
+    /// The ticket's turn came, or a list-ask wake needs a worker list: its host
+    /// places the request again with the ticket (returning `Unplaced::Held` on
+    /// the same ticket if staffing finds no room).
     Now,
     /// The ticket's longest wait passed. Its host refuses the request,
     /// with the retry hint.

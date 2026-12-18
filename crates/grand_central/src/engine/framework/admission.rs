@@ -1040,7 +1040,9 @@ impl LoadLimits {
         counts.all(|count| count.load(Relaxed) & !UNLISTED == 0)
     }
 
-    /// Preserve [`Self::members`] between lists; set [`UNLISTED`] if no pool was asked.
+    /// Preserve [`Self::members`] between lists. Where no list stands, set [`UNLISTED`] while
+    /// the pool keeps a count, or even on zero if no pool was asked, so a ticket wakes to lend
+    /// a list; a never-asked pool beside one that was asked needs no list for this model.
     /// Returns whether staffing left an unstaffed room with waiting tickets.
     fn staff(&self, pool: usize, stand: Option<usize>, unasked: bool) -> bool {
         let members = &self.members[pool];

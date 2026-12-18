@@ -10,7 +10,10 @@ use std::{
     time::Duration,
 };
 
-use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
+use smg_worker::{
+    load::state::{one_rank_load_reqs_only, LoadSnapshot},
+    worker::WorkerLoadResponse,
+};
 use tokio::{task::yield_now, time::advance};
 
 use super::*;
@@ -1209,5 +1212,321 @@ fn a_panicking_filter_on_a_full_kv_sample_preserves_the_tickets_paid_status() {
     assert!(
         !engine.tickets.own_for(id2, gw, "batch", MODEL, 1),
         "preserved paid status must expire after DISPATCH_TTL"
+    );
+}
+
+/// Builds a fresh load snapshot stating `runs[i]` running requests on worker `i`.
+fn snapshot_at(runs: &[i32], at: Instant) -> Arc<LoadSnapshot> {
+    let mut map = HashMap::new();
+    for (i, &r) in runs.iter().enumerate() {
+        let mut report = WorkerLoadResponse {
+            sampled_at: Some(at),
+            ..one_rank_load_reqs_only(0, 0.0, 0.0)
+        };
+        report.loads[0].num_running_reqs = r;
+        map.insert(url(i), report);
+    }
+    LoadSnapshot::from_loads_for_test(map.into_iter().collect())
+}
+
+/// An admission with a `load.running` + `sent.requests` limit of 1 and an enforcing request budget.
+fn holding_with_request_limit(generation: u64, requests_per_minute: u32) -> PolicySpec {
+    let mut document = holding_limit(generation, 1);
+    let limits = json!([
+        { "by": "admission", "requests_per_minute": requests_per_minute, "mode": "enforce" },
+    ]);
+    for admission in document.admissions.values_mut() {
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+    }
+    document
+}
+
+/// Reads the single active rate limit's (passed, refused) counts.
+fn limit_judged(engine: &InProcess) -> (u64, u64) {
+    let document = engine.in_force();
+    let mut counts = (0, 0);
+    document
+        .spec
+        .engine()
+        .admitted()
+        .expect("an admission is on")
+        .limit_counts(|_, _, by| counts = (by.results[0], by.results[1]));
+    counts
+}
+
+/// Builds a banded aging spec with 75% reserve on band -1 and `shed_when_all_vetoed`.
+fn reserved_aging_spec(generation: u64, sized: bool) -> PolicySpec {
+    let load_limits = if sized {
+        json!({
+            "single": [{
+                "limit": 200,
+                "metrics": [
+                    { "name": "load.running", "multiplier": 100.0 },
+                    { "name": "sent.uncached_tokens" }
+                ]
+            }]
+        })
+    } else {
+        json!({
+            "single": [{
+                "limit": 2,
+                "metrics": [
+                    { "name": "load.running" },
+                    { "name": "sent.requests" }
+                ]
+            }]
+        })
+    };
+    let queues = json!([
+        { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+    ]);
+    let mut doc = fresh(queued(
+        holding(stock("round_robin"), generation, load_limits, 4),
+        queues,
+    ));
+    doc.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+    doc
+}
+
+/// A list-ask retry under an exhausted enforcing requests limit is not charged a second time.
+#[tokio::test]
+async fn a_list_ask_retry_under_an_exhausted_request_limit_is_not_recharged() {
+    let engine = hosted(&holding_with_request_limit(1, 1));
+    let members = PublishedList::new(pool(1));
+    let t0 = Instant::now();
+    engine.reported(&snapshot_at(&[1], t0), t0);
+    let place = |ticket| {
+        let req = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&req)
+    };
+
+    let Err(Unplaced::Held(ticket)) = place(None).map(|_| ()) else {
+        panic!("request must be held at load limit 1 with 1 running");
+    };
+    assert_eq!(limit_judged(engine), (1, 0));
+
+    engine
+        .apply(validated(&holding_with_request_limit(2, 1)))
+        .expect("apply gen 2");
+    engine.sweep(t0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    // Retry while load is still full: must re-arm the same ticket without hitting the exhausted limit.
+    let rearmed = place(Some(ticket)).map(|_| ());
+    let Err(Unplaced::Held(again)) = rearmed else {
+        panic!("expected re-armed Held on same ticket, got {rearmed:?}");
+    };
+    assert_eq!(again.id, ticket.id);
+    assert_eq!(limit_judged(engine), (1, 0));
+
+    let t1 = t0 + Duration::from_secs(1);
+    engine.reported(&snapshot_at(&[0], t1), t1);
+    assert_eq!(engine.turn(again).await, Turn::Now);
+    let placed = place(Some(again)).expect("request passes once load drops to 0");
+    assert_eq!(limit_judged(engine), (1, 0));
+    drop(placed);
+}
+
+/// A list-ask retry after `close_admission` is refused as closed without recharging or passing.
+#[tokio::test]
+async fn a_list_ask_retry_behind_close_is_refused_without_recharging() {
+    use crate::engine::decision::{ShedReason, ADMISSION_CLOSED};
+
+    // Exercise both an exhausted budget (catches double-charge -> FlowLimit) and spare budget
+    // (catches evaluating the retry as a new arrival -> Ok when room is free).
+    for budget in [1, 10] {
+        let engine = hosted(&holding_with_request_limit(1, budget));
+        let members = PublishedList::new(pool(1));
+        let t0 = Instant::now();
+        engine.reported(&snapshot_at(&[1], t0), t0);
+        let place = |ticket| {
+            let req = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+            engine.place(&req)
+        };
+
+        let Err(Unplaced::Held(ticket)) = place(None).map(|_| ()) else {
+            panic!("budget={budget}: request must be held at load limit 1 with 1 running");
+        };
+        assert_eq!(limit_judged(engine), (1, 0));
+
+        engine
+            .apply(validated(&holding_with_request_limit(2, budget)))
+            .expect("apply gen 2");
+        engine.sweep(t0);
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+        // Open room on the worker, then close admission before the host's retry arrives.
+        let t1 = t0 + Duration::from_secs(1);
+        engine.reported(&snapshot_at(&[0], t1), t1);
+        engine.close_admission();
+
+        let answer = place(Some(ticket)).map(|_| ());
+        assert!(
+            matches!(
+                answer,
+                Err(Unplaced::Shed {
+                    reason: ShedReason::PolicyDeclined,
+                    emptied_by: ADMISSION_CLOSED,
+                    ..
+                })
+            ),
+            "budget={budget}: closed list-ask retry must be refused as admission-closed, got {answer:?}"
+        );
+        assert_eq!(limit_judged(engine), (1, 0));
+        assert_eq!(counted(engine, AdmissionResult::Closed), 0);
+    }
+}
+
+/// A starved `Asked` ticket whose own retry supplies the worker list must inherit its
+/// staffing-granted aged reservation on both regular and sized roads rather than shedding.
+#[test]
+fn a_starved_asked_ticket_takes_reserved_headroom_when_its_retry_staffs_the_list() {
+    use crate::engine::decision::Decision;
+
+    for sized in [false, true] {
+        let engine = hosted(&reserved_aging_spec(1, sized));
+        let members = PublishedList::new(pool(1));
+        let t0 = Instant::now();
+        let loads = snapshot_at(&[1], t0);
+        engine.reported(&loads, t0);
+
+        let ask = |ticket: Option<u64>, at: Instant| {
+            let mut asks = Asks::of(stated(), Some(&members));
+            asks.request.facts.priority = -100;
+            asks.request.facts.prompt_tokens = 10;
+            asks.loads = Some(Arc::clone(&loads));
+            let asker = Asker {
+                ticket,
+                wait_left: None,
+                minted_under: LeaseId::OWN,
+                holds: true,
+                gateway: GatewayId::LOCAL,
+                body_tokens: 0,
+            };
+            let doc = engine.in_force();
+            let own = engine.under(&doc).for_ticket(ticket, GatewayId::LOCAL);
+            own.decide_without_lease_beside(&asks, Some(&asker), at, None)
+                .expect("decision succeeds")
+                .0
+        };
+
+        let Decision::Queue(queued) = ask(None, t0) else {
+            panic!("sized={sized}: band -100 must be held at load 1");
+        };
+        let id = queued.ticket;
+
+        engine
+            .apply(validated(&reserved_aging_spec(2, sized)))
+            .expect("apply gen 2");
+        let t10 = t0 + Duration::from_millis(10);
+        engine.sweep(t10);
+
+        // Retry after starvation_threshold_ms: staffing grants the aged turn synchronously.
+        let t51 = t0 + Duration::from_millis(51);
+        let decision = ask(Some(id), t51);
+        assert!(
+            matches!(decision, Decision::Pick(_)),
+            "sized={sized}: starved list-ask retry must pick reserved headroom, got {decision:?}"
+        );
+    }
+}
+
+/// On a sized road with `shed_when_all_vetoed`, an unstarved `Asked` retry whose staffing finds
+/// no ordinary-band room must re-arm via `inspect_ticket` before worker verdicts veto the worker,
+/// issuing a fresh waiter that still receives aged headroom once starved.
+#[tokio::test(start_paused = true)]
+async fn an_unstarved_asked_ticket_on_a_sized_road_rearms_before_verdicts_and_keeps_aged_headroom()
+{
+    use std::sync::atomic::AtomicBool;
+
+    use crate::engine::{
+        decision::Decision,
+        in_process::tickets::{tests::at_the_file, Wait},
+    };
+
+    let engine = hosted(&reserved_aging_spec(1, true));
+    let members = PublishedList::new(pool(1));
+    let t0 = Instant::now();
+    let loads = snapshot_at(&[1], t0);
+    engine.reported(&loads, t0);
+
+    let ask = |ticket: Option<u64>, at: Instant| {
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.request.facts.priority = -100;
+        asks.request.facts.prompt_tokens = 10;
+        asks.loads = Some(Arc::clone(&loads));
+        let asker = Asker {
+            ticket,
+            wait_left: None,
+            minted_under: LeaseId::OWN,
+            holds: true,
+            gateway: GatewayId::LOCAL,
+            body_tokens: 0,
+        };
+        let doc = engine.in_force();
+        let own = engine.under(&doc).for_ticket(ticket, GatewayId::LOCAL);
+        own.decide_without_lease_beside(&asks, Some(&asker), at, None)
+            .expect("decision succeeds")
+            .0
+    };
+
+    let Decision::Queue(queued) = ask(None, t0) else {
+        panic!("band -100 must be held at load 1");
+    };
+    let id = queued.ticket;
+
+    engine
+        .apply(validated(&reserved_aging_spec(2, true)))
+        .expect("apply gen 2");
+    let t10 = t0 + Duration::from_millis(10);
+    engine.sweep(t10);
+    let asked_waiter = engine.tickets.waiter(id).expect("asked waiter");
+    assert_eq!(asked_waiter.ended().await, Wait::Now);
+
+    // Retry before starvation: staffing runs `reported` (1st hook), then `inspect_ticket` (2nd
+    // hook). If `inspect_ticket` falls through without re-arming `Stands::Asked`, ordinary-band
+    // verdicts veto the worker and a concurrent aged sweep before `admit` (3rd hook) sheds it.
+    let t49 = t0 + Duration::from_millis(49);
+    let t51 = t0 + Duration::from_millis(51);
+    let swept_in_admit = Arc::new(AtomicBool::new(false));
+    let swept_cb = Arc::clone(&swept_in_admit);
+    at_the_file(move || {
+        at_the_file(move || {
+            at_the_file(move || {
+                swept_cb.store(true, Ordering::SeqCst);
+                engine.sweep(t51);
+            });
+        });
+    });
+    let rearmed = ask(Some(id), t49);
+    at_the_file(|| {});
+    assert!(
+        matches!(rearmed, Decision::Queue(q) if q.ticket == id),
+        "unstarved list-ask retry on sized road must re-arm as Queue({id}), got {rearmed:?}"
+    );
+    assert!(
+        !swept_in_admit.load(Ordering::SeqCst),
+        "inspect_ticket must re-arm Asked before worker_verdicts and admit"
+    );
+    let fresh_waiter = engine.tickets.waiter(id).expect("fresh waiter");
+    assert!(!Arc::ptr_eq(&asked_waiter, &fresh_waiter));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), fresh_waiter.ended())
+            .await
+            .is_err(),
+        "re-armed ticket must replace the ended waiter so the host does not spin"
+    );
+
+    // Once starved, sweep grants the aged turn on the fresh waiter and retry picks reserved room.
+    engine.sweep(t51);
+    assert_eq!(fresh_waiter.ended().await, Wait::Now);
+    let picked = ask(Some(id), t51);
+    assert!(
+        matches!(picked, Decision::Pick(_)),
+        "starved ticket after re-arm must pick reserved headroom, got {picked:?}"
     );
 }

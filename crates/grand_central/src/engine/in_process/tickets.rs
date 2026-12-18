@@ -620,7 +620,7 @@ pub(super) enum Back {
 /// How a ticket's wait ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wait {
-    /// Its turn came.
+    /// Its turn came, or a list-ask wake needs a worker list (re-armed if no room opens).
     Now,
     /// The step was closed.
     Closed {
@@ -649,10 +649,9 @@ pub(crate) struct Waiter {
     /// file.
     seed: u64,
     terms: Terms,
-    /// Whether a host's wait read the ticket's turn
-    /// ([`InProcess::turn_of`]): that host takes the turn up by its next
-    /// ask. A turn that no wait read is nobody's to take up
-    /// ([`Tickets::give_up_untaken`]).
+    /// Whether a host's wait read the ticket's turn or list-ask wake ([`InProcess::turn_of`]);
+    /// [`File::rearm_asked`] keeps `true` on the fresh waiting waiter so put-back cleanup does
+    /// not drop a live ticket in that window ([`Tickets::give_up_untaken`]).
     taken: AtomicBool,
 }
 
@@ -2493,10 +2492,11 @@ impl Tickets {
         // of the request's model and pools, and of its admission?
         let stated = asked.ticket.and_then(|id| {
             let ticket = file.tickets.get(&id)?;
-            let theirs = ticket.gateway == asked.gateway && ticket.stands != Stands::Closed;
+            let theirs = ticket.gateway == asked.gateway;
             let plan = *ticket.model == *asked.model && ticket.pools == asked.pools;
             let named = *ticket.admission == *asked.admission;
-            theirs.then_some((id, plan, named, ticket.waiter.deadline, ticket.stands))
+            let open = ticket.stands != Stands::Closed || (plan && named);
+            (theirs && open).then_some((id, plan, named, ticket.waiter.deadline, ticket.stands))
         });
         // The number a new arrival keeps: one an older leader minted, which this file does
         // not hold, or that of its ticket a take of the lead dropped.
@@ -2511,6 +2511,20 @@ impl Tickets {
         let listable = asked.ticket.is_none() || paid.as_ref().is_some_and(|paid| !paid.starved());
         let mut deferred_left = None;
         match stated {
+            Some((id, true, true, _, Stands::Closed)) => {
+                let seed = file.leave(id).map_or(asked.seed, |(ticket, _)| {
+                    let seed = ticket.waiter.seed;
+                    file.spare_waiters.keep(ticket.waiter);
+                    seed
+                });
+                return (
+                    Admitted::Closed {
+                        retry_after_secs: room.terms().hint(seed),
+                        returned: true,
+                    },
+                    false,
+                );
+            }
             Some((id, true, true, deadline, Stands::Asked(_))) => {
                 let lent = rooms.number();
                 file.rearm_asked(id, room);
@@ -3279,9 +3293,11 @@ impl Tickets {
     /// out.
     ///
     /// A ticket that a turn's wait stands on is that wait's, which gives
-    /// it up where it is dropped ([`Leaving`]). A turn that a host's wait
-    /// read is that host's to take up, and ends at the upkeep where no ask
-    /// does ([`Self::sweep`]).
+    /// it up where it is dropped ([`Leaving`]). A turn or list-ask wake that
+    /// a host's wait read is that host's to take up ([`Self::sweep`]). A
+    /// re-armed waiting waiter keeps `Waiter::taken = true` so `Preemptible`
+    /// drop does not discard a live put-back; a host without `RequestHold`
+    /// letting go in that window leaves it until `deadline + DISPATCH_TTL`.
     ///
     /// `false` where the call is lent an earlier document than the file
     /// last heard put in force. It takes nothing off then, and its caller
@@ -3345,7 +3361,7 @@ impl Tickets {
     ) -> TicketState {
         #[cfg(test)]
         tests::run_at_the_file();
-        let locked = self.file.lock();
+        let mut locked = self.file.lock();
         if rooms.number() < locked.under || of_an_older_term(minted_under, locked.led) {
             return TicketState::Continue;
         }
@@ -3360,6 +3376,18 @@ impl Tickets {
             return TicketState::Continue;
         }
         match t.stands {
+            Stands::Asked(_) if *t.admission == *admission => {
+                let deadline = t.waiter.deadline;
+                let lent = rooms.number();
+                locked.rearm_asked(id, room);
+                let seeker = locked.claim_deferred_seek(id, lent, room, now);
+                drop(locked);
+                if let Some(seeker) = seeker {
+                    self.seek_with(id, lent, room, seeker, now);
+                }
+                let left = deadline.saturating_duration_since(now);
+                TicketState::Held(id, u32::try_from(left.as_micros()).unwrap_or(u32::MAX))
+            }
             Stands::Waiting if *t.admission == *admission => {
                 let left = t.waiter.deadline.saturating_duration_since(now);
                 TicketState::Held(id, u32::try_from(left.as_micros()).unwrap_or(u32::MAX))
@@ -3380,7 +3408,11 @@ impl Tickets {
         room.filter(|_| ticket.gateway == gateway && ticket.counts == Counts::Aged)
     }
 
-    /// A granted ticket, or an unlisted-pool wake still under `admission`, was charged on issue.
+    /// A granted ticket, or an unlisted-pool wake or closed ticket still under `admission`, was
+    /// charged on issue. Returns `(under, charged_cached)`: `under` ([`Rooms::number`]) trues up
+    /// both ways on the issuing spec, only charges excess after a push, or states [`TRUED_UP`]
+    /// for a trued put-back; `charged_cached` ([`Self::charged_cached`]) corrects each input
+    /// budget at the turn's end.
     pub(crate) fn local_charged(
         &self,
         id: u64,
@@ -3392,8 +3424,8 @@ impl Tickets {
         let ticket = file.tickets.get(&id)?;
         let stands = match ticket.stands {
             Stands::Turned(..) => true,
-            Stands::Asked(..) => *ticket.admission == *admission,
-            Stands::Waiting | Stands::Closed => false,
+            Stands::Asked(..) | Stands::Closed => *ticket.admission == *admission,
+            Stands::Waiting => false,
         };
         let own = stands && *ticket.model == *model && ticket.pools == pools;
         own.then_some((ticket.under, ticket.charged_cached))
@@ -3488,8 +3520,7 @@ impl Tickets {
         let plan = *ticket.model == *model && ticket.pools == pools;
         let stands = match ticket.stands {
             Stands::Turned(..) => true,
-            Stands::Waiting | Stands::Asked(..) => *ticket.admission == *admission,
-            Stands::Closed => false,
+            Stands::Waiting | Stands::Asked(..) | Stands::Closed => *ticket.admission == *admission,
         };
         let own = (ticket.gateway == gateway && plan && stands)
             .then_some((ticket.under, ticket.filed_under));
