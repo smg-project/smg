@@ -14,9 +14,11 @@ unchanged lines to, the longest one when they lie in several. Only a line that c
 length on both sides links two blocks. A line whose whitespace alone changed is kept. So a block
 the change leaves alone, shortens or splits is never reported, and one that was over its cap
 before is reported only when it grows, with both lengths. A block that keeps no line of an old
-block of its kind (new, rewritten whole or moved) is compared with 0: over its cap, it is
-shortened or the pull request takes the `comments-ok` label. Cases such as a split block that
-grows again later are not chased; the amount rule bounds the total.
+block of its kind is compared with the longest one of its kind that the hunk adding it removed
+whole, so a rewording that shortens a block is not reported. A block with no such old block (new
+or moved) is compared with 0: over its cap, it is shortened or the pull request takes the
+`comments-ok` label. Cases such as a split block that grows again later are not chased; the amount
+rule bounds the total.
 
 The lines of a fenced code block inside a doc comment are tests and count for neither rule. A
 `// SAFETY:` comment, to the end of its block, and the `# Safety`, `# Errors` and `# Panics`
@@ -80,6 +82,10 @@ class Hunk:
     new_start: int
     new_count: int
 
+    @property
+    def removed(self) -> range:
+        return range(self.old_start, self.old_start + self.old_count)
+
 
 @dataclass
 class FileDiff:
@@ -104,7 +110,7 @@ class Block:
     line: int  # from 1
     style: str
     length: int
-    was: int = 0  # the length of the longest old block it keeps a line of
+    was: int = 0  # the length of the old block it is compared with
 
     @property
     def cap(self) -> int:
@@ -380,7 +386,7 @@ class Side:
     def count(self) -> FileCount:
         """Each removed line by its old kind and each added line by its new kind; a kept line
         whose kind changed is both."""
-        removed = [o for h in self.hunks for o in range(h.old_start, h.old_start + h.old_count)]
+        removed = [o for h in self.hunks for o in h.removed]
         added = []
         for n, o in enumerate(self.kept):
             if o is None:
@@ -401,15 +407,34 @@ class Side:
 
     def grown_blocks(self) -> list[Block]:
         """The new blocks over their cap that are longer than the longest old block of their kind
-        they keep a line of; 0 when they keep none. Only a line counted on both sides links two
-        blocks, so a moved fenced example carries no length."""
-        owner = {at: b for b in blocks(self.old) for at in b.lines if self.old.counted[at]}
+        they keep a line of or, keeping none, than the longest one of their kind that a hunk
+        adding them removed whole; 0 when there is none. Only a line counted on both sides links
+        two blocks, so a moved fenced example carries no length."""
+        olds = blocks(self.old)
+        owner = {at: b for b in olds for at in b.lines if self.old.counted[at]}
+        kept = {owner[o] for o in self.kept if o in owner}
+        hunk_of_old = {o: i for i, h in enumerate(self.hunks) for o in h.removed}
+        removed_whole: dict[tuple[str, int], int] = {}
+        for o in olds:
+            if o not in kept:
+                for i in {hunk_of_old[at] for at in o.lines if at in hunk_of_old}:
+                    key = o.style, i
+                    removed_whole[key] = max(removed_whole.get(key, 0), o.counted)
+        hunk_of_new = {
+            n: i
+            for i, h in enumerate(self.hunks)
+            for n in range(h.new_start, h.new_start + h.new_count)
+        }
         found = []
         for b in blocks(self.new):
             if b.counted <= BLOCK_CAPS[b.style]:
                 continue
-            kept = (owner.get(self.kept[n]) for n in b.lines if self.new.counted[n])
-            was = max((o.counted for o in kept if o is not None and o.style == b.style), default=0)
+            linked = (owner.get(self.kept[n]) for n in b.lines if self.new.counted[n])
+            ours = [o.counted for o in linked if o is not None and o.style == b.style]
+            if not ours:
+                added = {hunk_of_new[n] for n in b.lines if self.kept[n] is None}
+                ours = [removed_whole.get((b.style, i), 0) for i in added]
+            was = max(ours, default=0)
             if b.counted > was:
                 found.append(Block(self.path, b.lines[0] + 1, b.style, b.counted, was))
         return found

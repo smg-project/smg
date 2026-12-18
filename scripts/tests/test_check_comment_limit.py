@@ -265,6 +265,10 @@ NEW_SIX = [f"// n {i}\n" for i in range(6)]
 TWELVE = [f"// t {i}\n" for i in range(12)]
 STARRED = [f" * line {i}\n" for i in range(14)]
 PROSE = block("///", 25).splitlines(keepends=True)
+REWORDED = [line.replace("Line", "Row") for line in DOC]
+THIRTEEN = block("///", 13).splitlines(keepends=True)
+OTHER_THIRTEEN = [f"/// Other {i}.\n" for i in range(13)]
+ERRORS = "/// # Errors\n"
 FENCED = "/// ```\n/// let x = 1;\n/// ```\n"
 
 
@@ -273,7 +277,8 @@ def joined(*parts: list[str] | str) -> str:
 
 
 # Each row: the files before, the files after, and the blocks reported as (path, line, length,
-# was). A block is compared with the longest old block of its kind it keeps a line of, else 0.
+# was). A block is compared with the longest old block of its kind it keeps a line of; keeping
+# none, with the longest one of its kind that a hunk adding it removed whole; else with 0.
 BLOCK_RULE = {
     "left alone": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC, FN, "fn b() {}\n")}, []),
     "shortened": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC[:7], DOC[9:], FN)}, []),
@@ -293,10 +298,35 @@ BLOCK_RULE = {
         [],
     ),
     "new": ({}, {"src/b.rs": joined(SIX, FN)}, [("src/b.rs", 1, 6, 0)]),
-    "rewritten whole": (
+    "rewritten whole and shortened": (
         {"src/a.rs": joined(DOC, FN)},
-        {"src/a.rs": joined([line.replace("Line", "Row") for line in DOC[:14]], FN)},
+        {"src/a.rs": joined(REWORDED[:14], FN)},
+        [],
+    ),
+    "rewritten whole, as long": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined(REWORDED, FN)},
+        [],
+    ),
+    "rewritten whole and made longer": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined(REWORDED, ADDED, FN)},
+        [("src/a.rs", 1, 16, 15)],
+    ),
+    "rewritten whole, the old block of another kind": (
+        {"src/a.rs": joined(block("//", 15), FN)},
+        {"src/a.rs": joined(REWORDED[:14], FN)},
         [("src/a.rs", 1, 14, 0)],
+    ),
+    "rewritten whole, the old block removed in another hunk": (
+        {"src/a.rs": joined(DOC, FN, "fn keep() {}\n", FN.replace("a", "b"))},
+        {"src/a.rs": joined(FN, "fn keep() {}\n", REWORDED[:14], FN.replace("a", "b"))},
+        [("src/a.rs", 3, 14, 0)],
+    ),
+    "two blocks rewritten whole in one hunk, the old one longer": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined(REWORDED[:13], "fn m() {}\n", REWORDED[:13], FN)},
+        [],
     ),
     "moved unchanged to a new file": (
         {"src/a.rs": joined("fn keep() {}\n", DOC, FN)},
@@ -338,6 +368,16 @@ BLOCK_RULE = {
         {"src/a.rs": joined(PROSE[:13], FN, FENCED, PROSE[13:], ADDED, "fn b() {}\n")},
         [("src/a.rs", 15, 13, 12)],
     ),
+    "its lines moved into an Errors section, which add 13 others": (
+        {"src/a.rs": joined(THIRTEEN, FN)},
+        {"src/a.rs": joined(OTHER_THIRTEEN, ERRORS, THIRTEEN, FN)},
+        [("src/a.rs", 1, 13, 0)],
+    ),
+    "its lines moved out of an Errors section, which held 13 others": (
+        {"src/a.rs": joined(OTHER_THIRTEEN, ERRORS, THIRTEEN, FN)},
+        {"src/a.rs": joined(THIRTEEN, FN)},
+        [("src/a.rs", 1, 13, 0)],
+    ),
     "its fences unmade by a change of whitespace alone": (
         {"src/a.rs": joined("/// ~~~\n", block("/// x", 19), "/// ~~~\n", FN)},
         {"src/a.rs": joined("/// ~ ~ ~\n", block("/// x", 19), "/// ~ ~ ~\n", FN)},
@@ -347,7 +387,7 @@ BLOCK_RULE = {
 
 
 @pytest.mark.parametrize("before,after,reported", BLOCK_RULE.values(), ids=BLOCK_RULE.keys())
-def test_a_block_is_compared_with_the_longest_old_block_it_keeps_a_line_of(
+def test_a_block_is_compared_with_the_old_block_it_keeps_a_line_of_or_replaces(
     tree, before, after, reported
 ) -> None:
     tree.write(before)
