@@ -758,6 +758,34 @@ fn effort_table_of(tiers: &HashMap<String, u8>) -> deepseek_v41::EffortTable {
     }
 }
 
+/// A case's conversation and request tools as the generator laid the tools:
+/// on the first system message wherever it stands, the checkpoint encoder's
+/// rule. The renderer follows DeepSeek's API instead and puts them on a
+/// system message at the very start. The two rules part only where a
+/// conversation opens with another role and holds a system message further
+/// on (`mid_system_with_tools`), so that case gets its tools on that message,
+/// the path it was recorded on. Every other case keeps its request tools.
+/// The twin of `as_the_generator_laid` in the parity test
+/// (`tests/render/deepseek_v41_renderer.rs`), which this unit test cannot
+/// share: the integration tests build as a crate of their own.
+fn as_the_generator_laid(
+    mut messages: Vec<Value>,
+    tools: Option<&[Value]>,
+) -> (Vec<Value>, Option<&[Value]>) {
+    let later_system = messages
+        .first()
+        .is_some_and(|first| first["role"] != "system")
+        .then(|| messages.iter().position(|m| m["role"] == "system"))
+        .flatten();
+    match (tools.filter(|tools| !tools.is_empty()), later_system) {
+        (Some(tools), Some(index)) => {
+            messages[index]["tools"] = Value::Array(tools.to_vec());
+            (messages, None)
+        }
+        _ => (messages, tools),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct IdCase {
     name: String,
@@ -852,8 +880,11 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         // replay of the same recordings does.
         let messages =
             developer_messages_as_system(&case.messages).unwrap_or_else(|| case.messages.clone());
+        // A case whose tools the generator laid where DeepSeek's API does
+        // not lay them renders on the generator's path.
+        let (messages, tools) = as_the_generator_laid(messages, case.tools.as_deref());
         let marked = tok
-            .render_marked(&messages, params)
+            .render_marked(&messages, ChatTemplateParams { tools, ..params })
             .map(|(marked, _)| marked)
             .unwrap_or_else(|e| panic!("case {}: {e}", case.name));
         let segments = marks::segments(&marked).expect("paired marks");
