@@ -1098,6 +1098,31 @@ struct RankRecord {
 /// publisher's timestamp, so a new incarnation's batch under an old
 /// sequence differs even when its events match; a payload that does not
 /// decode is told apart by its bytes as well.
+/// What a duplicate live batch is to the batches a replay relayed ahead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveCopy {
+    /// Its sequence was not replayed: a plain repeat, not progress.
+    NotReplayed,
+    /// The live copy of a replayed batch, the first past the copies read
+    /// before: the engine's progress, once.
+    First,
+    /// A copy read before: not progress.
+    Repeat,
+    /// Another payload than the replayed one, which only the replay's last
+    /// sequence reads as a duplicate: a live frame the replay cannot vouch
+    /// for (a restarted publisher's, or a stale one of an earlier
+    /// publisher). The engine's progress as a live frame, but not a copy,
+    /// so it takes no copy's credit.
+    OtherPayload,
+}
+
+impl LiveCopy {
+    /// Whether the batch is the engine's progress.
+    fn is_progress(self) -> bool {
+        matches!(self, Self::First | Self::OtherPayload)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ReplayedAhead {
     digests: Vec<(u64, PayloadDigest)>,
@@ -1114,27 +1139,23 @@ impl ReplayedAhead {
             .is_ok_and(|at| self.digests[at].1 == PayloadDigest::of(payload))
     }
 
-    /// A live batch under the replayed `seq` was read with `payload`: whether
-    /// it is the engine's progress. The live copy (the replayed payload) is,
-    /// once: the first copy past the ones read before, not a repeat of one.
-    /// Another payload is a live frame the replay cannot vouch for (a
-    /// restarted publisher's, or a stale one of an earlier publisher): it
-    /// is progress too, but not a copy, so it takes no copy's credit.
-    fn copy_read(&mut self, seq: u64, payload: &[u8]) -> bool {
+    /// A live batch under the replayed `seq` was read with `payload`: what
+    /// it is to the replay ([`LiveCopy`]).
+    fn copy_read(&mut self, seq: u64, payload: &[u8]) -> LiveCopy {
         let Ok(at) = self
             .digests
             .binary_search_by_key(&seq, |(sequence, _)| *sequence)
         else {
-            return false;
+            return LiveCopy::NotReplayed;
         };
         if self.digests[at].1 != PayloadDigest::of(payload) {
-            return true;
+            return LiveCopy::OtherPayload;
         }
         if self.copied_through.is_some_and(|through| seq <= through) {
-            return false;
+            return LiveCopy::Repeat;
         }
         self.copied_through = Some(seq);
-        true
+        LiveCopy::First
     }
 }
 
@@ -1284,13 +1305,12 @@ impl RankRecord {
         }
     }
 
-    /// A live batch under `seq` with `payload` was a duplicate: whether it
-    /// is the live copy of a batch a replay relayed, read for the first time,
-    /// which is the engine's progress as a live batch is.
-    fn live_copy_read(&mut self, seq: u64, payload: &[u8]) -> bool {
+    /// A live batch under `seq` with `payload` was a duplicate: what it is
+    /// to the batches a replay relayed ([`LiveCopy`]).
+    fn live_copy_read(&mut self, seq: u64, payload: &[u8]) -> LiveCopy {
         self.replayed_ahead
             .as_mut()
-            .is_some_and(|ahead| ahead.copy_read(seq, payload))
+            .map_or(LiveCopy::NotReplayed, |ahead| ahead.copy_read(seq, payload))
     }
 }
 
@@ -2579,7 +2599,17 @@ async fn run(
                     shared.counts.live_duplicates += 1;
                     shared.ranks[index].live_copy_read(sequence, payload)
                 };
-                if copy {
+                if copy == LiveCopy::OtherPayload {
+                    info!(
+                        endpoint = %source.endpoint,
+                        rank = source.rank,
+                        sequence,
+                        "KV event live batch under the replay's last sequence differs from the \
+                         replayed payload: a stale frame or a restarted publisher; read as a \
+                         duplicate"
+                    );
+                }
+                if copy.is_progress() {
                     relay.note_progress();
                 }
             }

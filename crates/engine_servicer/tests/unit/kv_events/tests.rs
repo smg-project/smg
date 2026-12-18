@@ -3909,13 +3909,14 @@ async fn the_live_copies_of_replayed_batches_are_the_engines_progress_once() {
     );
 }
 
-/// A live frame under a replayed sequence with another payload than the
-/// replay's, queued before the replayed batches' live copies, is a duplicate
-/// that the replay cannot vouch for: a restarted publisher's first batch
-/// or a stale frame of an earlier one. It is the engine's progress, as a
-/// live frame, but not a copy, so the copies after it are progress too.
+/// A live frame under the sequence the replay ended on with another payload
+/// than the replay's, queued before the replayed batches' live copies, is a
+/// duplicate that the replay cannot vouch for: a restarted publisher's first
+/// batch or a stale frame of an earlier one. It is the engine's progress, as
+/// a live frame, but not a copy, so the copies after it are progress too,
+/// and it is logged.
 #[tokio::test]
-async fn a_differing_frame_under_a_replayed_sequence_takes_no_copys_progress() {
+async fn a_differing_frame_under_the_replays_last_sequence_takes_no_copys_progress() {
     let loads = StubLoads::new(1, 0);
     let mut lab = start_lab_unanswered(100, true).await;
     lab.relay.set_load_source(Arc::<StubLoads>::clone(&loads));
@@ -3945,9 +3946,11 @@ async fn a_differing_frame_under_a_replayed_sequence_takes_no_copys_progress() {
 
 /// A restarted publisher whose first live batch lands non-clearing on the
 /// sequence the replay ended on, with another payload: read by its sequence
-/// as a duplicate, but the engine's progress, since it is a live frame.
+/// as a duplicate, but the engine's progress, since it is a live frame, and
+/// logged.
 #[tokio::test]
 async fn a_restarted_publishers_batch_at_the_replays_last_sequence_is_progress() {
+    let (logs, _thread) = testing::thread_logs(tracing::Level::INFO);
     let loads = StubLoads::new(1, 0);
     let mut lab = start_lab_unanswered(100, true).await;
     lab.relay.set_load_source(Arc::<StubLoads>::clone(&loads));
@@ -3963,6 +3966,12 @@ async fn a_restarted_publishers_batch_at_the_replays_last_sequence_is_progress()
         (counts.live_duplicates, counts.publisher_restarts),
         (1, 0),
         "{counts:?}"
+    );
+    assert_eq!(
+        logs.lines_containing("differs from the replayed payload")
+            .len(),
+        1,
+        "the differing batch is logged"
     );
 }
 
