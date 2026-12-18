@@ -271,8 +271,10 @@ fn deepseek_reads_a_forced_choice_without_tools_as_auto_as_its_api_does() {
 /// `tool_choice: "required"` (measured 2026-12-16). Beside a forced
 /// `tool_choice` it is shadowed, and it does not take the dropped choice's
 /// place. One normalization yields the request without either field, which
-/// validates, and a second leaves it unchanged. Before, `normalize` moved it
-/// into `tool_choice` after the profile's rewrites, and validation refused it.
+/// validates. A second reads that request back from its JSON, as a worker that
+/// runs SMG does with the body the HTTP router forwards, and changes nothing.
+/// Without this rule, each of these requests reaches validation with a forced
+/// choice over no tools, and validation refuses it.
 #[test]
 fn deepseek_drops_a_forced_function_call_without_tools_in_one_normalization() {
     let named = json!({"type": "function", "function": {"name": "get_time"}});
@@ -290,7 +292,7 @@ fn deepseek_drops_a_forced_function_call_without_tools_in_one_normalization() {
             let fields = plain.as_object_mut().unwrap();
             fields.remove("tool_choice");
             fields.remove("function_call");
-            let mut req = request(body.clone());
+            let req = request(body.clone());
             assert_eq!(error_codes(&req), Vec::<String>::new(), "{body}");
             let once = serde_json::to_value(&req).unwrap();
             assert_eq!(
@@ -298,41 +300,15 @@ fn deepseek_drops_a_forced_function_call_without_tools_in_one_normalization() {
                 serde_json::to_value(request(plain)).unwrap(),
                 "{body} normalizes to the request without either field"
             );
-            req.normalize();
+            let mut again: ChatCompletionRequest = serde_json::from_value(once.clone()).unwrap();
+            again.normalize();
             assert_eq!(
-                serde_json::to_value(&req).unwrap(),
+                serde_json::to_value(&again).unwrap(),
                 once,
-                "{body}: a second normalization changes nothing"
+                "{body}: normalizing the forwarded body again changes nothing"
             );
         }
     }
-}
-
-/// A `function_call` sent beside a forced `tool_choice` over no tools goes
-/// with that choice. `normalize` migrates a `function_call` only where
-/// `tool_choice` is absent, so this one is still in the request when the
-/// profile drops the choice. Kept, it would take that choice's place when the
-/// request is normalized again, as a worker that runs SMG does with the body
-/// the HTTP router forwards. That body carries neither field, and normalizing
-/// it again changes nothing.
-#[test]
-fn deepseek_drops_a_function_call_with_the_forced_choice_beside_it() {
-    let req = request(json!({
-        "tool_choice": "required",
-        "function_call": {"name": "get_time"},
-    }));
-    assert_eq!(error_codes(&req), Vec::<String>::new());
-    let forwarded = serde_json::to_value(&req).unwrap();
-    for field in ["tool_choice", "function_call"] {
-        assert_eq!(forwarded.get(field), None, "the body carries no {field}");
-    }
-    let mut again: ChatCompletionRequest = serde_json::from_value(forwarded.clone()).unwrap();
-    again.normalize();
-    assert_eq!(
-        serde_json::to_value(&again).unwrap(),
-        forwarded,
-        "normalizing the forwarded body again changes nothing"
-    );
 }
 
 /// Only the DeepSeek V4 family's profile drops a forced choice over no tools:
