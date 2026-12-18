@@ -16,10 +16,10 @@ use serde_json::Value;
 // are different algorithms and texts and stay here.
 use super::{
     deepseek_common::{
-        after_last_user, at_or_after_last_user, drop_thinking_messages, drop_thinking_would_change,
-        find_last_user_index, push_tools_and_response_format, render_system_message, text, to_json,
-        tool_schemas, PromptScratchHold, Turn, ASSISTANT, BOS, DSML, EOS, THINKING_END,
-        THINKING_START, USER,
+        after_last_user, at_or_after_last_user, drop_thinking_messages_with_indices,
+        drop_thinking_would_change, find_last_user_index, push_tools_and_response_format,
+        render_system_message, text, to_json, tool_schemas, PromptScratchHold, Turn, ASSISTANT,
+        BOS, DSML, EOS, THINKING_END, THINKING_START, USER,
     },
     marks, RendererProfile,
 };
@@ -361,13 +361,14 @@ enum ToolRunOrder {
     UnrepresentableGap { offset: usize, pos: usize },
 }
 
-// V3.2 emits `<result>` without call IDs, so matching-count IDs reserve their
-// call slots in arrival order and remaining results fill free slots; a
-// reserved slot past `run_len` has an unfillable gap and is rejected so holes
-// never shift results left. Departs from `encoding_dsv32.py` (request order).
+// V3.2 emits `<result>` without call IDs, so each non-empty ID's results
+// reserve that ID's earliest call slots in arrival order and unmatched or
+// excess results fill free slots; any reserved slot past `run_len` has an
+// unfillable gap and is rejected so holes never shift results left. Departs
+// from `encoding_dsv32.py` (request order).
 fn order_tool_run<'a>(
-    call_ids: impl ExactSizeIterator<Item = Cow<'a, str>>,
-    result_ids: impl ExactSizeIterator<Item = Cow<'a, str>>,
+    mut call_ids: impl ExactSizeIterator<Item = Cow<'a, str>>,
+    mut result_ids: impl ExactSizeIterator<Item = Cow<'a, str>>,
     run_start: usize,
 ) -> ToolRunOrder {
     let (run_len, call_len) = (result_ids.len(), call_ids.len());
@@ -375,22 +376,13 @@ fn order_tool_run<'a>(
         return ToolRunOrder::Unchanged;
     }
     if run_len == 1 {
-        let Some(res_id) = result_ids.into_iter().next() else {
+        let Some(res_id) = result_ids.next() else {
             return ToolRunOrder::Unchanged;
         };
         if res_id.is_empty() {
             return ToolRunOrder::Unchanged;
         }
-        let mut matched_pos = None;
-        for (pos, call_id) in call_ids.enumerate() {
-            if call_id == res_id {
-                if matched_pos.is_some() {
-                    return ToolRunOrder::Unchanged;
-                }
-                matched_pos = Some(pos);
-            }
-        }
-        return match matched_pos {
+        return match call_ids.position(|call_id| call_id == res_id) {
             Some(pos) if pos >= 1 => ToolRunOrder::UnrepresentableGap { offset: 0, pos },
             _ => ToolRunOrder::Unchanged,
         };
@@ -419,17 +411,15 @@ fn order_tool_run<'a>(
     let mut reserved = vec![false; run_len];
     let mut first_gap: Option<(usize, usize)> = None;
     for (call_positions, result_offsets) in groups.into_values() {
-        if call_positions.len() == result_offsets.len() {
-            for (pos, offset) in call_positions.into_iter().zip(result_offsets) {
-                if pos >= run_len {
-                    if first_gap.is_none_or(|(best_off, _)| offset < best_off) {
-                        first_gap = Some((offset, pos));
-                    }
-                    continue;
+        for (pos, offset) in call_positions.into_iter().zip(result_offsets) {
+            if pos >= run_len {
+                if first_gap.is_none_or(|(best_off, _)| offset < best_off) {
+                    first_gap = Some((offset, pos));
                 }
-                slots[pos] = Some(run_start + offset);
-                reserved[offset] = true;
+                continue;
             }
+            slots[pos] = Some(run_start + offset);
+            reserved[offset] = true;
         }
     }
     if let Some((offset, pos)) = first_gap {
@@ -639,16 +629,32 @@ pub(crate) fn render_messages(
     const KEPT: &[&str] = &["user", "system", "tool"];
     let clean = marks::without_marks(messages);
     let owned_dropped;
+    let orig_indices: Option<Vec<usize>>;
     let full_messages: &[Value] = if thinking_mode.is_thinking() && params.drop_thinking {
         let last_user_idx = find_last_user_index(&clean);
         if drop_thinking_would_change(&clean, last_user_idx, KEPT) {
-            owned_dropped = drop_thinking_messages(clean.into_owned(), last_user_idx, KEPT);
+            let (dropped, indices) =
+                drop_thinking_messages_with_indices(clean.into_owned(), last_user_idx, KEPT);
+            owned_dropped = dropped;
+            orig_indices = Some(indices);
             &owned_dropped
         } else {
+            orig_indices = None;
             &clean
         }
     } else {
+        orig_indices = None;
         &clean
+    };
+    let remap_err = |mut err: DsEncodingError| {
+        if let (Some(map), DsEncodingError::InvalidToolMessages { index, .. }) =
+            (&orig_indices, &mut err)
+        {
+            if let Some(&orig) = map.get(*index) {
+                *index = orig;
+            }
+        }
+        err
     };
 
     let mut scratch = PromptScratchHold::take();
@@ -669,7 +675,7 @@ pub(crate) fn render_messages(
                     .count();
             match ordered_tool_run(idx, run_end, full_messages) {
                 ToolRunOrder::Reordered(order) => {
-                    let first = tool_result_position(idx, full_messages)?;
+                    let first = tool_result_position(idx, full_messages).map_err(remap_err)?;
                     if order.len() > first.count {
                         return Err(DsEncodingError::NoToolCalls);
                     }
@@ -689,22 +695,24 @@ pub(crate) fn render_messages(
                 }
                 ToolRunOrder::UnrepresentableGap { offset, pos } => {
                     let run_len = run_end - idx;
-                    return Err(DsEncodingError::InvalidToolMessages {
+                    return Err(remap_err(DsEncodingError::InvalidToolMessages {
                         index: idx + offset,
                         context: format!(
                             "tool result for call slot {pos} cannot be represented in a run of {run_len} results"
                         ),
-                    });
+                    }));
                 }
                 ToolRunOrder::Unchanged => {
                     for i in idx..run_end {
-                        render_message(prompt, i, full_messages, last_user_idx, thinking_mode)?;
+                        render_message(prompt, i, full_messages, last_user_idx, thinking_mode)
+                            .map_err(remap_err)?;
                     }
                 }
             }
             idx = run_end;
         } else {
-            render_message(prompt, idx, full_messages, last_user_idx, thinking_mode)?;
+            render_message(prompt, idx, full_messages, last_user_idx, thinking_mode)
+                .map_err(remap_err)?;
             idx += 1;
         }
     }
@@ -1732,6 +1740,164 @@ mod tests {
         assert!(
             out.contains("<result>ra</result>\n<result>rb</result>"),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn partial_run_pairs_repeated_call_ids_against_earliest_slots() {
+        let seven_calls = json!({
+            "role": "assistant",
+            "reasoning_content": "plan",
+            "content": "",
+            "tool_calls": [
+                tool_call(Some("a"), "f1", "{}"),
+                tool_call(Some("b"), "f2", "{}"),
+                tool_call(Some("c"), "f3", "{}"),
+                tool_call(Some("d"), "f4", "{}"),
+                tool_call(Some("a"), "f5", "{}"),
+                tool_call(Some("b"), "f6", "{}"),
+                tool_call(Some("c"), "f7", "{}"),
+            ]
+        });
+
+        let split_in_thinking = [
+            user("first"),
+            seven_calls.clone(),
+            tool_result(Some("d"), "rd"),
+            json!({ "role": "developer", "content": "interlude" }),
+            tool_result(Some("b"), "rb"),
+            tool_result(Some("c"), "rc"),
+            tool_result(Some("a"), "ra"),
+            user("next"),
+        ];
+        let out = encode_messages(
+            &split_in_thinking,
+            ThinkingMode::Thinking,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains(
+                "<result>ra</result>\n<result>rb</result>\n<result>rc</result>\n<result>rd</result>"
+            ),
+            "{out}"
+        );
+
+        let chat_partial = [
+            user("chat"),
+            seven_calls,
+            tool_result(Some("d"), "rd"),
+            tool_result(Some("b"), "rb"),
+            tool_result(Some("c"), "rc"),
+            tool_result(Some("a"), "ra"),
+        ];
+        let out =
+            encode_messages(&chat_partial, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
+        assert!(
+            out.contains(
+                "<result>ra</result>\n<result>rb</result>\n<result>rc</result>\n<result>rd</result>"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn repeated_call_ids_still_enforce_unrepresentable_gaps() {
+        let single_with_repeated_call = [
+            user("single with repeated call"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("b"), "f1", "{}"),
+                    tool_call(Some("a"), "f2", "{}"),
+                    tool_call(Some("a"), "f3", "{}"),
+                ]
+            }),
+            tool_result(Some("a"), "ra"),
+        ];
+        let err = encode_messages(
+            &single_with_repeated_call,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 2, .. }),
+            "{err}"
+        );
+
+        let longer_with_repeated_call = [
+            user("longer with repeated call"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("x"), "f1", "{}"),
+                    tool_call(Some("y"), "f2", "{}"),
+                    tool_call(Some("b"), "f3", "{}"),
+                    tool_call(Some("b"), "f4", "{}"),
+                ]
+            }),
+            tool_result(Some("b"), "rb"),
+            tool_result(Some("z"), "rz"),
+        ];
+        let err = encode_messages(
+            &longer_with_repeated_call,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 2, .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn invalid_tool_message_errors_report_original_request_index() {
+        let gap_after_dropped_developer = [
+            user("first"),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "plan",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                ]
+            }),
+            json!({ "role": "developer", "content": "interlude" }),
+            tool_result(Some("b"), "rb"),
+            user("next"),
+        ];
+        let err = encode_messages(
+            &gap_after_dropped_developer,
+            ThinkingMode::Thinking,
+            &EncodeParams::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 3, .. }),
+            "{err}"
+        );
+
+        let anchor_after_dropped_developer = [
+            user("first"),
+            json!({ "role": "developer", "content": "interlude" }),
+            user("middle"),
+            tool_result(Some("a"), "ra"),
+            user("next"),
+        ];
+        let err = encode_messages(
+            &anchor_after_dropped_developer,
+            ThinkingMode::Thinking,
+            &EncodeParams::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 3, .. }),
+            "{err}"
         );
     }
 }

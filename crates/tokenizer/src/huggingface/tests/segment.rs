@@ -1087,7 +1087,7 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
         check(row, tok, false, &messages, None);
     }
 
-    let v32_expected_rows: [(&str, bool, Vec<Value>, &[usize]); 9] = [
+    let v32_expected_rows: [(&str, bool, Vec<Value>, &[usize]); 10] = [
         (
             "text results under V3.2",
             false,
@@ -1212,12 +1212,27 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
             ],
             &[3, 2],
         ),
+        (
+            "thinking drop pairs partial run against earliest repeated call slots under V3.2",
+            true,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c", "d", "a", "b", "c"]),
+                result("d", note(2)),
+                json!({"role": "developer", "content": "go on"}),
+                result("b", note(4)),
+                result("c", note(5)),
+                result("a", note(6)),
+                ask.clone(),
+            ],
+            &[6, 4, 5, 2],
+        ),
     ];
     for (row, thinking, messages, expected) in v32_expected_rows {
         check(row, &v32, thinking, &messages, Some(expected));
     }
 
-    let v32_unrepresentable_rows: [(&str, Vec<Value>); 2] = [
+    let v32_unrepresentable_rows: [(&str, Vec<Value>); 3] = [
         (
             "incomplete run with unfillable gap under V3.2",
             vec![
@@ -1232,11 +1247,20 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
         (
             "incomplete run missing interior slot with swapped prefix under V3.2",
             vec![
-                ask,
+                ask.clone(),
                 calls(&["a", "b", "c", "d"]),
                 result("b", note(2)),
                 result("a", note(3)),
                 result("d", note(4)),
+            ],
+        ),
+        (
+            "repeated call id still rejects unfillable gap under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["x", "y", "b", "b"]),
+                result("b", note(2)),
+                result("z", note(3)),
             ],
         ),
     ];
@@ -1254,4 +1278,66 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
         let turns: Vec<ToolTurn<'_>> = messages.iter().map(tool_turn).collect();
         assert_eq!(v32.rendered_tool_result_order(&turns), None, "{row}");
     }
+
+    let tool_def = [json!({
+        "type": "function",
+        "function": { "name": "shot", "description": "take a shot", "parameters": {} }
+    })];
+    let gap_after_dropped_dev = [
+        ask.clone(),
+        calls(&["a", "b"]),
+        json!({"role": "developer", "content": "go on"}),
+        result("b", note(3)),
+        ask.clone(),
+    ];
+    let err = v32
+        .apply_chat_template_with_encoding(
+            &gap_after_dropped_dev,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                thinking: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Invalid messages at 3:"), "{err}");
+
+    let gap_with_injected_system = [ask.clone(), calls(&["a", "b"]), result("b", note(2))];
+    let err = v32
+        .apply_chat_template_with_encoding(
+            &gap_with_injected_system,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                thinking: Some(false),
+                tools: Some(&tool_def),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Invalid messages at 2:"), "{err}");
+
+    let gap_with_existing_system = [
+        json!({"role": "system", "content": "sys"}),
+        ask,
+        calls(&["a", "b"]),
+        result("b", note(3)),
+    ];
+    let err = v32
+        .apply_chat_template_with_encoding(
+            &gap_with_existing_system,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                thinking: Some(false),
+                tools: Some(&tool_def),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Invalid messages at 3:"), "{err}");
 }

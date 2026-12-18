@@ -4685,13 +4685,20 @@ fn apply_deepseek_v32(
     // does not serve V3.2.
     let owned = inject_tools_and_response_format(messages, params.tools, None);
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
+    let prepended = msgs.len().saturating_sub(messages.len());
     let thinking_mode = derive_thinking_mode(params);
     let encode_params = deepseek_v32::EncodeParams {
         add_default_bos_token: true,
         drop_thinking: resolve_drop_thinking(msgs),
     };
-    deepseek_v32::render_messages(msgs, thinking_mode, &encode_params)
-        .map_err(|e| Error::msg(format!("DeepSeek V3.2 encode failed: {e}")))
+    deepseek_v32::render_messages(msgs, thinking_mode, &encode_params).map_err(|mut e| {
+        if prepended > 0 {
+            if let deepseek_v32::DsEncodingError::InvalidToolMessages { index, .. } = &mut e {
+                *index = index.saturating_sub(prepended);
+            }
+        }
+        Error::msg(format!("DeepSeek V3.2 encode failed: {e}"))
+    })
 }
 /// The V3.2 and V4 shims' explicit thinking toggle: `template_kwargs["thinking"]`,
 /// else the engine's `enable_thinking` alias (the gateway reads the two keys

@@ -426,22 +426,50 @@ pub(super) fn drop_thinking_messages(
     last_user_idx: Option<usize>,
     kept_roles: &[&str],
 ) -> Vec<Value> {
-    drop_thinking_messages_keeping(messages, last_user_idx, kept_roles, |_| false)
+    retain_thinking_messages(messages, last_user_idx, kept_roles, |_| false, None)
+}
+
+/// [`drop_thinking_messages`], returning each surviving message's index in the
+/// input slice alongside the filtered messages.
+pub(super) fn drop_thinking_messages_with_indices(
+    messages: Vec<Value>,
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+) -> (Vec<Value>, Vec<usize>) {
+    let mut indices = Vec::with_capacity(messages.len());
+    let dropped = retain_thinking_messages(
+        messages,
+        last_user_idx,
+        kept_roles,
+        |_| false,
+        Some(&mut indices),
+    );
+    (dropped, indices)
 }
 
 /// [`drop_thinking_messages`], keeping besides every message of another role
 /// that `keep` holds to.
 pub(super) fn drop_thinking_messages_keeping(
+    messages: Vec<Value>,
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+    keep: impl Fn(&Value) -> bool,
+) -> Vec<Value> {
+    retain_thinking_messages(messages, last_user_idx, kept_roles, keep, None)
+}
+
+fn retain_thinking_messages(
     mut messages: Vec<Value>,
     last_user_idx: Option<usize>,
     kept_roles: &[&str],
     keep: impl Fn(&Value) -> bool,
+    mut orig_indices: Option<&mut Vec<usize>>,
 ) -> Vec<Value> {
     let mut idx = 0;
     messages.retain_mut(|msg| {
         let at = idx;
         idx += 1;
-        match dropped(at, msg, last_user_idx, kept_roles) {
+        let retained = match dropped(at, msg, last_user_idx, kept_roles) {
             Dropped::Kept => true,
             Dropped::Stripped => {
                 if let Some(obj) = msg.as_object_mut() {
@@ -450,7 +478,13 @@ pub(super) fn drop_thinking_messages_keeping(
                 true
             }
             Dropped::Gone => keep(msg),
+        };
+        if retained {
+            if let Some(indices) = orig_indices.as_deref_mut() {
+                indices.push(at);
+            }
         }
+        retained
     });
     messages
 }
