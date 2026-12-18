@@ -143,7 +143,7 @@ impl PrefixHashPolicy {
         workers
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.is_healthy_and_eligible())
+            .filter(|(_, w)| super::is_pre_admitted() || w.is_healthy_and_eligible())
             .min_by_key(|(_, w)| w.load())
             .map(|(idx, _)| idx)
     }
@@ -202,7 +202,7 @@ impl PrefixHashPolicy {
         let healthy_workers: Vec<(usize, &Arc<dyn Worker>)> = workers
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.is_healthy_and_eligible())
+            .filter(|(_, w)| super::is_pre_admitted() || w.is_healthy_and_eligible())
             .collect();
 
         if healthy_workers.is_empty() {
