@@ -468,7 +468,8 @@ def test_a_main_file_under_the_unit_folder_is_a_test_program_of_its_own(tmp_path
 
 
 UNBUILT = "no target of the package loads it, so cargo builds it into nothing"
-DISABLED = "a never-true cfg switches off"
+DISABLED_LOAD = "a never-true cfg disables this load of"
+DISABLED_FILE = "a never-true cfg disables this test file"
 
 
 def test_a_file_under_tests_that_no_target_loads_is_a_fault(tmp_path):
@@ -544,10 +545,10 @@ LOADS = [
             "tests/plain/gated/deep.rs": "",
         },
         [
-            f"tests/plain/gated.rs:1: {DISABLED} this test file: its cases run nowhere",
-            f"tests/plain/main.rs:1: {DISABLED} tests/plain/off.rs: its cases run nowhere",
-            f"tests/plain/main.rs:3: {DISABLED} tests/plain/outer/inner.rs: its cases run nowhere",
-            f"tests/plain/main.rs:7: {DISABLED} tests/plain/cases.rs: its cases run nowhere",
+            f"tests/plain/gated.rs:1: {DISABLED_FILE}",
+            f"tests/plain/main.rs:1: {DISABLED_LOAD} tests/plain/off.rs",
+            f"tests/plain/main.rs:3: {DISABLED_LOAD} tests/plain/outer/inner.rs",
+            f"tests/plain/main.rs:7: {DISABLED_LOAD} tests/plain/cases.rs",
         ],
         id="a never-true cfg on a load line or at a test file's head is a fault",
     ),
@@ -557,8 +558,8 @@ LOADS = [
             "tests/b.rs": "#[cfg(any())]\nmod common;\n",
             "tests/common/mod.rs": "#[test]\nfn shared() {}\n",
         },
-        [],
-        id="a file loaded actively and also behind a never-true cfg",
+        [f"tests/b.rs:1: {DISABLED_LOAD} tests/common/mod.rs"],
+        id="a never-true cfg on a load of a shared file is still a fault",
     ),
     pytest.param(
         {
@@ -587,24 +588,27 @@ LOADS = [
             "tests/suite/other.rs": "",
             "tests/suite/cases.rs": "",
         },
-        [f"tests/suite/main.rs:1: {DISABLED} tests/suite/cases.rs: its cases run nowhere"],
+        [f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/cases.rs"],
         id="complementary cfg_attr paths do not cancel a disabled include of the default file",
     ),
     pytest.param(
         {
-            "tests/suite/main.rs": '#[cfg_attr(feature = "a", path = "a.rs")]\n'
-            '#[cfg_attr(not(feature = "b"), path = "b.rs")]\nmod cases;\n'
-            '#[cfg_attr(feature = "a", path = "c.rs")]\n'
-            '#[cfg_attr(not(feature = "a"), path = "d.rs")]\nmod covered;\n',
-            "tests/suite/a.rs": "",
-            "tests/suite/b.rs": "",
+            "tests/suite/main.rs": "#[cfg(any(a, b, c, d, e, f, g, h, i))]\n"
+            '#[path = "picked.rs"]\nmod cases;\n',
+            "tests/suite/picked.rs": "",
             "tests/suite/cases.rs": "",
-            "tests/suite/c.rs": "",
-            "tests/suite/d.rs": "",
-            "tests/suite/covered.rs": "",
         },
-        ["tests/suite/covered.rs"],
-        id="feature values distinguish complementary from distinct cfg_attr predicates",
+        ["tests/suite/cases.rs"],
+        id="an unconditional path attribute behind many cfg atoms leaves the module name unread",
+    ),
+    pytest.param(
+        {
+            "src/lib.rs": "#[cfg(any())]\nmod helper;\n",
+            "src/helper.rs": '#[path = "../tests/hidden/cases.rs"]\nmod hidden;\n',
+            "tests/hidden/cases.rs": "",
+        },
+        ["tests/hidden/cases.rs"],
+        id="a never-true cfg on a non-test module does not load a test file behind it",
     ),
     pytest.param(
         {
@@ -868,14 +872,14 @@ def test_a_never_true_cfg_on_mod_or_include_is_a_fault(tmp_path, gate):
         "tests/suite/off.rs": "",
     }
     assert faults(tmp_path / "mod", mod_files) == [
-        f"tests/suite/main.rs:2: {DISABLED} tests/suite/off.rs: its cases run nowhere"
+        f"tests/suite/main.rs:2: {DISABLED_LOAD} tests/suite/off.rs"
     ]
     inc_files = {
         "tests/suite/main.rs": f'{gate}\n::core::include!("cases.rs");\n',
         "tests/suite/cases.rs": "",
     }
     assert faults(tmp_path / "include", inc_files) == [
-        f"tests/suite/main.rs:1: {DISABLED} tests/suite/cases.rs: its cases run nowhere"
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/cases.rs"
     ]
 
 
@@ -892,7 +896,7 @@ def test_a_never_true_cfg_on_a_raw_include_is_a_fault(tmp_path, call):
         "tests/suite/cases.rs": "",
     }
     assert faults(tmp_path, files) == [
-        f"tests/suite/main.rs:1: {DISABLED} tests/suite/cases.rs: its cases run nowhere"
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/cases.rs"
     ]
 
 
@@ -910,9 +914,7 @@ def test_a_never_true_cfg_on_a_raw_include_is_a_fault(tmp_path, call):
 )
 def test_a_test_file_opening_with_a_never_true_inner_cfg_is_a_fault(tmp_path, head, line):
     files = {"tests/solo.rs": f"{head}#[test]\nfn holds() {{}}\n"}
-    assert faults(tmp_path, files) == [
-        f"tests/solo.rs:{line}: {DISABLED} this test file: its cases run nowhere"
-    ]
+    assert faults(tmp_path, files) == [f"tests/solo.rs:{line}: {DISABLED_FILE}"]
 
 
 def test_a_never_true_inner_cfg_in_an_inline_module_or_cfg_attr_path_is_caught(tmp_path):
@@ -921,7 +923,7 @@ def test_a_never_true_inner_cfg_in_an_inline_module_or_cfg_attr_path_is_caught(t
         "tests/suite/outer/inner.rs": "",
     }
     assert faults(tmp_path / "inline", inline_files) == [
-        f"tests/suite/main.rs:2: {DISABLED} tests/suite/outer/inner.rs: its cases run nowhere"
+        f"tests/suite/main.rs:2: {DISABLED_LOAD} tests/suite/outer/inner.rs"
     ]
     cfg_attr_files = {
         "tests/suite/main.rs": '#[cfg_attr(any(), path = "off.rs")]\nmod real;\n',
@@ -941,7 +943,7 @@ def test_a_never_true_inner_cfg_in_an_inline_module_or_cfg_attr_path_is_caught(t
         "tests/suite/off.rs": "",
     }
     assert faults(tmp_path / "cfg_attr_always", always_dead) == [
-        f"tests/suite/main.rs:1: {DISABLED} tests/suite/off.rs: its cases run nowhere",
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/off.rs",
         f"tests/suite/real.rs: {UNBUILT}",
     ]
 
@@ -952,14 +954,14 @@ def test_a_contradictory_test_gate_on_a_unit_test_pointer_is_a_fault(tmp_path):
         '#[cfg(all(test, not(test)))]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
     )
     assert faults(tmp_path / "combined", combined) == [
-        f"src/view.rs:1: {DISABLED} tests/unit/view/tests.rs: its cases run nowhere"
+        f"src/view.rs:1: {DISABLED_LOAD} tests/unit/view/tests.rs"
     ]
     stacked = dict(VIEW)
     stacked["src/view.rs"] = (
         '#[cfg(test)]\n#[cfg(not(test))]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
     )
     assert faults(tmp_path / "stacked", stacked) == [
-        f"src/view.rs:2: {DISABLED} tests/unit/view/tests.rs: its cases run nowhere"
+        f"src/view.rs:2: {DISABLED_LOAD} tests/unit/view/tests.rs"
     ]
     cfg_attr_dead = dict(VIEW)
     cfg_attr_dead["src/view.rs"] = (
@@ -967,58 +969,86 @@ def test_a_contradictory_test_gate_on_a_unit_test_pointer_is_a_fault(tmp_path):
         '#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
     )
     assert faults(tmp_path / "cfg-attr", cfg_attr_dead) == [
-        f"src/view.rs:2: {DISABLED} tests/unit/view/tests.rs: its cases run nowhere"
+        f"src/view.rs:2: {DISABLED_LOAD} tests/unit/view/tests.rs"
     ]
 
 
-def test_a_unit_file_loaded_actively_and_behind_a_never_true_cfg_is_not_a_fault(tmp_path):
+def test_a_never_true_cfg_is_flagged_locally_even_when_another_load_reaches_the_file(tmp_path):
     files = dict(VIEW)
     files["tests/unit/view/tests.rs"] = "mod a;\nmod b;\n"
     files["tests/unit/view/a.rs"] = '#[path = "shared.rs"]\nmod shared;\n'
     files["tests/unit/view/b.rs"] = '#[cfg(any())]\n#[path = "shared.rs"]\nmod shared;\n'
     files["tests/unit/view/shared.rs"] = ""
-    assert faults(tmp_path / "sibling", files) == []
+    assert faults(tmp_path / "sibling", files) == [
+        f"tests/unit/view/b.rs:1: {DISABLED_LOAD} tests/unit/view/shared.rs"
+    ]
     twin = dict(VIEW)
     twin["src/view.rs"] = (
         pointer("../tests/unit/view/tests.rs")
         + '#[cfg(all(test, not(test)))]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
     )
-    assert faults(tmp_path / "twin-pointer", twin) == []
-    twin_inner_dead = dict(twin)
-    twin_inner_dead["tests/unit/view/tests.rs"] = "#[cfg(any())]\nmod sub;\n"
-    twin_inner_dead["tests/unit/view/sub.rs"] = ""
-    assert faults(tmp_path / "twin-inner-dead", twin_inner_dead) == [
-        f"tests/unit/view/tests.rs:1: {DISABLED} tests/unit/view/sub.rs: its cases run nowhere"
+    assert faults(tmp_path / "twin-pointer", twin) == [
+        f"src/view.rs:4: {DISABLED_LOAD} tests/unit/view/tests.rs"
     ]
-
-
-def test_unit_traversal_evaluates_test_as_true(tmp_path):
-    both_off = dict(VIEW)
-    both_off["tests/unit/view/tests.rs"] = (
+    twin_contradicting_inner = dict(VIEW)
+    twin_contradicting_inner["src/view.rs"] = (
+        '#[cfg(all(test, not(test)))]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
+        '#[cfg(all(test, unix))]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
+    )
+    twin_contradicting_inner["tests/unit/view/tests.rs"] = (
+        "#![cfg(not(unix))]\n#[test]\nfn width_is_four() {}\n"
+    )
+    assert faults(tmp_path / "twin-contradicting-inner", twin_contradicting_inner) == [
+        f"src/view.rs:1: {DISABLED_LOAD} tests/unit/view/tests.rs"
+    ]
+    beside_not_test = dict(VIEW)
+    beside_not_test["tests/unit/view/tests.rs"] = (
         "#[cfg(any())]\nmod shared;\n#[cfg(not(test))]\nmod shared;\n"
     )
-    both_off["tests/unit/view/shared.rs"] = ""
-    assert faults(tmp_path / "both-off", both_off) == [
-        f"tests/unit/view/tests.rs:1: {DISABLED} tests/unit/view/shared.rs: its cases run nowhere",
-        f"tests/unit/view/tests.rs:3: {DISABLED} tests/unit/view/shared.rs: its cases run nowhere",
+    beside_not_test["tests/unit/view/shared.rs"] = ""
+    assert faults(tmp_path / "beside-not-test", beside_not_test) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/shared.rs"
     ]
-    inner_off = dict(VIEW)
-    inner_off["tests/unit/view/tests.rs"] = "#![cfg(not(test))]\n#[test]\nfn holds() {}\n"
-    assert faults(tmp_path / "inner-off", inner_off) == [
-        f"tests/unit/view/tests.rs:1: {DISABLED} this test file: its cases run nowhere"
+
+
+def test_outer_and_inner_never_true_cfgs_are_both_reported(tmp_path):
+    suite = {
+        "tests/suite/main.rs": "#[cfg(any())]\nmod a;\n",
+        "tests/suite/a.rs": "#![cfg(any())]\n#[test]\nfn x() {}\n",
+    }
+    assert faults(tmp_path / "suite", suite) == [
+        f"tests/suite/a.rs:1: {DISABLED_FILE}",
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/a.rs",
     ]
-    cfg_attr_paths = dict(VIEW)
-    cfg_attr_paths["tests/unit/view/tests.rs"] = (
-        '#[cfg_attr(not(test), path = "off.rs")]\nmod real;\n'
-        '#[cfg_attr(test, path = "picked.rs")]\nmod fallback;\n'
+    unit = dict(VIEW)
+    unit["src/view.rs"] = (
+        '#[cfg(all(test, any()))]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
     )
-    cfg_attr_paths["tests/unit/view/real.rs"] = ""
-    cfg_attr_paths["tests/unit/view/off.rs"] = ""
-    cfg_attr_paths["tests/unit/view/picked.rs"] = ""
-    cfg_attr_paths["tests/unit/view/fallback.rs"] = ""
-    assert faults(tmp_path / "cfg-attr", cfg_attr_paths) == [
-        f"tests/unit/view/fallback.rs: {UNNAMED}",
-        f"tests/unit/view/off.rs: {UNNAMED}",
+    unit["tests/unit/view/tests.rs"] = "#![cfg(false)]\n#[test]\nfn x() {}\n"
+    assert faults(tmp_path / "unit", unit) == [
+        f"src/view.rs:1: {DISABLED_LOAD} tests/unit/view/tests.rs",
+        f"tests/unit/view/tests.rs:1: {DISABLED_FILE}",
+    ]
+
+
+def test_cfg_not_test_source_and_conditional_pointer_path_keep_base_behavior(tmp_path):
+    replaced = {
+        "src/lib.rs": "#[cfg(not(test))]\nmod view;\n"
+        '#[cfg(test)]\n#[path = "../tests/unit/view/mod.rs"]\nmod view;\n',
+        "src/view.rs": "pub fn width() -> usize {\n    4\n}\n\n"
+        + pointer("../tests/unit/view/tests.rs"),
+        "tests/unit/view/mod.rs": "mod tests;\n",
+        "tests/unit/view/tests.rs": "#[test]\nfn width_is_four() {}\n",
+    }
+    assert faults(tmp_path / "replaced", replaced) == []
+    conditional_shared = dict(VIEW)
+    conditional_shared["src/lib.rs"] = (
+        'mod view;\n#[cfg(test)]\n#[cfg_attr(test, path = "../tests/common/mod.rs")]\nmod common;\n'
+    )
+    conditional_shared["tests/it.rs"] = "#[cfg(not(test))]\nmod common;\n"
+    conditional_shared["tests/common/mod.rs"] = "pub fn fixture() {}\n"
+    assert faults(tmp_path / "conditional-shared", conditional_shared) == [
+        'src/lib.rs:2: `mod common` holds no path attribute: the rule\'s is #[path = "../tests/unit/common.rs"]'
     ]
 
 
@@ -1028,25 +1058,25 @@ def test_a_never_true_cfg_on_a_unit_test_pointer_or_file_is_a_fault(tmp_path):
         '#[cfg(all(test, any()))]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
     )
     assert faults(tmp_path / "pointer-all", all_false) == [
-        f"src/view.rs:1: {DISABLED} tests/unit/view/tests.rs: its cases run nowhere"
+        f"src/view.rs:1: {DISABLED_LOAD} tests/unit/view/tests.rs"
     ]
     stacked = dict(VIEW)
     stacked["src/view.rs"] = (
         '#[cfg(test)]\n#[cfg(false)]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
     )
     assert faults(tmp_path / "pointer-stacked", stacked) == [
-        f"src/view.rs:2: {DISABLED} tests/unit/view/tests.rs: its cases run nowhere"
+        f"src/view.rs:2: {DISABLED_LOAD} tests/unit/view/tests.rs"
     ]
     inner = dict(VIEW)
     inner["tests/unit/view/tests.rs"] = "#![cfg(false)]\n#[test]\nfn width_is_four() {}\n"
     assert faults(tmp_path / "unit-inner", inner) == [
-        f"tests/unit/view/tests.rs:1: {DISABLED} this test file: its cases run nowhere"
+        f"tests/unit/view/tests.rs:1: {DISABLED_FILE}"
     ]
     child = dict(VIEW)
     child["tests/unit/view/tests.rs"] = "#[cfg(any())]\nmod sub;\n"
     child["tests/unit/view/sub.rs"] = "#[test]\nfn sub() {}\n"
     assert faults(tmp_path / "unit-child", child) == [
-        f"tests/unit/view/tests.rs:1: {DISABLED} tests/unit/view/sub.rs: its cases run nowhere"
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/sub.rs"
     ]
     dead_parent = dict(VIEW)
     dead_parent["src/lib.rs"] = "#[cfg(any())]\nmod view;\n"
@@ -1082,7 +1112,12 @@ def test_a_never_true_cfg_on_non_test_code_or_missing_file_is_not_a_fault(tmp_pa
         "tests/suite/main.rs": "#[cfg(any())]\nmod empty {\n    fn helper() {}\n}\n"
         "#[cfg(false)]\nmod missing;\n",
     }
-    assert faults(tmp_path, files) == []
+    assert faults(tmp_path / "non-test", files) == []
+    dead_lib = {
+        "src/lib.rs": '#![cfg(any())]\n#[path = "../tests/hidden/cases.rs"]\nmod hidden;\n',
+        "tests/hidden/cases.rs": "",
+    }
+    assert faults(tmp_path / "dead-lib", dead_lib) == [f"tests/hidden/cases.rs: {UNBUILT}"]
 
 
 # A manifest under `tests`, and whether it makes its folder a package of its own.
