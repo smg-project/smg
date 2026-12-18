@@ -156,6 +156,8 @@ pub struct Bed {
     ports: Ports,
     /// Shared sink for cleanup failures observed during `stop` or `Drop`.
     cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
+    #[cfg(test)]
+    before_reap: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Bed {
@@ -322,6 +324,8 @@ impl Bed {
             client: client.clone(),
             ports,
             cleanup_errors,
+            #[cfg(test)]
+            before_reap: None,
         }
     }
 
@@ -474,18 +478,35 @@ impl Bed {
     /// Stops and reaps the named program, removing it from the bed's live list
     /// only once it has ended.
     pub(super) async fn stop_program(&mut self, name: &str) -> Result<()> {
+        let (at, running) = self.signal_program(name)?;
+        self.reap_program(at, running).await
+    }
+
+    pub(super) fn signal_program(&mut self, name: &str) -> Result<(usize, bool)> {
         let at = self
             .programs
             .iter()
             .position(|program| program.name == name)
             .ok_or_else(|| anyhow!("the bed has no running program `{name}`"))?;
         let program = &mut self.programs[at];
-        if program.try_wait()?.is_none() {
+        let running = program.try_wait()?.is_none();
+        if running {
             program
                 .child
                 .start_kill()
                 .with_context(|| format!("stopping `{name}`"))?;
-            program.wait().await?;
+        }
+        Ok((at, running))
+    }
+
+    pub(super) async fn reap_program(&mut self, at: usize, running: bool) -> Result<()> {
+        if running {
+            #[cfg(test)]
+            if let Some(entered) = self.before_reap.take() {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            self.programs[at].wait().await?;
         }
         self.programs.remove(at);
         Ok(())

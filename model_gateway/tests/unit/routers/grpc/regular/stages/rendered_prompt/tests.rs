@@ -117,6 +117,7 @@ fn media_for(
         components: Arc::new(components),
         tokenizer_id: "tokenizer-id".to_string(),
         tokenizer_source: "test".to_string(),
+        model_config: None,
     }
 }
 
@@ -696,4 +697,152 @@ async fn media_the_gateway_resolves_to_process_is_refused_before_the_fetch() {
         let (code, _) = refusal(response).await;
         assert_eq!(code, "multimodal_processing_failed", "{name}");
     }
+}
+
+/// An in-flight multimodal request survives tokenizer removal evicting its bundle-only config.
+#[tokio::test]
+async fn in_flight_multimodal_request_survives_config_eviction() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use llm_multimodal::PreProcessorConfig;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::RouterConfig,
+        endpoints::tokenize::remove_tokenizer,
+        routers::grpc::{
+            context::SharedComponents,
+            multimodal::{resolve_media, MultimodalModelConfig},
+        },
+    };
+
+    const MODEL: &str = "org/qwen2-vl";
+    // Valid 56x56 PNG encoded as a data URL so Qwen2-VL router-side processing runs without I/O.
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(56, 56))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let png_url = format!("data:image/png;base64,{}", STANDARD.encode(png));
+
+    let workers = registry_with(vec![grpc_worker(
+        "grpc://127.0.0.1:9830",
+        MODEL,
+        RuntimeType::Sglang,
+        &[],
+    )]);
+    let app_context = app_context_for_tests(
+        RouterConfig::builder()
+            .round_robin_policy()
+            .build_unchecked(),
+        Arc::new(workers),
+    );
+
+    let tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(MockTokenizer::new().with_tokens(&[("<|image_pad|>", 151655)]));
+    let loaded = Arc::clone(&tokenizer);
+    app_context
+        .tokenizer_registry
+        .load(
+            "tok-bundle",
+            MODEL,
+            "/bundle-only/not-on-disk",
+            || async move { Ok(loaded) },
+        )
+        .await
+        .unwrap();
+
+    app_context.multimodal_config_registry.insert(
+        "tok-bundle".to_string(),
+        Arc::new(MultimodalModelConfig::new(
+            serde_json::json!({"model_type": "qwen2_vl", "image_token_id": 151655}),
+            PreProcessorConfig::default(),
+            None,
+        )),
+    );
+    let mut multimodal = MultimodalComponents::new(
+        Arc::clone(&app_context.multimodal_config_registry),
+        None,
+        None,
+        &MultimodalSettings::default(),
+    )
+    .unwrap();
+    multimodal.processing = MmProcessingMode::Router;
+
+    let base = Arc::into_inner(components_over(
+        Arc::clone(&app_context.tokenizer_registry),
+        Arc::clone(&app_context.worker_registry),
+    ))
+    .unwrap();
+    let components = Arc::new(SharedComponents {
+        multimodal: Some(Arc::new(multimodal)),
+        ..base
+    });
+
+    let resolved = resolve_media(
+        &components,
+        MODEL,
+        &*tokenizer,
+        "test",
+        || {
+            MediaPlan::new([MediaContentPart::ImageUrl {
+                url: png_url.into(),
+                detail: None,
+                uuid: None,
+                max_long_side_pixel: None,
+            }])
+        },
+        false,
+        false,
+    )
+    .await
+    .unwrap_or_else(|_| panic!("resolve_media must succeed with bundle-preloaded config"));
+    let media_ctx = resolved.media.expect("media context resolved");
+
+    let removed = remove_tokenizer(&app_context, "tok-bundle").await;
+    assert_eq!(removed.status(), StatusCode::OK);
+    assert!(app_context
+        .tokenizer_registry
+        .get_by_id("tok-bundle")
+        .is_none());
+    assert!(app_context
+        .multimodal_config_registry
+        .get("tok-bundle")
+        .is_none());
+
+    let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "describe"}]
+    }))
+    .unwrap();
+    let mut ctx = RequestContext::for_chat(
+        Arc::new(request),
+        None,
+        MODEL.into(),
+        Arc::clone(&components),
+    );
+    let mut prompt = "<|image_pad|>".to_string();
+    let rendered = match prepare_rendered_prompt(
+        &mut ctx,
+        &tokenizer,
+        &mut prompt,
+        PromptEncoding::FromText,
+        Some(media_ctx),
+        &[],
+        "test",
+    )
+    .await
+    {
+        Ok(rendered) => rendered,
+        Err(response) => {
+            let (code, message) = refusal(response).await;
+            panic!("in-flight multimodal request must survive config eviction: {code}: {message}");
+        }
+    };
+    assert!(rendered.multimodal_intermediate.is_some());
+    assert!(
+        app_context
+            .multimodal_config_registry
+            .get("tok-bundle")
+            .is_none(),
+        "in-flight request must not reinsert an evicted config entry"
+    );
 }

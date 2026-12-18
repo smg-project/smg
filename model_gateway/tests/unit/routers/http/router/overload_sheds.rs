@@ -38,6 +38,7 @@ use super::{
 use crate::{
     app_context::testing::create_test_app_context,
     config::{types::PolicyConfig, RouterConfig},
+    middleware::ReportedRefusal,
     observability::{
         cache_trace,
         logging::test_support::{test_subscriber, LinesAtWarnOrAbove},
@@ -453,6 +454,10 @@ async fn assert_selection_shed(router: &Arc<Router>, expected: (StatusCode, &str
     );
     assert_eq!(decisions[0]["origin"], "engine");
     assert_eq!(told(&answer), expected);
+    assert!(
+        answer.extensions().get::<ReportedRefusal>().is_some(),
+        "selection refusal is marked reported"
+    );
     let worker_sheds = rows_of(&rows, "smg_worker_overload_shed_total{");
     let path = if expected == SHED {
         assert_eq!(
@@ -863,6 +868,14 @@ async fn a_streamed_chat_is_shed_as_a_buffered_one_where_every_worker_is_overloa
     );
     let (buffered, on_buffered) = with_rows("smg_", buffered_chat(&router, streamed_chat())).await;
     assert_eq!((told(&streamed), told(&buffered)), (SHED, SHED));
+    assert!(
+        streamed.extensions().get::<ReportedRefusal>().is_some(),
+        "streamed dispatch shed is marked reported"
+    );
+    assert!(
+        buffered.extensions().get::<ReportedRefusal>().is_some(),
+        "buffered dispatch shed is marked reported"
+    );
     counted_alike(&on_streamed, &on_buffered, "m");
     let family = "smg_worker_overload_shed_total{";
     let sheds = rows_of(&on_streamed, family);

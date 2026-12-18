@@ -911,6 +911,77 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
 }
 
 #[test]
+fn duplicate_tool_results_for_an_answered_call_do_not_convert_under_contract_profiles() {
+    let duplicate_function_output = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Add 17 and 25, then 3 and 4."},
+        {"type": "function_call", "call_id": "call_a", "name": "add_integers",
+         "arguments": "{\"a\":17,\"b\":25}"},
+        {"type": "function_call", "call_id": "call_b", "name": "add_integers",
+         "arguments": "{\"a\":3,\"b\":4}"},
+        {"type": "function_call_output", "call_id": "call_a", "output": "42"},
+        {"type": "function_call_output", "call_id": "call_a", "output": "42"}
+    ]);
+    let duplicate_completed_mcp = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Look it up."},
+        {"type": "mcp_call", "id": "call_a", "server_label": "docs",
+         "name": "lookup", "arguments": "{}", "output": "ok", "status": "completed"},
+        {"type": "function_call_output", "call_id": "call_a", "output": "ok"}
+    ]);
+    let mixed_function_and_completed_mcp = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Look it up and add."},
+        {"type": "function_call", "call_id": "call_c", "name": "add_integers",
+         "arguments": "{\"a\":1,\"b\":2}"},
+        {"type": "mcp_call", "id": "call_a", "server_label": "docs",
+         "name": "lookup", "arguments": "{}", "output": "ok", "status": "completed"},
+        {"type": "function_call_output", "call_id": "call_a", "output": "ok"}
+    ]);
+    let in_order = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Add both."},
+        {"type": "function_call", "call_id": "call_a", "name": "add_integers",
+         "arguments": "{\"a\":17,\"b\":25}"},
+        {"type": "function_call", "call_id": "call_b", "name": "add_integers",
+         "arguments": "{\"a\":3,\"b\":4}"},
+        {"type": "function_call_output", "call_id": "call_a", "output": "42"},
+        {"type": "function_call_output", "call_id": "call_b", "output": "7"}
+    ]);
+    let out_of_order = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Add both."},
+        {"type": "function_call", "call_id": "call_a", "name": "add_integers",
+         "arguments": "{\"a\":17,\"b\":25}"},
+        {"type": "function_call", "call_id": "call_b", "name": "add_integers",
+         "arguments": "{\"a\":3,\"b\":4}"},
+        {"type": "function_call_output", "call_id": "call_b", "output": "7"},
+        {"type": "function_call_output", "call_id": "call_a", "output": "42"}
+    ]);
+
+    for model in ["deepseek-flash", "gpt-4o"] {
+        for input in [
+            &duplicate_function_output,
+            &duplicate_completed_mcp,
+            &mixed_function_and_completed_mcp,
+        ] {
+            let err = responses_to_chat(&items_request(model, input.clone()))
+                .expect_err("duplicate result for an already-answered call must fail");
+            assert_eq!(
+                err.to_string(),
+                "No tool call found for function call output with call_id 'call_a'",
+                "{model}"
+            );
+        }
+        assert!(
+            responses_to_chat(&items_request(model, in_order.clone())).is_ok(),
+            "{model}: in-order pairing"
+        );
+        assert!(
+            responses_to_chat(&items_request(model, out_of_order.clone())).is_ok(),
+            "{model}: out-of-order pairing"
+        );
+    }
+
+    assert!(responses_to_chat(&items_request("local-model", duplicate_function_output)).is_ok());
+}
+
+#[test]
 fn test_text_input_conversion() {
     let req = ResponsesRequest {
         input: ResponseInput::Text("Hello, world!".to_string()),
