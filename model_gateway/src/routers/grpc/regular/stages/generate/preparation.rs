@@ -44,6 +44,24 @@ impl GeneratePreparationStage {
         ctx: &mut RequestContext,
         request: &GenerateRequest,
     ) -> Result<(), Response> {
+        // A null is no request for the rows, as an absent key is none.
+        if request
+            .other
+            .get("token_ids_logprob_rows")
+            .is_some_and(|rows| !rows.is_null())
+        {
+            return Err(error::bad_request(
+                "token_ids_logprob_rows_not_supported",
+                "token_ids_logprob_rows is not supported yet.",
+            ));
+        }
+        if request.return_prompt_token_ids && request.stream {
+            return Err(error::bad_request(
+                "return_prompt_token_ids_not_supported_with_stream",
+                "return_prompt_token_ids requires stream=false.",
+            ));
+        }
+
         // The route declares media fields, and the paths that forward the
         // body as given carry them to the engine; this pipeline sends text
         // and token ids only. A request that names media is refused as the

@@ -1,4 +1,8 @@
-use openai_protocol::chat::{ChatCompletionRequest, ChatMessage};
+use openai_protocol::{
+    chat::{ChatCompletionRequest, ChatMessage},
+    profile::ProviderProfile,
+    validated::Normalizable,
+};
 use serde_json::{json, Value};
 use validator::Validate;
 
@@ -380,5 +384,79 @@ fn a_json_schema_response_formats_description_is_written_back() {
             serde_json::to_value(&request).unwrap()["response_format"],
             format
         );
+    }
+}
+
+/// Under every provider profile, a request that sends the deprecated
+/// `functions` and `function_call` normalizes to exactly the request that
+/// sends `tools` and the matching `tool_choice`. That holds with one tool, an
+/// empty list or none, and for `none`, `auto`, a named function or no choice.
+/// `normalize` migrates the deprecated fields before the profile's rewrites,
+/// so a profile rule reads the tools and the choice in one spelling. No
+/// profile reads these fields yet, so the old order, the migration after the
+/// profile, passes too. It pins the order that profile rules reading the
+/// tools rely on.
+#[test]
+fn deprecated_tool_fields_normalize_as_their_replacements_under_every_profile() {
+    let get_time = json!({"name": "get_time", "parameters": {"type": "object", "properties": {}}});
+    // Each deprecated spelling beside its replacement. `None` sends neither.
+    let tool_lists = [
+        Some((
+            json!([get_time]),
+            json!([{"type": "function", "function": get_time}]),
+        )),
+        Some((json!([]), json!([]))),
+        None,
+    ];
+    let choices = [
+        Some((json!("none"), json!("none"))),
+        Some((json!("auto"), json!("auto"))),
+        Some((
+            json!({"name": "get_time"}),
+            json!({"type": "function", "function": {"name": "get_time"}}),
+        )),
+        None,
+    ];
+    let normalized = |body: &Value| {
+        let mut request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        request.normalize();
+        serde_json::to_value(&request).unwrap()
+    };
+    for (model, profile) in [
+        ("deepseek-v4-pro", ProviderProfile::DeepSeek),
+        ("deepseek-v4.1-flash", ProviderProfile::DeepSeek),
+        ("kimi-k3", ProviderProfile::Kimi),
+        ("MiniMax-M3", ProviderProfile::Minimax),
+        ("glm-5.3-flash", ProviderProfile::Zai),
+        ("gpt-4o", ProviderProfile::OpenAi),
+        ("Qwen/Qwen3-8B", ProviderProfile::Generic),
+    ] {
+        assert_eq!(
+            ProviderProfile::for_model(model),
+            profile,
+            "{model} selects the {profile:?} profile"
+        );
+        for tools in &tool_lists {
+            for choice in &choices {
+                let mut deprecated = json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "What time is it?"}]
+                });
+                let mut current = deprecated.clone();
+                if let Some((old, new)) = tools {
+                    deprecated["functions"] = old.clone();
+                    current["tools"] = new.clone();
+                }
+                if let Some((old, new)) = choice {
+                    deprecated["function_call"] = old.clone();
+                    current["tool_choice"] = new.clone();
+                }
+                assert_eq!(
+                    normalized(&deprecated),
+                    normalized(&current),
+                    "{deprecated} normalizes as {current}"
+                );
+            }
+        }
     }
 }

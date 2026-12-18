@@ -6,12 +6,13 @@ use std::{
     collections::BTreeMap,
     fmt,
     future::Future,
+    sync::{Arc, Mutex},
     time::{Duration, Instant as StdInstant},
 };
 
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use tokio::{
     select,
@@ -43,6 +44,35 @@ const POLL: Duration = Duration::from_millis(50);
 /// take before the harness treats it as a stalled observation.
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// When each request of each open send ended, from the script's start.
+pub(super) type OpenEnded = Arc<Mutex<BTreeMap<String, Vec<Option<Duration>>>>>;
+
+fn ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn duration_ms<S: Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(ms(*duration))
+}
+
+fn marks_ms<S: Serializer>(
+    marks: &BTreeMap<String, Duration>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(marks.iter().map(|(name, at)| (name, ms(*at))))
+}
+
+fn open_ended_ms<S: Serializer>(
+    open_ended: &BTreeMap<String, Vec<Option<Duration>>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let entries: BTreeMap<&str, Vec<Option<u64>>> = open_ended
+        .iter()
+        .map(|(name, ends)| (name.as_str(), ends.iter().map(|end| end.map(ms)).collect()))
+        .collect();
+    entries.serialize(serializer)
+}
+
 /// One answer to a request of the harness.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Answer {
@@ -60,8 +90,8 @@ pub struct Answer {
     /// Monotonic offset from the script's start when the request left.
     #[serde(skip)]
     pub sent_at: Duration,
-    /// Monotonic offset from the script's start when the answer ended.
-    #[serde(skip)]
+    /// From the script's start to the end of the answer's body.
+    #[serde(rename = "ended_ms", serialize_with = "duration_ms")]
     pub ended_at: Duration,
 }
 
@@ -139,6 +169,21 @@ pub struct Seen {
     /// The gateways' names, in the cell's order.
     #[serde(skip)]
     pub gateways: Vec<String>,
+    /// When each `mark` step ran, from the script's start.
+    #[serde(
+        rename = "marks_ms",
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "marks_ms"
+    )]
+    pub marks: BTreeMap<String, Duration>,
+    /// When each request of each open send ended, from the script's start, or
+    /// `None` where it stood open until the script ended.
+    #[serde(
+        rename = "open_ended_ms",
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "open_ended_ms"
+    )]
+    pub open_ended: BTreeMap<String, Vec<Option<Duration>>>,
     /// Elapsed monotonic time from the script's start through the metrics scrapes.
     #[serde(skip)]
     pub duration: Duration,
@@ -215,6 +260,7 @@ pub(crate) async fn execute(cell: &Cell, bed: &mut Bed, client: &Client) -> Resu
     // each worker itself, each of them counted by that worker.
     let started = StdInstant::now();
     let mut open = JoinSet::new();
+    let open_ended: OpenEnded = Arc::new(Mutex::new(BTreeMap::new()));
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
     let mut seen = Seen::default();
     // The count of requests held before a held send, and the requests the
@@ -224,12 +270,24 @@ pub(crate) async fn execute(cell: &Cell, bed: &mut Bed, client: &Client) -> Resu
         let at = || format!("step {} of the script", index + 1);
         let step_result = match step {
             Step::Send(send) => send::run(
-                send, bed, client, started, &mut open, &mut own, &mut held, &mut seen,
+                send,
+                bed,
+                client,
+                started,
+                &mut open,
+                &open_ended,
+                &mut own,
+                &mut held,
+                &mut seen,
             )
             .await
             .map_err(|error| error.context(at())),
             Step::Wait(wait) => {
                 sleep(Duration::from_millis(wait.ms)).await;
+                Ok(())
+            }
+            Step::Mark(name) => {
+                seen.marks.insert(name.clone(), started.elapsed());
                 Ok(())
             }
             Step::StateLoad(state) => state_load::run(state, bed, client)
@@ -305,6 +363,11 @@ pub(crate) async fn execute(cell: &Cell, bed: &mut Bed, client: &Client) -> Resu
     }
     seen.duration = started.elapsed();
     check_alive_on_behavior(bed, open::end_open(&mut open).await)?;
+    seen.open_ended = std::mem::take(
+        &mut *open_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     Ok(seen)
 }
 

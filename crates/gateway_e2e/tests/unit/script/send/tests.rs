@@ -271,6 +271,7 @@ async fn direct_worker_transport_failures_are_harness_errors_not_recorded_answer
         let step: SendStep =
             serde_yaml::from_str(&format!("{{ as: direct, to: only, count: 2{mode} }}")).unwrap();
         let mut open = JoinSet::new();
+        let open_ended = OpenEnded::default();
         let mut own = BTreeMap::new();
         let mut held = None;
         let mut seen = Seen::default();
@@ -280,6 +281,7 @@ async fn direct_worker_transport_failures_are_harness_errors_not_recorded_answer
             &client,
             Instant::now(),
             &mut open,
+            &open_ended,
             &mut own,
             &mut held,
             &mut seen,
