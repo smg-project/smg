@@ -169,14 +169,15 @@ impl LeastLoad {
     /// The token-work a reporting candidate owes once its credit work is
     /// known: what waits, what runs and the credit work.
     #[inline(always)]
-    fn owed_work(&self, r: &LoadRow, credit_work: f32) -> f32 {
+    fn owed_work(&self, r: &LoadRow, credit_work: f32, decode_kv: u32) -> f32 {
         let mean = self.mean_prefill_tokens as f32;
         let queued = if r.waiting_uncached_tokens > 0 {
             r.waiting_uncached_tokens as f32
         } else {
             r.queued as f32 * mean
         };
-        let running = r.running as f32 * mean;
+        // A report retires dispatch credit while long contexts still occupy KV.
+        let running = (r.running as f32 * mean).max(decode_kv as f32);
         queued + running + credit_work
     }
 
@@ -315,12 +316,18 @@ impl LeastLoad {
         c: &Candidate,
         r: &LoadRow,
         sends: &impl ReportedSends,
+        use_kv: bool,
     ) -> f32 {
         let sent = sends.reported(c);
         let tokens =
             sent.tokens + u64::from(sent.unsized_requests) * u64::from(self.mean_prefill_tokens);
         let work = self.credit_work(r, facts.in_flight(c), tokens, u64::from(sent.requests));
-        self.owed_work(r, work)
+        let floor = if use_kv && c.role == Role::Decode {
+            c.decode_kv_tokens.unwrap_or_default()
+        } else {
+            0
+        };
+        self.owed_work(r, work, floor)
     }
 
     /// Costs each reporting row: a decode row at `default_throughput`, any
@@ -339,17 +346,28 @@ impl LeastLoad {
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
-        rows: &[u32],
+        (rows, kept): (&[u32], &[u32]),
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
         sends: &impl ReportedSends,
         walked: &mut Walked,
     ) {
+        // Check once, only on a decode walk. A restricted front must use
+        // the same floor as the whole set, including reports outside it.
+        let covered = || {
+            kept.iter().all(|&i| {
+                let peer = &candidates[i as usize];
+                peer.role != Role::Decode || peer.decode_kv_tokens.is_some() || load(peer).is_none()
+            })
+        };
+        let mut comparable = None;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match load(c) {
                 Some(report) => {
-                    let owed = self.owed_of(facts, c, report, sends);
+                    let use_kv =
+                        c.decode_kv_tokens.is_some() && *comparable.get_or_insert_with(covered);
+                    let owed = self.owed_of(facts, c, report, sends, use_kv);
                     // Decode and aggregated (`Single`) `gen_throughput` grows with
                     // the batch (and dips during prefill stalls on aggregated
                     // servers), so draining at it cancels `running` and routes
@@ -428,9 +446,12 @@ impl LeastLoad {
                 self.default_throughput
             }
         };
+        let comparable = |c: &Candidate| c.role != Role::Decode || c.decode_kv_tokens.is_some();
+        let use_kv = comparable(c0) && comparable(c1);
+        let owed = |c, r| self.owed_of(facts, c, r, sends, use_kv);
         Self::normalize_pair(
-            self.wait_of(r0, self.owed_of(facts, c0, r0, sends), drain(c0, s0, s1)),
-            self.wait_of(r1, self.owed_of(facts, c1, r1, sends), drain(c1, s1, s0)),
+            self.wait_of(r0, owed(c0, r0), drain(c0, s0, s1)),
+            self.wait_of(r1, owed(c1, r1), drain(c1, s1, s0)),
             o0,
             o1,
         )
@@ -455,14 +476,15 @@ impl LeastLoad {
         // waits on it. No allocation. Rows that wait for the mean rate or the
         // peer baseline are costed after the walk, once that is known.
         let mut walked = Walked::default();
+        let sets = (rows, kept);
         if self.sent.limited() {
             let pass = self.sent.pass(facts);
             let sends = pass.rows();
-            self.walk::<WHOLE>(facts, candidates, rows, out, load, &sends, &mut walked);
+            self.walk::<WHOLE>(facts, candidates, sets, out, load, &sends, &mut walked);
         } else {
             let pass = self.sent.reads_unlimited();
             let sends = pass.rows();
-            self.walk::<WHOLE>(facts, candidates, rows, out, load, &sends, &mut walked);
+            self.walk::<WHOLE>(facts, candidates, sets, out, load, &sends, &mut walked);
         }
         // The mean rate a row drains at that states none or holds no
         // report: the walk's own sum over the kept rows, in their order, or

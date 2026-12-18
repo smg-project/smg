@@ -860,7 +860,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 107 bytes, and the row is
+/// what every decision reads. Its fields take 115 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -934,6 +934,9 @@ pub struct Candidate {
     /// dispatch a row has folded leaves with the newest of its fold.
     /// In-process only; the wire carries the row's age.
     pub load_sampled_at_micros: u64,
+    /// Active KV from this decode worker's report, when comparable at the
+    /// configured drain rate. Host-only, read only alongside a visible report.
+    pub(crate) decode_kv_tokens: Option<u32>,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,

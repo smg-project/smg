@@ -101,6 +101,77 @@ fn least_load_prices_work_over_drain_and_credits_a_dispatch_until_its_report() {
     assert_eq!(ll.held(pool[1].id), 0);
 }
 
+/// Score the rows a host actually builds from the engine reports.
+#[cfg(feature = "in-process")]
+#[test]
+fn decode_prices_active_kv_after_credit_release() {
+    use std::time::{Duration, Instant};
+
+    use smg_worker::{
+        load::state::{one_rank_load, LoadSnapshot},
+        test_support::worker_with_model_aliases,
+        worker::WorkerType,
+    };
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::records::{DecisionClock, Live, PoolRecords},
+    };
+
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut document = PolicySpec::preset("least_load").unwrap();
+    document.generation = 1;
+    let spec = AppliedSpec::validate(&document).unwrap();
+    let clock = DecisionClock::new();
+    let workers = ["http://a:1", "http://b:2", "http://c:3"]
+        .map(|url| worker_with_model_aliases(url, "model", &[], WorkerType::Decode));
+    let records = PoolRecords::new(&workers, &spec, &clock);
+    let at = Instant::now() + Duration::from_millis(2);
+    let reports = [(3, 0.65, 128_000), (8, 0.03, 128_000), (10, 0.1, 0)];
+    let loads = LoadSnapshot::from_loads_for_test(
+        workers
+            .iter()
+            .zip(reports)
+            .map(|(w, (running, active, capacity))| {
+                let mut load = one_rank_load(0, 0.9, 0.0);
+                load.sampled_at = Some(at);
+                load.loads[0].num_running_reqs = running;
+                load.loads[0].active_token_usage = Some(active);
+                load.loads[0].max_total_num_tokens = capacity;
+                (w.url().to_owned(), load)
+            })
+            .collect(),
+    );
+    let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
+    let mut rows = Vec::new();
+    let (pool, _) = records.write(&workers, &live, &mut rows);
+    send_to(&ll, &pool[0], 1_000, 84_000);
+    assert_eq!(ll.held(pool[0].id), 1);
+    let mut scores = [0.0; 2];
+    let facts = RequestFacts::default();
+    ll.score(&facts, pool, &kept(2), &mut scores);
+    assert_eq!(ll.held(pool[0].id), 0);
+    assert_eq!(scores, [0.0, 1.0]);
+
+    // A kept ratio-only peer disables the floor even outside the front.
+    ll.score_front(&facts, pool, &kept(3), &kept(2), &mut scores);
+    assert_eq!(scores, [1.0, 0.0]);
+    pool[2].load = None;
+    let mut all = [0.0; 3];
+    ll.score(&facts, pool, &kept(3), &mut all);
+    assert_eq!(
+        all,
+        [0.0, 1.0, 1.0],
+        "a missing peer takes the best baseline"
+    );
+    for role in [Role::Single, Role::Prefill] {
+        pool[0].role = role;
+        pool[1].role = role;
+        ll.score(&facts, pool, &kept(2), &mut scores);
+        assert_eq!(scores, [1.0, 0.0], "{role:?} keeps the count estimate");
+    }
+}
+
 #[test]
 fn a_credit_dates_from_the_dispatch_and_not_from_the_decision() {
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
@@ -1204,7 +1275,7 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                 } else {
                     mean
                 };
-                ll.wait_of(report, ll.owed_work(report, work), drain)
+                ll.wait_of(report, ll.owed_work(report, work, 0), drain)
             })
         };
         let reported: Vec<Option<f32>> = pool.iter().map(cost).collect();

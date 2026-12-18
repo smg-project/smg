@@ -717,6 +717,9 @@ fn report_into(
         return false;
     };
     let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
+    if row.role == Role::Decode {
+        row.decode_kv_tokens = report.decode_active_kv_tokens(&worker.metadata().spec);
+    }
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
     true

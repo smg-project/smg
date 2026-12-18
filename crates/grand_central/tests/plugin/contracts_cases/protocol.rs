@@ -89,7 +89,12 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "Candidate",
             record: candidate_record(),
-            host_only: &["position", "load_sampled_at_micros", "engine"],
+            host_only: &[
+                "position",
+                "load_sampled_at_micros",
+                "engine",
+                "decode_kv_tokens",
+            ],
             wire_only: affinity_record(),
             wire: &[
                 ("id", Type::Fixed64),

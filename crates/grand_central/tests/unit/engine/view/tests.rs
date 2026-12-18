@@ -113,7 +113,7 @@ fn a_requests_facts_take_the_pinned_bytes() {
 }
 
 #[test]
-fn a_candidate_rows_fields_take_107_bytes() {
+fn a_candidate_rows_fields_take_115_bytes() {
     // The row is written once per candidate per decision, so what its
     // fields take is a cost every policy pays. The alignment leaves
     // spare bytes, so the row's size no longer says it, and a field
@@ -145,6 +145,7 @@ fn a_candidate_rows_fields_take_107_bytes() {
         in_flight,
         load,
         load_sampled_at_micros,
+        decode_kv_tokens,
         session_hit,
         session_in_flight,
         pair_class,
@@ -159,7 +160,7 @@ fn a_candidate_rows_fields_take_107_bytes() {
         key,
         engine,
     );
-    assert_eq!(ends.into_iter().max(), Some(107));
+    assert_eq!(ends.into_iter().max(), Some(115));
 }
 
 /// A request's size in blocks is its tokens over its block size: the size
