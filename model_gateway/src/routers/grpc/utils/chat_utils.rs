@@ -150,7 +150,13 @@ pub(crate) fn resolve_tokenizer(
         .tokenizer_registry
         .get(model_id)
         .ok_or_else(|| {
-            let served = ctx.components.worker_registry.contains_model(model_id);
+            let served = if ctx.input.model_resolved {
+                ctx.components
+                    .worker_registry
+                    .contains_canonical_model(model_id)
+            } else {
+                ctx.components.worker_registry.contains_model(model_id)
+            };
             let failure = ctx.components.tokenizer_load_failures.get(model_id);
             Box::new(missing_tokenizer_response(
                 stage_name,

@@ -21,6 +21,8 @@ use smg_mcp::{McpOrchestrator, McpServerBinding};
 use tracing::{debug, error, warn};
 
 use super::background;
+#[cfg(test)]
+use crate::routers::common::snapshot::WorkerRegistry;
 use crate::{
     observability::metrics::Metrics,
     routers::{
@@ -31,7 +33,6 @@ use crate::{
                 persist_conversation_items_if_open, persist_conversation_items_owned, PersistError,
                 PersistStep,
             },
-            snapshot::WorkerRegistry,
         },
         error,
     },
@@ -276,6 +277,7 @@ pub(crate) fn refuse_tools_without_a_direct_caller(
 /// it has to accept aliases as well as canonical model IDs. `contains_model`
 /// covers both; listing `get_models()` and testing membership would reject
 /// every alias here.
+#[cfg(test)]
 pub(crate) fn validate_worker_availability(
     worker_registry: &Arc<WorkerRegistry>,
     model: &str,

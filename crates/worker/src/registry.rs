@@ -743,10 +743,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // alive through the body): what a host builds from the value on its
         // first read after a change can walk every member, and must not run
         // under the shard read guard.
-        let snapshot = self
-            .model_index
-            .get(model_id)
-            .map(|workers| Arc::clone(workers.value()));
+        let snapshot = self.canonical_model_generation(model_id);
         if snapshot.is_some() {
             return snapshot;
         }
@@ -754,11 +751,16 @@ impl<G: Generation> WorkerRegistry<G> {
             .model_alias_index
             .get(model_id)
             .map(|canonical_id| Arc::clone(canonical_id.value()));
-        canonical_id.and_then(|canonical_id| {
-            self.model_index
-                .get(canonical_id.as_ref())
-                .map(|workers| Arc::clone(workers.value()))
-        })
+        canonical_id.and_then(|canonical_id| self.canonical_model_generation(canonical_id.as_ref()))
+    }
+
+    /// Canonical-only generation lookup (`model_index` only, ignoring aliases). O(1).
+    pub fn canonical_model_generation(&self, model_id: &str) -> Option<Arc<G>> {
+        let snapshot = self
+            .model_index
+            .get(model_id)
+            .map(|workers| Arc::clone(workers.value()));
+        snapshot
     }
 
     /// One generation for a model, with the wildcard model mapping to the
@@ -768,6 +770,15 @@ impl<G: Generation> WorkerRegistry<G> {
             return self.global_generation();
         }
         self.model_generation(model_id)
+            .unwrap_or_else(|| Arc::clone(&self.empty_generation))
+    }
+
+    /// Like [`Self::generation`], consulting `model_index` only (never aliases).
+    pub fn canonical_generation(&self, model_id: &str) -> Arc<G> {
+        if model_id == UNKNOWN_MODEL_ID {
+            return self.global_generation();
+        }
+        self.canonical_model_generation(model_id)
             .unwrap_or_else(|| Arc::clone(&self.empty_generation))
     }
 
@@ -1159,6 +1170,12 @@ impl<G: Generation> WorkerRegistry<G> {
         self.model_alias_index
             .get(model_id)
             .is_some_and(|canonical_id| self.model_has_workers(canonical_id.as_ref()))
+    }
+
+    /// Whether `model_id` itself is directly served in `model_index`, ignoring
+    /// `model_alias_index`. O(1).
+    pub fn contains_canonical_model(&self, model_id: &str) -> bool {
+        self.model_has_workers(model_id)
     }
 
     fn model_has_workers(&self, canonical_id: &str) -> bool {

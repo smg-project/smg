@@ -802,3 +802,23 @@ fn a_superseded_model_less_value_falls_at_the_next_membership_change() {
         .expect("second");
     assert!(previous.upgrade().is_none());
 }
+
+#[test]
+fn canonical_generation_ignores_model_aliases() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let worker = crate::test_support::BasicWorkerBuilder::new("http://backup:8000")
+        .worker_type(WorkerType::Regular)
+        .model(ModelCard::new("backup").with_alias("prod"))
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::new(worker)).expect("registered");
+
+    assert!(registry.model_generation("prod").is_some());
+    assert!(registry.canonical_model_generation("prod").is_none());
+    assert!(registry.canonical_generation("prod").members().is_empty());
+    assert!(!registry.contains_canonical_model("prod"));
+
+    assert!(registry.canonical_model_generation("backup").is_some());
+    assert_eq!(registry.canonical_generation("backup").members().len(), 1);
+    assert!(registry.contains_canonical_model("backup"));
+}

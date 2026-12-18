@@ -88,6 +88,9 @@ pub(crate) struct RequestInput {
     pub headers: Option<HeaderMap>,
     /// Canonical model ID used after aliases are resolved at request entry.
     pub model_id: String,
+    /// True when the caller already resolved `model_id` once (gRPC Chat /
+    /// Responses), pinning worker and tokenizer lookups to `model_index` only.
+    pub model_resolved: bool,
     /// Captured at construction so it survives the request drop at build.
     pub streaming: bool,
     pub tenant_request_meta: Option<TenantRequestMeta>,
@@ -1366,16 +1369,29 @@ impl RequestContext {
     /// not the alias the client sent. That matches how the OpenAI API answers
     /// with the model it actually ran.
     fn new(
+        request_type: RequestType,
+        headers: Option<HeaderMap>,
+        model_id: String,
+        components: Arc<SharedComponents>,
+    ) -> Self {
+        Self::new_inner(request_type, headers, model_id, components, false)
+    }
+
+    fn new_inner(
         mut request_type: RequestType,
         headers: Option<HeaderMap>,
         mut model_id: String,
         components: Arc<SharedComponents>,
+        model_resolved: bool,
     ) -> Self {
-        if let Some(canonical_model_id) = components.worker_registry.resolve_model_alias(&model_id)
-        {
-            model_id.clear();
-            model_id.push_str(&canonical_model_id);
-            request_type.set_model(&model_id);
+        if !model_resolved {
+            if let Some(canonical_model_id) =
+                components.worker_registry.resolve_model_alias(&model_id)
+            {
+                model_id.clear();
+                model_id.push_str(&canonical_model_id);
+                request_type.set_model(&model_id);
+            }
         }
         let streaming = match &request_type {
             RequestType::Chat(req) => req.stream,
@@ -1395,6 +1411,7 @@ impl RequestContext {
                 request_type,
                 headers,
                 model_id,
+                model_resolved,
                 streaming,
                 tenant_request_meta: None,
                 rate_limit_cell: None,
@@ -1424,6 +1441,7 @@ impl RequestContext {
             request_type,
             headers,
             model_id,
+            model_resolved: _,
             streaming,
             tenant_request_meta,
             rate_limit_cell,
@@ -1509,6 +1527,7 @@ impl RequestContext {
     }
 
     /// Create context for chat completion request
+    #[cfg(test)]
     pub fn for_chat(
         request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,
@@ -1516,6 +1535,23 @@ impl RequestContext {
         components: Arc<SharedComponents>,
     ) -> Self {
         Self::new(RequestType::Chat(request), headers, model_id, components)
+    }
+
+    /// Create context for a chat request whose `model_id` was already resolved
+    /// once by the caller.
+    pub(crate) fn for_resolved_chat(
+        request: Arc<ChatCompletionRequest>,
+        headers: Option<HeaderMap>,
+        model_id: String,
+        components: Arc<SharedComponents>,
+    ) -> Self {
+        Self::new_inner(
+            RequestType::Chat(request),
+            headers,
+            model_id,
+            components,
+            true,
+        )
     }
 
     /// Create context for an audio transcription request.

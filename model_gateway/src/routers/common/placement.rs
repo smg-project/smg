@@ -1980,6 +1980,7 @@ fn overload_fallback(
 
 /// Classify a failed single-worker placement from what it said of placing
 /// nobody (`miss`) and the same pool it drew from ([`miss_failure`]).
+#[cfg(test)]
 pub(crate) fn single_failure(
     registry: &WorkerRegistry,
     model_id: &str,
