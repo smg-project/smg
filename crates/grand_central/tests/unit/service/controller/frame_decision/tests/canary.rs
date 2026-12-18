@@ -262,7 +262,7 @@ fn a_canarys_pick_is_leased_and_its_stage_hears_the_issue() {
     let (decision, lease) = store.deciding(|world| {
         let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        let filed = issue(&store, world, &taken, 1, &decision, booked);
+        let filed = issue(&store, world, &objects, &taken, 1, &decision, booked);
         let lease = filed.expect("the store files it");
         (decision, lease.expect("a pick's lease"))
     });
@@ -727,7 +727,7 @@ fn an_encode_requests_canary_decides_both_calls_of_its_pair_at_a_controller() {
         let (first, prefill) = store.deciding(|world| {
             let decided = decide_encode(&store, world, &objects, &asked, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
-            let filed = issue_pair(&store, world, &asked, 1, &decision, booked);
+            let filed = issue_pair(&store, world, &objects, &asked, 1, &decision, booked);
             let (prefill, _) = filed.expect("the store's own term").expect("a pick");
             (decision, prefill)
         });
@@ -836,7 +836,7 @@ fn an_encode_requests_canary_by_tenants_decides_both_calls_of_its_pair_at_a_cont
         let (first, prefill) = store.deciding(|world| {
             let decided = decide_encode(&store, world, &objects, &asked, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
-            let filed = issue_pair(&store, world, &asked, 1, &decision, booked);
+            let filed = issue_pair(&store, world, &objects, &asked, 1, &decision, booked);
             let (prefill, _) = filed.expect("the store's own term").expect("a pick");
             (decision, prefill)
         });
@@ -940,7 +940,7 @@ fn an_encode_requests_decode_call_runs_the_canary_decode_profile_of_the_binding_
                 let decided =
                     decide_encode(&store, world, &objects, &asked, &mut frames, &loads, &own);
                 let (decision, booked) = decided.expect("the engine decides");
-                let filed = issue_pair(&store, world, &asked, 1, &decision, booked);
+                let filed = issue_pair(&store, world, &objects, &asked, 1, &decision, booked);
                 let (prefill, _) = filed.expect("the store's own term").expect("a pick");
                 (decision, prefill)
             });

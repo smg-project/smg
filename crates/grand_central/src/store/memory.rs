@@ -3039,6 +3039,10 @@ impl Leases {
         let kept = self.remembered.take(key)?;
         let mut record = found.record;
         record.dispatch_deadline = at + DISPATCH_TTL;
+        #[cfg(feature = "controller")]
+        {
+            record.picked = record.picked.counting_issue(false);
+        }
         let pair = found.decode.map(|side| (side, counts.of_side(&side)));
         let booked = counts.of(record.target);
         let said = (kept.canary, kept.prefill_row);
