@@ -77,8 +77,17 @@ pub(crate) fn create_tokenizer_reading(
     chat_template_path: Option<&str>,
     readings: Readings,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
+    create_tokenizer_reading_inner(file_path, chat_template_path, readings, true)
+}
+
+fn create_tokenizer_reading_inner(
+    file_path: &str,
+    chat_template_path: Option<&str>,
+    readings: Readings,
+    allow_mock_shortcut: bool,
+) -> Result<Arc<dyn traits::Tokenizer>> {
     // Special case for testing
-    if file_path == "mock" || file_path == "test" {
+    if allow_mock_shortcut && (file_path == "mock" || file_path == "test") {
         return Ok(Arc::new(super::mock::MockTokenizer::new()));
     }
 
@@ -118,10 +127,11 @@ pub(crate) fn create_tokenizer_reading(
                     "Tokenizer path is not valid UTF-8: {tokenizer_json:?}"
                 ))
             })?;
-            return create_tokenizer_reading(
+            return create_tokenizer_reading_inner(
                 tokenizer_path_str,
                 final_chat_template.as_deref(),
                 readings,
+                allow_mock_shortcut,
             );
         }
 
@@ -542,8 +552,8 @@ pub async fn create_registered_tokenizer(
 }
 
 /// Load a local path or Hugging Face Hub checkpoint without the built-in
-/// OpenAI name heuristic. `trust_remote_code` selects `Readings::Current`
-/// (`Some`) or `Readings::Released` (`None`).
+/// OpenAI name heuristic or `mock`/`test` testing shortcut. `trust_remote_code`
+/// selects `Readings::Current` (`Some`) or `Readings::Released` (`None`).
 pub async fn create_checkpoint_tokenizer(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
@@ -569,7 +579,7 @@ async fn load_tokenizer(
     chat_template_path: Option<&str>,
     registration_trust_remote_code: Option<bool>,
     readings: Readings,
-    allow_openai_name_heuristic: bool,
+    allow_name_heuristics: bool,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
     // Parse off the runtime. Await the download here so it stops when this future is dropped.
     let path = Path::new(model_name_or_path);
@@ -579,7 +589,12 @@ async fn load_tokenizer(
             chat_template_path.map(str::to_owned),
         );
         let tokenizer = off_the_runtime(move || {
-            create_tokenizer_reading(&source, chat_template.as_deref(), readings)
+            create_tokenizer_reading_inner(
+                &source,
+                chat_template.as_deref(),
+                readings,
+                allow_name_heuristics,
+            )
         })
         .await?;
         if let Some(trust_remote_code) = registration_trust_remote_code {
@@ -596,7 +611,7 @@ async fn load_tokenizer(
     }
 
     // Check if it's a GPT model name that should use Tiktoken
-    if allow_openai_name_heuristic && is_likely_openai_model(model_name_or_path) {
+    if allow_name_heuristics && is_likely_openai_model(model_name_or_path) {
         // Try tiktoken first, but fall back to HuggingFace if it fails
         let name = model_name_or_path.to_owned();
         match off_the_runtime(move || TiktokenTokenizer::from_model_name(&name)).await {
@@ -1516,5 +1531,18 @@ mod tests {
         let parse = std::pin::pin!(super::off_the_runtime(|| 7));
         let ready = parse.poll(&mut Context::from_waker(Waker::noop()));
         assert_eq!(ready, Poll::Ready(7));
+    }
+
+    #[test]
+    fn checkpoint_local_load_skips_mock_and_test_shortcuts() {
+        for name in ["mock", "test"] {
+            let err = super::create_tokenizer_reading_inner(name, None, Readings::Released, false)
+                .err()
+                .expect("checkpoint loader must not return MockTokenizer");
+            assert!(err.to_string().contains("File not found"), "got: {err}");
+        }
+        let mock = super::create_tokenizer_reading_inner("mock", None, Readings::Released, true)
+            .expect("explicit testing shortcut still works");
+        assert_eq!(mock.vocab_size(), 14);
     }
 }

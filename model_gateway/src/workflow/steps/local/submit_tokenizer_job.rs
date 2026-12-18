@@ -137,8 +137,14 @@ pub(crate) async fn submit_tokenizer_job(
 
     let tokenizer_path = resolved.source.to_string();
     info!(
-        "Submitting tokenizer registration job for model {} from {}",
-        model_id, tokenizer_path
+        "Submitting tokenizer registration job for model {} from {}{}",
+        model_id,
+        tokenizer_path,
+        if resolved.inferred_from_model_id {
+            " (inferred from the model id; set a tokenizer_path or model_path label to choose one)"
+        } else {
+            ""
+        }
     );
 
     let config = TokenizerConfigRequest {
@@ -178,9 +184,9 @@ struct ResolvedTokenizerSource<'a> {
 /// Resolve a worker model's tokenizer source: explicit paths first (`ModelCard.tokenizer_path`,
 /// worker `tokenizer_path`/`model_path` labels, router `--tokenizer-path`/`--model-path`), then
 /// inferred model IDs (`labels["model_id"]` and the worker's canonical `model_id`), ignoring
-/// empty values and `UNKNOWN_MODEL_ID`. Inferred IDs try a local path or Hub checkpoint without
-/// the OpenAI name heuristic before falling back to gRPC `GetTokenizer`, so bare non-path names
-/// may query Hub before falling back.
+/// empty values and `UNKNOWN_MODEL_ID`. Inferred IDs try the gRPC worker's `GetTokenizer`
+/// bundle first before falling back to a local path or Hub checkpoint without built-in name
+/// shortcuts.
 fn tokenizer_source<'a>(
     model_id: &'a str,
     card_tokenizer_path: Option<&'a str>,

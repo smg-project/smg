@@ -65,8 +65,8 @@ pub struct TokenizerConfigRequest {
     #[serde(skip)]
     pub for_worker: bool,
     /// True when `source` came from a worker's model ID rather than an explicit path or flag.
-    /// Inferred IDs skip the built-in OpenAI name heuristic when trying local/Hub checkpoints
-    /// before falling back to gRPC `GetTokenizer`.
+    /// Inferred IDs try gRPC `GetTokenizer` first, then fall back to a local path or Hub
+    /// checkpoint without built-in name shortcuts.
     #[serde(skip)]
     pub inferred_from_model_id: bool,
 }
@@ -244,10 +244,15 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let app_context = require_app_context(context.data.app_context.as_ref())?.clone();
 
         info!(
-            "Loading tokenizer '{}' (id: {}) from source: {}{}",
+            "Loading tokenizer '{}' (id: {}) from source: {}{}{}",
             config.name,
             config.id,
             config.source,
+            if config.inferred_from_model_id {
+                " (inferred from model id)"
+            } else {
+                ""
+            },
             if config.cache_config.is_some() {
                 " with caching"
             } else {
@@ -323,10 +328,12 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     }
 }
 
-/// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
-/// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
-/// an untrusted registration source. Sources inferred from a worker's model ID skip the
-/// built-in OpenAI name heuristic so gRPC workers still supply their own bundle.
+/// For explicit sources, try a local path or Hugging Face first, then a gRPC worker bundle on
+/// failure (with remote code enabled, a `ChatTemplateLoadError` skips the fallback even for an
+/// untrusted registration source). For sources inferred from a worker's model ID, try the gRPC
+/// worker's `GetTokenizer` bundle first so a served name cannot pull an unrelated Hub repo or
+/// stall behind Hub before consulting the worker, then fall back to a local path or Hub
+/// checkpoint without built-in name shortcuts.
 async fn load_tokenizer(
     app_context: &AppContext,
     tokenizer_id: &str,
@@ -345,31 +352,44 @@ async fn load_tokenizer(
             .or(config.model_path.as_deref())
             == Some(source)
     });
-    let base_tokenizer = match load_from_source_inner(
-        source,
-        chat_template,
-        trust_remote_code,
-        !inferred_from_model_id,
-    )
-    .await
-    {
-        Ok(tok) => tok,
-        Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
-            return Err(error.to_string())
+    let base_tokenizer = if inferred_from_model_id {
+        match fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template).await
+        {
+            Ok(tok) => tok,
+            Err(worker_err) => {
+                debug!(
+                    "Worker tokenizer fetch failed for inferred source '{}', attempting local/Hub load. Error: {}",
+                    source, worker_err
+                );
+                load_from_source(source, chat_template, trust_remote_code, false)
+                    .await
+                    .map_err(|local_err| {
+                        format!(
+                            "Failed to fetch tokenizer remotely from worker ({worker_err}) and load locally ({local_err})"
+                        )
+                    })?
+            }
         }
-        Err(local_err) => {
-            debug!(
+    } else {
+        match load_from_source(source, chat_template, trust_remote_code, true).await {
+            Ok(tok) => tok,
+            Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
+                return Err(error.to_string())
+            }
+            Err(local_err) => {
+                debug!(
                     "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
                     source, local_err
                 );
 
-            fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template)
+                fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template)
                     .await
                     .map_err(|worker_err| {
                         format!(
                             "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
                         )
                     })?
+            }
         }
     };
 
@@ -377,21 +397,14 @@ async fn load_tokenizer(
 }
 
 /// [`tokenizer_shares`] rereads files to check for reuse, avoiding a second parse on a hit.
-/// With remote code disabled (`None`), the factory skips Python renderer discovery.
-#[cfg(test)]
+/// With remote code disabled (`None`), the factory skips Python renderer discovery. When
+/// `allow_name_heuristics` is false, the factory skips built-in OpenAI and `mock`/`test`
+/// shortcuts and loads only a real local path or Hub checkpoint.
 async fn load_from_source(
     source: &str,
     chat_template: Option<&str>,
     trust_remote_code: Option<bool>,
-) -> anyhow::Result<Arc<dyn Tokenizer>> {
-    load_from_source_inner(source, chat_template, trust_remote_code, true).await
-}
-
-async fn load_from_source_inner(
-    source: &str,
-    chat_template: Option<&str>,
-    trust_remote_code: Option<bool>,
-    allow_openai_name_heuristic: bool,
+    allow_name_heuristics: bool,
 ) -> anyhow::Result<Arc<dyn Tokenizer>> {
     let read = {
         let (source, chat_template) = (source.to_owned(), chat_template.map(str::to_owned));
@@ -399,7 +412,7 @@ async fn load_from_source_inner(
     };
     tokenizer_shares::shares(trust_remote_code)
         .load(read, || async move {
-            if !allow_openai_name_heuristic {
+            if !allow_name_heuristics {
                 return factory::create_checkpoint_tokenizer(
                     source,
                     chat_template,

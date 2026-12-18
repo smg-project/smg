@@ -702,4 +702,211 @@ mod registered_via_controller {
             card_path
         );
     }
+
+    #[tokio::test]
+    async fn imported_missing_card_tokenizer_path_falls_back_to_local_router_flag() {
+        use openai_protocol::model_card::ModelCard;
+        use smg_worker::{
+            identity::basic::{ConnectionMode, Worker},
+            registry::{RemoteWorkerState, WorkerRegistry},
+            worker::WorkerStatus,
+        };
+
+        use crate::{
+            app_context::testing::app_context_for_tests,
+            routers::grpc::{backend_client::BasicWorkerBuilder, multimodal::HubEnv},
+        };
+
+        let home = tempfile::tempdir().expect("hub home");
+        let hub_refused = RefusedAddress::reserve();
+        let hub_endpoint = format!("http://{}", hub_refused.addr());
+        let _env = HubEnv::set(home.path(), &hub_endpoint).await;
+
+        let local_dir = tokenizer_dir();
+        let local_path = local_dir.path().to_str().expect("utf-8").to_owned();
+        let config = RouterConfig {
+            tokenizer_path: Some(local_path.clone()),
+            ..RouterConfig::default()
+        };
+        let app = app_context_for_tests(config, Arc::new(WorkerRegistry::new()));
+        app.worker_job_queue
+            .set(JobQueue::new(
+                JobQueueConfig::default(),
+                Arc::downgrade(&app),
+            ))
+            .ok();
+        app.workflow_engines
+            .set(WorkflowEngines::new(&app.router_config))
+            .ok();
+        spawn_worker_event_reactions(&app);
+
+        // Missing owner-local filesystem path must be skipped so this node's --tokenizer-path loads.
+        let refused_path_worker = RefusedAddress::reserve();
+        let path_card =
+            ModelCard::new("peer-local-path").with_tokenizer_path("/nonexistent/node-a/tokenizer");
+        let path_worker = BasicWorkerBuilder::new(format!("grpc://{}", refused_path_worker.addr()))
+            .model(path_card)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .build();
+        app.worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: "peer-missing-path".to_string(),
+                model_id: "peer-local-path".to_string(),
+                url: path_worker.url().to_owned(),
+                health: true,
+                version: 1,
+                spec: serde_json::to_vec(&path_worker.metadata().spec).expect("spec"),
+            });
+
+        // A Hub repo ID in the card is not filesystem-only and must stay ahead of local flags.
+        let refused_hub_worker = RefusedAddress::reserve();
+        let hub_card = ModelCard::new("peer-hub-id").with_tokenizer_path("org/custom-tokenizer");
+        let hub_worker = BasicWorkerBuilder::new(format!("grpc://{}", refused_hub_worker.addr()))
+            .model(hub_card)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .build();
+        app.worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: "peer-hub-card".to_string(),
+                model_id: "peer-hub-id".to_string(),
+                url: hub_worker.url().to_owned(),
+                health: true,
+                version: 1,
+                spec: serde_json::to_vec(&hub_worker.metadata().spec).expect("spec"),
+            });
+
+        tokio::time::timeout(WAIT, async {
+            while (!app.tokenizer_registry.contains("peer-local-path")
+                && app.tokenizer_load_failures.get("peer-local-path").is_none())
+                || (!app.tokenizer_registry.contains("peer-hub-id")
+                    && app.tokenizer_load_failures.get("peer-hub-id").is_none())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both imports settled");
+
+        assert_eq!(
+            app.tokenizer_registry
+                .get_by_name("peer-local-path")
+                .map(|e| e.source),
+            Some(local_path),
+            "missing owner-local card path must fall back to local --tokenizer-path (failure={:?})",
+            app.tokenizer_load_failures.get("peer-local-path")
+        );
+        assert!(
+            !app.tokenizer_registry.contains("peer-hub-id"),
+            "Hub ID in card must not be silently replaced by local --tokenizer-path"
+        );
+        assert!(
+            matches!(
+                app.tokenizer_load_failures.get("peer-hub-id"),
+                Some(TokenizerLoadFailure::Failed(_))
+            ),
+            "Hub ID card should attempt its own Hub load, got {:?}",
+            app.tokenizer_load_failures.get("peer-hub-id")
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_tokenizer_job_step_forwards_inferred_flag_to_fetch_worker_bundle() {
+        use openai_protocol::{
+            model_card::ModelCard,
+            worker::{RuntimeType, WorkerSpec as GatewayWorkerSpec},
+        };
+        use smg_worker::{
+            identity::basic::{ConnectionMode, Worker},
+            jobs::{WorkerJobAsker, WorkerRegistrationMode},
+            registry::WorkerRegistry,
+            worker::WorkerStatus,
+            workflow::WorkerKind,
+        };
+        use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
+
+        use super::super::SubmitTokenizerJobStep;
+        use crate::{
+            app_context::testing::app_context_for_tests,
+            routers::grpc::{backend_client::BasicWorkerBuilder, multimodal::HubEnv},
+            workflow::create_worker_workflow_data,
+        };
+
+        const MODEL: &str = "org/gpt-4o";
+        let home = tempfile::tempdir().expect("hub home");
+        let hub_refused = RefusedAddress::reserve();
+        let hub_endpoint = format!("http://{}", hub_refused.addr());
+        let _env = HubEnv::set(home.path(), &hub_endpoint).await;
+
+        let dir = tokenizer_dir();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({"chat_template": "from-worker-bundle"}).to_string(),
+        )
+        .expect("tokenizer_config.json");
+        let (bundle_url, stop_engine) = spawn_bundle_engine(dir.path()).await;
+
+        let app = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+        app.worker_job_queue
+            .set(JobQueue::new(
+                JobQueueConfig::default(),
+                Arc::downgrade(&app),
+            ))
+            .ok();
+        app.workflow_engines
+            .set(WorkflowEngines::new(&app.router_config))
+            .ok();
+
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(bundle_url)
+                .model(ModelCard::new(MODEL))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        app.worker_registry
+            .register(Arc::clone(&worker))
+            .expect("register worker");
+
+        let mut config = GatewayWorkerSpec::new(worker.url());
+        config.models = vec![ModelCard::new(MODEL)].into();
+        let mut data = create_worker_workflow_data(
+            config,
+            WorkerRegistrationMode::Upsert,
+            Arc::clone(&app),
+            WorkerJobAsker::Api,
+        );
+        data.worker_kind = Some(WorkerKind::Local);
+        data.connection_mode = Some(ConnectionMode::Grpc);
+        data.actual_workers = Some(vec![worker]);
+        let mut step_ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        SubmitTokenizerJobStep
+            .execute(&mut step_ctx)
+            .await
+            .expect("step runs");
+
+        tokio::time::timeout(WAIT, async {
+            while !app.tokenizer_registry.contains(MODEL)
+                && app.tokenizer_load_failures.get(MODEL).is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("tokenizer job settled");
+
+        let _ = stop_engine.send(());
+
+        let tok = app
+            .tokenizer_registry
+            .get(MODEL)
+            .expect("tokenizer registered from worker bundle");
+        let messages = [serde_json::json!({"role": "user", "content": "hello"})];
+        let rendered = tok
+            .apply_chat_template(&messages, Default::default())
+            .expect("bundle chat template rendered instead of built-in tiktoken");
+        assert_eq!(rendered, "from-worker-bundle");
+    }
 }

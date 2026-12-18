@@ -422,3 +422,9 @@ fn what_is_not_there_is_not_read() {
     symlink(&gone, dir.path().join("link")).unwrap();
     assert!(before == FilesRead::of(&source(&dir), None).unwrap());
 }
+
+#[test]
+fn testing_shortcut_names_are_not_shared() {
+    assert!(FilesRead::of("mock", None).is_none());
+    assert!(FilesRead::of("test", None).is_none());
+}

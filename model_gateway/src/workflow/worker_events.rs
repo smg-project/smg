@@ -109,12 +109,22 @@ async fn load_tokenizer_of_import(
         return;
     };
     let spec = &worker.metadata().spec;
-    let card_tokenizer_path = spec
+    // A peer card's filesystem path is on the owner's node: use it here only
+    // when it exists on this node so it does not mask this gateway's flags.
+    let card_tokenizer_path = match spec
         .models
         .find(model_id)
-        .or_else(|| spec.models.primary())
         .and_then(|card| card.tokenizer_path.as_deref())
-        .filter(|path| !path.is_empty());
+        .filter(|path| !path.is_empty())
+    {
+        Some(path)
+            if names_a_filesystem_path(path)
+                && !tokio::fs::try_exists(path).await.unwrap_or(false) =>
+        {
+            None
+        }
+        path => path,
+    };
     // The card's template is a path on the owner's node: it is the model's own
     // where the file stands here too; where not, this node's template is first.
     let card = spec
@@ -134,4 +144,12 @@ async fn load_tokenizer_of_import(
         chat_template,
     )
     .await;
+}
+
+/// Whether `path` can only name a local path (never a Hugging Face `owner/name`
+/// repo id), matching `llm_tokenizer::factory::names_a_path`.
+fn names_a_filesystem_path(path: &str) -> bool {
+    std::path::Path::new(path).is_absolute()
+        || path.starts_with(['.', '~'])
+        || path.matches('/').count() > 1
 }

@@ -786,7 +786,7 @@ From then readiness is the registry's answer, also while the controller is away.
 Under a pushed spec that follows the count of gateways it also waits for its controller's first count ([Under a controller](admission.md#under-a-controller)).
 A gRPC worker of the list gets its model's tokenizer as a mesh peer's worker does.
 The task on the registry's events loads from the model card's `tokenizer_path`, the row's `tokenizer_path` or `model_path` label, or the gateway's `--tokenizer-path` or `--model-path`.
-Without those, it uses the `model_id` label or worker model id as a local path or Hub checkpoint, else the worker's `GetTokenizer` bundle.
+Without those, it fetches the worker's `GetTokenizer` bundle first, else uses the `model_id` label or worker model id as a local path or Hub checkpoint.
 The gateway opens no cache-event stream to such a worker: a registration's steps open one, and the list does not.
 Under `cache_aware` the engine then reads only the prefixes this gateway sent it.
 

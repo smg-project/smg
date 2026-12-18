@@ -871,7 +871,7 @@ The `client` feature turns on `follower` and `controller` together.
   A certificate that does not parse is passed over beside one that does.
 
 - A gRPC worker gets its tokenizer from its model card's `tokenizer_path`, its row's `tokenizer_path` or `model_path` label, or the gateway's `--tokenizer-path` or `--model-path`.
-  Without those, it uses the `model_id` label or worker model id as a local path or Hub checkpoint, else the worker's `GetTokenizer` bundle.
+  Without those, it fetches the worker's `GetTokenizer` bundle first, else uses the `model_id` label or worker model id as a local path or Hub checkpoint.
 
 - An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`.
   A request such a worker does not answer inside the request timeout ends in 504.
