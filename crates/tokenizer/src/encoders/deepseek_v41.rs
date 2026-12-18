@@ -494,9 +494,9 @@ fn holds_tool_results_alone(message: &Value) -> bool {
 ///
 /// [`render_messages`] drops them before the request's tools or response
 /// format take a system message, as the API drops them before its encoder
-/// puts those on one. The messages are read as the client sent them, before
-/// the marks come off: a content of marks alone is text to the API, so that
-/// message stays.
+/// puts those on one. Whether a message is empty is read as the client sent
+/// it, before the marks come off: a content of marks alone is text to the
+/// API, so that message stays.
 ///
 /// One stays while an assistant's tool results are still awaited
 /// (`awaited_tool_results`), and renders its empty system turn as the
@@ -511,11 +511,17 @@ fn holds_tool_results_alone(message: &Value) -> bool {
 /// `tool_results_in_call_order`, which ends a run of results at a system
 /// message, and the checkpoint's script lists the images of content blocks
 /// in request order. An image would bind to another result.
+///
+/// The results are read as the merge and the sort will read them, after the
+/// marks come off: a role or a block type with a mark inside, in its key or
+/// its value, reads as `tool` or `tool_result` to them, so it does here too.
+/// Without a mark in the messages, that costs one more scan of their strings
+/// and no copy.
 fn drop_empty_system_messages(messages: &mut Vec<Value>) {
     if !messages.iter().any(is_empty_system) {
         return;
     }
-    let mut awaited = awaited_tool_results(messages).into_iter();
+    let mut awaited = awaited_tool_results(&marks::without_marks(messages)).into_iter();
     messages.retain(|message| {
         let among_awaited_results = awaited.next().unwrap_or(false);
         among_awaited_results || !is_empty_system(message)
@@ -528,7 +534,8 @@ fn drop_empty_system_messages(messages: &mut Vec<Value>) {
 /// (`sort_tool_results_by_call_order`), up to the next assistant message
 /// with a list of calls, whatever id each answers and whatever messages
 /// stand between: every tool message, and every user message whose content
-/// blocks hold a tool result. Empty when nothing but results stands there:
+/// blocks hold a tool result. `messages` are the conversation with the marks
+/// off, as the sort reads it. Empty when nothing but results stands there:
 /// such a request allocates nothing here. Every request the gateway renders
 /// for a conversation DeepSeek's API accepts is one: the API takes tool
 /// messages only right after their calls, and the gateway sends no content
@@ -2007,9 +2014,9 @@ mod tests {
     /// goes. Live, deepseek-flash, thinking off: `[system " ", user "hi"]`
     /// counts 7 prompt tokens, as a system message of two empty text parts
     /// does, which join to a blank line, where an empty one counts 5
-    /// (2026-12-16). The messages are read as the client sent them: a content
-    /// of marks alone is text to the API, so it stays, though its marks come
-    /// off before it renders.
+    /// (2026-12-16). Whether a message is empty is read as the client sent
+    /// it: a content of marks alone is text to the API, so it stays, though
+    /// its marks come off before it renders.
     #[test]
     fn a_system_message_with_anything_to_render_stays_in_place() {
         let two_empty_parts = json!({ "role": "system", "content": [
@@ -2319,6 +2326,141 @@ mod tests {
             ),
             "{out}"
         );
+    }
+
+    /// The results are read as the merge and the sort read them, after the
+    /// marks come off. `[calls a, b and c, user with c's result, system "",
+    /// user with b's result and its image, system "", user with an image and
+    /// a's result]`, a's block typed `"tool_\u{FDD0}result"`, renders byte
+    /// for byte as it does with nothing dropped, each image in its place:
+    /// b's inside b's result, then the user's ahead of a's result. Read as
+    /// sent, a's block would be no result, so the second empty message would
+    /// go, and the sort would put a's result and the user's image ahead of
+    /// b's: placeholders for the user's image then b's, payloads b's then
+    /// the user's.
+    #[test]
+    fn an_empty_system_message_stays_while_a_result_typed_with_a_mark_is_awaited() {
+        let image = |name: &str| {
+            let url = format!("https://example.com/{name}.png");
+            json!({ "type": "image_url", "image_url": { "url": url } })
+        };
+        let call = |id: &str| {
+            json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": "shot", "arguments": "{}" },
+            })
+        };
+        let user_with = |blocks: Value| json!({ "role": "user", "content_blocks": blocks });
+        let messages = [
+            user("take the screenshots"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [call("a"), call("b"), call("c")],
+            }),
+            user_with(json!([
+                { "type": "tool_result", "tool_use_id": "c", "content": "about-C" },
+            ])),
+            system(""),
+            user_with(json!([{
+                "type": "tool_result",
+                "tool_use_id": "b",
+                "content": [image("B"), { "type": "text", "text": "about-B" }],
+            }])),
+            system(""),
+            user_with(json!([
+                image("U"),
+                { "type": "tool_\u{FDD0}result", "tool_use_id": "a", "content": "about-A" },
+            ])),
+        ];
+        let out = encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap();
+        assert_eq!(
+            out,
+            concat!(
+                "<｜begin▁of▁sentence｜><｜User｜>take the screenshots<｜Assistant｜></think>",
+                "\n\n<｜DSML｜ calls>\n",
+                "<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n",
+                "<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n",
+                "<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n",
+                "</｜DSML｜ calls><｜end▁of▁sentence｜>",
+                "<｜User｜><tool_result>about-C</tool_result>",
+                "<｜System｜>",
+                "<｜User｜><tool_result><｜deepseek_image｜>\n\nabout-B</tool_result>",
+                "<｜System｜>",
+                "<｜User｜><｜deepseek_image｜>\n\n<tool_result>about-A</tool_result>",
+                "<｜Assistant｜></think>",
+            )
+        );
+        let images: Vec<&str> = out.split(IMAGE_PLACEHOLDER).skip(1).collect();
+        assert!(
+            matches!(
+                images.as_slice(),
+                [of_b, of_user] if of_b.starts_with("\n\nabout-B</tool_result>")
+                    && of_user.starts_with("\n\n<tool_result>about-A</tool_result>")
+            ),
+            "{out}"
+        );
+    }
+
+    /// A role is read as the merge reads it too: a tool message whose role
+    /// has a mark inside, in its value or in its key, is a tool message once
+    /// the marks come off, so an empty system message before it stays.
+    /// `[calls a and b, tool b, system "", tool a]`, a's role so marked,
+    /// renders byte for byte as it does with nothing dropped, each image in
+    /// its own result. Read as sent, a's message would be no result, so the
+    /// empty message would go, and the two results would merge and sort a's
+    /// result and its image ahead of b's.
+    #[test]
+    fn an_empty_system_message_stays_while_a_tool_message_with_a_marked_role_is_awaited() {
+        let shot = |name: &str| {
+            let url = format!("https://example.com/{name}.png");
+            json!([
+                { "type": "image_url", "image_url": { "url": url } },
+                { "type": "text", "text": format!("about-{name}") },
+            ])
+        };
+        let call = |id: &str| {
+            json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": "shot", "arguments": "{}" },
+            })
+        };
+        let calls = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [call("a"), call("b")],
+        });
+        let result_of_b = json!({ "role": "tool", "tool_call_id": "b", "content": shot("B") });
+        for result_of_a in [
+            json!({ "role": "to\u{FDD0}ol", "tool_call_id": "a", "content": shot("A") }),
+            json!({ "ro\u{FDD1}le": "tool", "tool_call_id": "a", "content": shot("A") }),
+        ] {
+            let messages = [
+                user("take the screenshots"),
+                calls.clone(),
+                result_of_b.clone(),
+                system(""),
+                result_of_a,
+            ];
+            let out = encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap();
+            assert_eq!(
+                out,
+                concat!(
+                    "<｜begin▁of▁sentence｜><｜User｜>take the screenshots<｜Assistant｜></think>",
+                    "\n\n<｜DSML｜ calls>\n",
+                    "<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n",
+                    "<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n",
+                    "</｜DSML｜ calls><｜end▁of▁sentence｜>",
+                    "<｜User｜><tool_result><｜deepseek_image｜>\n\nabout-B</tool_result>",
+                    "<｜System｜>",
+                    "<｜User｜><tool_result><｜deepseek_image｜>\n\nabout-A</tool_result>",
+                    "<｜Assistant｜></think>",
+                ),
+                "{messages:?}"
+            );
+        }
     }
 
     fn developer(text: &str) -> Value {
