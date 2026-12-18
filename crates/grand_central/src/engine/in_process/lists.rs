@@ -27,6 +27,7 @@ use std::{
 #[cfg(feature = "follower")]
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
+use tracing::warn;
 
 use super::{InProcess, PoolMembers};
 use crate::engine::view::FixedFacts;
@@ -34,7 +35,11 @@ use crate::engine::view::FixedFacts;
 /// A worker list's cache, empty when the list is published.
 ///
 /// - One value per applied spec under which any engine reads the list. Values stay in place for
-///   ongoing decisions while the list lives. A host that applies often republishes to bound them.
+///   ongoing decisions while the list lives.
+/// - After [`InProcess::apply`], a host must publish each worker list again with a fresh cell (as
+///   the gateway and controller do via `WorkerRegistry::publish_again`).
+///   Without republishing, each apply appends another value to the cell's chain that stays
+///   allocated and walked past until the list is published again.
 /// - The first read per spec pays for a fill that grows with the list. [`InProcess::set_lists`]
 ///   can move it off the request path. Later reads compare spec numbers up to the match.
 /// - With `follower`, the second field maps worker object addresses to first positions.
@@ -98,18 +103,28 @@ impl ListCell {
     pub(super) fn found_or_made<'a>(
         &'a self,
         number: u64,
+        base: u64,
         workers: &Arc<[Arc<dyn Worker>]>,
         make: impl Fn() -> PoolMembers,
     ) -> &'a PoolMembers {
         let mut cell = self;
+        let mut older = 0usize;
+        let mut warned = false;
         loop {
+            let mut filled = false;
+            let warn = !warned && older >= CHAIN_WARN_DEPTH;
             let made = cell.0.get_or_init(|| {
+                filled = true;
                 Box::new(Made {
                     under: number,
+                    warned: warn,
                     members: make(),
                     next: Self::default(),
                 })
             });
+            if filled && warn {
+                warn_chain_growth(older);
+            }
             if made.under == number {
                 return &made.members;
             }
@@ -120,9 +135,26 @@ impl ListCell {
                 Arc::ptr_eq(made.members.workers(), workers),
                 "a cell is lent with the list it stands beside"
             );
+            warned |= made.warned;
+            if made.under < base {
+                older += 1;
+            }
             cell = &made.next;
         }
     }
+}
+
+/// Earlier-document value threshold at which a cell warns once about chain growth.
+const CHAIN_WARN_DEPTH: usize = 16;
+
+#[cold]
+#[inline(never)]
+fn warn_chain_growth(older: usize) {
+    warn!(
+        older,
+        "worker list cell chain holds {older} values from earlier documents; \
+         if a host reuses lists across InProcess::apply, republish them so lookups stay O(1) and old spec values are freed"
+    );
 }
 
 #[cfg(feature = "follower")]
@@ -167,6 +199,7 @@ impl ListCell {
 /// behind it.
 struct Made {
     under: u64,
+    warned: bool,
     members: PoolMembers,
     next: ListCell,
 }
@@ -307,6 +340,12 @@ pub const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u3
 /// A worker list as a program publishes it: the list, its cell and its
 /// workers' facts, lent together by [`Self::lent`] so the cell goes out with
 /// no other list.
+///
+/// Publish a fresh [`PublishedList`] after each [`InProcess::apply`] (as the
+/// gateway and controller do with `WorkerRegistry::publish_again`). Reusing an
+/// old list across applies appends a value to its [`ListCell`] chain per
+/// document, leaving older values allocated and walked past until the list is
+/// published again.
 ///
 /// [`Self::new`] reads no worker and takes no lock, so it fits under a
 /// registry's guard. A list with facts reads its workers, so it is built
