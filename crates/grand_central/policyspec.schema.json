@@ -2012,7 +2012,7 @@
       "type": "object",
       "properties": {
         "priority": {
-          "description": "The queue's priority: one value, which no other queue of the\nscheduler states. The queue holds that priority and every number\nunder it, down to the next queue: a number that is no queue's own\ngoes to the queue above it, and a number over the highest queue is\nnever held. Left out, on one queue at most, the queue is the top one\nand holds every number above the others: alone, every priority. With\n`view.priority` unwritten, the request header `x-smg-priority` maps\n`bulk` to -100, `default` to 0, `interactive` to 100 and `system` to\n200.",
+          "description": "The queue's priority: one value, which no other queue of the\nscheduler states. The queue holds that priority and every number\nunder it, down to the next queue: a number that is no queue's own\ngoes to the queue above it, and a number over the highest queue is\nnever held. Left out, on one queue at most, the queue is the top one\nand holds every number above the others: alone, every priority. With\n`view.priority.header` and `view.priority.values` unwritten, the\nrequest header `x-smg-priority` maps `bulk` to -100, `default` to 0,\n`interactive` to 100 and `system` to 200.",
           "type": [
             "integer",
             "null"
@@ -2323,7 +2323,7 @@
           "minLength": 1
         },
         "priority": {
-          "description": "The priority band the request carries, as a closed range, after its\ntenant cap. With `view.priority` unwritten, the request header\n`x-smg-priority` maps `bulk` to -100, `default` to 0, `interactive`\nto 100 and `system` to 200.",
+          "description": "The priority band the request carries, as a closed range, after its\ntenant cap. With `view.priority.header` and `view.priority.values`\nunwritten, the request header `x-smg-priority` maps `bulk` to -100,\n`default` to 0, `interactive` to 100 and `system` to 200.",
           "anyOf": [
             {
               "$ref": "#/$defs/Bounds_for_int32"

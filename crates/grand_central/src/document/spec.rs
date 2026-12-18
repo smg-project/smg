@@ -1068,9 +1068,9 @@ pub struct Match {
     #[schemars(length(min = 1))]
     pub tenant: Option<String>,
     /// The priority band the request carries, as a closed range, after its
-    /// tenant cap. With `view.priority` unwritten, the request header
-    /// `x-smg-priority` maps `bulk` to -100, `default` to 0, `interactive`
-    /// to 100 and `system` to 200.
+    /// tenant cap. With `view.priority.header` and `view.priority.values`
+    /// unwritten, the request header `x-smg-priority` maps `bulk` to -100,
+    /// `default` to 0, `interactive` to 100 and `system` to 200.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<Bounds<i32>>,
     /// A request header, present or holding one of the values.
@@ -2132,9 +2132,9 @@ pub struct AdmissionQueue {
     /// goes to the queue above it, and a number over the highest queue is
     /// never held. Left out, on one queue at most, the queue is the top one
     /// and holds every number above the others: alone, every priority. With
-    /// `view.priority` unwritten, the request header `x-smg-priority` maps
-    /// `bulk` to -100, `default` to 0, `interactive` to 100 and `system` to
-    /// 200.
+    /// `view.priority.header` and `view.priority.values` unwritten, the
+    /// request header `x-smg-priority` maps `bulk` to -100, `default` to 0,
+    /// `interactive` to 100 and `system` to 200.
     #[serde(
         default,
         deserialize_with = "one_priority",

@@ -8,8 +8,8 @@ use std::{collections::BTreeSet, fs, path::Path};
 use serde_json::Value;
 use smg_grand_central::{
     document::{
-        PolicySpec, SpecError, API_VERSION, MAX_ADMISSIONS, MAX_BLOCK_HASHES, MAX_ENGINES,
-        MAX_HEADERS, MAX_LABELS, MAX_SIGNALS, MAX_ZONES,
+        PolicySpec, PrioritySpec, SpecError, API_VERSION, MAX_ADMISSIONS, MAX_BLOCK_HASHES,
+        MAX_ENGINES, MAX_HEADERS, MAX_LABELS, MAX_SIGNALS, MAX_ZONES,
     },
     stages::StageRegistry,
 };
@@ -842,39 +842,71 @@ fn the_label_pattern_and_validation_take_the_same_selectors() {
     }
 }
 
-/// Whether `property`'s JSON schema admits a `null` value.
-fn admits_null(property: &Value) -> bool {
-    let is_null = |entry: &Value| entry == "null";
-    let by_type = match property.get("type") {
-        Some(Value::String(kind)) => kind == "null",
-        Some(Value::Array(kinds)) => kinds.iter().any(is_null),
-        _ => false,
-    };
-    let by_any_of = property
-        .get("anyOf")
-        .and_then(Value::as_array)
-        .is_some_and(|branches| {
-            branches
-                .iter()
-                .any(|branch| branch.get("type") == Some(&Value::String("null".to_owned())))
-        });
-    by_type || by_any_of
+/// Whether `property`'s JSON schema admits a `null` value, following local
+/// `#/$defs/` references and returning an error on unresolved references.
+fn admits_null(property: &Value, defs: &Value) -> Result<bool, String> {
+    fn check<'a>(
+        property: &'a Value,
+        defs: &'a Value,
+        seen: &mut BTreeSet<&'a str>,
+    ) -> Result<bool, String> {
+        if let Some(reference) = property.get("$ref") {
+            let target = reference
+                .as_str()
+                .and_then(|s| s.strip_prefix("#/$defs/"))
+                .ok_or_else(|| format!("unsupported $ref: {reference}"))?;
+            let resolved = defs
+                .get(target)
+                .ok_or_else(|| format!("unresolved $ref: {reference}"))?;
+            if seen.insert(target) {
+                let nullable = check(resolved, defs, seen);
+                seen.remove(target);
+                if nullable? {
+                    return Ok(true);
+                }
+            }
+        }
+        let by_type = match property.get("type") {
+            Some(Value::String(kind)) => kind == "null",
+            Some(Value::Array(kinds)) => kinds.iter().any(|entry| entry == "null"),
+            _ => false,
+        };
+        if by_type {
+            return Ok(true);
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(branches) = property.get(key).and_then(Value::as_array) {
+                for branch in branches {
+                    if check(branch, defs, seen)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+    check(property, defs, &mut BTreeSet::new())
 }
 
 /// Whether `object` supplies every key listed in `definition["required"]`,
 /// with a non-null value unless the property's schema admits `null`.
-fn satisfies_required(definition: &Value, object: &Value) -> bool {
+fn satisfies_required(defs: &Value, definition: &Value, object: &Value) -> Result<bool, String> {
     let Some(map) = object.as_object() else {
-        return false;
+        return Ok(false);
     };
     let Some(required) = definition.get("required").and_then(Value::as_array) else {
-        return true;
+        return Ok(true);
     };
     let properties = &definition["properties"];
-    required.iter().filter_map(Value::as_str).all(|key| {
-        map.get(key)
-            .is_some_and(|value| !value.is_null() || admits_null(&properties[key]))
-    })
+    for key in required.iter().filter_map(Value::as_str) {
+        let Some(value) = map.get(key) else {
+            return Ok(false);
+        };
+        if value.is_null() && !admits_null(&properties[key], defs)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn held_document(scheduler: Value) -> serde_json::Result<PolicySpec> {
@@ -900,7 +932,10 @@ fn the_schema_requires_the_keys_the_validator_refuses_when_missing() {
 
     let binding_def = &defs["BindingSpec"];
     let valid_binding = serde_json::json!({ "profile": "p" });
-    assert!(satisfies_required(binding_def, &valid_binding));
+    assert_eq!(
+        satisfies_required(defs, binding_def, &valid_binding),
+        Ok(true)
+    );
     assert!(
         document_with(serde_json::json!({ "bindings": [valid_binding] }))
             .expect("a policy document")
@@ -912,7 +947,11 @@ fn the_schema_requires_the_keys_the_validator_refuses_when_missing() {
         ("missing profile", serde_json::json!({})),
         ("null profile", serde_json::json!({ "profile": null })),
     ] {
-        assert!(!satisfies_required(binding_def, &binding), "{label}");
+        assert_eq!(
+            satisfies_required(defs, binding_def, &binding),
+            Ok(false),
+            "{label}"
+        );
         let document =
             document_with(serde_json::json!({ "bindings": [binding] })).expect("a policy document");
         assert!(
@@ -924,8 +963,26 @@ fn the_schema_requires_the_keys_the_validator_refuses_when_missing() {
         );
     }
 
+    let mut nullable_defs = defs.clone();
+    nullable_defs["ProfileNames"]["anyOf"]
+        .as_array_mut()
+        .expect("ProfileNames has anyOf")
+        .push(serde_json::json!({ "type": "null" }));
+    assert_eq!(
+        satisfies_required(
+            &nullable_defs,
+            binding_def,
+            &serde_json::json!({ "profile": null })
+        ),
+        Ok(true)
+    );
+    assert!(admits_null(&serde_json::json!({ "$ref": "#/$defs/Missing" }), defs).is_err());
+
     let pair_without_profile = serde_json::json!({ "plan": "pd-pair" });
-    assert!(!satisfies_required(binding_def, &pair_without_profile));
+    assert_eq!(
+        satisfies_required(defs, binding_def, &pair_without_profile),
+        Ok(false)
+    );
     let pair_doc = document_with(serde_json::json!({ "bindings": [pair_without_profile] }))
         .expect("a policy document");
     assert!(!validates(&pair_doc, |error| matches!(
@@ -944,8 +1001,11 @@ fn the_schema_requires_the_keys_the_validator_refuses_when_missing() {
         "retry_after_s": { "min": 1, "max": 2 },
         "queues": [valid_queue],
     });
-    assert!(satisfies_required(scheduler_def, &valid_scheduler));
-    assert!(satisfies_required(queue_def, &valid_queue));
+    assert_eq!(
+        satisfies_required(defs, scheduler_def, &valid_scheduler),
+        Ok(true)
+    );
+    assert_eq!(satisfies_required(defs, queue_def, &valid_queue), Ok(true));
     assert!(held_document(valid_scheduler)
         .expect("a policy document")
         .validate()
@@ -971,7 +1031,11 @@ fn the_schema_requires_the_keys_the_validator_refuses_when_missing() {
             "admissions.held.scheduler.queues",
         ),
     ] {
-        assert!(!satisfies_required(scheduler_def, &scheduler), "{label}");
+        assert_eq!(
+            satisfies_required(defs, scheduler_def, &scheduler),
+            Ok(false),
+            "{label}"
+        );
         let document = held_document(scheduler).expect("a policy document");
         assert!(
             !validates(&document, |error| matches!(
@@ -1004,7 +1068,11 @@ fn the_schema_requires_the_keys_the_validator_refuses_when_missing() {
             "admissions.held.scheduler.queues[0].timeout_ms",
         ),
     ] {
-        assert!(!satisfies_required(queue_def, &queue), "{label}");
+        assert_eq!(
+            satisfies_required(defs, queue_def, &queue),
+            Ok(false),
+            "{label}"
+        );
         let document = held_document(serde_json::json!({
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [queue],
@@ -1039,6 +1107,7 @@ fn the_schema_describes_tenant_ids_and_priorities() {
         }
     }
 
+    let stock = PrioritySpec::default();
     let priority_fields = [
         ("Match.priority", property(&schema, "Match", "priority")),
         (
@@ -1049,21 +1118,24 @@ fn the_schema_describes_tenant_ids_and_priorities() {
     for (name, field) in priority_fields {
         let description = field["description"]
             .as_str()
-            .unwrap_or_else(|| panic!("{name} has no description"));
-        for token in [
-            "x-smg-priority",
-            "bulk",
-            "-100",
-            "default",
-            "0",
-            "interactive",
-            "100",
-            "system",
-            "200",
+            .unwrap_or_else(|| panic!("{name} has no description"))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for phrase in [
+            "`view.priority.header` and `view.priority.values` unwritten",
+            &format!("`{}`", stock.header),
         ] {
             assert!(
-                description.contains(token),
-                "{name} description omits {token}: {description}"
+                description.contains(phrase),
+                "{name} description omits {phrase}: {description}"
+            );
+        }
+        for (value, priority) in &stock.values {
+            let pair = format!("`{value}` to {priority}");
+            assert!(
+                description.contains(&pair),
+                "{name} description omits {pair}: {description}"
             );
         }
     }
