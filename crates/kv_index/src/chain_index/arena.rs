@@ -6,8 +6,7 @@ use super::*;
 
 /// Hash array capacity class: `8, 12, .., 32` in steps of 4, `40, 48, .., 128` in steps of 8,
 /// then four classes per octave (`160, 192, 224, 256, 320, ..`), so an array wastes at most a
-/// quarter of its words to the class, not half; a run of 140 blocks with its slack lands in 160,
-/// not 256, and a run of 10 (or one grown past 8 a block at a time) in 12, not 16.
+/// quarter of its words to the class, not half.
 pub(super) fn array_class(capacity: usize) -> usize {
     if capacity <= 4 * (FINE_ARRAY_CLASSES + 1) {
         capacity.div_ceil(4).max(2) - 2
@@ -60,9 +59,8 @@ pub(super) fn slots_for(needed: usize) -> usize {
 pub(super) struct WordArena {
     pub(super) dir: Box<[OnceLock<Box<[AtomicU64]>>]>,
     pub(super) next: AtomicU64,
-    /// Words one allocation may take: a chunk, since an allocation never crosses one. A table
-    /// or array that would need more is refused (`largest_table_slots`, `array_fits`), which
-    /// the grow paths ask before they allocate; tests lower it to reach the caps in a few stores.
+    /// Words one allocation may take (a chunk); a larger table or array is refused, which the grow
+    /// paths ask first (`largest_table_slots`, `array_fits`). Tests lower it to reach the caps.
     pub(super) cap_words: usize,
     pub(super) free_arrays: Vec<SegQueue<u32>>,
     pub(super) free_tables: Vec<SegQueue<u32>>,
@@ -116,12 +114,11 @@ impl WordArena {
     /// A freed block of `list`, for its next life. A release fence ahead of the first store this
     /// thread makes in it: a reader that still holds the block from its last life, reads one of
     /// those stores and then passes its acquire fence reads, in its check of its run's version,
-    /// the step that took the block off that run. That step stands ahead of the block's push:
-    /// in its own thread, or through the count's decrement, which acquires and releases, where
-    /// two runs shared an array. The list hands the block from its push to this pop in order.
-    /// A later holder's stores are not this fence's. The rule for a holder that did not take
-    /// the block: write it by release, by a read-modify-write behind a store of the taker's,
-    /// or behind the start of a step.
+    /// the step that took the block off that run. That step stands ahead of the block's push: in
+    /// its own thread, or through the count's decrement (acquire and release) where two runs shared
+    /// an array. The list hands the block from its push to this pop in order.
+    /// The fence covers only the taker's stores: a holder that did not take the block writes it
+    /// by release, by a read-modify-write behind a store of the taker's, or behind a step's start.
     fn freed(list: &SegQueue<u32>) -> Option<u32> {
         let block = list.pop()?;
         fence(Ordering::Release);
@@ -216,10 +213,9 @@ impl WordArena {
     ) -> Option<u32> {
         let len = contents.len();
         let wanted = array_class(capacity.max(len).max(8));
-        // A freed array of the wanted class, else of one up to an octave larger: fresh words
-        // are bumped only when nothing in that range is free, so the free lists of neighbouring
-        // classes do not fill while others bump (churn moves arrays between classes as runs
-        // grow and die).
+        // A freed array of the wanted class, else of one up to an octave larger: fresh words are
+        // bumped only when nothing in that range is free, so the free lists of neighbouring classes
+        // do not fill while others bump.
         let (class, recycled) = (wanted..ARRAY_CLASSES.min(wanted + ARRAY_FIT_SPAN + 1))
             .find_map(|class| Self::freed(&self.free_arrays[class]).map(|start| (class, start)))
             .unwrap_or((wanted, 0));
@@ -295,9 +291,8 @@ impl WordArena {
         self.word(table).load(Ordering::Relaxed) as u32 as usize
     }
 
-    /// Live entries of a table (`NONE` has none). Every table keeps its live
-    /// count in the word after its header, a window's child table and a run's
-    /// partials table alike, so both kinds are read here.
+    /// Live entries of a table (`NONE` has none): a window's child table and a run's partials
+    /// table both keep the count in the word after the header, so both are read here.
     #[inline]
     pub(super) fn table_live(&self, table: u32) -> usize {
         if table == NONE {

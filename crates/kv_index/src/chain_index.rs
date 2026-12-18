@@ -1,86 +1,74 @@
 //! A run-compressed KV index: the event-driven prefix index as a tree of runs with per-run
 //! worker coverage bitsets, lock-free and allocation-free for readers, bounded in memory.
 //!
-//! The index answers one question: for a request given as its per-block content hashes, how many
-//! leading blocks does each worker hold, where "holds" means the worker stored, at every position
-//! up to there, the block that sits on the request's chain. It is fed by the engines' events
-//! (stored / removed / cleared, keyed by the engine's block hashes) and keeps a per-worker block
-//! map the gateway's event monitor owns. Its results are checked against
-//! [`ReferenceIndexer`](crate::ReferenceIndexer) by `tests/exactness_chain.rs` (including evictions
-//! that leave holes in a chain) and under concurrent lanes by `tests/concurrency_chain.rs`.
+//! For a request given as its per-block content hashes it answers how many leading blocks each
+//! worker holds: the worker stored, at every position up to there, the block on the request's
+//! chain. Engine events (stored / removed / cleared, keyed by the engine's block hashes) feed
+//! it; the per-worker block map is owned by the gateway's event monitor. Results are checked
+//! against [`ReferenceIndexer`](crate::ReferenceIndexer) by `tests/exactness_chain.rs` (including
+//! evictions that leave holes) and, under concurrent lanes, by `tests/concurrency_chain.rs`.
 //!
-//! Shape:
 //! - A **run** is a maximal stretch of consecutive positions on one chain whose set of holding
-//!   workers is the same at every position. It stores one content hash per position and one
-//!   coverage bit per worker. Runs form a tree: a run's children continue it with different next
-//!   blocks. A store appends to a run or adds a child; a divergence or a coverage change splits a
-//!   run into a prefix and a suffix; positions never move except by a split, which forwards them.
-//!   Because coverage is uniform within a run, a worker that evicts a block in the middle of a
-//!   chain simply stops covering the piece that holds it, and a lookup stops there for that
-//!   worker and nowhere else: holes are exact.
-//! - A **lookup** walks from the root, comparing the request's content hashes against each run on
-//!   the path (one compare loop per run, not one probe per block) and ANDing the alive set with
-//!   the run's coverage; a worker that drops out scores the position where it dropped. Readers
-//!   take no locks, allocate nothing but the result map and write to no memory at all: every run
-//!   header, hash array and child table lives in an arena addressed by integer ids, a run's
-//!   window `(hash array, base, length, children)` is read under a seqlock version that is
-//!   checked again after the run's hashes, coverage and child entry have been read, so a split,
-//!   a growth, an unlink or a reuse of the run is atomic to a reader.
-//! - **Writers** (the event lanes, one per engine worker) lock one run at a time, plus its parent
-//!   for the moment it takes to unlink an empty run. A decode extension of the worker's own leaf
-//!   appends in place: one lock, no allocation. A split shares the hash array between prefix and
-//!   suffix (no copy) and leaves a forwarding record so map entries written before it still
-//!   resolve, which keeps other lanes' maps untouched. The lane's own map takes an engine hash to
-//!   `(run, offset)`.
-//! - **Memory is recycled.** Run headers, hash arrays (reference-counted across the runs a split
-//!   leaves sharing one) and child tables return to free lists when they die; a run id carries a
-//!   generation so a stale child entry or forwarding record to a reused id is recognised.
-//!   Children are an open-addressing table (linear probing, tombstones, rebuilt at 3/4 load), so
-//!   a node with many children, the root above all, inserts and unlinks one in constant time.
+//!   workers is the same at every position: one content hash per position, one coverage bit per
+//!   worker. A run's children continue it with different next blocks. A store appends to a run
+//!   or adds a child; a divergence or a coverage change splits a run into a prefix and a suffix;
+//!   positions never move except by a split, which forwards them. Coverage is uniform within a
+//!   run, so a worker that evicts a block mid-chain stops covering that piece and a lookup stops
+//!   there for that worker only: holes are exact.
+//! - A **lookup** walks from the root comparing the request's hashes against each run (one
+//!   compare loop per run) and ANDing the alive set with the run's coverage; a worker that drops
+//!   out scores the position where it dropped. Readers take no locks, allocate nothing but the
+//!   result map and write no memory: runs, hash arrays and child tables live in an arena
+//!   addressed by integer ids, and a run's window `(hash array, base, length, children)` is read
+//!   under a seqlock version checked again after the hashes, coverage and child entry are read,
+//!   so a split, growth, unlink or reuse of the run is atomic to a reader.
+//! - **Writers** (the event lanes, one per engine worker) lock one run at a time, plus its
+//!   parent while unlinking an empty run. A decode extension of the worker's own leaf appends in
+//!   place. A split shares the hash array between prefix and suffix and leaves a forwarding
+//!   record, so map entries written before it still resolve and other lanes' maps stay untouched.
+//! - **Memory is recycled**: headers, hash arrays (reference-counted across the runs a split
+//!   leaves sharing one) and child tables return to free lists; a run id carries a generation so
+//!   a stale child entry or forwarding record to a reused id is recognised. Children are an
+//!   open-addressing table (linear probing, tombstones, rebuilt at 3/4 load).
 //!
-//! Engine hashes: the index trusts the engine's parent pointers and block identities. Nothing is
-//! shared between workers through the maps, so one engine
-//! reusing a hash cannot corrupt another worker's view. The index carries one engine hash per
-//! distinct block, the one its first holder stored, in an array parallel to the content hashes.
-//! The engine hash is a chain hash (a hash of the parent's hash and the block's content), which
-//! is what lets a store walk match a run by one engine hash at the end of its window instead of
-//! a content hash per block (`match_run`); the content hash at the landing is still checked, and
-//! a store that fails it (`landing_mismatches`) is placed by its content, block by block. A
-//! worker whose engine names the same content by other hashes (`engine_conflicts` in the stats)
-//! is matched by content too; its own hashes key its lane map, so nothing else changes for it.
-//! The index therefore assumes one engine hash per worker per (parent, content) position. A
-//! second name for a position the worker holds (a twin) is filed onto that position and
-//! counted, not stored twice: the worker still scores the position, but once the first name is
-//! removed the position goes with it while the second name is still in the lane map, and a
-//! store under that name cuts the run at the parent and goes on after it (`store_in_run`). The
-//! reference indexer keeps a position until its last name goes, so under twins the index holds
-//! at most what the reference holds and never scores a worker above it (the exactness suite's
-//! twins test); the normalizer guarantees one name per position for vLLM, whose hash is the
-//! chain hash, so the count stays zero in the gateway, and a reading of sliding-window events
-//! against the wrong tokens is what produced thousands of them in an offline capture.
-//! A lane-map slot carries its key: a probe is settled in the map itself, with no read into the
-//! index per block (key-less 8-byte slots checked through the index cost 30-40% of lane CPU).
+//! Engine hashes: the index trusts the engine's parent pointers and block identities. Maps are
+//! per worker, so one engine reusing a hash cannot corrupt another worker's view. It carries one
+//! engine hash per distinct block (the first holder's) in an array parallel to the content
+//! hashes. The engine hash is a chain hash (of the parent's hash and the block's content), so a
+//! store walk matches a run by one engine hash at the end of its window (`match_run`); the
+//! content hash at the landing is still checked, and a store that fails it
+//! (`landing_mismatches`) is placed by content, block by block. A worker whose engine names the
+//! same content by other hashes (`engine_conflicts` in the stats) is matched by content too; its
+//! own hashes key its lane map.
 //!
-//! Memory: a chain's content hashes and engine hashes sit in two arrays of 8-byte words, shared by
-//! every worker that holds the chain, each array rounded up to a size class (4 words apart below
-//! 32, 8 apart to 128, a quarter of an octave above) behind two header words, with about 12%
-//! slack for growth: 16 bytes per distinct block when a run fills its class, about 23 bytes at
-//! a cell of runs a dozen blocks long; plus a 64-byte run header, the coverage words and a child
-//! table per branching run, against the 16-byte lane-map slot each lane keeps per held block for
-//! removals. The arena takes its memory from the process allocator a whole chunk (8 MiB) at a
-//! time and keeps every chunk once taken: what the arena holds moves in steps of one chunk
-//! (`arena_chunk_bytes`), while the words handed out (`arena_bytes`) move with the blocks.
+//! The index assumes one engine hash per worker per (parent, content) position. A second name
+//! for a position the worker holds (a twin) is filed onto that position and counted, not stored
+//! twice: the worker still scores the position, but once the first name is removed the position
+//! goes with it while the second name is still in the lane map, and a store under that name cuts
+//! the run at the parent and goes on after it (`store_in_run`). The reference indexer keeps a
+//! position until its last name goes, so under twins the index holds at most what the reference
+//! holds and never scores a worker above it (the exactness suite's twins test). The normalizer
+//! guarantees one name per position for vLLM, whose hash is the chain hash, so the count stays
+//! zero in the gateway. A lane-map slot carries its key, so a probe is settled in the map with
+//! no read into the index per block.
 //!
-//! Limits: an allocation never crosses an arena chunk, so a run's child table and its hash
-//! arrays each fit one chunk. The largest table is 2^18 slots (the next doubling asks two words
-//! more than a chunk); it cannot grow, so it takes live children up to the three-quarters load
-//! every table is rebuilt at and is rebuilt at its size once an eighth of it is tombstones: a
-//! run holds at most 196,608 children, and a probe for an absent one still ends at an empty
-//! slot. A run holds at most 815,559 blocks (a 917,504-word array). A store that would pass
-//! either cap, or that meets the end of the arena or of the run slab, is declined from the block
-//! that would pass it, with `ApplyError::ArenaCapReached`
-//! carrying the leading blocks placed before it (held as any store's), and counted
-//! (`cap_refusals`): the engine keeps the rest, the index does not route by them.
+//! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
+//! worker holding the chain, each rounded up to a size class (`array_class`) behind two header
+//! words, with about 12% slack: 16 bytes per distinct block when a run fills its class, about
+//! 23 at runs a dozen blocks long; plus a 64-byte run header, the coverage words and a child
+//! table per branching run, against the 16-byte lane-map slot each lane keeps per held block.
+//! The arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once
+//! taken: `arena_chunk_bytes` moves in chunk steps, `arena_bytes` with the blocks.
+//!
+//! Limits: an allocation never crosses an arena chunk, so a run's child table and each hash
+//! array fit one chunk. The largest table is 2^18 slots (the next doubling asks two words more
+//! than a chunk); it cannot grow, so it takes live children up to the three-quarters load and is
+//! rebuilt at its size once an eighth of it is tombstones: a run holds at most 196,608 children,
+//! and a probe for an absent one still ends at an empty slot. A run holds at most 815,559 blocks
+//! (a 917,504-word array). A store that would pass either cap, or meets the end of the arena or
+//! of the run slab, is declined from the block that would pass it: `ApplyError::ArenaCapReached`
+//! carries the leading blocks placed before it (held as any store's), and `cap_refusals` counts
+//! it. The engine keeps the rest; the index does not route by them.
 
 use std::{
     collections::BTreeSet,
@@ -115,10 +103,8 @@ mod walk;
 use arena::*;
 use slab::*;
 
-/// Virtual root shards: position 0's parents, holding no blocks and never dying.
-/// Sharding position 0 across 64 roots multiplies the root fan-out cap by 64
-/// (over 12 million distinct first-block prefixes at the default 8 MiB chunk)
-/// and spreads root child-table writes across 64 locks.
+/// Virtual root shards: position 0's parents, holding no blocks and never dying. Sixty-four of
+/// them multiply the root fan-out cap by 64 and spread root child-table writes across 64 locks.
 const ROOT_SHARDS: u32 = 64;
 const _: () = assert!(ROOT_SHARDS.is_power_of_two() && ROOT_SHARDS <= u64::BITS);
 const ROOT: u32 = 0;
@@ -141,11 +127,8 @@ const RUN_DIR: usize = 1 << 16;
 const WORD_CHUNK_BITS: u32 = 20;
 const WORD_CHUNK: usize = 1 << WORD_CHUNK_BITS;
 const WORD_DIR: usize = 1 << 12;
-/// Hash array capacities: `8, 12, .., 32` in steps of 4, `40, .., 128` in steps of 8, then four
-/// classes per octave (`array_class`). Short chains are the common case and an 8-word step below
-/// 32 cost a 12-block chain's two arrays 4 words each; the 8-word floor and every class of the
-/// coarser ladder stay, so no chain is reallocated more often than before unless it grows across
-/// one of the new classes.
+/// Hash array classes (`array_class`): 4-word steps to 32 and 8-word steps to 128 keep the
+/// arrays of short chains small, then four classes per octave.
 const FINE_ARRAY_CLASSES: usize = 7;
 const SMALL_ARRAY_CLASSES: usize = FINE_ARRAY_CLASSES + 12;
 const ARRAY_CLASSES: usize = SMALL_ARRAY_CLASSES + 4 * 13;
@@ -158,13 +141,9 @@ const TABLE_CLASSES: usize = 27;
 const MAX_WORDS: usize = 16;
 /// Partial holders a lookup can buffer per run: every worker at most.
 const MAX_PARTIAL: usize = MAX_WORDS * 64;
-/// Prefix holders a run carries before it is split at their median cutoff: a lookup reads every
-/// entry of a run it walks, so a hot chain held to a hundred different depths costs a hundred
-/// entries per lookup as one run and a few bitset words as a handful; a split here turns the
-/// holders at or past the median into whole holders of the prefix. Sixteen left the A2 pairs
-/// unchanged at one and two shards where thirty-two still cost 0.1 us at two. Splits for this reason are
-/// bounded by holders, not by requests, so they do not accumulate the way splits at every
-/// divergence did.
+/// Prefix holders a run carries before it is split at their median cutoff (holders at or past
+/// it become whole holders of the prefix): a lookup reads every entry of a run it walks. Such
+/// splits are bounded by holders, not by requests.
 const PARTIAL_CAP: usize = 16;
 
 thread_local! {
@@ -211,25 +190,22 @@ pub struct ChainIndexStats {
     /// Bytes the run slab holds from the process allocator: whole chunks of headers and coverage
     /// words, used or not.
     pub slab_bytes: usize,
-    /// Stored blocks whose engine hash differed from the one the index carries for the block
-    /// (an engine fleet that does not agree on hashes); such a block is matched by content and
-    /// keyed by the worker's own hash in its lane map.
+    /// Stored blocks whose engine hash differed from the one the index carries (an engine fleet
+    /// that disagrees on hashes); matched by content, keyed by the worker's own hash in its lane
+    /// map.
     pub engine_conflicts: usize,
-    /// Stores declined because a run's child table or hash array would outgrow the arena's
-    /// chunk (the fan-out and run-length caps in the module doc), or the arena or the run slab
-    /// is at its end: the engine keeps the blocks, the index does not route by them.
+    /// Stores declined because a run's child table or hash array would outgrow a chunk (the caps in
+    /// the module doc), or the arena or the run slab is at its end.
     pub cap_refusals: usize,
-    /// Stores whose blocks carried the engine hashes the index holds for other content: what
-    /// the relay's hash check refuses at the engine, seen from the index. Such a store is
-    /// placed by its content, so the index stays exact; the count names a broken engine.
+    /// Stores whose blocks carried engine hashes the index holds for other content (what the
+    /// relay's hash check refuses at the engine); placed by content, so the index stays exact.
+    /// Names a broken engine.
     pub landing_mismatches: usize,
-    /// Blocks a store moved to another place for their worker (an engine hash stored again at
-    /// a different position, as after a store without its parent); the old membership is
-    /// released so a hash is held at one place per worker.
+    /// Blocks a store moved to another place for their worker (an engine hash stored again at a
+    /// different position); the old membership is released.
     pub moved_hashes: usize,
-    /// Runs split because a stored chain diverged inside them: always zero, since a chain that
-    /// diverges inside a run hangs a child off that offset and leaves the run whole; the churn
-    /// gate and the split-counter test pin it.
+    /// Runs split because a stored chain diverged inside them: always zero, as a divergence hangs a
+    /// child off that offset; the churn gate and the split-counter test pin it.
     pub splits_by_branch: usize,
     /// Runs split because a removal left a worker holding blocks on both sides of a hole.
     pub splits_by_hole: usize,
@@ -419,11 +395,9 @@ impl ChainIndex {
         self.arena.cap_words = words;
     }
 
-    /// An index for up to `max_workers` interned workers (at most 1024). A chunk of runs made
-    /// before the index has had more than 64 workers interned at once lays one word per run, and
-    /// the rest of the ceiling once a worker of a later word holds a whole run there; a chunk
-    /// made after that lays the whole ceiling, also once the pool has shrunk: the bound only
-    /// rises.
+    /// An index for up to `max_workers` interned workers (at most 1024). How many coverage words a
+    /// chunk of runs lays depends on the workers interned when the chunk is made (see `RunChunk`);
+    /// the bound only rises, so it stays up once the pool has shrunk.
     pub fn with_max_workers(max_workers: usize) -> Self {
         let max_workers = max_workers.clamp(1, MAX_WORDS * 64);
         let words = max_workers.div_ceil(64);
@@ -658,13 +632,12 @@ impl ChainIndex {
             .load(Ordering::Relaxed)
     }
 
-    /// The child-table key of a child continuing a run from `offset` with the content hash
-    /// `head`: a child may hang off any offset of its parent (a divergence inside a run does not
-    /// split the run), so the key carries the offset beside the hash. The index's own word keys
-    /// the mix, and the 64-bit finalizer of MurmurHash3 spreads every bit of the keyed value
-    /// over the low bits a table slot takes, so a slot depends on every bit of the hash. Every
-    /// step is a bijection, so children with distinct unkeyed values get distinct keys, but for
-    /// the one value the step below reads as 1: never zero, which a table slot reads as empty.
+    /// The child-table key of a child continuing a run from `offset` with content hash `head`. The
+    /// offset is in the key because a child may hang off any offset (a divergence inside a run does
+    /// not split it). The index's own word keys the mix, and MurmurHash3's 64-bit finalizer spreads
+    /// every bit over the low bits a table slot takes. Every step is a bijection, so distinct
+    /// unkeyed values get distinct keys, except that the value that mixes to 0 reads as 1: a key is
+    /// never zero, which a slot reads as empty.
     #[inline]
     fn child_key(&self, offset: usize, head: u64) -> u64 {
         let unkeyed = head
@@ -1183,13 +1156,12 @@ impl ChainIndex {
         }
     }
 
-    /// Split `run` (locked by the caller, whose guard is `_meta`) at `at`: the run keeps
-    /// `[0, at)`; a new suffix run takes `[at, len)` on the same hash array, with the run's
-    /// children, its full holders and the partial holders reaching past `at`; partial holders
-    /// reaching `at` become full holders of the prefix. A suffix nobody would hold is not created
-    /// when the run has no children: the forwarding record says those blocks are gone. No
-    /// worker's holdings change in total. `Err(AtCap)`, with the run as it was, where the arena
-    /// or the slab is at its end.
+    /// Split `run` (locked by the caller, guard `_meta`) at `at`: the run keeps `[0, at)`; a new
+    /// suffix run takes `[at, len)` on the same hash array, with the run's children, its full
+    /// holders and the partial holders reaching past `at`; partial holders reaching `at` become
+    /// full holders of the prefix. A suffix nobody would hold is not created when the run has no
+    /// children: the forwarding record says those blocks are gone. No worker's holdings change in
+    /// total. `Err(AtCap)`, with the run as it was, where the arena or the slab is at its end.
     fn split_locked(&self, run_id: u32, _meta: &mut RunMeta, at: usize) -> Result<u32, AtCap> {
         let (run, coverage) = self.slab.run_and_coverage(run_id);
         let len = run.len();
@@ -1438,16 +1410,14 @@ impl ChainIndex {
     /// The lane map writes of one store, after the run locks are released. A block the engine
     /// names by a hash this worker already holds elsewhere (a store that moves the hash, as a
     /// store without its parent followed by the whole chain does) keeps one place per hash: the
-    /// old membership is released. A re-store of the same block at the same place is not a
-    /// move, and "the same place" is read through the forwarding records: the placement was
-    /// recorded under the run's lock, and splits by other lanes land freely between that and
-    /// this write, so the recorded place and the map's old entry may both be behind the block's
-    /// current place by any number of splits. A block that did not move has its new place on
-    /// the forwarding chain from its old one, and that stays true however many splits follow
-    /// (`forwards_to`); comparing the two places resolved to their ends instead raced with a
-    /// split between the two reads, took the block for a moved hash, and released the worker's
-    /// holding at its real place while the map kept the entry (lookups then scored the worker
-    /// short, and a store under the block as parent found no parent). `true` where releasing
+    /// old membership is released. A re-store of the same block at the same place is not a move,
+    /// and "the same place" is read through the forwarding records: the placement was recorded
+    /// under the run's lock, and splits by other lanes land between that and this write, so the
+    /// recorded place and the map's old entry may both be behind the block's current place by any
+    /// number of splits. A block that did not move has its new place on the forwarding chain from
+    /// its old one (`forwards_to`). Comparing the two places resolved to their ends instead races
+    /// with a split between the two reads, takes the block for a moved hash, and releases the
+    /// worker's holding at its real place while the map keeps the entry. `true` where releasing
     /// the old memberships made the index forget every block of the worker.
     fn write_placements(
         &self,
@@ -1717,17 +1687,15 @@ impl ChainIndex {
     /// and `engines`: the matched count and how many of the matched blocks carry an engine hash
     /// that is not the one the index holds.
     ///
-    /// An engine hash is a chain hash: an engine names a block by a hash of its parent's hash and
-    /// the block's own content, so two chains that agree at a position agree at every position
-    /// before it. The match is therefore decided by the engine hash at the end of the window,
-    /// and on a mismatch by bisection to the first differing position, instead of a content
-    /// compare per block. Two checks keep it exact for a worker whose engine breaks the
-    /// assumption, both by falling back to the compare per block: the content hash at the
-    /// landing (a block named by the hash the index carries but holding other content, which
-    /// is what the relay's hash check exists to catch; `landing_mismatches` counts it), and the
-    /// content hash right after the match (an engine that hashes the same content differently
-    /// matches by content where it cannot by engine hash, and is counted).
-    ///
+    /// An engine hash is a chain hash (of the parent's hash and the block's content), so two
+    /// chains that agree at a position agree at every position before it. The match is therefore
+    /// decided by the engine hash at the end of the window, and on a mismatch by bisection to the
+    /// first differing position, not by a content compare per block. Two checks keep it exact for
+    /// a worker whose engine breaks the assumption, both by falling back to the compare per block:
+    /// the content hash at the landing (a block named by the hash the index carries but holding
+    /// other content, which the relay's hash check exists to catch; `landing_mismatches` counts
+    /// it), and the content hash right after the match (an engine that hashes the same content
+    /// differently matches by content where it cannot by engine hash, and is counted).
     /// `count` says whether a landing mismatch is counted: the lock-free look at a run finds it
     /// first and then takes the lock, where the locked look finds it again.
     fn match_run(

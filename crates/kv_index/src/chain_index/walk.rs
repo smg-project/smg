@@ -128,14 +128,12 @@ impl ChainIndex {
         holders: &mut H,
     ) -> usize {
         let (mut run_id, mut expected) = entry;
-        // Only the words that can carry a holder: reading all sixteen of a thousand-worker
-        // index per run visited, and sweeping them three times, was most of a lookup's cost
-        // in a fleet of eight.
+        // Only the words that can carry a holder, not all sixteen: reading and sweeping the rest
+        // for every run visited would cost most of a lookup in a small fleet.
         let words = self.coverage_words();
         let mut alive = [0u64; MAX_WORDS];
-        // The partial-holder entries of the run in hand live in a per-thread buffer: a walk
-        // writes the prefix it then reads, so nothing is zeroed per lookup (the 8 KB this
-        // buffer would cost on the stack was a sixth of a lookup). `report` must not look up.
+        // The partial-holder entries of the run in hand live in a per-thread buffer: a walk writes
+        // the prefix it then reads, so nothing is zeroed per lookup. `report` must not look up.
         PARTIAL_BUFFER.with(|buffer| {
             let mut partial = buffer.borrow_mut();
             let mut position = 0usize;
@@ -186,8 +184,8 @@ impl ChainIndex {
                     }
                 }
                 let next = if position + matched < content_hashes.len() {
-                    // The request goes on past what matched here: a child may continue the run
-                    // from this offset, at its end or at a divergence inside it.
+                    // A child may continue the run from this offset, at its end or at a divergence
+                    // inside it.
                     self.arena.table_find(
                         window.children,
                         self.child_key(matched, hash_of(&content_hashes[position + matched])),
