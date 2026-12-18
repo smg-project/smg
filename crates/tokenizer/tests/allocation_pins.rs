@@ -1284,8 +1284,8 @@ fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
     }
 }
 
-/// Warm 20-turn DeepSeek V3.2 makes 11 allocs (all in `marks::strip`'s unhinted `collect()`),
-/// 0 per turn; warm V4.1 pins 423 allocs (with `content_blocks`) and skips all 7 fresh growths.
+/// Warm 20-turn DeepSeek V3.2 and V4.1 each make 11 allocs (all in `marks::strip`'s unhinted
+/// `collect()`), 0 per turn, skipping all 7 fresh prompt-buffer growths.
 #[test]
 fn deepseek_prompt_render_reuses_per_thread_scratch() {
     use llm_tokenizer::encoders::{deepseek_v32, deepseek_v41};
@@ -1360,10 +1360,7 @@ fn deepseek_prompt_render_reuses_per_thread_scratch() {
                 .expect("v41 warm render")
         });
         assert_eq!(first, second);
-        assert_eq!(
-            warm_calls, 423,
-            "warm 20-turn V4.1 made {warm_calls} allocs"
-        );
+        assert_eq!(warm_calls, 11, "warm 20-turn V4.1 made {warm_calls} allocs");
         assert!(
             warm_calls + 7 <= fresh_calls,
             "warm V4.1 ({warm_calls}) did not save >= 7 scratch growths vs fresh ({fresh_calls})"
@@ -1371,6 +1368,100 @@ fn deepseek_prompt_render_reuses_per_thread_scratch() {
     })
     .join()
     .expect("v41 pin thread");
+}
+
+/// DeepSeek V4.1 skips cloning and merging on 100 KB tool-less turns while still merging tools,
+/// consecutive users, non-string contents, and `content_blocks` identically to the merge path.
+#[test]
+fn deepseek_v41_zero_copy_fast_road_and_merge_shapes() {
+    use llm_tokenizer::encoders::{deepseek_v32::ThinkingMode, deepseek_v41};
+    use serde_json::json;
+
+    // 1. Fast road taken on 100 KB borrowed turn: same warm alloc count as a 10-byte turn,
+    //    caller's slice untouched, and single prompt output copy only.
+    std::thread::spawn(|| {
+        let p41 = deepseek_v41::EncodeParams::default();
+        let big = "a".repeat(100_000);
+        let turns_big = vec![json!({ "role": "user", "content": big })];
+        let turns_small = vec![json!({ "role": "user", "content": "0123456789" })];
+        let expected_big = turns_big.clone();
+        let _ =
+            deepseek_v41::encode_messages(&turns_big, ThinkingMode::Chat, &p41).expect("warm big");
+        let (out_big, calls_big) = allocations_during(|| {
+            deepseek_v41::encode_messages(&turns_big, ThinkingMode::Chat, &p41).expect("big")
+        });
+        assert_eq!(turns_big, expected_big, "borrowed messages must not mutate");
+        assert!(out_big.len() > 100_000);
+        // Warm 100 KB render: 0 message clones (only `marks::strip`'s unhinted String growths).
+        let (_, calls_small) = allocations_during(|| {
+            deepseek_v41::encode_messages(&turns_small, ThinkingMode::Chat, &p41).expect("small")
+        });
+        assert_eq!(
+            (calls_small, calls_big),
+            (5, 15),
+            "warm 10 B vs 100 KB V4.1 fast-road allocs"
+        );
+    })
+    .join()
+    .expect("fast road thread");
+
+    // 2. Shapes that must NOT take the fast road (and non-string / task / content_blocks shapes).
+    let p41 = deepseek_v41::EncodeParams::default();
+    let with_tool = vec![
+        json!({ "role": "user", "content": "ask" }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "f", "arguments": "{}" } }]
+        }),
+        json!({ "role": "tool", "tool_call_id": "c1", "content": "answer" }),
+    ];
+    let out_tool = deepseek_v41::encode_messages(&with_tool, ThinkingMode::Chat, &p41)
+        .expect("tool merge must run");
+    assert!(out_tool.contains("ask") && out_tool.contains("<tool_result>answer</tool_result>"));
+
+    // Merged user + tool: `take` moves user content into `content_blocks[0]["text"]` intact.
+    let user_then_tool = vec![
+        json!({ "role": "user", "content": "keep-this-user-text" }),
+        json!({ "role": "tool", "tool_call_id": "c1", "content": "tool-body" }),
+    ];
+    let out_ut = deepseek_v41::encode_messages(&user_then_tool, ThinkingMode::Chat, &p41)
+        .expect("user+tool merge");
+    assert!(
+        out_ut.contains("keep-this-user-text\n\n<tool_result>tool-body</tool_result>"),
+        "merged user+tool lost content: {out_ut}"
+    );
+
+    // Consecutive users merge when `task` is absent/null, stay separate when `task` is non-null.
+    let two_users = vec![
+        json!({ "role": "user", "content": "first" }),
+        json!({ "role": "user", "content": "second" }),
+    ];
+    let out_two = deepseek_v41::encode_messages(&two_users, ThinkingMode::Chat, &p41)
+        .expect("consecutive users");
+    assert_eq!(out_two.matches("<｜User｜>").count(), 1);
+    assert!(out_two.contains("first\n\nsecond"));
+
+    let tasked_users = vec![
+        json!({ "role": "user", "content": "first", "task": "query" }),
+        json!({ "role": "user", "content": "second" }),
+    ];
+    let out_tasked = deepseek_v41::encode_messages(&tasked_users, ThinkingMode::Chat, &p41)
+        .expect("tasked users");
+    assert_eq!(out_tasked.matches("<｜User｜>").count(), 2);
+
+    // Non-string content (null, int, absent, empty array, single text part) renders cleanly.
+    for msg in [
+        json!({ "role": "user", "content": null }),
+        json!({ "role": "user", "content": 42 }),
+        json!({ "role": "user" }),
+        json!({ "role": "user", "content": [] }),
+        json!({ "role": "user", "content": [{ "type": "text", "text": "part-ok" }] }),
+    ] {
+        let out = deepseek_v41::encode_messages(&[msg], ThinkingMode::Chat, &p41)
+            .expect("non-string content");
+        assert!(out.contains("<｜User｜>"));
+    }
 }
 
 /// On a warm thread, a DeepSeek V3.2 continuation prefix appends in place into the held
