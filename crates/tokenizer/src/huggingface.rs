@@ -2784,8 +2784,8 @@ impl HuggingFaceTokenizer {
     /// cut out exactly the renderer's control tokens (the ids are then the
     /// same, and the text takes every path and cache a flat encode takes),
     /// else as a deferred encode of the segments.
-    /// Messages the caller handed over go to the Jinja renderer as its own;
-    /// every other renderer reads them borrowed.
+    /// Messages the caller handed over go to the Jinja renderer and the V4.1
+    /// encoder as their own; every other renderer reads them borrowed.
     fn apply_with_encoding(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
@@ -4089,7 +4089,7 @@ impl HuggingFaceTokenizer {
             // The template compiled marked: whether it continued the final
             // message comes with the render.
             Renderer::Jinja if self.chat_template.marked() => self
-                .apply_jinja(Cow::Borrowed(&messages), params)
+                .apply_jinja(messages, params)
                 .map(|(marked, continued)| (MarkedPrompt::Owned(marked), continued)),
             Renderer::Jinja | Renderer::Glm53(_) | Renderer::Inkling2 => Err(Error::msg(
                 "the Jinja, GLM and Inkling2 renderers render no marked prompt",
