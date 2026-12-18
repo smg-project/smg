@@ -1860,4 +1860,181 @@ mod tests {
             );
         }
     }
+
+    /// Runs the post-merge V4.1 pipeline on `messages` without calling `merge_tool_messages`.
+    fn render_after_merge(
+        messages: &[Value],
+        thinking_mode: ThinkingMode,
+        params: EncodeParams,
+    ) -> Result<String, DsEncodingError> {
+        let mut full: Cow<'_, [Value]> = Cow::Borrowed(messages);
+        if tool_results_need_sorting(&full) {
+            full = Cow::Owned(sort_tool_results_by_call_order(full.into_owned()));
+        }
+        let effective_drop = params.drop_thinking && !full.iter().any(has_tools);
+        if thinking_mode == ThinkingMode::Thinking && effective_drop {
+            let last = find_last_turn_index(&full);
+            if drop_thinking_would_change_keeping(&full, last, KEPT_ROLES, holds_image) {
+                full = Cow::Owned(drop_thinking_messages_keeping(
+                    full.into_owned(),
+                    last,
+                    KEPT_ROLES,
+                    holds_image,
+                ));
+            }
+        }
+        let mut prompt = String::new();
+        if params.add_default_bos_token {
+            prompt.push_str(BOS);
+        }
+        let last = find_last_turn_index(&full);
+        for idx in 0..full.len() {
+            render_message(
+                &mut prompt,
+                idx,
+                &full,
+                None,
+                thinking_mode,
+                effective_drop,
+                last,
+                params.reasoning_effort,
+                params.effort_table,
+            )?;
+        }
+        Ok(prompt)
+    }
+
+    /// Over 500 generated V4.1 conversations, whenever `merge_tool_messages_would_change` returns
+    /// false the unmerged prompt equals the prompt rendered from `merge_tool_messages(..., Kept)`.
+    #[test]
+    fn merge_fast_road_matches_merged_prompt_across_generated_conversations() {
+        let mut rng = 0x5EED_D541_9988_7766u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let roles = [
+            "system",
+            "developer",
+            "user",
+            "assistant",
+            "tool",
+            "latest_reminder",
+            "direct_search_results",
+        ];
+        let mut fast_count = 0usize;
+        let mut slow_count = 0usize;
+        for case in 0..500usize {
+            let len = 1 + (next() as usize % 6);
+            let mut msgs = Vec::with_capacity(len);
+            let clean_shape = case % 2 == 0;
+            for t in 0..len {
+                let role = if clean_shape {
+                    match t {
+                        0 if case % 4 == 0 => "system",
+                        _ if t % 2 == 0 => "user",
+                        _ => "assistant",
+                    }
+                } else {
+                    roles[next() as usize % roles.len()]
+                };
+                let mut m = serde_json::Map::new();
+                m.insert("role".into(), json!(role));
+                match next() % 8 {
+                    0 => {
+                        m.insert("content".into(), json!(format!("msg-{case}-{t}")));
+                    }
+                    1 => {
+                        m.insert("content".into(), json!(""));
+                    }
+                    2 => {
+                        m.insert("content".into(), Value::Null);
+                    }
+                    3 => {
+                        m.insert("content".into(), json!(42));
+                    }
+                    4 => {} // absent content
+                    5 => {
+                        m.insert("content".into(), json!([{ "type": "text", "text": "p1" }]));
+                    }
+                    6 => {
+                        m.insert(
+                            "content".into(),
+                            json!([{ "type": "input_text", "text": "in" }]),
+                        );
+                    }
+                    _ => {
+                        m.insert(
+                            "content".into(),
+                            json!([{ "type": "text", "text": "a" }, { "type": "output_text", "text": "b" }]),
+                        );
+                    }
+                }
+                if role == "user" {
+                    match next() % 6 {
+                        0 => {
+                            m.insert("content_blocks".into(), json!([]));
+                        }
+                        1 => {
+                            m.insert(
+                                "content_blocks".into(),
+                                json!([{ "type": "text", "text": "blk" }]),
+                            );
+                        }
+                        2 => {
+                            m.insert("content_blocks".into(), json!("not-array"));
+                        }
+                        _ => {}
+                    }
+                    match next() % 5 {
+                        0 => {
+                            m.insert("task".into(), Value::Null);
+                        }
+                        1 => {
+                            m.insert("task".into(), json!("query"));
+                        }
+                        _ => {}
+                    }
+                }
+                if role == "tool" {
+                    m.insert("tool_call_id".into(), json!("c1"));
+                }
+                if role == "assistant" && next() % 3 == 0 {
+                    m.insert("reasoning_content".into(), json!("thought"));
+                }
+                msgs.push(Value::Object(m));
+            }
+            let normalized = process_image_messages(marks::into_without_marks(msgs))
+                .expect("generated shapes are valid");
+            let mode = if case % 2 == 0 {
+                ThinkingMode::Thinking
+            } else {
+                ThinkingMode::Chat
+            };
+            let p = EncodeParams {
+                add_default_bos_token: case % 3 != 0,
+                drop_thinking: case % 4 != 0,
+                ..EncodeParams::default()
+            };
+            if merge_tool_messages_would_change(&normalized, IncomingBlocks::Kept) {
+                slow_count += 1;
+                continue;
+            }
+            fast_count += 1;
+            let direct = render_after_merge(&normalized, mode, p).map_err(|e| e.to_string());
+            let merged = merge_tool_messages(normalized, IncomingBlocks::Kept);
+            let via_merge = render_after_merge(&merged, mode, p).map_err(|e| e.to_string());
+            assert_eq!(direct, via_merge, "case {case} diverged");
+        }
+        assert!(
+            fast_count >= 250,
+            "expected >= 250 fast cases, got {fast_count}"
+        );
+        assert!(
+            slow_count >= 50,
+            "expected >= 50 slow cases, got {slow_count}"
+        );
+    }
 }
