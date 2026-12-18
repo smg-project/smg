@@ -5100,16 +5100,7 @@ fn side_pass_over<'r, const HELD: bool>(
     masked: bool,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
-    let use_cursor = !HELD || AscendingMask::cheaper(places::count(cx), cx.stalled.len());
-    let mut stalled = AscendingMask::new(if use_cursor { cx.stalled } else { &[] });
-    let mut is_masked = |i: u32| {
-        masked
-            && if use_cursor {
-                stalled.contains(i)
-            } else {
-                cx.masks(i)
-            }
-    };
+    let mut stalled = AscendingMask::new(cx.stalled);
     let mut refused = 0;
     loop {
         let Some((i, c)) = rows.next() else {
@@ -5123,7 +5114,7 @@ fn side_pass_over<'r, const HELD: bool>(
             if refused == FOLD_LEAD {
                 return false;
             }
-        } else if !is_masked(i) {
+        } else if !(masked && stalled.contains(i)) {
             kept.push(i);
             break;
         }
@@ -5132,7 +5123,7 @@ fn side_pass_over<'r, const HELD: bool>(
     // would cost them more than it spares ([`ROOM_PAYS`]).
     if !HELD || places::count(cx) <= ROOM_PAYS {
         for (i, c) in rows {
-            if of_class(c) && tests.keeps(facts, c, cx) && !is_masked(i) {
+            if of_class(c) && tests.keeps(facts, c, cx) && !(masked && stalled.contains(i)) {
                 kept.push(i);
             }
         }
@@ -5152,7 +5143,7 @@ fn side_pass_over<'r, const HELD: bool>(
     );
     let mut len = 0;
     for (i, c) in rows {
-        if of_class(c) && tests.keeps(facts, c, cx) && !is_masked(i) {
+        if of_class(c) && tests.keeps(facts, c, cx) && !(masked && stalled.contains(i)) {
             let Some(slot) = room.get_mut(len) else {
                 break;
             };

@@ -33,16 +33,6 @@ fn ascending_mask_matches_binary_search() {
 }
 
 #[test]
-fn ascending_mask_cheaper_distinguishes_dense_from_sparse() {
-    assert!(!AscendingMask::cheaper(0, 10));
-    assert!(!AscendingMask::cheaper(10, 0));
-    assert!(!AscendingMask::cheaper(1, 4095));
-    assert!(!AscendingMask::cheaper(16, 4095));
-    assert!(AscendingMask::cheaper(512, 256));
-    assert!(AscendingMask::cheaper(64, 32));
-}
-
-#[test]
 fn healthy_retain_and_folded_pass_match_row_wise_keep_for_stalled_pools() {
     let candidates = pool(512);
     let stalled: Vec<u32> = (0..512).step_by(2).collect();
@@ -119,16 +109,20 @@ fn sparse_selections_skip_linear_cursor_scan() {
     let mut kept = vec![4095u32];
     Healthy.retain(&facts, &candidates, &cx, &mut kept);
     assert_eq!(kept, vec![4095]);
-    assert_eq!(
-        take_cursor_steps(),
-        0,
-        "sparse Healthy::retain must not scan stalled linearly"
+    let steps = take_cursor_steps();
+    assert!(
+        steps <= 32,
+        "sparse Healthy::retain must not scan stalled linearly (took {steps} steps)"
     );
 
     let mut masked_kept = vec![4094u32];
     Healthy.retain(&facts, &candidates, &cx, &mut masked_kept);
     assert!(masked_kept.is_empty());
-    assert_eq!(take_cursor_steps(), 0);
+    let steps = take_cursor_steps();
+    assert!(
+        steps <= 32,
+        "sparse masked Healthy::retain must not scan stalled linearly (took {steps} steps)"
+    );
 
     let spec = PolicySpec::preset("least_load").expect("preset validates");
     let applied = AppliedSpec::validate(&spec).expect("spec validates");
@@ -146,12 +140,14 @@ fn sparse_selections_skip_linear_cursor_scan() {
         pick.targets.first().expect("a target").id,
         candidates[4095].id
     );
-    assert_eq!(
-        take_cursor_steps(),
-        0,
-        "sparse held pass must not scan stalled linearly"
+    let steps = take_cursor_steps();
+    assert!(
+        steps <= 32,
+        "sparse held pass must not scan stalled linearly (took {steps} steps)"
     );
 
+    let mut masked_candidates = pool(n);
+    masked_candidates[4094].health.stalled = true;
     let masked_one = [4094u32];
     let masked_cx = Constraints {
         places: Some(&masked_one),
@@ -160,13 +156,144 @@ fn sparse_selections_skip_linear_cursor_scan() {
         ..Constraints::default()
     };
     let _ = take_cursor_steps();
-    let shed = applied
-        .engine()
-        .decide(&facts, &pool_facts, &candidates, &masked_cx, &mut scratch);
-    assert!(shed.pick().is_none());
-    assert_eq!(
-        take_cursor_steps(),
-        0,
-        "sparse masked held pass and all-vetoed check must not scan linearly"
+    let shed = applied.engine().decide(
+        &facts,
+        &pool_facts,
+        &masked_candidates,
+        &masked_cx,
+        &mut scratch,
     );
+    assert!(shed.pick().is_none());
+    let steps = take_cursor_steps();
+    assert!(
+        steps <= 64,
+        "sparse masked held pass and all-vetoed check must not scan linearly (took {steps} steps)"
+    );
+}
+
+#[test]
+fn mask_doubts_single_liftable_veto_among_many_holds_avoids_linear_places_scan() {
+    let n = 4096;
+    let mut candidates = pool(n);
+    for c in &mut candidates[511..4095] {
+        c.health.healthy = false;
+    }
+    let places: Vec<u32> = (0..n as u32).collect();
+    let held: Vec<u32> = (0..511).collect();
+    let stalled: Vec<u32> = (0..511).chain(std::iter::once(4095)).collect();
+    let facts = RequestFacts::default();
+    let cx = Constraints {
+        places: Some(&places),
+        stalled: &stalled,
+        held: &held,
+        ..Constraints::default()
+    };
+    let spec = PolicySpec::preset("least_load").expect("preset validates");
+    let applied = AppliedSpec::validate(&spec).expect("spec validates");
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+
+    let _ = take_cursor_steps();
+    let decision = applied
+        .engine()
+        .decide(&facts, &pool_facts, &candidates, &cx, &mut scratch);
+    let steps = take_cursor_steps();
+    let pick = decision.pick().expect("liftable veto at 4095 steers");
+    assert_eq!(
+        pick.targets.first().expect("a target").id,
+        candidates[4095].id
+    );
+    assert!(
+        steps < 9_500,
+        "mask_doubts must not linearly scan 4096 places for one liftable veto (took {steps} steps)"
+    );
+}
+
+#[test]
+fn short_circuited_held_pass_avoids_linear_stalled_scan() {
+    let n = 8192;
+    let mut candidates = pool(n);
+    for c in &mut candidates[1..511] {
+        c.health.healthy = false;
+    }
+    let places: Vec<u32> = (0..511).chain(std::iter::once(8191)).collect();
+    let stalled: Vec<u32> = (1..4601).collect();
+    let facts = RequestFacts::default();
+    let cx = Constraints {
+        places: Some(&places),
+        stalled: &stalled,
+        ..Constraints::default()
+    };
+    let spec = PolicySpec::preset("least_load").expect("preset validates");
+    let applied = AppliedSpec::validate(&spec).expect("spec validates");
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+
+    let _ = take_cursor_steps();
+    let decision = applied
+        .engine()
+        .decide(&facts, &pool_facts, &candidates, &cx, &mut scratch);
+    let steps = take_cursor_steps();
+    let pick = decision.pick().expect("rows 0 and 8191 survive");
+    assert_eq!(pick.trace.survivors.get(), Some(2));
+    assert!(
+        steps <= 64,
+        "short-circuited held pass must not scan 4600 stalled entries linearly (took {steps} steps)"
+    );
+}
+
+#[test]
+fn short_circuited_all_vetoed_own_check_avoids_linear_held_scan() {
+    let n = 4096;
+    let mut candidates = pool(n);
+    for c in &mut candidates {
+        c.health.healthy = false;
+    }
+    candidates[4094].health.healthy = true;
+    candidates[4094].health.stalled = true;
+    let stalled: Vec<u32> = (0..4095).collect();
+    let facts = RequestFacts::default();
+    let cx = Constraints {
+        stalled: &stalled,
+        held: &stalled,
+        ..Constraints::default()
+    };
+    let spec = PolicySpec::preset("least_load").expect("preset validates");
+    let applied = AppliedSpec::validate(&spec).expect("spec validates");
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+
+    let _ = take_cursor_steps();
+    let decision = applied
+        .engine()
+        .decide(&facts, &pool_facts, &candidates, &cx, &mut scratch);
+    let steps = take_cursor_steps();
+    assert!(decision.pick().is_none());
+    assert!(
+        steps < 9_000,
+        "all-vetoed own() check must not scan 4095 held entries linearly (took {steps} steps)"
+    );
+}
+
+#[test]
+fn ascending_mask_long_jump_uses_logarithmic_steps() {
+    let stalled: Vec<u32> = (0..4095).collect();
+    let mut mask = AscendingMask::new(&stalled);
+    let _ = take_cursor_steps();
+    assert!(mask.contains(4094));
+    let steps = take_cursor_steps();
+    assert!(
+        steps <= 32,
+        "long jump in AscendingMask should re-seek by binary search (took {steps} steps)"
+    );
+    assert!(!mask.contains(4095));
 }

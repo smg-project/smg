@@ -10,8 +10,11 @@ pub(crate) fn take_cursor_steps() -> usize {
     CURSOR_STEPS.with(|c| c.replace(0))
 }
 
+/// Additional linear probes inside [`AscendingMask::seek`] before binary search.
+const SEEK_LINEAR_LIMIT: usize = 2;
+
 /// Cursor over a sorted, ascending slice of row positions: amortized O(1) per
-/// step across a dense pass.
+/// step across a dense pass and O(log n) on a long jump.
 ///
 /// Callers must pass positions in non-decreasing order; querying a position
 /// behind an earlier one silently answers `false` in release builds and panics
@@ -32,17 +35,6 @@ impl<'a> AscendingMask<'a> {
         }
     }
 
-    /// Whether a cursor walk over `mask_len` sorted positions costs no more
-    /// comparisons than `queries` binary searches.
-    #[inline]
-    pub(crate) const fn cheaper(queries: usize, mask_len: usize) -> bool {
-        if mask_len == 0 || queries == 0 {
-            return false;
-        }
-        let steps_per_search = (mask_len.ilog2() as usize) + 1;
-        queries.saturating_mul(steps_per_search) >= mask_len
-    }
-
     #[inline]
     pub(crate) fn contains(&mut self, position: u32) -> bool {
         #[cfg(debug_assertions)]
@@ -54,7 +46,36 @@ impl<'a> AscendingMask<'a> {
             );
             self.last = position;
         }
-        while let Some((&head, tail)) = self.sorted.split_first() {
+        // A dense 0..n pass advances at most once per query; handle the 0- and
+        // 1-step cases inline without a loop counter.
+        let Some((&head, tail)) = self.sorted.split_first() else {
+            return false;
+        };
+        #[cfg(test)]
+        CURSOR_STEPS.with(|c| c.set(c.get() + 1));
+        if head >= position {
+            return head == position;
+        }
+        self.sorted = tail;
+        let Some((&head, tail)) = self.sorted.split_first() else {
+            return false;
+        };
+        #[cfg(test)]
+        CURSOR_STEPS.with(|c| c.set(c.get() + 1));
+        if head >= position {
+            return head == position;
+        }
+        self.sorted = tail;
+        self.seek(position)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn seek(&mut self, position: u32) -> bool {
+        for _ in 0..SEEK_LINEAR_LIMIT {
+            let Some((&head, tail)) = self.sorted.split_first() else {
+                return false;
+            };
             #[cfg(test)]
             CURSOR_STEPS.with(|c| c.set(c.get() + 1));
             if head < position {
@@ -63,7 +84,13 @@ impl<'a> AscendingMask<'a> {
                 return head == position;
             }
         }
-        false
+        let at = self.sorted.partition_point(|&p| {
+            #[cfg(test)]
+            CURSOR_STEPS.with(|c| c.set(c.get() + 1));
+            p < position
+        });
+        self.sorted = self.sorted.get(at..).unwrap_or_default();
+        self.sorted.first() == Some(&position)
     }
 }
 

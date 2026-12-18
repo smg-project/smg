@@ -81,12 +81,6 @@ impl Filter for OwnBits {
 /// one.
 #[inline(never)]
 fn retain_masked(candidates: &[Candidate], cx: &Constraints<'_>, kept: &mut Vec<u32>) {
-    if !AscendingMask::cheaper(kept.len(), cx.stalled.len()) {
-        kept.retain(|&i| {
-            !cx.masks(i) && candidates[i as usize].health.routable_ignoring_overload()
-        });
-        return;
-    }
     let mut mask = AscendingMask::new(cx.stalled);
     let mut prev = 0u32;
     let mut ascending = true;
