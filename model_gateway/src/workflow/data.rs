@@ -1,19 +1,12 @@
-//! Typed workflow data structures
+//! Typed workflow data structures: each workflow has its own strongly-typed data, so steps are
+//! typed to their workflow at compile time and state can persist.
 //!
-//! This module defines the typed data structures for all workflows, enabling
-//! compile-time type safety and state persistence. Each workflow has its own
-//! strongly-typed data structure, and steps are typed to their specific workflow.
-//!
-//! # Shared Step Trait
-//!
-//! For steps that are shared between local and external worker workflows,
-//! we use the `WorkerRegistrationData` trait. This trait provides a common
-//! interface for accessing worker data while maintaining full type safety.
+//! Steps shared by the local and external worker workflows read worker data through the
+//! `WorkerRegistrationData` trait.
 
 use std::{collections::HashMap, sync::Arc};
 
 use openai_protocol::worker::WorkerUpdateRequest as ProtocolWorkerUpdateRequest;
-/// Re-export the protocol types for convenience
 pub use openai_protocol::worker::{WorkerSpec, WorkerUpdateRequest as ProtocolUpdateRequest};
 use serde::{Deserialize, Serialize};
 pub use smg_worker::jobs::WorkerRegistrationMode;
@@ -37,10 +30,6 @@ pub(crate) fn require_app_context(
     app_context.ok_or_else(|| WorkflowError::ContextValueNotFound("app_context".to_string()))
 }
 
-// ============================================================================
-// Shared trait for worker registration workflows
-// ============================================================================
-
 /// Trait for workflow data that supports worker registration operations.
 ///
 /// Implemented by `WorkerWorkflowData`, allowing shared steps
@@ -61,10 +50,7 @@ pub trait WorkerRegistrationData: WorkflowData {
         None
     }
 
-    /// Select the semantics of the final registry write.
-    ///
-    /// Defaults to upsert, which is what every caller did before this method
-    /// existed.
+    /// The semantics of the final registry write; defaults to upsert.
     fn registration_mode(&self) -> WorkerRegistrationMode {
         WorkerRegistrationMode::Upsert
     }
@@ -76,17 +62,12 @@ pub trait WorkerRegistrationData: WorkflowData {
     }
 }
 
-// ============================================================================
-// Worker registration workflow data
-// ============================================================================
-
 /// What the gateway's own steps keep on a registration between them.
 #[derive(Debug, Clone, Default)]
 pub struct RegistrationNotes {
-    /// The table whose failure classes the registration step
-    /// publishes at zero once the worker is in the registry (the create step
-    /// resolves it from the model card and the names; none for an HTTP
-    /// worker whose engine formats its own responses).
+    /// The table whose failure classes the registration step publishes at zero once the worker
+    /// is in the registry; the create step resolves it from the model card and names (none for
+    /// an HTTP worker whose engine formats its own responses).
     pub symphony_table: Option<&'static str>,
 }
 
@@ -124,11 +105,6 @@ impl WorkerRegistrationData for WorkerWorkflowData {
     }
 }
 
-// ============================================================================
-// Workflow-specific data types
-// ============================================================================
-
-/// Data for tokenizer registration workflow
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenizerWorkflowData {
     pub config: TokenizerConfigRequest,
@@ -165,9 +141,8 @@ pub struct WorkerUpdateWorkflowData {
     /// Updated worker objects (transient, not serialized)
     #[serde(skip, default)]
     pub updated_workers: Option<Vec<Arc<dyn Worker>>>,
-    /// Set by a label refresh (the worker's engine came back into service or
-    /// finished loading): the labels are re-read from the engine and replace
-    /// the discovered set instead of being merged from `config`.
+    /// Set by a label refresh (the worker's engine came back into service or finished loading):
+    /// labels are re-read from the engine and replace the discovered set, not merged from `config`.
     #[serde(default)]
     pub refresh_discovered_labels: bool,
     /// The labels the engine reports now, read by the re-discovery step for
@@ -177,9 +152,9 @@ pub struct WorkerUpdateWorkflowData {
     /// The pending endpoint whose connected ranks now stand in `updated_workers`.
     #[serde(skip, default)]
     pub expanded_zmq_source: Option<Arc<dyn Worker>>,
-    /// Each worker's registry id and revision as the find step found it, in
-    /// `workers_to_update` order, captured once so the write-back targets
-    /// exactly that registration whatever happens meanwhile (transient).
+    /// Registry id and revision of each worker as the find step found it, in `workers_to_update`
+    /// order, captured once so the write-back targets that registration whatever happens
+    /// meanwhile (transient).
     #[serde(skip, default)]
     pub snapshot: Option<Vec<(WorkerId, u64)>>,
 }
@@ -190,12 +165,10 @@ impl WorkflowData for WorkerUpdateWorkflowData {
     }
 }
 
-/// Data for MCP server registration workflow
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpWorkflowData {
     pub config: McpServerConfigRequest,
     pub validated: bool,
-    /// Whether the server was successfully connected
     #[serde(default)]
     pub connected: bool,
     /// Application context (transient, must be re-initialized after deserialization)
@@ -209,7 +182,6 @@ impl WorkflowData for McpWorkflowData {
     }
 }
 
-/// Data for WASM module registration workflow
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WasmRegistrationWorkflowData {
     pub config: WasmModuleConfigRequest,
@@ -232,7 +204,6 @@ impl WorkflowData for WasmRegistrationWorkflowData {
     }
 }
 
-/// Data for WASM module removal workflow
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WasmRemovalWorkflowData {
     pub config: WasmModuleRemovalRequest,
