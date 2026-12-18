@@ -371,7 +371,7 @@ fn test_request_context_creation() {
 }
 
 #[tokio::test]
-async fn request_context_lists_dynamic_tools_and_cancels_clients_on_drop() {
+async fn request_context_lists_dynamic_tools_and_closes_clients_on_drop() {
     use rmcp::{
         model::{ServerCapabilities, ServerConfig},
         ServerHandler, ServiceExt,
@@ -423,8 +423,46 @@ async fn request_context_lists_dynamic_tools_and_cancels_clients_on_drop() {
     drop(ctx);
     timeout(Duration::from_secs(5), server.waiting())
         .await
-        .expect("dropping McpRequestContext cancels dynamic clients")
+        .expect("dropping McpRequestContext closes its dynamic client's connection")
         .unwrap();
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_registers_tools_and_client() {
+    let server = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-add-dyn",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    let config = McpServerConfig {
+        transport: McpTransport::Streamable {
+            url: server.url.clone(),
+            token: None,
+            headers: HashMap::new(),
+        },
+        ..sse_server("dyn-late", &server.url)
+    };
+    ctx.add_dynamic_server(&config)
+        .await
+        .expect("adding dynamic server succeeds");
+
+    let listed: Vec<String> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| entry.tool_name().to_string())
+        .collect();
+    assert!(listed.contains(&"base_tool".to_string()));
+    assert!(listed.contains(&"lookup".to_string()));
+    assert_eq!(ctx.dynamic_server_keys(), vec!["dyn-late".to_string()]);
 }
 
 #[test]
