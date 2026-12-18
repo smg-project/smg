@@ -794,19 +794,28 @@ impl PushedFile {
         if *self.pusher.connection_mode() != ConnectionMode::Grpc || !load.lists_every_rank() {
             return;
         }
+        let pinned = self.pusher.dp_rank().is_some();
+        let mut aligned = true;
         let mut newest = 0_i64;
         let mut incoming = 0_i64;
         let mut ceiling = Some(0_i64);
         let mut known = true;
-        for (row, sample) in load.loads.iter().zip(&self.samples) {
+        for (row, sample) in load.loads.iter_mut().zip(&self.samples) {
             let Some(limit) = sample.pushed_limit else {
-                return;
+                aligned = false;
+                continue;
             };
-            // A replay's width must not override the newest real sample.
             if row.is_placeholder || row.verdict_excluded || limit.width != width {
-                return;
+                aligned = false;
+                continue;
             }
-            if limit.newest == 0 || row.max_running_requests == 0 {
+            aligned &= pinned || sample.pushed_width == width;
+            // An older positive value cannot fill a real unknown, even
+            // when another rank prevents a whole-window comparison.
+            if limit.newest == 0 {
+                row.max_running_requests = 0;
+            }
+            if row.max_running_requests == 0 {
                 known = false;
                 continue;
             }
@@ -816,6 +825,16 @@ impl PushedFile {
                 .zip(limit.ceiling_at(width))
                 .map(|(sum, value)| sum + i64::from(value));
         }
+        // An intervening publication with incompatible widths breaks the
+        // prior distribution. Never restore just part of that ceiling.
+        if !aligned {
+            for sample in &mut self.samples {
+                if let Some(limit) = &mut sample.pushed_limit {
+                    limit.ceiling = None;
+                }
+            }
+            return;
+        }
         // Never combine a partial ceiling with replayed values. If a
         // limit is unknown, only cap the subtotal of the known peers.
         let bound = if known { ceiling } else { None };
@@ -824,9 +843,10 @@ impl PushedFile {
         for (row, sample) in load.loads.iter_mut().zip(&mut self.samples) {
             if let Some(limit) = &mut sample.pushed_limit {
                 let value = &mut row.max_running_requests;
-                if *value == 0 || limit.newest == 0 {
-                    *value = 0;
-                } else if newest <= bound.unwrap_or(incoming) {
+                if *value == 0 {
+                    continue;
+                }
+                if newest <= bound.unwrap_or(incoming) {
                     *value = limit.newest;
                 } else if bound.is_some() {
                     *value = limit.ceiling_at(width).unwrap_or(*value);
@@ -954,8 +974,6 @@ impl PushedFile {
 }
 
 /// The newest real push and its contribution to a complete running window.
-/// A poll covering the rank ends the sequence. An omitted concurrent
-/// push remains a push and supplies no new ceiling.
 #[derive(Clone, Copy)]
 struct PushedLimit {
     sampled_at: Instant,
@@ -1811,13 +1829,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
             };
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
-            // An omitted concurrent push has no competing poll sample.
-            // Never infer a ceiling from the merged report.
-            let keep = sample.keeps_rank(version, newer);
-            if !keep || slot.is_some() {
-                sample.pushed_limit = None;
-            }
-            if !keep {
+            // A poll ends the push-only sequence, regardless of which
+            // rows the existing merge keeps.
+            sample.pushed_limit = None;
+            if !sample.keeps_rank(version, newer) {
                 if let Some(i) = slot {
                     let polled_row = &load.loads[i];
                     row.clone_from(polled_row);
