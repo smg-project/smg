@@ -10,8 +10,11 @@ use std::{
 
 use async_trait::async_trait;
 use dashmap::DashSet;
-use openai_protocol::worker::{RuntimeType, WorkerSpec, WorkerType, WorkerUpdateRequest};
+use openai_protocol::worker::{
+    ProviderType, RuntimeType, WorkerSpec, WorkerType, WorkerUpdateRequest,
+};
 pub use queue::{JobOutcomeError, JobQueueConfig};
+use smg_external_router::header_utils::ApiProvider;
 use smg_mcp::McpConfig;
 use smg_worker::{
     identity::endpoint::{grpc_registration_url, Endpoint},
@@ -1190,6 +1193,13 @@ fn build_external_worker_config(
     let mut spec = WorkerSpec::new(url);
     spec.runtime_type = RuntimeType::External;
     spec.api_key = api_key;
+    if ApiProvider::from_url(url).provider_type().is_none() {
+        spec.provider = match router_config.mode {
+            RoutingMode::Anthropic { .. } => Some(ProviderType::Anthropic),
+            RoutingMode::Gemini { .. } => Some(ProviderType::Gemini),
+            _ => None,
+        };
+    }
     // Health config is resolved at worker build time from router
     // defaults + per-worker overrides (spec.health). No need to
     // set spec.health here since these workers have no overrides.
