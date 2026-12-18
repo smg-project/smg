@@ -598,6 +598,18 @@ impl Phi3VisionProcessor {
         ((h, w), self.calculate_num_tokens(h, w))
     }
 
+    /// Returns the tile table writer for `dtype`, or `None` when tiles go
+    /// through [`write_floats`] (`bfloat16`, `float32`, or `float16` with
+    /// runtime AVX2+F16C).
+    fn tile_writer_for(&self, dtype: EncoderDtype) -> Option<WireWriter> {
+        match dtype {
+            EncoderDtype::Float16 if !has_fast_f16_write_floats() => {
+                WireWriter::of_table(&self.table, dtype)
+            }
+            _ => None,
+        }
+    }
+
     /// [`VisionPreProcessor::preprocess`] written once in `dtype` through
     /// `writer`.
     fn preprocess_into_wire(
@@ -728,6 +740,24 @@ fn fill_words(dst: &mut [u8], word: [u8; 4], dtype: EncoderDtype) {
     }
 }
 
+/// Whether [`write_floats`] runs its runtime AVX2+F16C `float16` kernel here.
+fn has_fast_f16_write_floats() -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    )))]
+    {
+        false
+    }
+}
+
 /// The length of a batch buffer of `shape`'s elements, `element_size` units
 /// each: the float tensor in elements (`1`), the wire in bytes. The reserve's
 /// refusal when `usize` cannot count it: a wrapped length would reserve less
@@ -833,16 +863,10 @@ impl VisionPreProcessor for Phi3VisionProcessor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        // The tiles of a `float16` wire go from the HD image's bytes through
-        // the writer of the kept table (a byte's word costs a lookup where a
-        // float's costs a rounding of many steps); those of `bfloat16` and
-        // `float32` from the floats, through `write_floats` (a float's word
-        // costs less than a lookup there).
-        let writer = match dtype {
-            EncoderDtype::Uint8 => return None,
-            EncoderDtype::Float16 => WireWriter::of_table(&self.table, dtype),
-            EncoderDtype::BFloat16 | EncoderDtype::Float32 => None,
-        };
+        if dtype == EncoderDtype::Uint8 {
+            return None;
+        }
+        let writer = self.tile_writer_for(dtype);
         Some(self.preprocess_into_wire(images, dtype, writer.as_ref()))
     }
 
