@@ -51,7 +51,7 @@ pub use super::deepseek_v32::ThinkingMode;
 use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_keeping, has_tools,
-        merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
+        is_tool_result, merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
         render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
         task_sp_token, text, to_json, tool_schemas, tools_from_openai_format, DsmlTags,
         IncomingBlocks, Turn, KEPT_ROLES,
@@ -500,14 +500,17 @@ fn holds_tool_results_alone(message: &Value) -> bool {
 ///
 /// One stays while an assistant's tool results are still awaited
 /// (`awaited_tool_results`), and renders its empty system turn as the
-/// checkpoint's script does. DeepSeek's API refuses that shape (400, "An
-/// assistant message with 'tool_calls' must be followed by tool messages
-/// responding to each 'tool_call_id'", measured 2026-12-16 on
-/// deepseek-flash), so there is no API prompt to match. Dropped, the
+/// checkpoint's script does. There is no API prompt to match: DeepSeek's
+/// API refuses tool messages that do not follow their calls directly (400,
+/// "An assistant message with 'tool_calls' must be followed by tool
+/// messages responding to each 'tool_call_id'", measured 2026-12-16 on
+/// deepseek-flash), and it does not read content blocks. Dropped, the
 /// message would let the results on either side of it merge into one user
-/// turn, which the encoder sorts into call order. The gateway plans their
-/// images from `tool_results_in_call_order`, which ends a run of results at
-/// a system message, so an image would bind to another result.
+/// turn, which the encoder sorts into call order, and their images would
+/// not move with them: the gateway plans a tool message's images from
+/// `tool_results_in_call_order`, which ends a run of results at a system
+/// message, and the checkpoint's script lists the images of content blocks
+/// in request order. An image would bind to another result.
 fn drop_empty_system_messages(messages: &mut Vec<Value>) {
     if !messages.iter().any(is_empty_system) {
         return;
@@ -522,33 +525,40 @@ fn drop_empty_system_messages(messages: &mut Vec<Value>) {
 /// Whether each message stands where an assistant's tool results are still
 /// awaited: after an assistant message with tool calls and before the last
 /// of its results. Its results are the ones the encoder sorts by its calls
-/// (`sort_tool_results_by_call_order`): every tool message up to the next
-/// assistant message with a list of calls, whatever id it answers and
-/// whatever messages stand between. Empty when no message stands there, as
-/// in every request DeepSeek's API accepts, whose results follow their
-/// calls directly: such a request allocates nothing here.
+/// (`sort_tool_results_by_call_order`), up to the next assistant message
+/// with a list of calls, whatever id each answers and whatever messages
+/// stand between: every tool message, and every user message whose content
+/// blocks hold a tool result. Empty when nothing but results stands there:
+/// such a request allocates nothing here. Every request the gateway renders
+/// for a conversation DeepSeek's API accepts is one: the API takes tool
+/// messages only right after their calls, and the gateway sends no content
+/// blocks.
 fn awaited_tool_results(messages: &[Value]) -> Vec<bool> {
     let mut awaited = Vec::new();
     // The first place still waiting for a result: after the last assistant
     // message with tool calls, then after its latest result.
     let mut waiting_from = None;
     for (index, message) in messages.iter().enumerate() {
-        match text(message, "role") {
+        let is_result = match text(message, "role") {
             "assistant" => {
                 if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
                     waiting_from = (!calls.is_empty()).then_some(index + 1);
                 }
+                false
             }
-            "tool" => {
-                if let Some(from) = waiting_from {
-                    if from < index {
-                        awaited.resize(messages.len(), false);
-                        awaited[from..index].fill(true);
-                    }
-                    waiting_from = Some(index + 1);
-                }
+            "tool" => true,
+            "user" => message
+                .get("content_blocks")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| blocks.iter().any(is_tool_result)),
+            _ => false,
+        };
+        if let (true, Some(from)) = (is_result, waiting_from) {
+            if from < index {
+                awaited.resize(messages.len(), false);
+                awaited[from..index].fill(true);
             }
-            _ => {}
+            waiting_from = Some(index + 1);
         }
     }
     awaited
@@ -2233,6 +2243,81 @@ mod tests {
             encode_messages(&then_empty, ThinkingMode::Chat, &params(None)).unwrap(),
             encode_messages(&then_user, ThinkingMode::Chat, &params(None)).unwrap(),
             "an empty system message after the last result is dropped"
+        );
+    }
+
+    /// A user message whose content blocks hold a tool result is one of the
+    /// results the encoder sorts by their calls, as a tool message is, so
+    /// an empty system message before it stays too. `[calls a, b and c,
+    /// tool c, system "", tool b with an image, system "", user with an
+    /// image and a's result in its content blocks]` renders byte for byte as
+    /// it does with nothing dropped, its images in request order, each where
+    /// its message put it: b's inside b's result, then the user's ahead of
+    /// a's result. Dropped, the second empty message would let b's result
+    /// and the user's blocks merge into one turn, which the sort would open
+    /// with a's result and the user's image, ahead of b's.
+    #[test]
+    fn an_empty_system_message_stays_while_a_result_in_content_blocks_is_awaited() {
+        let image = |name: &str| {
+            let url = format!("https://example.com/{name}.png");
+            json!({ "type": "image_url", "image_url": { "url": url } })
+        };
+        let call = |id: &str| {
+            json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": "shot", "arguments": "{}" },
+            })
+        };
+        let messages = [
+            user("take the screenshots"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [call("a"), call("b"), call("c")],
+            }),
+            json!({ "role": "tool", "tool_call_id": "c", "content": "about-C" }),
+            system(""),
+            json!({
+                "role": "tool",
+                "tool_call_id": "b",
+                "content": [image("B"), { "type": "text", "text": "about-B" }],
+            }),
+            system(""),
+            json!({
+                "role": "user",
+                "content_blocks": [
+                    image("U"),
+                    { "type": "tool_result", "tool_use_id": "a", "content": "about-A" },
+                ],
+            }),
+        ];
+        let out = encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap();
+        assert_eq!(
+            out,
+            concat!(
+                "<｜begin▁of▁sentence｜><｜User｜>take the screenshots<｜Assistant｜></think>",
+                "\n\n<｜DSML｜ calls>\n",
+                "<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n",
+                "<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n",
+                "<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n",
+                "</｜DSML｜ calls><｜end▁of▁sentence｜>",
+                "<｜User｜><tool_result>about-C</tool_result>",
+                "<｜System｜>",
+                "<｜User｜><tool_result><｜deepseek_image｜>\n\nabout-B</tool_result>",
+                "<｜System｜>",
+                "<｜User｜><｜deepseek_image｜>\n\n<tool_result>about-A</tool_result>",
+                "<｜Assistant｜></think>",
+            )
+        );
+        let images: Vec<&str> = out.split(IMAGE_PLACEHOLDER).skip(1).collect();
+        assert!(
+            matches!(
+                images.as_slice(),
+                [of_b, of_user] if of_b.starts_with("\n\nabout-B</tool_result>")
+                    && of_user.starts_with("\n\n<tool_result>about-A</tool_result>")
+            ),
+            "{out}"
         );
     }
 
