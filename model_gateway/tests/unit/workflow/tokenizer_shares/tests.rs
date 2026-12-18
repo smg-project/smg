@@ -425,6 +425,100 @@ fn what_is_not_there_is_not_read() {
 
 #[test]
 fn testing_shortcut_names_are_not_shared() {
-    assert!(FilesRead::of("mock", None).is_none());
-    assert!(FilesRead::of("test", None).is_none());
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "SMG_TEST_SHORTCUT_SHARES_CHILD";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            for (name, expected_template) in [
+                ("mock", "real-mock-checkpoint"),
+                ("test", "real-test-checkpoint"),
+            ] {
+                assert!(
+                    Path::new(name).join("tokenizer.json").is_file(),
+                    "isolated cwd must contain real ./{name}/tokenizer.json"
+                );
+                assert!(
+                    FilesRead::of(name, None).is_none(),
+                    "FilesRead::of({name:?}) must return None even when ./{name} exists on disk"
+                );
+
+                // Hold a live explicit MockTokenizer while running an inferred checkpoint load
+                // through the same share table; it must not reuse the explicit mock.
+                let explicit = shares(None)
+                    .load(
+                        || FilesRead::of(name, None),
+                        || {
+                            llm_tokenizer::factory::create_tokenizer_async_with_chat_template(
+                                name, None,
+                            )
+                        },
+                    )
+                    .await
+                    .expect("explicit testing shortcut loads MockTokenizer");
+                assert_eq!(explicit.vocab_size(), 14);
+
+                let inferred = shares(None)
+                    .load(
+                        || FilesRead::of(name, None),
+                        || llm_tokenizer::factory::create_checkpoint_tokenizer(name, None, None),
+                    )
+                    .await
+                    .expect("inferred checkpoint load reads ./mock or ./test on disk");
+                assert!(
+                    !Arc::ptr_eq(&explicit, &inferred),
+                    "inferred load for {name:?} must not reuse live explicit MockTokenizer"
+                );
+                let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+                let rendered = inferred
+                    .apply_chat_template(&messages, Default::default())
+                    .expect("real checkpoint chat template");
+                assert_eq!(rendered, expected_template);
+            }
+        });
+        return;
+    }
+
+    let isolated = tempfile::tempdir().expect("isolated cwd");
+    let fixture = tokenizer_dir();
+    let tok_bytes = fs::read(fixture.path().join("tokenizer.json")).expect("fixture tokenizer");
+    for (name, template) in [
+        ("mock", "real-mock-checkpoint"),
+        ("test", "real-test-checkpoint"),
+    ] {
+        let dir = isolated.path().join(name);
+        fs::create_dir(&dir).expect("create checkpoint dir");
+        fs::write(dir.join("tokenizer.json"), &tok_bytes).expect("write tokenizer.json");
+        fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::json!({"chat_template": template}).to_string(),
+        )
+        .expect("write tokenizer_config.json");
+    }
+
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "workflow::tokenizer_shares::tests::testing_shortcut_names_are_not_shared",
+            "--exact",
+            "--test-threads=1",
+        ])
+        .current_dir(isolated.path())
+        .env(CHILD_ENV, "1")
+        .output()
+        .expect("spawn isolated child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "isolated shortcut cache test failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("test result: ok. 1 passed;"),
+        "isolated child test ran no test:\n{stdout}"
+    );
 }

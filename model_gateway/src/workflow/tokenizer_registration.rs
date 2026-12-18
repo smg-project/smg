@@ -328,12 +328,17 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     }
 }
 
+/// Cap the entire worker-first bundle pass for inferred model IDs so stalled workers
+/// leave room for the checkpoint fallback inside the 300s step deadline.
+const INFERRED_WORKER_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// For explicit sources, try a local path or Hugging Face first, then a gRPC worker bundle on
 /// failure (with remote code enabled, a `ChatTemplateLoadError` skips the fallback even for an
-/// untrusted registration source). For sources inferred from a worker's model ID, try the gRPC
-/// worker's `GetTokenizer` bundle first so a served name cannot pull an unrelated Hub repo or
-/// stall behind Hub before consulting the worker, then fall back to a local path or Hub
-/// checkpoint without built-in name shortcuts.
+/// untrusted registration source). For sources inferred from a worker's model ID, try a primary
+/// gRPC worker's `GetTokenizer` bundle first within [`INFERRED_WORKER_FETCH_TIMEOUT`] so healthy
+/// workers supply their own tokenizer before Hub is consulted and stalled workers cannot exhaust
+/// the step deadline, then fall back to a local path or Hub checkpoint without built-in name
+/// shortcuts (logging a warning).
 async fn load_tokenizer(
     app_context: &AppContext,
     tokenizer_id: &str,
@@ -342,6 +347,33 @@ async fn load_tokenizer(
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
     inferred_from_model_id: bool,
+) -> Result<Arc<dyn Tokenizer>, String> {
+    load_tokenizer_with_worker_fetch_timeout(
+        app_context,
+        tokenizer_id,
+        model_id,
+        source,
+        chat_template,
+        cache_cfg,
+        inferred_from_model_id,
+        INFERRED_WORKER_FETCH_TIMEOUT,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors load_tokenizer plus the inferred worker-fetch timeout for tests"
+)]
+async fn load_tokenizer_with_worker_fetch_timeout(
+    app_context: &AppContext,
+    tokenizer_id: &str,
+    model_id: &str,
+    source: &str,
+    chat_template: Option<&str>,
+    cache_cfg: Option<TokenizerCacheConfig>,
+    inferred_from_model_id: bool,
+    inferred_worker_fetch_timeout: Duration,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
@@ -353,13 +385,26 @@ async fn load_tokenizer(
             == Some(source)
     });
     let base_tokenizer = if inferred_from_model_id {
-        match fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template).await
+        let fetch = match tokio::time::timeout(
+            inferred_worker_fetch_timeout,
+            fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template, true),
+        )
+        .await
         {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "timed out after {}ms waiting for worker tokenizer bundle",
+                inferred_worker_fetch_timeout.as_millis()
+            )),
+        };
+        match fetch {
             Ok(tok) => tok,
             Err(worker_err) => {
-                debug!(
-                    "Worker tokenizer fetch failed for inferred source '{}', attempting local/Hub load. Error: {}",
-                    source, worker_err
+                warn!(
+                    model = %model_id,
+                    source = %source,
+                    error = %worker_err,
+                    "Worker tokenizer fetch failed for inferred source; falling back to local/Hub checkpoint load"
                 );
                 load_from_source(source, chat_template, trust_remote_code, false)
                     .await
@@ -382,13 +427,19 @@ async fn load_tokenizer(
                     source, local_err
                 );
 
-                fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template)
-                    .await
-                    .map_err(|worker_err| {
-                        format!(
-                            "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
-                        )
-                    })?
+                fetch_tokenizer_from_worker(
+                    app_context,
+                    tokenizer_id,
+                    model_id,
+                    chat_template,
+                    false,
+                )
+                .await
+                .map_err(|worker_err| {
+                    format!(
+                        "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
+                    )
+                })?
             }
         }
     };
@@ -563,11 +614,20 @@ fn try_load_multimodal_config(tokenizer_dir: &std::path::Path) -> Option<Multimo
 
 /// Lists the model's ready gRPC workers, then its pending ones. A newly
 /// registered worker can serve its tokenizer before health checks promote it.
-fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker>> {
+/// When `primary_model_only` is set, skips multi-model workers whose primary
+/// model differs, since `GetTokenizerRequest` carries no model selector.
+fn tokenizer_workers(
+    registry: &WorkerRegistry,
+    model_id: &str,
+    primary_model_only: bool,
+) -> Vec<Arc<dyn Worker>> {
     let mut ready = Vec::new();
     let mut pending = Vec::new();
     for worker in registry.get_by_model(model_id).iter() {
         if *worker.connection_mode() != ConnectionMode::Grpc {
+            continue;
+        }
+        if primary_model_only && worker.model_id() != model_id {
             continue;
         }
         match worker.status() {
@@ -585,8 +645,9 @@ async fn fetch_tokenizer_from_worker(
     tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
+    primary_model_only: bool,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let workers = tokenizer_workers(&app_context.worker_registry, model_id);
+    let workers = tokenizer_workers(&app_context.worker_registry, model_id, primary_model_only);
 
     if workers.is_empty() {
         return Err(format!(

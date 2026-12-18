@@ -909,4 +909,92 @@ mod registered_via_controller {
             .expect("bundle chat template rendered instead of built-in tiktoken");
         assert_eq!(rendered, "from-worker-bundle");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn imported_unreadable_card_tokenizer_path_is_preserved_over_router_flag() {
+        use std::os::unix::fs::symlink;
+
+        use openai_protocol::model_card::ModelCard;
+        use smg_worker::{
+            identity::basic::{ConnectionMode, Worker},
+            registry::{RemoteWorkerState, WorkerRegistry},
+            worker::WorkerStatus,
+        };
+
+        use crate::{
+            app_context::testing::app_context_for_tests,
+            routers::grpc::backend_client::BasicWorkerBuilder,
+        };
+
+        let loop_dir = tempfile::tempdir().expect("temp dir");
+        let loop_path = loop_dir.path().join("eloop");
+        symlink(&loop_path, &loop_path).expect("self-referencing symlink");
+        assert!(
+            tokio::fs::try_exists(&loop_path).await.is_err(),
+            "symlink loop must yield an I/O error from try_exists"
+        );
+        let unreadable = loop_path.to_str().expect("utf-8").to_owned();
+
+        let local_dir = tokenizer_dir();
+        let local_path = local_dir.path().to_str().expect("utf-8").to_owned();
+        let config = RouterConfig {
+            tokenizer_path: Some(local_path),
+            ..RouterConfig::default()
+        };
+        let app = app_context_for_tests(config, Arc::new(WorkerRegistry::new()));
+        app.worker_job_queue
+            .set(JobQueue::new(
+                JobQueueConfig::default(),
+                Arc::downgrade(&app),
+            ))
+            .ok();
+        app.workflow_engines
+            .set(WorkflowEngines::new(&app.router_config))
+            .ok();
+        spawn_worker_event_reactions(&app);
+
+        let refused = RefusedAddress::reserve();
+        let card = ModelCard::new("peer-eloop-path").with_tokenizer_path(&unreadable);
+        let worker = BasicWorkerBuilder::new(format!("grpc://{}", refused.addr()))
+            .model(card)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .build();
+        app.worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: "peer-eloop".to_string(),
+                model_id: "peer-eloop-path".to_string(),
+                url: worker.url().to_owned(),
+                health: true,
+                version: 1,
+                spec: serde_json::to_vec(&worker.metadata().spec).expect("spec"),
+            });
+
+        tokio::time::timeout(WAIT, async {
+            while !app.tokenizer_registry.contains("peer-eloop-path")
+                && app.tokenizer_load_failures.get("peer-eloop-path").is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("tokenizer job settled");
+
+        assert!(
+            app.tokenizer_registry.get_by_name("peer-eloop-path").is_none(),
+            "filesystem error on imported card path must not silently substitute local --tokenizer-path (registered: {:?})",
+            app.tokenizer_registry
+                .get_by_name("peer-eloop-path")
+                .map(|e| e.source)
+        );
+        assert!(
+            matches!(
+                app.tokenizer_load_failures.get("peer-eloop-path"),
+                Some(TokenizerLoadFailure::Failed(_))
+            ),
+            "expected Failed outcome for unreadable card path, got {:?}",
+            app.tokenizer_load_failures.get("peer-eloop-path")
+        );
+    }
 }
