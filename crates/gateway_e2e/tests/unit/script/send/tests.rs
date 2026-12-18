@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    bed::tests::{add_gateway, hanging_up, serving, with_admin},
+    bed::tests::{add_gateway, hanging_up, idle_admin, serving, with_admin},
     script::tests::bed,
 };
 
@@ -206,7 +206,7 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
     // A worker whose count stays at none, and a server that refuses every
     // request: the request reaches no worker, and the wait for the count
     // ends with the refusal, not with its time.
-    let admin = serving(|_| json!({ "workers": [{ "worker": "http:7002", "requests": 0 }] }));
+    let admin = idle_admin("http:7002", 0);
     let mut bed = bed();
     with_admin(&mut bed, "busy", &admin, "http:7002");
     let client = http::client().unwrap();
@@ -248,7 +248,7 @@ fn a_send_to_a_worker_itself_takes_the_rise_of_that_workers_count() {
 #[tokio::test]
 async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the_count() {
     // A worker that has counted the step's one request already.
-    let admin = serving(|_| json!({ "workers": [{ "worker": "http:7002", "requests": 1 }] }));
+    let admin = idle_admin("http:7002", 1);
     let mut bed = bed();
     with_admin(&mut bed, "busy", &admin, "http:7002");
     let client = http::client().unwrap();
