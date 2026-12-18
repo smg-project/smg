@@ -441,13 +441,12 @@ impl EngineConnector for HostLoadsConnector {
 }
 
 /// A gRPC worker on a host's own connection, with the host's connector as
-/// it is: the worker registers through it, is polled through the host's
-/// connection and is sent to through the gateway's client behind the
-/// gateway's front. The load port publishes the host's report, and the
-/// engine answers through the client the request path reads.
+/// it is: the worker registers through it and is sent to through the
+/// gateway's client behind the gateway's front. Its load comes from its
+/// stream: a tick does not poll the host's connection, and the load port
+/// publishes no report for it.
 #[tokio::test]
-async fn a_worker_on_a_hosts_connection_is_polled_through_it_and_sent_to_through_the_gateways_client(
-) {
+async fn a_worker_on_a_hosts_connection_is_sent_to_through_the_gateways_client_and_not_polled() {
     let (url, _) = mock_grpc_engine().await;
     let app = gateway(Extensions::new().connector(Arc::new(HostLoadsConnector))).await;
     let worker = register_grpc(&app, &url).await;
@@ -462,61 +461,21 @@ async fn a_worker_on_a_hosts_connection_is_polled_through_it_and_sent_to_through
         .unwrap());
 
     let monitor = app.worker_monitor.as_ref().unwrap();
-    let mut reader = monitor.subscribe();
-    let key = WorkerGroupKey {
-        model_id: worker.model_id().into(),
-        worker_type: *worker.worker_type(),
-        connection_mode: *worker.connection_mode(),
-    };
-    poll_group_once_for_test(monitor, &key, Duration::from_secs(11), Instant::now()).await;
-    let snapshot = reader.borrow_and_update();
-    let report = snapshot.get(worker.url()).unwrap();
-    assert_eq!(report.loads.len(), 1);
-    assert_eq!(report.loads[0].num_running_reqs, 37);
-    assert_eq!(report.loads[0].num_waiting_reqs, 29);
-}
-
-#[tokio::test]
-async fn the_load_port_publishes_the_host_connections_report() {
-    let app = gateway(Extensions::new().connector(Arc::new(HostConnector))).await;
-    let worker = register_grpc(&app, HOST_URL).await;
-    let monitor = app.worker_monitor.as_ref().unwrap();
-    let mut reader = monitor.subscribe();
-    let key = WorkerGroupKey {
-        model_id: worker.model_id().into(),
-        worker_type: *worker.worker_type(),
-        connection_mode: *worker.connection_mode(),
-    };
-
-    assert!(reader.borrow_and_update().get(worker.url()).is_none());
-    poll_group_once_for_test(monitor, &key, Duration::from_secs(11), Instant::now()).await;
-    assert!(reader.has_changed().unwrap());
-    let snapshot = reader.borrow_and_update();
-    let report = snapshot.get(worker.url()).unwrap();
-    assert_eq!(report.loads.len(), 1);
-    assert_eq!(report.loads[0].num_running_reqs, 37);
-    assert_eq!(report.loads[0].num_waiting_reqs, 29);
-}
-
-/// One poll of `worker`'s group by the gateway's load monitor, each of the
-/// group's engines through its own connection.
-async fn poll_once(app: &AppContext, worker: &dyn Worker) {
     let key = WorkerGroupKey {
         model_id: worker.model_id().into(),
         worker_type: *worker.worker_type(),
         connection_mode: *worker.connection_mode(),
     };
     assert_eq!(key.connection_mode, ConnectionMode::Grpc);
-    let monitor = app.worker_monitor.as_ref().unwrap();
     poll_group_once_for_test(monitor, &key, Duration::from_secs(11), Instant::now()).await;
+    assert!(monitor.subscribe().borrow().get(worker.url()).is_none());
 }
 
 /// On each stock gRPC wire an engine states a value by name in its answer
-/// to a load poll. The gateway's own client reads the list and the load
-/// monitor publishes it: the feed the gateway's policies read holds each
-/// engine's own value under its name.
+/// to a load read. The gateway's own client reads the list: the answer
+/// holds each engine's own value under its name.
 #[tokio::test]
-async fn the_load_feed_holds_the_value_a_stock_grpc_polls_answer_states_by_name() {
+async fn the_stock_grpc_client_reads_the_value_a_load_answer_states_by_name() {
     const NAME: &str = "free_slots";
     const UNIT: &str = "slots";
     for wire in [
@@ -531,40 +490,20 @@ async fn the_load_feed_holds_the_value_a_stock_grpc_polls_answer_states_by_name(
         let app = build_app_context(&ServerConfig::minimal(router), Extensions::new())
             .await
             .unwrap();
-        let mut engines = Vec::new();
         for free in [10.0, 40.0, 70.0] {
             let url = mock_grpc_engine_stating(wire, NAME, UNIT, free).await;
             let worker = register_grpc(&app, &url).await;
-            engines.push((worker, free));
-        }
-        let (first, _) = &engines[0];
-        let feed = app.worker_monitor.as_ref().unwrap().subscribe();
-        // A poll moves on without an engine whose answer misses the poll's
-        // deadline, as on a loaded host: the case polls until the feed
-        // holds every engine's report.
-        for _ in 0..10 {
-            poll_once(&app, first.as_ref()).await;
-            let published = feed.borrow();
-            if engines
-                .iter()
-                .all(|(worker, _)| published.get(worker.url()).is_some())
-            {
-                break;
-            }
-        }
-
-        let published = feed.borrow();
-        for (worker, free) in &engines {
-            let report = published.get(worker.url()).unwrap_or_else(|| {
-                panic!("{wire:?}: no report of {} after ten polls", worker.url())
-            });
+            let connection = worker.engine_connection().await.unwrap().unwrap();
+            let report = EngineConnection::get_loads(connection.as_ref())
+                .await
+                .unwrap_or_else(|status| panic!("{wire:?}: {} answers {status}", worker.url()));
             let stated: Vec<_> = report
                 .loads
                 .iter()
                 .flat_map(|rank| &rank.values)
                 .map(|value| (&*value.name, &*value.unit, value.value))
                 .collect();
-            assert_eq!(stated, [(NAME, UNIT, *free)], "{wire:?}");
+            assert_eq!(stated, [(NAME, UNIT, free)], "{wire:?}");
         }
     }
 }

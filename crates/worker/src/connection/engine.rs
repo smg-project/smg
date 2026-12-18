@@ -284,8 +284,8 @@ pub trait LoadSource: Send + Sync {
 /// ZMQ connect.
 ///
 /// The KV event collector subscribes through the connection's two stream
-/// calls: a connector whose connections refuse them leaves its workers
-/// without KV events, and their load polled.
+/// calls: a connector whose connections refuse them leaves its gRPC workers
+/// without KV events and without pushed load (reading idle).
 #[async_trait]
 pub trait EngineConnector: fmt::Debug + Send + Sync {
     /// Connect to the gRPC server of an engine of `runtime` at `base_url`.

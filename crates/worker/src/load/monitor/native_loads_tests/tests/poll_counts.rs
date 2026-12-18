@@ -19,12 +19,12 @@ use crate::{
 
 /// What a scripted load read does at one call: it answers a report, it
 /// refuses with a status of the engine's, or it never returns.
-type Step = Option<Result<WorkerLoadResponse, tonic::Code>>;
+pub(super) type Step = Option<Result<WorkerLoadResponse, tonic::Code>>;
 
 /// An engine on a connection whose load read follows a script, one step a
 /// call. Past the script it never returns. It answers no other call.
 #[derive(Debug)]
-struct Scripted(Mutex<VecDeque<Step>>);
+pub(super) struct Scripted(pub(super) Mutex<VecDeque<Step>>);
 
 fn unscripted<T>() -> Result<T, tonic::Status> {
     Err(tonic::Status::unimplemented(
@@ -716,14 +716,19 @@ async fn a_poll_retracts_a_quiet_ranks_receipt_only_when_it_retracts_the_row() {
     let key = WorkerGroupKey {
         model_id: "a".to_owned(),
         worker_type: WorkerType::Regular,
-        connection_mode: ConnectionMode::Grpc,
+        connection_mode: ConnectionMode::Zmq,
     };
     for (version, keep) in [((1, 2), true), ((2, 1), true), ((2, 2), false)] {
         for listed in [0, 1] {
             let (registry, monitor) = monitor_with_readers(LoadReaders::Blind);
-            let worker = connected(
-                "grpc://engine.invalid:50051",
-                scripted([Some(Ok(host_answer(2)))]),
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("tcp://engine.invalid:5555")
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Zmq)
+                    .runtime_type(RuntimeType::Vllm)
+                    .model(ModelCard::new("a"))
+                    .engine_connection(Scripted(Mutex::new([Some(Ok(host_answer(2)))].into())))
+                    .build(),
             );
             worker.set_status(WorkerStatus::Ready);
             registry.register(Arc::clone(&worker)).expect("registered");
@@ -776,10 +781,26 @@ async fn a_poll_retracts_a_quiet_ranks_receipt_only_when_it_retracts_the_row() {
 #[tokio::test]
 async fn a_tick_counts_the_decisions_of_a_group_on_a_connection_and_its_rows() {
     let (registry, monitor) = monitor_with_readers(LoadReaders::Blind);
-    let answering = || scripted([Some(Ok(host_answer(1)))]);
-    let polled = connected("grpc://engine-a.invalid:50051", answering());
-    let quiet = connected("grpc://engine-b.invalid:50051", answering());
-    let pushing = connected("grpc://engine-c.invalid:50051", scripted([]));
+    let over_zmq = |url, steps: Vec<Step>| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("a"))
+                .engine_connection(Scripted(Mutex::new(steps.into())))
+                .build(),
+        )
+    };
+    let polled = over_zmq(
+        "tcp://engine-a.invalid:5555",
+        vec![Some(Ok(host_answer(1)))],
+    );
+    let quiet = over_zmq(
+        "tcp://engine-b.invalid:5555",
+        vec![Some(Ok(host_answer(1)))],
+    );
+    let pushing = over_zmq("tcp://engine-c.invalid:5555", vec![]);
     let page = spawn_engine(StatusCode::OK, NATIVE_BODY).await;
     let over_http = gauge_worker(&page.url);
     for worker in [&polled, &quiet, &pushing, &over_http] {
@@ -801,7 +822,7 @@ async fn a_tick_counts_the_decisions_of_a_group_on_a_connection_and_its_rows() {
     monitor.apply_pushed_load(&pushing, 0, &record, tick);
     assert_eq!(monitor.poll_totals(), PollTotals::default(), "no tick yet");
 
-    poll_group_once(&monitor, &key(ConnectionMode::Grpc), interval, tick).await;
+    poll_group_once(&monitor, &key(ConnectionMode::Zmq), interval, tick).await;
     let on_connection = PollTotals {
         polls: 1,
         fallbacks: 1,

@@ -44,6 +44,10 @@ pub enum Script {
     Stream(Vec<Result<KvEventBatch, Status>>),
     /// Answers at once with a stream that yields nothing and never ends.
     Open,
+    /// Refuses an events subscription with this status and answers a
+    /// loads-only one as `Open`, as a servicer whose engine publishes no
+    /// events does.
+    RefuseEvents(Status),
 }
 
 /// An engine connection whose two pushed streams follow a [`Script`]: each
@@ -146,15 +150,16 @@ impl ServerStreamingService<SubscribeKvEventsRequest> for Answer {
     fn call(&mut self, request: Request<SubscribeKvEventsRequest>) -> Self::Future {
         let engine = Arc::clone(&self.0);
         Box::pin(async move {
-            engine
-                .calls
-                .lock()
-                .push((request.into_inner(), Instant::now()));
+            let request = request.into_inner();
+            let loads_only = request.loads_only;
+            engine.calls.lock().push((request, Instant::now()));
             let batches: Self::ResponseStream = match &engine.script {
                 Script::Hang => std::future::pending().await,
                 Script::Refuse(status) => return Err(status.clone()),
                 Script::Stream(items) => Box::pin(stream::iter(items.clone())),
                 Script::Open => Box::pin(stream::pending()),
+                Script::RefuseEvents(status) if !loads_only => return Err(status.clone()),
+                Script::RefuseEvents(_) => Box::pin(stream::pending()),
             };
             Ok(Response::new(batches))
         })

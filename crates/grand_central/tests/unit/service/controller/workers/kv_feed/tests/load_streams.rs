@@ -250,10 +250,12 @@ async fn a_standby_holds_the_load_stream_and_drops_its_records() {
     other.ended().await;
 }
 
-/// `Unimplemented` ends the stream task. The refusal alone gives the liveness sweep
-/// no reason to flag this polled worker.
+/// `Unimplemented` ends the stream task. A gRPC worker's load comes only from
+/// its stream, so no tick polls this worker: it keeps the idle record it
+/// started with, and the refusal alone gives the liveness sweep no reason to
+/// flag it.
 #[tokio::test]
-async fn a_worker_that_serves_no_load_stream_stays_polled_and_unjudged() {
+async fn a_worker_that_serves_no_load_stream_is_never_polled_and_unjudged() {
     let mut config = valid();
     config.load_poll_interval = Duration::from_secs(1);
     served(config, false, |replica| async move {
@@ -271,14 +273,17 @@ async fn a_worker_that_serves_no_load_stream_stays_polled_and_unjudged() {
         timeout(WAIT, refused)
             .await
             .expect("the stream's task ends at the worker's refusal");
-        let polled = || (replica.counts)().polls.polls >= 2;
-        replica
-            .until("the worker is polled at two ticks", polled)
-            .await;
+        // Three of the monitor's ticks.
+        sleep(Duration::from_secs(3)).await;
+        let polls = (replica.counts)().polls;
+        assert_eq!(polls, Default::default(), "a tick polled the gRPC worker");
         assert_eq!(replica.count(STREAMS, ""), 0, "a stream connected");
         let version = replica.version();
-        let polls = version.as_deref().is_some_and(|version| version != PUSHED);
-        assert!(polls, "the report of a poll, not {version:?}");
+        let idle = version.as_deref().is_none_or(str::is_empty);
+        assert!(
+            idle,
+            "a report other than the start's idle one: {version:?}"
+        );
         assert!(!replica.pushes(), "the monitor marked the worker");
         let verdict = replica.worker().stall_reason();
         assert!(verdict.is_none(), "the sweep judged the worker");

@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use smg_worker::{
     common_proto::KvEventBatch,
     connection::engine::{
-        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, LoadSource,
+        ZmqLink,
     },
     health::overload::OverloadThresholds,
     load::monitor::poll_group_once_for_test,
@@ -35,9 +36,11 @@ use crate::{
     store::{GatewayId, LeadWord, MemoryStore, Reachability, Registrant, WorkerFacts},
 };
 
-const A: &str = "grpc://a:9000";
-const B: &str = "grpc://b:9000";
-const C: &str = "grpc://c:9000";
+const A: &str = "http://a:9000";
+const B: &str = "http://b:9000";
+const C: &str = "http://c:9000";
+/// A gRPC worker: its stream pushes its load, and no tick polls it.
+const G: &str = "grpc://g:9000";
 
 /// How often the replica's monitor polls a worker.
 const EVERY: Duration = Duration::from_secs(2);
@@ -158,7 +161,16 @@ impl EngineConnection for Engine {
     }
 }
 
-/// A connector whose every gRPC connect is answered by the one engine.
+/// An HTTP worker's load source: the one engine answers its polls.
+#[async_trait]
+impl LoadSource for Engine {
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        EngineConnection::get_loads(self).await
+    }
+}
+
+/// A connector whose every gRPC connect and HTTP load source is the one
+/// engine.
 #[derive(Debug)]
 struct Dials(Arc<Engine>);
 
@@ -179,9 +191,17 @@ impl EngineConnector for Dials {
     async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
         Ok(())
     }
+
+    async fn http_load_source(
+        &self,
+        _base_url: &str,
+        _runtime: RuntimeType,
+    ) -> Option<Arc<dyn LoadSource>> {
+        Some(self.0.clone())
+    }
 }
 
-/// A row of a gRPC worker under `key`.
+/// A row of an HTTP worker under `key`: the monitor polls its load.
 fn facts(key: &str) -> WorkerFacts {
     WorkerFacts {
         key: key.to_owned(),
@@ -189,8 +209,16 @@ fn facts(key: &str) -> WorkerFacts {
         incarnation: 1,
         models: vec!["m".to_owned()],
         dp_size: 1,
-        wire_modes: WireModes::GRPC,
+        wire_modes: WireModes::HTTP,
         ..WorkerFacts::default()
+    }
+}
+
+/// A row of a gRPC worker under `key`: its stream pushes its load.
+fn pushing(key: &str) -> WorkerFacts {
+    WorkerFacts {
+        wire_modes: WireModes::GRPC,
+        ..facts(key)
     }
 }
 
@@ -712,7 +740,7 @@ fn group() -> WorkerGroupKey {
     WorkerGroupKey {
         model_id: "m".into(),
         worker_type: WorkerType::Regular,
-        connection_mode: ConnectionMode::Grpc,
+        connection_mode: ConnectionMode::Http,
     }
 }
 
@@ -753,7 +781,7 @@ async fn a_partial_poll_keeps_older_ranks_in_telemetry_only() {
         let reports = loads.loads();
         replica.engine.waiting.store(polled, SeqCst);
         poll_group_once_for_test(monitor, &group(), EVERY, now).await;
-        assert_eq!(monitor.poll_totals().fallbacks, 1);
+        assert_eq!(replica.polls(), 1, "the quiet rank's poll");
         let waiting = reports
             .borrow()
             .get(A)
@@ -772,19 +800,21 @@ async fn a_partial_poll_keeps_older_ranks_in_telemetry_only() {
     }
 }
 
+/// A gRPC worker that takes the URL of one whose stream pushed is not
+/// polled at the tick, whether the previous worker's record is fresh or
+/// quiet, and a record of the previous worker that comes behind the tick
+/// judges it on no rank.
 #[tokio::test(start_paused = true)]
-async fn a_poll_never_takes_a_push_from_the_previous_worker_at_the_same_url() {
-    let group = group();
-    for (age, rank, pushed, polled, veto) in [
-        (EVERY / 2, 0, 0, 9, true),
-        (EVERY, 0, 0, 9, true),
-        (EVERY, 1, 9, 0, false),
-    ] {
+async fn a_replacement_at_the_same_url_is_not_polled_and_takes_no_push_of_the_previous_worker() {
+    let group = WorkerGroupKey {
+        connection_mode: ConnectionMode::Grpc,
+        ..group()
+    };
+    for (age, rank) in [(EVERY / 2, 0), (EVERY, 0), (EVERY, 1)] {
         let mut replica = Replica::new();
-        replica.register(facts(A));
+        replica.register(pushing(G));
         let holder = replica.workers.holder();
-        let old = holder.registry().get_by_url(A).expect("first worker");
-        // Run one poll before the registry's replacement event evicts the old report.
+        let old = holder.registry().get_by_url(G).expect("first worker");
         let (_role, led) = watch::channel(Some(1));
         let loads = LoadMonitor::new(&replica.workers, EVERY, Arc::new(Role(led)));
         let monitor = &loads.monitor;
@@ -792,31 +822,25 @@ async fn a_poll_never_takes_a_push_from_the_previous_worker_at_the_same_url() {
         monitor.apply_pushed_load(&old, 0, &EngineLoad::default(), start);
         replica.register(WorkerFacts {
             incarnation: 2,
-            ..facts(A)
+            ..pushing(G)
         });
-        replica.engine.waiting.store(polled, SeqCst);
-        replica.engine.late.store(100, SeqCst);
         let now = start + age;
-        let poll = poll_group_once_for_test(monitor, &group, EVERY, now);
-        let late = async {
-            time::timeout(EVERY, replica.engine.asked.notified())
-                .await
-                .expect("the replacement's poll started");
-            let record = EngineLoad {
-                waiting_requests: pushed,
-                ..EngineLoad::default()
-            };
-            monitor.apply_pushed_load(&old, rank, &record, now);
+        poll_group_once_for_test(monitor, &group, EVERY, now).await;
+        // Nine wait: over the eight of the program's default.
+        let record = EngineLoad {
+            waiting_requests: 9,
+            ..EngineLoad::default()
         };
-        tokio::join!(poll, late);
+        monitor.apply_pushed_load(&old, rank, &record, now);
         let row = &holder.checkpoint(&replica.store).rows[0];
-        assert_eq!((replica.overloaded(A), row.overloaded), (veto, veto));
-        let counts = monitor.poll_totals();
+        let case = format!("old rank {rank}, age {age:?}");
         assert_eq!(
-            (counts.polls, counts.rows),
-            (1, 1),
-            "old rank {rank}, age {age:?}"
+            (replica.overloaded(G), row.overloaded),
+            (false, false),
+            "{case}"
         );
+        assert_eq!(replica.polls(), 0, "{case}");
+        assert_eq!(monitor.poll_totals().polls, 0, "{case}");
         monitor.stop().await;
         assert!(replica.stopped().await);
     }
@@ -1462,7 +1486,7 @@ async fn the_counts_read_a_leads_polls_and_each_verdict_that_changed() {
     replica.role.send_replace(Some(1));
     assert!(comes(|| replica.overloaded(A)).await);
     let led = (replica.counts)();
-    assert_eq!((led.polls.polls, led.polls.rows), (1, 1));
+    assert_eq!((led.polls.scrapes, led.polls.rows), (1, 1));
     assert_eq!(led.overload_flips, 1, "the poll's verdict");
 
     replica.role.send_replace(None);
@@ -1491,54 +1515,47 @@ async fn a_standby_polls_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_standby_drops_a_pushed_load_record() {
     let mut replica = Replica::new();
-    replica.register(facts(A));
+    replica.register(pushing(G));
 
     // Nine wait: over the eight of the program's default.
-    replica.push(A, 9);
+    replica.push(G, 9);
     time::sleep(EVERY).await;
-    assert_eq!(replica.waiting(A), None, "a standby published a report");
-    assert!(!replica.overloaded(A), "a standby wrote a verdict");
-    assert!(!replica.pushes(A), "a standby marked the worker");
+    assert_eq!(replica.waiting(G), None, "a standby published a report");
+    assert!(!replica.overloaded(G), "a standby wrote a verdict");
+    assert!(!replica.pushes(G), "a standby marked the worker");
     assert_eq!(replica.polls(), 0, "a standby polled");
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
 /// A load record that comes while the replica leads reaches the monitor
-/// as a poll does: its report is published and judged at once, and its
-/// worker, whose records are fresh, is left to its stream at the next
-/// tick.
+/// as a poll's answer does: its report is published and judged at once.
+/// Its gRPC worker is never polled, before the record or after it.
 #[tokio::test(start_paused = true)]
 async fn a_leader_takes_a_pushed_load_record_as_a_poll() {
     let mut replica = Replica::new();
-    replica.register(facts(A));
+    replica.register(pushing(G));
     replica.role.send_replace(Some(1));
-    assert!(
-        comes(|| replica.waiting(A) == Some(0)).await,
-        "the take's poll"
-    );
+    time::sleep(EVERY).await;
+    assert_eq!(replica.waiting(G), None, "no record yet");
+    assert!(!replica.overloaded(G), "no record yet");
 
-    // Nine wait: over the eight of the program's default. The engine
-    // still answers a poll with none.
-    replica.push(A, 9);
-    assert!(replica.overloaded(A), "the record is judged at once");
-    assert!(replica.pushes(A), "the monitor took the record");
+    // Nine wait: over the eight of the program's default.
+    replica.push(G, 9);
+    assert!(replica.overloaded(G), "the record is judged at once");
+    assert!(replica.pushes(G), "the monitor took the record");
     assert!(
-        comes(|| replica.waiting(A) == Some(9)).await,
+        comes(|| replica.waiting(G) == Some(9)).await,
         "the record's report is published"
     );
 
-    let (polled, left) = (replica.polls(), (replica.counts)().polls.suppressed);
-    time::sleep(EVERY).await;
-    assert!(
-        comes(|| (replica.counts)().polls.suppressed == left + 1).await,
-        "the tick left the worker to its stream"
-    );
+    time::sleep(EVERY * 3).await;
+    assert_eq!(replica.polls(), 0, "a gRPC worker was polled");
     assert_eq!(
-        replica.polls(),
-        polled,
-        "a worker of fresh records was polled"
+        (replica.counts)().polls.polls,
+        0,
+        "a gRPC worker was polled"
     );
-    assert_eq!(replica.waiting(A), Some(9), "the record's report stands");
+    assert_eq!(replica.waiting(G), Some(9), "the record's report stands");
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
@@ -1549,23 +1566,25 @@ async fn a_leader_takes_a_pushed_load_record_as_a_poll() {
 #[tokio::test(start_paused = true)]
 async fn a_pushed_load_record_lands_behind_no_stop() {
     let mut replica = Replica::new();
-    replica.register(facts(A));
+    replica.register(pushing(G));
     replica.role.send_replace(Some(1));
+    time::sleep(EVERY).await;
+    replica.push(G, 0);
     assert!(
-        comes(|| replica.waiting(A) == Some(0)).await,
-        "the take's poll"
+        comes(|| replica.waiting(G) == Some(0)).await,
+        "the lead's first record"
     );
 
     // The word turns, and a record comes at every turn the stopping
     // task yields: nine wait, over the eight of the program's default.
     replica.role.send_replace(None);
     for _ in 0..64 {
-        replica.push(A, 9);
+        replica.push(G, 9);
         tokio::task::yield_now().await;
     }
     time::sleep(EVERY).await;
-    assert_eq!(replica.waiting(A), None, "a record landed behind the stop");
-    assert!(!replica.overloaded(A), "a verdict stands behind the stop");
+    assert_eq!(replica.waiting(G), None, "a record landed behind the stop");
+    assert!(!replica.overloaded(G), "a verdict stands behind the stop");
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 

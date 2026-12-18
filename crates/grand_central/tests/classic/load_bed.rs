@@ -3,7 +3,6 @@
 //! and eviction when a worker leaves the ready set.
 
 use std::{
-    collections::HashMap,
     future::Future,
     sync::Arc,
     time::{Duration, Instant},
@@ -17,24 +16,21 @@ use smg_grand_central::{
     worker_host::{load_monitor, Members, Objects},
 };
 use smg_worker::{
-    common_proto::KvEventBatch,
-    connection::engine::{
-        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
-    },
+    connection::engine::{EngineConnection, EngineConnector, LoadSource, ZmqLink},
     health::overload::OverloadThresholds,
     identity::{basic::Worker, builder::rank_url},
     load::monitor::{poll_group_once_for_test, WorkerMonitor},
     registry::WorkerRegistry,
     worker::{
-        ConnectionMode, ProfileOptions, RuntimeType, WorkerGroupKey, WorkerLoadResponse,
+        ConnectionMode, RuntimeType, WorkerGroupKey, WorkerLoadResponse,
         WorkerStatus as ObjectStatus, WorkerType,
     },
 };
 
 const MODEL: &str = "m";
 
-/// The worker's base address, shared by all rank objects for dialing.
-pub const ENGINE: &str = "grpc://w0:9000";
+/// The worker's base address, shared by all rank objects.
+pub const ENGINE: &str = "http://w0:9000";
 
 /// The time between two steps of a row, as the recorders set it.
 pub const STEP: Duration = Duration::from_secs(1);
@@ -77,62 +73,14 @@ struct Engine {
     answer: Mutex<Option<WorkerLoadResponse>>,
 }
 
-fn not_scripted<T>() -> Result<T, tonic::Status> {
-    Err(tonic::Status::unimplemented(
-        "the replay scripts no such call",
-    ))
-}
-
+/// An HTTP worker's load source: the monitor polls the worker through it.
 #[async_trait]
-impl EngineConnection for Engine {
-    fn carries_admin_calls(&self) -> bool {
-        false
-    }
-
-    fn is_alive(&self) -> bool {
-        true
-    }
-
-    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
-        not_scripted()
-    }
-
+impl LoadSource for Engine {
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
         match self.answer.lock().clone() {
             Some(answer) => Ok(answer),
             None => Err(tonic::Status::unavailable("the step scripts no report")),
         }
-    }
-
-    async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
-        not_scripted()
-    }
-
-    async fn start_profile(&self, _options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
-        not_scripted()
-    }
-
-    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
-        not_scripted()
-    }
-
-    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
-        not_scripted()
-    }
-
-    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
-        not_scripted()
-    }
-
-    async fn subscribe_kv_events(
-        &self,
-        _start_seq: u64,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
-        not_scripted()
-    }
-
-    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
-        not_scripted()
     }
 }
 
@@ -146,7 +94,7 @@ impl EngineConnector for Dials {
         _base_url: &str,
         _runtime: RuntimeType,
     ) -> Result<Arc<dyn EngineConnection>, String> {
-        Ok(self.0.clone())
+        Err("the replay scripts no such connect".to_owned())
     }
 
     async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -155,6 +103,14 @@ impl EngineConnector for Dials {
 
     async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
         Ok(())
+    }
+
+    async fn http_load_source(
+        &self,
+        _base_url: &str,
+        _runtime: RuntimeType,
+    ) -> Option<Arc<dyn LoadSource>> {
+        Some(self.0.clone())
     }
 }
 
@@ -199,7 +155,7 @@ impl Bed {
                 models: vec![MODEL.to_string()],
                 dp_rank: *rank,
                 dp_size: ranks,
-                wire_modes: WireModes::GRPC,
+                wire_modes: WireModes::HTTP,
                 overload: own,
                 ..WorkerFacts::default()
             };
@@ -245,7 +201,7 @@ impl Bed {
         let group = WorkerGroupKey {
             model_id: MODEL.to_string(),
             worker_type: WorkerType::Regular,
-            connection_mode: ConnectionMode::Grpc,
+            connection_mode: ConnectionMode::Http,
         };
         poll_group_once_for_test(&self.monitor, &group, INTERVAL, now).await;
     }

@@ -174,14 +174,28 @@ impl Replica {
     }
 }
 
-async fn polls(admin: SocketAddr) -> u64 {
+fn sum_series(page: &str, prefix: &str) -> u64 {
+    let mut found = false;
+    let total = page
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix(prefix)?;
+            let value = rest.rsplit_once(' ').map_or(rest, |(_, value)| value);
+            found = true;
+            Some(value.trim().parse::<u64>().expect("a numeric counter"))
+        })
+        .sum();
+    assert!(found, "missing series {prefix}");
+    total
+}
+
+async fn load_counts(admin: SocketAddr) -> (u64, u64) {
     let (status, page) = http_get(admin, "/metrics").await.expect("the metrics page");
     assert_eq!(status, 200);
-    let counter = "smg_grand_central_load_polls_total{mode=\"poll\"} ";
-    let count = page.lines().find_map(|line| line.strip_prefix(counter));
-    count
-        .and_then(|count| count.trim().parse().ok())
-        .expect("the polls' counter")
+    let polls = sum_series(&page, "smg_grand_central_load_polls_total{");
+    let http = sum_series(&page, "smg_grand_central_load_scrapes_total ")
+        + sum_series(&page, "smg_grand_central_load_scrape_failures_total{");
+    (polls, http)
 }
 
 async fn leader_info(addr: SocketAddr) -> proto::LeaderInfo {
@@ -223,7 +237,7 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
     let port = leader.replication.port();
     let mut standby = Replica::serve("replication-1", FOLLOWER, port, shared(&dir)).await;
     // The standby must preserve the worker facts, including arbitrary connector text
-    // such as a name with a space. The ready worker's address has no responder.
+    // such as a name with a space. The ready workers' addresses have no responder.
     let mut stated = DemandFacts::default();
     stated.runtime = 7;
     stated.references = true;
@@ -234,7 +248,7 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
     offered.handoff = EncodeHandoff::Push;
     offered.producer = true;
     offered.connector = Some("a b".to_owned());
-    let polled = WorkerFacts {
+    let grpc = WorkerFacts {
         wire_modes: WireModes::GRPC,
         demand_facts: stated,
         vision: true,
@@ -242,6 +256,16 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
         priority: -5,
         drain_settle_secs: Some(45),
         ..facts("grpc://127.0.0.1:1", 1, 0)
+    };
+    let written = leader
+        .workers
+        .upsert(&leader.store, grpc, Registrant::Control);
+    let grpc = written.expect("the store took the registration").id();
+    let revision = leader.workers.read_row(grpc).expect("the row").revision;
+    leader.workers.connect_row(&leader.store, grpc, revision);
+    let polled = WorkerFacts {
+        wire_modes: WireModes::HTTP,
+        ..facts("http://127.0.0.1:1", 1, 0)
     };
     let written = leader
         .workers
@@ -274,14 +298,26 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
     assert!(events > 100, "{rounds} rounds wrote {events} events");
     standby.stands_at(head).await;
     assert_eq!(standby.held().1, wrote, "{rounds} rounds");
-    // Only the leader should record load polls here, even though both hold the ready row.
+    // Only the leader polls the HTTP worker; neither replica polls the gRPC worker.
     let deadline = Instant::now() + Duration::from_secs(20);
-    while polls(leader.admin).await == 0 {
-        assert!(Instant::now() < deadline, "the leader polls its worker");
+    while load_counts(leader.admin).await.1 == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the leader polls its HTTP worker"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     tokio::time::sleep(Duration::from_millis(1_200)).await;
-    assert_eq!(polls(standby.admin).await, 0, "a follower polls nobody");
+    assert_eq!(
+        load_counts(leader.admin).await.0,
+        0,
+        "no gRPC worker polled"
+    );
+    assert_eq!(
+        load_counts(standby.admin).await,
+        (0, 0),
+        "a follower polls nobody"
+    );
     let info = leader_info(standby.replication).await;
     assert!(!info.is_leader && info.synced, "{info:?}");
     let lag = info.sync.map(|sync| sync.replication_lag_ms);
@@ -305,13 +341,18 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
     assert_eq!(place, (served.replication_seq, served.replication_term));
     assert_eq!(holds, wrote);
     let deadline = Instant::now() + Duration::from_secs(20);
-    while polls(standby.admin).await == 0 {
+    while load_counts(standby.admin).await.1 == 0 {
         assert!(
             Instant::now() < deadline,
-            "the promoted standby polls its worker"
+            "the promoted standby polls its HTTP worker"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(
+        load_counts(standby.admin).await.0,
+        0,
+        "promoted standby polls no gRPC worker"
+    );
     let promoted = leader_info(standby.replication).await;
     assert!(
         promoted.is_leader && !promoted.synced && promoted.sync.is_none(),
