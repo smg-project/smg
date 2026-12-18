@@ -34,7 +34,9 @@ use crate::{
             call::{Call, ASKED_AGAIN},
             lists::LentList,
             made::{ready, Made},
-            request::{matched_of, plain_of, plain_single, ByKeptName, PlaceRequest},
+            request::{
+                matched_of, plain_of, plain_single, shown, ByKeptName, PlaceRequest, ShownHeaders,
+            },
             single::Ahead,
             unplaced::Unplaced,
             Loaded, RuledBehind,
@@ -172,7 +174,7 @@ pub(super) fn place_ahead<'a>(
             return if engine.document.first_ask.picked_by_request {
                 picked_by_request(engine, request, list, began)
             } else {
-                behind_pick(engine, request, list, began, None)
+                behind_pick(engine, request, list, began, None, None)
             };
         }
     };
@@ -293,7 +295,7 @@ fn owing_pick<'a>(
     };
     let Some((pick, members)) = pick.map_err(Unplaced::Refused)? else {
         // No binding was looked up ahead: the decision finds its own.
-        return behind_pick(engine, request, list, began, None);
+        return behind_pick(engine, request, list, began, None, None);
     };
     // Where the counts of sends serve load limits alone, a list that shares no worker with a load
     // limit's pool owes no send, and is answered as under no admission. `placed_owing` does not ask
@@ -309,9 +311,11 @@ fn owing_pick<'a>(
 
 /// The pick of a plain request whose list's word named none ([`place_ahead`]), under
 /// [`FirstAsk::picked_by_request`](super::super::first_ask::FirstAsk::picked_by_request): its own
-/// facts find its binding with no request made ([`matched_of`]), and one pick of that profile,
-/// under the engine's catch, is its whole answer. Else (a word that stands, no binding, a pick
-/// that keeps nobody) [`behind_pick`] decides from `began`, lent what a lookup answered.
+/// facts find its binding with no request made ([`matched_of`]), and one pick of that profile
+/// ([`Loaded::pick_ahead_bounded`]), under the engine's catch, is its whole answer. Else (a word
+/// that stands, no binding, a pick that keeps nobody — including an in-order picker whose first
+/// [`DRAW_BOUND`](crate::engine::framework::DRAW_BOUND) workers are ineligible) [`behind_pick`]
+/// decides from `began`, lent what a lookup answered and any view headers read to find it.
 #[inline(never)]
 fn picked_by_request<'a>(
     engine: Loaded<'static, '_>,
@@ -319,6 +323,7 @@ fn picked_by_request<'a>(
     list: LentList<'_>,
     began: Option<Instant>,
 ) -> Result<Placement<'a>, Unplaced> {
+    let mut kept_headers = None;
     let found = engine.caught(|| {
         let members = engine.members_of(list);
         let spec = &engine.document.spec;
@@ -327,12 +332,12 @@ fn picked_by_request<'a>(
             return Ok(ByRequest::Fell(None));
         }
         let facts = matched_of(request);
-        let (profile, lent) = found_by_request(spec.engine(), kept, &facts);
+        let (profile, lent) = found_by_request(spec, kept, request, &facts, &mut kept_headers);
         let Some(profile) = profile else {
             return Ok(ByRequest::Fell(lent));
         };
         let eligible = |state: RoutingState| state.eligible();
-        let position = engine.pick_ahead(profile, members, eligible);
+        let position = engine.pick_ahead_bounded(profile, members, eligible);
         let place = position.and_then(|position| u32::try_from(position).ok());
         Ok(place.map_or(ByRequest::Fell(lent), |place| {
             ByRequest::Picked(AlonePick {
@@ -348,7 +353,7 @@ fn picked_by_request<'a>(
             let label = engine.label_at(pick.profile);
             Ok(Placement::alone(Arc::clone(worker), label))
         }
-        ByRequest::Fell(lent) => behind_pick(engine, request, list, began, lent),
+        ByRequest::Fell(lent) => behind_pick(engine, request, list, began, lent, kept_headers),
     }
 }
 
@@ -356,37 +361,63 @@ fn picked_by_request<'a>(
 /// behind ([`picked_by_request`]). A request of the list's model (`kept`) is found among the
 /// bindings the list keeps ([`ModelTakers::found`](crate::engine::framework::ModelTakers::found))
 /// in this frame, with no call; any other, or one whose model has a binding that asks more than a
-/// size and a band, by [`Engine::drawn_profile_of`](crate::engine::framework::Engine::drawn_profile_of).
+/// size and a band, by [`drawn_profile_with_headers`].
 #[inline(always)]
-fn found_by_request(
-    framework: &super::super::Engine,
+fn found_by_request<'a>(
+    spec: &AppliedSpec,
     kept: Option<&super::super::AloneKept>,
+    request: &PlaceRequest<'a>,
     facts: &RequestFacts<'_>,
+    kept_headers: &mut Option<ShownHeaders<'a>>,
 ) -> (Option<super::super::AloneProfile>, Option<usize>) {
     debug_assert_eq!(facts.phase, Phase::Single, "a list keeps its singles' own");
     let Some(takers) = kept.and_then(|kept| kept.4.as_ref()) else {
-        return framework.drawn_profile_of(facts);
+        return drawn_profile_with_headers(spec, request, facts, kept_headers);
     };
     let found = takers.found(facts);
     debug_assert_eq!(
         found,
-        framework.drawn_profile_of(facts),
+        spec.engine().drawn_profile_of(facts),
         "a list's bindings answer as the lookup of every binding does"
     );
     found
 }
 
-/// The profile [`found_by_request`] names, for the draw ahead of a making ([`drawn_ahead`]), by
-/// the same two roads, each one call: a request of its list's model among the bindings the list
-/// keeps ([`profile_among`]), any other by the engine's lookup. A debug build holds the first road
-/// to the second's answer.
+/// [`Engine::drawn_profile_of`](crate::engine::framework::Engine::drawn_profile_of) over `facts`
+/// plus the view's headers read off `request` ([`shown`]), storing the snapshot in `kept_headers`
+/// so [`behind_pick`] seeds [`Made::headers`] with the same headers that lent the place. A view
+/// with no headers reads none. Out of line: a model whose bindings are kept in
+/// [`ModelTakers`](crate::engine::framework::ModelTakers) never calls here.
+#[inline(never)]
+fn drawn_profile_with_headers<'a>(
+    spec: &AppliedSpec,
+    request: &PlaceRequest<'a>,
+    facts: &RequestFacts<'_>,
+    kept_headers: &mut Option<ShownHeaders<'a>>,
+) -> (Option<super::super::AloneProfile>, Option<usize>) {
+    let framework = spec.engine();
+    if spec.view_headers().next().is_none() {
+        return framework.drawn_profile_of(facts);
+    }
+    let headers = kept_headers.insert(shown(spec, request.headers, |_| None));
+    let with_headers = RequestFacts {
+        headers: headers.as_slice(),
+        ..*facts
+    };
+    framework.drawn_profile_of(&with_headers)
+}
+
+/// The profile [`found_by_request`] names, for a headerless draw ahead of a making
+/// ([`drawn_ahead`]), by the same two roads, each one call: a request of its list's model among
+/// the bindings the list keeps ([`profile_among`]), any other by the engine's lookup. A debug
+/// build holds the first road to the second's answer.
 #[inline(always)]
 fn profile_ahead_of_draw(
     framework: &super::super::Engine,
-    kept: Option<&super::super::AloneKept>,
+    takers: Option<&super::super::ModelTakers>,
     facts: &RequestFacts<'_>,
 ) -> Option<super::super::AloneProfile> {
-    let Some(takers) = kept.and_then(|kept| kept.4.as_ref()) else {
+    let Some(takers) = takers else {
         return framework.drawn_profile_of(facts).0;
     };
     let profile = profile_among(takers, facts);
@@ -396,6 +427,26 @@ fn profile_ahead_of_draw(
         "a list's bindings answer as the lookup of every binding does"
     );
     profile
+}
+
+/// Populate `kept_headers` once with the view headers from `request`, attach them to `facts`,
+/// and return the matching binding's draw profile
+/// ([`Engine::drawn_profile_of`](crate::engine::framework::Engine::drawn_profile_of)). Keeping the
+/// single snapshot on `facts` ensures [`Loaded::place_drawn`] fallback sees the same headers.
+/// Out of line: models without header-matched bindings never call here.
+#[inline(never)]
+fn profile_with_headers<'r, 'a>(
+    spec: &AppliedSpec,
+    request: &PlaceRequest<'a>,
+    kept_headers: &'r mut Option<ShownHeaders<'a>>,
+    facts: &mut RequestFacts<'r>,
+) -> Option<super::super::AloneProfile>
+where
+    'a: 'r,
+{
+    let shown_headers = kept_headers.insert(shown(spec, request.headers, |_| None));
+    facts.headers = shown_headers.as_slice();
+    spec.engine().drawn_profile_of(facts).0
 }
 
 /// The profile the bindings a list keeps of its model find for `facts`
@@ -425,7 +476,8 @@ enum ByRequest {
 /// given the whole budget, counted from `began`, and asking no pick again ([`ask`]). Under
 /// [`FirstAsk::picks_charged`](super::super::first_ask::FirstAsk::picks_charged) a charged place is
 /// charged and picked here first ([`charged_ahead`]); a request charged there whose pick kept nobody
-/// is asked as no first ask, so it is charged once. `lent` goes to the making ([`Made::lent`]).
+/// is asked as no first ask, so it is charged once. `lent` and any `headers` read for that lookup
+/// go to the making ([`Made::lent`], [`Made::headers`]).
 #[cold]
 #[inline(never)]
 fn behind_pick<'a>(
@@ -434,6 +486,7 @@ fn behind_pick<'a>(
     list: LentList<'_>,
     began: Option<Instant>,
     lent: Option<usize>,
+    headers: Option<ShownHeaders<'a>>,
 ) -> Result<Placement<'a>, Unplaced> {
     let mut call = Call {
         began,
@@ -450,7 +503,12 @@ fn behind_pick<'a>(
             Charged::No => {}
         }
     }
-    let seed = |made: &Made<'_, 'a>| made.lent.set(lent);
+    let seed = |made: &Made<'_, 'a>| {
+        made.lent.set(lent);
+        if let Some(headers) = headers {
+            let _ = made.headers.set(headers);
+        }
+    };
     ask_seeded::<false, true, _>(engine, request, Some(list), &mut call, seed)
 }
 
@@ -646,6 +704,7 @@ fn drawn_unruled<'a>(
         let spec = &engine.document.spec;
         let (word, kept) = members.alone_and_kept(spec, request.model);
         let now;
+        let mut kept_headers = None;
         let mut facts;
         let profile = if let Some((profile, _)) = word {
             now = Instant::now();
@@ -663,7 +722,13 @@ fn drawn_unruled<'a>(
             // the request's own facts find names the profile. A request
             // no binding takes draws no seed and reads no clock here.
             facts = matched_of(request);
-            let Some(profile) = profile_ahead_of_draw(spec.engine(), kept, &facts) else {
+            let takers = kept.and_then(|kept| kept.4.as_ref());
+            let profile = if takers.is_none() && spec.view_headers().next().is_some() {
+                profile_with_headers(spec, request, &mut kept_headers, &mut facts)
+            } else {
+                profile_ahead_of_draw(spec.engine(), takers, &facts)
+            };
+            let Some(profile) = profile else {
                 return Ok(None);
             };
             facts.budget_micros = super::super::budget::shown(request.budget_micros);
