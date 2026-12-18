@@ -2636,19 +2636,29 @@ mod tests {
         assert_eq!(scan_tail, map_tail);
     }
 
-    /// Small turns with non-borrowed call ids (number, array, object) take the map
-    /// road so each id converts once while matching serialized string result ids.
+    /// Each non-borrowed call id kind (number, array, object) alone routes a small
+    /// turn to the map arm; string, bool, null, and missing ids stay on the scan arm.
     #[test]
     fn non_string_call_ids_take_map_and_match_main_parity() {
-        let bool_calls = vec![
-            json!({"id": true, "function": {"name": "fb", "arguments": {}}}),
-            json!({"id": null, "function": {"name": "fn", "arguments": {}}}),
-            json!({"function": {"name": "fm", "arguments": {}}}),
-        ];
+        for borrowed in [json!("s"), json!(true), json!(false), json!(null)] {
+            let one = vec![json!({"id": borrowed, "function": {"name": "f", "arguments": {}}})];
+            assert!(
+                matches!(ToolCallIndex::from_slice(&one), ToolCallIndex::Scan(_)),
+                "expected Scan for id={borrowed}"
+            );
+        }
+        let missing = vec![json!({"function": {"name": "fm", "arguments": {}}})];
         assert!(matches!(
-            ToolCallIndex::from_slice(&bool_calls),
+            ToolCallIndex::from_slice(&missing),
             ToolCallIndex::Scan(_)
         ));
+        for alloc_id in [json!(42), json!(1.5), json!([1, 2]), json!({"k": 1})] {
+            let one = vec![json!({"id": alloc_id, "function": {"name": "f", "arguments": {}}})];
+            assert!(
+                matches!(ToolCallIndex::from_slice(&one), ToolCallIndex::Map(_)),
+                "expected Map for id={alloc_id}"
+            );
+        }
         let non_str_calls = vec![
             json!({"id": 42, "function": {"name": "fnum1", "arguments": {}}}),
             json!({"id": 42, "function": {"name": "fnum2", "arguments": {}}}),
