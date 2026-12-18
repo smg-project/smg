@@ -1958,4 +1958,46 @@ mod tests {
             );
         }
     }
+
+    /// `assert_strand_bounds` returns `max_shift` when all conditions hold at tight equality.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn assert_strand_bounds_returns_max_shift_at_tight_boundary() {
+        let strands = [0.0_f32; 24];
+        // orig_freq=3, strand=2 (= orig_freq-1), shift=1, taps_len=10 -> max_shift=4, 4+4 == 8.
+        assert_eq!(
+            super::assert_strand_bounds((&strands, 8, 3), 10, (2, 1), 4),
+            4
+        );
+    }
+
+    /// Violating `strand < orig_freq` alone trips `assert_strand_bounds`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "convolve strand bounds")]
+    fn assert_strand_bounds_rejects_strand_at_orig_freq() {
+        let strands = [0.0_f32; 24];
+        // orig_freq=3, max_shift=1 (1+4 <= 8), len=24; only strand (3 < 3) fails.
+        let _ = super::assert_strand_bounds((&strands, 8, 3), 1, (3, 0), 4);
+    }
+
+    /// Violating `max_shift + width <= strand_len` alone trips `assert_strand_bounds`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "convolve strand bounds")]
+    fn assert_strand_bounds_rejects_shift_plus_width_past_strand_len() {
+        let strands = [0.0_f32; 24];
+        // orig_freq=3, strand=2 < 3, len=24; only max_shift+width (5+4 <= 8) fails.
+        let _ = super::assert_strand_bounds((&strands, 8, 3), 10, (2, 2), 4);
+    }
+
+    /// Violating `strands.len() == orig_freq * strand_len` alone trips `assert_strand_bounds`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "convolve strand bounds")]
+    fn assert_strand_bounds_rejects_strands_len_mismatch() {
+        let strands = [0.0_f32; 23];
+        // orig_freq=3, strand=2 < 3, max_shift+width=8 <= 8; only len (23 == 24) fails.
+        let _ = super::assert_strand_bounds((&strands, 8, 3), 10, (2, 1), 4);
+    }
 }
