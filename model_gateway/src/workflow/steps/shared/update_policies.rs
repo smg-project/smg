@@ -1,6 +1,6 @@
 //! Unified policy update step.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use smg_worker::{
@@ -14,8 +14,27 @@ use wfaas::{
 
 use crate::{
     app_context::AppContext,
+    policies::{kv_index::event_monitor::KvEventMonitor, PolicyRegistry},
+    routers::common::snapshot::{WorkerMonitor, WorkerRegistry},
     workflow::data::{require_app_context, WorkerRegistrationData},
 };
+
+pub(crate) fn desired_kv_stream_kind(
+    worker: &Arc<dyn Worker>,
+    worker_monitor: Option<&WorkerMonitor>,
+    needs_kv_events: bool,
+) -> Option<SubscriptionKind> {
+    if *worker.connection_mode() == ConnectionMode::Http {
+        return None;
+    }
+    if needs_kv_events && *worker.connection_mode() == ConnectionMode::Grpc {
+        Some(SubscriptionKind::Events)
+    } else {
+        worker_monitor
+            .is_some_and(|loads| loads.loads_wanted(std::slice::from_ref(worker)))
+            .then_some(SubscriptionKind::Loads)
+    }
+}
 
 /// Start the worker's stream on the KV event monitor, or restart it for the object given
 /// when the registry replaced the worker in place.
@@ -35,25 +54,89 @@ pub(crate) async fn start_kv_stream(
     worker: &Arc<dyn Worker>,
     needs_kv_events: bool,
 ) {
-    if *worker.connection_mode() == ConnectionMode::Http {
-        return;
-    }
     let Some(monitor) = app_context.kv_event_monitor.as_ref() else {
         return;
     };
-    let kind = if needs_kv_events && *worker.connection_mode() == ConnectionMode::Grpc {
-        Some(SubscriptionKind::Events)
-    } else {
-        app_context
-            .worker_monitor
-            .as_ref()
-            .is_some_and(|loads| loads.loads_wanted(std::slice::from_ref(worker)))
-            .then_some(SubscriptionKind::Loads)
-    };
+    let mut generation = app_context.policy_registry.spec_generation();
+    let kind = desired_kv_stream_kind(
+        worker,
+        app_context.worker_monitor.as_deref(),
+        needs_kv_events,
+    );
     match kind {
         Some(kind) => monitor.on_worker_added(worker, kind).await,
         None => monitor.on_worker_added_without_stream(worker).await,
     }
+    // Reconcile if a concurrent spec hot-reload landed before or during this call.
+    if app_context.policy_registry.spec_generation() != generation
+        || app_context
+            .policy_registry
+            .worker_needs_kv_events(worker.as_ref())
+            != needs_kv_events
+    {
+        loop {
+            generation = app_context.policy_registry.spec_generation();
+            reconcile_kv_stream(
+                &app_context.policy_registry,
+                monitor,
+                app_context.worker_monitor.as_deref(),
+                worker,
+            )
+            .await;
+            if app_context.policy_registry.spec_generation() == generation {
+                break;
+            }
+        }
+    }
+}
+
+/// Reconcile `worker`'s KV/load stream with the policy currently in force.
+pub(crate) async fn reconcile_kv_stream(
+    policies: &PolicyRegistry,
+    monitor: &KvEventMonitor,
+    worker_monitor: Option<&WorkerMonitor>,
+    worker: &Arc<dyn Worker>,
+) {
+    let needs_kv_events = policies.worker_needs_kv_events(worker.as_ref());
+    let kind = desired_kv_stream_kind(worker, worker_monitor, needs_kv_events);
+    monitor.reconcile_worker(worker, kind).await;
+}
+
+/// Spawns one task per policy registry that reconciles existing workers' KV/load
+/// streams whenever `PolicyRegistry::put_pushed` applies a new spec on a
+/// standalone gateway. Exits automatically when the registry drops.
+pub(crate) fn spawn_spec_stream_reconciler(
+    policies: &Arc<PolicyRegistry>,
+    workers: &Arc<WorkerRegistry>,
+    monitor: &Arc<KvEventMonitor>,
+    worker_monitor: Option<&Arc<WorkerMonitor>>,
+) {
+    if !policies.claim_spec_reconciler() {
+        return;
+    }
+    let mut changes = policies.subscribe_spec_changes();
+    let policies = Arc::downgrade(policies);
+    let workers = Arc::downgrade(workers);
+    let monitor = Arc::downgrade(monitor);
+    let worker_monitor = worker_monitor.map(Arc::downgrade);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ends when PolicyRegistry drops its watch sender; no shutdown join required"
+    )]
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            let _ = changes.borrow_and_update();
+            let (Some(policies), Some(workers), Some(monitor)) =
+                (policies.upgrade(), workers.upgrade(), monitor.upgrade())
+            else {
+                break;
+            };
+            let worker_monitor = worker_monitor.as_ref().and_then(Weak::upgrade);
+            for worker in workers.get_all() {
+                reconcile_kv_stream(&policies, &monitor, worker_monitor.as_deref(), &worker).await;
+            }
+        }
+    });
 }
 
 /// Updates the policy registry for registered workers: local workers (same model, possibly

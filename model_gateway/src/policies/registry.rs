@@ -25,7 +25,7 @@ use smg_worker::{
     },
     load::{monitor::LoadConsumer, state::LoadReceiver},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::{debug, info, warn};
 
 /// Policy Registry for managing model-to-policy mappings
@@ -438,6 +438,10 @@ pub struct PolicyRegistry {
     /// nothing bounds them here: with that bound off, and with no
     /// controller, where the spec's own check holds its caps under it.
     hold_room: Option<Arc<Semaphore>>,
+    /// Bumped when `put_pushed` applies a new spec on a standalone gateway so
+    /// existing workers' KV/load streams reconcile.
+    spec_changes: Arc<watch::Sender<u64>>,
+    spec_reconciler_started: Arc<AtomicBool>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -646,6 +650,8 @@ impl PolicyRegistry {
             labels: Arc::default(),
             callers: Arc::default(),
             hold_room: None,
+            spec_changes: Arc::new(watch::channel(0).0),
+            spec_reconciler_started: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1183,7 +1189,22 @@ impl PolicyRegistry {
         if let Some(owner) = trees.get() {
             owner.retire();
         }
+        if !self.under_controller {
+            self.spec_changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
         Ok(())
+    }
+
+    pub(crate) fn spec_generation(&self) -> u64 {
+        self.engine().map_or(0, |engine| engine.spec().generation())
+    }
+
+    pub(crate) fn subscribe_spec_changes(&self) -> watch::Receiver<u64> {
+        self.spec_changes.subscribe()
+    }
+
+    pub(crate) fn claim_spec_reconciler(&self) -> bool {
+        !self.spec_reconciler_started.swap(true, Ordering::AcqRel)
     }
 
     /// Hands the registry the maker of every later spec of this process,

@@ -264,6 +264,31 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// collector without a registry holds every object. A stopped
     /// collector starts nothing: the add reads that on the same turns.
     pub async fn on_worker_added(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
+        self.ensure_stream(worker, kind, false).await;
+    }
+
+    /// Reconcile a worker's stream with the desired kind: starts one if missing,
+    /// restarts it when the worker object or subscription kind changed, stops it
+    /// when `kind` is `None`, and is a no-op when the same worker already streams
+    /// the same kind.
+    pub async fn reconcile_worker(&self, worker: &Arc<dyn Worker>, kind: Option<SubscriptionKind>) {
+        let supported = match kind {
+            Some(SubscriptionKind::Events) => *worker.connection_mode() == ConnectionMode::Grpc,
+            Some(SubscriptionKind::Loads) => *worker.connection_mode() != ConnectionMode::Http,
+            None => false,
+        };
+        match kind.filter(|_| supported) {
+            Some(kind) => self.ensure_stream(worker, kind, true).await,
+            None => self.end_stream_for(worker, true).await,
+        }
+    }
+
+    async fn ensure_stream(
+        &self,
+        worker: &Arc<dyn Worker>,
+        kind: SubscriptionKind,
+        restart_on_kind_change: bool,
+    ) {
         let url = worker.url().to_string();
         // An empty model id is keyed as `UNKNOWN_MODEL_ID`.
         let model_id = Self::normalize_model_id(worker.model_id());
@@ -293,18 +318,26 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 debug!(worker_url = %Endpoint::redacted_str(&url), "no KV event stream for a worker the registry no longer holds");
                 return;
             }
-            // A stream started for another object under this URL, which the
-            // registry has replaced: take it out of the slot on this same turn
-            // of the lock (a removal by URL after the lock could take a stream
-            // a concurrent add started in between; the reservation left here
-            // makes that add wait instead), stop it and await its end outside
-            // the lock, and start one for the object given, on the next turn.
-            // Dropped in that wait, this add leaves the slot to the old task
-            // (the reservation lifts itself) and starts nothing.
-            if matches!(handles.get(&url), Some(Slot::Active(sub)) if !sub.streams_for(worker)) {
+            // A stream started for another object under this URL, or with a
+            // different subscription kind during reconciliation: take it out of
+            // the slot on this same turn of the lock, stop it and await its end
+            // outside the lock, and start one for the object given on the next
+            // turn.
+            let restart = match handles.get(&url) {
+                Some(Slot::Active(sub)) if !sub.streams_for(worker) => Some(true),
+                Some(Slot::Active(sub)) if restart_on_kind_change && sub.kind != kind => {
+                    Some(false)
+                }
+                _ => None,
+            };
+            if let Some(replaced) = restart {
                 let stale = Self::begin_removal(&mut handles, &self.host, &url);
                 drop(handles);
-                info!(worker_url = %Endpoint::redacted_str(&url), "Restarting KV event subscription for a re-registered worker");
+                if replaced {
+                    info!(worker_url = %Endpoint::redacted_str(&url), "Restarting KV event subscription for a re-registered worker");
+                } else {
+                    info!(worker_url = %Endpoint::redacted_str(&url), ?kind, "Restarting KV event subscription for a policy change");
+                }
                 if let Some(sub) = stale {
                     self.finish_removal(&url, sub).await;
                 }
@@ -595,20 +628,32 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// its wait run outside the lock, and only the removal's own reservation
     /// is left, so an add that follows starts afresh.
     pub async fn on_worker_added_without_stream(&self, worker: &Arc<dyn Worker>) {
+        self.end_stream_for(worker, false).await;
+    }
+
+    async fn end_stream_for(&self, worker: &Arc<dyn Worker>, end_own_stream: bool) {
         let url = worker.url();
-        let stale = {
+        let (stale, replaced) = {
             let mut handles = self.worker_handles.lock().await;
             if !self.still_held(worker) {
                 debug!(worker_url = %Endpoint::redacted_str(url), "no KV event stream to end for a worker the registry no longer holds");
                 return;
             }
-            if !matches!(handles.get(url), Some(Slot::Active(sub)) if !sub.streams_for(worker)) {
+            let Some(Slot::Active(sub)) = handles.get(url) else {
+                return;
+            };
+            let replaced = !sub.streams_for(worker);
+            if !replaced && !end_own_stream {
                 return;
             }
-            Self::begin_removal(&mut handles, &self.host, url)
+            (Self::begin_removal(&mut handles, &self.host, url), replaced)
         };
         if let Some(sub) = stale {
-            info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
+            if replaced {
+                info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
+            } else {
+                info!(worker_url = %Endpoint::redacted_str(url), "Ending KV event subscription: worker no longer needs a stream");
+            }
             self.finish_removal(url, sub).await;
         }
     }
@@ -753,6 +798,16 @@ impl<H: KvEventHost> KvEventCollector<H> {
     pub async fn slot_ids(&self, worker_url: &str) -> (Option<u64>, Option<u64>) {
         let handles = self.worker_handles.lock().await;
         Self::ids_under(&handles, worker_url)
+    }
+
+    /// Active subscription kind under `worker_url`, if any.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn subscription_kind(&self, worker_url: &str) -> Option<SubscriptionKind> {
+        let handles = self.worker_handles.lock().await;
+        match handles.get(worker_url) {
+            Some(Slot::Active(sub)) => Some(sub.kind),
+            _ => None,
+        }
     }
 
     /// Whether the task under a URL's slot has ended: `true` too for an
@@ -2208,5 +2263,74 @@ mod tests {
             );
             collector.stop().await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_worker_switches_subscription_kind_idempotently_and_stops_when_none() {
+        let host = Arc::new(RecordingHost::default());
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        let registry = Arc::new(WorkerRegistry::new());
+        collector.set_worker_registry(&registry);
+        let url = "grpc://127.0.0.1:26";
+        let worker = unconnected_grpc_worker_at(url);
+        registry.register(Arc::clone(&worker)).expect("register");
+
+        collector
+            .reconcile_worker(&worker, Some(SubscriptionKind::Loads))
+            .await;
+        let (loads_id, _) = collector.slot_ids(url).await;
+        let loads_id = loads_id.expect("loads stream opened");
+        assert_eq!(
+            collector.subscription_kind(url).await,
+            Some(SubscriptionKind::Loads)
+        );
+
+        collector
+            .reconcile_worker(&worker, Some(SubscriptionKind::Loads))
+            .await;
+        assert_eq!(
+            collector.slot_ids(url).await,
+            (Some(loads_id), None),
+            "reconciling the same kind keeps the existing stream"
+        );
+
+        collector
+            .reconcile_worker(&worker, Some(SubscriptionKind::Events))
+            .await;
+        let (events_id, _) = collector.slot_ids(url).await;
+        let events_id = events_id.expect("events stream opened");
+        assert_ne!(events_id, loads_id, "kind change restarts the stream");
+        assert_eq!(
+            collector.subscription_kind(url).await,
+            Some(SubscriptionKind::Events)
+        );
+
+        collector
+            .reconcile_worker(&worker, Some(SubscriptionKind::Events))
+            .await;
+        assert_eq!(
+            collector.slot_ids(url).await,
+            (Some(events_id), None),
+            "reconciling Events again is a no-op"
+        );
+
+        collector
+            .reconcile_worker(&worker, Some(SubscriptionKind::Loads))
+            .await;
+        let (downgraded_id, _) = collector.slot_ids(url).await;
+        assert!(downgraded_id.is_some_and(|id| id != events_id));
+        assert_eq!(
+            collector.subscription_kind(url).await,
+            Some(SubscriptionKind::Loads)
+        );
+        assert!(
+            host.calls().iter().any(|call| call == "model_left unknown"),
+            "downgrading last Events stream releases the model index"
+        );
+
+        collector.reconcile_worker(&worker, None).await;
+        assert_eq!(collector.slot_ids(url).await, (None, None));
+        assert_eq!(collector.subscription_kind(url).await, None);
+        collector.stop().await;
     }
 }

@@ -549,3 +549,162 @@ async fn the_option_off_starts_no_watch() {
     let app = started_with(&file.path).await;
     assert!(app._spec_file_watch.is_some());
 }
+
+/// Under `--disable-load-monitoring`, a worker registered under `round_robin`
+/// gets no stream. Hot-reloading a policy that reads KV events via
+/// `put_pushed` must reconcile existing workers and open the events stream.
+#[tokio::test]
+async fn a_policy_reload_that_turns_on_events_opens_kv_streams() {
+    use smg_grand_central::document::PolicySpec;
+
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    let file = spec_file("routing.yaml", ROTATES);
+    let settings = RouterConfig {
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    app.worker_registry
+        .register(Arc::clone(&worker))
+        .expect("worker registers");
+    UpdatePoliciesStep::register(&app, std::slice::from_ref(&worker), None).await;
+    assert!(
+        monitor.get_indexer(MODEL).is_none(),
+        "round_robin under --disable-load-monitoring opens no KV-event stream"
+    );
+
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("gateway runs Grand Central");
+    let mut document = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    document.generation = engine.spec().generation() + 1;
+    let spec = AppliedSpec::validate(&document).expect("valid cache_aware spec");
+    app.policy_registry
+        .put_pushed(engine, &app.worker_registry, document, spec)
+        .expect("put_pushed applies cache_aware");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.get_indexer(MODEL).is_none() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        monitor.get_indexer(MODEL).is_some(),
+        "policy hot-reload turning on events must open a KV-event stream for existing workers"
+    );
+    monitor.stop().await;
+}
+
+/// Under `--disable-load-monitoring`, policy hot-reloads via `put_pushed`
+/// reconcile existing workers across `None -> Loads -> Loads (idempotent) ->
+/// Events -> None` transitions.
+#[tokio::test]
+async fn a_policy_reload_reconciles_load_and_event_streams_idempotently() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::kv_events::SubscriptionKind;
+
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    const URL: &str = "grpc://127.0.0.1:2";
+    let file = spec_file("routing.yaml", ROTATES);
+    let settings = RouterConfig {
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("gateway runs Grand Central");
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(URL)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    app.worker_registry
+        .register(Arc::clone(&worker))
+        .expect("worker registers");
+    UpdatePoliciesStep::register(&app, std::slice::from_ref(&worker), None).await;
+    assert_eq!(monitor.subscription_kind(URL).await, None);
+
+    let push = |preset: &str| {
+        let mut document = PolicySpec::preset(preset).expect("valid preset");
+        document.generation = engine.spec().generation() + 1;
+        let spec = AppliedSpec::validate(&document).expect("valid spec");
+        app.policy_registry
+            .put_pushed(engine, &app.worker_registry, document, spec)
+            .expect("put_pushed succeeds");
+    };
+
+    // None -> Loads
+    push("power_of_two");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.subscription_kind(URL).await != Some(SubscriptionKind::Loads)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(URL).await,
+        Some(SubscriptionKind::Loads)
+    );
+    assert!(monitor.get_indexer(MODEL).is_none());
+    let loads_id = monitor.slot_ids(URL).await.0.expect("loads stream opened");
+
+    // Loads -> Loads (idempotent: slot id unchanged)
+    push("power_of_two");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        monitor.slot_ids(URL).await,
+        (Some(loads_id), None),
+        "reconciling the same kind must not restart an active stream"
+    );
+
+    // Loads -> Events
+    push("cache_aware");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.subscription_kind(URL).await != Some(SubscriptionKind::Events)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(URL).await,
+        Some(SubscriptionKind::Events)
+    );
+    assert!(monitor.get_indexer(MODEL).is_some());
+
+    // Events -> None
+    push("round_robin");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.slot_ids(URL).await != (None, None) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(monitor.slot_ids(URL).await, (None, None));
+    assert!(monitor.get_indexer(MODEL).is_none());
+    monitor.stop().await;
+}
