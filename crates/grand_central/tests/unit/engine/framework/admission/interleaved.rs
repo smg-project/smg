@@ -30,6 +30,8 @@ use crate::{
             at_the_in_flight_read, over_bit, put_out::Carried, uncounted_bit, Since, CROSSED,
             UNCOUNTED,
         },
+        records::WorkerVerdict,
+        view::Role,
         RefusedPlaces,
     },
     stages::cost_terms::CostTerm,
@@ -52,6 +54,8 @@ thread_local! {
     static AT_THE_CROSSING: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     /// Once before reading `Worker::runtime_state()` during admission membership changes.
     static AT_THE_RUNTIME_STATE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// Once before reading `Worker::url()` during admission membership changes.
+    static AT_THE_URL: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_REFUSED_SYNC: RefCell<Option<RefusedSyncHook>> = const { RefCell::new(None) };
 }
 
@@ -69,8 +73,19 @@ pub(crate) fn run_the_runtime_state_step() {
     }
 }
 
+/// Runs the step once, where one is set: `Worker::url()` resolution calls it under test.
+pub(crate) fn run_the_url_step() {
+    if let Some(step) = AT_THE_URL.with(RefCell::take) {
+        step();
+    }
+}
+
 fn at_the_runtime_state(step: impl FnOnce() + 'static) {
     AT_THE_RUNTIME_STATE.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+fn at_the_url(step: impl FnOnce() + 'static) {
+    AT_THE_URL.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(crate) fn refused_step(point: u8, member: &Since) {
@@ -1213,6 +1228,11 @@ fn failed_rollback_recheck_reopens_at_unchanged_load_and_preserves_genuine_overl
     assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 0);
     assert!(!room.load_limits.open());
     assert!(room.overloaded(0));
+    assert_eq!(
+        room.first(),
+        (0.0, 0.0, 0),
+        "uncounted fallback member must be excluded from usage metrics"
+    );
 
     // Once Worker::load recovers, a clean restate at unchanged 6/10 load must reopen.
     room.admitted.swept(&room.clock, at);
@@ -1357,6 +1377,411 @@ fn restate_rollback_keeps_prior_parts_and_before_end_without_double_counting() {
     assert!(list.let_go(&listed));
     room.admitted.swept(&room.clock, at);
     assert_eq!(room.first().0, 10.0);
+}
+
+#[test]
+fn failed_rollback_recheck_preserves_confirmed_local_crossing() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally));
+    let in_flight = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let (room, start) = leaked(vec![tokens, in_flight]);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool-0 member");
+    let at = start + Duration::from_secs(1);
+
+    // Six sent tokens are held in `sent`/`on` before the next restate drains them.
+    room.send(&tally, 0, 6, at);
+    assert!(room.load_limits.open());
+
+    // A 4-token booking arrives while the 6 sent tokens are drained; both loop 2 and rollback's
+    // recheck panic on rule 1's live `in_flight` read before the CAS can commit rule 0's 10/10 mark.
+    let picked = Arc::new(AtomicBool::new(false));
+    let picked_in = Arc::clone(&picked);
+    let over_in_drain = Arc::new(AtomicU64::new(u64::MAX));
+    let over_in_drain_in = Arc::clone(&over_in_drain);
+    let member_in = Arc::clone(&member);
+    look::on_the_look_step(move || {
+        let four = Part {
+            tokens: 4,
+            uncached: 0,
+        };
+        picked_in.store(room.pick(1, 0, four), SeqCst);
+        over_in_drain_in.store(member_in.load.over.load(SeqCst), SeqCst);
+        at_the_in_flight_read(|| {
+            at_the_in_flight_read(|| {
+                panic!("persistent Worker::load panic during rollback recheck")
+            });
+            panic!("simulated Worker::load panic in loop 2");
+        });
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room.admitted.swept(&room.clock, at);
+    }));
+    assert_injected_panic(unwound, "simulated Worker::load panic in loop 2");
+    assert!(picked.load(SeqCst), "4-token booking must succeed");
+    assert_eq!(
+        over_in_drain.load(SeqCst) & over_bit(0, 0),
+        0,
+        "booking against drained tally must not set rule 0 overload mark yet"
+    );
+    assert_eq!(member.load.restating.load(SeqCst) & 1, 0);
+    let after_panic = member.load.over.load(SeqCst);
+    assert_eq!(
+        after_panic & (uncounted_bit(0) | uncounted_bit(1)),
+        uncounted_bit(0) | uncounted_bit(1),
+        "failed rollback recheck must still mark send-reading rules uncounted"
+    );
+    assert_ne!(
+        after_panic & over_bit(0, 0),
+        0,
+        "failed rollback recheck must preserve confirmed 10/10 crossing on rule 0"
+    );
+    assert!(!room.load_limits.open());
+    assert!(room.overloaded(0));
+
+    // Releasing the 4-token booking leaves 6/10 tokens (above reopen mark 5); a clean restate
+    // must keep rule 0 closed by hysteresis until usage drops to 5 or below.
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    room.admitted.swept(&room.clock, at);
+    assert_eq!(
+        member.load.over.load(SeqCst) & (uncounted_bit(0) | uncounted_bit(1)),
+        0
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "clean restate at 6/10 must keep rule 0 overloaded after confirmed 10/10 crossing"
+    );
+    assert!(!room.load_limits.open());
+    assert!(room.overloaded(0));
+
+    room.end(&tally, 0, 6, at);
+    room.admitted.swept(&room.clock, at);
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
+}
+
+#[test]
+fn uncounted_recovery_defers_free_across_resized_dispatch_and_restores_on_unwind() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 4096.0, Some(&tally));
+    let in_flight = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let (room, start) = leaked(vec![tokens, in_flight]);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool-0 member");
+    let at = start + Duration::from_secs(1);
+
+    let initial = Part {
+        tokens: 1024,
+        uncached: 0,
+    };
+    assert!(room.pick(1, 0, initial));
+
+    // Put the member into the uncounted fail-closed state via a double panic.
+    at_the_in_flight_read(|| {
+        at_the_in_flight_read(|| panic!("rollback recheck panic"));
+        panic!("initial loop 2 panic");
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room.admitted.swept(&room.clock, at);
+    }));
+    assert_injected_panic(unwound, "initial loop 2 panic");
+    assert_eq!(
+        member.load.over.load(SeqCst) & (uncounted_bit(0) | uncounted_bit(1)),
+        uncounted_bit(0) | uncounted_bit(1)
+    );
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 0);
+    assert!(!room.load_limits.candidate(Part::default()));
+
+    // Part A: during the recovery restate, after rule 0 samples 1,024 tokens, a racing dispatch
+    // resizes the booking to 4,096 while `restating` is odd, and the recovery recheck panics.
+    let resized_ok = Arc::new(AtomicBool::new(false));
+    let resized_ok_in = Arc::clone(&resized_ok);
+    let rejudge_set = Arc::new(AtomicBool::new(false));
+    let rejudge_set_in = Arc::clone(&rejudge_set);
+    let member_in = Arc::clone(&member);
+    let mut steps = 0;
+    between(move || {
+        steps += 1;
+        if steps == 2 {
+            let full = Part {
+                tokens: 4096,
+                uncached: 0,
+            };
+            let moved =
+                room.admitted
+                    .sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (full, None));
+            resized_ok_in.store(moved, SeqCst);
+            rejudge_set_in.store(member_in.load.rejudge.load(SeqCst), SeqCst);
+            // First `in_flight()` is loop 2 on rule 1 (passes); second is the recovery recheck.
+            at_the_in_flight_read(|| {
+                at_the_in_flight_read(|| panic!("recovery recheck in_flight panic"));
+            });
+        }
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room.admitted.swept(&room.clock, at);
+    }));
+    drop(BETWEEN.with(RefCell::take));
+    assert_injected_panic(unwound, "recovery recheck in_flight panic");
+    assert!(resized_ok.load(SeqCst), "resized dispatch must land");
+    assert!(
+        rejudge_set.load(SeqCst),
+        "moved_by during odd restating must defer via rejudge"
+    );
+    assert_eq!(member.load.restating.load(SeqCst) & 1, 0);
+    assert_eq!(
+        room.load_limits.pools[0].free[0].load(SeqCst),
+        0,
+        "interrupted uncounted recovery must not publish +free"
+    );
+    assert!(
+        !room.load_limits.candidate(Part::default()),
+        "interrupted uncounted recovery must keep candidate() false"
+    );
+    assert_eq!(
+        member.load.over.load(SeqCst) & (uncounted_bit(0) | uncounted_bit(1)),
+        uncounted_bit(0) | uncounted_bit(1),
+        "interrupted uncounted recovery must restore uncounted bits"
+    );
+    assert!(room.overloaded(0));
+
+    // Part B: without a panic, uncounted recovery must also defer +free across the re-cross check
+    // for a racing resize and never expose candidate capacity.
+    let tally_b = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens_b = load_limit(&[(CostTerm::SentTokens, 1.0)], 4096.0, Some(&tally_b));
+    let in_flight_b = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let (room_b, start_b) = leaked(vec![tokens_b, in_flight_b]);
+    let at_b = start_b + Duration::from_secs(1);
+    assert!(room_b.pick(1, 0, initial));
+    at_the_in_flight_read(|| {
+        at_the_in_flight_read(|| panic!("rollback recheck panic b"));
+        panic!("initial loop 2 panic b");
+    });
+    let unwound_b = catch_unwind(AssertUnwindSafe(|| {
+        room_b.admitted.swept(&room_b.clock, at_b);
+    }));
+    assert_injected_panic(unwound_b, "initial loop 2 panic b");
+
+    let observed = Arc::new(AtomicU64::new(u64::MAX));
+    let observed_in = Arc::clone(&observed);
+    let saw_candidate = Arc::new(AtomicBool::new(true));
+    let saw_candidate_in = Arc::clone(&saw_candidate);
+    let mut steps_b = 0;
+    between(move || {
+        steps_b += 1;
+        if steps_b == 2 {
+            let full = Part {
+                tokens: 4096,
+                uncached: 0,
+            };
+            let _ =
+                room_b
+                    .admitted
+                    .sent_booked(Key::Seed(1), FIRST, (room_b.ids[0], 0), (full, None));
+            let observed_cross = Arc::clone(&observed_in);
+            let saw_candidate_cross = Arc::clone(&saw_candidate_in);
+            AT_THE_CROSSING.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let free = room_b.load_limits.pools[0].free[0].load(SeqCst);
+                    observed_cross.store(free as u64, SeqCst);
+                    saw_candidate_cross
+                        .store(room_b.load_limits.candidate(Part::default()), SeqCst);
+                }));
+            });
+        }
+    });
+    room_b.admitted.swept(&room_b.clock, at_b);
+    drop(BETWEEN.with(RefCell::take));
+    assert_eq!(
+        observed.load(SeqCst),
+        0,
+        "uncounted recovery must defer +free until racing resize recheck completes"
+    );
+    assert!(
+        !saw_candidate.load(SeqCst),
+        "uncounted recovery must not expose candidate capacity during recheck"
+    );
+    assert_eq!(room_b.load_limits.pools[0].free[0].load(SeqCst), 0);
+    assert!(!room_b.load_limits.open());
+    assert!(room_b.overloaded(0));
+
+    // Part C: even when the restate clears no bits (`was == 0, next == 0`), a panic in the
+    // deferred `rejudge` after a racing resize must fail closed and preserve rule 0's crossing.
+    let tally_c = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens_c = load_limit(&[(CostTerm::SentTokens, 1.0)], 4096.0, Some(&tally_c));
+    let in_flight_c = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let (room_c, start_c) = leaked(vec![tokens_c, in_flight_c]);
+    let member_c = room_c
+        .admitted
+        .member_of(&room_c.load_limits, 0, (room_c.ids[0], 0))
+        .expect("pool-0 member");
+    let at_c = start_c + Duration::from_secs(1);
+    assert!(room_c.pick(1, 0, initial));
+
+    let mut steps_c = 0;
+    between(move || {
+        steps_c += 1;
+        if steps_c == 2 {
+            let full = Part {
+                tokens: 4096,
+                uncached: 0,
+            };
+            let _ =
+                room_c
+                    .admitted
+                    .sent_booked(Key::Seed(1), FIRST, (room_c.ids[0], 0), (full, None));
+            at_the_in_flight_read(|| {
+                at_the_in_flight_read(|| panic!("deferred rejudge panic on open member"));
+            });
+        }
+    });
+    let unwound_c = catch_unwind(AssertUnwindSafe(|| {
+        room_c.admitted.swept(&room_c.clock, at_c);
+    }));
+    drop(BETWEEN.with(RefCell::take));
+    assert_injected_panic(unwound_c, "deferred rejudge panic on open member");
+    assert_eq!(member_c.load.restating.load(SeqCst) & 1, 0);
+    assert_eq!(room_c.load_limits.pools[0].free[0].load(SeqCst), 0);
+    assert!(!room_c.load_limits.open());
+    assert!(!room_c.load_limits.candidate(Part::default()));
+    assert_ne!(member_c.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert_eq!(
+        member_c.load.over.load(SeqCst) & (uncounted_bit(0) | uncounted_bit(1)),
+        uncounted_bit(0) | uncounted_bit(1)
+    );
+}
+
+#[test]
+fn url_panic_in_rebind_and_vacant_staffed_preserves_live_membership_and_sizing() {
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(1, max_age);
+    admitted.admit(
+        "sized",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 2.0, None)],
+        measure::sizing(COUNT_ONLY),
+        [0],
+    );
+    let limits = admitted.load_limits(0, "model-a").expect("model-a");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let empty_loads = LoadSnapshot::from_loads_for_test(Default::default());
+
+    // Part A: vacant staffed panicking in `Worker::url()` must not orphan a `size_on` entry.
+    let w_vacant = ready_worker("http://worker-url-vacant:8000", "model-a");
+    let id_vacant = worker_id(&*w_vacant);
+    let key_vacant = (id_vacant, 0);
+    let list_vacant: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_vacant)]);
+    at_the_url(|| panic!("simulated Worker::url panic on vacant join"));
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        admitted.staffed(
+            &limits,
+            0,
+            (&list_vacant, &[id_vacant], None),
+            Some(&empty_loads),
+            &clock,
+            now,
+        );
+    }));
+    assert_injected_panic(unwound, "simulated Worker::url panic on vacant join");
+    let sizing = limits.pools[0].sizing.as_deref().expect("sized pool");
+    assert!(
+        sizing.lock().is_empty(),
+        "url panic on vacant staffed must not leave an orphaned size_on entry"
+    );
+    {
+        let kept = admitted.kept.lock();
+        assert!(!kept.workers.contains_key(&key_vacant));
+        assert!(!kept.by_url.contains_key(w_vacant.url()));
+    }
+
+    // Part B: rebind panicking in `Worker::url()` (on either old or new worker) must keep the
+    // live registration, its published sender memberships, and `Verdicts::overloaded`.
+    let old_url = "http://worker-url-old:8000";
+    let w_old = ready_worker(old_url, "model-a");
+    let id = worker_id(&*w_old);
+    let key = (id, 0);
+    let list_old: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_old)]);
+    admitted.staffed(
+        &limits,
+        0,
+        (&list_old, &[id], None),
+        Some(&empty_loads),
+        &clock,
+        now,
+    );
+    let member_old = admitted
+        .member_of(&limits, 0, key)
+        .expect("live old member");
+    assert_eq!(member_old.memberships(key), 1);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, None)
+            .overloaded(Role::Single, key),
+        Some(false)
+    );
+
+    let w_new = ready_worker("http://worker-url-new:8000", "model-a");
+    let list_new: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_new)]);
+    for panic_on_second in [false, true] {
+        let msg = if panic_on_second {
+            "simulated second Worker::url panic in rebind"
+        } else {
+            "simulated first Worker::url panic in rebind"
+        };
+        if panic_on_second {
+            at_the_url(move || {
+                at_the_url(move || panic!("{msg}"));
+            });
+        } else {
+            at_the_url(move || panic!("{msg}"));
+        }
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            admitted.staffed(
+                &limits,
+                0,
+                (&list_new, &[id], None),
+                Some(&empty_loads),
+                &clock,
+                now,
+            );
+        }));
+        assert_injected_panic(unwound, msg);
+        assert_eq!(
+            member_old.memberships(key),
+            1,
+            "url panic during rebind must not retire the live registration"
+        );
+        assert_eq!(
+            admitted
+                .verdicts(&limits, None)
+                .overloaded(Role::Single, key),
+            Some(false),
+            "published verdict must stay active after url panic in rebind"
+        );
+        let kept = admitted.kept.lock();
+        let held = kept.workers.get(&key).expect("old held survives");
+        assert!(held.holds(&w_old));
+        assert!(kept.by_url.contains_key(old_url));
+        assert!(!kept.by_url.contains_key("http://worker-url-new:8000"));
+    }
 }
 
 #[test]

@@ -363,10 +363,10 @@ impl LoadLimits {
     }
 }
 
-/// Defers `+free` deltas from clearing transitions in [`Since::stabilize`] and [`Since::restated`]
-/// until the follow-up re-cross finishes, and absorbs matching `-free` deltas from
-/// re-crosses or subsequent set transitions so `PoolRoom::free` never transiently
-/// exceeds its true count and a self-canceling re-cross does not spuriously dip
+/// Defers `+free` deltas from clearing transitions in [`Since::stabilize`] and
+/// [`Since::commit_restate`] until the follow-up re-cross finishes, and absorbs matching
+/// `-free` deltas from re-crosses or subsequent set transitions so `PoolRoom::free` never
+/// transiently exceeds its true count and a self-canceling re-cross does not spuriously dip
 /// `free` or close the latch. On unwind, restores unverified cleared marks before
 /// flushing remaining deltas.
 struct PendingFree<'a> {
@@ -483,6 +483,20 @@ impl Drop for PendingFree<'_> {
         if self.apply() {
             self.load_limits.latched();
             self.load_limits.owe();
+        }
+    }
+}
+
+struct CommitUnwind<'a> {
+    since: Option<&'a Since>,
+    next: u64,
+    fail_closed: bool,
+}
+
+impl Drop for CommitUnwind<'_> {
+    fn drop(&mut self) {
+        if let Some(since) = self.since.take() {
+            since.apply_unwind_marks(self.next, self.fail_closed);
         }
     }
 }
@@ -817,9 +831,40 @@ impl Since {
         self.stabilize(true)
     }
 
+    fn apply_unwind_marks(&self, counted_mask: u64, mark_uncounted: bool) {
+        let load_limits = &*self.load_limits;
+        let entries = &load_limits.hold.entries;
+        let mut marks = 0u64;
+        for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
+            if rule.pool != self.pool || !rule.reads_sends() {
+                continue;
+            }
+            if mark_uncounted {
+                marks |= uncounted_bit(at);
+            }
+            if rule.terms.in_flight == 0.0 && counted_mask & uncounted_bit(at) == 0 {
+                let (held, cap) = stated.read();
+                let added = rule.added_on(&self.load);
+                for level in 0..entries.levels() {
+                    if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
+                        marks |= over_bit(at, level);
+                    }
+                }
+            }
+        }
+        if marks != 0 {
+            let was = self.load.over.fetch_or(marks, SeqCst);
+            load_limits.moved(self.pool, was, was | marks);
+            if load_limits.enforced_queue_pools() & (1 << self.pool) != 0 {
+                load_limits.close(self.pool);
+            }
+            self.sync_refused(false);
+        }
+    }
+
     /// Rechecks marks on unwind; if that check panics, marks send-reading rules
-    /// on this pool uncounted so admission stays closed until a clean restate
-    /// without recording spurious overload crossings.
+    /// on this pool uncounted while preserving confirmed crossings on rules that
+    /// do not read live `in_flight`.
     #[cold]
     #[inline(never)]
     pub(super) fn recheck_unwind(&self, notify_resized: bool) {
@@ -827,21 +872,7 @@ impl Since {
             let _ = self.stabilize(notify_resized);
         })) {
             release(payload);
-            let marks = self
-                .load_limits
-                .rules
-                .iter()
-                .enumerate()
-                .filter(|(_, rule)| rule.pool == self.pool && rule.reads_sends())
-                .fold(0, |bits, (at, _)| bits | uncounted_bit(at));
-            if marks != 0 {
-                let was = self.load.over.fetch_or(marks, SeqCst);
-                self.load_limits.moved(self.pool, was, was | marks);
-                if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0 {
-                    self.load_limits.close(self.pool);
-                }
-                self.sync_refused(false);
-            }
+            self.apply_unwind_marks(self.load.over.load(SeqCst), true);
         }
     }
 
@@ -872,7 +903,15 @@ impl Since {
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool) -> bool {
         let mut sync = SyncRefused(Some(self));
-        let mut pending = PendingFree::new(&self.load_limits, self.pool, &self.load.over);
+        let pending = PendingFree::new(&self.load_limits, self.pool, &self.load.over);
+        let result = self.stabilize_with_pending(notify_resized, pending);
+        sync.0 = None;
+        result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stabilize_with_pending(&self, notify_resized: bool, mut pending: PendingFree<'_>) -> bool {
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some();
@@ -896,7 +935,6 @@ impl Since {
             }
         }
         let flushed = pending.flush();
-        sync.0 = None;
         if flushed || net_cleared != 0 {
             self.load_limits.latched();
             self.load_limits.owe();
@@ -999,38 +1037,54 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers whether this restate cleared an overload or
-    /// not-ready mark or restored room.
+    /// or uncounted state we cleared. Answers whether this restate cleared an
+    /// overload or not-ready mark or restored room.
+    #[cfg(test)]
     pub(super) fn restated(&self, read: u64, is: u64) -> bool {
+        self.commit_restate(read, is, || {})
+    }
+
+    /// Commits a restate's verdict transition, flips `restating` via `end_turn`,
+    /// and holds `+free` deltas in [`PendingFree`] through racing-send and
+    /// deferred-`rejudge` revalidation.
+    pub(super) fn commit_restate(&self, read: u64, is: u64, end_turn: impl FnOnce()) -> bool {
         let mut was = read;
         loop {
             let moved = was ^ read;
             let next = (is & !moved) | (was & moved);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
-                    let cleared_marks = was & !next & !(UNCOUNTED | UNREPORTED);
-                    let mut cleared = cleared_marks != 0;
+                    let cleared_bits = was & !next & !UNREPORTED;
+                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut sync = SyncRefused(Some(self));
+                    let mut unwind = CommitUnwind {
+                        since: Some(self),
+                        next,
+                        fail_closed: false,
+                    };
+                    let mut pending =
+                        PendingFree::new(&self.load_limits, self.pool, &self.load.over);
                     if was != next {
-                        let _sync = SyncRefused(Some(self));
-                        let mut pending =
-                            PendingFree::new(&self.load_limits, self.pool, &self.load.over);
                         if pending.apply_closing(was, next) {
                             self.load_limits.close(self.pool);
                         }
-                        pending.unverified = cleared_marks;
-                        // A send may have seen a mark that the restate just cleared.
-                        let recrossed = cleared
-                            && (self.load.on.past(&self.load.near)
-                                || self.load.in_flight_past_near())
-                            && self.crossed_with_pending(Some(&mut pending)) != 0;
-                        cleared |= pending.flush();
-                        if recrossed && self.load.live_worker.is_some() {
-                            let _ = self.stabilize(false);
-                        }
+                        pending.unverified = cleared_bits;
                     }
-                    if was != read {
-                        // The judgment read the tally before a pick or a clear that ran since.
-                        cleared |= self.rejudged();
+                    end_turn();
+                    // A send or resize may have seen a mark or uncounted state that the restate just cleared.
+                    let recrossed = cleared_bits != 0
+                        && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
+                        && self.crossed_with_pending(Some(&mut pending)) != 0;
+                    let rejudge = was != read || self.load.rejudge.swap(false, SeqCst);
+                    if rejudge || (recrossed && self.load.live_worker.is_some()) {
+                        unwind.fail_closed = rejudge && pending.unverified == 0;
+                        cleared |= self.stabilize_with_pending(rejudge, pending);
+                    } else {
+                        cleared |= pending.flush();
+                    }
+                    unwind.since = None;
+                    if was == next {
+                        sync.0 = None;
                     }
                     return cleared;
                 }
