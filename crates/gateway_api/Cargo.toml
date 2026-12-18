@@ -1,6 +1,6 @@
 [package]
 name = "smg-gateway-api"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Kubernetes Gateway API and Gateway API Inference Extension support for SMG: resource types, route compiler and controller"
 license = "Apache-2.0"
