@@ -38,13 +38,11 @@ pub(super) fn zmq_runtime_names() -> String {
 
 /// One runtime as a registration tells it apart over HTTP.
 pub(super) struct HttpRuntime {
-    /// The runtime.
     pub(super) runtime: RuntimeType,
     /// The owner names of a model list that name it.
     pub(super) owners: &'static [&'static str],
     /// The path that tells it apart.
     pub(super) path: &'static str,
-    /// How its metadata is read.
     pub(super) metadata: MetadataRead,
     /// Whether its server info reports its data-parallel (DP) size.
     pub(super) reports_dp: bool,
@@ -53,17 +51,16 @@ pub(super) struct HttpRuntime {
 /// How an HTTP worker's metadata is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MetadataRead {
-    /// The info routes: the server's and the model's, each under its older
-    /// spelling too, then the model list for what they left open. A runtime
-    /// with no row is read so.
+    /// The server's and the model's info routes (each under its older spelling too), then the
+    /// model list for what they left open. Also how a runtime with no row is read.
     InfoRoutes,
     /// The model list, then the row's own path.
     ModelListAndPath,
 }
 
-/// The runtimes told apart over HTTP, the deciding row first. Where the
-/// paths of two rows both answer, the worker runs the earlier row's runtime:
-/// a later row's path may be served by an earlier row's runtime too.
+/// The runtimes told apart over HTTP, the deciding row first. Where two rows' paths both
+/// answer, the worker runs the earlier row's runtime: a later row's path may be served by an
+/// earlier row's runtime too.
 pub(super) const HTTP_RUNTIMES: [HttpRuntime; 2] = [
     HttpRuntime {
         runtime: RuntimeType::Vllm,
@@ -91,9 +88,8 @@ pub(super) const GRPC_RUNTIMES: [RuntimeType; 5] = [
     RuntimeType::TokenSpeed,
 ];
 
-/// The runtimes a gRPC detection asks one after another, in the order it
-/// asks them. The same five as [`GRPC_RUNTIMES`]; the last two stand the
-/// other way round, and each list's failure text follows its own order.
+/// The runtimes a gRPC detection asks one after another, in that order. The same five as
+/// [`GRPC_RUNTIMES`], the last two swapped; each list's failure text follows its own order.
 pub(super) const GRPC_DETECTION_ORDER: [RuntimeType; 5] = [
     RuntimeType::Sglang,
     RuntimeType::Vllm,

@@ -49,10 +49,8 @@ fn refused(field: &str, value: &str, reason: &'static str) -> Result<(), SpecErr
     })
 }
 
-/// A gateway takes a `match.tenant` that is a key its own check resolves a
-/// request to: an authenticated caller's, an address's and the anonymous
-/// one, with its scheduler on or off, and a tenant header's while that
-/// header is trusted.
+/// A gateway takes a `match.tenant` that is a key its own check resolves a request to: an
+/// authenticated caller's, an address's, the anonymous one, or a trusted tenant header's.
 #[test]
 fn a_spec_matches_by_a_tenant_key_this_gateway_resolves() {
     for scheduler in [false, true] {
@@ -66,10 +64,8 @@ fn a_spec_matches_by_a_tenant_key_this_gateway_resolves() {
     assert_eq!(hosted(&gateway(false, true), &spec), Ok(()));
 }
 
-/// A `match.tenant` no request resolves to is refused at the start, by
-/// the field's path, its value and the reason: a text that is no tenant
-/// key, and a `header:` key while the tenant header is not trusted. The
-/// refusal reads as one sentence.
+/// A `match.tenant` no request resolves to is refused at the start by path, value and reason: a
+/// text that is no tenant key, and a `header:` key while the tenant header is not trusted.
 #[test]
 fn a_tenant_no_request_resolves_to_is_refused_by_its_path() {
     for key in ["acme", "auth:", "ip:not-an-address", "tenant:acme"] {
@@ -88,11 +84,8 @@ fn a_tenant_no_request_resolves_to_is_refused_by_its_path() {
     assert!(said.starts_with(begins), "{said}");
 }
 
-/// The gateway accepts priority ranges above, below and between the
-/// scheduler's classes as well as ranges that contain a class's number.
-/// A range of one number that is no class's is taken too, as a spec's own
-/// table may state it. The spec owns the numbers with the scheduler on or
-/// off.
+/// The gateway accepts priority ranges above, below and between the scheduler's classes, ranges
+/// containing a class's number, and a one-number range that is no class's.
 #[test]
 fn a_priority_match_is_taken_across_any_valid_range_with_the_scheduler_on_or_off() {
     for scheduler in [true, false] {
@@ -133,13 +126,8 @@ fn canary_of(tenants: &str) -> PolicySpec {
     spec
 }
 
-/// A canary by `tenants` is checked as a `match.tenant` is. Over this
-/// gateway's catalog the start takes one whose ids are tenant keys, and
-/// the gateway states a request's tenant under it: the engine says the
-/// spec reads the tenant, and a route's reader hands the key's
-/// fingerprint. An id no request resolves to is refused by the canary's
-/// own path, by the two rules of a `match.tenant`. Over the stock table,
-/// which says no tenant is stated, the crate's check refuses the field.
+/// A canary by `tenants` is checked as a `match.tenant` is: tenant keys are taken, and the engine
+/// says the spec reads the tenant; an unresolvable id is refused by the canary's own path.
 #[test]
 fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     use crate::{
@@ -174,6 +162,7 @@ fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     let by_header = canary_of(r#"["header:acme"]"#);
     assert_eq!(hosted(&gateway(false, true), &by_header), Ok(()));
 
+    // Over the stock table, which says no tenant is stated, the crate's check refuses the field.
     let stock = config.hosted_policy(&by_keys, &StageRegistry::builtin());
     let (stock, path) = (stock.err(), "bindings[0].canary.tenants");
     assert!(
@@ -215,12 +204,8 @@ fn epd_canary(by: &str) -> PolicySpec {
     spec
 }
 
-/// A pair's canary by `tenants` is checked as a single binding's is: this
-/// gateway's pair routes state their request's caller too. The start takes
-/// one whose ids are tenant keys, as it takes a pair's canary by a share,
-/// and the engine says the spec reads the tenant. An id no request
-/// resolves to is refused by the canary's own path, by the two rules of a
-/// `match.tenant`.
+/// A pair's canary by `tenants` is checked as a single binding's is (pair routes state their
+/// caller): tenant keys are taken, an unresolvable id is refused by the canary's own path.
 #[test]
 fn a_pairs_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     let config = gateway(false, false);
@@ -246,13 +231,8 @@ fn a_pairs_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     }
 }
 
-/// An `epd` binding's canary by a share and one by a header are taken at
-/// the start: this gateway's catalog says the word, and neither reads a
-/// caller. One by `tenants` is checked as a pair's is: this gateway's
-/// encode route states its request's caller too. The start takes one whose
-/// ids are tenant keys, and the engine says the spec reads the tenant. An
-/// id no request resolves to is refused by the canary's own path, by the
-/// two rules of a `match.tenant`.
+/// An `epd` canary by a share or a header is taken (the catalog says the word; neither reads a
+/// caller); by `tenants` it is checked as a pair's is, the encode route stating its caller too.
 #[test]
 fn an_epd_canary_is_taken_by_a_share_a_header_or_tenant_keys() {
     let config = gateway(false, false);
@@ -336,9 +316,8 @@ fn an_inverted_priority_range_is_refused_by_the_documents_own_check() {
     }
 }
 
-/// A judge the host's own table brings stays, ahead of what the gateway's
-/// table says: a spec the host refuses is refused in the host's words, and
-/// one it takes still meets the gateway's check of a caller.
+/// A judge the host's own table brings stays ahead of the gateway's: a spec the host refuses is
+/// refused in the host's words, and one it takes still meets the gateway's check of a caller.
 #[test]
 fn a_hosts_own_judge_is_asked_ahead_of_the_gateways() {
     let hosts = |spec: &PolicySpec| match spec.generation {
@@ -366,11 +345,8 @@ fn a_hosts_own_judge_is_asked_ahead_of_the_gateways() {
     );
 }
 
-/// A gateway's spec can hold a pair's plan beside a binding that matches
-/// by a tenant, and a pair's own binding can match by one: a pair's
-/// request states its caller as a single request does. The gateway's check
-/// of a caller reads a pair's binding too: a tenant no request resolves to
-/// is refused there, by the field's path.
+/// A pair's plan stands beside a single binding that matches by a tenant, as a pair's binding does:
+/// its request states its caller like a single one, so an unresolvable tenant is refused there.
 #[test]
 fn a_pairs_plan_stands_beside_a_single_binding_that_matches_by_a_tenant() {
     let spec = |pairs: &str| -> PolicySpec {
@@ -412,18 +388,15 @@ fn built(config: &RouterConfig) -> PolicySpec {
     built
 }
 
-/// A gateway whose scheduler settings stand at their defaults builds a spec
-/// that writes no `tenants`, as a preset does. The spec holds every request
-/// at priority 0, the number of the class `default`: the scheduler's own
-/// default.
+/// A gateway whose scheduler settings stand at their defaults builds a spec with no `tenants`, as a
+/// preset does: every request is held at priority 0, the number of the class `default`.
 #[test]
 fn a_gateway_at_its_schedulers_defaults_builds_a_spec_with_no_cap() {
     assert!(built(&RouterConfig::default()).tenants.is_empty());
 }
 
-/// A `priority_scheduler_default_max_class` that is not `default` is the
-/// built spec's cap for every tenant: the entry `"*"`, by the class's
-/// number. The start's own check takes the spec.
+/// A `priority_scheduler_default_max_class` that is not `default` is the built spec's cap for every
+/// tenant, the entry `"*"`, by the class's number; the start's own check takes the spec.
 #[test]
 fn a_default_max_class_of_the_scheduler_is_the_built_specs_cap_for_every_tenant() {
     for (class, number) in [("interactive", 100), ("system", 200), ("bulk", -100)] {
@@ -438,10 +411,8 @@ fn a_default_max_class_of_the_scheduler_is_the_built_specs_cap_for_every_tenant(
     }
 }
 
-/// Each tenant of the scheduler's file is an entry of the built spec, by
-/// its own class's number. A key that no request of this gateway resolves
-/// to is left out: the spec's check would refuse it, and no request reads
-/// it.
+/// Each tenant of the scheduler's file is an entry of the built spec, by its class's number; a key
+/// no request of this gateway resolves to is left out (the spec's check would refuse it).
 #[test]
 fn a_tenant_of_the_schedulers_file_is_an_entry_of_the_built_spec() {
     let file = tempfile::NamedTempFile::new().expect("a scheduler file");
@@ -508,9 +479,8 @@ impl RouterConfig {
     }
 }
 
-/// A maker of later specs reads the scheduler's settings once. A spec
-/// that it rebuilds for a worker's label holds those caps and reads no
-/// file: the file may be gone since, and the rebuilt spec does not turn.
+/// A maker of later specs reads the scheduler's settings once: a spec it rebuilds for a worker's
+/// label holds those caps and reads no file, which may be gone since.
 #[test]
 fn a_rebuilt_spec_holds_the_caps_that_its_maker_read() {
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -534,10 +504,8 @@ fn a_rebuilt_spec_holds_the_caps_that_its_maker_read() {
     assert!(document.tenants.is_empty());
 }
 
-/// A configuration takes its own printed spec beside the settings that
-/// printed it. The print holds the scheduler's caps under `tenants`, and
-/// the settings' document is compared with those caps or without them. A
-/// supplied spec with other entries under `tenants` is another document.
+/// A configuration takes the spec its settings printed beside them, with the scheduler's caps
+/// under `tenants` or without; a spec with other entries there is another document.
 #[test]
 fn a_configuration_takes_the_spec_it_printed_beside_its_own_settings() {
     let config = RouterConfig {
@@ -571,9 +539,8 @@ fn a_configuration_takes_the_spec_it_printed_beside_its_own_settings() {
     assert!(refused.to_string().contains("tenants"), "{refused}");
 }
 
-/// A worker's `policy` label rebuilds the spec in force. The rebuilt spec
-/// holds the scheduler's caps as the start's own spec holds them: a label
-/// lifts no tenant's cap.
+/// A worker's `policy` label rebuilds the spec in force with the scheduler's caps, as the start's
+/// own spec holds them: a label lifts no tenant's cap.
 #[test]
 fn a_spec_rebuilt_for_a_workers_label_keeps_the_schedulers_caps() {
     let config = RouterConfig {
