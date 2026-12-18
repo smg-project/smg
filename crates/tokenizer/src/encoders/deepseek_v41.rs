@@ -9,6 +9,8 @@
 // mid-conversation system messages count as user turns, and image content
 // parts collapse to [`IMAGE_PLACEHOLDER`].
 
+use std::borrow::Cow;
+
 use serde_json::{json, Value};
 
 // `DsEncodingError` lives in `deepseek_common` (one type for the three
@@ -16,6 +18,9 @@ use serde_json::{json, Value};
 // API, and `pub(super)` items are not reachable from outside `encoders` on
 // their own.
 pub use super::deepseek_common::DsEncodingError;
+use super::deepseek_common::{
+    drop_thinking_would_change_keeping, merge_tool_messages_would_change, tool_results_need_sorting,
+};
 pub use super::deepseek_common::{
     BOS_TOKEN, DSML_TOKEN, EOS_TOKEN, THINKING_END_TOKEN, THINKING_START_TOKEN,
 };
@@ -278,6 +283,54 @@ fn render_tools(tools: &[&Value]) -> String {
 // The image payloads themselves are not collected here — SMG's multimodal path
 // carries them separately, the prompt only needs the marker.
 
+/// Validates `messages` against image-placeholder rules and reports whether
+/// [`process_image_messages`] needs to mutate any message.
+fn image_messages_need_rewrite(messages: &[Value]) -> Result<bool, DsEncodingError> {
+    for msg in messages {
+        validate_no_image_sp_tokens(msg)?;
+        let content_is_text = matches!(msg.get("content"), Some(Value::String(_)));
+        if matches!(msg.get("content"), Some(Value::Array(_))) {
+            return Ok(true);
+        }
+        if let Some(blocks) = msg.get("content_blocks").and_then(Value::as_array) {
+            if (!content_is_text && !blocks.is_empty())
+                || content_blocks_need_rewrite(text(msg, "role"), blocks)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Validates `blocks` in place and returns whether [`process_content_blocks`] would rewrite any.
+fn content_blocks_need_rewrite(role: &str, blocks: &[Value]) -> Result<bool, DsEncodingError> {
+    let mut rewrite = false;
+    for block in blocks {
+        match text(block, "type") {
+            "image" | "image_url" if image_has_source(block) => rewrite = true,
+            "image" | "image_url" => {
+                return Err(DsEncodingError::InvalidMessage {
+                    role: role.to_string(),
+                    msg: "Image block does not contain a valid source".to_string(),
+                });
+            }
+            "tool_result" => {
+                if let Some(Value::Array(items)) = block.get("content") {
+                    if content_blocks_need_rewrite(role, items)? {
+                        rewrite = true;
+                    }
+                }
+            }
+            "text" if text(block, "text").contains(IMAGE_PLACEHOLDER) => {
+                return Err(DsEncodingError::PlaceholderInText);
+            }
+            _ => {}
+        }
+    }
+    Ok(rewrite)
+}
+
 /// Mirrors the engine's `_normalize_messages` flattening plus the HF
 /// `_validate_no_image_sp_tokens` check (see the header comment above): list
 /// content collapses to the text V4.1 encodes, and no text may carry the image
@@ -289,8 +342,8 @@ fn process_image_messages(mut messages: Vec<Value>) -> Result<Vec<Value>, DsEnco
     for msg in &mut messages {
         validate_no_image_sp_tokens(msg)?;
         let content_is_text = matches!(msg.get("content"), Some(Value::String(_)));
-        let flattened = match msg.get("content") {
-            Some(Value::Array(parts)) => Some(flatten_content_parts(parts)?),
+        let flattened = match msg.get_mut("content") {
+            Some(Value::Array(parts)) => Some(flatten_content_parts_owned(parts)?),
             _ => None,
         };
         let blocks = match msg.get("content_blocks") {
@@ -299,7 +352,7 @@ fn process_image_messages(mut messages: Vec<Value>) -> Result<Vec<Value>, DsEnco
         };
         if let Some(obj) = msg.as_object_mut() {
             if let Some(text) = flattened {
-                obj.insert("content".to_string(), Value::String(text));
+                obj.insert("content".to_string(), text);
             }
             if let Some(blocks) = blocks {
                 if !content_is_text && !blocks.is_empty() {
@@ -310,6 +363,28 @@ fn process_image_messages(mut messages: Vec<Value>) -> Result<Vec<Value>, DsEnco
         }
     }
     Ok(messages)
+}
+
+/// Flattens owned content parts, moving a sole text part out without copying its string.
+fn flatten_content_parts_owned(parts: &mut [Value]) -> Result<Value, DsEncodingError> {
+    if parts.is_empty() {
+        return Ok(Value::String(String::new()));
+    }
+    if parts.len() == 1
+        && matches!(
+            text(&parts[0], "type"),
+            "text" | "input_text" | "output_text"
+        )
+    {
+        if text(&parts[0], "text").contains(IMAGE_PLACEHOLDER) {
+            return Err(DsEncodingError::PlaceholderInText);
+        }
+        return Ok(match parts[0].get_mut("text") {
+            Some(v @ Value::String(_)) => v.take(),
+            _ => Value::String(String::new()),
+        });
+    }
+    Ok(Value::String(flatten_content_parts(parts)?))
 }
 
 /// The text of processed content blocks as the reference writes it into a
@@ -747,7 +822,7 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(messages.to_vec(), None, None, thinking_mode, params)
+    render_messages_cow(Cow::Borrowed(messages), None, None, thinking_mode, *params)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
@@ -760,11 +835,27 @@ pub fn encode_messages(
     reason = "borrows `params` as `encode_messages` does"
 )]
 pub(crate) fn render_messages(
-    mut messages: Vec<Value>,
+    messages: Vec<Value>,
     request_tools: Option<&[Value]>,
     request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
+) -> Result<PromptScratchHold, DsEncodingError> {
+    render_messages_cow(
+        Cow::Owned(messages),
+        request_tools,
+        request_response_format,
+        thinking_mode,
+        *params,
+    )
+}
+
+fn render_messages_cow(
+    mut messages: Cow<'_, [Value]>,
+    request_tools: Option<&[Value]>,
+    request_response_format: Option<Value>,
+    thinking_mode: ThinkingMode,
+    params: EncodeParams,
 ) -> Result<PromptScratchHold, DsEncodingError> {
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
@@ -792,24 +883,27 @@ pub(crate) fn render_messages(
                     index
                 }
                 None => {
-                    messages.insert(0, json!({ "role": "system", "content": "" }));
+                    messages
+                        .to_mut()
+                        .insert(0, json!({ "role": "system", "content": "" }));
                     0
                 }
             },
         )
     } else if request_response_format.is_some() {
         if messages.first().is_none_or(|m| text(m, "role") != "system") {
-            messages.insert(0, json!({ "role": "system", "content": "" }));
+            messages
+                .to_mut()
+                .insert(0, json!({ "role": "system", "content": "" }));
         }
         Some(0)
     } else {
         None
     };
-    if let (Some(format), Some(carrier)) = (
-        request_response_format,
-        carrier_index.and_then(|index| messages[index].as_object_mut()),
-    ) {
-        carrier.insert("response_format".into(), format);
+    if let (Some(format), Some(index)) = (request_response_format, carrier_index) {
+        if let Some(carrier) = messages.to_mut()[index].as_object_mut() {
+            carrier.insert("response_format".into(), format);
+        }
     }
     let request_tools = request_tools.map(marks::without_marks);
     // The engine's renderer hands the conversation to this encoder with a
@@ -818,10 +912,22 @@ pub(crate) fn render_messages(
     // encoding's own rules apply: dropped before the last user-like turn with
     // the thinking (unless it holds an image, see `holds_image`), a user turn
     // otherwise.
-    let messages = marks::into_without_marks(messages);
-    let normalized = process_image_messages(messages)?;
-    let merged = merge_tool_messages(normalized, IncomingBlocks::Kept);
-    let mut full_messages = sort_tool_results_by_call_order(merged);
+    let mut full_messages: Cow<'_, [Value]> = match messages {
+        Cow::Owned(owned) => Cow::Owned(marks::into_without_marks(owned)),
+        Cow::Borrowed(slice) => marks::without_marks(slice),
+    };
+    if image_messages_need_rewrite(&full_messages)? {
+        full_messages = Cow::Owned(process_image_messages(full_messages.into_owned())?);
+    }
+    if merge_tool_messages_would_change(&full_messages, IncomingBlocks::Kept) {
+        full_messages = Cow::Owned(merge_tool_messages(
+            full_messages.into_owned(),
+            IncomingBlocks::Kept,
+        ));
+    }
+    if tool_results_need_sorting(&full_messages) {
+        full_messages = Cow::Owned(sort_tool_results_by_call_order(full_messages.into_owned()));
+    }
     // Thinking is never dropped from a conversation that defines tools.
     let mut effective_drop_thinking = params.drop_thinking;
     if request_tools.is_some() || full_messages.iter().any(has_tools) {
@@ -829,8 +935,19 @@ pub(crate) fn render_messages(
     }
     if thinking_mode == ThinkingMode::Thinking && effective_drop_thinking {
         let last_user_idx = find_last_turn_index(&full_messages);
-        full_messages =
-            drop_thinking_messages_keeping(full_messages, last_user_idx, KEPT_ROLES, holds_image);
+        if drop_thinking_would_change_keeping(
+            &full_messages,
+            last_user_idx,
+            KEPT_ROLES,
+            holds_image,
+        ) {
+            full_messages = Cow::Owned(drop_thinking_messages_keeping(
+                full_messages.into_owned(),
+                last_user_idx,
+                KEPT_ROLES,
+                holds_image,
+            ));
+        }
     }
     let mut scratch = PromptScratchHold::take();
     let prompt = scratch.buf();
