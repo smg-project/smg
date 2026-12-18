@@ -1975,10 +1975,14 @@ fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u
 
 fn next_live_expiry(workers: &FxHashMap<Key, Held>, expiries: &mut BTreeSet<(u64, Key)>) -> u64 {
     while let Some(&(at, key)) = expiries.first() {
-        if workers.get(&key).is_some_and(|h| h.valid_through == at) {
+        let current = workers.get(&key).map(|h| h.valid_through);
+        if current == Some(at) {
             return at;
         }
         expiries.pop_first();
+        if let Some(until) = current.filter(|&u| u != u64::MAX) {
+            expiries.insert((until, key));
+        }
     }
     u64::MAX
 }
@@ -2772,6 +2776,7 @@ impl Admitted {
             share_changed,
         } = kept;
         let latest = latest.as_deref();
+        let refresh = matches!(update, Update::Refresh);
         let (whole, given, published, is_sweep) = match update {
             Update::Join(loads) => (true, loads, latest, false),
             Update::Publication => (false, None, latest, false),
@@ -2905,6 +2910,9 @@ impl Admitted {
             }
             reopened |= self.restate_expired(workers, expiries, now_micros);
             next_live_expiry(workers, expiries)
+        } else if !whole && !refresh && published.is_none() {
+            reopened |= self.restate_expired(workers, expiries, now_micros);
+            next_live_expiry(workers, expiries)
         } else {
             let force_all = whole
                 && (!is_sweep
@@ -2929,8 +2937,9 @@ impl Admitted {
                 );
                 if whole || published.is_some() {
                     update_expiry(expiries, key, old, until);
-                } else if until != old && until != u64::MAX {
-                    expiries.insert((until, key));
+                    if is_sweep && old == until && until != u64::MAX {
+                        expiries.insert((until, key));
+                    }
                 }
                 through = through.min(until);
                 reopened |= woke;
@@ -2966,9 +2975,6 @@ impl Admitted {
             }
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
-                if held.valid_through != at {
-                    continue;
-                }
                 let (until, woke) =
                     held.refresh_until(key, now_micros, self.max_age_micros, &self.columns, false);
                 if until == 0 {

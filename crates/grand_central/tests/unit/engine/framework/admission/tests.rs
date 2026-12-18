@@ -20,8 +20,8 @@ use smg_worker::{
         counting_url_reads, no_health_check, ready_worker, WorkerMonitor, WorkerRegistry,
     },
     worker::{
-        LoadRecord, LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerSpec,
-        WorkerStatus,
+        LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse,
+        WorkerSpec, WorkerStatus,
     },
 };
 
@@ -3107,5 +3107,285 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
         admitted.kept.lock().expiries.len(),
         0,
         "sweep must prune retired and expired deadlines off the request path"
+    );
+}
+
+struct SignalSample(i32, f64);
+
+impl LoadRecord for SignalSample {
+    fn age(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn telemetry(&self) -> LoadTelemetry {
+        LoadTelemetry::all()
+    }
+    fn fields(&self) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            num_waiting_reqs: self.0,
+            values: vec![NamedValue {
+                name: "held".into(),
+                unit: "tokens".into(),
+                value: self.1,
+                age_ms: None,
+            }],
+            ..Default::default()
+        }
+    }
+    fn values_sent(&self) -> usize {
+        1
+    }
+    fn engine_silence(&self) -> Option<Duration> {
+        None
+    }
+    fn reports_every_step(&self) -> bool {
+        false
+    }
+    fn prefill_pending(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn mixed_age_signal_expiry_does_not_grow_expiries_during_refresh() {
+    use crate::load::signals::SignalColumn;
+
+    const FLEET: usize = 16;
+    const SIGNAL_AGE: Duration = Duration::from_secs(2);
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut fleet: Vec<Arc<dyn Worker>> = Vec::with_capacity(FLEET);
+    for at in 0..FLEET {
+        let w = ready_worker(&format!("http://mixed-age-{at}:8000"), MODEL);
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        fleet.push(w);
+    }
+    let other = ready_worker("http://mixed-age-other:8000", "model-b");
+    assert!(registry.register(Arc::clone(&other)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let held_col = SignalColumn::new("held", "tokens", 0, Some(2_000));
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.name_signals(std::slice::from_ref(&held_col));
+    let signal_rule = LoadLimitRule {
+        signals: [(held_col, 1.0)].into_iter().collect(),
+        ..load_limit(&[], 10.0, None)
+    };
+    admitted.admit(
+        "mixed",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 10.0, None), signal_rule],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "other",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 10.0, None)],
+        COUNT_ONLY,
+        [1],
+    );
+    let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
+    let list_a: Arc<[Arc<dyn Worker>]> = fleet.clone().into();
+    let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other)]);
+    let ids_b: Vec<_> = list_b.iter().map(|w| worker_id(&**w)).collect();
+
+    let counts = |a: &Admitted| -> Vec<u32> {
+        let mut out = Vec::new();
+        a.uses(|u| out.push(u.workers));
+        out
+    };
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for worker in &fleet {
+        monitor.apply_pushed_load(worker, 0, &SignalSample(1, 2.0), t0);
+    }
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+    admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
+    admitted.staffed(&lim_b, 0, (&list_b, &*ids_b, None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+    assert_eq!(counts(&admitted), [16, 16, 1]);
+    assert_eq!(admitted.kept.lock().expiries.len(), FLEET + 1);
+
+    // Phase 1: signal expiry during request refresh must not grow expiries; background publish promotes.
+    let t1 = t0 + SIGNAL_AGE + Duration::from_millis(1);
+    admitted.refresh(&clock, t1);
+    assert_eq!(counts(&admitted), [16, 0, 1]);
+    assert!(admitted.valid_through.load(Relaxed) > clock.micros(t1));
+    assert!(admitted.valid_through.load(Relaxed) <= clock.micros(t0 + MAX_AGE));
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        FLEET + 1,
+        "synchronous refresh must not insert successor deadlines into expiries"
+    );
+
+    let restates_before_pub = admitted
+        .member_of(&lim_a, 0, (ids_a[0], 0))
+        .expect("fleet[0]")
+        .load
+        .restating
+        .load(Relaxed);
+    let t_pub = t0 + Duration::from_secs(3);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t_pub);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t_pub);
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        FLEET + 1,
+        "background publish must promote successor deadlines in place without growing expiries"
+    );
+    assert_eq!(
+        admitted
+            .member_of(&lim_a, 0, (ids_a[0], 0))
+            .expect("fleet[0]")
+            .load
+            .restating
+            .load(Relaxed),
+        restates_before_pub,
+        "promoting a future successor deadline must not restate the worker again"
+    );
+    assert!(admitted.valid_through.load(Relaxed) <= clock.micros(t0 + MAX_AGE));
+
+    let t_exp = t0 + MAX_AGE + Duration::from_millis(1);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t_exp);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t_exp);
+    assert_eq!(
+        counts(&admitted),
+        [0, 0, 1],
+        "promoted report deadline must fire on incremental publication"
+    );
+
+    // Phase 2: sweep before any publication must also promote successor deadlines.
+    let t2 = t_exp + Duration::from_secs(1);
+    for worker in &fleet {
+        monitor.apply_pushed_load(worker, 0, &SignalSample(1, 2.0), t2);
+    }
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t2);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t2);
+    admitted.swept(&clock, t2);
+    assert_eq!(counts(&admitted), [16, 16, 1]);
+    assert_eq!(admitted.kept.lock().expiries.len(), FLEET + 1);
+
+    let t3 = t2 + SIGNAL_AGE + Duration::from_millis(1);
+    admitted.refresh(&clock, t3);
+    assert_eq!(counts(&admitted), [16, 0, 1]);
+    assert_eq!(admitted.kept.lock().expiries.len(), FLEET + 1);
+
+    let t_sweep = t2 + Duration::from_secs(3);
+    admitted.swept(&clock, t_sweep);
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        FLEET + 1,
+        "sweep must index successor deadlines after pruning expired refresh entries"
+    );
+
+    let t_pub2 = t2 + Duration::from_secs(4);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t_pub2);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t_pub2);
+    assert!(
+        admitted.valid_through.load(Relaxed) <= clock.micros(t2 + MAX_AGE),
+        "sweep-promoted deadlines must stay visible to subsequent incremental publishes"
+    );
+
+    let t_exp2 = t2 + MAX_AGE + Duration::from_millis(1);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t_exp2);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t_exp2);
+    assert_eq!(
+        counts(&admitted),
+        [0, 0, 1],
+        "sweep-promoted report deadline must fire on incremental publication"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn follower_publication_drains_forgotten_expiries_without_walking_workers() {
+    const FLEET: usize = 16;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(FLEET);
+    for at in 0..FLEET {
+        let w = ready_worker(&format!("http://follower-{at}:8000"), MODEL);
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        workers.push(w);
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(1, max_age);
+    admitted.admit(
+        "follower",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("admission");
+    let list: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    let ids: Vec<_> = list.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(&lim, 0, (&list, &*ids, None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+
+    admitted.hear_no_report();
+    assert_eq!(admitted.kept.lock().expiries.len(), FLEET);
+
+    let t1 = t0 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(2), t1);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t1);
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        0,
+        "follower publication must drain forgotten (0, key) entries via restate_expired"
+    );
+    assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+
+    let restates = admitted
+        .member_of(&lim, 0, (ids[0], 0))
+        .expect("worker 0")
+        .load
+        .restating
+        .load(Relaxed);
+    let t2 = t1 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(3), t2);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t2);
+    assert_eq!(admitted.kept.lock().expiries.len(), 0);
+    assert_eq!(
+        admitted
+            .member_of(&lim, 0, (ids[0], 0))
+            .expect("worker 0")
+            .load
+            .restating
+            .load(Relaxed),
+        restates
     );
 }
