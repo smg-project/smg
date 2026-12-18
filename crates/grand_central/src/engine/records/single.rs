@@ -35,10 +35,15 @@ pub(crate) fn pick_drawn(
     profile: AloneProfile,
     workers: &[Arc<dyn Worker>],
     live: &Live<'_>,
-    facts: &RequestFacts<'_>,
+    facts: &mut RequestFacts<'_>,
 ) -> Option<Target> {
     with_buffers(move |buffers: &mut Buffers| {
-        let Buffers { rows, scratch, .. } = buffers;
+        let Buffers {
+            rows,
+            scratch,
+            targets,
+            ..
+        } = buffers;
         let unsaid = pool.facts(live, false);
         if rows.len() < pool.len() {
             rows.resize(pool.len(), Candidate::default());
@@ -54,6 +59,7 @@ pub(crate) fn pick_drawn(
             rows,
             &mut write,
             scratch,
+            targets,
         );
         pool.paid(&singly);
         target
@@ -483,6 +489,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             whole,
             stands,
             scratch,
+            ..
         } = buffers;
         // No record says yet whether it carries a report: a draw reads that
         // fact of no pool.

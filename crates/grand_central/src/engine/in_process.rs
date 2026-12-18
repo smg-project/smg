@@ -2091,6 +2091,7 @@ impl Loaded<'_, '_> {
                     } else {
                         None
                     };
+                    let own = unfiled.as_ref().map_or(own, |unfiled| unfiled.loaded(own));
                     let sends_to = |target: &_| maker.sends_to(target);
                     let counted = || maker.session_counted_under();
                     let spec = &own.document.spec;
@@ -2485,7 +2486,7 @@ impl Loaded<'_, '_> {
         let engine = spec.engine();
         let records = members.records(spec, &self.clock);
         let (workers, rows) = (members.workers(), records.len());
-        let kept = self.document.reads_loads.then(|| self.loads.newest());
+        let kept = self.loads.newest_if(self.document.reads_loads);
         let loads = kept.as_ref().and_then(|newest| newest.as_ref());
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
@@ -2522,7 +2523,7 @@ impl Loaded<'_, '_> {
         if records.len() < super::framework::DRAW_FROM || records.has_ranks() {
             return None;
         }
-        let kept = self.document.reads_loads.then(|| self.loads.newest());
+        let kept = self.loads.newest_if(self.document.reads_loads);
         let loads = kept.as_ref().and_then(|newest| newest.as_ref());
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);

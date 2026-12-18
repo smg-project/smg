@@ -1,20 +1,31 @@
-shows: Under a passthrough profile every request goes to the first worker of the gateway's list, so one worker serves them all.
+shows: Under a passthrough profile every request goes to the first worker of the gateway's list, so the first worker registered serves them all, and the second takes over once the first leaves.
 
 workers:
   - name: a
   - name: b
+    joins: later
   - name: c
+    joins: later
 
 script:
+  # Register `b` then `c` after `a` so the gateway's list stands in order a, b, c.
+  - join: b
+  - join: c
   - send: { as: firsts, count: 20 }
+  - leave: a
+  - send: { as: seconds, count: 20 }
 
 expect:
-  # Which worker leads the list is the gateway's own order.
   - answers:
       of: firsts
       status: 200
-      one_worker: true
+      worker: { a: 20, b: 0, c: 0 }
+  - answers:
+      of: seconds
+      status: 200
+      worker: { a: 0, b: 20, c: 0 }
+  - received: { a: 20, b: 20, c: 0 }
   - metric:
       name: smg_worker_selection_total
       labels: { policy: first }
-      is: 20
+      is: 40

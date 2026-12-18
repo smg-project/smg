@@ -83,10 +83,9 @@ pub fn create_worker_registration_workflow(
     let settings = router_config.registration_settings();
     let startup_delay = Duration::from_secs(settings.startup_delay_secs);
 
-    // Step 0: Classify worker type (Local vs External). This is the entry step,
-    // so it carries the one-time startup grace period: leave the engine alone
-    // for `worker_startup_delay_secs` before the first probe, then let the
-    // downstream steps poll at the startup cadence.
+    // The entry step carries the one-time startup grace period: leave the engine alone for
+    // `worker_startup_delay_secs` before the first probe, then let the downstream steps poll at
+    // the startup cadence.
     let mut classify_worker_type = StepDefinition::new(
         "classify_worker_type",
         "Classify Worker Type",
@@ -119,13 +118,11 @@ pub fn create_worker_registration_workflow(
             creation: Some(ZMQ_LABELS_STEP),
         },
     )
-    // Step 0: Classify worker type (Local vs External)
     .add_step(classify_worker_type)
     // === LOCAL BRANCH ===
-    // Step 2c (ZMQ): what the gateway knows of a ZMQ worker ahead of its
-    // handshake. It waits on the crate's DP read, the last step of the
-    // crate's detection, so the two write the run's data one after the
-    // other. The crate's metadata read reads nothing for such a worker.
+    // The ZMQ label step: what the gateway knows of a ZMQ worker ahead of its handshake. It waits
+    // on the crate's DP read, the last step of the crate's detection, so the two write the run's
+    // data one after the other. The crate's metadata read reads nothing for such a worker.
     .add_step(
         StepDefinition::new(
             ZMQ_LABELS_STEP,
@@ -142,7 +139,6 @@ pub fn create_worker_registration_workflow(
     )
     .add_step(check_local_worker)
     // === EXTERNAL BRANCH ===
-    // Step 1 (external): Discover models from /v1/models
     .add_step(
         StepDefinition::new(
             "discover_models",
@@ -160,7 +156,6 @@ pub fn create_worker_registration_workflow(
         .with_failure_action(FailureAction::FailWorkflow)
         .depends_on(&["classify_worker_type"]),
     )
-    // Step 2 (external): Create external workers
     .add_step(
         StepDefinition::new(
             "create_external_workers",
@@ -172,7 +167,6 @@ pub fn create_worker_registration_workflow(
         .depends_on(&["discover_models"]),
     )
     // === SHARED (both branches converge) ===
-    // Step 4: Register workers
     .add_step(
         StepDefinition::new(
             REGISTER_WORKERS_STEP,
@@ -183,7 +177,6 @@ pub fn create_worker_registration_workflow(
         .with_failure_action(FailureAction::FailWorkflow)
         .depends_on(&[CHECK_LOCAL_WORKER_STEP, "create_external_workers"]),
     )
-    // Step 5a: Submit tokenizer job (local only)
     .add_step(
         StepDefinition::new(
             "submit_tokenizer_job",
@@ -194,7 +187,6 @@ pub fn create_worker_registration_workflow(
         .with_failure_action(FailureAction::ContinueNextStep)
         .depends_on(&[REGISTER_WORKERS_STEP]),
     )
-    // Step 5b: Update policies
     .add_step(
         StepDefinition::new(
             "update_policies",
@@ -205,7 +197,6 @@ pub fn create_worker_registration_workflow(
         .with_failure_action(FailureAction::ContinueNextStep)
         .depends_on(&[REGISTER_WORKERS_STEP]),
     )
-    // Step 5c: Activate workers
     .add_step(
         StepDefinition::new(
             ACTIVATE_WORKERS_STEP,
@@ -253,7 +244,6 @@ fn apply_engine_count(spec: &mut WorkerSpec, router: &RouterConfig, asker: &Work
     });
 }
 
-/// Create initial workflow data for the unified worker registration workflow.
 pub fn create_worker_workflow_data(
     mut config: WorkerSpec,
     registration_mode: WorkerRegistrationMode,
