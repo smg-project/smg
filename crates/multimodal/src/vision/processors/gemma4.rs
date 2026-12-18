@@ -729,7 +729,14 @@ fn stack<F: RgbSource>(
     // Reserve ahead of preflight to keep `ReserveRefused` before frame `ShapeError`; zero-fill
     // cold storage only after preflight so malformed batches pay no batch-wide clear.
     let mut values = scratch::try_reserve_f32_for_whole_write(elements).map_err(refused)?;
-    let layouts = preflight_layouts(frames, params, pixels)?;
+    let layouts = match preflight_layouts(frames, params, pixels) {
+        Ok(layouts) => layouts,
+        Err(error) => {
+            // Return the pooled buffer on refusal so the next request finds it warm.
+            scratch::give_f32(values);
+            return Err(error);
+        }
+    };
     if values.len() >= elements {
         values.truncate(elements);
     } else {

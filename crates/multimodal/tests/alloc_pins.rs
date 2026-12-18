@@ -1068,6 +1068,98 @@ fn gemma4_reserve_refusal_precedes_malformed_frame_shape_error() {
     }
 }
 
+/// A refused Gemma 4 batch returns its pooled `f32` buffer so the next valid batch stays warm.
+#[test]
+fn gemma4_refused_clip_returns_pooled_output_buffer_for_next_valid_clip() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let good: Vec<u8> = (0..48 * 48 * 3)
+        .map(|i| ((i * 19 + 7) % 251) as u8)
+        .collect();
+    let short = vec![11_u8; 48 * 48 * 3 - 3];
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let processor = Gemma4Processor::from_config_for(
+                    &PreProcessorConfig::default(),
+                    Modality::Video,
+                )
+                .expect("video processor");
+                let clip = VideoClipOptions::sampled_at(2.0);
+                let ok_frame = RgbFrameRef {
+                    width: 48,
+                    height: 48,
+                    data: &good,
+                };
+                let bad_frame = RgbFrameRef {
+                    width: 48,
+                    height: 48,
+                    data: &short,
+                };
+                // Warm the thread's F32_LOCAL pool with a 2-frame output buffer.
+                let warm = processor
+                    .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                    .expect("warm clip");
+                drop(
+                    warm.encoder_input
+                        .into_bytes_as(EncoderDtype::Float32)
+                        .expect("return warm"),
+                );
+
+                // Baseline: valid clip right after a valid clip reuses the warm buffer.
+                let (ok_out, ok_count) = counted(|| {
+                    processor
+                        .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                        .expect("valid after valid")
+                });
+                let ok_ptr = match &ok_out.encoder_input {
+                    EncoderInput::F32(arr) => arr.as_ptr() as usize,
+                    _ => panic!("expected F32"),
+                };
+                let ok_bytes = ok_out
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .expect("return ok");
+                assert_eq!(ok_count.large, 0, "warm valid clip must reuse: {ok_count:?}");
+
+                // Refused clip takes the pooled buffer and must hand it back on error.
+                let err = processor.preprocess_video_rgb(&[ok_frame, bad_frame], &clip);
+                assert!(matches!(err, Err(TransformError::ShapeError(_))), "{err:?}");
+
+                // Next valid clip must reuse the same warm buffer with identical allocation count.
+                let (after_out, after_count) = counted(|| {
+                    processor
+                        .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                        .expect("valid after refused")
+                });
+                let after_ptr = match &after_out.encoder_input {
+                    EncoderInput::F32(arr) => arr.as_ptr() as usize,
+                    _ => panic!("expected F32"),
+                };
+                let after_bytes = after_out
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .expect("return after");
+                assert_eq!(
+                    after_count.large, ok_count.large,
+                    "refused clip dropped warm buffer: ok={ok_count:?} after={after_count:?}"
+                );
+                assert_eq!(
+                    after_count.bytes, ok_count.bytes,
+                    "valid-after-refused allocated differently: ok={ok_count:?} after={after_count:?}"
+                );
+                assert_eq!(after_ptr, ok_ptr, "must reuse the same warm f32 buffer");
+                assert_eq!(after_bytes, ok_bytes, "bytes must match valid-after-valid");
+            })
+            .join()
+            .expect("warm refusal thread");
+    });
+}
+
 /// Five Gemma 4 images of distinct sizes (including shared-width and shared-height pairs)
 /// never evict kept resize kernel sets from `KEPT_KERNELS`.
 #[test]
