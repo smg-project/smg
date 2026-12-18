@@ -138,7 +138,7 @@ fn derived_ttl_keeps_slot_through_worker_hold() {
     );
 }
 
-/// With two slots, both reclaim under a short TTL and a later lease reuses a freed address.
+/// The recycle is not a one-slot artifact: with two slots, a later lease reuses a freed address.
 #[test]
 fn multi_slot_addresses_recycle_after_reclaim() {
     let pool = test_pool(2, 64);
