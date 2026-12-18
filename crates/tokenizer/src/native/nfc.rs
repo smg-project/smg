@@ -1,35 +1,31 @@
-//! The NFC quick check with its two per-character questions answered from
-//! bitmaps over the Basic Multilingual Plane: whether the character is the
-//! check's Yes, and whether its canonical combining class is zero. The
-//! library's check (`unicode_normalization_alignments::is_nfc_quick`) asks
-//! its perfect-hash tables both questions for every character, 15-20 ns a
-//! character on text that is not ASCII (a Cyrillic prompt spent half of its
-//! encode there: measured); here each is one bit of an 8 KiB bitmap (24 KiB
-//! for the three) that stays in the first cache levels, and ASCII is skipped
-//! eight bytes at a time. Nearly every character is Yes with combining class
-//! 0, so the third bitmap holds those and the walk reads that one bit per
-//! such character (the two bitmaps and a character decode per character
-//! were a third of a short Cyrillic encode: measured). Characters beyond
-//! ASCII come in runs (a word of Cyrillic or Arabic letters, a line of
-//! ideographs or syllables), and in a run the bit is found from the
-//! character's bytes as they stand, the bitmap's word from the first two
-//! and the bit from the last, with no code point put together (a decode
-//! and the bit read were twenty to thirty instructions a character, and
-//! the walk a sixth of a warm encode of a text whose bytes are half beyond
-//! ASCII: counted). The run is one loop, and its step is a constant of the
-//! character's length: a step whose length is looked up for each character
-//! chains two reads into every step (a table by lead byte took fewer
-//! instructions and more time: measured). A character that stands alone
-//! between ASCII ones (an accented letter, a quotation mark, a dash) is
-//! decoded and takes the same bit by its code point: a run's set-up and
-//! end cost such a character more than the decode, and natural
-//! Latin-script texts read more instructions when every character started
-//! a run (counted). So the first character after an ASCII one is decoded,
-//! and a run starts at a character that follows another beyond ASCII.
-//! The answers are the library's own,
-//! read from its functions once when the tables are built, and what the
-//! tables cannot settle (a Maybe, a character outside the plane) is handed
-//! back to the library.
+//! The NFC quick check with its two per-character questions answered from bitmaps over the
+//! Basic Multilingual Plane: whether the character is the check's Yes, and whether its canonical
+//! combining class is zero.
+//!
+//! - The library's check (`unicode_normalization_alignments::is_nfc_quick`) asks its
+//!   perfect-hash tables both questions for every character, 15-20 ns a character on text that is
+//!   not ASCII (a Cyrillic prompt spent half of its encode there: measured). Here each is one bit
+//!   of an 8 KiB bitmap (24 KiB for the three) that stays in the first cache levels.
+//! - ASCII is skipped eight bytes at a time.
+//! - Nearly every character is Yes with combining class 0, so the third bitmap holds those and
+//!   the walk reads that one bit per such character (two bitmaps and a decode per character were
+//!   a third of a short Cyrillic encode: measured).
+//! - Characters beyond ASCII come in runs. In a run the bit is found from the character's bytes
+//!   as they stand: the bitmap's word from the first two, the bit from the last, with no code
+//!   point put together (a decode and the bit read were twenty to thirty instructions a
+//!   character, and the walk a sixth of a warm encode of a text whose bytes are half beyond
+//!   ASCII: counted).
+//! - The run is one loop whose step is a constant of the character's length: a step whose length
+//!   is looked up chains two reads into every step (a table by lead byte took fewer instructions
+//!   and more time: measured).
+//! - A character that stands alone between ASCII ones (an accented letter, a quotation mark, a
+//!   dash) is decoded and takes the same bit by its code point: a run's set-up and end cost it
+//!   more than the decode, and natural Latin-script texts read more instructions when every
+//!   character started a run (counted). So the first character after an ASCII one is decoded,
+//!   and a run starts at a character that follows another beyond ASCII.
+//! - The answers are the library's own, read from its functions once when the tables are built.
+//!   What the tables cannot settle (a Maybe, a character outside the plane) is handed back to the
+//!   library.
 
 use std::borrow::Cow;
 
@@ -74,10 +70,9 @@ enum Stop {
     /// A character the tables cannot place: the library's Maybe.
     Unplaced(Unplaced),
     /// A mark below the class of the mark before it: the library's No.
-    /// Both marks lie in the stretch (`super::stretches`) that holds
-    /// `at`: the order starts anew at every character of class 0, and a
-    /// stretch ends at one and starts at one or at the start of the
-    /// walked text.
+    /// Both marks lie in the stretch (`super::stretches`) that holds `at`: the order starts anew
+    /// at every character of class 0, and a stretch ends at one and starts at one or at the
+    /// start of the walked text.
     OutOfOrder(Unplaced),
 }
 
@@ -87,12 +82,10 @@ fn ascii_end(bytes: &[u8], at: usize) -> usize {
     first_non_ascii_wide(&bytes[at..]).map_or(bytes.len(), |run| at + run)
 }
 
-/// The offset of the first byte of `bytes` outside ASCII, read sixteen
-/// bytes at a time, then eight, then one: `super::first_non_ascii`, which
-/// `super::stretches` keeps, widened for the long runs [`NfcQuick::walk`]
-/// skips. Out of line: inlined into the walk, with its many live values,
-/// the loop reloads its mask at every step (counted: a sixth more
-/// instructions a byte).
+/// The offset of the first byte of `bytes` outside ASCII, read sixteen bytes at a time, then
+/// eight, then one: `super::first_non_ascii` widened for the long runs [`NfcQuick::walk`] skips.
+/// Out of line: inlined into the walk, the loop reloads its mask at every step (counted: a sixth
+/// more instructions a byte).
 #[inline(never)]
 fn first_non_ascii_wide(bytes: &[u8]) -> Option<usize> {
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
@@ -123,13 +116,11 @@ struct Held {
     settled: bool,
 }
 
-/// The stretch of `text` that holds `place`, a stop of a walk of
-/// `text[from..]`: `super::stretches` from the cut (the ASCII character
-/// there with the run after it, or the run the walk started at; a stretch
-/// before it, settled or walked by the quick check, is placed already).
-/// The next stretch starts at an ASCII character or an ideograph, where the
-/// library's own walk starts afresh too: no composition or mark order
-/// crosses such a boundary.
+/// The stretch of `text` that holds `place`, a stop of a walk of `text[from..]`:
+/// `super::stretches` from the cut (the ASCII character there with the run after it, or the run
+/// the walk started at). A stretch before the cut, settled or walked by the quick check, is
+/// placed already. The next stretch starts at an ASCII character or an ideograph, where the
+/// library's own walk starts afresh too: no composition or mark order crosses such a boundary.
 fn held(text: &str, from: usize, place: Unplaced) -> Option<Held> {
     let Unplaced { cut, at } = place;
     let base = from + cut;
@@ -138,12 +129,9 @@ fn held(text: &str, from: usize, place: Unplaced) -> Option<Held> {
         cut <= at && from + at < bytes.len() && text.is_char_boundary(base),
         "a stop is a character of the walked text, its cut a character before it"
     );
-    // The stretch as `super::stretches` cuts it from the cut, read at once:
-    // from the last ASCII character before the run, that character and the
-    // run; from where the walk started or a run of ideographs ended, the
-    // run alone; either up to its first ASCII character or ideograph. Where
-    // that does not reach `at` (a run of ideographs first), the stretches
-    // from the cut are walked.
+    // Read at once: from the cut, the stretch up to its first ASCII character or ideograph (an
+    // ASCII cut with the run after it, else the run alone). If that does not reach `at` (a run of
+    // ideographs first), the stretches from the cut are walked.
     let end = match bytes[base] {
         byte if byte.is_ascii() => base + 1 + super::checked_run(&bytes[base + 1..]),
         _ => base + super::checked_run(&bytes[base..]),
@@ -202,11 +190,10 @@ impl NfcQuick {
         Self { plain, yes, marked }
     }
 
-    /// Whether `text` is in NFC: the quick check's walk, the library's
-    /// check on the one stretch that holds a character the walk cannot
-    /// place, and the walk again after that stretch. Out of line: the
-    /// encoder, its one caller, asks it once a text, and inlined there its
-    /// code would sit in the encoder's own function for that one call.
+    /// Whether `text` is in NFC: the quick check's walk, the library's check on the one stretch
+    /// that holds a character the walk cannot place, and the walk again after that stretch. Out
+    /// of line: its one caller, the encoder, asks once a text, and inlined its code would sit in
+    /// the encoder's own function.
     #[inline(never)]
     pub(super) fn is_nfc(&self, text: &str) -> bool {
         let mut from = 0;
@@ -214,16 +201,9 @@ impl NfcQuick {
             match self.check(&text[from..]) {
                 Ok(in_nfc) => return in_nfc,
                 Err(Unplaced { cut, at }) => {
-                    // The library reads the stretch that holds the character
-                    // (`super::stretches` from the cut: the ASCII character
-                    // there with the run after it, or the run the text
-                    // starts with; a stretch before it, settled or walked by
-                    // the quick check, is placed already), then the walk
-                    // resumes where the next stretch starts, an ASCII
-                    // character or an ideograph, where the library's own
-                    // walk starts afresh too: no composition or mark order
-                    // crosses such a boundary. Each step walks the text once
-                    // and the library reads each such stretch once.
+                    // The library reads the stretch that holds the character (found as in
+                    // `held`), then the walk resumes where the next stretch starts. Each step
+                    // walks the text once and the library reads each such stretch once.
                     let rest = &text[from + cut..];
                     let held = at - cut;
                     let Some((start, stretch, settled)) = super::stretches(rest)
@@ -240,17 +220,15 @@ impl NfcQuick {
         }
     }
 
-    /// The quick check of `text`: `Ok(true)` when it is in NFC, `Ok(false)`
-    /// when it is not, `Err(Unplaced)` when it cannot tell, as the library's
-    /// answers Yes, No and Maybe. The walk is the library's: a character
-    /// whose combining class is below the one before it and not zero makes
-    /// the text not NFC; the first character that is not Yes stops the walk
-    /// (a Maybe, which the library settles by normalizing; its No would be
-    /// No here too) and is reported with its start, `at`, and `cut`, the
-    /// start of the last ASCII character before it, or 0: the text before
-    /// the cut is Yes with combining class 0 throughout, an ASCII character
-    /// is the second element of no composition and reorders with nothing,
-    /// so the text is in NFC exactly when the text from the cut on is.
+    /// The quick check of `text`: `Ok(true)` when it is in NFC, `Ok(false)` when it is not,
+    /// `Err(Unplaced)` when it cannot tell, as the library's answers Yes, No and Maybe. A
+    /// character whose combining class is below the one before it and not zero makes the text not
+    /// NFC. The first character that is not Yes stops the walk (a Maybe, which the library settles
+    /// by normalizing; its No would be No here too) and is reported with its start, `at`, and
+    /// `cut`, the start of the last ASCII character before it, or 0. The text before the cut is
+    /// Yes with combining class 0 throughout, and an ASCII character is the second element of no
+    /// composition and reorders with nothing, so the text is in NFC exactly when the text from
+    /// the cut on is.
     pub(super) fn check(&self, text: &str) -> Result<bool, Unplaced> {
         let bytes = text.as_bytes();
         let mut at = 0;
@@ -258,8 +236,7 @@ impl NfcQuick {
         let mut last = 0u8;
         while at < bytes.len() {
             if bytes[at].is_ascii() {
-                // ASCII is Yes with combining class 0, every character of
-                // it: a byte, then whole words of it.
+                // ASCII is Yes with combining class 0: a byte, then whole words.
                 at += 1;
                 while let Some(word) = bytes.get(at..at + 8) {
                     let word = word.try_into().map_err(|_| Unplaced { cut, at })?;
@@ -276,27 +253,16 @@ impl NfcQuick {
                 if at == bytes.len() {
                     break;
                 }
-                // The character after the ASCII ones is decoded below, in
-                // this pass. In Latin-script text it stands alone between
-                // ASCII characters (an accented letter, a quotation mark, a
-                // dash), and a run's set-up and end cost such a character
-                // more than its decode: natural texts read more
-                // instructions when every character started a run
-                // (counted). Taking it here adds no test: where the walk
+                // The character after the ASCII ones is decoded below, not started as a run
+                // (see the module documentation). Taking it here adds no test: where the walk
                 // stands in its own control flow says what came before.
             } else {
-                // `at` is on the lead byte of a character right after
-                // another character beyond ASCII, or at the start of the
-                // text (a continuation byte follows a lead byte only, and
-                // the steps here are whole characters): a run. A character
-                // that is Yes with combining class 0, nearly every one, is
-                // one bit read from its bytes as they stand, and the step
-                // to the next is a constant of its arm: no length is looked
-                // up, so no character waits for a read before it. The
-                // three-byte arm is first, the long runs being ideographs
-                // and syllables; a character of the other length does not
-                // end the run, so a text that mixes the two stays in the
-                // loop.
+                // `at` is on the lead byte of a character right after another character beyond
+                // ASCII, or at the start of the text (a continuation byte follows a lead byte
+                // only, and the steps here are whole characters): a run. The step to the next
+                // character is a constant of its arm: no length is looked up, so no character
+                // waits for a read before it. The three-byte arm is first, the long runs being
+                // ideographs and syllables; a character of the other length does not end the run.
                 let mut rest = &bytes[at..];
                 loop {
                     match rest {
@@ -359,14 +325,12 @@ impl NfcQuick {
         Ok(true)
     }
 
-    /// `text` in NFC, borrowed when it is in NFC already. The quick check
-    /// walks the text (see [`Self::walk`]), and at each stop takes the
-    /// stretch (`super::stretches`) that holds it: a stretch with a mark out
-    /// of canonical order, or one the library finds not in NFC, is written
-    /// normalized, after the text since the last such stretch as it stands.
-    /// The stretches, and what each normalizes to, are those of
-    /// `super::normalize`'s stretch-wise path. The encoder asks it for the
-    /// gaps of a text [`Self::is_nfc`] refused.
+    /// `text` in NFC, borrowed when it is in NFC already. The quick check walks the text (see
+    /// [`Self::walk`]), and at each stop takes the stretch (`super::stretches`) that holds it: a
+    /// stretch with a mark out of canonical order, or one the library finds not in NFC, is
+    /// written normalized, after the text since the last such stretch as it stands. The
+    /// stretches, and what each normalizes to, are those of `super::normalize`'s stretch-wise
+    /// path.
     pub(super) fn normalize<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let mut owned: Option<String> = None;
         // The text before `copied` is in `owned`, when there is one.
@@ -404,18 +368,14 @@ impl NfcQuick {
         }
     }
 
-    /// The quick check of `text` as [`Self::check`] walks it: `Ok(())` when
-    /// it is in NFC, else a [`Stop`] at the first character the tables
-    /// cannot place (the library's Maybe) or the first mark out of
-    /// canonical order (its No), with the cut before it as `check` reports
-    /// it. Unlike `check`, it reads ASCII past its first two words by
-    /// [`first_non_ascii_wide`] (a call is worth it on a long run only) and
-    /// a run of ideographs (lead bytes E4 to E9, each of them plain) by
-    /// `super::ideograph_run` without reading the table, as
-    /// `super::stretches` does; the end of such a run is a cut, so a stop
-    /// after it reads no ideograph again. `check` is not built on it: the
-    /// encoder asks `check` of every text, and text in NFC read more
-    /// instructions under this walk's skips (counted).
+    /// The quick check of `text` as [`Self::check`] walks it: `Ok(())` when it is in NFC, else a
+    /// [`Stop`] at the first character the tables cannot place (the library's Maybe) or the first
+    /// mark out of canonical order (its No), with the cut before it as `check` reports it.
+    /// Unlike `check`, it reads ASCII past its first two words by [`first_non_ascii_wide`] (a call
+    /// is worth it on a long run only) and a run of ideographs (lead bytes E4 to E9, each of them
+    /// plain) by `super::ideograph_run` without reading the table, as `super::stretches` does;
+    /// the end of such a run is a cut. `check` is not built on it: the encoder asks `check` of
+    /// every text, and text in NFC read more instructions under this walk's skips (counted).
     #[inline(always)]
     fn walk(&self, text: &str) -> Result<(), Stop> {
         let bytes = text.as_bytes();
@@ -437,11 +397,9 @@ impl NfcQuick {
                     at += 8;
                     words += 1;
                     if words == 2 {
-                        // A long run: the shared scan, sixteen
-                        // bytes a step; a short one (a space between
-                        // words) stays in this loop, which costs it no call.
-                        // Two words is a tuning value: no byte depends on
-                        // it, and no test pins it.
+                        // A long run: the shared scan, sixteen bytes a step; a short one (a
+                        // space between words) stays in this loop, which costs it no call. Two
+                        // words is a tuning value: no byte depends on it, and no test pins it.
                         at = ascii_end(bytes, at);
                         break;
                     }
@@ -525,12 +483,10 @@ impl NfcQuick {
         Ok(())
     }
 
-    /// Whether the bit that the continuation byte `last` names in the word
-    /// `word` of `plain` is set. A word of the bitmap holds 64 characters,
-    /// the six bits of a continuation byte: the lead byte and the first
-    /// continuation byte of three name the word (the lead byte alone of
-    /// two) and the last byte names the bit, so no code point is put
-    /// together.
+    /// Whether the bit that the continuation byte `last` names in the word `word` of `plain` is
+    /// set. A word holds 64 characters, the six bits of a continuation byte: the lead byte and,
+    /// of three, the first continuation byte name the word (the lead byte alone, of two), and
+    /// `last` names the bit, so no code point is put together.
     #[inline(always)]
     fn plain_bit(&self, word: usize, last: u8) -> bool {
         (self.plain[word & (WORDS - 1)] >> (last & 0x3F)) & 1 != 0
@@ -606,12 +562,9 @@ mod tests {
                 alone,
                 "U+{code:04X}"
             );
-            // Alone, after a letter, before one, twice over, and twice over
-            // between letters (the first is decoded, the second starts a
-            // run); then inside a run, after a two-byte letter and after a
-            // three-byte one (of two letters behind an ASCII one the first
-            // is decoded and the second starts the run), and in the middle
-            // of a run that mixes the two lengths.
+            // Alone, after a letter, before one, twice over, and twice over between letters (the
+            // first is decoded, the second starts a run); inside a run after a two-byte and a
+            // three-byte letter, and in a run that mixes the two lengths.
             for text in [
                 format!("{ch}"),
                 format!("a{ch}"),
@@ -704,10 +657,10 @@ mod tests {
         }
     }
 
-    /// That the quick normalizer gives the library's NFC of `text`, borrowed
-    /// exactly when nothing changed, and that its walk answers as the check
-    /// does (Yes, No, or Maybe at the same character; the cuts may differ,
-    /// the walk has more of them); returns whether the text changed.
+    /// That the quick normalizer gives the library's NFC of `text`, borrowed exactly when
+    /// nothing changed, and that its walk answers as the check does (Yes, No or Maybe at the
+    /// same character; the cuts may differ, the walk has more of them); returns whether the text
+    /// changed.
     fn assert_normalizes_as_the_library(quick: &NfcQuick, text: &str) -> bool {
         let (check, walk) = (quick.check(text), quick.walk(text));
         let agree = match (check, walk) {
@@ -729,9 +682,8 @@ mod tests {
 
     #[test]
     fn the_ascii_end_is_the_first_byte_beyond_ascii_from_where_it_starts() {
-        // A byte beyond ASCII at each place of three blocks of sixteen, or
-        // none, read from each start: either side of every word and block
-        // boundary.
+        // A byte beyond ASCII at each place of three blocks of sixteen, or none, read from each
+        // start: either side of every word and block boundary.
         for len in 0..48usize {
             for stop in (0..len).map(Some).chain([None]) {
                 let mut bytes = vec![b'a'; len];
@@ -757,12 +709,11 @@ mod tests {
             let Some(ch) = char::from_u32(code) else {
                 continue;
             };
-            // Alone, after a letter, twice over between letters, after a
-            // base letter and between marks out of order; within the plane
-            // also in runs of both lengths, and twice with a long stretch
-            // of ASCII and one of ideographs between (the stretches the
-            // walk skips by its scans). Beyond the plane the first five,
-            // where the walk asks the library of each character.
+            // Alone, after a letter, twice between letters, after a base letter and between
+            // marks out of order; within the plane also in runs of both lengths, and twice with
+            // a long stretch of ASCII and one of ideographs between (the stretches the walk
+            // skips by its scans). Beyond the plane the first five, where the walk asks the
+            // library of each character.
             for text in [
                 format!("{ch}"),
                 format!("a{ch}"),
@@ -914,10 +865,9 @@ mod tests {
             // A mark, an ideograph placed by its bit, a mark of a lower
             // class: the ideograph starts the order anew.
             ("ก\u{E48}漢\u{E38}", Ok(true)),
-            // A word of Arabic letters, two bytes each, is a run the walk
-            // places a bit a letter: the run ends at a blank, at marks in
-            // canonical order, at marks out of it (the library's No) and
-            // at a mark the library calls Maybe.
+            // A word of Arabic letters, two bytes each, is a run the walk places a bit a
+            // letter: it ends at a blank, at marks in canonical order, at marks out of it (the
+            // library's No) and at a mark the library calls Maybe.
             (
                 "\u{633}\u{644}\u{627}\u{645} \u{639}\u{644}\u{64A}\u{643}\u{645}",
                 Ok(true),
@@ -932,9 +882,9 @@ mod tests {
             // Single characters between ASCII ones, each decoded: an
             // accented letter, a dash.
             ("caf\u{E9} \u{2014} na\u{EF}ve", Ok(true)),
-            // A run that mixes two-byte and three-byte letters is one run;
-            // marks out of order after it are the library's No, and a mark
-            // after an ASCII letter behind it is reported from that letter.
+            // A run that mixes two-byte and three-byte letters is one run; marks out of order
+            // after it are the library's No, and a mark after an ASCII letter behind it is
+            // reported from that letter.
             ("\u{436}\u{3042}\u{436}\u{3042}", Ok(true)),
             ("\u{436}\u{3042}\u{E48}\u{E38}", Ok(false)),
             ("a\u{436}\u{3042}x\u{301}", Err(Unplaced { cut: 6, at: 7 })),
