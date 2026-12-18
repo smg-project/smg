@@ -1037,6 +1037,7 @@ type TokenizerStream<T> = std::pin::Pin<Box<dyn futures::Stream<Item = Result<T,
 struct CountingTokenizerEngine {
     calls: Arc<AtomicUsize>,
     bundle: Option<Arc<StreamBundle>>,
+    expected_api_key: Option<String>,
 }
 
 #[tonic::async_trait]
@@ -1120,9 +1121,20 @@ impl TokenSpeedScheduler for CountingTokenizerEngine {
 
     async fn get_tokenizer(
         &self,
-        _request: Request<common::GetTokenizerRequest>,
+        request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(expected) = &self.expected_api_key {
+            let expected_header = format!("Bearer {expected}");
+            let authorized = request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                == Some(expected_header.as_str());
+            if !authorized {
+                return Err(Status::unauthenticated("invalid api key"));
+            }
+        }
         let Some(bundle) = &self.bundle else {
             return Err(Status::unimplemented("no tokenizer bundle"));
         };
@@ -1139,8 +1151,13 @@ impl TokenSpeedScheduler for CountingTokenizerEngine {
 async fn spawn_tokenizer_engine(
     calls: Arc<AtomicUsize>,
     bundle: Option<Arc<StreamBundle>>,
+    expected_api_key: Option<String>,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-    let service = TokenSpeedSchedulerServer::new(CountingTokenizerEngine { calls, bundle });
+    let service = TokenSpeedSchedulerServer::new(CountingTokenizerEngine {
+        calls,
+        bundle,
+        expected_api_key,
+    });
     let router = tonic::transport::Server::builder().add_service(service);
     serve_on_loopback(router).await
 }
@@ -1164,14 +1181,17 @@ fn dp_ranks_of_one_engine_deduplicate_to_one_tokenizer_worker_preserving_ready_p
             .build();
         workers.register(Arc::new(worker)).unwrap();
     }
-    let second_engine = BasicWorkerBuilder::new("grpc://127.0.0.1:31021")
-        .worker_type(WorkerType::Regular)
-        .connection_mode(ConnectionMode::Grpc)
-        .model(ModelCard::new("m"))
-        .health_config(no_health_check())
-        .status(WorkerStatus::Pending)
-        .build();
-    workers.register(Arc::new(second_engine)).unwrap();
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:31021")
+            .dp_config(rank, 2)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Pending)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
 
     let selected = tokenizer_workers(&workers, "m");
     let summary: Vec<_> = selected
@@ -1191,7 +1211,7 @@ fn dp_ranks_of_one_engine_deduplicate_to_one_tokenizer_worker_preserving_ready_p
 async fn dp_ranks_of_one_failing_engine_query_get_tokenizer_once_before_failover() {
     let failing_calls = Arc::new(AtomicUsize::new(0));
     let (failing_addr, failing_server) =
-        spawn_tokenizer_engine(Arc::clone(&failing_calls), None).await;
+        spawn_tokenizer_engine(Arc::clone(&failing_calls), None, None).await;
 
     let dir = test_support::tokenizer_dir();
     let bundle = bundle_of([(
@@ -1200,7 +1220,7 @@ async fn dp_ranks_of_one_failing_engine_query_get_tokenizer_once_before_failover
     )]);
     let serving_calls = Arc::new(AtomicUsize::new(0));
     let (serving_addr, serving_server) =
-        spawn_tokenizer_engine(Arc::clone(&serving_calls), Some(Arc::new(bundle))).await;
+        spawn_tokenizer_engine(Arc::clone(&serving_calls), Some(Arc::new(bundle)), None).await;
 
     let workers = WorkerRegistry::new();
     for rank in 0..4 {
@@ -1235,4 +1255,87 @@ async fn dp_ranks_of_one_failing_engine_query_get_tokenizer_once_before_failover
     assert_eq!(tokenizer.token_to_id("hello"), Some(0));
     assert_eq!(failing_calls.load(Ordering::SeqCst), 1);
     assert_eq!(serving_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn dp_ranks_with_distinct_runtime_or_api_key_remain_separate_tokenizer_workers() {
+    let workers = WorkerRegistry::new();
+    for (rank, runtime, key) in [
+        (0, RuntimeType::TokenSpeed, "stale-key"),
+        (1, RuntimeType::TokenSpeed, "stale-key"),
+        (2, RuntimeType::TokenSpeed, "valid-key"),
+        (3, RuntimeType::Sglang, "stale-key"),
+    ] {
+        let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:31022")
+            .dp_config(rank, 4)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(runtime)
+            .api_key(key)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let selected = tokenizer_workers(&workers, "m");
+    let summary: Vec<_> = selected
+        .iter()
+        .map(|worker| {
+            (
+                worker.metadata().spec.runtime_type,
+                worker.api_key().map(String::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (RuntimeType::TokenSpeed, Some("stale-key")),
+            (RuntimeType::TokenSpeed, Some("valid-key")),
+            (RuntimeType::Sglang, Some("stale-key")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
+    let dir = test_support::tokenizer_dir();
+    let bundle = bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+    )]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_tokenizer_engine(
+        Arc::clone(&calls),
+        Some(Arc::new(bundle)),
+        Some("valid-key".to_string()),
+    )
+    .await;
+
+    let workers = WorkerRegistry::new();
+    for rank in 0..4 {
+        let key = if rank == 3 { "valid-key" } else { "stale-key" };
+        let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .dp_config(rank, 4)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .api_key(key)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+        .await
+        .expect("failover to rank with valid key should succeed");
+
+    server.abort();
+
+    assert_eq!(tokenizer.token_to_id("hello"), Some(0));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
