@@ -1154,6 +1154,68 @@ fn gemma4_good_then_bad_video_clip_evicts_no_kept_kernels() {
     }
 }
 
+/// A Gemma 4 shared kernel for `[A, A, B, C]` drops after the second `A` so peak live bytes on
+/// wide images (> 4 MiB kernels) stay at one kernel above the batch tensor.
+#[test]
+fn gemma4_shared_wide_kernel_drops_before_unrelated_later_images() {
+    use common::counting_alloc::HELD_BYTES;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = PreProcessorConfig::from_json(r#"{"max_soft_tokens":70}"#).expect("config");
+    let processor = Gemma4Processor::from_config_for(&config, Modality::Image).expect("processor");
+    let wide = |w: u32| {
+        let raw: Vec<u8> = (0..(w as usize) * 3).map(|i| (i % 251) as u8).collect();
+        DynamicImage::ImageRgb8(RgbImage::from_raw(w, 1, raw).expect("rgb"))
+    };
+    let (a, b, c, d) = (wide(200_000), wide(199_999), wide(199_998), wide(199_997));
+    let peak_of = |batch: &[&DynamicImage]| -> (Vec<u8>, usize) {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let [held, _] = HELD_BYTES.get();
+                    HELD_BYTES.set([held, held]);
+                    let out = processor
+                        .preprocess(batch)
+                        .expect("wide batch")
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::Float32)
+                        .expect("f32 bytes");
+                    let [_, peak] = HELD_BYTES.get();
+                    (out, peak.saturating_sub(held))
+                })
+                .join()
+                .expect("peak thread")
+        })
+    };
+    let (_, one_off_peak) = peak_of(&[&a, &b, &c, &d]);
+    let (aabc_bytes, aabc_peak) = peak_of(&[&a, &a, &b, &c]);
+    assert!(
+        aabc_peak <= one_off_peak + 256 * 1024,
+        "[A, A, B, C] peak {aabc_peak} exceeded one-off peak {one_off_peak} by > 256 KiB"
+    );
+    let mut expected = Vec::with_capacity(aabc_bytes.len());
+    for img in [&a, &a, &b, &c] {
+        expected.extend_from_slice(
+            &processor
+                .preprocess(&[img])
+                .expect("single wide")
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .expect("f32"),
+        );
+    }
+    assert!(
+        aabc_bytes == expected,
+        "[A, A, B, C] bytes must match single-image calls"
+    );
+}
+
 /// The Inkling processor's rescaled path walks the resized image where the resize left it:
 /// it allocates what the resize and the plain preprocess of the resized image allocate,
 /// less the one copy the plain path takes of an RGB8 image, three bytes a pixel.

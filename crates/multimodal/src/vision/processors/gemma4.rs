@@ -528,6 +528,16 @@ impl<'a> BatchEncoder<'a> {
         let filter = self.pixels.filter;
         let shared = self.shared_resize(share, (src_w, src_h), &layout);
         let data = layout.pixels_shared(raw, source_w, source_h, filter, shared)?;
+        // Drop a shared kernel once its last matching frame finishes so wide kernels do not stay
+        // live across unrelated later frames.
+        if !share
+            && self
+                .shared
+                .as_ref()
+                .is_some_and(|kernels| kernels.takes(src_w, src_h))
+        {
+            self.shared = None;
+        }
         let params = self.params;
         let written = if let Some(writer) = self.writer() {
             write_patches_with_writer(writer, &data, &layout, params, band)
