@@ -747,7 +747,8 @@ fn encode<const IS_VIDEO: bool, F: RgbSource>(
                         }
                         let (red, rest) = patch.split_at_mut(channel);
                         let (green, blue) = rest.split_at_mut(channel);
-                        // Two arms so the splitter is chosen once per sub-patch, outside the frame loop.
+                        // Two arms choose the splitter once per sub-patch,
+                        // outside the frame loop.
                         if full && short_rows {
                             let first = (top * content_w + left) * 3;
                             for (temporal, raw) in prepared.iter().enumerate() {
