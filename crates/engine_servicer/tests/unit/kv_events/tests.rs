@@ -3909,12 +3909,13 @@ async fn the_live_copies_of_replayed_batches_are_the_engines_progress_once() {
     );
 }
 
-/// A stale frame of an earlier publisher under a replayed sequence, queued
-/// before the replayed batches' live copies, is a duplicate but not the
-/// engine's progress, and does not take the credit of the copies that
-/// follow it.
+/// A live frame under a replayed sequence with another payload than the
+/// replay's, queued before the replayed batches' live copies, is a duplicate
+/// that the replay cannot vouch for: a restarted publisher's first batch
+/// or a stale frame of an earlier one. It is the engine's progress, as a
+/// live frame, but not a copy, so the copies after it are progress too.
 #[tokio::test]
-async fn a_stale_frame_under_a_replayed_sequence_is_not_the_engines_progress() {
+async fn a_differing_frame_under_a_replayed_sequence_takes_no_copys_progress() {
     let loads = StubLoads::new(1, 0);
     let mut lab = start_lab_unanswered(100, true).await;
     lab.relay.set_load_source(Arc::<StubLoads>::clone(&loads));
@@ -3928,7 +3929,7 @@ async fn a_stale_frame_under_a_replayed_sequence_is_not_the_engines_progress() {
         .await;
     lab.publish(2, &current(2)).await;
     wait_relayed(&lab.relay, 3).await;
-    wait_progress(&loads, 3).await;
+    wait_progress(&loads, 4).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let counts = lab.relay.counts();
     assert_eq!(
@@ -3937,8 +3938,31 @@ async fn a_stale_frame_under_a_replayed_sequence_is_not_the_engines_progress() {
             counts.live_duplicates,
             counts.publisher_restarts
         ),
-        (3, 3, 0),
-        "the two copies and the new batch, not the stale frame: {counts:?}"
+        (4, 3, 0),
+        "the differing frame, the two copies and the new batch: {counts:?}"
+    );
+}
+
+/// A restarted publisher whose first live batch lands non-clearing on the
+/// sequence the replay ended on, with another payload: read by its sequence
+/// as a duplicate, but the engine's progress, since it is a live frame.
+#[tokio::test]
+async fn a_restarted_publishers_batch_at_the_replays_last_sequence_is_progress() {
+    let loads = StubLoads::new(1, 0);
+    let mut lab = start_lab_unanswered(100, true).await;
+    lab.relay.set_load_source(Arc::<StubLoads>::clone(&loads));
+    let request = lab.replay_requested(0).await;
+    lab.send_replay(&request, &[(0, store_payload(1.0, &[-1], None))])
+        .await;
+    wait_relayed(&lab.relay, 1).await;
+    assert_eq!(loads.progress(), 0, "the replay is not progress");
+    lab.publish(0, &store_payload(2.0, &[-2], None)).await;
+    wait_progress(&loads, 1).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (counts.live_duplicates, counts.publisher_restarts),
+        (1, 0),
+        "{counts:?}"
     );
 }
 

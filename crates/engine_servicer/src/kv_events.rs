@@ -1115,11 +1115,22 @@ impl ReplayedAhead {
     }
 
     /// A live batch under the replayed `seq` was read with `payload`: whether
-    /// it is the live copy (the replayed payload) and the first copy past the
-    /// ones read before (a repeat of a copy is not, nor a stale frame of an
-    /// earlier publisher under that sequence).
+    /// it is the engine's progress. The live copy (the replayed payload) is,
+    /// once: the first copy past the ones read before, not a repeat of one.
+    /// Another payload is a live frame the replay cannot vouch for (a
+    /// restarted publisher's, or a stale one of an earlier publisher): it
+    /// is progress too, but not a copy, so it takes no copy's credit.
     fn copy_read(&mut self, seq: u64, payload: &[u8]) -> bool {
-        if !self.holds(seq, payload) || self.copied_through.is_some_and(|through| seq <= through) {
+        let Ok(at) = self
+            .digests
+            .binary_search_by_key(&seq, |(sequence, _)| *sequence)
+        else {
+            return false;
+        };
+        if self.digests[at].1 != PayloadDigest::of(payload) {
+            return true;
+        }
+        if self.copied_through.is_some_and(|through| seq <= through) {
             return false;
         }
         self.copied_through = Some(seq);
