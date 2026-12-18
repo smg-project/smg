@@ -11493,9 +11493,8 @@ impl Engine {
     /// places put on it, and so is every worker by a stage that a pushed
     /// document brings ([`Self::succeed`] takes over what the standing
     /// counts hold). Each is short by those sends until a report of the
-    /// worker sampled behind them states them. No profile of such a
-    /// document writes a time limit of a send: the validation refuses one
-    /// where no stage of the profile reads the count.
+    /// worker sampled behind them states them, or until `sent_ttl_ms` lets a
+    /// counted send go where the profile bound to a load limit sets one.
     /// Under `sent.in_flight`, an unleased single placement must preserve its
     /// engine notification target even when no admission pool has listed its
     /// worker yet: a sibling admission may join the worker before the
