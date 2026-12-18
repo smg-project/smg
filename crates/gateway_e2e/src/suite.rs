@@ -29,10 +29,15 @@ use crate::{
     trace,
 };
 
-/// How long one cell may take, from the start of its bed to its last check.
+/// How long one run of a cell (its own spec, or one `not_under` spec) may
+/// take, from the start of its bed to its last check.
 const CELL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The file of a cell's run folder that holds what the run saw.
 const SEEN_FILE: &str = "seen.json";
+/// The file of a `not_under` run folder that holds the expectations that failed.
+const FINDINGS_FILE: &str = "findings.json";
+/// Subfolder of a cell's run folder holding runs of its `not_under` specs.
+const NOT_UNDER_DIR: &str = "not-under";
 /// How many links the way to a cell's file may hold: a system the harness
 /// runs on follows no more on one path.
 const LINKS: usize = 40;
@@ -183,9 +188,10 @@ fn inside(name: &str, out: &Path) -> Result<()> {
 /// name and its run folder, made already: only a folder that stands says
 /// what it is on the file system. Each is read once, and a read that fails
 /// ends the run: a folder that was not read is not taken for the cell's own.
-fn unshared(made: &[(&str, PathBuf)]) -> Result<()> {
+fn unshared<S: AsRef<str>>(made: &[(S, PathBuf)]) -> Result<()> {
     let mut read = HashMap::new();
     for (name, dir) in made {
+        let name = name.as_ref();
         let gone = || format!("the run folder {} does not stand", dir.display());
         if let Some(twin) = read.insert(identity(dir)?.with_context(gone)?, name) {
             let dir = dir.display();
@@ -193,6 +199,14 @@ fn unshared(made: &[(&str, PathBuf)]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn not_under_rel(cell_name: &str, file: &str) -> String {
+    format!("{cell_name}/{NOT_UNDER_DIR}/{file}")
+}
+
+fn not_under_dir(cell_dir: &Path, file: &str) -> PathBuf {
+    cell_dir.join(NOT_UNDER_DIR).join(file)
 }
 
 /// Refuses a run in which a cell's file, or a link on the way to it, stands
@@ -399,6 +413,9 @@ where
         let of = || format!("the cell {}", cell.name);
         inside(&cell.name, &settings.out).with_context(of)?;
         cell.check().with_context(of)?;
+        for file in cell.cell.not_under_files() {
+            inside(&not_under_rel(&cell.name, file), &settings.out).with_context(of)?;
+        }
     }
     // Each named cell's run folder is made, or taken as the harness's own,
     // here, ahead of every cell: two names are one where the file system of
@@ -411,7 +428,13 @@ where
     for cell in by_depth {
         let dir = settings.out.join(&cell.name);
         bed::own_run_folder(&dir).with_context(|| format!("the cell {}", cell.name))?;
-        made.push((cell.name.as_str(), dir));
+        made.push((cell.name.clone(), dir.clone()));
+        for file in cell.cell.not_under_files() {
+            let sub = not_under_dir(&dir, file);
+            bed::own_run_folder(&sub)
+                .with_context(|| format!("the cell {} (`not_under` `{file}`)", cell.name))?;
+            made.push((not_under_rel(&cell.name, file), sub));
+        }
     }
     unshared(&made)?;
     let client = http::client()?;
@@ -501,10 +524,11 @@ where
     })
 }
 
-/// Runs one cell: its bed, its script, its checks. A cell that could not
-/// run to its end (a program that did not come up, a step that failed, the
-/// cell's time ran out) has that as its one finding. Only a run starts it,
-/// behind the run's own read of every cell's files.
+/// Runs one cell: its bed, its script, its checks, then each `not_under`
+/// neighbouring spec when the cell's own run passes. A run that could not
+/// finish (a program that did not come up, a step that failed, the run's time
+/// ran out) records that as a finding. Only a run starts it, behind the run's
+/// own read of every cell's files.
 async fn one(
     cell: &Loaded,
     settings: &Settings,
@@ -513,9 +537,14 @@ async fn one(
 ) -> Outcome {
     let start = Instant::now();
     let dir = settings.out.join(&cell.name);
-    let findings = match timeout(
+    for file in cell.cell.not_under_files() {
+        let sub = not_under_dir(&dir, file);
+        let _ = files::make_way(&sub.join(SEEN_FILE));
+        let _ = files::make_way(&sub.join(FINDINGS_FILE));
+    }
+    let mut findings = match timeout(
         CELL_TIMEOUT,
-        findings(cell, settings, &dir, client, cleanup_errors),
+        findings(cell, settings, &dir, client, Arc::clone(&cleanup_errors)),
     )
     .await
     {
@@ -527,12 +556,108 @@ async fn one(
             CELL_TIMEOUT.as_secs()
         )],
     };
+    if findings.is_empty() {
+        for file in cell.cell.not_under_files() {
+            let sub = not_under_dir(&dir, file);
+            let sub_path = sub.display();
+            match timeout(
+                CELL_TIMEOUT,
+                not_under_findings(
+                    cell,
+                    file,
+                    settings,
+                    &sub,
+                    client,
+                    Arc::clone(&cleanup_errors),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(mut sub_findings)) => findings.append(&mut sub_findings),
+                Ok(Err(error)) => findings.push(format!(
+                    "`not_under` `{file}`: did not run to its end: {error:#} (see {sub_path})"
+                )),
+                Err(_) => findings.push(format!(
+                    "`not_under` `{file}`: did not end within {} s (see {sub_path})",
+                    CELL_TIMEOUT.as_secs()
+                )),
+            }
+        }
+    }
     Outcome {
         name: cell.name.clone(),
         findings,
         took: start.elapsed(),
         dir,
     }
+}
+
+/// Builds a copy of `cell` running one `not_under` neighbouring spec.
+fn neighbor_cell(cell: &Loaded, file: &str) -> Result<Loaded> {
+    let spec_text = cell
+        .specs
+        .get(file)
+        .with_context(|| format!("the cell loaded no `not_under` spec `{file}`"))?
+        .clone();
+    let mut neighbor = cell.clone();
+    neighbor.cell.not_under = None;
+    neighbor.spec_text = spec_text;
+    neighbor.specs.clear();
+    Ok(neighbor)
+}
+
+/// Runs `cell` under one `not_under` neighbouring spec and requires its
+/// expectations to fail while its invariants still hold.
+async fn not_under_findings(
+    cell: &Loaded,
+    file: &str,
+    settings: &Settings,
+    dir: &Path,
+    client: &Client,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
+) -> Result<Vec<String>> {
+    let neighbor = neighbor_cell(cell, file)?;
+    bed::own_run_folder(dir)?;
+    files::make_way(&dir.join(SEEN_FILE))?;
+    files::make_way(&dir.join(FINDINGS_FILE))?;
+    let mut bed =
+        Bed::start_reporting(&neighbor, &settings.programs, dir, client, cleanup_errors).await?;
+    let result = eval_not_under_on_bed(&neighbor, file, dir, &mut bed, client).await;
+    bed.stop().await;
+    result
+}
+
+/// Runs the script, expectations, and invariants on an already-started
+/// neighbouring bed. Fails when any request gets no answer, when every
+/// expectation passes, or when any invariant breaks.
+async fn eval_not_under_on_bed(
+    neighbor: &Loaded,
+    file: &str,
+    dir: &Path,
+    bed: &mut Bed,
+    client: &Client,
+) -> Result<Vec<String>> {
+    let seen = script::run(&neighbor.cell, bed, client).await?;
+    write_seen(dir, &seen)?;
+    for (of, got) in &seen.answers {
+        if let Some(answer) = got.iter().find(|answer| !answer.came()) {
+            bail!("the send `{of}` got no answer: {}", answer.in_short());
+        }
+    }
+    let fill = |text: &str| script::fill(text, None, bed);
+    let expect_findings = expect::check(&neighbor.cell.expect, &seen, &fill);
+    write_findings(dir, &expect_findings)?;
+    let mut findings = Vec::new();
+    let dir_path = dir.display();
+    if expect_findings.is_empty() {
+        findings.push(format!(
+            "`not_under` `{file}`: the cell passed under this neighbouring spec, where it must fail (see {dir_path})"
+        ));
+    }
+    for inv in invariants::check(neighbor, &seen, bed, client).await {
+        findings.push(format!("`not_under` `{file}`: {inv} (see {dir_path})"));
+    }
+    Ok(findings)
 }
 
 /// The findings of one cell's run. The run writes over the files an earlier
@@ -612,6 +737,13 @@ async fn run_on_bed(
 fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
     let file = dir.join(SEEN_FILE);
     let text = serde_json::to_string_pretty(seen).map_err(|error| anyhow!(error))?;
+    files::publish(&file, text.as_bytes())
+}
+
+/// Writes the expectation findings of a `not_under` run into its run folder.
+fn write_findings(dir: &Path, findings: &[String]) -> Result<()> {
+    let file = dir.join(FINDINGS_FILE);
+    let text = serde_json::to_string_pretty(findings).map_err(|error| anyhow!(error))?;
     files::publish(&file, text.as_bytes())
 }
 
