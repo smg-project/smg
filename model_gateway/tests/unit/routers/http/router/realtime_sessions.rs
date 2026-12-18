@@ -545,3 +545,154 @@ async fn a_set_up_whose_wait_runs_out_is_answered_429() {
     engine.admission_load_limits(|line| lines.push((line.used, line.ceiling)));
     assert_eq!(lines, [(1.0, 1.0)], "the session's send stands");
 }
+
+#[tokio::test]
+async fn a_realtime_miss_does_not_forward_caller_credentials_to_external_workers() {
+    use std::sync::Mutex;
+
+    use axum::{
+        http::{header::AUTHORIZATION, HeaderValue},
+        routing::{get, post},
+        Json,
+    };
+    use openai_protocol::worker::WorkerSpec;
+
+    let credentials_of = |headers: &HeaderMap| -> Vec<String> {
+        ["authorization", "x-api-key", "x-goog-api-key"]
+            .into_iter()
+            .filter_map(|name| {
+                headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(|value| format!("{name}={value}"))
+            })
+            .collect()
+    };
+
+    let local_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let anthropic_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let gemini_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let app = axum::Router::new()
+        .route(
+            "/local/v1/realtime/sessions",
+            post({
+                let seen = Arc::clone(&local_seen);
+                move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock()
+                            .expect("local lock")
+                            .push(credentials_of(&headers));
+                        Json(serde_json::json!({"id": "sess_1"}))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/anthropic/v1/models",
+            get({
+                let seen = Arc::clone(&anthropic_seen);
+                move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock()
+                            .expect("anthropic lock")
+                            .push(credentials_of(&headers));
+                        Json(serde_json::json!({"data": []}))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/googleapis.com/v1/models",
+            get({
+                let seen = Arc::clone(&gemini_seen);
+                move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock()
+                            .expect("gemini lock")
+                            .push(credentials_of(&headers));
+                        Json(serde_json::json!({"data": []}))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owned loopback stub aborted at test end"
+    )]
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let external = |url: String, provider: &str, model: &str, api_key: Option<&str>| {
+        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": url,
+            "runtime_type": "external",
+            "provider": provider,
+            "models": [{"id": model}],
+            "api_key": api_key,
+        }))
+        .expect("external spec");
+        BasicWorkerBuilder::from_spec(spec)
+            .health_config(no_health_check())
+            .build()
+    };
+
+    let router = router(vec![
+        worker(&format!("http://{addr}/local"), true),
+        external(
+            format!("http://{addr}/anthropic"),
+            "anthropic",
+            "claude-x",
+            Some("worker-ant-key"),
+        ),
+        external(
+            format!("http://{addr}/googleapis.com"),
+            "gemini",
+            "gemini-x",
+            None,
+        ),
+    ]);
+
+    let mut caller_headers = HeaderMap::new();
+    caller_headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_static("Bearer realtime-caller-secret"),
+    );
+
+    let miss = router
+        .select_realtime_worker("missing-realtime-model", Some(&caller_headers), || None)
+        .await
+        .expect_err("unknown realtime model must miss");
+    assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        *anthropic_seen.lock().expect("anthropic lock"),
+        vec![vec!["x-api-key=worker-ant-key".to_owned()]]
+    );
+    assert_eq!(
+        *gemini_seen.lock().expect("gemini lock"),
+        vec![Vec::<String>::new()]
+    );
+
+    let session: RealtimeSessionCreateRequest =
+        serde_json::from_value(serde_json::json!({"type": "realtime", "model": MODEL}))
+            .expect("realtime session request");
+    let hit = router
+        .route_realtime_session(Some(&caller_headers), None, &session)
+        .await;
+    server.abort();
+
+    assert_eq!(hit.status(), StatusCode::OK);
+    assert_eq!(
+        *local_seen.lock().expect("local lock"),
+        vec![vec![
+            "authorization=Bearer realtime-caller-secret".to_owned()
+        ]]
+    );
+}

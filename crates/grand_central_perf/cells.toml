@@ -81,8 +81,36 @@ args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {cou
 control = "pair"
 
 [[cell]]
+name = "has-capacity-one-in-eight"
+part = "That pair with one prefill in eight at its limit."
+program = "in_process"
+args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --no-capacity one-in-eight"
+control = "has-capacity"
+
+[[cell]]
+name = "has-capacity-half"
+part = "That pair with half the prefills at their limit."
+program = "in_process"
+args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --no-capacity half"
+control = "has-capacity"
+
+[[cell]]
+name = "has-capacity-all-but-one"
+part = "That pair with every prefill at its limit but the first."
+program = "in_process"
+args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --no-capacity all-but-one"
+control = "has-capacity"
+
+[[cell]]
+name = "has-capacity-all"
+part = "That pair with every prefill at its limit: each decision sheds `PrefillsFull`."
+program = "in_process"
+args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --no-capacity all"
+control = "has-capacity"
+
+[[cell]]
 name = "has-capacity-set"
-part = "The same whole pass with a host that supplies refusal hints to draws."
+part = "`has-capacity`'s whole pass with a host that supplies refusal hints to draws."
 program = "in_process"
 args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1"
 control = "pair"
@@ -108,11 +136,24 @@ args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {co
 control = "pair-two"
 
 [[cell]]
+name = "all-full"
+part = "That pair with every decode full: steady-state turns take the whole pass where `has-room` lifts, with periodic draw retries after the 100 ms refusal pause."
+program = "in_process"
+args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1 --no-room all"
+control = "pair-two"
+
+[[cell]]
 name = "gate-flip"
 part = "That pair with every place open, whose host refuses one prefill and opens it again at each decision: two flips of a set."
 program = "in_process"
 args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1 --flips 1"
 control = "pair-two"
+
+[[cell]]
+name = "pair-decode-later"
+part = "A decode asked after its prefill over the pool's prefills and 8 decodes, with the held prefill at the midpoint."
+program = "in_process"
+args = "--cell pair_decode_later --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0"
 
 [[cell]]
 name = "all-overloaded"
@@ -208,6 +249,12 @@ args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions 
 counts = [20000, 60000]
 
 [[cell]]
+name = "sessions-held"
+part = "A returning session on a labelled binding: places defer the keyed path, so the full path finds the pin among the matching half of the pool."
+program = "in_process"
+args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0 --labels 2"
+
+[[cell]]
 name = "consistent-hashing"
 part = "A keyed decision under the `consistent_hashing` preset at the engine's own entry, placed on the host's lent ring."
 program = "in_process"
@@ -251,7 +298,7 @@ control = "pick-random"
 
 [[cell]]
 name = "pick-best-sample"
-part = "The `best` picker with a sample of 16, over no scorer, for a request whose host names no holder: it draws no sample and decides as `best` does."
+part = "The `best` picker with a sample of 16, over no filter, no scorer and no affinity stage: over a pool above twice the sample it draws the whole pass's four rows directly."
 program = "in_process"
 args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":{"best":{"sample":16}}}'
 control = "pick-best"
@@ -436,6 +483,13 @@ name = "compose-prefix-least-load-sample"
 part = "A profile a user writes: the two standard filters, `prefix-affinity` at weight 4 and `least-load`, and `best` with a sample of 16, over a request whose host names no holder."
 program = "in_process"
 args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["healthy","not-overloaded"],"score":[{"prefix-affinity":{"weight":4}},"least-load"],"pick":{"best":{"sample":16}}}'
+control = "plain"
+
+[[cell]]
+name = "compose-least-load-sample"
+part = "The two standard filters, `least-load` with no affinity stage, and `best` with a sample of 16: draws its sample on every request."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["healthy","not-overloaded"],"score":["least-load"],"pick":{"best":{"sample":16}}}'
 control = "plain"
 
 [[cell]]

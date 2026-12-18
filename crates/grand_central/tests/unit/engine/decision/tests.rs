@@ -954,7 +954,7 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     // Match unrelated constants by file, name and value.
-    const OTHER_WORDS: [(&str, &str); 13] = [
+    const OTHER_WORDS: [(&str, &str); 14] = [
         (
             "src/engine/framework.rs:",
             ": the constant UNWRITTEN spells \"unwritten\"",
@@ -982,6 +982,10 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
         (
             "src/engine/framework.rs:",
             ": the constant PICKS_THE_BEST_SCORE spells \"best\"",
+        ),
+        (
+            "src/engine/framework.rs:",
+            ": the constant SAMPLED_BEST spells \"best\"",
         ),
         (
             "src/engine/framework.rs:",

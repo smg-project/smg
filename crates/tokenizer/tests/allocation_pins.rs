@@ -1283,3 +1283,178 @@ fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
         );
     }
 }
+
+/// Warm 20-turn DeepSeek V3.2 makes 11 allocs (all in `marks::strip`'s unhinted `collect()`),
+/// 0 per turn; warm V4.1 pins 423 allocs (with `content_blocks`) and skips all 7 fresh growths.
+#[test]
+fn deepseek_prompt_render_reuses_per_thread_scratch() {
+    use llm_tokenizer::encoders::{deepseek_v32, deepseek_v41};
+    use serde_json::json;
+
+    let mut turns_v32 = vec![json!({ "role": "system", "content": "s".repeat(300) })];
+    for i in 0..19 {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        turns_v32.push(json!({ "role": role, "content": "m".repeat(300) }));
+    }
+
+    std::thread::spawn(move || {
+        let p32 = deepseek_v32::EncodeParams::default();
+        let (first, fresh_calls) = allocations_during(|| {
+            deepseek_v32::encode_messages(&turns_v32, deepseek_v32::ThinkingMode::Chat, &p32)
+                .expect("v32 fresh render")
+        });
+        let (second, warm_calls) = allocations_during(|| {
+            deepseek_v32::encode_messages(&turns_v32, deepseek_v32::ThinkingMode::Chat, &p32)
+                .expect("v32 warm render")
+        });
+        assert_eq!(first, second);
+        // Warm V3.2 render: 0 prompt allocs + 11 inside `marks::strip` (unhinted `collect()`).
+        // A 1-turn prompt of the same byte length makes the exact same call count (0 per-turn).
+        let same_len_one_turn = vec![json!({ "role": "user", "content": "m".repeat(6000) })];
+        let (_, one_turn_warm) = allocations_during(|| {
+            deepseek_v32::encode_messages(
+                &same_len_one_turn,
+                deepseek_v32::ThinkingMode::Chat,
+                &p32,
+            )
+            .expect("v32 one-turn render")
+        });
+        assert_eq!(warm_calls, 11, "warm 20-turn V3.2 made {warm_calls} allocs");
+        assert_eq!(
+            warm_calls, one_turn_warm,
+            "20-turn ({warm_calls}) vs 1-turn ({one_turn_warm}) must add 0 per-turn allocs"
+        );
+        assert_eq!(
+            fresh_calls, 18,
+            "fresh 20-turn V3.2 made {fresh_calls} allocs"
+        );
+    })
+    .join()
+    .expect("v32 pin thread");
+
+    std::thread::spawn(move || {
+        let p41 = deepseek_v41::EncodeParams::default();
+        // Include multi-block user turns so restoring per-turn Vec<String>/join in
+        // `deepseek_v41::render_user` breaks the warm count pin below.
+        let mut turns_v41 = vec![json!({ "role": "system", "content": "s".repeat(300) })];
+        for i in 0..19 {
+            if i % 2 == 0 {
+                turns_v41.push(json!({
+                    "role": "user",
+                    "content": "",
+                    "content_blocks": [
+                        { "type": "text", "text": "a".repeat(150) },
+                        { "type": "text", "text": "b".repeat(150) },
+                    ],
+                }));
+            } else {
+                turns_v41.push(json!({ "role": "assistant", "content": "m".repeat(300) }));
+            }
+        }
+        let (first, fresh_calls) = allocations_during(|| {
+            deepseek_v41::encode_messages(&turns_v41, deepseek_v41::ThinkingMode::Chat, &p41)
+                .expect("v41 fresh render")
+        });
+        let (second, warm_calls) = allocations_during(|| {
+            deepseek_v41::encode_messages(&turns_v41, deepseek_v41::ThinkingMode::Chat, &p41)
+                .expect("v41 warm render")
+        });
+        assert_eq!(first, second);
+        assert_eq!(
+            warm_calls, 423,
+            "warm 20-turn V4.1 made {warm_calls} allocs"
+        );
+        assert!(
+            warm_calls + 7 <= fresh_calls,
+            "warm V4.1 ({warm_calls}) did not save >= 7 scratch growths vs fresh ({fresh_calls})"
+        );
+    })
+    .join()
+    .expect("v41 pin thread");
+}
+
+/// On a warm thread, a DeepSeek V3.2 continuation prefix appends in place into the held
+/// scratch buffer and adds 0 allocations over a non-continuation render (2 KB and 100 KB).
+#[test]
+fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["DeepseekV32ForCausalLM"]}"#,
+    )
+    .expect("write config.json");
+    let specials = [
+        "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}User\u{ff5c}>",
+        "<\u{ff5c}Assistant\u{ff5c}>",
+        "</think>",
+    ];
+    let hf_raw = common::byte_level_bpe(&common::FEW_MERGES, &specials);
+    let tok_path = dir.path().join("tokenizer.json");
+    hf_raw.save(&tok_path, false).expect("save tokenizer.json");
+    let tok = Arc::new(
+        HuggingFaceTokenizer::from_file(tok_path.to_str().expect("utf8 path"))
+            .expect("load deepseek v3.2 tokenizer"),
+    );
+
+    for (label, body_len) in [("2kb", 2_000usize), ("100kb", 100_000usize)] {
+        let tok = Arc::clone(&tok);
+        std::thread::spawn(move || {
+            let msgs = vec![
+                json!({ "role": "user", "content": "u".repeat(body_len / 2) }),
+                json!({ "role": "assistant", "content": "a".repeat(body_len / 2) }),
+                json!({ "role": "user", "content": "continue" }),
+            ];
+            let p100 = "p".repeat(100);
+            // Warm the thread's scratch buffer once on this conversation shape.
+            let warm_out = tok
+                .apply_chat_template_with_encoding(&msgs, ChatTemplateParams::default(), None)
+                .expect("warm render");
+            let (base_out, base_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(&msgs, ChatTemplateParams::default(), None)
+                    .expect("base render")
+            });
+            let (c1_out, c1_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(
+                    &msgs,
+                    ChatTemplateParams::default(),
+                    Some("x"),
+                )
+                .expect("1-byte continuation")
+            });
+            let (c100_out, c100_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(
+                    &msgs,
+                    ChatTemplateParams::default(),
+                    Some(&p100),
+                )
+                .expect("100-byte continuation")
+            });
+            // Subsequent non-continuation render must not retain any continuation prefix bytes.
+            let after_out = tok
+                .apply_chat_template_with_encoding(&msgs, ChatTemplateParams::default(), None)
+                .expect("post-continuation render");
+            assert_eq!(base_out.text, warm_out.text);
+            assert_eq!(after_out.text, base_out.text);
+            assert_eq!(c1_out.text, format!("{}x", base_out.text));
+            assert_eq!(c100_out.text, format!("{}{p100}", base_out.text));
+            assert_eq!(
+                base_calls, 2,
+                "warm V3.2 {label} base render made {base_calls} allocs (flatten text + controls)"
+            );
+            assert_eq!(
+                c1_calls, base_calls,
+                "warm V3.2 {label} 1-byte continuation allocated {c1_calls} vs {base_calls}"
+            );
+            assert_eq!(
+                c100_calls, base_calls,
+                "warm V3.2 {label} 100-byte continuation allocated {c100_calls} vs {base_calls}"
+            );
+        })
+        .join()
+        .expect("v32 continuation thread");
+    }
+}

@@ -51,7 +51,8 @@ use crate::{
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::{WorkerConnected, WorkerSignal},
     runtime::{
-        routing_state_series, AVAILABLE_CODE, CIRCUIT_OPEN_CODE, ROUTING_STATE_SERIES, STALE_BIT,
+        routing_state_series, AVAILABLE_CODE, BREAKER_OPEN_BIT, ROUTING_STATE_SERIES, SERIES_MASK,
+        STALE_BIT,
     },
     worker::{
         EngineDial, ProviderType, WorkerInfo, WorkerLoadResponse, WorkerModels, WorkerStatus,
@@ -59,7 +60,7 @@ use crate::{
 };
 pub use crate::{
     load::inflight::{GuardKept, WorkerLoadGuard, WorkerRoutingKeyLoad},
-    runtime::{RoutingState, StallReason, WorkerRuntime},
+    runtime::{PdTry, RoutingState, StallReason, WorkerRuntime},
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
 
@@ -372,6 +373,43 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// a waiter is already in line for. The default never queues, so zero.
     fn pd_waiting_rooms(&self) -> usize {
         0
+    }
+
+    /// Try to claim `rooms` immediately when no older waiter needs as few rooms.
+    ///
+    /// The default runs through the queue hooks, preserving queue order, but
+    /// joins and leaves the queue around the check with no shared lock; an
+    /// implementation with a real queue should override this and
+    /// [`Worker::pd_try_admit_or_enqueue`] to check under one lock, as
+    /// `BasicWorker` does.
+    #[must_use]
+    fn pd_try_claim_immediate(&self, rooms: usize, window: usize) -> bool {
+        let place = self.pd_enqueue(rooms);
+        let claimed = self.pd_may_claim(place) && self.try_admit_pd(rooms, window);
+        self.pd_dequeue(place);
+        claimed
+    }
+
+    /// Claim `rooms` immediately if unblocked, or else join the queue.
+    ///
+    /// A returned [`PdTry::Queued`] place must go back through [`Worker::pd_dequeue`].
+    /// The default runs through the queue hooks, preserving queue order. It joins
+    /// the queue before it checks, with no lock held across the steps, so an arrival
+    /// of the same size at the same moment can see that place and queue while a
+    /// room is free. An implementation with a real queue should override this and
+    /// [`Worker::pd_try_claim_immediate`] to check and join under one lock, as
+    /// `BasicWorker` does.
+    fn pd_try_admit_or_enqueue(&self, rooms: usize, window: usize) -> PdTry {
+        let place = self.pd_enqueue(rooms);
+        if self.pd_may_claim(place) && self.try_admit_pd(rooms, window) {
+            self.pd_dequeue(place);
+            PdTry::Claimed
+        } else {
+            PdTry::Queued {
+                place,
+                wake: self.pd_wake(place),
+            }
+        }
     }
 
     /// Take a place at the back of this worker's admission queue for a
@@ -1452,10 +1490,10 @@ impl BasicWorker {
     /// Whether the breaker permits execution. A breaker that moves from open
     /// to half-open on this read (its timeout) moves the worker's routing
     /// state with it, and the breaker has no view of that state: the series
-    /// is published here, only when the one published was `circuit_open`.
+    /// is published here whenever the published code carries `BREAKER_OPEN_BIT`.
     fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
         let allows = self.circuit_breaker.load().can_execute();
-        if allows && rt.published_state() == CIRCUIT_OPEN_CODE {
+        if allows && rt.published_state() & BREAKER_OPEN_BIT != 0 {
             self.publish_state_under(rt, false);
         }
         allows
@@ -1485,15 +1523,17 @@ impl BasicWorker {
         if forget_previous {
             rt.swap_published_state(0);
         }
+        let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
         let index = routing_state_series(
             rt.status(),
             rt.is_overloaded(),
             rt.stall_reason(),
-            self.circuit_breaker.load().peek_state() == CircuitState::Open,
+            circuit_open,
         );
-        let code = index as u8 + 1;
-        let previous = rt.swap_published_state(code) & !STALE_BIT;
-        if previous == code {
+        let series = index as u8 + 1;
+        let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
+        let previous = rt.swap_published_state(code) & SERIES_MASK;
+        if previous == series {
             return;
         }
         let (state, reason) = ROUTING_STATE_SERIES[index];
@@ -1994,6 +2034,14 @@ impl Worker for BasicWorker {
         self.runtime.load().pd_waiting_rooms()
     }
 
+    fn pd_try_claim_immediate(&self, rooms: usize, window: usize) -> bool {
+        self.runtime.load().pd_try_claim_immediate(rooms, window)
+    }
+
+    fn pd_try_admit_or_enqueue(&self, rooms: usize, window: usize) -> PdTry {
+        self.runtime.load().pd_try_admit_or_enqueue(rooms, window)
+    }
+
     fn pd_enqueue(&self, rooms: usize) -> u64 {
         self.runtime.load().pd_enqueue(rooms)
     }
@@ -2093,11 +2141,13 @@ impl Worker for BasicWorker {
 
     fn reset_circuit_breaker(&self) {
         self.circuit_breaker.load().reset();
+        self.publish_state();
     }
 
     fn readmit_circuit_breaker(&self) -> bool {
         let breaker = self.circuit_breaker.load();
         if breaker.try_half_open() {
+            self.publish_state();
             return true;
         }
         breaker.clear_failure_streak();

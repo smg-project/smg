@@ -736,7 +736,12 @@ impl RequestPipeline {
                         return Ok(RunOutcome::Early(Self::routed_response(&dctx, response)));
                     }
                     Ok(None) => return Ok(RunOutcome::Final(dctx, start)),
-                    Err(response) => response,
+                    Err(response) => self.stages.worker_selection.report_refusal(
+                        "RequestPipeline::run_attempt",
+                        dctx.request_id.as_deref(),
+                        &dctx.model_id,
+                        response,
+                    ),
                 };
 
                 if Self::stage_refusal(&failure) {

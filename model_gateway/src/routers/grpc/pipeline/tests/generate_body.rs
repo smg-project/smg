@@ -9,6 +9,7 @@ fn response(weight_version: &str) -> GenerateResponse {
     GenerateResponse {
         text: "hi".to_string(),
         output_ids: vec![1, 2, 3],
+        prompt_token_ids: None,
         meta_info: GenerateMetaInfo {
             id: "req-1".to_string(),
             finish_reason: GenerateFinishReason::Stop {

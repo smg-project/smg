@@ -115,6 +115,13 @@ const HOSTS_WAIT: Family = Family {
     kind: "gauge",
     help: "How long the policy spec in force waited, or has waited so far, for a first count of hosts (0: it never waited).",
 };
+/// Counted once per live keyed decision or covered pair side turned away at lookup, placed or
+/// shed; a decode call decides the decode side again and counts it again.
+const SESSION_TABLE_FULL: Family = Family {
+    name: "smg_policy_session_table_full_total",
+    kind: "counter",
+    help: "Keyed decisions a full session table turned away at lookup.",
+};
 /// Keep model, binding and tenant out of the labels.
 const SHEDS: Family = Family {
     name: "smg_policy_sheds_total",
@@ -253,6 +260,12 @@ pub(crate) fn render_hosts(hosts: u32, waited_micros: u64, out: &mut String) {
     let seconds = waited_micros as f64 / 1_000_000.0;
     let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
     let _ = writeln!(out, "{name} {seconds}");
+}
+
+pub(crate) fn render_session_table_full(turned_away: u64, out: &mut String) {
+    let Family { name, kind, help } = SESSION_TABLE_FULL;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {turned_away}");
 }
 
 /// With no counted workers the ratio is 1, except for an encoder pool with no list

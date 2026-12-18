@@ -48,6 +48,7 @@ use crate::{
             PARTNERED, PARTNERS, SHADOW_FRAMES, TARGET_WORKER, TRACE_TOP, VISION, WRITTEN_ROWS,
         },
         explain::shadow::SHADOW_FLOOR,
+        masks::AscendingMask,
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
             mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
@@ -63,7 +64,7 @@ use crate::{
     stages::{
         filters::RowTests,
         lifecycle::Lifecycle,
-        pickers::{push_turn, target_of, Best},
+        pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
     },
     tracking::{
@@ -115,14 +116,14 @@ use engines::{run_engines, run_owned};
 pub(crate) use issuing::{Apart, Issuing, Stated, Stood};
 pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
-pub(crate) use pair::FollowsBy;
+pub(crate) use pair::{prefill_row, FollowsBy};
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
 #[cfg(feature = "in-process")]
 pub(crate) use request_match::TenantBands;
 pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
-pub(crate) use series::{render_hosts, render_spec};
+pub(crate) use series::{render_hosts, render_session_table_full, render_spec};
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
@@ -475,7 +476,8 @@ pub trait Scorer: Lifecycle + Debug {
     /// refuses among them.
     ///
     /// The word holds where the scorer orders a request's rows
-    /// ([`Self::orders_at`]): a single request's, or a prefill's or a
+    /// ([`Self::orders_by_its_rows_at`], by default where [`Self::orders_at`]
+    /// holds): a single request's, or a prefill's or a
     /// decode's in a profile that may decide that side of a pair or an
     /// encode request. Such a pair's rule is asked of both lists ahead of
     /// its first decision, and each list is decided among the workers the
@@ -488,10 +490,20 @@ pub trait Scorer: Lifecycle + Debug {
     /// is drawn among the workers its rule takes, where the document draws
     /// each single place over a list of sixteen rows or more: the draw asks
     /// the rule of the rows it lands on, and of no other. The engine reads
-    /// the word of every profile's scorers once at its build, bound or
-    /// not, so a scorer must answer the same for its life.
+    /// the word of every profile's scorers once at its build through
+    /// [`Self::orders_by_its_rows_at`], bound or not, so a scorer must
+    /// answer the same for its life.
     fn orders_by_its_rows(&self) -> bool {
         false
+    }
+
+    /// Whether this scorer orders `phase`'s rows by a figure over them: the word the
+    /// build reads, once, for each phase it may hold. Defaults to
+    /// [`Self::orders_by_its_rows`] when [`Self::orders_at`] holds. An adapter whose
+    /// `orders_at` answers for another stage than the one that orders by its rows
+    /// overrides it, as a plugin's scorer does for its fallback.
+    fn orders_by_its_rows_at(&self, phase: Phase) -> bool {
+        self.orders_by_its_rows() && self.orders_at(phase)
     }
 
     /// Whether this scorer places a keyed request by itself
@@ -1005,11 +1017,21 @@ pub trait Picker: Lifecycle + Debug {
     /// keeps, and hands the stages the drawn rows' mean in flight, so a
     /// named row does not move the mean it is judged against. The engine
     /// asks such a picker to draw for a request that names rows in the
-    /// column's place, and for no other. Under a scorer that weighs every
+    /// column's place, and for no other unless the picker also opts in via
+    /// [`Picker::draws_without_named`] and no stage declares
+    /// [`Needs::affinity`]. Under a scorer that weighs every
     /// holder ([`Scorer::weighs_every_holder`]) it asks only where neither
     /// list of those rows is longer than the profile's sample. The default
     /// is no: what the picker drew is all it compares.
     fn joined_by_named(&self) -> bool {
+        false
+    }
+
+    /// Whether a picker the rows named join ([`Picker::joined_by_named`])
+    /// draws for every request when no stage of its profile declares
+    /// [`Needs::affinity`]. The default is no: a joined picker draws only
+    /// for a request that names rows.
+    fn draws_without_named(&self) -> bool {
         false
     }
 
@@ -1902,6 +1924,9 @@ struct Buffers {
     /// between those two asks.
     #[cfg(feature = "in-process")]
     left: Option<DrawLeft>,
+    /// Whether every row carried a load report in the last [`run_drawn_written`] fallback.
+    #[cfg(feature = "in-process")]
+    fallback_reported: bool,
 }
 
 /// A draw that made no decision for a host that asks to be asked again
@@ -2201,7 +2226,61 @@ impl Buffers {
     /// The first row kept that `test` answers for, in the rows' order.
     #[inline(always)]
     fn kept_where(&self, mut test: impl FnMut(u32) -> bool) -> Option<u32> {
-        self.kept.iter().copied().find(|&row| test(row))
+        self.kept.iter().copied().find(|&row| {
+            #[cfg(test)]
+            KEPT_WHERE_TESTED.with(|count| count.set(count.get() + 1));
+            test(row)
+        })
+    }
+
+    /// Whether `row` is kept among a pool of `rows`: O(1) when empty or
+    /// full, otherwise binary search over strictly ascending `self.kept`
+    /// when `sorted`, or a slice scan after a narrowing picker may have
+    /// permuted it.
+    #[inline(always)]
+    fn keeps_row(&self, row: u32, rows: usize, sorted: bool) -> bool {
+        if self.kept.is_empty() {
+            return false;
+        }
+        if self.kept.len() == rows {
+            return (row as usize) < rows;
+        }
+        if sorted {
+            places::debug_assert_ascending(&self.kept);
+            self.kept.binary_search(&row).is_ok()
+        } else {
+            self.kept.contains(&row)
+        }
+    }
+
+    /// First kept row with `id`: resolves in O(1) through `places` when it
+    /// indexes `candidates` (membership is O(1) when empty or full, binary
+    /// search when `sorted`, or a slice scan after a narrowing picker), and
+    /// falls back to [`Self::kept_where`] otherwise.
+    #[inline]
+    fn kept_id(
+        &self,
+        candidates: &[Candidate],
+        places: Option<&FxHashMap<WorkerId, u32>>,
+        id: WorkerId,
+        sorted: bool,
+    ) -> Option<u32> {
+        if let Some(places) = places.filter(|places| places.len() == candidates.len()) {
+            match places.get(&id) {
+                Some(&row) if candidates.get(row as usize).is_some_and(|c| c.id == id) => {
+                    return self.keeps_row(row, candidates.len(), sorted).then_some(row);
+                }
+                Some(_) => {}
+                None => {
+                    debug_assert!(
+                        !self.any_kept(|k| candidates[k as usize].id == id),
+                        "places map misses a kept candidate id"
+                    );
+                    return None;
+                }
+            }
+        }
+        self.kept_where(|i| candidates[i as usize].id == id)
     }
 
     /// What `of` makes of the first row kept that it makes something of,
@@ -2533,6 +2612,7 @@ impl Buffers {
         cx: &Constraints<'_>,
     ) {
         filter.retain(facts, candidates, cx, &mut self.kept);
+        places::debug_assert_ascending(&self.kept);
     }
 
     /// A soft filter's pass over the rows kept: where it would leave none,
@@ -2563,6 +2643,7 @@ impl Buffers {
         if self.kept.is_empty() {
             self.kept.extend_from_slice(&self.before_soft);
         }
+        places::debug_assert_ascending(&self.kept);
     }
 
     /// The one row `number` reaches among the rows kept, left as the set's
@@ -2751,7 +2832,8 @@ impl Buffers {
     /// it allocates nothing the thread's first decision did not. A pass by
     /// the profile's one test of a row asks for it too, behind its lead: a
     /// plain request's whole pass ([`run_whole`]), the pass of a request
-    /// an assignment places ([`Engine::assign`]) and the all-vetoed rule's
+    /// an assignment places ([`Engine::assign`]), a sessions rule's folded
+    /// pass ([`fold_survivors`]) and the all-vetoed rule's
     /// pass with the overload veto lifted ([`vetoed::emptied`]). The pass
     /// over a pair's side leads itself, and asks for the room ahead of its
     /// rows ([`fold_side`]). A decision by rank asks for no more than the
@@ -3673,9 +3755,10 @@ fn only(classes: &[u32]) -> Option<u32> {
 /// A set opens with the places the request is held to, where its host holds
 /// it to any, and with no other row ([`places`]): what a class or a filter
 /// then keeps is among them, under any profile. A single request's set
-/// held to places is asked the fold a whole pass handed with it first, of
-/// the rows at the places ([`open_held`]): where that keeps a row, the rows
-/// kept are the rows the stages leave, and no stage is asked. A pair's
+/// held to places is asked the fold a whole pass or a sessions rule's run
+/// handed with it first, of the rows at the places ([`open_held`]): where
+/// that keeps a row, the rows kept are the rows the stages leave, and no
+/// stage is asked. A pair's
 /// decode side that states a number beside its places opens with the one
 /// row the number reaches among those its classes keep
 /// ([`Constraints::target_worker`]), here and so in every pass that asks
@@ -3741,9 +3824,9 @@ fn filter(
             }
         }
         // A single request held to places opens out of line: by the fold a
-        // whole pass handed with the set, where one came. Where that keeps
-        // a row, the rows kept are the rows the stages leave, and none is
-        // asked ([`open_held`]).
+        // whole pass or a sessions rule's run handed with the set, where one
+        // came. Where that keeps a row, the rows kept are the rows the stages
+        // leave, and none is asked ([`open_held`]).
         None if places::stated(cx) => {
             if open_held(facts, cx, buf, &set) {
                 return None;
@@ -3807,6 +3890,30 @@ fn single_survivors(
     Some(single_emptied(
         profile, index, facts, pool, rows, emptied_by, buf, None,
     ))
+}
+
+/// Runs `set`'s folded filter pass into `buf.kept` where one applies
+/// ([`leads`] + [`keep_folded`] on a plain pool, [`fold_side`] on a pair
+/// side). Returns `true` when at least one row survived; otherwise the
+/// caller falls back to the staged pass (which handles `places`-held plain
+/// pools through [`open_held`]).
+fn fold_survivors(
+    facts: &RequestFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> bool {
+    let Some(tests) = set.fold else {
+        return false;
+    };
+    if set.plain() {
+        let Some(asked) = leads(tests, facts, set.candidates, cx) else {
+            return false;
+        };
+        buf.reserve(set.candidates.len());
+        return buf.keep_folded(asked, facts, set.candidates, cx);
+    }
+    fold_side(facts, set, cx, buf)
 }
 
 /// What the single plan decides over a pool its filter half emptied: the
@@ -4086,9 +4193,11 @@ struct Set<'a> {
     /// veto lifted asks it about a set that is the whole pool
     /// ([`vetoed::emptied`]). A pair's side is handed it too
     /// ([`Self::folded`]) where its profile runs it ([`run_side`]) or an
-    /// assignment places it ([`Engine::assign`]), and the side's own pass
-    /// asks it ([`fold_side`]): the rule's passes over a side are staged.
-    /// `None` from every other caller.
+    /// assignment places it ([`Engine::assign`]), and a sessions rule's run
+    /// hands it to every set it decides ([`Engine::decide_with_session`]);
+    /// a side's own pass asks it ([`fold_side`], through [`fold_survivors`]
+    /// for a sessions rule): the all-vetoed rule's passes over a side are
+    /// staged. `None` from every other caller.
     fold: Option<RowTests>,
     /// The `epd` plan's filters apply: the pool is the encode pool and the
     /// rows' compatibility and vision bits are read.
@@ -4104,9 +4213,12 @@ impl<'a> Set<'a> {
     /// narrows it and no rule of the `epd` plan reads its rows, so the
     /// profile's filters alone decide which rows stand. The fold's pass
     /// over a whole pool is asked about such a set alone ([`keep_folded`]):
-    /// by a whole pass ([`run_whole`]) and by the pass of a request an
-    /// assignment places ([`Engine::assign`]). A pair's side has a pass of
-    /// its own ([`fold_side`]).
+    /// by a whole pass ([`run_whole`]), by the pass of a request an
+    /// assignment places ([`Engine::assign`]), by a sessions rule's folded
+    /// pass ([`fold_survivors`]), by the all-vetoed rule's pass with the
+    /// overload veto lifted (inside [`vetoed::emptied`]), and by the pass
+    /// behind a draw over a pool's engines ([`engines::run_engines`]). A
+    /// pair's side has a pass of its own ([`fold_side`]).
     const fn plain(&self) -> bool {
         self.class.is_none() && self.partnered.is_none() && !self.encode
     }
@@ -4157,9 +4269,11 @@ impl<'a> Set<'a> {
     /// of that profile's filters, and none where the profile folds into
     /// nothing ([`RowTests::of`]). Its callers: a side of a pair's first
     /// decision that its profile runs, the decode of a pair decided again
-    /// so, and the pass of a side an assignment places
-    /// ([`Engine::assign`]). The fold's pass is asked ahead of the stages,
-    /// where the fold is asked about the side ([`fold_side`]).
+    /// so, the pass of a side an assignment places ([`Engine::assign`]),
+    /// and a sessions rule's run over any set it decides
+    /// ([`Engine::decide_with_session`]). The fold's pass is asked ahead of
+    /// the stages, through [`fold_side`] on a pair's side (and
+    /// [`fold_survivors`] for a sessions rule).
     const fn folded(self, fold: Option<RowTests>) -> Self {
         Self { fold, ..self }
     }
@@ -4780,11 +4894,12 @@ fn side_emptied<const TOP: bool>(
 
 /// The filter half of a pass over a pair's side by the profile's fold:
 /// whether the fold's one pass kept rows of the side, which then stand in
-/// `buf.kept`. Two passes ask it: the run of a side by its profile
-/// ([`run_side`]) and the pass of a side an assignment places
-/// ([`Engine::assign`]). Where it says no, its caller asks the stages:
-/// the fold is not asked about the side ([`side_fold`]), or its pass kept
-/// no row ([`keep_side_folded`]).
+/// `buf.kept`. Three passes ask it: the run of a side by its profile
+/// ([`run_side`]), the pass of a side an assignment places
+/// ([`Engine::assign`]), and a sessions rule's folded pass over a non-plain
+/// set ([`fold_survivors`], from [`Engine::decide_with_session`]). Where it
+/// says no, its caller asks the stages: the fold is not asked about the
+/// side ([`side_fold`]), or its pass kept no row ([`keep_side_folded`]).
 ///
 /// A side its host holds to places has its pass out of line
 /// ([`fold_side_held`]). A side held to none is asked the one test of
@@ -5099,6 +5214,7 @@ fn side_pass_over<'r, const HELD: bool>(
     masked: bool,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
+    let mut stalled = AscendingMask::new(cx.stalled);
     let mut refused = 0;
     loop {
         let Some((i, c)) = rows.next() else {
@@ -5112,7 +5228,7 @@ fn side_pass_over<'r, const HELD: bool>(
             if refused == FOLD_LEAD {
                 return false;
             }
-        } else if !(masked && cx.masks(i)) {
+        } else if !(masked && stalled.contains(i)) {
             kept.push(i);
             break;
         }
@@ -5121,7 +5237,7 @@ fn side_pass_over<'r, const HELD: bool>(
     // would cost them more than it spares ([`ROOM_PAYS`]).
     if !HELD || places::count(cx) <= ROOM_PAYS {
         for (i, c) in rows {
-            if of_class(c) && tests.keeps(facts, c, cx) && !(masked && cx.masks(i)) {
+            if of_class(c) && tests.keeps(facts, c, cx) && !(masked && stalled.contains(i)) {
                 kept.push(i);
             }
         }
@@ -5141,7 +5257,7 @@ fn side_pass_over<'r, const HELD: bool>(
     );
     let mut len = 0;
     for (i, c) in rows {
-        if of_class(c) && tests.keeps(facts, c, cx) && !(masked && cx.masks(i)) {
+        if of_class(c) && tests.keeps(facts, c, cx) && !(masked && stalled.contains(i)) {
             let Some(slot) = room.get_mut(len) else {
                 break;
             };
@@ -5510,9 +5626,10 @@ fn leads(
 
 /// The filter half of a pass over the single plan's whole pool by the
 /// profile's one test of a row, where the build folded its filters into one
-/// ([`RowTests::of`]). Four passes ask it: a plain request's whole pass
+/// ([`RowTests::of`]). Five passes ask it: a plain request's whole pass
 /// ([`run_whole`]), the pass of a request its binding's assignment places
-/// ([`Engine::assign`]), the all-vetoed rule's pass with the overload veto
+/// ([`Engine::assign`]), a sessions rule's folded pass ([`fold_survivors`]),
+/// the all-vetoed rule's pass with the overload veto
 /// lifted (inside [`vetoed::emptied`]), and the pass behind a draw over a
 /// pool's engines that kept a row ([`engines::run_engines`]). The rows the
 /// pass keeps are left in `kept`, in the pool's order. Says whether it
@@ -5533,12 +5650,11 @@ fn leads(
 /// lead sends such a request there ([`leads`]).
 ///
 /// The host's mask is asked about a row only where a veto stands, by the
-/// row's place as the health filter's pass asks it. A mask as long as the
-/// pool is taken to name every row of it ([`Constraints::stalled`]: the
-/// pool's places, in order): the pass then asks no row and keeps none. A
-/// host that holds every worker back would else pay the pass whole, with
-/// one search of the mask for each row the fold's own tests keep, and the
-/// stages behind it.
+/// row's place ahead of the fold's own tests. A mask as long as the pool is
+/// taken to name every row of it ([`Constraints::stalled`]: the pool's
+/// places, in order): the pass then asks no row and keeps none. A host that
+/// holds every worker back would else pay the pass whole, stepping the mask
+/// cursor across every row, and the stages behind it.
 ///
 /// Out of line: the loop holds its own registers. By count, inlined into
 /// the decision it read 72 instructions more over a pool of 8 rows.
@@ -5557,8 +5673,9 @@ fn keep_folded(
     kept.clear();
     if tests.masked(cx) {
         if cx.stalled.len() < candidates.len() {
+            let mut stalled = AscendingMask::new(cx.stalled);
             for (i, c) in (0u32..).zip(candidates) {
-                if tests.keeps(facts, c, cx) && !cx.masks(i) {
+                if !stalled.contains(i) && tests.keeps(facts, c, cx) {
                     kept.push(i);
                 }
             }
@@ -5633,15 +5750,16 @@ fn keep_held_masked(
 /// to places ([`filter`]): the rows the stages are to read, or the rows
 /// they would leave. `true` says the second, and no stage is asked.
 ///
-/// Where a whole pass handed its fold with the set ([`Set::fold`]) and the
-/// set is the plan's whole pool ([`Set::plain`]), the fold is asked of the
-/// rows at the places in one pass ([`keep_held`]). Where that pass keeps a
-/// row, the rows kept are the rows the stages leave, in their order. Where
-/// it keeps none, or no fold came with the set, the set opens with the
-/// places and the stages run ([`places::open`]). The all-vetoed rule's own
-/// passes over such a request open the same way: their sets hold the fold
-/// too ([`vetoed::emptied`]). The pass of a request an assignment places
-/// is handed none, and stays staged.
+/// Where a whole pass or a sessions rule's run
+/// ([`Engine::decide_with_session`]) handed its fold with the set
+/// ([`Set::fold`]) and the set is the plan's whole pool ([`Set::plain`]),
+/// the fold is asked of the rows at the places in one pass ([`keep_held`]).
+/// Where that pass keeps a row, the rows kept are the rows the stages
+/// leave, in their order. Where it keeps none, or no fold came with the
+/// set, the set opens with the places and the stages run ([`places::open`]).
+/// The all-vetoed rule's own passes over such a request open the same way:
+/// their sets hold the fold too ([`vetoed::emptied`]). The pass of a
+/// request an assignment places is handed none, and stays staged.
 ///
 /// Cold and out of line: a set opened over every row keeps the code it
 /// had, as it does beside the places' own opening ([`places::open`]). The
@@ -5666,16 +5784,22 @@ fn open_held(
 }
 
 /// Whether a profile's single-plan decision may draw first ([`run_drawn`]):
-/// its picker draws first and every other stage answers row by row. A
-/// scorer that weighs every holder ([`Scorer::weighs_every_holder`]) is
-/// handed them behind a draw the rows named join
-/// ([`Picker::joined_by_named`]) and behind no other: under any other
-/// picker its profile does not draw.
+/// its picker draws first and every other stage answers row by row, or the
+/// profile is unfiltered, scorerless `best` whose draw matches `push_alike`
+/// seed for seed. A scorer that weighs every holder
+/// ([`Scorer::weighs_every_holder`]) is handed them behind a draw the rows
+/// named join ([`Picker::joined_by_named`]) and behind no other: under any
+/// other picker its profile does not draw.
 fn draws_first(profile: &Profile) -> bool {
-    profile.picker.draws_first()
+    let plain = profile.picker.draws_first()
         && profile.filters.iter().all(|f| f.row_wise())
         && profile.scorers.iter().all(|w| w.scorer.row_wise())
-        && (profile.picker.joined_by_named() || !profile.weighs_every_holder())
+        && (profile.picker.joined_by_named() || !profile.weighs_every_holder());
+    plain
+        || (profile.filters.is_empty()
+            && profile.scorers.is_empty()
+            && profile.picker.name() == PICKS_THE_BEST_SCORE
+            && profile.picker.takes_best())
 }
 
 /// The rows a host named join the rows a picker drew
@@ -5881,6 +6005,101 @@ fn order_joined<const AGAIN: bool>(
         .order_drawn(&joined, candidates, &buf.kept, buf.scores(), band, out);
 }
 
+/// The crate's own sampled picker, by name. Over an unfiltered, scorerless
+/// pool above twice its sample (with a sample of at least [`MAX_TARGETS`]),
+/// [`draws_four_alike`] stands in for `SampledBest`'s own draw; engines built
+/// in code are read by the same name ([`Engine::new`]).
+const SAMPLED_BEST: &str = "best";
+
+/// Whether `profile` is unfiltered, scorerless sampled `best` with a sample of
+/// at least [`MAX_TARGETS`] over a pool above twice its sample: every row
+/// passes and ties at zero, so drawing [`MAX_TARGETS`] rows matches
+/// `push_alike` seed for seed.
+#[inline(always)]
+fn draws_four_alike(
+    engine: &Engine,
+    at: usize,
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    rows: usize,
+) -> bool {
+    let sample = engine.profile_needs[at].sample as usize;
+    sample >= MAX_TARGETS
+        && profile.filters.is_empty()
+        && profile.scorers.is_empty()
+        && facts.named.is_none()
+        && rows > 2 * sample
+        && profile.picker.joined_by_named()
+        && profile.picker.draws_without_named()
+        && profile.picker.name() == SAMPLED_BEST
+}
+
+#[inline(always)]
+fn finish_drawn_four_alike(
+    index: u16,
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    rows: &[Candidate],
+    buf: &mut Buffers,
+) -> Decision {
+    // Sizes `scores` to the rows drawn so `trace_drawn` never indexes past `kept`.
+    let _ = buf.combine(profile, facts, rows);
+    let mut targets = Targets::new();
+    push_drawn(rows, &buf.kept, &mut targets);
+    let trace = trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced());
+    Decision::Pick(Pick {
+        targets,
+        trace,
+        session_verdict: SessionVerdict::None,
+    })
+}
+
+#[inline(never)]
+fn run_drawn_four_alike(
+    index: u16,
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    candidates: &[Candidate],
+    buf: &mut Buffers,
+) -> Decision {
+    buf.reserve_empty(candidates.len());
+    let mut draw = Draw::new(facts.seed);
+    draw_four_alike(candidates.len(), &mut buf.kept, &mut draw, |_| {});
+    finish_drawn_four_alike(index, profile, facts, pool, candidates, buf)
+}
+
+#[cfg(feature = "in-process")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the draw's inputs and the host's two halves of a row"
+)]
+#[inline(never)]
+fn run_drawn_written_four_alike(
+    index: u16,
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    fixed: &[Candidate],
+    rows: &mut [Candidate],
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    buf: &mut Buffers,
+) -> Decision {
+    #[cfg(debug_assertions)]
+    for (row, fixed) in rows.iter_mut().zip(fixed) {
+        *row = unwritten(fixed);
+    }
+    buf.reserve_empty(fixed.len());
+    let mut draw = Draw::new(facts.seed);
+    draw_four_alike(fixed.len(), &mut buf.kept, &mut draw, |row| {
+        if let (Some(src), Some(dst)) = (fixed.get(row), rows.get_mut(row)) {
+            write(src, dst);
+        }
+    });
+    finish_drawn_four_alike(index, profile, facts, pool, rows, buf)
+}
+
 /// A single-plan decision by a picker that draws first
 /// ([`Picker::draw_first`]), in front of the plan's opening. The picker
 /// draws rows and every filter of the profile is asked about each through
@@ -5936,6 +6155,9 @@ fn run_drawn(
     let at = usize::from(index);
     let (profile, rows) = (&engine.profiles[at], engine.row_tests[at]);
     let candidates = set.candidates;
+    if !places::stated(cx) && draws_four_alike(engine, at, profile, facts, candidates.len()) {
+        return run_drawn_four_alike(index, profile, facts, pool, candidates, buf);
+    }
     buf.reserve_empty(candidates.len());
     let mut draw = Draw::new(facts.seed);
     let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
@@ -6318,7 +6540,6 @@ const SCORES_BY_ITS_BOOK: &str = "bucket";
 /// [`SCORES_BY_NO_COUNT`] or of [`SCORES_BY_ITS_BOOK`] and this picker
 /// reads no count where no binding runs it as its encode side
 /// ([`Engine::rows_stand_under`]).
-#[cfg(feature = "in-process")]
 const PICKS_THE_BEST_SCORE: &str = "best";
 
 /// The crate's own pickers that draw two rows and compare them, by name.
@@ -6487,6 +6708,21 @@ impl Drawn {
     }
 }
 
+/// Live and shadow draw descriptors found by [`Engine::drawn_for_shadow`].
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShadowDrawn {
+    live: Drawn,
+    shadow: Drawn,
+}
+
+#[cfg(feature = "in-process")]
+impl ShadowDrawn {
+    pub(crate) const fn live(self) -> Drawn {
+        self.live
+    }
+}
+
 /// What the draw of a retry is, as [`Engine::drawn_retried`] found it.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
@@ -6519,6 +6755,20 @@ fn unwritten(fixed: &Candidate) -> Candidate {
     row
 }
 
+#[cfg(all(debug_assertions, feature = "in-process"))]
+thread_local! {
+    /// Set by [`Engine::shadow_drawn`] right before its [`run_drawn_written`] call and consumed by
+    /// that call: the shadow runs over the rows live just wrote and skips rows already stamped for
+    /// the decision, so resetting unasked rows to [`unwritten`] would wipe live's rows.
+    static KEEP_DRAWN_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "in-process"))]
+thread_local! {
+    /// Counts full-pool fallback scans executed by [`run_drawn_written`].
+    pub(crate) static DRAWN_FALLBACK_SCANS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// [`run_drawn`] for a host that keeps the fixed half of its rows and
 /// writes a row's record when the decision asks about the row: the picker
 /// draws over `fixed`, the rows as they stand with no live value, and the
@@ -6537,7 +6787,8 @@ fn unwritten(fixed: &Candidate) -> Candidate {
 /// whole: the same draws of the seed's stream, the same test of each row
 /// drawn, the same scores of the rows kept. A row the draw did not ask
 /// about holds whatever an earlier decision of the thread left in `rows`;
-/// a debug build overwrites it first ([`unwritten`]).
+/// a debug build overwrites it first ([`unwritten`]), except when
+/// [`Engine::shadow_drawn`] keeps live's rows ([`KEEP_DRAWN_ROWS`]).
 ///
 /// The host hands it no request held to places ([`Engine::decide_drawn`]):
 /// the whole pass opens its set with them, so no draw answers such a
@@ -6595,6 +6846,13 @@ fn run_drawn_written<const AGAIN: bool>(
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
+    if draws_four_alike(engine, at, profile, facts, fixed.len()) {
+        debug_assert!(
+            !places::stated(cx),
+            "a request held to places is asked no draw over rows written when asked"
+        );
+        return run_drawn_written_four_alike(index, profile, facts, pool, fixed, rows, write, buf);
+    }
     // A host that was answered to ask again asks here once more, and takes
     // its draw up as it was left: the rows kept, the records written and
     // the seed's stream behind it. No value is drawn a second time, and
@@ -6604,6 +6862,8 @@ fn run_drawn_written<const AGAIN: bool>(
     // before this word. The order is counted: with the seed's stream
     // opened ahead of the reserve, a draw paid 2 instructions more for
     // each row named, counted with Callgrind.
+    #[cfg(debug_assertions)]
+    let keep_drawn_rows = KEEP_DRAWN_ROWS.with(|keep| keep.replace(false));
     let left = if AGAIN {
         buf.draw_left(profile, facts, fixed)
     } else {
@@ -6611,8 +6871,10 @@ fn run_drawn_written<const AGAIN: bool>(
     };
     if left.is_none() {
         #[cfg(debug_assertions)]
-        for (row, fixed) in rows.iter_mut().zip(fixed) {
-            *row = unwritten(fixed);
+        if !keep_drawn_rows {
+            for (row, fixed) in rows.iter_mut().zip(fixed) {
+                *row = unwritten(fixed);
+            }
         }
         buf.reserve_empty(fixed.len());
     }
@@ -6755,11 +7017,14 @@ fn run_drawn_written<const AGAIN: bool>(
     // The draw says nothing of the pool: the whole pass reads every row,
     // and the pool's facts say of the rows written what a host that wrote
     // them first says ([`PoolFacts::reported`]).
+    #[cfg(test)]
+    DRAWN_FALLBACK_SCANS.with(|scans| scans.set(scans.get() + 1));
     let mut reported = true;
     for (row, fixed) in rows.iter_mut().zip(fixed) {
         write(fixed, row);
         reported &= row.load.is_some();
     }
+    buf.fallback_reported = reported;
     let pool = &PoolFacts { reported, ..*pool };
     let set = Set {
         candidates: rows,
@@ -6799,12 +7064,13 @@ fn run_drawn_written<const AGAIN: bool>(
 fn pick_drawn_written(
     engine: &Engine,
     index: u16,
-    facts: &RequestFacts<'_>,
+    facts: &mut RequestFacts<'_>,
     pool: &PoolFacts<'_>,
     fixed: &[Candidate],
     rows: &mut [Candidate],
     write: &mut dyn FnMut(&Candidate, &mut Candidate),
     buf: &mut Buffers,
+    targets: &mut Targets,
 ) -> Option<Target> {
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
@@ -6814,7 +7080,8 @@ fn pick_drawn_written(
         *row = unwritten(fixed);
     }
     buf.reserve_empty(fixed.len());
-    let mut draw = Draw::new(facts.seed);
+    let saved_seed = facts.seed;
+    let mut draw = Draw::new(saved_seed);
     let cx = &Constraints::default();
     let drew = {
         let mut ask = |fixed: &Candidate| {
@@ -6833,22 +7100,14 @@ fn pick_drawn_written(
     if !drew {
         return None;
     }
-    // A picker that read no value of the stream left the seed as it was.
-    let resumed;
-    let after = if draw.state() == facts.seed {
-        facts
-    } else {
-        resumed = RequestFacts {
-            seed: draw.state(),
-            ..*facts
-        };
-        &resumed
-    };
-    let band = buf.combine(profile, after, rows);
-    let mut targets = Targets::new();
+    facts.seed = draw.state();
+    let band = buf.combine(profile, facts, rows);
+    targets.clear();
     profile
         .picker
-        .order_drawn(after, rows, &buf.kept, buf.scores(), band, &mut targets);
+        .order_drawn(facts, rows, &buf.kept, buf.scores(), band, targets);
+    // Restore the entry seed so a `None` fallback starts from it.
+    facts.seed = saved_seed;
     targets.as_slice().first().copied()
 }
 
@@ -7941,7 +8200,7 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     some_take_turns: bool,
     /// Per profile, whether a scorer orders a prefill's rows, then a
-    /// decode's, by a figure over them ([`Scorer::orders_by_its_rows`]),
+    /// decode's, by a figure over them ([`Scorer::orders_by_its_rows_at`]),
     /// under a picker that draws no two rows ([`DRAWS_TWO`])
     /// ([`Self::pair_held_for`], [`Self::read_as`]).
     #[cfg(feature = "in-process")]
@@ -7952,11 +8211,11 @@ pub struct Engine {
     some_hold_a_pair: bool,
     /// Per profile, whether one of its scorers orders a single request's
     /// rows by a figure it takes over them
-    /// ([`Scorer::orders_by_its_rows`], [`Scorer::orders_at`]), as the
-    /// build read it of those scorers. A request is answered from this
-    /// table, beside the picker's, and no scorer is asked again
-    /// ([`Self::turns_for`]). A profile kept from the engine before is one
-    /// whose word there was the same ([`Self::read_as`]).
+    /// ([`Scorer::orders_by_its_rows_at`]), as the build read it of those
+    /// scorers. A request is answered from this table, beside the picker's,
+    /// and no scorer is asked again ([`Self::turns_for`]). A profile kept
+    /// from the engine before is one whose word there was the same
+    /// ([`Self::read_as`]).
     #[cfg(feature = "in-process")]
     orders_by_rows: Box<[bool]>,
     /// Whether any profile holds a single request that states a route's
@@ -7995,11 +8254,12 @@ pub struct Engine {
     /// other way ([`DRAWS_BY_ITS_TEST`]): from [`WRITTEN_PAIR_FROM`] rows
     /// under a picker that draws two rows ([`DRAWS_TWO`]) where every
     /// profile of the document draws first under such a picker and keeps a
-    /// row by the one folded test, and from [`DRAW_FROM`] in every other
-    /// case. So the profiles of one document that are asked hold one
-    /// floor, [`Self::written_least`]: it stands per profile for the one
-    /// compare that tells [`Engine::drawn_for`] both whether a profile is
-    /// asked and from what size.
+    /// row by the one folded test, from `DRAW_FROM.max(2 * sample + 1)`
+    /// for a non-affinity sampled picker that draws without named rows
+    /// ([`Picker::draws_without_named`]), and from [`DRAW_FROM`] in every
+    /// other case. It stands per profile for the one compare that tells
+    /// [`Engine::drawn_for`] both whether a profile is asked and from what
+    /// size.
     #[cfg(feature = "in-process")]
     written_from: Box<[usize]>,
     /// The least of [`Self::written_from`]: a smaller pool is no draw's
@@ -8551,9 +8811,11 @@ impl Marks {
     /// the rows drawn. It asks nothing before the profile's run.
     const DRAWS_FIRST: u16 = 1 << 2;
     /// The rows a host named join the rows the picker draws
-    /// ([`Picker::joined_by_named`]): such a profile draws for a request
-    /// that names rows in the column's place, and for no other. Set only
-    /// beside [`Self::DRAWS_FIRST`].
+    /// ([`Picker::joined_by_named`]) when a stage reads affinity or the
+    /// picker does not opt into unnamed draws
+    /// ([`Picker::draws_without_named`]): such a profile draws for a
+    /// request that names rows in the column's place, and for no other.
+    /// Set only beside [`Self::DRAWS_FIRST`].
     const JOINED: u16 = 1 << 3;
     /// The profile's leading stages are ranks ([`Order`]) and nothing else
     /// is asked before its run: a plain decision over a pool of
@@ -8653,7 +8915,10 @@ impl Marks {
         } else {
             0
         };
-        let joined = if draws_first != 0 && profile.picker.joined_by_named() {
+        let joined = if draws_first != 0
+            && profile.picker.joined_by_named()
+            && (profile.needs().affinity || !profile.picker.draws_without_named())
+        {
             Self::JOINED
         } else {
             0
@@ -9787,12 +10052,21 @@ impl Engine {
         #[cfg(feature = "in-process")]
         let written_from: Box<[usize]> = profiles
             .iter()
-            .map(|profile| {
+            .enumerate()
+            .map(|(at, profile)| {
                 let name = profile.picker.name();
                 if !draws_first(profile) || !DRAWS_BY_ITS_TEST.contains(&name) {
                     usize::MAX
                 } else if pairs_alone && DRAWS_TWO.contains(&name) {
                     WRITTEN_PAIR_FROM
+                } else if marks[at].ahead() == Marks::DRAWS_FIRST
+                    && profile.picker.draws_without_named()
+                    && profile_needs[at].sample > 0
+                {
+                    let above = (profile_needs[at].sample as usize)
+                        .saturating_mul(2)
+                        .saturating_add(1);
+                    DRAW_FROM.max(above)
                 } else {
                     DRAW_FROM
                 }
@@ -9825,9 +10099,8 @@ impl Engine {
         let orders_by_rows: Box<[bool]> = profiles
             .iter()
             .map(|profile| {
-                let by_rows = |stage: &WeightedScorer| {
-                    stage.scorer.orders_by_its_rows() && stage.scorer.orders_at(Phase::Single)
-                };
+                let by_rows =
+                    |stage: &WeightedScorer| stage.scorer.orders_by_its_rows_at(Phase::Single);
                 profile.scorers.iter().any(by_rows)
             })
             .collect();
@@ -9844,9 +10117,7 @@ impl Engine {
             .map(|profile| {
                 let draws_two = DRAWS_TWO.contains(&profile.picker.name());
                 [Phase::Prefill, Phase::Decode].map(|side| {
-                    let by_rows = |stage: &WeightedScorer| {
-                        stage.scorer.orders_by_its_rows() && stage.scorer.orders_at(side)
-                    };
+                    let by_rows = |stage: &WeightedScorer| stage.scorer.orders_by_its_rows_at(side);
                     !draws_two && profile.scorers.iter().any(by_rows)
                 })
             })
@@ -10894,7 +11165,7 @@ impl Engine {
     /// ([`Scorer::reads_request`], [`Picker::reads_request`]) is another
     /// than its twin's of the later build is not kept. So is whether one
     /// of its scorers orders a single request's rows by a figure over
-    /// them ([`Scorer::orders_by_its_rows`]), and whether one orders a
+    /// them ([`Scorer::orders_by_its_rows_at`]), and whether one orders a
     /// side of a pair so.
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
@@ -11499,9 +11770,8 @@ impl Engine {
     /// places put on it, and so is every worker by a stage that a pushed
     /// document brings ([`Self::succeed`] takes over what the standing
     /// counts hold). Each is short by those sends until a report of the
-    /// worker sampled behind them states them. No profile of such a
-    /// document writes a time limit of a send: the validation refuses one
-    /// where no stage of the profile reads the count.
+    /// worker sampled behind them states them, or until `sent_ttl_ms` lets a
+    /// counted send go where the profile bound to a load limit sets one.
     /// Under `sent.in_flight`, an unleased single placement must preserve its
     /// engine notification target even when no admission pool has listed its
     /// worker yet: a sibling admission may join the worker before the
@@ -13037,7 +13307,7 @@ impl Engine {
     ///
     /// A profile holds one too, with no rotation, where its picker keeps
     /// no order and one of its scorers orders a single request's rows by a
-    /// figure it takes over them ([`Scorer::orders_by_its_rows`]), as the
+    /// figure it takes over them ([`Scorer::orders_by_its_rows_at`]), as the
     /// build read it: either word holds a single request that states a
     /// route's rule to the workers the rule takes.
     ///
@@ -13152,7 +13422,7 @@ impl Engine {
     /// answers yes with no rotation by, for a model whose every request
     /// resolves to that profile. Its picker takes no turns, and one of its scorers
     /// orders a single request's rows by a figure it takes over them
-    /// ([`Scorer::orders_by_its_rows`]). Two reads of the build's tables
+    /// ([`Scorer::orders_by_its_rows_at`]). Two reads of the build's tables
     /// and no binding looked up, for a caller that holds the profile of a
     /// list's bare word already ([`Self::alone_for`]).
     #[cfg(feature = "in-process")]
@@ -13469,8 +13739,10 @@ impl Engine {
     /// pass under that size or when the draw keeps nobody. A picker that
     /// takes turns ([`Picker::takes_turns`]) draws under that size too, over
     /// a pool that lends its own word ([`PoolFacts::word`]). A picker the rows
-    /// named join ([`Picker::joined_by_named`]) draws for a request that
-    /// names rows and for no other. A pass the overload veto leaves nobody is
+    /// named join ([`Picker::joined_by_named`]) draws on a request that names
+    /// rows, and on every request when it opts in via
+    /// [`Picker::draws_without_named`] and no stage reads affinity. A
+    /// pass the overload veto leaves nobody is
     /// put to the binding's all-vetoed rule: the profile places the request
     /// among those workers, or it is shed where the binding says so. A pool the
     /// liveness doubt leaves nobody is put to the rule's second tier under
@@ -13572,9 +13844,11 @@ impl Engine {
     /// no pin to a profile that takes turns and whose filters are one test
     /// of a row: that draw claims ([`Drawn::claims`]), and its host asks
     /// [`Self::decide_claimed`]; no encode item; no list of the
-    /// pool's engines for a profile that decides over them; a pool of
-    /// [`DRAW_FROM`] rows or more, or of [`WRITTEN_PAIR_FROM`] under a
-    /// picker that draws two rows beside no other kind of profile; and a
+    /// pool's engines for a profile that decides over them; a pool at or
+    /// above the profile's floor ([`DRAW_FROM`], [`WRITTEN_PAIR_FROM`] under
+    /// a picker that draws two rows beside no other kind of profile, or
+    /// `DRAW_FROM.max(2 * sample + 1)` for a non-affinity sampled picker
+    /// that draws without named rows); and a
     /// profile that draws for every
     /// request, or for this one, which names rows, within the sample where
     /// a scorer weighs every holder ([`Self::within_sample`]). A smaller
@@ -13849,10 +14123,10 @@ impl Engine {
         self.row_tests[usize::from(drawn.index)].is_some()
     }
 
-    /// [`Self::decide`] for a decision that is a draw's ([`Self::drawn_for`]
-    /// said so of these facts and this pool), by a host that keeps the
-    /// fixed half of its rows and writes a row's record when the decision
-    /// asks about the row.
+    /// [`Self::decide`] for a decision that is a draw's ([`Self::drawn_for`],
+    /// [`Self::drawn_for_canary`], or [`Self::drawn_for_shadow`] said so of
+    /// these facts and this pool), by a host that keeps the fixed half of its
+    /// rows and writes a row's record when the decision asks about the row.
     ///
     /// `fixed` are the pool's rows with no live value, in the pool's order,
     /// and `rows` is the host's buffer of as many rows. `write` is handed a
@@ -13937,12 +14211,13 @@ impl Engine {
     pub(crate) fn pick_drawn(
         &self,
         profile: AloneProfile,
-        facts: &RequestFacts<'_>,
+        facts: &mut RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         fixed: &[Candidate],
         rows: &mut [Candidate],
         write: &mut dyn FnMut(&Candidate, &mut Candidate),
         scratch: &mut Scratch,
+        targets: &mut Targets,
     ) -> Option<Target> {
         pick_drawn_written(
             self,
@@ -13953,6 +14228,7 @@ impl Engine {
             rows,
             write,
             &mut scratch.single,
+            targets,
         )
     }
 
@@ -14106,7 +14382,6 @@ impl Engine {
                 // where the draw did not keep it, and asked the draw's
                 // test.
                 let single = &scratch.single;
-                let kept = &single.kept;
                 let stands = if pick.trace.drew_first() {
                     let of_owner = fixed.iter().filter(|head| head.id == owner);
                     of_owner
@@ -14136,11 +14411,159 @@ impl Engine {
                             pair: None,
                         });
                     }
-                    Self::drop_alternates_at_cap(rule, rows, kept, &mut pick.targets);
+                    Self::drop_alternates_at_cap(rule, rows, &mut pick.targets);
                 }
             }
         }
         Some(decision)
+    }
+
+    /// Whether profile `index` draws first over `rows`, mirroring [`Self::drawn_as`] and the draw
+    /// arms of `decide_as` and `shadow_as`. When `unnamed` is true, the request is treated as
+    /// naming no rows (`JOINED` and `EVERY_HOLDER` are excluded). Rotation profiles decline
+    /// retries so they keep the whole-write path and its cached `say_whole` key.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(super) fn profile_draws(
+        &self,
+        index: u16,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+        unnamed: bool,
+    ) -> bool {
+        let at = usize::from(index);
+        if rows < self.written_from.get(at).copied().unwrap_or(usize::MAX) {
+            return false;
+        }
+        let marks = self.marks[at];
+        if !marks.asks_nothing_first()
+            || (marks.first() & (Marks::ENGINES | Marks::OWNS) != 0 && !pool.engines.is_empty())
+            || ((facts.attempt != 0 || !facts.tried.is_empty())
+                && (marks.turns() || self.set_turns[at]))
+        {
+            return false;
+        }
+        let ahead = marks.ahead();
+        ahead == Marks::DRAWS_FIRST
+            || (!unnamed && facts.named.is_some() && ahead & Marks::JOINED != 0)
+            || (!unnamed && ahead & Marks::EVERY_HOLDER != 0 && self.within_sample(at, facts))
+    }
+
+    /// Both draws for `binding` when both live and shadow draw first from [`DRAW_FROM`] rows up.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn drawn_for_shadow(
+        &self,
+        binding: u32,
+        unnamed: bool,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+    ) -> Option<ShadowDrawn> {
+        if rows < DRAW_FROM || !facts.affinity.is_empty() {
+            return None;
+        }
+        let (entry, live_index, _) = self.resolve_lent(facts)?;
+        let at = binding as usize;
+        let (shadow_entry, &(placing, shadow_vetoed)) =
+            self.bindings.get(at).zip(self.shadow_rules.get(at))?;
+        if !std::ptr::eq(entry, shadow_entry) {
+            return None;
+        }
+        placing?;
+        let shadow_index = entry.binding.shadow?;
+        let b = &entry.binding;
+        if (b.sessions.is_some() && !facts.session_key.is_none())
+            || matches!((b.plan, facts.phase), (Plan::Epd { .. }, Phase::Encode))
+            || !self.profile_draws(live_index, facts, pool, rows, false)
+            || !self.profile_draws(shadow_index, facts, pool, rows, unnamed)
+        {
+            return None;
+        }
+        Some(ShadowDrawn {
+            live: Drawn {
+                index: live_index,
+                vetoed: entry.vetoed,
+                claims: false,
+            },
+            shadow: Drawn {
+                index: shadow_index,
+                vetoed: shadow_vetoed,
+                claims: false,
+            },
+        })
+    }
+
+    /// Runs the shadow half of a [`ShadowDrawn`] over live's `rows`, with no pool word. When
+    /// `all_written` is true (live fell back and populated every row), reuses `rows` and the saved
+    /// `reported` flag via [`run_drawn`] instead of rescanning the candidate list.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one shadow draw's inputs, as decide_drawn takes them"
+    )]
+    pub(crate) fn shadow_drawn(
+        &self,
+        drawn: ShadowDrawn,
+        all_written: bool,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        let unlent = self.unlent(
+            drawn.shadow.index,
+            std::slice::from_ref(&drawn.live.index),
+            facts,
+        );
+        let facts = unlent.as_ref().unwrap_or(facts);
+        if all_written {
+            let pool = &PoolFacts {
+                word: None,
+                reported: scratch.single.fallback_reported,
+                ..*pool
+            };
+            let set = Set {
+                candidates: rows,
+                class: None,
+                partnered: None,
+                fold: None,
+                encode: false,
+                vetoed: drawn.shadow.vetoed,
+            };
+            return run_drawn(
+                self,
+                drawn.shadow.index,
+                facts,
+                pool,
+                set,
+                cx,
+                &mut scratch.single,
+            );
+        }
+        let pool = &PoolFacts {
+            word: None,
+            ..*pool
+        };
+        #[cfg(debug_assertions)]
+        KEEP_DRAWN_ROWS.with(|keep| keep.set(true));
+        run_drawn_written::<false>(
+            self,
+            drawn.shadow.index,
+            drawn.shadow.vetoed,
+            facts,
+            pool,
+            fixed,
+            rows,
+            write,
+            cx,
+            &mut scratch.single,
+        )
     }
 
     /// The body of the entries. `KEEPS` is the keeping entry's form.
@@ -14354,8 +14777,13 @@ impl Engine {
                 // A profile that draws for every request is the draw's at one
                 // compare, the one it paid before the ranks: it holds no rank
                 // mark, so its marks read `DRAWS_FIRST` alone ([`Marks::of`]).
+                // Skip `run_drawn` at or under `2 * sample` where a sampled
+                // picker cannot draw.
                 if ahead == Marks::DRAWS_FIRST {
-                    return run_drawn(self, index, facts, pool, set, cx, buf);
+                    let sample = self.profile_needs[usize::from(index)].sample as usize;
+                    if candidates.len() > sample.saturating_mul(2) {
+                        return run_drawn(self, index, facts, pool, set, cx, buf);
+                    }
                 }
                 // A picker the rows named join draws for a request that names
                 // rows. The request is asked first: one that names none skips
@@ -14588,14 +15016,34 @@ impl Engine {
             // the lifted run leaves nobody is put to the liveness tier.
             return Some(match rule {
                 Some(rule) => self.decide_with_session::<true, false, false, false>(
-                    profile, index, rule, placing, facts, pool, set, cx, scratch,
+                    profile,
+                    index,
+                    rule,
+                    placing,
+                    facts,
+                    pool,
+                    set,
+                    pool.places,
+                    cx,
+                    None,
+                    scratch,
                 ),
                 None => self.keep::<false>(profile, index, None, facts, pool, set, cx, scratch),
             });
         }
         if let Some(rule) = rule {
             return Some(self.decide_with_session::<false, false, false, false>(
-                profile, index, rule, placing, facts, pool, set, cx, scratch,
+                profile,
+                index,
+                rule,
+                placing,
+                facts,
+                pool,
+                set,
+                pool.places,
+                cx,
+                None,
+                scratch,
             ));
         }
         let buf = &mut scratch.single;
@@ -14611,7 +15059,8 @@ impl Engine {
         }
         let ahead = marks.ahead();
         if ahead != 0 && candidates.len() >= DRAW_FROM {
-            if ahead == Marks::DRAWS_FIRST
+            let sample = self.profile_needs[usize::from(index)].sample as usize;
+            if (ahead == Marks::DRAWS_FIRST && candidates.len() > sample.saturating_mul(2))
                 || (facts.named.is_some() && ahead & Marks::JOINED != 0)
                 || (ahead & Marks::EVERY_HOLDER != 0
                     && self.within_sample(usize::from(index), facts))
@@ -14840,7 +15289,17 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         self.decide_with_session::<KEPT, true, true, KEEPS>(
-            profile, index, rule, placing, facts, pool, set, cx, scratch,
+            profile,
+            index,
+            rule,
+            placing,
+            facts,
+            pool,
+            set,
+            pool.places,
+            cx,
+            None,
+            scratch,
         )
     }
 
@@ -14904,10 +15363,13 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         set: Set<'_>,
+        places: Option<&FxHashMap<WorkerId, u32>>,
         cx: &Constraints<'_>,
+        counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
         let candidates = set.candidates;
+        let set = set.folded(self.row_tests[usize::from(index)]);
         let buf = &mut scratch.single;
         // Whether the veto as it stands left the pool nobody: the form of a
         // kept key reads it, for the mark of its lifted placement.
@@ -14915,9 +15377,13 @@ impl Engine {
         if KEPT {
             // A pass that keeps nobody leaves no pin standing, and the
             // lifted pass answers below: this pass is put to no rule.
-            all_vetoed = filter(profile, facts, cx, buf, set.shedding()).is_some();
-        } else if let Some(answer) = single_survivors(profile, index, facts, pool, set, cx, buf) {
-            return answer;
+            let shedding = set.shedding();
+            all_vetoed = !fold_survivors(facts, shedding, cx, buf)
+                && filter(profile, facts, cx, buf, shedding).is_some();
+        } else if !fold_survivors(facts, set, cx, buf) {
+            if let Some(answer) = single_survivors(profile, index, facts, pool, set, cx, buf) {
+                return answer;
+            }
         }
         let key = facts.session();
         // A shadow starts from what the live decision of the same request
@@ -14933,7 +15399,12 @@ impl Engine {
             "the shadow takes a reading behind a plain decision"
         );
         let pins = if WRITE_SESSIONS {
-            self.sessions.lookup(key, facts.now_micros, rule)
+            match counted_full {
+                Some(counted) => self
+                    .sessions
+                    .lookup_once(key, facts.now_micros, rule, counted),
+                None => self.sessions.lookup(key, facts.now_micros, rule),
+            }
         } else if handed {
             found.pins
         } else {
@@ -14955,7 +15426,7 @@ impl Engine {
         let owner = pins
             .iter()
             .filter(|p| **p != WorkerId(0))
-            .find_map(|p| buf.kept_where(|i| candidates[i as usize].id == *p));
+            .find_map(|p| buf.kept_id(candidates, places, *p, true));
         if let Some(i) = owner {
             let c = &candidates[i as usize];
             if Self::at_cap(rule, c) {
@@ -15024,7 +15495,8 @@ impl Engine {
             // No routable pin (a fresh key, or every pin down): the key is
             // claimed at the decision, so concurrent requests agree on the
             // first claim when its worker is among this decision's survivors.
-            if let Some(first) = pick.targets.first().map(|t| t.id) {
+            if let Some(&first_target) = pick.targets.first() {
+                let first = first_target.id;
                 // A kept key the lifted pass put back on one of its pins is
                 // no claim: the pin stands as it was read. The table
                 // answers the same for a pin its decision read: this test
@@ -15035,14 +15507,14 @@ impl Engine {
                     // A dispatch on an alternate writes that worker among
                     // the key's pins: none at the rule's cap stands behind
                     // the pin.
-                    Self::drop_alternates_at_cap(rule, candidates, &buf.kept, &mut pick.targets);
+                    Self::drop_alternates_at_cap(rule, candidates, &mut pick.targets);
                     // The followed pin is put to the rule's cap as the pin
                     // read first is: the lift is of the overload veto alone.
-                    // A rule with no cap asks no walk for the pin's row.
+                    // A rule with no cap asks no lookup for the pin's row.
                     let capped = rule.inflight_cap != 0
-                        && buf
-                            .kept_where(|i| candidates[i as usize].id == first)
-                            .is_some_and(|i| Self::at_cap(rule, &candidates[i as usize]));
+                        && candidates
+                            .get(first_target.position as usize)
+                            .is_some_and(|c| c.id == first && Self::at_cap(rule, c));
                     if capped {
                         if let Some(handed) = self.hand_on::<KEPT>(
                             profile, index, rule, placing, facts, pool, set, cx, buf, all_vetoed,
@@ -15095,7 +15567,9 @@ impl Engine {
                             scratch.sessions_found.standing = held;
                             scratch.sessions_found.stood = true;
                         }
-                        if let Some(i) = buf.kept_where(|i| candidates[i as usize].id == owner) {
+                        // `place` under `Delegate` invokes `Picker::narrow`, which may permute `buf.kept`.
+                        let sorted = placing != Assignment::Delegate;
+                        if let Some(i) = buf.kept_id(candidates, places, owner, sorted) {
                             let c = &candidates[i as usize];
                             if owner != first {
                                 pick.targets.lead(Target {
@@ -15109,12 +15583,7 @@ impl Engine {
                             // behind a followed pin: none at the rule's cap.
                             // Read here, ahead of the hand-on's own passes
                             // over the buffers.
-                            Self::drop_alternates_at_cap(
-                                rule,
-                                candidates,
-                                &buf.kept,
-                                &mut pick.targets,
-                            );
+                            Self::drop_alternates_at_cap(rule, candidates, &mut pick.targets);
                             if Self::at_cap(rule, c) {
                                 if let Some(handed) = self.hand_on::<KEPT>(
                                     profile, index, rule, placing, facts, pool, set, cx, buf,
@@ -15246,12 +15715,7 @@ impl Engine {
     /// may go: an alternate at the cap is not offered. The first target
     /// stays, the worker the decision follows or places. A rule with no cap
     /// asks no walk.
-    fn drop_alternates_at_cap(
-        rule: &SessionRule,
-        candidates: &[Candidate],
-        kept: &[u32],
-        targets: &mut Targets,
-    ) {
+    fn drop_alternates_at_cap(rule: &SessionRule, candidates: &[Candidate], targets: &mut Targets) {
         if rule.inflight_cap == 0 || targets.len() < 2 {
             return;
         }
@@ -15259,10 +15723,9 @@ impl Engine {
         targets.clear();
         for (nth, target) in placed.iter().enumerate() {
             let capped = nth > 0
-                && kept.iter().any(|&k| {
-                    let c = &candidates[k as usize];
-                    c.id == target.id && Self::at_cap(rule, c)
-                });
+                && candidates
+                    .get(target.position as usize)
+                    .is_some_and(|c| c.id == target.id && Self::at_cap(rule, c));
             if !capped {
                 targets.push(*target);
             }
@@ -15309,16 +15772,15 @@ impl Engine {
             if placing != Assignment::Delegate {
                 pick.targets.by_rule(rule.rule_placed);
             }
-            let taken = pick.targets.first().map(|target| target.id);
-            let under_the_cap = |id: WorkerId| {
-                buf.any_kept(|k| {
-                    let c = &candidates[k as usize];
-                    c.id == id && !Self::at_cap(rule, c)
-                })
+            let taken = pick.targets.first().copied();
+            let under_the_cap = |target: Target| {
+                candidates
+                    .get(target.position as usize)
+                    .is_some_and(|c| c.id == target.id && !Self::at_cap(rule, c))
             };
             pick.session_verdict = match taken {
-                Some(id) if id == pin => SessionVerdict::Pinned,
-                Some(id) if under_the_cap(id) => SessionVerdict::Respill,
+                Some(target) if target.id == pin => SessionVerdict::Pinned,
+                Some(target) if under_the_cap(target) => SessionVerdict::Respill,
                 _ => SessionVerdict::None,
             };
             // A commit moves the pins by the decision's verdict, whichever of
@@ -15328,7 +15790,7 @@ impl Engine {
             // with no verdict keeps its alternates: its commit moves no pin.
             match pick.session_verdict {
                 SessionVerdict::Respill => {
-                    Self::drop_alternates_at_cap(rule, candidates, &buf.kept, &mut pick.targets);
+                    Self::drop_alternates_at_cap(rule, candidates, &mut pick.targets);
                 }
                 SessionVerdict::Pinned => {
                     let placed = pick.targets;
@@ -15378,7 +15840,11 @@ impl Engine {
         }
         // The veto as it stands: that pass's survivors decide. The pass is
         // put to no rule.
-        if !all_vetoed && filter(profile, facts, cx, buf, set.shedding()).is_none() {
+        let shedding = set.shedding();
+        if !all_vetoed
+            && (fold_survivors(facts, shedding, cx, buf)
+                || filter(profile, facts, cx, buf, shedding).is_none())
+        {
             if let Some(respilled) = self.respill(
                 profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             ) {
@@ -15665,8 +16131,10 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         set: Set<'_>,
+        places: Option<&FxHashMap<WorkerId, u32>>,
         cx: &Constraints<'_>,
         keeps: bool,
+        counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
         // The assignment that places, as the build writes it for a binding
@@ -15689,7 +16157,7 @@ impl Engine {
             Some(rule) if !facts.session_key.is_none() => {
                 if SHADOW {
                     self.decide_with_session::<false, false, false, false>(
-                        profile, index, rule, placing, facts, pool, set, cx, scratch,
+                        profile, index, rule, placing, facts, pool, set, places, cx, None, scratch,
                     )
                 } else if keeps {
                     // A debug build holds a shadow to a reading that its
@@ -15703,11 +16171,31 @@ impl Engine {
                     // of its read keeps none.
                     scratch.sessions_found.forget();
                     self.decide_with_session::<false, true, DECODE, true>(
-                        profile, index, rule, placing, facts, pool, set, cx, scratch,
+                        profile,
+                        index,
+                        rule,
+                        placing,
+                        facts,
+                        pool,
+                        set,
+                        places,
+                        cx,
+                        counted_full,
+                        scratch,
                     )
                 } else {
                     self.decide_with_session::<false, true, DECODE, false>(
-                        profile, index, rule, placing, facts, pool, set, cx, scratch,
+                        profile,
+                        index,
+                        rule,
+                        placing,
+                        facts,
+                        pool,
+                        set,
+                        places,
+                        cx,
+                        counted_full,
+                        scratch,
                     )
                 }
             }
@@ -15748,8 +16236,9 @@ impl Engine {
         (index, profile): (u16, &Profile),
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
-        prefills: &[Candidate],
+        (prefills, prefill_places): (&[Candidate], Option<&FxHashMap<WorkerId, u32>>),
         cx: &Constraints<'_>,
+        counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
         let shown = if firsts {
@@ -15760,7 +16249,17 @@ impl Engine {
         let classes = std::mem::take(shown);
         let set = Set::side(prefills, None, Some(&classes));
         let decision = self.placed_side::<false, SHADOW>(
-            binding, index, profile, facts, pool, set, cx, keeps, scratch,
+            binding,
+            index,
+            profile,
+            facts,
+            pool,
+            set,
+            prefill_places,
+            cx,
+            keeps,
+            counted_full,
+            scratch,
         );
         if firsts {
             scratch.firsts = classes;
@@ -15807,6 +16306,16 @@ fn all_reports_current(
 ) -> bool {
     let cutoff = LoadReportCutoff::new(now_micros, max_age_ms);
     places::rows(candidates, cx).all(|row| cutoff.load(row).is_some())
+}
+
+#[cfg(test)]
+thread_local! {
+    static KEPT_WHERE_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_kept_where_tested() -> usize {
+    KEPT_WHERE_TESTED.with(|count| count.replace(0))
 }
 
 #[cfg(test)]

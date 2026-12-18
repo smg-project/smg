@@ -1,8 +1,6 @@
 //! A single-threaded reference model of what [`ChainIndex`](crate::ChainIndex) promises, for
-//! the exactness guardrail.
-//!
-//! Nothing here is meant to be fast. Every structure is the most literal one that states the
-//! contract:
+//! the exactness guardrail. Nothing here is meant to be fast: every structure is the most literal
+//! one that states the contract.
 //!
 //! - a worker holds a set of blocks; each block is identified by the engine's sequence hash and
 //!   sits at a position with a content hash and a prefix hash (the router's chain hash over the
@@ -16,8 +14,8 @@
 //!   request's at `i`; the first position without such a block ends the prefix; workers with an
 //!   empty prefix are not reported.
 //!
-//! The chain hash is the crate's own [`chain_prefix_hash`], not a copy of it, so the index and
-//! the reference always agree on what a prefix hash is.
+//! The chain hash is the crate's own [`chain_prefix_hash`], not a copy, so the index and the
+//! reference agree on what a prefix hash is.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,8 +40,8 @@ impl WorkerBlocks {
         content: ContentHash,
         prefix: SequenceHash,
     ) {
-        // A hash stored again at another place (a store without its parent followed by the
-        // whole chain) is held at the new place only, as the production indexers hold it.
+        // A hash stored again at another place (a store without its parent, then the whole
+        // chain) is held at the new place only, as the production indexers hold it.
         if let Some(old) = self
             .by_engine_hash
             .insert(engine_hash, (position, content, prefix))
@@ -69,7 +67,7 @@ impl WorkerBlocks {
             return;
         };
         // Another block of this worker may reach the same (position, content) through the same
-        // chain only if it has the same engine hash, so the prefix is gone with this block.
+        // chain only with the same engine hash, so the prefix goes with this block.
         if let Some(prefixes) = self.by_position.get_mut(&(position, content)) {
             prefixes.remove(&prefix);
             if prefixes.is_empty() {
@@ -201,7 +199,6 @@ impl ReferenceIndexer {
             .collect()
     }
 
-    /// Number of blocks held by `worker`.
     pub fn worker_block_count(&self, worker: u32) -> usize {
         self.workers
             .get(&worker)
