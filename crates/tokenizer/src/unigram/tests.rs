@@ -1,9 +1,6 @@
-//! The direct Unigram encoder against `tokenizers` itself, on a small
-//! tokenizer built in the test: the best path of a word and the paths of
-//! equal score, characters no piece covers, the word marker, a character map
-//! with an entry of every kind over every short text of the characters it
-//! touches, the added tokens, the frame, and the configurations the encoder
-//! declines.
+//! The direct Unigram encoder against `tokenizers` itself, on a small tokenizer built in the test:
+//! best paths and paths of equal score, characters no piece covers, the word marker, character
+//! maps, the added tokens, the frame, and the configurations the encoder declines.
 
 use std::{cell::Cell, ops::RangeInclusive};
 
@@ -18,17 +15,14 @@ use crate::{
     traits::{Encoder, Encoding},
 };
 
-/// The word marker.
 const MARKER: &str = "\u{2581}";
 
 /// The added tokens, at the ids 0 to 2. The last is the unknown piece.
 const SPECIAL: &[&str] = &["<pad>", "</s>", "<unk>"];
 
-/// The pieces behind the added tokens, each with its score. A letter costs
-/// 2, so `ab`, `bc` and `abc` score as their letters do, and the marker
-/// with `a` as the two apart: which of two paths of one score a word takes
-/// is the library's rule. `ca` and the marker with `ab` score higher than
-/// their parts, `aa` lower.
+/// The pieces behind the added tokens, each with its score. A letter costs 2, so `ab`, `bc`, `abc`
+/// and the marker with `a` score as their parts do (which of two paths of one score a word takes
+/// is the library's rule); `ca` and the marker with `ab` score higher than their parts, `aa` lower.
 const PIECES: &[(&str, f64)] = &[
     ("\u{2581}", -2.0),
     ("a", -2.0),
@@ -49,11 +43,9 @@ const PIECES: &[(&str, f64)] = &[
     ("\u{4e2d}", -3.0),
 ];
 
-/// The entries of the character map, one of each kind: a control character
-/// that becomes a space, a carriage return (one cluster with a line feed
-/// after it), a character that takes the next one into its cluster, a
-/// letter and its mark as one entry, a compatibility form, and a character
-/// that goes.
+/// One entry of each kind: a control character that becomes a space, a carriage return (one
+/// cluster with a line feed after it), a character that takes the next one into its cluster, a
+/// letter with its mark, a compatibility form, and a character that goes.
 const MAP: &[(&str, &str)] = &[
     ("\t", " "),
     ("\r", "x"),
@@ -63,9 +55,8 @@ const MAP: &[(&str, &str)] = &[
     ("\u{ad}", ""),
 ];
 
-/// Texts that reach every step: nothing, whitespace of every kind and in
-/// runs, control characters, marks and clusters, characters no piece
-/// covers, the marker and the added tokens typed in the text.
+/// Texts that reach every step: whitespace of every kind and in runs, control characters, marks
+/// and clusters, characters no piece covers, the marker and the added tokens typed in the text.
 const TEXTS: &[&str] = &[
     "",
     " ",
@@ -85,20 +76,16 @@ const TEXTS: &[&str] = &[
     "x\u{e0000}y\u{10ffff}z",
 ];
 
-/// A precompiled character map of `entries` (a text and what it becomes) as
-/// a tokenizer file carries it (an entry may be any bytes, a part of a
-/// character too): the size of the trie in bytes, the trie,
-/// then the replacements, each ended by a zero byte. The trie is a double
-/// array laid out the plain way: the node of every prefix of an entry has a
-/// block of 256 units of its own, one for each byte that may follow it, and
-/// the first unit of the block holds the place of the replacement when the
-/// prefix is a whole entry.
+/// A precompiled character map of `entries` (a text and what it becomes; an entry may be any
+/// bytes) as a tokenizer file carries it: the trie's size in bytes, the trie, then the
+/// replacements, each ended by a zero byte. The trie is a double array laid out the plain way:
+/// every prefix of an entry is a node with a block of 256 units, one per byte that may follow it,
+/// whose first unit holds the place of the replacement when the prefix is a whole entry.
 fn character_map<K: AsRef<[u8]>>(entries: &[(K, &str)]) -> String {
     const HAS_VALUE: u32 = 1 << 8;
     const VALUE: u32 = 1 << 31;
     let unit_of = |value: usize| u32::try_from(value).expect("a small character map");
-    // The prefixes, the empty one first: each is a node, and node `n` has
-    // block `n + 1`.
+    // The prefixes, the empty one first: each is a node, and node `n` has block `n + 1`.
     let mut prefixes: Vec<&[u8]> = vec![&[]];
     for (from, _) in entries {
         let from = from.as_ref();
@@ -119,9 +106,8 @@ fn character_map<K: AsRef<[u8]>>(entries: &[(K, &str)]) -> String {
     let mut units = vec![0u32; 256 * (prefixes.len() + 1)];
     let mut replacements = Vec::new();
     for prefix in &prefixes {
-        // The unit of a node lives in the block of its parent, at its last
-        // byte, and the root at 0. It names that byte and, as an offset
-        // from its own place, its block.
+        // The unit of a node lives in the block of its parent, at its last byte (the root at 0):
+        // it names that byte and, as an offset from its own place, its block.
         let (at, byte) = match prefix.split_last() {
             None => (0, 0),
             Some((last, parent)) => (block_of(parent) + usize::from(*last), u32::from(*last)),
@@ -141,7 +127,6 @@ fn character_map<K: AsRef<[u8]>>(entries: &[(K, &str)]) -> String {
     STANDARD.encode(bytes)
 }
 
-/// A tokenizer file of the shape the encoder takes.
 fn definition() -> Value {
     let added: Vec<Value> = SPECIAL
         .iter()
@@ -214,7 +199,6 @@ fn changed(place: &str, value: Value) -> Value {
     definition
 }
 
-/// The library's tokenizer of `definition`.
 fn library(definition: &Value) -> Tokenizer {
     definition
         .to_string()
@@ -252,7 +236,6 @@ fn declined(definition: &Value) -> Option<String> {
         .map(|declined| declined.to_string())
 }
 
-/// Every text of up to `longest` of the `letters`, the empty one first.
 fn texts_of(letters: &[&str], longest: usize) -> Vec<String> {
     let mut texts = vec![String::new()];
     let mut last = texts.clone();
@@ -495,9 +478,8 @@ fn a_long_piece_is_asked_only_where_its_first_byte_stands() {
             );
         }
     }
-    // A word of `a` asks the model for the lengths that pieces with its
-    // first bytes have (three with the marker's, three with `a`), not for
-    // every length up to the longest piece.
+    // A word of `a` asks the model for the lengths of the pieces with its first bytes (three with
+    // the marker's, three with `a`), not for every length up to the longest piece.
     let Ok(encoder) = UnigramEncoder::from_tokenizer(&*library) else {
         panic!("the encoder takes the definition");
     };
@@ -566,9 +548,8 @@ fn texts_of_one_kind_throughout_encode_as_the_library_does() {
 
 #[test]
 fn a_text_no_piece_of_its_length_starts_and_ends_like_is_not_asked() {
-    // `aa` is a piece and `aaa` is not, nor any piece of three bytes that
-    // starts with `a` and ends with `aa`: a word of `a` asks the model for
-    // `a` and `aa` at each `a`, not for `aaa`.
+    // `aa` is a piece and `aaa` is not, nor any piece of three bytes that starts with `a` and ends
+    // with `aa`: a word of `a` asks the model for `a` and `aa` at each `a`, not for `aaa`.
     let library = library(&definition());
     let Ok(encoder) = UnigramEncoder::from_tokenizer(&*library) else {
         panic!("the encoder takes the definition");
@@ -679,9 +660,8 @@ fn a_long_text_may_be_a_piece_only_at_a_long_pieces_first_byte_and_length() {
             "{first}, {len} bytes"
         );
     }
-    // Lengths below, between and past those of a first byte's pieces, the
-    // other first byte's lengths, and a first byte with no long piece: the
-    // end test or the list turns each away.
+    // Lengths below, between and past those of a first byte's pieces, the other first byte's
+    // lengths, and a first byte with no long piece: the end test or the list turns each away.
     for (first, len) in [
         (b'q', 32),
         (b'q', 36),
@@ -695,9 +675,8 @@ fn a_long_text_may_be_a_piece_only_at_a_long_pieces_first_byte_and_length() {
             "{first}, {len} bytes"
         );
     }
-    // A text whose end bit a piece of its first byte set (36 + 256 bytes),
-    // at a length only the other first byte's long piece has: only the
-    // first byte in the list turns it away.
+    // A text whose end bit a piece of its first byte set (36 + 256 bytes), at a length only the
+    // other first byte's long piece has: only the first byte in the list turns it away.
     let pieces = [text(b'q', 36 + 256), text(b'r', 36)];
     let candidates = super::Candidates::of(pieces.iter().map(String::as_str));
     let other = text(b'q', 36);
@@ -712,9 +691,8 @@ fn a_long_text_may_be_a_piece_only_at_a_long_pieces_first_byte_and_length() {
 
 #[test]
 fn two_texts_one_bit_of_the_key_apart_never_share_a_bit() {
-    // The key is the first byte, the last two bytes and the length below
-    // 256. A text one bit of the key away from a piece is turned away when
-    // that piece is the only one, whichever bit it is.
+    // The key is the first byte, the last two bytes and the length below 256. A text one bit of
+    // the key away from a piece is turned away when that piece is the only one, whichever bit.
     let (first, end, len) = (b'a', *b"bc", 3_usize);
     let bit = super::Candidates::end_bit(first, end, len);
     for flip in 0..8 {
@@ -739,9 +717,9 @@ fn two_texts_one_bit_of_the_key_apart_never_share_a_bit() {
             "length, bit {flip}"
         );
     }
-    // For every key: the products of two keys one bit apart differ by the
-    // multiplier shifted left by that bit, and texts whose products are that
-    // far apart either way do not share their top bits.
+    // For every key: the products of two keys one bit apart differ by the multiplier shifted
+    // left by that bit, and texts whose products are that far apart either way do not share
+    // their top bits.
     let below = u32::BITS - super::END_BITS.trailing_zeros();
     for key_bit in 0..u32::BITS {
         let apart = super::END_KEY_MULTIPLIER.wrapping_shl(key_bit);
@@ -764,9 +742,9 @@ fn two_texts_one_bit_of_the_key_apart_never_share_a_bit() {
 
 #[test]
 fn a_run_of_unknown_characters_that_is_a_piece_is_that_piece() {
-    // With every score 100 higher, two unknown characters (each the lowest
-    // score less 10) outscore the piece `文文`: the path takes them, and
-    // their run, asked of the model, is that piece.
+    // With every score 100 higher, two unknown characters (each the lowest score less 10)
+    // outscore the piece `文文`: the path takes them, and their run, asked of the model, is
+    // that piece.
     let mut definition = definition();
     let vocabulary = definition["model"]["vocab"]
         .as_array_mut()
@@ -797,10 +775,9 @@ fn a_run_of_unknown_characters_that_is_a_piece_is_that_piece() {
 
 #[test]
 fn a_vocabulary_past_the_bits_of_the_set_lets_more_through_with_the_same_ids() {
-    // 60,000 pieces of 3 to 24 letters that no piece of the definition
-    // holds, more than the set has bits: most bits are set, texts that are
-    // no piece get through and are asked of the model, and the ids are the
-    // library's, of every piece and of other words.
+    // 60,000 pieces of 3 to 24 letters that no piece of the definition holds, more than the set
+    // has bits: most bits are set, texts that are no piece get through and are asked of the
+    // model, and the ids are the library's, of every piece and of other words.
     let mut seed = 0x2545_f491_u64;
     let mut next = move |below: u64| {
         seed = seed
@@ -1022,14 +999,12 @@ const ALONE: [RangeInclusive<u32>; 10] = [
     super::FULLWIDTH_FORMS_FIRST..=super::FULLWIDTH_FORMS_LAST,
 ];
 
-/// Neighbors of every grapheme break class, two or more of each where the
-/// class has them: carriage return, line feed, controls, marks that extend
-/// a cluster (variation selectors, the ideographic ones, the CJK tone marks
-/// and the kana voicing marks among them), the zero width joiner, regional
-/// indicators, prepended marks, spacing marks, the Hangul jamo and
-/// syllables, pictographs and their modifiers, Indic consonants and the
-/// virama, letters, and the characters on each side of every range of
-/// `ALONE`.
+/// Neighbors of every grapheme break class, two or more of each where the class has them:
+/// carriage return, line feed, controls, marks that extend a cluster (variation selectors, the
+/// ideographic ones, the CJK tone marks and the kana voicing marks among them), the zero width
+/// joiner, regional indicators, prepended marks, spacing marks, the Hangul jamo and syllables,
+/// pictographs and their modifiers, Indic consonants and the virama, letters, and the characters
+/// on each side of every range of `ALONE`.
 const NEIGHBORS: &[char] = &[
     '\r',
     '\n',
@@ -1106,11 +1081,10 @@ const NEIGHBORS: &[char] = &[
     '\u{10ffff}',
 ];
 
-/// A character map with an entry for every first byte beyond ASCII and for
-/// `a`, each a text of its own (`<e4>`, `<a>`): the library asks the map
-/// for a cluster of under six bytes whole, by its first entry, so its
-/// output names every such cluster that starts beyond ASCII or at `a`, and
-/// a cut the segmenter would not make shows.
+/// A character map with an entry for every first byte beyond ASCII and for `a`, each a text of
+/// its own (`<e4>`, `<a>`): the library asks the map for a cluster of under six bytes whole, by
+/// its first entry, so its output names every such cluster that starts beyond ASCII or at `a`,
+/// and a cut the segmenter would not make shows.
 fn first_bytes_map() -> Value {
     let entries: Vec<(Vec<u8>, String)> = (0xC2u8..=0xF4)
         .map(|lead| (vec![lead], format!("<{lead:x}>")))
@@ -1123,15 +1097,13 @@ fn first_bytes_map() -> Value {
     json!(character_map(&entries))
 }
 
-/// The character maps a normalization is compared under: the map of
-/// [`first_bytes_map`]; entries of every answer for the characters of
-/// `ALONE` (removed, one character, several, ASCII, a mark) and for bytes
-/// of ASCII, a carriage return among them; two that remove or change a
-/// line feed, each with an entry for a carriage return and a line feed
-/// together; no entry at all; and one that changes only `U+9FFF`, the last
-/// ideograph the walk behind `Admitted::cjk_ideographs_unchanged` visits,
-/// into itself and a letter, beside an entry of two ideographs that no
-/// cluster reaches: the walk must not admit it.
+/// The character maps a normalization is compared under: the map of [`first_bytes_map`]; entries
+/// of every answer for the characters of `ALONE` (removed, one character, several, ASCII, a mark)
+/// and for bytes of ASCII, a carriage return among them; two that remove or change a line feed,
+/// each with an entry for a carriage return and a line feed together; no entry at all; and one
+/// that changes only `U+9FFF`, the last ideograph the walk behind
+/// `Admitted::cjk_ideographs_unchanged` visits, into itself and a letter, beside an entry of two
+/// ideographs that no cluster reaches: the walk must not admit it.
 fn compared_maps() -> Vec<(&'static str, Value)> {
     let answers: &[(&str, &str)] = &[
         ("\u{3001}", ""),
@@ -1236,12 +1208,10 @@ fn range_ends() -> impl Iterator<Item = char> {
 
 #[test]
 fn each_range_end_beside_each_neighbor_maps_as_the_library_does() {
-    // Each end of every range and the two characters on each side of it,
-    // alone, doubled and beside each neighbor on each side; then an
-    // ideograph, one with a mark after it, a carriage return and a
-    // fullwidth form after every count of bytes of ASCII from 0 to 66, so
-    // that they sit across the 16-, 32- and 64-byte places of a text. The
-    // sweep of every code point, and random texts, is
+    // Each end of every range and the two characters on each side of it, alone, doubled and beside
+    // each neighbor on each side; then an ideograph, one with a mark after it, a carriage return
+    // and a fullwidth form after every count of bytes of ASCII from 0 to 66, so that they sit
+    // across the 16-, 32- and 64-byte places of a text. Every code point, and random texts, are in
     // `every_code_point_and_random_texts_map_as_the_library_does`.
     for (name, charsmap) in compared_maps() {
         let (encoder, map) = with_map(&charsmap);
@@ -1274,9 +1244,8 @@ enum Out {
     Control,
     /// It is `Extended_Pictographic` (participates in GB11 ZWJ sequences).
     Pictographic,
-    /// It is cut from the byte on each side, as the characters of the
-    /// ranges are: leaving it out of the ranges gives up a gain and changes
-    /// no text.
+    /// It is cut from the byte on each side, as the characters of the ranges are: leaving it out
+    /// of the ranges gives up a gain and changes no text.
     Cut,
 }
 
@@ -1340,17 +1309,15 @@ const PUNCT_OUTSIDE: &[(u32, Out)] = &[
     (0x2060, Out::Control),
 ];
 
-/// The property [`Admitted`] states, for every code point of every static and
-/// map-checked candidate range: the library cuts it from a byte of ASCII on
-/// each side and from a character of the ranges on each side, and none of the
-/// ranges is `Extended_Pictographic`. Under `first_bytes_map`, the library
-/// names each cluster of under six bytes by its first byte: `a c a` reads
-/// `<a>`, `c`'s first byte and `<a>`, three clusters; U+0600 `c c` reads
-/// U+0600's first byte and `c`'s; and `\u{a9}\u{200d}{c}` (`©` + ZWJ = 5 bytes
-/// `<c2>`) reads `<c2><lead>` for ordinary code points whereas an
-/// `Extended_Pictographic` joins into a 7- or 8-byte cluster and falls back
-/// per character to `<c2><e2><lead>`. `OUTSIDE`, `TWO_BYTE_OUTSIDE`, and
-/// `PUNCT_OUTSIDE` name every code point just outside each range.
+/// The property [`Admitted`] states, for every code point of every static and map-checked
+/// candidate range: the library cuts it from a byte of ASCII on each side and from a character of
+/// the ranges on each side, and none of the ranges is `Extended_Pictographic`. Under
+/// `first_bytes_map` the library names each cluster of under six bytes by its first byte, so a
+/// cut shows: `a c a` reads `<a>`, `c`'s first byte and `<a>`, three clusters; and
+/// `\u{a9}\u{200d}{c}` (`©` + ZWJ = 5 bytes `<c2>`) reads `<c2><lead>` for ordinary code points
+/// whereas an `Extended_Pictographic` joins into a 7- or 8-byte cluster and falls back per
+/// character to `<c2><e2><lead>`. `OUTSIDE`, `TWO_BYTE_OUTSIDE`, and `PUNCT_OUTSIDE` name every
+/// code point just outside each range.
 #[test]
 fn every_character_of_the_ranges_is_cut_from_its_neighbors() {
     let (_, map) = with_map(&first_bytes_map());
@@ -1439,12 +1406,11 @@ fn every_character_of_the_ranges_is_cut_from_its_neighbors() {
 
 #[test]
 fn a_stretch_is_cut_only_after_its_taken_prefix() {
-    // Two characters of the ranges (an ideograph, a fullwidth form whose
-    // first byte is 0xEF, a CJK mark) with a neighbor of each kind before,
-    // between and after them: none, ASCII, a carriage return, a letter
-    // beyond ASCII, a prepended mark, the joiner, one and two regional
-    // indicators, a Hangul L, a mark that extends, and U+FE0F, whose first
-    // byte is 0xEF and which is not of the ranges.
+    // Two characters of the ranges (an ideograph, a fullwidth form whose first byte is 0xEF, a CJK
+    // mark) with a neighbor of each kind before, between and after them: none, ASCII, a carriage
+    // return, a letter beyond ASCII, a prepended mark, the joiner, one and two regional
+    // indicators, a Hangul L, a mark that extends, and U+FE0F, whose first byte is 0xEF and which
+    // is not of the ranges.
     let around = [
         "",
         "a",
@@ -1471,10 +1437,9 @@ fn a_stretch_is_cut_only_after_its_taken_prefix() {
             }
         }
     }
-    // A run of 0 to 3 ideographs, then a character that ends the prefix:
-    // one the segmenter joins to the ideograph before it (an extending
-    // mark, the joiner, a variation selector, a kana voicing mark), one it
-    // cuts from it (a letter beyond ASCII), a prepended mark, a carriage
+    // A run of 0 to 3 ideographs, then a character that ends the prefix: one the segmenter joins
+    // to the ideograph before it (an extending mark, the joiner, a variation selector, a kana
+    // voicing mark), one it cuts from it (a letter beyond ASCII), a prepended mark, a carriage
     // return and a line feed in each order; then ideographs to the end.
     let ends = [
         "\u{301}", "\u{200d}", "\u{fe00}", "\u{3099}", "\u{e9}", "\u{600}", "\r\n", "\n\r", "\r",
@@ -1575,10 +1540,9 @@ fn the_taken_prefix_ends_before_the_first_character_not_shown_alone() {
     assert_eq!(empty.taken(joined.as_bytes()), 12);
 }
 
-/// Both the test-only [`UnigramEncoder::unit`] predicate and the production
-/// inline dispatch inside [`UnigramEncoder::mapped`] agree with `ALONE`,
-/// `TWO_BYTE_CANDIDATES`, and `PUNCT_CANDIDATES` on every Unicode scalar value
-/// under an empty map, and `taken` agrees with both on each.
+/// The test-only [`UnigramEncoder::unit`] and the production inline dispatch in
+/// [`UnigramEncoder::mapped`] agree with `ALONE`, `TWO_BYTE_CANDIDATES` and `PUNCT_CANDIDATES` on
+/// every scalar value under an empty map, and `taken` agrees with both.
 #[test]
 fn unit_and_walk_agree_with_the_ranges_on_every_unicode_scalar_value() {
     let (empty, map) = with_map(&json!(character_map(&[] as &[(&str, &str)])));
@@ -1633,11 +1597,8 @@ fn unit_and_walk_agree_with_the_ranges_on_every_unicode_scalar_value() {
     }
 }
 
-/// Every class of stopping character — alone after ASCII, after 0 and 1
-/// walk-taken CJK characters (both sides of `SPLIT_UNITS`), after an
-/// ideograph and an ASCII byte or line feed, and on a long stretch that
-/// triggers `reserve` on a split — normalizes as the library does under
-/// every map of `compared_maps`.
+/// Every class of stopping character, the cases commented below, normalizes as the library does
+/// under every map of `compared_maps`.
 #[test]
 fn stopping_classes_and_split_threshold_map_as_the_library_does() {
     let stops = [
@@ -1748,12 +1709,11 @@ fn stopping_classes_and_split_threshold_map_as_the_library_does() {
     }
 }
 
-/// Counts total bytes that `UnigramEncoder::taken` would walk across the
-/// non-copied stretches of `text` under `encoder`. When `count_leading_kept_lf`
-/// is false, a stretch starting with a single kept `\n` immediately before a
-/// stopping non-ASCII byte (the sole case where a kept-LF map has `units == 0`
-/// at the stop) is counted as 0 because `mapped` sends that stretch whole to
-/// the library rather than checking `bytes[at - 1] == b'\n'` when `units == 0`.
+/// Counts total bytes that `UnigramEncoder::taken` would walk across the non-copied stretches of
+/// `text` under `encoder`. When `count_leading_kept_lf` is false, a stretch starting with a single
+/// kept `\n` immediately before a stopping non-ASCII byte (the sole case where a kept-LF map has
+/// `units == 0` at the stop) counts as 0: `mapped` sends it whole to the library rather than
+/// checking `bytes[at - 1] == b'\n'` when `units == 0`.
 fn expected_mapped_taken_bytes(
     encoder: &UnigramEncoder,
     text: &str,
@@ -1808,10 +1768,9 @@ fn expected_mapped_taken_bytes(
     total
 }
 
-/// Every class that splits on the prefix walk — CJK `unit`, unkept `\n`,
-/// kept `\n` after a counted character, unkept `\t` and ASCII controls,
-/// map-changed ASCII, and kept ASCII before a CJK character — passes the
-/// exact prefix to `map_taken` before a stopping character and normalizes
+/// Every class that splits on the prefix walk (CJK `unit`, unkept `\n`, kept `\n` after a counted
+/// character, unkept `\t` and ASCII controls, map-changed ASCII, kept ASCII before a CJK
+/// character) passes the exact prefix to `map_taken` before a stopping character and normalizes
 /// identically to the library.
 #[test]
 fn line_feed_and_every_split_class_splits_before_a_stop() {
@@ -1887,14 +1846,10 @@ fn line_feed_and_every_split_class_splits_before_a_stop() {
     }
 }
 
-/// `UnigramEncoder::mapped` takes the prefix `UnigramEncoder::taken` names
-/// (with the kept-`\n` exception handled by `expected_mapped_taken_bytes`)
-/// and normalizes identically to the library on every ordered pair and
-/// triple of all eleven byte/character classes (kept ASCII, `\n`, unkept `\t`,
-/// `\r`, admitted two-byte, admitted General Punctuation, CJK `unit`, and four
-/// non-ASCII stops: 2-byte combining mark, excluded `0xE3`, excluded `0xEF`,
-/// and 4-byte), with 0, 1, or 2 kept ASCII bytes between them (3,388 cases
-/// across both an unkept-LF map and a kept-LF map).
+/// `UnigramEncoder::mapped` takes the prefix `UnigramEncoder::taken` names (the kept-`\n`
+/// exception is `expected_mapped_taken_bytes`) and normalizes identically to the library on every
+/// ordered pair and triple of `classes`, with 0, 1 or 2 kept ASCII bytes between them (3,388
+/// cases across an unkept-LF map and a kept-LF map).
 #[test]
 fn mapped_matches_taken_on_every_pair_and_triple_of_classes() {
     let classes = [
@@ -1967,10 +1922,9 @@ fn mapped_matches_taken_on_every_pair_and_triple_of_classes() {
 
 #[test]
 fn every_short_text_of_neighbors_of_each_kind_maps_as_the_library_does() {
-    // Every text of up to four characters from a letter, a carriage return
-    // and a line feed, characters of the ranges, a mark that extends the
-    // cluster before it, a prepended mark, the joiner and a kana voicing
-    // mark: a pair the segmenter joins after a character of the ranges
+    // Every text of up to four characters from a letter, a carriage return and a line feed,
+    // characters of the ranges, a mark that extends the cluster before it, a prepended mark, the
+    // joiner and a kana voicing mark: a pair the segmenter joins after a character of the ranges
     // appears with each neighbor before it.
     let letters = [
         "a", "\r", "\n", "\u{4e2d}", "\u{3001}", "\u{ff21}", "\u{301}", "\u{600}", "\u{200d}",
@@ -2062,9 +2016,8 @@ fn every_code_point_and_random_texts_map_as_the_library_does() {
 
 #[test]
 fn only_the_characters_of_the_ranges_are_taken_alone() {
-    // A character at each end of every range is taken on an empty map, and
-    // one beside each end is not, and neither is a neighbor outside the
-    // ranges; a byte of ASCII is taken.
+    // A character at each end of every range is taken on an empty map, and one beside each end is
+    // not, nor is a neighbor outside the ranges; a byte of ASCII is taken.
     let (empty, _) = with_map(&json!(character_map(&[] as &[(&str, &str)])));
     let inside = [
         '\u{a1}', '\u{a8}', '\u{aa}', '\u{ac}', '\u{af}', '\u{e9}', '\u{2ff}', '\u{370}',
@@ -2149,10 +2102,8 @@ fn only_the_characters_of_the_ranges_are_taken_alone() {
     }
 }
 
-/// Every code point in `TWO_BYTE_CANDIDATES` and `PUNCT_CANDIDATES` normalizes
-/// identically to the library alone and between every pair of neighbors
-/// covering ASCII, space, CJK, combining mark, Hangul stop, admitted two-byte,
-/// admitted General Punctuation, and stretch edges.
+/// Every code point in `TWO_BYTE_CANDIDATES` and `PUNCT_CANDIDATES` normalizes identically to the
+/// library alone and between every pair of neighbors, stretch edges included.
 #[test]
 fn every_admitted_two_byte_and_punctuation_code_point_matches_library_between_neighbors() {
     let neighbors = [
@@ -2194,10 +2145,9 @@ fn every_admitted_two_byte_and_punctuation_code_point_matches_library_between_ne
     assert_eq!(checked, 1_460);
 }
 
-/// A model whose precompiled character map rewrites characters inside
-/// `TWO_BYTE_CANDIDATES` or `PUNCT_CANDIDATES` (to another character, to
-/// several, to nothing, or as folded spaces) does not admit those characters
-/// into `Kept`, keeping them on the library's road with exact parity;
+/// A model whose precompiled character map rewrites characters inside `TWO_BYTE_CANDIDATES` or
+/// `PUNCT_CANDIDATES` (to another character, to several, to nothing, or as folded spaces) does
+/// not admit those characters into `Kept`, keeping them on the library's road with exact parity;
 /// untouched characters in the same ranges remain admitted.
 #[test]
 fn map_rewriting_an_admitted_character_leaves_it_on_the_library_road() {
@@ -2288,11 +2238,10 @@ fn malformed_character_map(key: &str, replacement: &str, bad_offset: u32) -> Val
     json!(STANDARD.encode(raw))
 }
 
-/// A malformed precompiled character map whose non-ASCII candidate replacement
-/// offset points past the replacement blob or inside a multi-byte UTF-8
-/// character declines to the fallback path so the tokenizer still loads and
-/// encodes text that does not touch the corrupt key; valid maps agree with
-/// `Precompiled::transform` across every probe.
+/// A malformed precompiled character map whose non-ASCII candidate replacement offset points past
+/// the replacement blob or inside a multi-byte UTF-8 character declines to the fallback path so
+/// the tokenizer still loads and encodes text that does not touch the corrupt key; valid maps
+/// agree with `Precompiled::transform` across every probe.
 #[test]
 fn malformed_precompiled_map_declines_and_falls_back_for_ascii() {
     for (label, offset) in [("past blob", 999u32), ("mid character", 1u32)] {
@@ -2328,8 +2277,7 @@ fn malformed_precompiled_map_declines_and_falls_back_for_ascii() {
     }
 
     // Checked `Charsmap::transform` and `Charsmap::leaves_unchanged` agree with
-    // `Precompiled::transform` on every ASCII byte and every candidate code
-    // point for valid maps.
+    // `Precompiled::transform` on every ASCII byte and candidate code point for valid maps.
     for (name, charsmap) in compared_maps() {
         let (_, map) = with_map(&charsmap);
         let checked = super::Charsmap::from_precompiled(&map).expect("valid map parses");
@@ -2383,11 +2331,10 @@ fn malformed_precompiled_map_declines_and_falls_back_for_ascii() {
     }
 }
 
-/// A corrupt replacement offset on any ASCII lookup read at load (every single
-/// ASCII byte including `\r`, and `"\r\n"`) or an OOB `\r -> \n` transition
-/// must fail at load rather than deferring a panic into request handling:
-/// fallible file and factory loaders return `Err`, and infallible
-/// `from_tokenizer` panics at load with a message naming the character map.
+/// A corrupt replacement offset on any ASCII lookup read at load (every single ASCII byte
+/// including `\r`, and `"\r\n"`) or an OOB `\r -> \n` transition must fail at load rather than
+/// deferring a panic into request handling: fallible file and factory loaders return `Err`, and
+/// infallible `from_tokenizer` panics at load with a message naming the character map.
 #[test]
 fn corrupt_ascii_precompiled_map_fails_at_load() {
     let panic_message = |payload: Box<dyn std::any::Any + Send>| -> String {
@@ -2550,11 +2497,10 @@ fn shadowed_corrupt_deeper_leaf_loads_and_serves() {
     }
 }
 
-/// A hostile 1,031-byte bushy cyclic double-array trie (`trie[0] = 0`,
-/// `trie[c] = (c << 10) | c` for `c = 1..=255`) must execute only a bounded
-/// number of unit reads at load (fixed 129 ASCII/CRLF lookups + 1,460 two-byte
-/// and punctuation + 243 `U+30xx` candidate probes + up to 2,048 CJK range
-/// reads, zero unbounded recursion).
+/// A hostile 1,031-byte bushy cyclic double-array trie (`trie[0] = 0`, `trie[c] = (c << 10) | c`
+/// for `c = 1..=255`) must execute only a bounded number of unit reads at load (fixed 129
+/// ASCII/CRLF lookups + 1,460 two-byte and punctuation + 243 `U+30xx` candidate probes + up to
+/// 2,048 CJK range reads, zero unbounded recursion).
 #[test]
 fn hostile_cyclic_trie_load_is_bounded() {
     let mut raw = Vec::with_capacity(4 + 256 * 4 + 3);
@@ -2825,11 +2771,9 @@ fn hostile_shared_long_replacement_admission_is_bounded() {
     assert!(!encoder.admitted.keeps_punct(0x80, 0x94));
 }
 
-/// Checks `Admitted::keeps_cjk`, zero-copy borrowing in `normalized()`,
-/// `prefix_end` backup before joining marks, `U+3000` and kana voicing marks
-/// (`U+3099`/`U+309A`), rewritten ideographs (`U+4E00`, `U+4E2D`, `U+9FFF`),
-/// range borders (`U+4DFF`, `U+A000`), corrupt entries inside `0xE4..=0xE9`,
-/// and bounded replacement reads on hostile long ideograph replacements.
+/// Checks `Admitted::keeps_cjk` and zero-copy borrowing in `normalized()`: `prefix_end` backup,
+/// kana voicing marks, rewritten ideographs, range borders, corrupt entries inside `0xE4..=0xE9`,
+/// and bounded reads on hostile long ideograph replacements (cases numbered below).
 #[test]
 fn unchanged_cjk_zero_copy_and_rewritten_ideographs_match_library() {
     // 1. NFKC-like map: U+3000 -> " ", U+309B -> " \u{3099}", voicing mark
