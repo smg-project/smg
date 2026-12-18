@@ -66,8 +66,10 @@ use crate::{
 ///
 /// - The engine's task calls all three: a call that blocks holds back the upkeep and the
 ///   newest load snapshot.
-/// - [`InProcess::apply`] calls the last two on its caller's thread, under its `telling` lock:
-///   neither may call [`InProcess::forget`], [`InProcess::joined`] or [`InProcess::apply`].
+/// - [`InProcess::apply`] and [`InProcess::apply_before_publish`] call the last two on their
+///   caller's thread, under the `telling` lock: neither may call [`InProcess::forget`],
+///   [`InProcess::joined`], [`InProcess::apply`] or [`InProcess::apply_before_publish`], and a
+///   lock either takes may not be held across a call into the engine.
 /// - A life is an object or its state ([`Worker::runtime_state`]): a wrapping host must hand
 ///   that state on, else a removal notifies no leave and a whole read a leave and join of each.
 /// - A replacement notifies only where its `old` is the object the follow holds. A host that
