@@ -21,7 +21,7 @@ use crate::{
             put_out::{Carried, Listed},
         },
         records::{worker_id, DecisionClock},
-        view::WorkerId,
+        view::{Phase, WorkerId},
     },
     stages::cost_terms::CostTerm,
     tracking::{
@@ -271,7 +271,14 @@ impl Bed {
         let list = (&self.lists[pool], &*self.ids[pool], Some(&*cut));
         self.admitted.staffed(
             &self.load_limits,
-            pool,
+            (
+                pool,
+                if pool == 0 {
+                    Phase::Single
+                } else {
+                    Phase::Prefill
+                },
+            ),
             list,
             Some(&self.loads),
             &self.clock,

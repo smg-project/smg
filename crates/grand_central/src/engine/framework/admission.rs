@@ -51,7 +51,7 @@ use super::{
     Engine, ADMISSIONS, PUTS_OUT,
 };
 use crate::{
-    document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
+    document::spec::{RateLimitBy, ViewLists, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
     engine::{
         records::{
             object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
@@ -1931,8 +1931,8 @@ impl Held {
 
 type Workers = Arc<[Arc<dyn Worker>]>;
 
-/// Weak pool list with original positions and keys for the included workers.
-type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>);
+/// Weak pool list with original positions, keys and request phase for the included workers.
+type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>, Phase);
 
 #[derive(Debug)]
 struct Known {
@@ -2460,7 +2460,7 @@ impl Admitted {
     pub(crate) fn staffed(
         &self,
         load_limits: &Arc<LoadLimits>,
-        pool: usize,
+        (pool, phase): (usize, Phase),
         (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
         clock: &DecisionClock,
@@ -2503,8 +2503,11 @@ impl Admitted {
         // request asks it anew: one entry of it stands, however many ask.
         let listed = Arc::downgrade(workers);
         let standing = &mut known.lists[pool];
-        if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
-            standing.push((listed, keys));
+        if !standing
+            .iter()
+            .any(|(w, k, p)| w.ptr_eq(&listed) && *k == keys && *p == phase)
+        {
+            standing.push((listed, keys, phase));
         }
         self.restated(&mut kept, Update::Join(loads), clock, now)
     }
@@ -2682,11 +2685,11 @@ impl Admitted {
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
-                let listed = every.any(|(list, _)| list.strong_count() != 0);
+                let listed = every.any(|(list, ..)| list.strong_count() != 0);
                 let unasked = !listed && known.load_limits.never_listed();
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
-                    lists.retain(|(list, _)| list.strong_count() != 0);
-                    let keys = lists.iter().flat_map(|(_, keys)| keys.iter());
+                    lists.retain(|(list, ..)| list.strong_count() != 0);
+                    let keys = lists.iter().flat_map(|(_, keys, _)| keys.iter());
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
@@ -2701,7 +2704,7 @@ impl Admitted {
             // check keeps its members for this pass only, pending the next whole pass.
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
             let alive: Vec<_> = lists
-                .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
+                .filter_map(|(list, keys, _)| Some((list.upgrade()?, keys)))
                 .collect();
             let objects = alive.iter().flat_map(|(list, keys)| {
                 let places = keys.iter().map(|(place, _)| *place as usize);
@@ -3026,6 +3029,124 @@ impl Admitted {
         }
     }
 
+    /// Inherit live standing worker lists and restaff matching `(admission, model, pool)`
+    /// entries before waiting tickets are woken (`Pushing::applied`). Runs in O(known entries)
+    /// without walking tickets; called after host shares, send counts and `hear_no_report`.
+    pub(crate) fn succeed_lists(
+        &self,
+        standing: &Self,
+        (s_eng, s_lists): (&Engine, &ViewLists),
+        (o_eng, o_lists): (&Engine, &ViewLists),
+        newest: Option<Arc<LoadSnapshot>>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) {
+        if !self.has_load_limits() || !standing.has_load_limits() {
+            return;
+        }
+        let (standing_latest, inherited) = {
+            let stood = standing.kept.lock();
+            if stood.known.is_empty() {
+                return;
+            }
+            let mut inherited = Vec::new();
+            'known: for known in &stood.known {
+                let Some(own_adm) = standing
+                    .admissions
+                    .get(known.admission)
+                    .and_then(|s| self.admissions.iter().position(|o| o.name == s.name))
+                else {
+                    continue;
+                };
+                let qpools = self.admissions[own_adm]
+                    .rules
+                    .iter()
+                    .filter(|r| r.reads_sends())
+                    .fold(0u8, |m, r| m | (1 << r.pool));
+                let mut pools: [Vec<LiveList>; POOLS] = Default::default();
+                for (pool, lists) in known.lists.iter().enumerate() {
+                    let had = !lists.is_empty()
+                        || known.load_limits.members[pool].load(Relaxed) & !UNLISTED != 0;
+                    for (weak, keys, phase) in lists {
+                        let Some(workers) = weak.upgrade() else {
+                            continue;
+                        };
+                        if workers.is_empty() && !self.schedules(own_adm) {
+                            continue;
+                        }
+                        let same = s_eng
+                            .admission_for(&known.model, *phase)
+                            .zip(o_eng.admission_for(&known.model, *phase))
+                            .is_some_and(|((sa, _, sl), (oa, _, ol))| {
+                                sa == known.admission
+                                    && oa == own_adm
+                                    && s_lists.same_labels(sl, o_lists, ol)
+                            });
+                        if same {
+                            pools[pool].push((workers, keys.clone(), *phase));
+                        }
+                    }
+                    let needed = pool == 0
+                        || (pool == 1
+                            && (had || pools[0].iter().any(|(.., p)| *p == Phase::Prefill)));
+                    if needed && qpools & (1 << pool) != 0 && pools[pool].is_empty() {
+                        continue 'known;
+                    }
+                }
+                if pools.iter().any(|l| !l.is_empty()) {
+                    inherited.push((own_adm, known.model.clone(), pools));
+                }
+            }
+            (stood.latest.clone(), inherited)
+        };
+        let entries: Vec<_> = inherited
+            .into_iter()
+            .filter_map(|(adm, model, pools)| Some((self.load_limits(adm, &model)?, pools)))
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let mut kept = self.kept.lock();
+        let (published, given) = if standing_latest.is_some() {
+            (standing_latest, newest)
+        } else {
+            (newest, None)
+        };
+        kept.latest = published;
+        let wake = self.in_flight_wake.get();
+        let mut ids = Vec::new();
+        let Kept {
+            known: known_list,
+            workers: held,
+            ..
+        } = &mut *kept;
+        for (limits, pools) in entries {
+            let Some(known) = known_list
+                .iter_mut()
+                .find(|k| Arc::ptr_eq(&k.load_limits, &limits))
+            else {
+                continue;
+            };
+            for (pool, lists) in pools.into_iter().enumerate() {
+                for (workers, keys, phase) in lists {
+                    for &(place, key) in &keys {
+                        if let Some(w) = workers.get(place as usize) {
+                            let h = held.entry(key).or_insert_with(|| Held::of(w));
+                            if !h.holds(w) {
+                                h.stand_as(w, key, wake);
+                            }
+                            h.join(&limits, pool, key, wake);
+                        }
+                        ids.push(key.0);
+                    }
+                    known.lists[pool].push((Arc::downgrade(&workers), keys, phase));
+                }
+            }
+        }
+        self.list(ids.into_iter());
+        let _ = self.restated(&mut kept, Update::Join(given.as_deref()), clock, now);
+    }
+
     /// Run at takeover and again just before publication (`Engine::succeed_again`). Pass `None`
     /// after an engine without admissions. Match by pool, time limit and report delay.
     /// Follow the leader directly to avoid chains. Both engines then share even new ranks,
@@ -3229,6 +3350,8 @@ impl Admitted {
         member_among(&self.senders.load(), load_limits, pool, picked).cloned()
     }
 }
+
+type LiveList = (Workers, Box<[(u32, Key)]>, Phase);
 
 /// A pick and a listing each read one senders table for both pools.
 #[inline(always)]

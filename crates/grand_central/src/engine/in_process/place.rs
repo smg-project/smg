@@ -1409,13 +1409,12 @@ impl InProcess {
         placed_under(self.under(&document).for_request(request), request)
     }
 
-    /// Waits for `ticket`'s turn. It ends at the turn, at a list-ask wake (which may return
-    /// `Unplaced::Held` on the same ticket), at the ticket's longest wait, or at the close of the
-    /// step ([`Self::close_admission`]). Dropped before it ends (even before its first poll), it
-    /// gives the ticket up, as a host does whose client left. A ticket whose turn is never asked
-    /// ends five seconds behind its turn or, with no turn, behind its longest wait. Until then a
-    /// waiting ticket counts toward the hold's cap, and a turned one keeps the part its turn
-    /// booked: [`Self::give_up`] is the host's word for it.
+    /// Waits for `ticket`'s turn. It ends at the turn, at the ticket's longest wait or at the
+    /// close of the step ([`Self::close_admission`]). Dropped before it ends (even before its
+    /// first poll), it gives the ticket up, as a host does whose client left. A ticket whose turn
+    /// is never asked ends five seconds behind its turn or, with no turn, behind its longest wait.
+    /// Until then a waiting ticket counts toward the hold's cap, and a turned one keeps the part
+    /// its turn booked: [`Self::give_up`] is the host's word for it.
     ///
     /// The wait arms one timer, for the ticket's longest wait: a host polls it on a runtime that
     /// has one, and arms none of its own. A ticket that is on file no more has its turn at once:

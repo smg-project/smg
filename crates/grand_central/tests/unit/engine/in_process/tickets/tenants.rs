@@ -726,12 +726,9 @@ fn a_ticket_that_went_in_the_orders_own_turns_leaves_its_line_at_once() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let arrivals = [of_tenant(1, A), of_tenant(2, A), of_tenant(3, B)];
     let [first, second, other] = filed(&tickets, &spec, now, arrivals);
-    wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
-    assert_eq!(
-        stands(&tickets, first),
-        Some(Wait::Now),
-        "one turn by arrival"
-    );
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now), "one turn a word");
     assert_eq!(stands(&tickets, second), None);
     assert_eq!(
         ring(&tickets),
@@ -771,8 +768,9 @@ fn the_rings_hold_only_the_tickets_that_wait() {
     let asked = [1, 2, 3, 4].map(|seed| of_tenant(seed, A));
     let [first, second, third, fourth] = filed(&tickets, &spec, now, asked);
     let by_arrival = |id: u64| {
-        wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
-        assert_eq!(stands(&tickets, id), Some(Wait::Now), "one turn by arrival");
+        spec.pool().unlisted.set(true);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        assert_eq!(stands(&tickets, id), Some(Wait::Now), "one turn a word");
     };
     by_arrival(first);
     by_arrival(second);
@@ -799,14 +797,17 @@ fn a_pushed_document_drops_rings_in_which_no_ticket_waits() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let plain = filed_in_no_line(&tickets, now, BAND, 1);
     let [first, second] = filed(&tickets, &spec, now, [of_tenant(2, A), of_tenant(3, A)]);
-    wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, plain), Some(Wait::Now), "the earliest");
-    wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, first), Some(Wait::Now));
     assert_eq!(ring(&tickets), Some(vec![second]), "the one that waits");
     assert_eq!(lined(&tickets), Some(1));
 
-    wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
     assert_eq!(ring(&tickets), Some(vec![]), "empty behind the last ticket");
     tickets.pushing().applied(&spec, now);
@@ -978,7 +979,8 @@ fn a_push_reads_no_place_of_a_line_whose_tickets_wait_no_more() {
             now,
             [upper, of_tenant(2, B), of_tenant(3, A)],
         );
-        wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
+        spec.pool().unlisted.set(true);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
         assert_eq!(stands(&tickets, a_up), Some(Wait::Now), "by its arrival");
         let joined = ordered(&[((BAND, under), QueueOrder::TenantFair)]).later();
         tickets.pushing().applied(&joined, now);
@@ -1113,7 +1115,8 @@ fn the_close_takes_every_ticket_out_of_its_line() {
 fn a_take_of_the_lead_leaves_no_line_of_a_ticket_it_dropped_at_its_turn() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let [first, _] = filed(&tickets, &spec, now, [of_tenant(1, A), of_tenant(2, A)]);
-    wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, first), Some(Wait::Now));
     assert_eq!(
         lined(&tickets),
@@ -1125,44 +1128,13 @@ fn a_take_of_the_lead_leaves_no_line_of_a_ticket_it_dropped_at_its_turn() {
     assert_eq!(lined(&tickets), None);
 }
 
-/// An unlisted wake keeps a tenant-fair ticket in its ring and preserves round-robin order.
-#[test]
-fn an_unlisted_wake_keeps_a_tenant_fair_ticket_in_its_ring() {
-    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
-    let [a1, a2, b1] = filed(
-        &tickets,
-        &spec,
-        now,
-        [of_tenant(1, A), of_tenant(2, A), of_tenant(3, B)],
-    );
-    spec.pool().unlisted.set(true);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
-    assert_eq!(stands(&tickets, a1), Some(Wait::Now));
-    assert_eq!(ring(&tickets), Some(vec![a1, b1]));
-
-    spec.pool().free.set(1);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
-    assert_eq!(spec.pool().booked.get(), 1);
-    let a1_again = Asked {
-        ticket: Some(a1),
-        ..of_tenant(1, A)
-    };
-    assert!(matches!(
-        tickets.admit(&a1_again, spec.pool(), &spec, now),
-        Admitted::Passed { booked: Some(_) }
-    ));
-    spec.pool().unbook(a1_again.part, a1_again.pools);
-    assert_eq!(ring(&tickets), Some(vec![b1, a2]));
-    assert_eq!(next_turn(&tickets, &spec, &[a2, b1], now), Some(b1));
-    assert_eq!(next_turn(&tickets, &spec, &[a2], now), Some(a2));
-}
-
 /// A tenant served by arrival leaves the ring: filing again puts it behind waiting tenants.
 #[test]
 fn a_tenant_served_by_arrival_gives_up_its_ring_place() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let [a1, b1] = filed(&tickets, &spec, now, [of_tenant(1, A), of_tenant(2, B)]);
-    wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, a1), Some(Wait::Now), "served by arrival");
     let [a2] = filed(&tickets, &spec, now, [of_tenant(3, A)]);
     assert_eq!(next_turn(&tickets, &spec, &[b1, a2], now), Some(b1));
@@ -1209,7 +1181,8 @@ fn a_tenant_served_by_arrival_beside_smallest_first_gives_up_its_ring_place() {
         now,
         [low, of_tenant(2, A), of_tenant(3, B)],
     );
-    wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, a1), Some(Wait::Now), "served by arrival");
     let [a2] = filed(&tickets, &spec, now, [of_tenant(4, A)]);
     assert_eq!(next_turn(&tickets, &spec, &[b1, a2], now), Some(b1));

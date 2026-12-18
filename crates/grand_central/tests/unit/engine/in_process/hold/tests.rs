@@ -1581,8 +1581,8 @@ fn the_step_holds_its_callers_word_to_the_load_limits_own() {
     ));
 }
 
-/// When the new spec keeps the admission, tickets retain their order. Its limits count no
-/// workers until a request lends the model's list, and that request books under the new limits.
+/// When the new spec keeps the admission, tickets retain their order. Live worker lists
+/// carry over at apply, so the first waiting ticket books on the new limits immediately.
 #[tokio::test]
 async fn a_ticket_that_waits_across_a_pushed_spec_has_a_list_asked() {
     let load_limits =
@@ -1602,11 +1602,10 @@ async fn a_ticket_that_waits_across_a_pushed_spec_has_a_list_asked() {
 
     let next = validated(&holding(stock("round_robin"), 2, load_limits, 8));
     engine.apply(next).expect("a number above the standing");
-    engine.sweep(Instant::now());
     assert_eq!(
         engine.turn(first).await,
         Turn::Now,
-        "one ticket wakes to lend the list"
+        "inherited list staffs and books the first ticket at apply"
     );
     let placed = place(Some(first)).expect("room opened on the new limits");
     assert_eq!(counted(engine, AdmissionResult::Held), 2);

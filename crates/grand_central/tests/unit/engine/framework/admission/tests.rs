@@ -25,7 +25,7 @@ use crate::{
     engine::{
         decision::Target,
         records::{worker_id, DecisionClock, WorkerVerdict},
-        view::{Candidate, RequestFacts, Role, WorkerId},
+        view::{Candidate, Phase, RequestFacts, Role, WorkerId},
     },
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
     tracking::{
@@ -198,7 +198,14 @@ impl Room {
     fn staffed_among(&self, cut: Option<&[u32]>, loads: &LoadSnapshot, now: Instant) {
         let list = (&self.workers, &*self.ids, cut);
         let (admitted, clock) = (&self.admitted, &self.clock);
-        admitted.staffed(&self.load_limits, 0, list, Some(loads), clock, now);
+        admitted.staffed(
+            &self.load_limits,
+            (0, Phase::Single),
+            list,
+            Some(loads),
+            clock,
+            now,
+        );
     }
 
     /// The first load limit as a reader is told it: its use, its ceiling
@@ -1056,7 +1063,7 @@ fn a_worker_registered_again_at_its_address_is_counted_by_its_new_object() {
     let (admitted, load_limits) = (&room.admitted, &room.load_limits);
     admitted.staffed(
         load_limits,
-        0,
+        (0, Phase::Single),
         (&again, &room.ids, None),
         Some(&loads),
         &room.clock,
@@ -1085,7 +1092,7 @@ fn a_list_asked_behind_its_successor_holds_its_object_only_while_it_stands() {
     let (admitted, load_limits) = (&room.admitted, &room.load_limits);
     admitted.staffed(
         load_limits,
-        0,
+        (0, Phase::Single),
         (&left, &room.ids, None),
         Some(&loads),
         &room.clock,
@@ -1150,7 +1157,14 @@ fn an_entry_takes_the_object_at_its_members_place_in_a_list_under_a_cut() {
     assert_eq!(room.first(), (3.0, 20.0, 2));
     let (admitted, load_limits, clock) = (&room.admitted, &room.load_limits, &room.clock);
     let behind = (&left, &*room.ids, cut);
-    admitted.staffed(load_limits, 0, behind, Some(&loads), clock, start);
+    admitted.staffed(
+        load_limits,
+        (0, Phase::Single),
+        behind,
+        Some(&loads),
+        clock,
+        start,
+    );
     assert_eq!(room.first().2, 0, "the list asked last, while it stands");
     drop(left);
     admitted.swept(clock, start);
@@ -1177,7 +1191,14 @@ fn a_list_that_holds_an_object_outside_its_cut_keeps_no_entry_on_it() {
     let both = Arc::clone(&room.workers);
     let beside = (&both, &*room.ids, Some(&[1][..]));
     let (admitted, clock) = (&room.admitted, &room.clock);
-    admitted.staffed(&other, 0, beside, Some(&loads), clock, start);
+    admitted.staffed(
+        &other,
+        (0, Phase::Single),
+        beside,
+        Some(&loads),
+        clock,
+        start,
+    );
     // The first worker registers again. Its model's next list holds the
     // new object and is asked first. The list of the object that left is
     // asked behind it, and falls.
@@ -1189,7 +1210,14 @@ fn a_list_that_holds_an_object_outside_its_cut_keeps_no_entry_on_it() {
     assert_eq!(room.first(), (2.0, 10.0, 1));
     let (admitted, load_limits, clock) = (&room.admitted, &room.load_limits, &room.clock);
     let behind = (&left, &*room.ids, None);
-    admitted.staffed(load_limits, 0, behind, Some(&loads), clock, start);
+    admitted.staffed(
+        load_limits,
+        (0, Phase::Single),
+        behind,
+        Some(&loads),
+        clock,
+        start,
+    );
     assert_eq!(room.first().2, 0, "the list asked last, while it stands");
     drop(left);
     admitted.swept(clock, start);
@@ -1879,7 +1907,7 @@ fn an_encoder_limit_never_holds_a_ticket() {
         let (admitted, clock, pool) = (&room.admitted, &room.clock, LoadLimits::ENCODERS);
         admitted.staffed(
             &room.load_limits,
-            pool,
+            (pool, Phase::Prefill),
             (list, &ids, None),
             Some(loads),
             clock,
@@ -2065,7 +2093,14 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
     let ids: Vec<_> = workers.iter().map(|worker| worker_id(&**worker)).collect();
     let (clock, now) = (DecisionClock::new(), Instant::now());
     let staff = |room: &Arc<LoadLimits>| {
-        admitted.staffed(room, 0, (&workers, &*ids, None), None, &clock, now);
+        admitted.staffed(
+            room,
+            (0, Phase::Single),
+            (&workers, &*ids, None),
+            None,
+            &clock,
+            now,
+        );
     };
     staff(&rooms[0]);
     let loads = || super::booked::tests::on_workers(&admitted).0;

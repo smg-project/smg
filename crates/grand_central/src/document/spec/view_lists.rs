@@ -89,6 +89,27 @@ impl ViewLists {
         !self.zones.is_empty() || self.names_a_family()
     }
 
+    /// Whether `mask` on these lists names the same label selectors as `other_mask` on `other`.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn same_labels(&self, mask: u64, other: &Self, other_mask: u64) -> bool {
+        fn select(lists: &ViewLists, bits: u64) -> Vec<(&str, Option<&str>)> {
+            let mut out: Vec<_> = lists
+                .labels
+                .iter()
+                .filter_map(|s| {
+                    let hit = 1u64
+                        .checked_shl(u32::from(s.bit))
+                        .is_some_and(|b| bits & b != 0);
+                    hit.then_some((&*s.key, s.value.as_deref()))
+                })
+                .collect();
+            out.sort_unstable();
+            out
+        }
+        (mask == 0 && other_mask == 0)
+            || (mask != 0 && other_mask != 0 && select(self, mask) == select(other, other_mask))
+    }
+
     /// Whether these lists name an engine family. A list of families with no entry leaves no
     /// worker outside it, whatever the worker names: a caller that reads a worker's family at a
     /// cost asks first.

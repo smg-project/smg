@@ -1213,6 +1213,17 @@ impl InProcess {
         if self.asks.load(Ordering::Acquire) {
             Self::hear_no_report(engine);
         }
+        if let (Some(own), Some(stood)) = (engine.admitted(), standing.spec.engine().admitted()) {
+            let newest = self.loads.newest().as_ref().map(Arc::clone);
+            own.succeed_lists(
+                stood,
+                (standing.spec.engine(), standing.spec.lists()),
+                (engine, next.spec.lists()),
+                newest,
+                &self.clock,
+                turned,
+            );
+        }
         // The file of tickets is held from the store to the push, else a ticket of the new queues
         // would stand beside the old; its rooms first hear that tickets wait ([`Pushing::tells`]).
         // Lock order: `telling`, then the file, then the load limits' `kept` or the `feed`.

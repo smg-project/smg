@@ -236,8 +236,7 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back(
     assert_ne!(Rooms::number(&*engine.in_force()), issued_under);
     drop(fitted);
 
-    // The new load limits count no workers until a request lends a list. The woken request
-    // supplies the list and takes a booked turn on the new limits.
+    // Live worker lists carry over at apply, so both waiting tickets book on the new limits.
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(opens).await, Turn::Now);
     let (opened, opened_wait) = place(-100, 5, Some(opens));

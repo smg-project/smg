@@ -185,8 +185,14 @@ fn a_controller_host_books_no_turn_on_a_pool_it_cannot_count() {
     room.staffed(&LoadSnapshot::default(), at);
     let list = (&decoders, &*decode_ids, None);
     let none = LoadSnapshot::default();
-    room.admitted
-        .staffed(&room.load_limits, 1, list, Some(&none), &room.clock, at);
+    room.admitted.staffed(
+        &room.load_limits,
+        (1, Phase::Prefill),
+        list,
+        Some(&none),
+        &room.clock,
+        at,
+    );
     let part = Part {
         tokens: 1,
         uncached: 0,
