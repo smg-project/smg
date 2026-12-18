@@ -17,7 +17,7 @@ use smg_worker::{identity::basic::Worker, runtime::published_word};
 use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
 use crate::engine::{
     decision::{Decision, Target},
-    framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch},
+    framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch, DRAW_FROM},
     view::{Candidate, Constraints, PoolFacts, RequestFacts},
 };
 
@@ -122,8 +122,6 @@ impl PoolRecords {
     /// toward converting the list's reports ([`super::LookUps`]). [`decide`] asks it of no request
     /// held to places. `rows` grows to the list's length where it is shorter. `AGAIN` is
     /// [`decide_or_again`]'s flag, handed on to the engine.
-    // In line at its one caller: a plain draw's decision pays no call for
-    // it.
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -545,15 +543,14 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
 }
 
 /// [`decide`] for a request its binding's canary decides
-/// ([`Canary::takes`](crate::engine::framework::Canary::takes)): every worker's record is
-/// written as [`decide`] writes it for its whole pass, over the rows of the thread that stand,
-/// and put to the engine's whole decision under the canary's profile
-/// ([`Engine::decide_by_canary`]). No draw is asked: the draws [`decide`] asks are the binding's
-/// own profile's. The decision's instant is written into `facts`, as [`decide`] writes it. The
-/// word of a caller that reads the first target alone ([`Live::first_alone`]) is not carried to
-/// the scratch: a canary's decision is answered up to four targets. A standing veto beside the
-/// records is written into them where a profile of the binding, the canary's or the binding's
-/// own, shows its rows to a plugin ([`vetoes::written`]).
+/// ([`Canary::takes`](crate::engine::framework::Canary::takes)): under a draw-first canary
+/// profile without standing vetoes, only the drawn workers' records are written
+/// ([`Engine::drawn_for_canary`]); otherwise every worker's record is written over the standing
+/// buffer and put to [`Engine::decide_by_canary`]. The decision's instant is written into
+/// `facts`, as [`decide`] writes it. [`Live::first_alone`] is not carried to the scratch: a
+/// canary's decision is answered up to four targets. A standing veto beside the records is
+/// written into them where a profile of the binding shows its rows to a plugin
+/// ([`vetoes::written`]).
 pub(crate) fn decide_by_canary(
     engine: &Engine,
     pool: &PoolRecords,
@@ -605,6 +602,54 @@ fn by_canary_as<const VETOED: bool>(
     with_buffers(move |buffers: &mut Buffers| {
         if live.unread {
             buffers.scratch.unread(true);
+        }
+        if !VETOED && pool.len() >= DRAW_FROM {
+            let unsaid = pool.facts(live, false);
+            if let Some((drawn, unnamed)) = engine.drawn_for_canary(facts, &unsaid, pool.len()) {
+                let stripped;
+                let facts = if unnamed {
+                    stripped = RequestFacts {
+                        named: None,
+                        ..*facts
+                    };
+                    &stripped
+                } else {
+                    facts
+                };
+                if !drawn.claims() {
+                    if cx.places.is_none() {
+                        let (rows, written, mark, scratch) = buffers.stamped(pool.len());
+                        let singly = Singly::new(pool, workers, live);
+                        let mut write = |fixed: &Candidate, row: &mut Candidate| {
+                            singly.write_once(fixed, row, written, mark);
+                        };
+                        let decision = engine.decide_drawn::<false>(
+                            drawn,
+                            facts,
+                            &unsaid,
+                            &pool.fixed,
+                            rows,
+                            &mut write,
+                            cx,
+                            scratch,
+                        );
+                        pool.paid(&singly);
+                        return decision;
+                    }
+                } else if let Some(decision) = pool.claim(
+                    engine,
+                    drawn,
+                    workers,
+                    live,
+                    facts,
+                    &unsaid,
+                    cx,
+                    &mut buffers.rows,
+                    &mut buffers.scratch,
+                ) {
+                    return decision;
+                }
+            }
         }
         let (whole, stands) = (&mut buffers.whole, &mut buffers.stands);
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
