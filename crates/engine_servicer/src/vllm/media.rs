@@ -258,7 +258,7 @@ fn normalize_media_ref_detail(index: usize, modality: &str, raw: &str) -> Result
 /// The request's `media_refs` as processor items, checked as the Python servicer's
 /// `parse_media_refs` does: at least one item, each with a fetchable modality and a non-empty
 /// reference. Also refused, before any fetch: a modality the processor does not take, and a hint
-/// or detail sent to a processor that does not apply them. Bounds on hints and detail are that
+/// or detail sent to a processor that does not apply them. Bounds on hints and detail are the
 /// processor's (smg's pipeline refuses one out of range as the router's own does).
 fn parse_media_refs(
     refs: &vllm::MediaRefs,
