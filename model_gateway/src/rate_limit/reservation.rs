@@ -10,7 +10,7 @@ use std::sync::{
 
 use uuid::Uuid;
 
-use super::{backend::UsageSettlement, manager::Backend};
+use super::{backend::UsageSettlement, backend_in_use::Backend};
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -184,7 +184,7 @@ fn a_held_frame_finds_at_its_turn_the_binding_of_its_first_estimate() {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
         assert_eq!(decision.trace().made_under(), Some(PART), "the first");
-        issue(store, world, &taken, 1, &decision, booked)
+        issue(store, world, objects, &taken, 1, &decision, booked)
     });
     let first = filed.expect("the store files the lease").expect("a pick");
 
