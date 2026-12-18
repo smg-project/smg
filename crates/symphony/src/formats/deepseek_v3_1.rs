@@ -669,27 +669,48 @@ mod tests {
             payload(&[forecast()], forced(false, true, GrammarStart::Unknown)),
             closed
         );
-        // No call owed (`auto`): the block behind its triggers, free text before it.
-        let auto = payload(
-            &[forecast()],
-            Options {
-                at_least_one: false,
-                reasoning_open: false,
-                thought_closed: false,
-                one_call: false,
-                start: GrammarStart::Unknown,
-            },
-        )
-        .expect("a tag");
-        assert_eq!(auto["format"]["at_least_one"], false);
-        assert_eq!(
-            auto["format"]["triggers"],
-            value!(["<｜tool▁calls▁begin｜>", "</think>"])
-        );
-        assert_eq!(
-            auto["format"]["tags"][0]["content"],
-            value!({"type": "plus", "content": {"type": "or", "elements": [written_call(&forecast())]}})
-        );
+        // No call owed (`auto`): free text before the block already admits `</think>`, so only the
+        // block opener itself triggers the grammar (keeping `</think>` in `triggers` would force a
+        // tool call after every thought).
+        for (reasoning_open, one_call, start) in [
+            (false, false, GrammarStart::Unknown),
+            (true, false, GrammarStart::Unknown),
+            (false, true, GrammarStart::AfterReasoning),
+            (true, true, GrammarStart::AfterReasoning),
+        ] {
+            let auto = payload(
+                &[forecast()],
+                Options {
+                    at_least_one: false,
+                    reasoning_open,
+                    thought_closed: false,
+                    one_call,
+                    start,
+                },
+            )
+            .expect("a tag");
+            let triggered = if reasoning_open && start == GrammarStart::Unknown {
+                assert_eq!(auto["format"]["type"], "sequence");
+                &auto["format"]["elements"][1]
+            } else {
+                &auto["format"]
+            };
+            assert_eq!(triggered["at_least_one"], false);
+            assert_eq!(
+                triggered["stop_after_first"],
+                if one_call { value!(true) } else { Value::Null }
+            );
+            assert_eq!(triggered["triggers"], value!(["<｜tool▁calls▁begin｜>"]));
+            assert_eq!(triggered["tags"].as_array().map(Vec::len), Some(1));
+            assert_eq!(triggered["tags"][0]["begin"], "<｜tool▁calls▁begin｜>");
+            let expected_call = value!({"type": "or", "elements": [written_call(&forecast())]});
+            let expected_content = if one_call {
+                expected_call
+            } else {
+                value!({"type": "plus", "content": expected_call})
+            };
+            assert_eq!(triggered["tags"][0]["content"], expected_content);
+        }
     }
 
     #[test]

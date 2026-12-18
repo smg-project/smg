@@ -315,6 +315,110 @@ fn every_answer_grammar_a_table_writes_passes_the_engines_rule() {
 }
 
 #[test]
+fn auto_tool_choice_triggers_exclude_region_closing_markers_across_all_tables() {
+    fn collect_triggered_tags<'a>(
+        node: &'a serde_json::Value,
+        out: &mut Vec<&'a serde_json::Map<String, serde_json::Value>>,
+    ) {
+        match node {
+            serde_json::Value::Object(map) => {
+                if map.get("type").and_then(|v| v.as_str()) == Some("triggered_tags") {
+                    out.push(map);
+                }
+                for value in map.values() {
+                    collect_triggered_tags(value, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_triggered_tags(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let tools = tools();
+    let mut checked = 0usize;
+    for table in Table::ALL {
+        let format = table.format();
+        if format.call_syntax().is_none() {
+            continue;
+        }
+        for (configuration, options, passed) in configurations() {
+            if options.at_least_one {
+                continue;
+            }
+            let Some(grammar) = format.grammar_for(&tools[passed], options) else {
+                continue;
+            };
+            let payload = grammar.payload();
+            let mut nodes = Vec::new();
+            collect_triggered_tags(&payload["format"], &mut nodes);
+            for node in nodes {
+                assert_eq!(
+                    node.get("at_least_one").and_then(|v| v.as_bool()),
+                    Some(false),
+                    "{} ({configuration}): auto grammar emitted forced triggered_tags: {payload}",
+                    table.name()
+                );
+                let triggers = node
+                    .get("triggers")
+                    .and_then(|v| v.as_array())
+                    .expect("triggered_tags.triggers array");
+                let trigger_strs: Vec<&str> = triggers
+                    .iter()
+                    .map(|v| v.as_str().expect("string trigger"))
+                    .collect();
+                match table.name() {
+                    "kimi_k3" => {
+                        assert_eq!(
+                            trigger_strs,
+                            ["<|open|>tools<|sep|>"],
+                            "{}: {payload}",
+                            table.name()
+                        );
+                    }
+                    "deepseek_v3" | "deepseek_v3.1" => {
+                        assert_eq!(
+                            trigger_strs,
+                            ["<｜tool▁calls▁begin｜>"],
+                            "{}: {payload}",
+                            table.name()
+                        );
+                    }
+                    "kimi_k2" | "kimi" => {
+                        assert_eq!(
+                            trigger_strs,
+                            ["<|tool_calls_section_begin|>"],
+                            "{}: {payload}",
+                            table.name()
+                        );
+                    }
+                    // Registry tables in `Table::ALL` all use explicit call/block openers rather
+                    // than closing markers (`</...>`, `<|close|>...`, `◁/...▷`, `<|end|>`,
+                    // `[/...]`) or whitespace-only framing rows as triggers.
+                    _ => {
+                        for trigger in trigger_strs {
+                            assert!(
+                                !trigger.trim().is_empty()
+                                    && !trigger.starts_with("</")
+                                    && !trigger.starts_with("<|close|>")
+                                    && !matches!(trigger, "◁/think▷" | "<|end|>" | "[/THINK]"),
+                                "{} ({configuration}): auto triggered_tags kept unexpected trigger {trigger:?}: {payload}",
+                                table.name()
+                            );
+                        }
+                    }
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0, "expected auto triggered_tags nodes");
+}
+
+#[test]
 fn every_known_gap_names_a_table_that_reads_calls_once() {
     for (at, (table, _, why)) in KNOWN_GAPS.iter().enumerate() {
         assert!(
