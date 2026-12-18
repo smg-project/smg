@@ -370,6 +370,63 @@ fn test_request_context_creation() {
     assert!(ctx.forwarded_headers.is_empty());
 }
 
+#[tokio::test]
+async fn request_context_lists_dynamic_tools_and_cancels_clients_on_drop() {
+    use rmcp::{
+        model::{ServerCapabilities, ServerConfig},
+        ServerHandler, ServiceExt,
+    };
+
+    struct IdleServer;
+    impl ServerHandler for IdleServer {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+    }
+
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-dyn",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    let dyn_entry = ToolEntry::from_server_tool("dyn", create_test_tool("dyn_tool"));
+    ctx.dynamic_tools
+        .write()
+        .insert(dyn_entry.qualified_name.clone(), dyn_entry);
+
+    let handler = SmgClientHandler::new("dyn", Arc::clone(&orchestrator.approval_manager));
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let (server, client) = tokio::join!(IdleServer.serve(server_io), handler.serve(client_io));
+    let server = server.unwrap();
+    let client = Arc::new(client.unwrap());
+    ctx.dynamic_clients
+        .write()
+        .insert("dyn".to_string(), client);
+
+    let listed: Vec<String> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| entry.tool_name().to_string())
+        .collect();
+    assert!(listed.contains(&"base_tool".to_string()));
+    assert!(listed.contains(&"dyn_tool".to_string()));
+    assert_eq!(ctx.dynamic_server_keys(), vec!["dyn".to_string()]);
+
+    drop(ctx);
+    timeout(Duration::from_secs(5), server.waiting())
+        .await
+        .expect("dropping McpRequestContext cancels dynamic clients")
+        .unwrap();
+}
+
 #[test]
 fn test_handler_context() {
     let orchestrator = McpOrchestrator::new_test();
