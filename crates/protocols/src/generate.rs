@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -426,8 +426,9 @@ pub struct GenerateResponse {
     /// The prompt token ids sent to the engine, when requested. The
     /// gateway's gRPC path fills them; through an HTTP router the answer
     /// carries them only if the worker returns them.
+    // Shared, not copied, by the choices of one request.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_token_ids: Option<Vec<u32>>,
+    pub prompt_token_ids: Option<Arc<[u32]>>,
     pub meta_info: GenerateMetaInfo,
 }
 

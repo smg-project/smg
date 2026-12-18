@@ -663,7 +663,8 @@ async fn generate_choices_each_carry_the_whole_prompt_beside_partial_prompt_logp
     }))
     .expect("generate request");
     let mut spec = GenerateResponseSpec::from(&request);
-    spec.input_ids = Some(Arc::from([10, 11, 12, 13]));
+    let ids: Arc<[u32]> = Arc::from([10, 11, 12, 13]);
+    spec.input_ids = Some(Arc::clone(&ids));
     let responses = ResponseProcessor::new()
         .process_non_streaming_generate_response(
             context::ExecutionResult::Single {
@@ -681,6 +682,8 @@ async fn generate_choices_each_carry_the_whole_prompt_beside_partial_prompt_logp
     server.abort();
     assert_eq!(responses.len(), 2, "one answer per choice");
     for response in &responses {
+        let echoed = response.prompt_token_ids.as_ref().expect("the echo");
+        assert!(Arc::ptr_eq(echoed, &ids), "the spec's list, not a copy");
         let wire = serde_json::to_value(response).unwrap();
         assert_eq!(wire["prompt_token_ids"], json!([10, 11, 12, 13]));
         assert_eq!(

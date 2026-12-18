@@ -388,7 +388,7 @@ impl ResponseProcessor {
     ) -> Result<Vec<GenerateResponse>, axum::response::Response> {
         let started = generation_start(&execution_result);
         let request_logprobs = spec.is_some_and(|spec| spec.return_logprob);
-        let input_ids = spec.and_then(|spec| spec.input_ids.as_deref());
+        let input_ids = spec.and_then(|spec| spec.input_ids.as_ref());
         // Collect all responses from the execution result
         let all_responses =
             response_collection::collect_responses(execution_result, request_logprobs).await?;
@@ -449,7 +449,7 @@ impl ResponseProcessor {
             result_array.push(GenerateResponse {
                 text: decoded_text,
                 output_ids,
-                prompt_token_ids: input_ids.map(<[u32]>::to_vec),
+                prompt_token_ids: input_ids.cloned(),
                 meta_info,
             });
         }
