@@ -24,6 +24,11 @@
 // hold the rule. `render_messages` keeps the script's ending for a caller
 // that asks for no generation prompt (its `add_generation_prompt`);
 // `encode_messages` always ends the prompt as the API does.
+//
+// The conversation it renders is the API's too: a system message that
+// carries nothing is dropped first, as the API's request conversion drops
+// it, where the script renders an empty system turn
+// (`drop_empty_system_messages`).
 
 use serde_json::{json, Value};
 
@@ -46,7 +51,7 @@ pub use super::deepseek_v32::ThinkingMode;
 use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_keeping, has_tools,
-        merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
+        is_tool_result, merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
         render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
         task_sp_token, text, to_json, tool_schemas, tools_from_openai_format, DsmlTags,
         IncomingBlocks, Turn, KEPT_ROLES,
@@ -479,6 +484,118 @@ fn holds_tool_results_alone(message: &Value) -> bool {
         })
 }
 
+/// Drops each system message that carries nothing, as DeepSeek's API does:
+/// its request conversion keeps a system message only when the message has
+/// text or tools of its own (deepseek-recipe 0.2.3, `transform_messages`).
+/// On deepseek-flash, `[system "", user "hi"]` counts the 5 prompt tokens
+/// `[user "hi"]` counts, measured 2026-12-15. A conversation of empty system
+/// messages alone renders as no message, 3 prompt tokens with thinking off
+/// or on (2026-12-15/16).
+///
+/// [`render_messages`] drops them before the request's tools or response
+/// format take a system message, as the API drops them before its encoder
+/// puts those on one. The messages are read as the client sent them, before
+/// the marks come off: a content of marks alone is text to the API, so that
+/// message stays.
+///
+/// One stays while an assistant's tool results are still awaited
+/// (`awaited_tool_results`), and renders its empty system turn as the
+/// checkpoint's script does. There is no API prompt to match: DeepSeek's
+/// API refuses tool messages that do not follow their calls directly (400,
+/// "An assistant message with 'tool_calls' must be followed by tool
+/// messages responding to each 'tool_call_id'", measured 2026-12-16 on
+/// deepseek-flash), and it does not read content blocks. Dropped, the
+/// message would let the results on either side of it merge into one user
+/// turn, which the encoder sorts into call order, and their images would
+/// not move with them: the gateway plans a tool message's images from
+/// `tool_results_in_call_order`, which ends a run of results at a system
+/// message, and the checkpoint's script lists the images of content blocks
+/// in request order. An image would bind to another result.
+fn drop_empty_system_messages(messages: &mut Vec<Value>) {
+    if !messages.iter().any(is_empty_system) {
+        return;
+    }
+    let mut awaited = awaited_tool_results(messages).into_iter();
+    messages.retain(|message| {
+        let among_awaited_results = awaited.next().unwrap_or(false);
+        among_awaited_results || !is_empty_system(message)
+    });
+}
+
+/// Whether each message stands where an assistant's tool results are still
+/// awaited: after an assistant message with tool calls and before the last
+/// of its results. Its results are the ones the encoder sorts by its calls
+/// (`sort_tool_results_by_call_order`), up to the next assistant message
+/// with a list of calls, whatever id each answers and whatever messages
+/// stand between: every tool message, and every user message whose content
+/// blocks hold a tool result. Empty when nothing but results stands there:
+/// such a request allocates nothing here. Every request the gateway renders
+/// for a conversation DeepSeek's API accepts is one: the API takes tool
+/// messages only right after their calls, and the gateway sends no content
+/// blocks.
+fn awaited_tool_results(messages: &[Value]) -> Vec<bool> {
+    let mut awaited = Vec::new();
+    // The first place still waiting for a result: after the last assistant
+    // message with tool calls, then after its latest result.
+    let mut waiting_from = None;
+    for (index, message) in messages.iter().enumerate() {
+        let is_result = match text(message, "role") {
+            "assistant" => {
+                if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                    waiting_from = (!calls.is_empty()).then_some(index + 1);
+                }
+                false
+            }
+            "tool" => true,
+            "user" => message
+                .get("content_blocks")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| blocks.iter().any(is_tool_result)),
+            _ => false,
+        };
+        if let (true, Some(from)) = (is_result, waiting_from) {
+            if from < index {
+                awaited.resize(messages.len(), false);
+                awaited[from..index].fill(true);
+            }
+            waiting_from = Some(index + 1);
+        }
+    }
+    awaited
+}
+
+/// Whether `message` is a system message with nothing to render: its
+/// content is `""`, no part or one empty text part, and it has no content
+/// blocks, tools, response format or task of its own. Whitespace is text,
+/// and so are two empty parts, which join to a blank line. A task's token
+/// follows its message, so a message that names one stays.
+///
+/// Content blocks (a `content_blocks` list with a block in it) are the
+/// checkpoint encoder's own field, which DeepSeek's request conversion does
+/// not read. A message that has them stays and renders as that encoder
+/// renders it: the image pass fills a content that is no string from the
+/// blocks, as that encoder does for every role, and refuses an image block
+/// without a source (`process_image_messages`).
+fn is_empty_system(message: &Value) -> bool {
+    text(message, "role") == "system"
+        && match message.get("content") {
+            Some(Value::String(content)) => content.is_empty(),
+            Some(Value::Array(parts)) => match parts.as_slice() {
+                [] => true,
+                [part] => text(part, "type") == "text" && text(part, "text").is_empty(),
+                _ => false,
+            },
+            _ => false,
+        }
+        && !message
+            .get("content_blocks")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| !blocks.is_empty())
+        && !has_tools(message)
+        && !message.get("response_format").is_some_and(truthy)
+        && !names_task(message)
+}
+
 /// Mirrors the reference's `render_message`: one turn's text, by role in the
 /// reference's order, then the transition to the next turn. Beside the text,
 /// how the turn ends ([`Ending`]): what the transition wrote, else what the
@@ -903,6 +1020,7 @@ pub(crate) fn render_messages(
     params: &EncodeParams,
     add_generation_prompt: bool,
 ) -> Result<(String, Ending), DsEncodingError> {
+    drop_empty_system_messages(&mut messages);
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
     // engine's rule); they are read where they lie, never copied into it.
@@ -1717,6 +1835,490 @@ mod tests {
                 assert!(marked.ends_with(suffix), "{case}");
             }
         }
+    }
+
+    /// The flat prompt [`render_messages`] writes for `messages` with the
+    /// request's tools and response format, asking for the generation prompt.
+    fn render_request(
+        messages: Vec<Value>,
+        tools: Option<&[Value]>,
+        response_format: Option<Value>,
+        thinking_mode: ThinkingMode,
+    ) -> String {
+        render_messages(
+            messages,
+            tools,
+            response_format,
+            thinking_mode,
+            &params(None),
+            true,
+        )
+        .map(|(marked, _)| marks::strip(&marked).into_owned())
+        .unwrap()
+    }
+
+    /// DeepSeek's API drops a system message that carries nothing: an empty
+    /// string, no part or one empty text part, named or not. Live,
+    /// deepseek-flash, thinking off: `[system "", user "hi"]` counts the 5
+    /// prompt tokens `[user "hi"]` counts, and `[user "a", system "", user
+    /// "b"]` 7, the two user messages joined (2026-12-15); no part and one
+    /// empty text part count 5 too (2026-12-16). Kept, the empty system turn
+    /// made them 6 and 8.
+    #[test]
+    fn an_empty_system_message_is_dropped_as_deepseeks_api_drops_it() {
+        for content in [
+            json!(""),
+            json!([]),
+            json!([{ "type": "text", "text": "" }]),
+        ] {
+            for empty in [
+                json!({ "role": "system", "content": content }),
+                json!({ "role": "system", "content": content, "name": "n" }),
+            ] {
+                for (messages, expected) in [
+                    (vec![empty.clone(), user("hi")], "<｜User｜>hi"),
+                    (
+                        vec![user("a"), empty.clone(), user("b")],
+                        "<｜User｜>a\n\nb",
+                    ),
+                    (
+                        vec![empty.clone(), system("S"), user("hi")],
+                        "<｜System｜>S<｜User｜>hi",
+                    ),
+                ] {
+                    let out =
+                        encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap();
+                    assert_eq!(
+                        out,
+                        format!("<｜begin▁of▁sentence｜>{expected}<｜Assistant｜></think>"),
+                        "{messages:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The messages around a dropped empty system message render as
+    /// DeepSeek's API renders them. Live, deepseek-flash, the grid of
+    /// 2026-12-15/16: `[user, assistant, system "", assistant]` counts 20
+    /// prompt tokens with thinking off, the second assistant message opening
+    /// its own header, and `[user, assistant with reasoning, system ""]` 44
+    /// with thinking on, the reasoning rendered after the last user turn.
+    /// Kept, the empty system turn made them 21 and 41: a system turn past
+    /// the first is a user turn here, so it also took the reasoning. A final
+    /// assistant message the client continues (`wo_eos`) stays open.
+    #[test]
+    fn the_messages_around_a_dropped_empty_system_message_render_as_deepseeks_api_renders_them() {
+        let between_two_answers = [
+            user("USR1 json"),
+            assistant("ANS2 json"),
+            system(""),
+            assistant("ANS4 json"),
+        ];
+        let out = encode_messages(&between_two_answers, ThinkingMode::Chat, &params(None)).unwrap();
+        assert_eq!(out, "<｜begin▁of▁sentence｜><｜User｜>USR1 json<｜Assistant｜></think>ANS2 json<｜end▁of▁sentence｜><｜Assistant｜></think>ANS4 json<｜end▁of▁sentence｜><｜Assistant｜></think>");
+        let after_a_reasoned_answer =
+            [user("USR1 json"), reasoned("ANS2 json", "THK2"), system("")];
+        let out = encode_messages(
+            &after_a_reasoned_answer,
+            ThinkingMode::Thinking,
+            &params(None),
+        )
+        .unwrap();
+        assert_eq!(out, format!("{EFFORT_PREFIX}<｜User｜>USR1 json<｜Assistant｜><think>THK2</think>ANS2 json<｜end▁of▁sentence｜><｜Assistant｜><think>"));
+        let continued = json!({ "role": "assistant", "content": "Sure,", "wo_eos": true });
+        let (marked, ending) = rendered_ending(
+            &[user("q"), system(""), continued],
+            ThinkingMode::Thinking,
+            true,
+        );
+        assert_eq!(ending, Ending::LeftOpen);
+        assert_eq!(
+            marks::strip(&marked),
+            format!("{EFFORT_PREFIX}<｜User｜>q<｜Assistant｜><think></think>Sure,")
+        );
+    }
+
+    /// The request's tools go where DeepSeek's API puts them once the empty
+    /// system messages are gone: on the empty system message the encoder
+    /// puts at the start when no system message stands. A leading empty
+    /// message renders as before, the carrier in its place; a second one, or
+    /// one between two user messages, renders no turn of its own and takes no
+    /// tools. Live, deepseek-flash, two tools, thinking off, the grid of
+    /// 2026-12-15/16: `[system "", user]` and `[system "", system "", user]`
+    /// count 307 prompt tokens, where the second rendered 308 kept, and
+    /// `[user, system "", user]` 312, where the kept message took the tools
+    /// between the two user turns.
+    #[test]
+    fn a_dropped_empty_system_message_leaves_the_tools_to_the_carrier_at_the_start() {
+        let tools = weather_tools();
+        let prompt_of =
+            |messages: Vec<Value>| render_request(messages, Some(&tools), None, ThinkingMode::Chat);
+        for (messages, without) in [
+            (vec![system(""), user("q")], vec![user("q")]),
+            (vec![system(""), system(""), user("q")], vec![user("q")]),
+            (
+                vec![user("q"), system(""), user("r")],
+                vec![user("q"), user("r")],
+            ),
+        ] {
+            let out = prompt_of(messages.clone());
+            assert_eq!(out, prompt_of(without), "{messages:?}");
+            assert!(
+                out.starts_with("<｜begin▁of▁sentence｜><｜System｜>\n\n## Tools\n\n"),
+                "{out}"
+            );
+        }
+    }
+
+    /// Without tools, the request's response format goes where DeepSeek's
+    /// API puts it once the empty system messages are gone: on a system
+    /// message at the very start, an empty one the encoder puts there when
+    /// another message opens the conversation. Live, deepseek-flash, thinking
+    /// off, the grid of 2026-12-15/16: `[user, system "", user]` counts 37
+    /// prompt tokens with `json_object` and 56 with a JSON schema, where the
+    /// kept message rendered 38 and 57, and `[system "", user]` 51 with the
+    /// schema, as before.
+    #[test]
+    fn a_dropped_empty_system_message_leaves_the_response_format_at_the_start() {
+        let format = json!({ "type": "json_object" });
+        let prompt_of = |messages: Vec<Value>| {
+            render_request(messages, None, Some(format.clone()), ThinkingMode::Chat)
+        };
+        for (messages, without) in [
+            (vec![system(""), user("q")], vec![user("q")]),
+            (
+                vec![user("q"), system(""), user("r")],
+                vec![user("q"), user("r")],
+            ),
+        ] {
+            let out = prompt_of(messages.clone());
+            assert_eq!(out, prompt_of(without), "{messages:?}");
+            assert!(
+                out.starts_with("<｜begin▁of▁sentence｜><｜System｜>\n\n## Response Format:\n\n"),
+                "{out}"
+            );
+        }
+    }
+
+    /// The drop takes only a system message that carries nothing: one with
+    /// text, whitespace included, or with an image, a response format, tools
+    /// or a task of its own stays where it stands beside the empty one that
+    /// goes. Live, deepseek-flash, thinking off: `[system " ", user "hi"]`
+    /// counts 7 prompt tokens, as a system message of two empty text parts
+    /// does, which join to a blank line, where an empty one counts 5
+    /// (2026-12-16). The messages are read as the client sent them: a content
+    /// of marks alone is text to the API, so it stays, though its marks come
+    /// off before it renders.
+    #[test]
+    fn a_system_message_with_anything_to_render_stays_in_place() {
+        let two_empty_parts = json!({ "role": "system", "content": [
+            { "type": "text", "text": "" },
+            { "type": "text", "text": "" },
+        ] });
+        let image = json!({ "role": "system", "content": [
+            { "type": "image_url", "image_url": { "url": "http://x/1" } },
+        ] });
+        let with_format = json!({
+            "role": "system",
+            "content": "",
+            "response_format": { "type": "json_object" },
+        });
+        for (kept, rendered) in [
+            (system("S"), "<｜System｜>S"),
+            (system(" "), "<｜System｜> "),
+            (two_empty_parts, "<｜System｜>\n\n"),
+            (image, "<｜System｜><｜deepseek_image｜>"),
+            (
+                with_format,
+                "<｜System｜>\n\n## Response Format:\n\nYou MUST strictly adhere to the \
+                 following schema to reply:\n{\"type\": \"json_object\"}",
+            ),
+            (system("\u{FDD0}"), "<｜System｜>"),
+        ] {
+            let messages = [system(""), user("q"), kept, user("r")];
+            let out = encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap();
+            assert_eq!(
+                out,
+                format!("<｜begin▁of▁sentence｜><｜User｜>q{rendered}<｜User｜>r<｜Assistant｜></think>"),
+                "{messages:?}"
+            );
+        }
+        let with_tools = json!({
+            "role": "system",
+            "content": "",
+            "tools": [{ "type": "function", "function": { "name": "f", "parameters": {} } }],
+        });
+        let out = encode_messages(
+            &[system(""), user("q"), with_tools, user("r")],
+            ThinkingMode::Chat,
+            &params(None),
+        )
+        .unwrap();
+        assert!(
+            out.starts_with("<｜begin▁of▁sentence｜><｜User｜>q<｜System｜>\n\n## Tools\n\n")
+                && out.ends_with("<｜User｜>r<｜Assistant｜></think>"),
+            "{out}"
+        );
+        let naming_a_task = json!({ "role": "system", "content": "", "task": "query" });
+        let out = encode_messages(
+            &[system(""), user("q"), naming_a_task],
+            ThinkingMode::Chat,
+            &params(None),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "<｜begin▁of▁sentence｜><｜User｜>q<｜System｜><｜query｜>"
+        );
+    }
+
+    /// A conversation of empty system messages alone renders as no message
+    /// at all, as DeepSeek's API renders it: the generation header after the
+    /// BOS token, and the request's tools or response format on the system
+    /// message the encoder puts at the start for them. Live, deepseek-flash,
+    /// one to four empty system messages alike, the grid of 2026-12-15/16: 3
+    /// prompt tokens with thinking off or on, 302 and 326 with two tools, 46
+    /// and 70 with a JSON schema. Kept, one counted 4 with thinking off and
+    /// 29 with it on, its system turn taking the effort line.
+    #[test]
+    fn a_conversation_of_empty_system_messages_alone_renders_as_no_message() {
+        let tools = weather_tools();
+        // The JSON schema the measured requests sent, as the shim hands it on.
+        let format = json!({
+            "type": "object",
+            "properties": { "a": { "type": "integer" } },
+            "required": ["a"],
+        });
+        for count in 1..=4 {
+            let messages = vec![system(""); count];
+            assert_eq!(
+                encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap(),
+                "<｜begin▁of▁sentence｜><｜Assistant｜></think>",
+                "{count}"
+            );
+            assert_eq!(
+                encode_messages(&messages, ThinkingMode::Thinking, &params(None)).unwrap(),
+                "<｜begin▁of▁sentence｜><｜Assistant｜><think>",
+                "{count}"
+            );
+            for mode in [ThinkingMode::Chat, ThinkingMode::Thinking] {
+                for (tools, format) in [(Some(&tools[..]), None), (None, Some(format.clone()))] {
+                    assert_eq!(
+                        render_request(messages.clone(), tools, format.clone(), mode),
+                        render_request(vec![], tools, format, mode),
+                        "{count}, {mode:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A system message whose content is empty but whose content blocks are
+    /// not stays, and renders as the encoder rendered it before the drop:
+    /// the image pass fills its content from the blocks, as the checkpoint's
+    /// encoder does for every role, with a text block's text or an image
+    /// block's placeholder. An image block without a source is still
+    /// refused.
+    #[test]
+    fn a_system_message_with_content_blocks_stays_and_renders_them() {
+        let with_blocks =
+            |blocks: Value| json!({ "role": "system", "content": [], "content_blocks": blocks });
+        let text_block = with_blocks(json!([{ "type": "text", "text": "Be brief." }]));
+        let image_block = with_blocks(json!([
+            { "type": "image_url", "image_url": { "url": "http://x/1" } },
+        ]));
+        for (messages, expected) in [
+            (
+                vec![text_block.clone(), user("q")],
+                "<｜System｜>Be brief.<｜User｜>q",
+            ),
+            (
+                vec![user("q"), text_block, user("r")],
+                "<｜User｜>q<｜System｜>Be brief.<｜User｜>r",
+            ),
+            (
+                vec![image_block.clone(), user("q")],
+                "<｜System｜><｜deepseek_image｜><｜User｜>q",
+            ),
+            (
+                vec![user("q"), image_block, user("r")],
+                "<｜User｜>q<｜System｜><｜deepseek_image｜><｜User｜>r",
+            ),
+        ] {
+            let out = encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap();
+            assert_eq!(
+                out,
+                format!("<｜begin▁of▁sentence｜>{expected}<｜Assistant｜></think>"),
+                "{messages:?}"
+            );
+        }
+        let no_source = with_blocks(json!([{ "type": "image" }]));
+        let err = encode_messages(&[no_source, user("q")], ThinkingMode::Chat, &params(None))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DsEncodingError::InvalidMessage { ref msg, .. }
+                    if msg == "Image block does not contain a valid source"
+            ),
+            "{err}"
+        );
+    }
+
+    /// An empty system message stays while an assistant's tool results are
+    /// still awaited: after its tool calls and before the last tool
+    /// message, whatever id that answers and whatever stands between.
+    /// DeepSeek's API refuses such a request, so there is no API prompt to
+    /// match, and the prompt is the one the encoder wrote before the drop,
+    /// byte for byte. Dropped, `[calls a and b, tool b, system "", tool a]`
+    /// would merge the two results and sort them into call order, where the
+    /// gateway's media plan reads the system message as the end of a run and
+    /// keeps the image of b first. After the last result the message is
+    /// dropped.
+    #[test]
+    fn an_empty_system_message_stays_while_tool_results_are_awaited() {
+        let shot = |name: &str| {
+            let url = format!("https://example.com/{name}.png");
+            json!([
+                { "type": "image_url", "image_url": { "url": url } },
+                { "type": "text", "text": format!("about-{name}") },
+            ])
+        };
+        let call = |id: &str| {
+            json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": "shot", "arguments": "{}" },
+            })
+        };
+        let calls = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [call("a"), call("b")],
+        });
+        let result = |id: &str, name: &str| {
+            json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "content": shot(name),
+            })
+        };
+        let ask = user("take the screenshots");
+        let opening = "<｜begin▁of▁sentence｜><｜User｜>take the screenshots<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+        for (messages, rest) in [
+            (
+                vec![ask.clone(), calls.clone(), result("b", "B"), system(""), result("a", "A")],
+                "<｜User｜><tool_result><｜deepseek_image｜>\n\nabout-B</tool_result><｜System｜><｜User｜><tool_result><｜deepseek_image｜>\n\nabout-A</tool_result><｜Assistant｜></think>",
+            ),
+            (
+                vec![ask.clone(), calls.clone(), system(""), result("b", "B"), result("a", "A")],
+                "<｜System｜><｜User｜><tool_result><｜deepseek_image｜>\n\nabout-A</tool_result>\n\n<tool_result><｜deepseek_image｜>\n\nabout-B</tool_result><｜Assistant｜></think>",
+            ),
+            (
+                vec![
+                    ask.clone(),
+                    calls.clone(),
+                    result("b", "B"),
+                    user("look again"),
+                    system(""),
+                    result("a", "A"),
+                ],
+                "<｜User｜><tool_result><｜deepseek_image｜>\n\nabout-B</tool_result>\n\nlook again<｜System｜><｜User｜><tool_result><｜deepseek_image｜>\n\nabout-A</tool_result><｜Assistant｜></think>",
+            ),
+            (
+                vec![ask.clone(), calls.clone(), result("b", "B"), system(""), result("x", "X")],
+                "<｜User｜><tool_result><｜deepseek_image｜>\n\nabout-B</tool_result><｜System｜><｜User｜><tool_result><｜deepseek_image｜>\n\nabout-X</tool_result><｜Assistant｜></think>",
+            ),
+        ] {
+            let out = encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap();
+            assert_eq!(out, format!("{opening}{rest}"), "{messages:?}");
+        }
+        let answered = [ask, calls, result("b", "B"), result("a", "A")];
+        let mut then_empty = answered.to_vec();
+        then_empty.extend([system(""), user("next")]);
+        let mut then_user = answered.to_vec();
+        then_user.push(user("next"));
+        assert_eq!(
+            encode_messages(&then_empty, ThinkingMode::Chat, &params(None)).unwrap(),
+            encode_messages(&then_user, ThinkingMode::Chat, &params(None)).unwrap(),
+            "an empty system message after the last result is dropped"
+        );
+    }
+
+    /// A user message whose content blocks hold a tool result is one of the
+    /// results the encoder sorts by their calls, as a tool message is, so
+    /// an empty system message before it stays too. `[calls a, b and c,
+    /// tool c, system "", tool b with an image, system "", user with an
+    /// image and a's result in its content blocks]` renders byte for byte as
+    /// it does with nothing dropped, its images in request order, each where
+    /// its message put it: b's inside b's result, then the user's ahead of
+    /// a's result. Dropped, the second empty message would let b's result
+    /// and the user's blocks merge into one turn, which the sort would open
+    /// with a's result and the user's image, ahead of b's.
+    #[test]
+    fn an_empty_system_message_stays_while_a_result_in_content_blocks_is_awaited() {
+        let image = |name: &str| {
+            let url = format!("https://example.com/{name}.png");
+            json!({ "type": "image_url", "image_url": { "url": url } })
+        };
+        let call = |id: &str| {
+            json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": "shot", "arguments": "{}" },
+            })
+        };
+        let messages = [
+            user("take the screenshots"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [call("a"), call("b"), call("c")],
+            }),
+            json!({ "role": "tool", "tool_call_id": "c", "content": "about-C" }),
+            system(""),
+            json!({
+                "role": "tool",
+                "tool_call_id": "b",
+                "content": [image("B"), { "type": "text", "text": "about-B" }],
+            }),
+            system(""),
+            json!({
+                "role": "user",
+                "content_blocks": [
+                    image("U"),
+                    { "type": "tool_result", "tool_use_id": "a", "content": "about-A" },
+                ],
+            }),
+        ];
+        let out = encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap();
+        assert_eq!(
+            out,
+            concat!(
+                "<｜begin▁of▁sentence｜><｜User｜>take the screenshots<｜Assistant｜></think>",
+                "\n\n<｜DSML｜ calls>\n",
+                "<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n",
+                "<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n",
+                "<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n",
+                "</｜DSML｜ calls><｜end▁of▁sentence｜>",
+                "<｜User｜><tool_result>about-C</tool_result>",
+                "<｜System｜>",
+                "<｜User｜><tool_result><｜deepseek_image｜>\n\nabout-B</tool_result>",
+                "<｜System｜>",
+                "<｜User｜><｜deepseek_image｜>\n\n<tool_result>about-A</tool_result>",
+                "<｜Assistant｜></think>",
+            )
+        );
+        let images: Vec<&str> = out.split(IMAGE_PLACEHOLDER).skip(1).collect();
+        assert!(
+            matches!(
+                images.as_slice(),
+                [of_b, of_user] if of_b.starts_with("\n\nabout-B</tool_result>")
+                    && of_user.starts_with("\n\n<tool_result>about-A</tool_result>")
+            ),
+            "{out}"
+        );
     }
 
     fn developer(text: &str) -> Value {

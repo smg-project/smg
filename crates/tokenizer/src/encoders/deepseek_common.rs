@@ -350,10 +350,8 @@ pub(super) fn sort_tool_results_by_call_order(messages: Vec<Value>) -> Vec<Value
             }
         } else if role == "user" {
             if let Some(blocks) = msg.get("content_blocks").and_then(|v| v.as_array()) {
-                let tool_blocks: Vec<&Value> = blocks
-                    .iter()
-                    .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
-                    .collect();
+                let tool_blocks: Vec<&Value> =
+                    blocks.iter().filter(|b| is_tool_result(b)).collect();
                 if tool_blocks.len() > 1 && !last_tool_call_order.is_empty() {
                     let mut sorted: Vec<Value> = tool_blocks.iter().map(|b| (*b).clone()).collect();
                     sorted.sort_by_key(|b| {
@@ -365,7 +363,7 @@ pub(super) fn sort_tool_results_by_call_order(messages: Vec<Value>) -> Vec<Value
                     let mut sorted_idx = 0;
                     let mut new_blocks: Vec<Value> = Vec::with_capacity(blocks.len());
                     for block in blocks {
-                        if block.get("type").and_then(|v| v.as_str()) == Some("tool_result") {
+                        if is_tool_result(block) {
                             new_blocks.push(sorted[sorted_idx].clone());
                             sorted_idx += 1;
                         } else {
@@ -380,6 +378,12 @@ pub(super) fn sort_tool_results_by_call_order(messages: Vec<Value>) -> Vec<Value
         }
     }
     out
+}
+
+/// Whether `block`, one of a user message's content blocks, is a tool
+/// result: the blocks [`sort_tool_results_by_call_order`] sorts.
+pub(super) fn is_tool_result(block: &Value) -> bool {
+    block.get("type").and_then(|v| v.as_str()) == Some("tool_result")
 }
 
 /// The roles V4 and V4.1 keep whole in [`drop_thinking_messages`].
