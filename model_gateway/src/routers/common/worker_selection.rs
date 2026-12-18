@@ -3,13 +3,15 @@
 //! Single public API: [`WorkerSelector::select_worker`].
 
 use std::{
+    collections::HashMap,
+    iter,
     sync::{Arc, Weak},
     time::Duration,
 };
 
 use axum::{http::HeaderValue, response::Response};
 use futures_util::future::join_all;
-use openai_protocol::{models::ListModelsResponse, worker::ProviderType};
+use openai_protocol::{model_card::ModelCard, models::ListModelsResponse, worker::ProviderType};
 use parking_lot::Mutex;
 use smg_external_router::ExternalRouterSpec;
 use smg_worker::{
@@ -21,13 +23,16 @@ use smg_worker::{
 };
 use tokio::sync::OnceCell;
 
-use crate::routers::{
-    common::{
-        header_utils::{apply_provider_headers, extract_auth_header},
-        overload,
-        snapshot::{WorkerRegistry, WorkerRegistryExt},
+use crate::{
+    routers::{
+        common::{
+            header_utils::{apply_provider_headers, extract_auth_header},
+            overload,
+            snapshot::{WorkerRegistry, WorkerRegistryExt},
+        },
+        error, provider_support,
     },
-    error,
+    workflow::steps::external::infer_provider_from_id,
 };
 
 /// Holds references to shared infrastructure needed for worker selection.
@@ -396,6 +401,7 @@ async fn refresh_worker_models(
 
                     let complete = data.len() == model_cards.len();
                     if !model_cards.is_empty() {
+                        let model_cards = preserve_card_providers(worker.as_ref(), model_cards);
                         tracing::info!(
                             "Model refresh: found {} models from {}",
                             model_cards.len(),
@@ -436,6 +442,42 @@ async fn refresh_worker_models(
             Err(())
         }
     }
+}
+
+/// Keep each card's provider across a providerless refresh: active or spec card
+/// first, then the worker's declared/URL provider, then external id inference.
+fn preserve_card_providers(worker: &dyn Worker, mut cards: Vec<ModelCard>) -> Vec<ModelCard> {
+    if cards.iter().all(|card| card.provider.is_some()) {
+        return cards;
+    }
+    let previous = worker.models();
+    let spec = &worker.metadata().spec;
+    let mut prior: HashMap<&str, Option<&ProviderType>> =
+        HashMap::with_capacity(previous.len() + spec.models.all().len());
+    for prev in previous.iter().chain(spec.models.iter()) {
+        let provider = prev.provider.as_ref();
+        for name in iter::once(prev.id.as_str()).chain(prev.aliases.iter().map(String::as_str)) {
+            let slot = prior.entry(name).or_insert(provider);
+            *slot = slot.or(provider);
+        }
+    }
+    let worker_provider = provider_support::provider_of(spec);
+    let is_external = spec.runtime_type == RuntimeType::External;
+    for card in &mut cards {
+        if card.provider.is_none() {
+            let known = prior.get(card.id.as_str()).copied();
+            card.provider = known
+                .flatten()
+                .cloned()
+                .or_else(|| worker_provider.clone())
+                .or_else(|| {
+                    (is_external && known.is_none())
+                        .then(|| infer_provider_from_id(&card.id))
+                        .flatten()
+                });
+        }
+    }
+    cards
 }
 
 #[cfg(test)]
@@ -662,6 +704,340 @@ mod tests {
             ["/v1/models", "/v1/models"]
         );
         assert_eq!(slashed.url(), format!("http://{addr}/"));
+    }
+
+    async fn spawn_stub_server(
+        app: axum::Router,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owned loopback stub aborted at test end"
+        )]
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        (addr, server)
+    }
+
+    #[tokio::test]
+    async fn providerless_refresh_preserves_declared_card_providers_on_generic_proxy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::{routing::get, Json, Router};
+
+        let partial = Arc::new(AtomicBool::new(false));
+        let app = Router::new().route(
+            "/v1/models",
+            get({
+                let partial = Arc::clone(&partial);
+                move || {
+                    let partial = Arc::clone(&partial);
+                    async move {
+                        if partial.load(Ordering::Relaxed) {
+                            Json(serde_json::json!({"data": [{"id": "private-ant"}]}))
+                        } else {
+                            Json(serde_json::json!({
+                                "data": [
+                                    {"id": "private-ant"},
+                                    {"id": "private-ant-2026-01-01"}
+                                ]
+                            }))
+                        }
+                    }
+                }
+            }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+
+        let proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://{addr}"))
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .model(
+                    ModelCard::new("private-ant")
+                        .with_alias("private-ant-2026-01-01")
+                        .with_provider(ProviderType::Anthropic),
+                )
+                .health_config(no_health_check())
+                .build(),
+        );
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::clone(&proxy))
+            .expect("register proxy");
+
+        refresh_worker_models(&registry, &proxy, None)
+            .await
+            .expect("initial refresh succeeds");
+        let cards = proxy.models();
+        assert_eq!(cards.len(), 2);
+        for card in &cards {
+            assert_eq!(
+                card.provider,
+                Some(ProviderType::Anthropic),
+                "refreshed card {} must keep declared provider",
+                card.id
+            );
+            assert_eq!(card.provider.as_ref(), proxy.provider_for_model(&card.id));
+            assert!(known::ANTHROPIC.takes(card.provider.as_ref()));
+            assert!(!known::OPENAI.takes(card.provider.as_ref()));
+        }
+
+        // A partial refresh drops the alias from the override, then a full
+        // refresh restores it: the declared spec card still keeps its provider.
+        partial.store(true, Ordering::Relaxed);
+        refresh_worker_models(&registry, &proxy, None)
+            .await
+            .expect("partial refresh succeeds");
+        partial.store(false, Ordering::Relaxed);
+        refresh_worker_models(&registry, &proxy, None)
+            .await
+            .expect("restored refresh succeeds");
+        server.abort();
+
+        for card in proxy.models() {
+            assert_eq!(card.provider, Some(ProviderType::Anthropic));
+            assert!(!known::OPENAI.takes(card.provider.as_ref()));
+        }
+    }
+
+    #[tokio::test]
+    async fn providerless_refresh_preserves_id_inferred_providers_on_multi_provider_proxy() {
+        use axum::{routing::get, Json, Router};
+
+        use crate::workflow::steps::external::{group_models_into_cards, ModelInfo};
+
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(serde_json::json!({
+                    "data": [
+                        {"id": "gpt-4o"},
+                        {"id": "gpt-4o-2024-08-06"},
+                        {"id": "claude-3-5-sonnet"},
+                        {"id": "claude-3-5-sonnet-20241022"},
+                        {"id": "claude-4-sonnet"},
+                        {"id": "gemini-2.5-pro"},
+                        {"id": "gemini-3-flash"},
+                        {"id": "custom-local-model"}
+                    ]
+                }))
+            }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+
+        let info = |id: &str| ModelInfo {
+            id: id.to_owned(),
+            object: "model".to_owned(),
+            created: None,
+            owned_by: None,
+        };
+        let discovered = group_models_into_cards(vec![
+            info("gpt-4o"),
+            info("gpt-4o-2024-08-06"),
+            info("claude-3-5-sonnet"),
+            info("claude-3-5-sonnet-20241022"),
+            info("gemini-2.5-pro"),
+            info("custom-local-model"),
+        ]);
+        let proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://{addr}"))
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(discovered)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::clone(&proxy))
+            .expect("register proxy");
+
+        refresh_worker_models(&registry, &proxy, None)
+            .await
+            .expect("refresh succeeds");
+        server.abort();
+
+        let provider_of = |id: &str| {
+            proxy
+                .models()
+                .into_iter()
+                .find(|card| card.id == id)
+                .unwrap_or_else(|| panic!("missing refreshed card {id}"))
+                .provider
+        };
+        assert_eq!(provider_of("gpt-4o"), Some(ProviderType::OpenAI));
+        assert_eq!(provider_of("gpt-4o-2024-08-06"), Some(ProviderType::OpenAI));
+        assert_eq!(
+            provider_of("claude-3-5-sonnet"),
+            Some(ProviderType::Anthropic)
+        );
+        assert_eq!(
+            provider_of("claude-3-5-sonnet-20241022"),
+            Some(ProviderType::Anthropic)
+        );
+        assert_eq!(
+            provider_of("claude-4-sonnet"),
+            Some(ProviderType::Anthropic)
+        );
+        assert_eq!(provider_of("gemini-2.5-pro"), Some(ProviderType::Gemini));
+        assert_eq!(provider_of("gemini-3-flash"), Some(ProviderType::Gemini));
+        assert_eq!(provider_of("custom-local-model"), None);
+    }
+
+    #[tokio::test]
+    async fn providerless_refresh_uses_worker_declared_provider_and_isolates_other_routers() {
+        use axum::{routing::get, Json, Router};
+
+        let app = Router::new().route(
+            "/proxy/v1/models",
+            get(|| async {
+                Json(serde_json::json!({
+                    "data": [
+                        {"id": "proxy-ant"},
+                        {"id": "proxy-ant-v2"}
+                    ]
+                }))
+            }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+
+        let proxy_url = format!("http://{addr}/proxy");
+        let proxy = provider_worker(&proxy_url, "anthropic", "proxy-ant");
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::clone(&proxy))
+            .expect("register anthropic proxy");
+        registry
+            .register(provider_worker(
+                "http://127.0.0.1:18099",
+                "openai",
+                "gpt-4o",
+            ))
+            .expect("register openai worker");
+
+        let selector = WorkerSelector::new(&registry);
+        let picked = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "proxy-ant-v2",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("anthropic request discovers model on its proxy");
+        assert_eq!(picked.url(), proxy_url);
+
+        let refused = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "proxy-ant-v2",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await;
+        server.abort();
+
+        assert!(
+            refused.is_err(),
+            "openai-scoped request must not match the refreshed anthropic proxy"
+        );
+        for card in proxy.models() {
+            assert_eq!(
+                card.provider,
+                Some(ProviderType::Anthropic),
+                "refreshed card {} must inherit worker provider",
+                card.id
+            );
+            assert!(!known::OPENAI.takes(card.provider.as_ref()));
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_carrying_provider_updates_cards_and_later_providerless_refresh_keeps_update() {
+        use axum::{routing::get, Json, Router};
+
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(serde_json::json!({
+                    "data": [
+                        {"id": "model-a"},
+                        {"id": "model-b"},
+                        {"id": "claude-explicit-none"}
+                    ]
+                }))
+            }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+
+        let proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://{addr}"))
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(vec![
+                    ModelCard::new("model-a").with_provider(ProviderType::OpenAI),
+                    ModelCard::new("model-b").with_provider(ProviderType::Anthropic),
+                    ModelCard::new("claude-explicit-none"),
+                ])
+                .health_config(no_health_check())
+                .build(),
+        );
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::clone(&proxy))
+            .expect("register proxy");
+
+        let updated = preserve_card_providers(
+            proxy.as_ref(),
+            vec![
+                ModelCard::new("model-a").with_provider(ProviderType::Anthropic),
+                ModelCard::new("model-b"),
+                ModelCard::new("claude-explicit-none"),
+                ModelCard::new("model-c").with_provider(ProviderType::Gemini),
+            ],
+        );
+        let provider_in = |cards: &[ModelCard], id: &str| {
+            cards
+                .iter()
+                .find(|card| card.id == id)
+                .unwrap_or_else(|| panic!("missing card {id}"))
+                .provider
+                .clone()
+        };
+        assert_eq!(
+            provider_in(&updated, "model-a"),
+            Some(ProviderType::Anthropic)
+        );
+        assert_eq!(
+            provider_in(&updated, "model-b"),
+            Some(ProviderType::Anthropic)
+        );
+        assert_eq!(provider_in(&updated, "claude-explicit-none"), None);
+        assert_eq!(provider_in(&updated, "model-c"), Some(ProviderType::Gemini));
+
+        assert!(registry.refresh_models(&proxy, updated));
+        refresh_worker_models(&registry, &proxy, None)
+            .await
+            .expect("providerless refresh succeeds");
+        server.abort();
+
+        let after = proxy.models();
+        assert_eq!(
+            provider_in(&after, "model-a"),
+            Some(ProviderType::Anthropic)
+        );
+        assert_eq!(
+            provider_in(&after, "model-b"),
+            Some(ProviderType::Anthropic)
+        );
+        assert_eq!(provider_in(&after, "claude-explicit-none"), None);
+
+        let local = worker("http://127.0.0.1:18100", false);
+        let local_cards = preserve_card_providers(local.as_ref(), vec![ModelCard::new("gpt-oss")]);
+        assert_eq!(local_cards[0].provider, None);
     }
 
     #[tokio::test]

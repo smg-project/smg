@@ -138,7 +138,7 @@ pub fn infer_model_type_from_id(id: &str) -> ModelType {
     ModelType::LLM
 }
 
-fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
+pub(crate) fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
     let id_lower = id.to_lowercase();
 
     if id_lower.starts_with("gpt")
