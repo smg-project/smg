@@ -650,6 +650,63 @@ async fn a_worker_laid_in_the_place_of_one_that_waits_is_asked_in_its_stead() {
     assert!(waits.waiting.lock().is_empty());
 }
 
+/// An update lays another worker in the place of the one that waits while
+/// the wait's call runs: one that serves over a connection of its own, as a
+/// worker of other models does. It takes on the runtime of the worker it
+/// replaces, and with it the veto of the refused dials. The answer that
+/// then comes over the replaced worker's connection says nothing of the
+/// connection the requests will use: the veto stands, until the engine
+/// answers over that one.
+#[tokio::test(start_paused = true)]
+async fn an_answer_over_a_replaced_workers_connection_ends_no_veto_of_the_one_that_stands() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
+    assert!(!is_put_back(&worker, 2 * every(&worker)).await);
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // The wait's call is held on its way.
+    let dials = engine.dials();
+    engine.admit();
+    engine.hold();
+    waits.rules_changed();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(engine.dials() - dials, 1);
+
+    // The update: its own connection passes this side's rules, and its
+    // engine gives the gateway no answer over it.
+    let its_engine = Engine::default();
+    its_engine.admit();
+    its_engine.refuse_the_gateway(true);
+    let updated = unchecked_worker_stated(&its_engine, WorkerStatus::Ready);
+    assert!(registry.replace(&id, Arc::clone(&updated)));
+    registry.transition_status(&id, WorkerStatus::Ready);
+    assert_eq!(
+        updated.stall_reason(),
+        Some(StallReason::Unreachable),
+        "the two share their runtime"
+    );
+
+    engine.let_go();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        updated.stall_reason(),
+        Some(StallReason::Unreachable),
+        "an answer over the replaced worker's connection ended the veto of the one that stands"
+    );
+    assert!(!updated.is_available());
+
+    // The wait passed to the worker that stands, and its own engine's
+    // answer is the one that counts.
+    its_engine.refuse_the_gateway(false);
+    tokio::time::sleep(every(&updated) + Duration::from_millis(10)).await;
+    assert_eq!(updated.stall_reason(), None);
+    assert!(updated.is_available());
+    assert!(waits.waiting.lock().is_empty());
+}
+
 /// The mesh raises the revision of a worker in place while the wait runs,
 /// and the worker goes on as it is: the wait follows the worker, and puts
 /// it back.

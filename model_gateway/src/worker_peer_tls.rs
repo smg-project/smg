@@ -693,7 +693,9 @@ fn under_its_lock<T>(
 /// the next round.
 ///
 /// An answer counts as a health probe that passed
-/// ([`liveness::on_probe_passed`]), whoever states the worker's status.
+/// ([`liveness::on_probe_passed`]), whoever states the worker's status. It
+/// is counted under the worker's lock, for the worker that stands under
+/// its id and no other ([`put_back`]).
 /// Each dial this side refused failed as a lost connection does, for the
 /// worker's event stream and its load poll too, and a few seconds of those
 /// leave the worker vetoed as unreachable. A stream that connects again
@@ -748,15 +750,14 @@ async fn readmit(
         // What the engine answers is not weighed: the worker's health
         // checks are off, and it was in service unasked until the rules
         // refused it.
-        if engine_answers(&worker).await {
-            liveness::on_probe_passed(&worker);
-            if put_back(&registry, &counted, &worker) == Dialled::PutBack {
-                info!(
-                    worker = worker.redacted_url(),
-                    "the worker's certificate passes the rules of grpcs:// workers again: \
-                     it is back in service"
-                );
-            }
+        if engine_answers(&worker).await
+            && put_back(&registry, &counted, &worker) == Dialled::PutBack
+        {
+            info!(
+                worker = worker.redacted_url(),
+                "the worker's certificate passes the rules of grpcs:// workers again: \
+                 it is back in service"
+            );
         }
         // Looked at again, whatever the call left. A wait whose engine
         // answered, or that found its worker its own no more, is over with
@@ -838,10 +839,20 @@ enum Dialled {
     Moved,
 }
 
-/// Makes `worker` ready again if the rules took it out, no other has
-/// stated its status since, and this side no longer refuses its
-/// certificate ([`Counted::puts_back`]). The wait `counted` ends in the
-/// same step ([`Counted::ends`]): its engine answered.
+/// Says the answer of `worker`'s engine: it counts as a health probe that
+/// passed ([`liveness::on_probe_passed`]), where `worker` stands under its
+/// id still and this side no longer refuses its certificate. The step makes
+/// the worker ready again if the rules took it out and no other has stated
+/// its status since ([`Counted::puts_back`]). The wait `counted` ends in
+/// the same step ([`Counted::ends`]): its engine answered.
+///
+/// The answer came over this worker's connection. A worker laid in its
+/// place takes on its runtime, and with it the veto and the circuit
+/// breaker, and may dial a connection of its own: one that serves other
+/// models does. An answer counted for the worker it replaced would end
+/// that veto, and reset that breaker, on the word of a connection the
+/// worker that stands does not use. So the worker is known by itself,
+/// under its lock, before the answer is counted.
 ///
 /// All of it is read under the worker's lock. A read of the files that
 /// refused the worker while it was asked wrote the refusal before it looked
@@ -862,18 +873,22 @@ fn put_back(registry: &WorkerRegistry, counted: &Counted, worker: &Arc<dyn Worke
             counted.ends();
             return (Dialled::Moved, None);
         }
-        match (standing.status(), standing.peer_refusal()) {
-            (WorkerStatus::NotReady, None) if counted.puts_back() => {
-                counted.ends();
-                (Dialled::PutBack, Some(WorkerStatus::Ready))
-            }
+        let status = standing.status();
+        if standing.peer_refusal().is_some() {
             // Out of service, or stated ready by another and taken out
             // again within a moment: the worker is the wait's still.
-            (WorkerStatus::NotReady | WorkerStatus::Ready, Some(_)) => (Dialled::Waits, None),
-            _ => {
-                counted.ends();
-                (Dialled::Moved, None)
+            if matches!(status, WorkerStatus::NotReady | WorkerStatus::Ready) {
+                return (Dialled::Waits, None);
             }
+            counted.ends();
+            return (Dialled::Moved, None);
+        }
+        liveness::on_probe_passed(standing);
+        counted.ends();
+        if status == WorkerStatus::NotReady && counted.puts_back() {
+            (Dialled::PutBack, Some(WorkerStatus::Ready))
+        } else {
+            (Dialled::Moved, None)
         }
     });
     // No worker stands under the id, or another does.
