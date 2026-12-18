@@ -33,7 +33,7 @@ use crate::{
     engine::{
         decision::{LimitAmount, MAX_TARGETS},
         decision_engine::{Plain, Request, RequestMaker},
-        framework::Canary,
+        framework::{Canary, Plan},
         in_process::lists::LentList,
         prompt_hashes::PromptHashes,
         view::{Constraints, Header, Phase, RequestFacts, WorkerId},
@@ -486,6 +486,37 @@ impl<'r, 'a> Made<'r, 'a> {
             .whole
             .get_or_init(|| made.whole(spec, prompt.tokens, prompt.text, prompt.seeds));
         whole.as_ref()
+    }
+
+    /// Whether this request's binding has a sticky `sessions` rule on the single plan and a
+    /// session key, caching the derived key in [`Self::said`] for [`Self::keys`].
+    pub(super) fn states_pin_key(&self, spec: &AppliedSpec) -> bool {
+        if !spec.names_key_source() || self.of_call.is_some_and(|call| call.unkeyed) {
+            return false;
+        }
+        let (engine, request) = (spec.engine(), self.request);
+        let at = engine
+            .binding_position(request.model, request.phase())
+            .or_else(|| {
+                engine
+                    .matches_requests()
+                    .then(|| engine.binding_position_of(&self.matched(spec), request.phase()))
+                    .flatten()
+            });
+        let Some(sources) = at
+            .filter(|&at| {
+                engine
+                    .binding_at(at)
+                    .is_some_and(|b| b.plan == Plan::Single && b.sessions.is_some())
+            })
+            .and_then(|at| spec.key_sources_at(at))
+        else {
+            return false;
+        };
+        let session = sources.session(&ByKeptName::of(request), request.request_id);
+        self.said.set(session);
+        self.said_under.set(Some(spec.generation()));
+        session.is_some()
     }
 
     /// The key sources of the binding the request resolves to in `spec`. None, with no lookup,

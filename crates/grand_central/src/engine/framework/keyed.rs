@@ -119,6 +119,7 @@ impl Engine {
                 stands: _,
             canary: _,
         } = entry;
+        // Keep these eligibility gates in step with `decide_pin_among`.
         if binding.plan != Plan::Single {
             return None;
         }
@@ -158,7 +159,8 @@ impl Engine {
         }
     }
 
-    /// Whether any single-plan binding at `phase` can follow a live sticky session pin.
+    /// Fast pre-check before trying the sticky-pin path: true when `phase` has a keyed
+    /// single-plan binding (including ring walkers) and the engine holds live session pins.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn pins_at(&self, phase: Phase) -> bool {
@@ -173,6 +175,7 @@ impl Engine {
         rows: &R,
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
+        // Keep eligibility gates in step with `decide_keyed_among`.
         if !self.keyed[slot(facts.phase)] || facts.session_key.is_none() {
             return None;
         }

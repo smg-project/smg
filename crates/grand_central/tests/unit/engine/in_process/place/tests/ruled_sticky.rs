@@ -906,3 +906,147 @@ fn admits_panic_propagates_and_releases_lease_on_sticky_hit() {
         assert_eq!(engine.faults(), faults_before, "no engine fault counted");
     }
 }
+
+#[test]
+fn refused_pin_preserves_three_held_asks_budget() {
+    let doc = sticky_spec(
+        r#"{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}"#,
+        false,
+        u16::MAX,
+    );
+    let engine = hosted(engine_of(&doc));
+    let list = pool(16);
+    let members = PublishedList::new(Arc::clone(&list));
+    let pinned = pin_session(engine, &members, "sess-budget");
+
+    // Reject the pin always; accept every other worker during `hold_ahead`, then refuse
+    // the first 8 workers (2 full held asks of 4 targets) during `walk` so placement needs
+    // the 3rd held ask.
+    let held_seen = RefCell::new(std::collections::HashSet::new());
+    let walk_refusals = Cell::new(0usize);
+    let rule = |w: &dyn Worker| {
+        let id = worker_id(w);
+        if id == pinned {
+            return false;
+        }
+        if held_seen.borrow_mut().insert(id) {
+            return true;
+        }
+        let n = walk_refusals.get();
+        if n < 8 {
+            walk_refusals.set(n + 1);
+            return false;
+        }
+        true
+    };
+    let headers = [(STICKY_HEADER, "sess-budget")];
+    let req = PlaceRequest {
+        headers: &headers,
+        admits: Some(&rule),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let placed = engine
+        .place(&req)
+        .expect("all three held asks must remain after a refused pin");
+    assert_ne!(placed.id(), pinned);
+    assert_eq!(walk_refusals.get(), 8);
+}
+
+#[test]
+fn keyless_and_non_session_ruled_requests_skip_extra_making() {
+    struct CountingHeaders<'a> {
+        entries: &'a [(&'a str, &'a str)],
+        tracked: &'a str,
+        reads: Cell<usize>,
+    }
+
+    impl HeaderRead for CountingHeaders<'_> {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            if name == self.tracked {
+                self.reads.set(self.reads.get() + 1);
+            }
+            self.entries
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.as_bytes())
+        }
+    }
+
+    // 1. Keyless ruled request while another session is pinned builds the request once.
+    {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{{"headers":["{STICKY_HEADER}","x-other"]}},
+            "profiles":{{"p":{{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}}}},
+            "sessions":{{"sticky":{{"sticky_header":"{STICKY_HEADER}","assignment":"delegate","inflight_cap":65535}}}},
+            "bindings":[{{"match":{{"model":"*"}},"profile":"p","sessions":"sticky"}}]}}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&text).expect("valid spec");
+        let engine = hosted(engine_of(&doc));
+        let list = pool(4);
+        let members = PublishedList::new(Arc::clone(&list));
+        let _ = pin_session(engine, &members, "other-sess");
+
+        let headers = CountingHeaders {
+            entries: &[("x-other", "val")],
+            tracked: "x-other",
+            reads: Cell::new(0),
+        };
+        let allow = |_: &dyn Worker| true;
+        let req = PlaceRequest {
+            headers: &headers,
+            admits: Some(&allow),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let _ = engine.place(&req).expect("keyless ruled placement");
+        assert_eq!(
+            headers.reads.get(),
+            1,
+            "keyless ruled request must not build a Request twice"
+        );
+    }
+
+    // 2. Ruled request whose binding has no sessions rule skips extra making even with a live pin
+    //    and a request routing key from view.routing_key.
+    {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{{"headers":["{STICKY_HEADER}","x-other"],
+                     "routing_key":{{"sources":[{{"header":"{STICKY_HEADER}"}}]}}}},
+            "profiles":{{"p":{{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}}}},
+            "sessions":{{"sticky":{{"assignment":"delegate","inflight_cap":65535}}}},
+            "bindings":[
+              {{"match":{{"model":"sticky-model"}},"profile":"p","sessions":"sticky"}},
+              {{"match":{{"model":"*"}},"profile":"p"}}
+            ]}}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&text).expect("valid spec");
+        let engine = hosted(engine_of(&doc));
+        let list = pool(4);
+        let members = PublishedList::new(Arc::clone(&list));
+        let pin_headers = [(STICKY_HEADER, "pinned-elsewhere")];
+        let mut init = PlaceRequest::of("sticky-model", WorkerLists::Single(members.lent()));
+        init.headers = &pin_headers;
+        let mut first = engine.place(&init).expect("seed pin on sticky-model");
+        first.sent(Side::Single);
+        first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+
+        let headers = CountingHeaders {
+            entries: &[(STICKY_HEADER, "pinned-elsewhere"), ("x-other", "val")],
+            tracked: "x-other",
+            reads: Cell::new(0),
+        };
+        let allow = |_: &dyn Worker| true;
+        let req = PlaceRequest {
+            headers: &headers,
+            admits: Some(&allow),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let _ = engine.place(&req).expect("non-session binding placement");
+        assert_eq!(
+            headers.reads.get(),
+            1,
+            "binding without sessions rule must not build a Request twice"
+        );
+    }
+}

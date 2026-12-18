@@ -1266,12 +1266,6 @@ pub(super) fn single<'a>(
     ask::<false, false>(engine, request, list, call)
 }
 
-enum PinAhead<'a> {
-    Placed(Placement<'a>),
-    Refused,
-    Miss,
-}
-
 /// The first ask of a call for a request that states a route's rule ([`PlaceRequest::admits`]):
 /// [`ask`], behind the rule's hold ahead ([`hold_ahead`]) under a profile whose picker takes turns
 /// ([`Picker::takes_turns`](crate::engine::Picker::takes_turns)) or one of whose scorers orders by
@@ -1281,7 +1275,8 @@ enum PinAhead<'a> {
 ///
 /// - When live sticky pins exist on the phase, [`try_pin_ahead`] tries the indexed pin path
 ///   before [`hold_ahead`], checking the rule once on a hit and falling back to [`hold_ahead`]
-///   on a miss, ineligibility, cap, shadow, scope, or refusal.
+///   without spending one of the call's three held asks on a miss, ineligibility, cap, shadow,
+///   scope, or refusal.
 /// - Where the rule refuses a worker and takes another, every ask is held to those it takes: a
 ///   turn under a rotation goes by theirs, none of the whole list's; a scorer counts no other.
 /// - The first ask of a request plain but for the hold, under the crate's own rotation, is one
@@ -1315,15 +1310,8 @@ fn ruled<'a>(
             };
             if let Some(rotation) = held {
                 if !call.unkeyed && !list.workers.is_empty() && spec.pins_at(request.phase()) {
-                    match try_pin_ahead(engine, request, list, call)? {
-                        PinAhead::Placed(placement) => return Ok(placement),
-                        PinAhead::Refused => {
-                            hold_ahead(engine, request, list, call, rotation)?;
-                            return call.again(|call| {
-                                ask::<true, false>(engine, request, Some(list), call)
-                            });
-                        }
-                        PinAhead::Miss => {}
+                    if let Some(placement) = try_pin_ahead(engine, request, list, call)? {
+                        return Ok(placement);
                     }
                 }
                 hold_ahead(engine, request, list, call, rotation)?;
@@ -1334,14 +1322,15 @@ fn ruled<'a>(
 }
 
 /// Try the indexed sticky-pin path (`follow_pin`) before scanning the worker list in
-/// [`hold_ahead`], without ever falling through to an unfiltered full decision.
+/// [`hold_ahead`], without ever falling through to an unfiltered full decision or spending an ask
+/// when the pinned worker is missed or refused.
 #[inline(never)]
 fn try_pin_ahead<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     list: LentList<'_>,
     call: &mut Call,
-) -> Result<PinAhead<'a>, Unplaced> {
+) -> Result<Option<Placement<'a>>, Unplaced> {
     let mut made = Made {
         budget_micros: call.left(request)?,
         ..Made::asked(engine, request, call)
@@ -1357,7 +1346,7 @@ fn try_pin_ahead<'a>(
         );
     }
     let Some(now) = decided.map_err(Unplaced::Refused)? else {
-        return Ok(PinAhead::Miss);
+        return Ok(None);
     };
     let Some((decided, later)) = &whole else {
         return Err(Unplaced::Refused(DecisionRefused::Faulted));
@@ -1395,9 +1384,9 @@ fn try_pin_ahead<'a>(
         Some(mut placement) => {
             request.note_lifted(decided.decision.trace().lifted);
             placement.routing_key = key;
-            Ok(PinAhead::Placed(placement))
+            Ok(Some(placement))
         }
-        None => Ok(PinAhead::Refused),
+        None => Ok(None),
     }
 }
 
