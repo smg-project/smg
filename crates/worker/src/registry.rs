@@ -9,7 +9,7 @@
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::mpsc as test_mpsc;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{hash_map::Entry as HashMapEntry, BTreeSet, HashSet},
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -97,6 +97,8 @@ impl Default for WorkerId {
 }
 
 /// Indexed list of worker IDs supporting O(1) insert, O(1) swap-remove, and slice iteration.
+///
+/// Iteration order is unspecified: `remove` swaps the last entry into the freed slot.
 #[derive(Debug, Default)]
 struct WorkerIdIndex {
     ids: Vec<WorkerId>,
@@ -105,12 +107,11 @@ struct WorkerIdIndex {
 
 impl WorkerIdIndex {
     fn insert(&mut self, worker_id: WorkerId) {
-        if self.positions.contains_key(&worker_id) {
-            return;
+        if let HashMapEntry::Vacant(slot) = self.positions.entry(worker_id) {
+            let pos = self.ids.len();
+            self.ids.push(slot.key().clone());
+            slot.insert(pos);
         }
-        let pos = self.ids.len();
-        self.ids.push(worker_id.clone());
-        self.positions.insert(worker_id, pos);
     }
 
     fn remove(&mut self, worker_id: &WorkerId) -> bool {

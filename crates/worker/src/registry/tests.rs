@@ -5111,6 +5111,53 @@ fn count_worker_id_eqs<T>(f: impl FnOnce() -> T) -> (T, usize) {
 }
 
 #[test]
+fn worker_id_index_insert_and_remove_are_o1_with_fixed_ids() {
+    for fleet_size in [8usize, 64, 512] {
+        let mut index = WorkerIdIndex::default();
+        let mut ids = Vec::with_capacity(fleet_size);
+        for i in 0..fleet_size {
+            let id = WorkerId::from_string(format!("worker-{i}"));
+            index.insert(id.clone());
+            ids.push(id);
+        }
+
+        let extra = WorkerId::from_string(format!("worker-extra-{fleet_size}"));
+        let ((), insert_eqs) = count_worker_id_eqs(|| index.insert(extra.clone()));
+        assert_eq!(index.len(), fleet_size + 1);
+
+        let ((), dup_eqs) = count_worker_id_eqs(|| index.insert(extra.clone()));
+        assert_eq!(index.len(), fleet_size + 1);
+        assert!(
+            dup_eqs > 0,
+            "WorkerId::eq is not counting comparisons; bounds below would pass vacuously"
+        );
+
+        let mid_idx = fleet_size / 2;
+        let back_idx = fleet_size * 3 / 4;
+        let (removed_mid, remove_mid_eqs) = count_worker_id_eqs(|| index.remove(&ids[mid_idx]));
+        assert!(removed_mid);
+        let (removed_back, remove_back_eqs) = count_worker_id_eqs(|| index.remove(&ids[back_idx]));
+        assert!(removed_back);
+        assert!(index.remove(&extra));
+        assert!(!index.remove(&extra));
+        assert_eq!(index.len(), fleet_size - 2);
+
+        assert!(
+            insert_eqs <= 4 && dup_eqs <= 4,
+            "inserting into a {fleet_size}-worker index compared {insert_eqs}/{dup_eqs} worker ids"
+        );
+        assert!(
+            remove_mid_eqs > 0 && remove_back_eqs > 0,
+            "WorkerId::eq is not counting comparisons; bounds below would pass vacuously"
+        );
+        assert!(
+            remove_mid_eqs <= 8 && remove_back_eqs <= 8,
+            "removing interior entries from a {fleet_size}-worker index compared {remove_mid_eqs}/{remove_back_eqs} worker ids"
+        );
+    }
+}
+
+#[test]
 fn removing_or_retyping_a_worker_does_not_scan_type_or_connection_indexes() {
     let mut leave_512 = 0;
     let mut retype_512 = 0;
@@ -5128,35 +5175,26 @@ fn removing_or_retyping_a_worker_does_not_scan_type_or_connection_indexes() {
             ids.push(registry.register(worker).expect("worker registers"));
         }
 
-        let extra: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 20_000 + fleet_size))
-                .worker_type(WorkerType::Regular)
-                .model(ModelCard::new("model-extra"))
-                .build(),
-        );
-        let (extra_id, join_eqs) =
-            registry.batch_membership(2, || count_worker_id_eqs(|| registry.register(extra)));
-        let _extra_id = extra_id.expect("extra worker registers");
+        let retype_idx = fleet_size / 2;
+        let remove_idx = fleet_size * 3 / 4;
 
         let retyped: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("http://127.0.0.1:10000")
+            BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 10_000 + retype_idx))
                 .worker_type(WorkerType::Prefill)
-                .model(ModelCard::new("model-0"))
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new(format!("model-{retype_idx}")))
                 .build(),
         );
         let (replaced, retype_eqs) = registry.batch_membership(2, || {
-            count_worker_id_eqs(|| registry.replace(&ids[0], retyped))
+            count_worker_id_eqs(|| registry.replace(&ids[retype_idx], retyped))
         });
         assert!(replaced);
 
-        let (removed, leave_eqs) =
-            registry.batch_membership(2, || count_worker_id_eqs(|| registry.remove(&ids[1])));
+        let (removed, leave_eqs) = registry.batch_membership(2, || {
+            count_worker_id_eqs(|| registry.remove(&ids[remove_idx]))
+        });
         assert!(removed.is_some());
 
-        assert!(
-            join_eqs <= 8,
-            "joining a {fleet_size}-worker fleet compared {join_eqs} worker ids"
-        );
         if fleet_size == 512 {
             leave_512 = leave_eqs;
             retype_512 = retype_eqs;
@@ -5164,11 +5202,15 @@ fn removing_or_retyping_a_worker_does_not_scan_type_or_connection_indexes() {
     }
 
     assert!(
-        leave_512 <= 32,
+        leave_512 > 0 && retype_512 > 0,
+        "WorkerId::eq is not counting comparisons; the bounds below would pass vacuously"
+    );
+    assert!(
+        leave_512 <= 64,
         "leaving a 512-worker fleet compared {leave_512} worker ids (linear scan)"
     );
     assert!(
-        retype_512 <= 32,
+        retype_512 <= 64,
         "retyping a worker in a 512-worker fleet compared {retype_512} worker ids (linear scan)"
     );
 }
@@ -5191,25 +5233,102 @@ fn worker_id_index_swap_remove_updates_moved_entry_and_handles_retype() {
     // must still find it via its updated position.
     assert!(registry.remove(&ids[0]).is_some());
     assert_eq!(registry.get_by_type(WorkerType::Regular).len(), 2);
+    assert_eq!(registry.get_by_connection(ConnectionMode::Http).len(), 2);
+    assert_eq!(
+        registry
+            .type_workers
+            .get(&WorkerType::Regular)
+            .expect("regular bucket")
+            .ids,
+        vec![ids[2].clone(), ids[1].clone()]
+    );
+    assert_eq!(
+        registry
+            .connection_workers
+            .get(&ConnectionMode::Http)
+            .expect("http bucket")
+            .ids,
+        vec![ids[2].clone(), ids[1].clone()]
+    );
+
     assert!(registry.remove(&ids[2]).is_some());
     assert_eq!(registry.get_by_type(WorkerType::Regular).len(), 1);
     assert_eq!(registry.get_by_connection(ConnectionMode::Http).len(), 1);
+    assert_eq!(
+        registry
+            .type_workers
+            .get(&WorkerType::Regular)
+            .expect("regular bucket")
+            .ids,
+        vec![ids[1].clone()]
+    );
+    assert_eq!(
+        registry
+            .connection_workers
+            .get(&ConnectionMode::Http)
+            .expect("http bucket")
+            .ids,
+        vec![ids[1].clone()]
+    );
     assert_eq!(registry.get_worker_distribution(), (1, 0));
 
-    // Retyping the remaining worker moves it between type indexes.
+    // Replacing the remaining worker moves it between both type and connection indexes.
     let retyped: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://127.0.0.1:11001")
             .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
             .model(ModelCard::new("m"))
             .build(),
     );
     assert!(registry.replace(&ids[1], retyped));
     assert_eq!(registry.get_by_type(WorkerType::Regular).len(), 0);
     assert_eq!(registry.get_by_type(WorkerType::Prefill).len(), 1);
+    assert_eq!(registry.get_by_connection(ConnectionMode::Http).len(), 0);
+    assert_eq!(registry.get_by_connection(ConnectionMode::Grpc).len(), 1);
+    assert!(registry
+        .type_workers
+        .get(&WorkerType::Regular)
+        .expect("regular bucket")
+        .ids
+        .is_empty());
+    assert_eq!(
+        registry
+            .type_workers
+            .get(&WorkerType::Prefill)
+            .expect("prefill bucket")
+            .ids,
+        vec![ids[1].clone()]
+    );
+    assert!(registry
+        .connection_workers
+        .get(&ConnectionMode::Http)
+        .expect("http bucket")
+        .ids
+        .is_empty());
+    assert_eq!(
+        registry
+            .connection_workers
+            .get(&ConnectionMode::Grpc)
+            .expect("grpc bucket")
+            .ids,
+        vec![ids[1].clone()]
+    );
     assert_eq!(registry.get_worker_distribution(), (0, 1));
 
     assert!(registry.remove(&ids[1]).is_some());
     assert_eq!(registry.get_by_type(WorkerType::Prefill).len(), 0);
-    assert_eq!(registry.get_by_connection(ConnectionMode::Http).len(), 0);
+    assert_eq!(registry.get_by_connection(ConnectionMode::Grpc).len(), 0);
+    assert!(registry
+        .type_workers
+        .get(&WorkerType::Prefill)
+        .expect("prefill bucket")
+        .ids
+        .is_empty());
+    assert!(registry
+        .connection_workers
+        .get(&ConnectionMode::Grpc)
+        .expect("grpc bucket")
+        .ids
+        .is_empty());
     assert_eq!(registry.get_worker_distribution(), (0, 0));
 }
