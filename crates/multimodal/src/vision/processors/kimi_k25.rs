@@ -36,15 +36,18 @@ impl Default for KimiK25Processor {
 }
 
 impl KimiK25Processor {
-    pub(crate) fn new() -> Self {
-        let params = MoonVitParams {
+    fn default_params() -> MoonVitParams {
+        MoonVitParams {
             patch_size: DEFAULT_PATCH_SIZE,
             merge_size: DEFAULT_MERGE_SIZE,
             in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
             patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
             mean: KIMI_K25_MEAN,
             std: KIMI_K25_STD,
-        };
+        }
+    }
+
+    fn from_params(params: MoonVitParams) -> Self {
         let f16_road = MoonVitF16Road::for_params(&params);
         Self {
             params,
@@ -53,14 +56,12 @@ impl KimiK25Processor {
         }
     }
 
+    pub(crate) fn new() -> Self {
+        Self::from_params(Self::default_params())
+    }
+
     pub(crate) fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
-        let params = Self::new().params.resolved(config);
-        let f16_road = MoonVitF16Road::for_params(&params);
-        Self {
-            params,
-            f32_road: MoonVitF32Road::default(),
-            f16_road,
-        }
+        Self::from_params(Self::default_params().resolved(config))
     }
 }
 

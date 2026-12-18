@@ -4912,8 +4912,9 @@ mod tests {
             vision::{
                 preprocessor_config::PreProcessorConfig,
                 processors::{
-                    Gemma4Processor, Glm53FlashProcessor, MiniMaxM3VisionProcessor,
-                    Qwen2VLProcessor, Qwen3OmniVisionProcessor, Qwen3VLProcessor,
+                    Gemma4Processor, Glm53FlashProcessor, KimiK25Processor, KimiK3Processor,
+                    MiniMaxM3VisionProcessor, Qwen2VLProcessor, Qwen3OmniVisionProcessor,
+                    Qwen3VLProcessor,
                 },
             },
             VisionPreProcessor,
@@ -5051,9 +5052,21 @@ mod tests {
         let glm_fb = check_ctor("glm_fb", 1, || {
             Glm53FlashProcessor::from_config_for(&fb_cfg, crate::Modality::Image).unwrap()
         });
+        let k25_new = check_ctor("k25_new", 1, KimiK25Processor::new);
+        let k25_def = check_ctor("k25_def", 1, KimiK25Processor::default);
+        let k25_cfg = check_ctor("k25_cfg", 1, || {
+            KimiK25Processor::from_preprocessor_config(&min_cfg)
+        });
+        let k3_new = check_ctor("k3_new", 1, KimiK3Processor::new);
+        let k3_def = check_ctor("k3_def", 1, KimiK3Processor::default);
+        let k3_cfg = check_ctor("k3_cfg", 1, || {
+            KimiK3Processor::from_preprocessor_config(&min_cfg)
+        });
         let q3_clone = check_ctor("q3_clone", 0, || q3_cfg.clone());
         let g4_clone = check_ctor("g4_clone", 0, || g4_new.clone());
         let glm_clone = check_ctor("glm_clone", 0, || glm_cfg.clone());
+        let k25_clone = check_ctor("k25_clone", 0, || k25_cfg.clone());
+        let k3_clone = check_ctor("k3_clone", 0, || k3_cfg.clone());
         let _ = (
             &q2_fb,
             &q3_for,
@@ -5063,6 +5076,8 @@ mod tests {
             &m3_new,
             &m3_cfg,
             &m3_fb,
+            &k25_def,
+            &k3_def,
         );
 
         #[cfg(all(
@@ -5100,7 +5115,7 @@ mod tests {
                 .write_as(EncoderDtype::Float16);
             assert_eq!(got, want, "{name} f16 bytes");
         }
-        let procs: [(&str, &dyn VisionPreProcessor, bool); 16] = [
+        let procs: [(&str, &dyn VisionPreProcessor, bool); 22] = [
             ("q2_new", &q2_new, expect_f16),
             ("q2_def", &q2_def, expect_f16),
             ("q2_cfg", &q2_cfg, expect_f16),
@@ -5117,6 +5132,12 @@ mod tests {
             ("glm_cfg", &glm_cfg, expect_f16),
             ("glm_clone", &glm_clone, expect_f16),
             ("glm_fb", &glm_fb, false),
+            ("k25_new", &k25_new, expect_f16),
+            ("k25_cfg", &k25_cfg, expect_f16),
+            ("k25_clone", &k25_clone, expect_f16),
+            ("k3_new", &k3_new, expect_f16),
+            ("k3_cfg", &k3_cfg, expect_f16),
+            ("k3_clone", &k3_clone, expect_f16),
         ];
 
         for (name, proc, expect_formula) in procs {
