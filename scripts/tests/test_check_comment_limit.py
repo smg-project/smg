@@ -270,6 +270,7 @@ THIRTEEN = block("///", 13).splitlines(keepends=True)
 OTHER_THIRTEEN = [f"/// Other {i}.\n" for i in range(13)]
 ERRORS = "/// # Errors\n"
 FENCED = "/// ```\n/// let x = 1;\n/// ```\n"
+TAGGED = FENCED.replace("```", "```rust", 1)
 
 
 def joined(*parts: list[str] | str) -> str:
@@ -327,6 +328,16 @@ BLOCK_RULE = {
         {"src/a.rs": joined(DOC, FN)},
         {"src/a.rs": joined(REWORDED[:13], "fn m() {}\n", REWORDED[:13], FN)},
         [],
+    ),
+    "new, its hunk removing only the fence of a block whose prose another hunk removed": (
+        {"src/a.rs": joined(FENCED, DOC, FN)},
+        {"src/a.rs": joined(OTHER_THIRTEEN, "fn b() {}\n", TAGGED, FN)},
+        [("src/a.rs", 1, 13, 0)],
+    ),
+    "new, a hunk that removed a block adding only its Errors heading": (
+        {"src/a.rs": joined("\n", DOC, FN)},
+        {"src/a.rs": joined(OTHER_THIRTEEN, "\n", ERRORS, FN)},
+        [("src/a.rs", 1, 13, 0)],
     ),
     "moved unchanged to a new file": (
         {"src/a.rs": joined("fn keep() {}\n", DOC, FN)},

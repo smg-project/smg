@@ -97,11 +97,11 @@ class FileDiff:
 
 @dataclass(frozen=True)
 class Span:
-    """One comment block of a text."""
+    """One comment block of a text; only its counted lines link it to a block of the other text."""
 
     style: str
-    lines: tuple[int, ...]  # by index from 0, without the blank lines inside it
-    counted: int
+    first: int  # its first line, by index from 0
+    counted: tuple[int, ...]  # by index from 0, the lines that count towards its length
 
 
 @dataclass(frozen=True)
@@ -367,10 +367,10 @@ def blocks(lines: Lines) -> list[Span]:
         elif kind != "blank":
             if lines.style[at] != style:
                 style = lines.style[at]
-                found.append([style, [], 0])
-            found[-1][1].append(at)
-            found[-1][2] += lines.counted[at]
-    return [Span(style, tuple(at), counted) for style, at, counted in found]
+                found.append([style, at, []])
+            if lines.counted[at]:
+                found[-1][2].append(at)
+    return [Span(style, first, tuple(counted)) for style, first, counted in found]
 
 
 @dataclass
@@ -408,35 +408,38 @@ class Side:
     def grown_blocks(self) -> list[Block]:
         """The new blocks over their cap that are longer than the longest old block of their kind
         they keep a line of or, keeping none, than the longest one of their kind that a hunk
-        adding them removed whole; 0 when there is none. Only a line counted on both sides links
-        two blocks, so a moved fenced example carries no length."""
-        olds = blocks(self.old)
-        owner = {at: b for b in olds for at in b.lines if self.old.counted[at]}
-        kept = {owner[o] for o in self.kept if o in owner}
+        adding them removed whole; 0 when there is none. Only counted lines link two blocks, kept
+        or removed and added by one hunk, so a moved fenced example carries no length."""
+        olds, news = blocks(self.old), blocks(self.new)
+        owner = {at: index for index, b in enumerate(olds) for at in b.counted}
+        kept_from = [
+            {owner[self.kept[n]] for n in b.counted if self.kept[n] in owner} for b in news
+        ]
+        kept = set().union(*kept_from)
         hunk_of_old = {o: i for i, h in enumerate(self.hunks) for o in h.removed}
         removed_whole: dict[tuple[str, int], int] = {}
-        for o in olds:
-            if o not in kept:
-                for i in {hunk_of_old[at] for at in o.lines if at in hunk_of_old}:
+        for index, o in enumerate(olds):
+            if index not in kept:
+                for i in {hunk_of_old[at] for at in o.counted if at in hunk_of_old}:
                     key = o.style, i
-                    removed_whole[key] = max(removed_whole.get(key, 0), o.counted)
+                    removed_whole[key] = max(removed_whole.get(key, 0), len(o.counted))
         hunk_of_new = {
             n: i
             for i, h in enumerate(self.hunks)
             for n in range(h.new_start, h.new_start + h.new_count)
         }
         found = []
-        for b in blocks(self.new):
-            if b.counted <= BLOCK_CAPS[b.style]:
+        for b, sources in zip(news, kept_from):
+            length = len(b.counted)
+            if length <= BLOCK_CAPS[b.style]:
                 continue
-            linked = (owner.get(self.kept[n]) for n in b.lines if self.new.counted[n])
-            ours = [o.counted for o in linked if o is not None and o.style == b.style]
+            ours = [len(olds[i].counted) for i in sources if olds[i].style == b.style]
             if not ours:
-                added = {hunk_of_new[n] for n in b.lines if self.kept[n] is None}
+                added = {hunk_of_new[n] for n in b.counted if n in hunk_of_new}
                 ours = [removed_whole.get((b.style, i), 0) for i in added]
             was = max(ours, default=0)
-            if b.counted > was:
-                found.append(Block(self.path, b.lines[0] + 1, b.style, b.counted, was))
+            if length > was:
+                found.append(Block(self.path, b.first + 1, b.style, length, was))
         return found
 
 
