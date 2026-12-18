@@ -975,21 +975,27 @@ enum NormalizedArgs<'a> {
     JsonBlock(&'a str),
 }
 
-/// Coerce a tool call's `arguments` into a borrowed/parsed object or raw JSON
-/// block without mutating or cloning the enclosing message.
+/// Coerce a tool call's `arguments` without mutating or cloning the message.
+///
+/// Infallible vs Python's `normalize_tool_arguments`: malformed types degrade
+/// to empty args or a raw JSON block so one bad call cannot abort rendering.
+/// A caller-supplied `_xtml_json_block` is never read.
 fn resolve_tool_arguments(arguments: Option<&Value>) -> NormalizedArgs<'_> {
     match arguments {
         None | Some(Value::Null) => NormalizedArgs::Empty,
         Some(Value::Object(map)) => NormalizedArgs::Args(Cow::Borrowed(map)),
         Some(Value::String(s)) => {
+            // Empty string is no args; blank string is non-JSON and stays a block.
             if s.is_empty() {
                 return NormalizedArgs::Empty;
             }
             match serde_json::from_str::<Value>(s) {
                 Ok(Value::Object(map)) => NormalizedArgs::Args(Cow::Owned(map)),
+                // Non-object JSON (Python raises) or unparsable: keep raw text as block.
                 Ok(_) | Err(_) => NormalizedArgs::JsonBlock(s.as_str()),
             }
         }
+        // Non-str/non-dict (Python raises TypeError): degrade to empty args.
         Some(_) => NormalizedArgs::Empty,
     }
 }
