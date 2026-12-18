@@ -755,8 +755,8 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // its `[MODEL_SETTINGS]` block); the model writes `[THINK]` itself or not.
     ("mistral-large-4-1t-a52b", GenerationPrompt::ModelDecides),
     // NemoChonk renders natively through mistral_common's v15 instruct tokenizer: the prompt ends
-    // at `[/INST]` (reasoning_effort rides in `[MODEL_SETTINGS]`), and the model writes `[THINK]`
-    // itself or not.
+    // at `[/INST]`, or at `[/TOOL_RESULTS]` behind a tool result (reasoning_effort rides in
+    // `[MODEL_SETTINGS]`), and the model writes `[THINK]` itself or not.
     (
         "nemochonk-flash-422b-a24b-preview",
         GenerationPrompt::ModelDecides,
