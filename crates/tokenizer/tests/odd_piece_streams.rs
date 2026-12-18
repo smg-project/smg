@@ -176,6 +176,9 @@ struct VocabFixture {
     name: &'static str,
     kind: Kind,
     tok: Arc<dyn TokenizerTrait>,
+    /// Optional twin with an unused `""` piece forcing `Sequence`'s generic
+    /// window road on identical tested ids `0..max_id`.
+    window_twin: Option<Arc<dyn TokenizerTrait>>,
     _dir: Option<TempDir>,
     ordinary: u32,
     /// Representative odd pieces for exhaustive pairs (`|pair_odd|^2`).
@@ -309,10 +312,205 @@ impl VocabFixture {
         false
     }
 
+    /// Maximum contiguous `<0xHH>` byte-token run length in `ids` (ignoring
+    /// skipped specials).
+    fn bf_max_byte_run_len(&self, ids: &[u32], skip: bool) -> usize {
+        let mut best = 0usize;
+        let mut cur = 0usize;
+        for &id in ids {
+            match self.bf_bytes.get(id as usize).copied().flatten() {
+                Some((_, true)) if skip => {}
+                Some(_) => {
+                    cur += 1;
+                    best = best.max(cur);
+                }
+                None => {
+                    if skip
+                        && self.tok.decode(&[id], true).is_ok_and(|s| s.is_empty())
+                        && self.tok.decode(&[id], false).is_ok_and(|s| !s.is_empty())
+                    {
+                        continue;
+                    }
+                    cur = 0;
+                }
+            }
+        }
+        best
+    }
+
+    /// Computes the exact expected streamed output and `prefix_mismatches()`
+    /// for a `ByteFallback` sequence whose contiguous byte run collapses after
+    /// emitting a valid UTF-8 prefix (Class 2).
+    fn expected_bf_collapsed_stream(&self, ids: &[u32], skip: bool) -> (String, u32) {
+        let strip = self.kind == Kind::ByteFallbackStrip;
+        let is_skipped = |id: u32| -> bool {
+            skip && self.tok.decode(&[id], true).is_ok_and(|s| s.is_empty())
+                && self.tok.decode(&[id], false).is_ok_and(|s| !s.is_empty())
+        };
+        let active: Vec<u32> = ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                if let Some((_, true)) = self.bf_bytes.get(id as usize).copied().flatten() {
+                    !skip
+                } else {
+                    !is_skipped(id) && self.tok.id_to_token(id).is_some()
+                }
+            })
+            .collect();
+
+        let mut out = String::new();
+        let mut expected_mm = 0u32;
+        let mut at_start = true;
+        let mut strip_next_space = false;
+        let mut prev_held_fffd = false;
+        let mut i = 0;
+        while i < active.len() {
+            if self
+                .bf_bytes
+                .get(active[i] as usize)
+                .copied()
+                .flatten()
+                .is_some()
+            {
+                let mut run = Vec::new();
+                let mut run_ids = Vec::new();
+                while i < active.len() {
+                    if let Some((b, _)) = self.bf_bytes.get(active[i] as usize).copied().flatten() {
+                        run.push(b);
+                        run_ids.push(active[i]);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let at_end = i == active.len();
+                let mut pos = 0;
+                let mut emitted_in_run = false;
+                let mut held_stripped_space = false;
+                let mut last_emitted_strip_space = false;
+                while pos < run.len() {
+                    let b0 = run[pos];
+                    let need = if b0 < 0x80 {
+                        1
+                    } else if (0xC2..=0xDF).contains(&b0) {
+                        2
+                    } else if (0xE0..=0xEF).contains(&b0) {
+                        3
+                    } else if (0xF0..=0xF4).contains(&b0) {
+                        4
+                    } else {
+                        0
+                    };
+                    if need > 0 && pos + need <= run.len() {
+                        if let Ok(s) = std::str::from_utf8(&run[pos..pos + need]) {
+                            let ch = s.chars().next().expect("valid scalar");
+                            if ch != '\u{FFFD}' {
+                                if strip && (at_start || strip_next_space) && ch == ' ' {
+                                    held_stripped_space = true;
+                                    strip_next_space = false;
+                                    at_start = false;
+                                    last_emitted_strip_space = true;
+                                } else {
+                                    out.push(ch);
+                                    at_start = false;
+                                    emitted_in_run = true;
+                                    held_stripped_space = false;
+                                    last_emitted_strip_space =
+                                        strip && ch == ' ' && !prev_held_fffd;
+                                    strip_next_space = strip && ch == ' ' && !prev_held_fffd;
+                                }
+                                prev_held_fffd = false;
+                                pos += need;
+                                continue;
+                            }
+                        }
+                    }
+                    // Remaining tail of this byte run fails UTF-8 or is incomplete.
+                    let mut tail = &run[pos..];
+                    if at_end {
+                        let tail_ids = &run_ids[pos..];
+                        let cut = trailing_incomplete_utf8_start(tail);
+                        let cut_all_in_table = tail_ids[cut..].iter().all(|&id| {
+                            self.tok
+                                .id_to_token(id)
+                                .is_some_and(|p| self.tok.token_to_id(&p) == Some(id))
+                        });
+                        if cut_all_in_table {
+                            tail = &tail[..cut];
+                        }
+                    }
+                    if !tail.is_empty() {
+                        if emitted_in_run && !last_emitted_strip_space {
+                            expected_mm += 1;
+                        }
+                        if held_stripped_space {
+                            out.push('\u{FFFD}');
+                        }
+                        for _ in tail {
+                            out.push('\u{FFFD}');
+                        }
+                        at_start = false;
+                        strip_next_space = false;
+                        prev_held_fffd = true;
+                    }
+                    break;
+                }
+            } else {
+                let piece = self.tok.id_to_token(active[i]).unwrap_or_default();
+                let replaced = piece.replace('\u{2581}', " ");
+                let slice = if strip && (at_start || strip_next_space) {
+                    replaced.strip_prefix(' ').unwrap_or(replaced.as_str())
+                } else {
+                    replaced.as_str()
+                };
+                if !replaced.is_empty() {
+                    at_start = false;
+                    strip_next_space = false;
+                    prev_held_fffd = replaced.ends_with('\u{FFFD}');
+                }
+                out.push_str(slice);
+                i += 1;
+            }
+        }
+        (out, expected_mm)
+    }
+
     /// Asserts unseeded stream parity against whole `decode` for `ids`,
-    /// accounting strictly for the three documented baseline
-    /// unseeded classes and failing on any unexpected divergence.
+    /// accounting strictly for the documented baseline unseeded classes and
+    /// comparing step by step against `window_twin` whenever present.
     fn assert_unseeded(&self, ids: &[u32], skip: bool) {
+        if let Some(ref twin) = self.window_twin {
+            let mut s_main = Sequence::new_with_options(Arc::clone(&self.tok), skip);
+            let mut s_twin = Sequence::new_with_options(Arc::clone(twin), skip);
+            for &id in ids {
+                assert_eq!(
+                    s_main.append_token(id).expect("step"),
+                    s_twin.append_token(id).expect("twin step"),
+                    "[{} skip={skip}] step drift vs window twin: ids={ids:?} id={id}",
+                    self.name
+                );
+                assert_eq!(
+                    s_main.prefix_mismatches(),
+                    s_twin.prefix_mismatches(),
+                    "[{} skip={skip}] mismatch count drift vs window twin: ids={ids:?} id={id}",
+                    self.name
+                );
+            }
+            assert_eq!(
+                s_main.finish().expect("finish"),
+                s_twin.finish().expect("twin finish"),
+                "[{} skip={skip}] finish drift vs window twin: ids={ids:?}",
+                self.name
+            );
+            assert_eq!(
+                s_main.prefix_mismatches(),
+                s_twin.prefix_mismatches(),
+                "[{} skip={skip}] final mismatch count drift vs window twin: ids={ids:?}",
+                self.name
+            );
+        }
+
         let whole = self.tok.decode(ids, skip).expect("whole decode");
         let (stream, mm) = run_unseeded(&self.tok, ids, skip, self.rejects_unknown);
         if stream == whole {
@@ -327,7 +525,7 @@ impl VocabFixture {
                 );
             }
             Kind::ByteLevel | Kind::Tiktoken => {
-                // main (baseline) Class 1: `Sequence::finish` drops a trailing
+                // Baseline Class 1: `Sequence::finish` drops a trailing
                 // incomplete UTF-8 character while whole `decode` renders U+FFFD.
                 let expected = self.expected_byte_stream_whole(ids, skip);
                 assert_eq!(
@@ -360,10 +558,36 @@ impl VocabFixture {
                 // Class 2: valid byte-token prefix already emitted before an
                 // invalid/incomplete byte collapses the contiguous run in whole decode.
                 if self.bf_has_collapsed_byte_run(ids, skip) {
+                    let (expected, expected_mm) = self.expected_bf_collapsed_stream(ids, skip);
+                    if self.bf_max_byte_run_len(ids, skip) < 4 {
+                        assert_eq!(
+                            stream, expected,
+                            "[{} skip={skip}] collapsed byte-run output mismatch: ids={ids:?} whole={whole:?} mm={mm}",
+                            self.name
+                        );
+                        assert_eq!(
+                            mm, expected_mm,
+                            "[{} skip={skip}] collapsed byte-run mismatch count drift: ids={ids:?} stream={stream:?}",
+                            self.name
+                        );
+                    } else {
+                        // Long (>= 4-byte) runs trigger `lost_pending_run`; direct
+                        // fixtures already matched `window_twin` step-by-step above,
+                        // and all non-replacement text must still match verbatim.
+                        let stream_non_fffd: String =
+                            stream.chars().filter(|&c| c != '\u{FFFD}').collect();
+                        let expect_non_fffd: String =
+                            expected.chars().filter(|&c| c != '\u{FFFD}').collect();
+                        assert_eq!(
+                            stream_non_fffd, expect_non_fffd,
+                            "[{} skip={skip}] long collapsed run lost non-replacement text: ids={ids:?} stream={stream:?} expected={expected:?}",
+                            self.name
+                        );
+                    }
                     return;
                 }
-                // Class 3 (main baseline quirk): ByteFallback+Strip drops one
-                // space after `<0x20>` followed by a space-starting piece.
+                // Class 3 (pre-existing window-road bug): ByteFallback+Strip
+                // drops one space after `<0x20>` followed by a space-starting piece.
                 if self.bf_strip_has_0x20_before_space(ids, skip)
                     && stream.len() < whole_for_strip.len()
                     && stream
@@ -503,6 +727,7 @@ fn build_byte_level() -> VocabFixture {
         name: "byte_level",
         kind: Kind::ByteLevel,
         tok,
+        window_twin: None,
         _dir: None,
         ordinary: 1,
         pair_odd,
@@ -523,6 +748,16 @@ fn build_byte_fallback(
     strip: bool,
     include_empty: bool,
     include_special_byte: bool,
+) -> VocabFixture {
+    build_byte_fallback_with_options(name, strip, include_empty, include_special_byte, false)
+}
+
+fn build_byte_fallback_with_options(
+    name: &'static str,
+    strip: bool,
+    include_empty: bool,
+    include_special_byte: bool,
+    include_dup_byte: bool,
 ) -> VocabFixture {
     let over_window = format!("\u{2581}{}", "b".repeat(1100));
     let mut base_pieces: Vec<String> = vec![
@@ -575,46 +810,107 @@ fn build_byte_fallback(
     } else {
         None
     };
+    let dup_byte_ids = if include_dup_byte {
+        let dup_c2 = base_pieces.len() as u32;
+        base_pieces.push("<0xC2>".into());
+        let dup_e6 = base_pieces.len() as u32;
+        base_pieces.push("<0xE6>".into());
+        Some((dup_c2, dup_e6))
+    } else {
+        None
+    };
 
-    let model = Unigram::from(
-        base_pieces
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| (p, -(i as f64) - 1.0))
-            .collect(),
-        Some(0),
-        false,
-    )
-    .expect("unigram model");
-    let mut hf = HfTokenizer::new(model);
-    let mut chain: Vec<DecoderWrapper> = vec![
-        Replace::new("\u{2581}", " ").expect("replace").into(),
-        ByteFallback::new().into(),
-        Fuse::new().into(),
-    ];
-    if strip {
-        chain.push(Strip::new(' ', 1, 0).into());
-    }
-    hf.with_decoder(Some(DecoderSequence::new(chain)));
-    let mut specials = vec![
-        AddedToken::from("<s>", true),
-        AddedToken::from("</s>", true),
-        AddedToken::from("<bad\u{FFFD}>", true),
-    ];
-    if include_special_byte {
-        specials.push(AddedToken::from("<0x42>", true));
-    }
-    hf.add_special_tokens(specials).expect("specials");
-    let _ = hf.add_tokens([
-        AddedToken::from("added_ns", false),
-        AddedToken::from("\u{2581}added", false),
-    ]);
+    let twin_slot_id = if include_empty {
+        None
+    } else {
+        let id = base_pieces.len() as u32;
+        base_pieces.push("<twin_slot>".into());
+        Some(id)
+    };
 
-    let hf_tok = HuggingFaceTokenizer::from_tokenizer(hf);
+    let build_hf = |append_twin_empty: bool| -> HuggingFaceTokenizer {
+        let mut pieces = base_pieces.clone();
+        if append_twin_empty {
+            if let Some(slot) = twin_slot_id {
+                pieces[slot as usize] = String::new();
+            }
+        }
+        let model = Unigram::from(
+            pieces
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| (p, -(i as f64) - 1.0))
+                .collect(),
+            Some(0),
+            false,
+        )
+        .expect("unigram model");
+        let mut hf = HfTokenizer::new(model);
+        let mut chain: Vec<DecoderWrapper> = vec![
+            Replace::new("\u{2581}", " ").expect("replace").into(),
+            ByteFallback::new().into(),
+            Fuse::new().into(),
+        ];
+        if strip {
+            chain.push(Strip::new(' ', 1, 0).into());
+        }
+        hf.with_decoder(Some(DecoderSequence::new(chain)));
+        let mut specials = vec![
+            AddedToken::from("<s>", true),
+            AddedToken::from("</s>", true),
+            AddedToken::from("<bad\u{FFFD}>", true),
+        ];
+        if include_special_byte {
+            specials.push(AddedToken::from("<0x42>", true));
+        }
+        hf.add_special_tokens(specials).expect("specials");
+        let _ = hf.add_tokens([
+            AddedToken::from("added_ns", false),
+            AddedToken::from("\u{2581}added", false),
+        ]);
+        HuggingFaceTokenizer::from_tokenizer(hf)
+    };
+
+    let hf_tok = build_hf(false);
     let max_id = hf_tok.vocab_size_with_added_tokens() as u32;
     let tok: Arc<dyn TokenizerTrait> = Arc::new(hf_tok);
+    let expect_direct = !include_empty && !include_special_byte && !include_dup_byte;
+    let window_twin: Option<Arc<dyn TokenizerTrait>> = if include_empty {
+        None
+    } else {
+        Some(Arc::new(build_hf(true)))
+    };
+
+    // Pin whether the direct `ByteFallbackStream` or generic window road is
+    // taken on an unseeded byte step (ids remain unchanged on the twin).
+    let mut probe = Sequence::new_with_options(Arc::clone(&tok), false);
+    assert_eq!(probe.append_token(12).expect("byte probe"), "A");
+    if expect_direct {
+        assert!(
+            probe.token_ids().is_empty(),
+            "[{name}] expected direct ByteFallbackStream on byte step"
+        );
+    } else {
+        assert!(
+            !probe.token_ids().is_empty(),
+            "[{name}] expected generic window road on byte step"
+        );
+    }
+    if let Some(ref twin) = window_twin {
+        let mut twin_probe = Sequence::new_with_options(Arc::clone(twin), false);
+        assert_eq!(twin_probe.append_token(12).expect("twin byte probe"), "A");
+        assert!(
+            !twin_probe.token_ids().is_empty(),
+            "[{name}] window twin must take generic window road"
+        );
+    }
+
     assert_eq!(tok.id_to_token(1), tok.id_to_token(9), "dup piece x");
     assert_eq!(tok.id_to_token(6), tok.id_to_token(10), "dup piece marker");
+    if let Some((dup_c2, dup_e6)) = dup_byte_ids {
+        assert_eq!(tok.token_to_id("<0xC2>"), Some(dup_c2));
+        assert_eq!(tok.token_to_id("<0xE6>"), Some(dup_e6));
+    }
     let sp_bos = tok.token_to_id("<s>").expect("bos");
     let sp_fffd = tok.token_to_id("<bad\u{FFFD}>").expect("sp fffd");
     let sp_byte = tok.token_to_id("<0x42>");
@@ -652,6 +948,12 @@ fn build_byte_fallback(
     ] {
         bf_bytes[id] = Some((byte, false));
     }
+    if let Some((dup_c2, dup_e6)) = dup_byte_ids {
+        // Unigram `token_to_id` returns the duplicate ids (`dup_c2`, `dup_e6`);
+        // the earlier ids (`14`, `15`) are omitted from `byte_fallback_values`.
+        bf_bytes[dup_c2 as usize] = Some((0xC2, false));
+        bf_bytes[dup_e6 as usize] = Some((0xE6, false));
+    }
     if let Some(sbid) = sp_byte {
         bf_bytes[sbid as usize] = Some((0x42, true));
     }
@@ -665,19 +967,37 @@ fn build_byte_fallback(
     if let Some(sbid) = sp_byte {
         pair_odd.push(sbid);
     }
+    if let Some((dup_c2, dup_e6)) = dup_byte_ids {
+        pair_odd.push(14);
+        pair_odd.push(dup_c2);
+        pair_odd.push(dup_e6);
+    }
     let mut triple_odd = vec![4, 6, 7, 11, 15, 36];
     if let Some(eid) = empty_id {
         triple_odd.push(eid);
+    } else if let Some((dup_c2, _)) = dup_byte_ids {
+        triple_odd.push(dup_c2);
     } else {
         triple_odd.push(17);
     }
     if let Some(sbid) = sp_byte {
         triple_odd.push(sbid);
+    } else if let Some((_, dup_e6)) = dup_byte_ids {
+        triple_odd.push(dup_e6);
     } else {
         triple_odd.push(sp_bos);
     }
 
-    let all_ids: Vec<u32> = (1..max_id).collect();
+    let all_ids: Vec<u32> = (1..max_id).filter(|&id| Some(id) != twin_slot_id).collect();
+    if let Some(ref twin) = window_twin {
+        for &id in &all_ids {
+            assert_eq!(
+                tok.id_to_token(id),
+                twin.id_to_token(id),
+                "[{name}] twin id {id} drifted"
+            );
+        }
+    }
     let mut seeds_1 = vec![
         vec![15],      // <0xE6> lead
         vec![4],       // lone space
@@ -690,6 +1010,10 @@ fn build_byte_fallback(
     ];
     if let Some(eid) = empty_id {
         seeds_1.push(vec![eid]);
+    }
+    if let Some((dup_c2, dup_e6)) = dup_byte_ids {
+        seeds_1.push(vec![dup_c2]);
+        seeds_1.push(vec![dup_e6]);
     }
     let seeds_8 = vec![
         vec![1, 6, 2, 11, 9, 3, 15, 16],  // ends mid-char (<0xE6><0x97>)
@@ -705,6 +1029,7 @@ fn build_byte_fallback(
             Kind::ByteFallbackReplace
         },
         tok,
+        window_twin,
         _dir: None,
         ordinary: 1,
         pair_odd,
@@ -798,6 +1123,7 @@ fn build_metaspace(name: &'static str, scheme: PrependScheme) -> VocabFixture {
         name,
         kind: Kind::Metaspace,
         tok,
+        window_twin: None,
         _dir: None,
         ordinary: 1,
         pair_odd,
@@ -899,6 +1225,7 @@ fn build_wordpiece(name: &'static str, cleanup: bool) -> VocabFixture {
         name,
         kind: Kind::WordPiece,
         tok,
+        window_twin: None,
         _dir: None,
         ordinary: 1,
         pair_odd,
@@ -1007,6 +1334,7 @@ fn build_tiktoken() -> VocabFixture {
         name: "tiktoken",
         kind: Kind::Tiktoken,
         tok,
+        window_twin: None,
         _dir: Some(dir),
         ordinary: 0,
         pair_odd,
@@ -1025,6 +1353,16 @@ fn build_tiktoken() -> VocabFixture {
 fn all_fixtures() -> Vec<VocabFixture> {
     vec![
         build_byte_level(),
+        build_byte_fallback("byte_fallback_replace_direct", false, false, false),
+        build_byte_fallback("byte_fallback_strip_direct", true, false, false),
+        build_byte_fallback_with_options(
+            "byte_fallback_replace_dup_byte",
+            false,
+            false,
+            false,
+            true,
+        ),
+        build_byte_fallback_with_options("byte_fallback_strip_dup_byte", true, false, false, true),
         build_byte_fallback("byte_fallback_replace", false, true, true),
         build_byte_fallback("byte_fallback_strip", true, true, true),
         build_byte_fallback("byte_fallback_strip_empty_only", true, true, false),
@@ -1134,11 +1472,38 @@ fn exercise_call_sequences(f: &VocabFixture) -> usize {
                 } else {
                     Sequence::with_tokens_and_options(Arc::clone(&f.tok), seed.clone(), skip)
                 };
+                let mut twin_seq = f.window_twin.as_ref().map(|twin| {
+                    if seed.is_empty() {
+                        Sequence::new_with_options(Arc::clone(twin), skip)
+                    } else {
+                        Sequence::with_tokens_and_options(Arc::clone(twin), seed.clone(), skip)
+                    }
+                });
                 let mut out = String::new();
                 for &id in &tail {
-                    out.push_str(&seq.append_token(id).expect("seeded step"));
+                    let s = seq.append_token(id).expect("seeded step");
+                    if let Some(ref mut ts) = twin_seq {
+                        assert_eq!(
+                            s,
+                            ts.append_token(id).expect("twin seeded step"),
+                            "[{} skip={skip}] seeded step drift vs window twin: seed={seed:?} tail={tail:?} id={id}",
+                            f.name
+                        );
+                        assert_eq!(seq.prefix_mismatches(), ts.prefix_mismatches());
+                    }
+                    out.push_str(&s);
                 }
-                out.push_str(&seq.finish().expect("seeded finish"));
+                let fin = seq.finish().expect("seeded finish");
+                if let Some(ref mut ts) = twin_seq {
+                    assert_eq!(
+                        fin,
+                        ts.finish().expect("twin seeded finish"),
+                        "[{} skip={skip}] seeded finish drift vs window twin: seed={seed:?} tail={tail:?}",
+                        f.name
+                    );
+                    assert_eq!(seq.prefix_mismatches(), ts.prefix_mismatches());
+                }
+                out.push_str(&fin);
                 seq_checks += 1;
 
                 if let Some(expected_suffix) = comb_whole.strip_prefix(seed_whole.as_str()) {
@@ -1407,6 +1772,142 @@ fn byte_fallback_odd_piece_adversarial_cases() {
             }
         }
     }
+
+    // 3. Direct ByteFallbackStream fixtures (Replace and Strip, no empty piece
+    //    or special byte token): verify direct path via empty `token_ids()`,
+    //    step-by-step parity with the appended-empty window twin, and exact
+    //    collapsed-run output on `[1, 11, 36, 1]` (`"x \u{FFFD}x"`, `mm = 1`).
+    for (name, strip) in [
+        ("byte_fallback_replace_direct", false),
+        ("byte_fallback_strip_direct", true),
+    ] {
+        let f = build_byte_fallback(name, strip, false, false);
+        let twin = f.window_twin.as_ref().expect("window twin");
+        for skip in [false, true] {
+            let mut s_dir = Sequence::new_with_options(Arc::clone(&f.tok), skip);
+            let mut s_win = Sequence::new_with_options(Arc::clone(twin), skip);
+            assert_eq!(s_dir.append_token(15).unwrap(), "");
+            assert!(
+                s_dir.token_ids().is_empty(),
+                "[{name}] must take direct stream"
+            );
+            assert_eq!(s_win.append_token(15).unwrap(), "");
+            assert!(
+                !s_win.token_ids().is_empty(),
+                "[{name}] twin must take window road"
+            );
+            for &id in &[16u32, 17, 11, 36, 1] {
+                assert_eq!(
+                    s_dir.append_token(id).unwrap(),
+                    s_win.append_token(id).unwrap()
+                );
+                assert_eq!(s_dir.prefix_mismatches(), s_win.prefix_mismatches());
+            }
+            assert_eq!(s_dir.finish().unwrap(), s_win.finish().unwrap());
+            assert_eq!(s_dir.prefix_mismatches(), s_win.prefix_mismatches());
+
+            // Exact collapsed-run check: `[1, 11, 36, 1]` keeps trailing `"x"`.
+            let (out, mm) = run_unseeded(&f.tok, &[1, 11, 36, 1], skip, false);
+            assert_eq!(out, "x \u{FFFD}x", "[{name} skip={skip}]");
+            assert_eq!(mm, u32::from(!strip), "[{name} skip={skip}]");
+            f.assert_unseeded(&[1, 11, 36, 1], skip);
+        }
+    }
+
+    // 4. Duplicate `<0xHH>` spellings in Unigram vocabularies must fail closed
+    //    to the window road and match both the empty-piece twin and whole decode.
+    let build_dup =
+        |pieces: &[&str], strip: bool, with_twin_empty: bool| -> Arc<dyn TokenizerTrait> {
+            let mut list: Vec<(String, f64)> = pieces
+                .iter()
+                .enumerate()
+                .map(|(i, p)| ((*p).to_string(), -(i as f64) - 1.0))
+                .collect();
+            let slot_piece = if with_twin_empty { "" } else { "<twin_slot>" };
+            list.push((slot_piece.to_string(), -(list.len() as f64) - 1.0));
+            let model = Unigram::from(list, Some(0), false).expect("unigram");
+            let mut hf = HfTokenizer::new(model);
+            let mut chain: Vec<DecoderWrapper> = vec![
+                Replace::new("\u{2581}", " ").expect("replace").into(),
+                ByteFallback::new().into(),
+                Fuse::new().into(),
+            ];
+            if strip {
+                chain.push(Strip::new(' ', 1, 0).into());
+            }
+            hf.with_decoder(Some(DecoderSequence::new(chain)));
+            hf.add_special_tokens([AddedToken::from("<s>", true)])
+                .expect("special");
+            Arc::new(HuggingFaceTokenizer::from_tokenizer(hf))
+        };
+
+    let dup_c2_pieces = ["<unk>", "<0xC2>", "<0xC2>", "<0xFF>", "x"];
+    let dup_c2 = build_dup(&dup_c2_pieces, false, false);
+    let dup_c2_twin = build_dup(&dup_c2_pieces, false, true);
+    assert_eq!(dup_c2.token_to_id("<0xC2>"), Some(2));
+    {
+        let mut probe = Sequence::new_with_options(Arc::clone(&dup_c2), false);
+        let _ = probe.append_token(2).unwrap();
+        assert!(
+            !probe.token_ids().is_empty(),
+            "duplicate spelling must take window road"
+        );
+    }
+    let mut long_inv = vec![2u32];
+    long_inv.extend(std::iter::repeat_n(3u32, 64));
+    for (ids, expect) in [
+        (&[2u32, 3, 3, 3, 2][..], "\u{FFFD}".repeat(5)),
+        (&long_inv[..], "\u{FFFD}".repeat(65)),
+    ] {
+        let mut sa = Sequence::new_with_options(Arc::clone(&dup_c2), false);
+        let mut sb = Sequence::new_with_options(Arc::clone(&dup_c2_twin), false);
+        let mut stepped = String::new();
+        for &id in ids {
+            let a = sa.append_token(id).unwrap();
+            let b = sb.append_token(id).unwrap();
+            assert_eq!(a, b);
+            assert_eq!(sa.prefix_mismatches(), sb.prefix_mismatches());
+            stepped.push_str(&a);
+        }
+        assert!(!stepped.is_empty(), "invalid run must trim during steps");
+        let fa = sa.finish().unwrap();
+        let fb = sb.finish().unwrap();
+        assert_eq!(fa, fb);
+        assert_eq!(format!("{stepped}{fa}"), expect);
+    }
+
+    let mut dup_e4_buf: Vec<String> = (0..52).map(|i| format!("p{i}")).collect();
+    dup_e4_buf[0] = "<unk>".into();
+    dup_e4_buf[1] = "\u{2581}hello".into();
+    dup_e4_buf[2] = "x".into();
+    dup_e4_buf[20] = "<0xE4>".into();
+    dup_e4_buf[50] = "<0xE4>".into();
+    let dup_e4_refs: Vec<&str> = dup_e4_buf.iter().map(String::as_str).collect();
+    let dup_e4 = build_dup(&dup_e4_refs, true, false);
+    let dup_e4_twin = build_dup(&dup_e4_refs, true, true);
+    let bos = dup_e4.token_to_id("<s>").expect("bos");
+    assert_eq!(dup_e4.token_to_id("<0xE4>"), Some(50));
+    for (ids, skip, expect_fin, expect_total) in [
+        (&[1u32, 50, bos][..], true, "", "hello"),
+        (&[2u32, 20][..], false, "\u{FFFD}", "x\u{FFFD}"),
+        (&[20u32][..], false, "\u{FFFD}", "\u{FFFD}"),
+    ] {
+        let mut sa = Sequence::new_with_options(Arc::clone(&dup_e4), skip);
+        let mut sb = Sequence::new_with_options(Arc::clone(&dup_e4_twin), skip);
+        let mut total = String::new();
+        for &id in ids {
+            let a = sa.append_token(id).unwrap();
+            let b = sb.append_token(id).unwrap();
+            assert_eq!(a, b);
+            total.push_str(&a);
+        }
+        let fa = sa.finish().unwrap();
+        let fb = sb.finish().unwrap();
+        assert_eq!(fa, fb);
+        assert_eq!(fa, expect_fin);
+        total.push_str(&fa);
+        assert_eq!(total, expect_total);
+    }
 }
 
 /// Pins the exact classes where baseline stream output and whole
@@ -1414,7 +1915,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
 /// hidden or dropped.
 #[test]
 fn pin_main_baseline_stream_vs_whole_decode_classes() {
-    // Class 1 (main baseline): trailing incomplete UTF-8 character dropped by
+    // Class 1 (baseline): trailing incomplete UTF-8 character dropped by
     // `Sequence::finish` while whole `decode` renders U+FFFD.
     let bl = build_byte_level();
     assert_eq!(bl.tok.decode(&[1, 14], false).expect("decode"), "x\u{FFFD}");
@@ -1424,14 +1925,14 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
     assert_eq!(tk.tok.decode(&[0, 10], false).expect("decode"), "x\u{FFFD}");
     assert_eq!(run_unseeded(&tk.tok, &[0, 10], false, true).0, "x");
 
-    let bf_rep = build_byte_fallback("byte_fallback_replace", false, true, true);
+    let bf_rep = build_byte_fallback("byte_fallback_replace_direct", false, false, false);
     assert_eq!(
         bf_rep.tok.decode(&[1, 15], false).expect("decode"),
         "x\u{FFFD}"
     );
     assert_eq!(run_unseeded(&bf_rep.tok, &[1, 15], false, false).0, "x");
 
-    // Class 2 (main baseline): contiguous ByteFallback `<0xHH>` run whose
+    // Class 2 (baseline): contiguous ByteFallback `<0xHH>` run whose
     // valid UTF-8 prefix already emitted before an invalid byte collapses the
     // whole run in `decode`.
     assert_eq!(
@@ -1442,26 +1943,37 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
     assert_eq!(s_col, "x \u{FFFD}x");
     assert_eq!(mm_col, 1);
 
-    // Class 3 (main baseline): `ByteFallback + Strip(' ', 1, 0)` drops one
-    // space when `<0x20>` is followed by a space-starting piece (`" "`, `"▁"`,
-    // or `<0x20>`), both unseeded and when seeded with `[<0x20>]`.
-    let bf_strip = build_byte_fallback("byte_fallback_strip", true, true, true);
+    // Class 3 (pre-existing window-road bug): `ByteFallback + Strip(' ', 1, 0)`
+    // drops a valid space when `<0x20>` precedes a space-starting piece; these
+    // assertions pin parity with the generic window road, not that the lost
+    // space is correct output.
+    let bf_strip = build_byte_fallback("byte_fallback_strip_direct", true, false, false);
+    let bf_strip_twin = bf_strip.window_twin.as_ref().expect("window twin");
     assert_eq!(
         bf_strip.tok.decode(&[1, 11, 4, 1], false).expect("decode"),
         "x  x"
     );
     assert_eq!(
         run_unseeded(&bf_strip.tok, &[1, 11, 4, 1], false, false),
-        ("x x".to_string(), 0)
+        run_unseeded(bf_strip_twin, &[1, 11, 4, 1], false, false),
+        "direct stream must match the generic window road on pre-existing Strip space loss"
     );
     let mut seq_strip_seed =
         Sequence::with_tokens_and_options(Arc::clone(&bf_strip.tok), vec![11], false);
     let mut strip_seed_out = seq_strip_seed.append_token(4).expect("step");
     strip_seed_out.push_str(&seq_strip_seed.append_token(1).expect("step"));
     strip_seed_out.push_str(&seq_strip_seed.finish().expect("finish"));
+    let mut twin_strip_seed =
+        Sequence::with_tokens_and_options(Arc::clone(bf_strip_twin), vec![11], false);
+    let mut twin_seed_out = twin_strip_seed.append_token(4).expect("step");
+    twin_seed_out.push_str(&twin_strip_seed.append_token(1).expect("step"));
+    twin_seed_out.push_str(&twin_strip_seed.finish().expect("finish"));
     assert_eq!(bf_strip.tok.decode(&[11], false).expect("seed"), "");
     assert_eq!(bf_strip.tok.decode(&[11, 4, 1], false).expect("comb"), " x");
-    assert_eq!(strip_seed_out, "x");
+    assert_eq!(
+        strip_seed_out, twin_seed_out,
+        "seeded stream must match the generic window road on pre-existing Strip space loss"
+    );
 
     // Class 4 (main baseline): a seed ending in U+FFFD or an incomplete UTF-8
     // prefix withholds that trailing text and releases it once a generated step

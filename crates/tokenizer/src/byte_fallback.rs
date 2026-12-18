@@ -3521,6 +3521,8 @@ pub(crate) mod tests {
                 for ids in &cases {
                     let mut sd = Seq::new_with_options(Arc::clone(&direct), skip);
                     let mut sw = Seq::new_with_options(Arc::clone(&window), skip);
+                    assert_eq!(sd.has_direct_stream(), !with_empty);
+                    assert!(!sw.has_direct_stream());
                     for &id in ids {
                         assert_eq!(
                             sd.append_token(id).unwrap(),
@@ -3533,6 +3535,121 @@ pub(crate) mod tests {
                     assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn unigram_duplicate_byte_spelling_declines_direct_stream_and_matches_window() {
+        use tokenizers::models::unigram::Unigram;
+
+        use crate::{
+            huggingface::HuggingFaceTokenizer, sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer, traits::Tokenizer as TokenizerTrait,
+        };
+
+        let build = |pieces: Vec<&str>, strip: bool| -> HuggingFaceTokenizer {
+            let model = Unigram::from(
+                pieces
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.to_string(), -(i as f64) - 1.0))
+                    .collect(),
+                Some(0),
+                false,
+            )
+            .expect("unigram");
+            let mut hf = HfTokenizer::new(model);
+            let mut chain: Vec<DecoderWrapper> = vec![
+                Replace::new("\u{2581}", " ").expect("replace").into(),
+                ByteFallback::new().into(),
+                Fuse::new().into(),
+            ];
+            if strip {
+                chain.push(Strip::new(' ', 1, 0).into());
+            }
+            hf.with_decoder(Some(Sequence::new(chain)));
+            hf.add_special_tokens([AddedToken::from("<s>", true)])
+                .expect("special");
+            HuggingFaceTokenizer::from_tokenizer(hf)
+        };
+
+        // Duplicate `<0xC2>` at ids 1 and 2 (`token_to_id` returns 2); `<0xFF>` at id 3.
+        let tok1 = build(vec!["<unk>", "<0xC2>", "<0xC2>", "<0xFF>", "x"], false);
+        assert_eq!(tok1.token_to_id("<0xC2>"), Some(2));
+        let table1 = tok1.byte_fallback_pieces().expect("piece table");
+        assert!(!table1.has_empty_piece);
+        assert!(!table1.has_special_byte);
+        assert!(table1.has_byte_alias);
+        assert!(!table1.supports_direct_stream());
+
+        let direct1: Arc<dyn TokenizerTrait> = Arc::new(tok1);
+        let window1 = ForwardingTokenizer::window_only(Arc::clone(&direct1));
+        let mut long_inv = vec![2u32];
+        long_inv.extend(std::iter::repeat_n(3u32, 64));
+        for skip in [false, true] {
+            for (ids, expect_total, expect_streamed) in [
+                (&[2u32, 3, 3, 3, 2][..], "\u{FFFD}".repeat(5), true),
+                (&long_inv[..], "\u{FFFD}".repeat(65), true),
+            ] {
+                let mut sd = Seq::new_with_options(Arc::clone(&direct1), skip);
+                let mut sw = Seq::new_with_options(Arc::clone(&window1), skip);
+                assert!(!sd.has_direct_stream());
+                let mut got_step = String::new();
+                for &id in ids {
+                    let ds = sd.append_token(id).unwrap();
+                    let ws = sw.append_token(id).unwrap();
+                    assert_eq!(ds, ws);
+                    assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                    got_step.push_str(&ds);
+                }
+                if expect_streamed {
+                    assert!(!got_step.is_empty(), "invalid run must trim and stream");
+                }
+                let df = sd.finish().unwrap();
+                let wf = sw.finish().unwrap();
+                assert_eq!(df, wf);
+                assert_eq!(format!("{got_step}{df}"), expect_total);
+            }
+        }
+
+        // Duplicate `<0xE4>` at ids 20 and 50 (`token_to_id` returns 50).
+        let mut pieces2: Vec<String> = (0..52).map(|i| format!("p{i}")).collect();
+        pieces2[0] = "<unk>".into();
+        pieces2[1] = "\u{2581}hello".into();
+        pieces2[2] = "x".into();
+        pieces2[20] = "<0xE4>".into();
+        pieces2[50] = "<0xE4>".into();
+        let refs2: Vec<&str> = pieces2.iter().map(String::as_str).collect();
+        let tok2 = build(refs2, true);
+        assert_eq!(tok2.token_to_id("<0xE4>"), Some(50));
+        let bos = tok2.token_to_id("<s>").expect("bos");
+        let table2 = tok2.byte_fallback_pieces().expect("piece table");
+        assert!(table2.has_byte_alias);
+        assert!(!table2.supports_direct_stream());
+
+        let direct2: Arc<dyn TokenizerTrait> = Arc::new(tok2);
+        let window2 = ForwardingTokenizer::window_only(Arc::clone(&direct2));
+        for (ids, skip, expect_fin, expect_total) in [
+            (&[1u32, 50, bos][..], true, "", "hello"),
+            (&[2u32, 20][..], false, "\u{FFFD}", "x\u{FFFD}"),
+            (&[20u32][..], false, "\u{FFFD}", "\u{FFFD}"),
+        ] {
+            let mut sd = Seq::new_with_options(Arc::clone(&direct2), skip);
+            let mut sw = Seq::new_with_options(Arc::clone(&window2), skip);
+            assert!(!sd.has_direct_stream());
+            let mut out = String::new();
+            for &id in ids {
+                let ds = sd.append_token(id).unwrap();
+                let ws = sw.append_token(id).unwrap();
+                assert_eq!(ds, ws);
+                out.push_str(&ds);
+            }
+            let df = sd.finish().unwrap();
+            let wf = sw.finish().unwrap();
+            assert_eq!(df, wf);
+            assert_eq!(df, expect_fin);
+            out.push_str(&df);
+            assert_eq!(out, expect_total);
         }
     }
 }
