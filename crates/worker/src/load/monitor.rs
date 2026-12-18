@@ -796,6 +796,7 @@ impl PushedFile {
         }
         let pinned = self.pusher.dp_rank().is_some();
         let mut aligned = true;
+        let mut matching_pushes = true;
         let mut newest = 0_i64;
         let mut incoming = 0_i64;
         let mut ceiling = Some(0_i64);
@@ -805,11 +806,14 @@ impl PushedFile {
                 aligned = false;
                 continue;
             };
-            if row.is_placeholder || row.verdict_excluded || limit.width != width {
+            if row.is_placeholder {
+                return;
+            }
+            if row.verdict_excluded || limit.width != width {
                 aligned = false;
                 continue;
             }
-            aligned &= pinned || sample.pushed_width == width;
+            matching_pushes &= pinned || sample.pushed_width == width;
             // An older positive value cannot fill a real unknown, even
             // when another rank prevents a whole-window comparison.
             if limit.newest == 0 {
@@ -825,9 +829,17 @@ impl PushedFile {
                 .zip(limit.ceiling_at(width))
                 .map(|(sum, value)| sum + i64::from(value));
         }
-        // An intervening publication with incompatible widths breaks the
-        // prior distribution. Never restore just part of that ceiling.
+        // An incompatible advertisement cannot invalidate an unchanged
+        // distribution. A changed one ends the previous ceiling as a unit.
         if !aligned {
+            if load.loads.iter().zip(&self.samples).all(|(row, sample)| {
+                sample
+                    .pushed_limit
+                    .and_then(|limit| limit.ceiling_at(width))
+                    == Some(row.max_running_requests)
+            }) {
+                return;
+            }
             for sample in &mut self.samples {
                 if let Some(limit) = &mut sample.pushed_limit {
                     limit.ceiling = None;
@@ -838,6 +850,11 @@ impl PushedFile {
         // Never combine a partial ceiling with replayed values. If a
         // limit is unknown, only cap the subtotal of the known peers.
         let bound = if known { ceiling } else { None };
+        // An older, narrower push may be capped by the existing complete
+        // window, but it cannot establish one or raise the incoming total.
+        if !matching_pushes && bound.is_none_or(|total| total >= incoming) {
+            return;
+        }
         // Choose a whole distribution. Per-rank minima would turn a
         // redistribution from [16, 4] to [4, 16] into eight slots.
         for (row, sample) in load.loads.iter_mut().zip(&mut self.samples) {
@@ -851,7 +868,7 @@ impl PushedFile {
                 } else if bound.is_some() {
                     *value = limit.ceiling_at(width).unwrap_or(*value);
                 }
-                if known {
+                if known && matching_pushes {
                     limit.ceiling = Some((width, *value));
                 }
             }

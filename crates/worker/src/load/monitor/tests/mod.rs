@@ -586,8 +586,7 @@ async fn a_grpc_replay_does_not_promote_a_stale_limit_in_a_lower_total() {
     check_window(&monitor, &worker, 16);
 }
 
-#[tokio::test]
-async fn a_grpc_replay_on_a_pinned_worker_orders_its_single_rank() {
+fn pinned_window_worker() -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
     let (registry, monitor) = build_monitor();
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://pinned:9000")
@@ -598,6 +597,12 @@ async fn a_grpc_replay_on_a_pinned_worker_orders_its_single_rank() {
     );
     worker.set_status(WorkerStatus::Ready);
     registry.register(worker.clone()).unwrap();
+    (monitor, worker)
+}
+
+#[tokio::test]
+async fn a_grpc_replay_on_a_pinned_worker_orders_its_single_rank() {
+    let (monitor, worker) = pinned_window_worker();
     let at = Instant::now();
     for (limit, age) in [(4, 0), (16, 50)] {
         monitor.apply_pushed_load(&worker, 0, &window_record(2, limit, age), at);
@@ -655,6 +660,44 @@ async fn a_grpc_replay_with_an_old_width_cannot_fill_an_unknown_rank() {
             .max_running_requests,
         0
     );
+}
+
+#[tokio::test]
+async fn a_grpc_replay_with_a_narrower_width_cannot_raise_the_window() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 0, &[4, 4]);
+    check_window(&monitor, &worker, 8);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 16, 50), at);
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_an_unchanged_publication_keeps_the_ceiling() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 50, &[4, 16]);
+    push_window(&monitor, &worker, at, 100, &[4, 4]);
+    check_window(&monitor, &worker, 8);
+    monitor.apply_pushed_load(&worker, 0, &window_record(3, 4, 25), at);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 100), at);
+    check_window(&monitor, &worker, 8);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 2, 0), at);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 8, 100), at);
+    check_window(&monitor, &worker, 6);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_on_a_pinned_worker_ignores_a_placeholder() {
+    let (monitor, worker) = pinned_window_worker();
+    let at = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 16, 0), at);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 50), at);
+    check_window(&monitor, &worker, 4);
+    monitor.apply_pushed_load(&worker, 0, &window_record(0, 0, 100), at);
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 12, 75), at);
+    check_window(&monitor, &worker, 4);
 }
 
 /// A record for a worker the registry no longer holds as this incarnation
