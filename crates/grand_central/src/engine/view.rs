@@ -860,7 +860,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 107 bytes, and the row is
+/// what every decision reads. Its fields take 115 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -934,6 +934,9 @@ pub struct Candidate {
     /// dispatch a row has folded leaves with the newest of its fold.
     /// In-process only; the wire carries the row's age.
     pub load_sampled_at_micros: u64,
+    /// Active KV tokens and pool coverage on a transient decode row. A
+    /// two-row comparison can establish its own coverage on a fresh draw.
+    pub(crate) decode_kv_tokens: Option<(u32, bool)>,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,
@@ -1507,9 +1510,6 @@ pub struct RequestFacts<'a> {
     /// prompt. A count of blocks, since it fills the two bytes the facts
     /// had spare: a count of tokens would grow them. No frame carries it.
     pub(crate) held_blocks: u16,
-    /// Published decode counts by original pool position. Empty unless the
-    /// in-process host has comparable reports for the whole decode pool.
-    pub(crate) decode_kv: &'a [Option<std::sync::Arc<u32>>],
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

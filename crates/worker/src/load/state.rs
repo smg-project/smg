@@ -115,8 +115,7 @@ pub(super) struct Reading {
     local_at_sample: Option<usize>,
     state: SampleState,
     busy: bool,
-    // Pool views share this publication even when their worker orders differ.
-    decode_kv: Option<Arc<u32>>,
+    decode_kv: Option<u32>,
 }
 
 impl Reading {
@@ -138,10 +137,7 @@ impl Reading {
 
     fn measure_decode(&mut self, worker: &dyn Worker) {
         if worker.worker_type() == &WorkerType::Decode {
-            self.decode_kv = self
-                .load
-                .decode_active_kv_tokens(&worker.metadata().spec)
-                .map(Arc::new);
+            self.decode_kv = self.load.decode_active_kv_tokens(&worker.metadata().spec);
         }
     }
 
@@ -269,23 +265,34 @@ pub struct LoadSample<'a> {
     pub starting: bool,
 }
 
-/// References to one snapshot's decode measurements in a pool's order.
-/// Built alongside the pool's report rows, never by a second walk. A report
-/// with no comparable measurement disables the floor for the entire pool,
-/// including decisions over a subset. A missing report has no running cost.
+/// A snapshot's decode measurements in pool order. A draw compares only
+/// its two reports. A wider decision needs coverage of every reporting peer
+/// so it can price a restricted front without looking at the rest.
 #[derive(Debug, Default)]
 pub struct DecodeKv {
-    rows: Vec<Option<Arc<u32>>>,
+    rows: Vec<Option<u32>>,
     incomplete: bool,
 }
 
 impl DecodeKv {
-    pub fn rows(&self) -> &[Option<Arc<u32>>] {
-        if self.incomplete {
-            &[]
-        } else {
-            &self.rows
+    /// Record a reporting row during conversion. Reserve the full column
+    /// on the first measurement, leaving pools without measurements empty.
+    pub fn record(&mut self, size: usize, position: usize, tokens: Option<u32>) {
+        if tokens.is_none() {
+            self.incomplete = true;
+            return;
         }
+        if self.rows.is_empty() {
+            self.rows.resize(size, None);
+        }
+        self.rows[position] = tokens;
+    }
+
+    /// This row's count and whether every reporting peer is comparable.
+    pub fn at(&self, position: usize) -> Option<(u32, bool)> {
+        self.rows
+            .get(position)?
+            .map(|tokens| (tokens, !self.incomplete))
     }
 }
 
@@ -350,29 +357,18 @@ impl LoadSnapshot {
             .then_some((sample.load.as_ref(), sample.sampled_at))
     }
 
-    /// Like [`Self::report_or_kept`], indexing the published measurement by
-    /// position only where the same worker still occupies the address.
-    pub fn index_decode_report(
+    /// The scoring report and its decode measurement. Only the worker that
+    /// published a report can use its count, even if its URL was reused.
+    pub fn decode_report(
         &self,
         worker: &dyn Worker,
-        position: usize,
-        index: &mut DecodeKv,
-    ) -> Option<(&WorkerLoadResponse, Instant)> {
+    ) -> Option<(&WorkerLoadResponse, Instant, Option<u32>)> {
         let entry = self.entries.get(worker.url())?;
         let sample = entry.sample.as_ref().filter(|s| s.scored())?;
-        if !index.incomplete {
-            if let Some(tokens) = sample
-                .decode_kv
-                .as_ref()
-                .filter(|_| ptr::addr_eq(entry.source.as_ptr(), worker))
-            {
-                index.rows.resize(position + 1, None);
-                index.rows[position] = Some(Arc::clone(tokens));
-            } else {
-                index.incomplete = true;
-            }
-        }
-        Some((&sample.load, sample.sampled_at))
+        let tokens = sample
+            .decode_kv
+            .filter(|_| ptr::addr_eq(entry.source.as_ptr(), worker));
+        Some((&sample.load, sample.sampled_at, tokens))
     }
 
     /// The live or retained report only if `worker` produced it. The registry

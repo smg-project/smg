@@ -1211,6 +1211,40 @@ fn reported(host: &Host) -> Arc<LoadSnapshot> {
     LoadSnapshot::from_loads_for_test(prefills.chain(decodes).collect())
 }
 
+/// A fresh draw reads only two reports. Once the host has converted the
+/// snapshot it must pick the same worker from the same draw.
+#[test]
+fn a_drawn_decode_pair_prices_active_kv_before_and_after_conversion() {
+    let seed = 7;
+    for verified in [false, true] {
+        let host = drawing(8, 8);
+        let classes = every(8, 8);
+        let long = named_first(&host, seed).1;
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(
+            host.decodes
+                .iter()
+                .enumerate()
+                .map(|(i, worker)| {
+                    let mut load = one_rank_load(0, if i == long { 0.65 } else { 0.03 }, 0.0);
+                    load.loads[0].num_running_reqs = if i == long { 3 } else { 8 };
+                    load.loads[0].max_total_num_tokens = 128_000;
+                    load.dp_rank_count_unverified = i == long && !verified;
+                    (worker.url().to_owned(), load)
+                })
+                .collect(),
+            |url| host.decodes.iter().find(|w| w.url() == url).cloned(),
+        );
+        let asks = host.asks_by(&classes, (seed, false), Some(loads));
+        for decision in 1..=5 {
+            assert_eq!(host.first(&asks).1 != long, verified, "decision {decision}");
+            assert_eq!(
+                host.engine.conversions(host.lists[1].lent()),
+                u64::from(decision >= 4)
+            );
+        }
+    }
+}
+
 /// Each side of a drawn pair pays the records it wrote without its
 /// list's rows toward its own list's conversion: two a decision. So a
 /// list converts at the decision that brings its paid records to its

@@ -712,15 +712,22 @@ fn report_into(
     loads: &LoadSnapshot,
     clock: &DecisionClock,
     row: &mut Candidate,
-    index: Option<&mut DecodeKv>,
+    index: Option<(&mut DecodeKv, usize)>,
 ) -> bool {
-    let sample = match index {
-        Some(index) if row.role == Role::Decode => {
-            loads.index_decode_report(worker, row.position as usize, index)
+    let (report, sampled_at) = if row.role == Role::Decode {
+        let Some((report, at, tokens)) = loads.decode_report(worker) else {
+            return false;
+        };
+        if let Some((index, size)) = index {
+            index.record(size, row.position as usize, tokens);
+        } else {
+            // A draw can compare two reports before a whole pool is converted.
+            row.decode_kv_tokens = tokens.map(|tokens| (tokens, false));
         }
-        _ => loads.report_or_kept(worker.url()),
-    };
-    let Some((report, sampled_at)) = sample else {
+        (report, at)
+    } else if let Some(report) = loads.report_or_kept(worker.url()) {
+        report
+    } else {
         return false;
     };
     let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
@@ -852,6 +859,16 @@ struct Reported {
 }
 
 impl Reported {
+    /// Attach the worker column only to a decision's transient row. The
+    /// cached candidate holds no measurement and the pool owns no worker.
+    #[inline]
+    fn for_decision(&self, mut row: Candidate) -> Candidate {
+        if row.role == Role::Decode {
+            row.decode_kv_tokens = self.decode_kv.at(row.position as usize);
+        }
+        row
+    }
+
     /// Whether the rows are those of `loads`.
     #[inline]
     fn is_of(&self, loads: &Arc<LoadSnapshot>) -> bool {
@@ -884,28 +901,6 @@ struct Cut {
 /// decision through the calling thread's own protection, with no lock and
 /// no write another thread reads.
 type Held = Guard<Option<Arc<Reported>>>;
-
-pub(crate) struct DecodeReports(Held);
-
-impl DecodeReports {
-    pub(crate) fn rows(&self) -> &[Option<Arc<u32>>] {
-        self.0.as_deref().map_or(&[], |r| r.decode_kv.rows())
-    }
-}
-
-impl PoolRecords {
-    /// Borrow only the index of this decision's snapshot. During a concurrent
-    /// conversion, fall back to the count estimate without waiting or scanning.
-    pub(crate) fn decode_reports(
-        &self,
-        loads: Option<&Arc<LoadSnapshot>>,
-    ) -> Option<DecodeReports> {
-        let loads = loads?;
-        let held = self.reported.load();
-        held.as_deref().filter(|r| r.is_of(loads))?;
-        Some(DecodeReports(held))
-    }
-}
 
 /// One list of a gateway's worker objects as the engine reads it: what is
 /// built once a membership, and the list's reports as one load snapshot
@@ -1957,8 +1952,8 @@ impl PoolRecords {
             rows.clear();
             if let Some(states) = counted {
                 rows.extend(reported.rows.iter().zip(workers).zip(states).map(
-                    |((reported, worker), state)| {
-                        let mut row = *reported;
+                    |((record, worker), state)| {
+                        let mut row = reported.for_decision(*record);
                         live.object_as::<REST>(Some(state.as_ref()), worker.as_ref(), &mut row);
                         if AGED {
                             live.stamp(&mut row);
@@ -1967,8 +1962,8 @@ impl PoolRecords {
                     },
                 ));
             } else {
-                rows.extend(reported.rows.iter().zip(workers).map(|(reported, worker)| {
-                    let mut row = *reported;
+                rows.extend(reported.rows.iter().zip(workers).map(|(record, worker)| {
+                    let mut row = reported.for_decision(*record);
                     live.object_as::<REST>(None, worker.as_ref(), &mut row);
                     if AGED {
                         live.stamp(&mut row);
@@ -2111,11 +2106,8 @@ impl PoolRecords {
     ///   ([`Reported::outlasts`]) converts nothing and counts nothing: for
     ///   the rows read as `held` and for those found under the claim.
     ///
-    /// The conversion is one look-up of each worker's address, one
-    /// conversion of each report and one allocation of the rows, left in the
-    /// slot by one atomic store of the whole value: the one allocation of a
-    /// decision over records once its thread's buffer has grown, at most
-    /// once a published snapshot a list, by one decision.
+    /// One lookup per address, once per snapshot and list. The rows and
+    /// optional decode column each allocate once and publish together.
     #[inline(never)]
     fn convert(
         &self,
@@ -2160,7 +2152,7 @@ impl PoolRecords {
                     loads,
                     live.clock,
                     &mut row,
-                    Some(&mut decode_kv),
+                    Some((&mut decode_kv, workers.len())),
                 );
                 row
             })
@@ -2548,11 +2540,11 @@ impl<'a> Singly<'a> {
             .held
             .as_deref()
             .and_then(|held| held.as_deref())
-            .and_then(|reported| reported.rows.get(at));
+            .and_then(|reported| reported.rows.get(at).map(|row| reported.for_decision(*row)));
         let state = if REST { None } else { self.state_at(at) };
         match reported {
             Some(reported) => {
-                *row = *reported;
+                *row = reported;
                 self.live.object_as::<REST>(state, worker.as_ref(), row);
                 self.live.age(row);
             }

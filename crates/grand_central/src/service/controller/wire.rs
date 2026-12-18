@@ -614,7 +614,6 @@ impl Checked {
             // decider estimates it, and the request it makes states it
             // (`EntryRequest::estimated`).
             held_blocks: 0,
-            decode_kv: &[],
         }
     }
 

@@ -151,17 +151,13 @@ fn decode_prices_active_kv_after_credit_release() {
         let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
         let mut rows = Vec::new();
         let (pool, _) = records.write(&workers, &live, &mut rows);
-        let reports = records.decode_reports(Some(&loads)).unwrap();
-        let facts = RequestFacts {
-            decode_kv: reports.rows(),
-            ..Default::default()
-        };
+        let facts = RequestFacts::default();
         send_to(&ll, &pool[0], 1_000, 84_000);
         assert_eq!(ll.held(pool[0].id), 1);
         let mut scores = [0.0; 2];
         ll.score(&facts, pool, &kept(2), &mut scores);
         assert_eq!(ll.held(pool[0].id), 0);
-        assert_eq!(scores, expected);
+        assert_eq!(scores, [0.0, 1.0]);
 
         // A ratio-only peer disables the floor even outside the front.
         ll.score_front(&facts, pool, &kept(3), &kept(2), &mut scores);
@@ -1699,12 +1695,13 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
                 row.load_sampled_at_micros = 10_000;
                 row
             };
-            let pool = [make_row(0), make_row(1)];
-            let kv = [Some(Arc::new(0)), Some(Arc::new(80_000))];
-            let req_facts = RequestFacts {
-                decode_kv: if case % 2 == 0 { &kv } else { &[] },
-                ..req_facts
-            };
+            let mut pool = [make_row(0), make_row(1)];
+            for row in &mut pool {
+                if row.role == Role::Decode {
+                    row.decode_kv_tokens =
+                        [None, Some((0, false)), Some((80_000, false))][draw(3) as usize];
+                }
+            }
             for row in &pool {
                 for _ in 0..draw(4) {
                     let ts = 6_000 + draw(20_000);

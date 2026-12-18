@@ -37,6 +37,7 @@ fn candidate_row() -> Candidate {
             max_running: 16,
         }),
         load_sampled_at_micros: 99,
+        decode_kv_tokens: Some((28, true)),
         session_hit: true,
         session_in_flight: 19,
         pair_class: 20,
@@ -558,7 +559,6 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         // Host-only too: the block carries none of what a worker holds of
         // the prompt, which the estimate of its uncached tokens reads.
         held_blocks: 6,
-        decode_kv: &[],
     };
     let exposure = Exposure {
         tenant: Reveal::Plain,

@@ -895,11 +895,6 @@ impl<'a> PairLists<'a> {
                     written
                 }
             };
-            let reports = decode_records.decode_reports(loads);
-            let facts = &RequestFacts {
-                decode_kv: reports.as_ref().map_or(&[], |r| r.rows()),
-                ..*facts
-            };
             // Exclude the request from the original decode's in-flight count
             // if counted there. Its worker may have moved within the list.
             if let Some(first) = counted {
