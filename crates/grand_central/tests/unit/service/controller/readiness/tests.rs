@@ -20,9 +20,8 @@ use crate::{
     store::{Journal, MembershipChange},
 };
 
-/// The run loop's writer and a reader over `fence`, as [`channel`]
-/// makes them, for a case that reads no log: the reader's log is its
-/// own and empty.
+/// The run loop's writer and a reader over `fence`, as [`channel`] makes
+/// them, for a case that reads no log: the reader's log is its own and empty.
 pub(crate) fn detached(
     fence: Arc<Fence>,
     steps: watch::Receiver<ElectionObservation>,
@@ -134,13 +133,12 @@ fn the_role_is_the_fences_at_the_instant_of_the_read() {
     phase.send_replace(Phase::Serving);
     assert_eq!(readiness.state(), State::Follower);
 
-    // The take of a lease that held no record opens no fence: still a
-    // follower, through the renewals inside the wait. The lead opens one
-    // renew deadline after the take's write, between two steps: the
-    // leader from that instant, with no step taken and no message sent.
-    // The renewals are a chain ahead of the clock, each just short of
-    // the deadline the one before it stamped: the fence stays open
-    // seconds past the opening, so the read needs no narrow window.
+    // The take of a lease that held no record opens no fence: a follower
+    // through the renewals inside the wait. The lead opens one renew
+    // deadline after the take's write: the leader from that instant, with
+    // no step taken and no message sent. The renewals run ahead of the
+    // clock, each just short of the deadline the last stamped, so the
+    // fence stays open seconds past the opening.
     let taken = Instant::now();
     assert_eq!(
         elector.tick(taken).expect("the take"),
@@ -164,17 +162,12 @@ fn the_role_is_the_fences_at_the_instant_of_the_read() {
     assert_eq!(readiness.state(), State::Draining);
 }
 
-/// The teller's read names the term the fence holds from the first take
-/// on: a take lands ahead of the serve's turn to serving, and the fence
-/// admits a watch from the take. A serve that drains leads none under
-/// the same open fence: a leader that leaves says so before its fence
-/// closes. The candidate is alone over its lease, so its take leads at
-/// once.
+/// The teller's read names the fence's term from the first take, ahead of serving.
+/// A serve that drains leads none, though its fence is still open.
 #[test]
 fn the_tellers_read_names_the_fences_term_from_the_take_until_the_drain() {
-    // A take, and renewals ahead of the clock, each just short of the
-    // deadline the one before it stamped: the fence stays open seconds
-    // past the take, so a thread held on a loaded host reads the term.
+    // A take, then renewals ahead of the clock: the fence stays open
+    // seconds past the take, so a thread held on a loaded host reads the term.
     fn take(elector: &mut Elector, term: u64) {
         let deadline = ElectionSettings::default().renew_deadline;
         let mut renewed = Instant::now();
@@ -190,6 +183,7 @@ fn the_tellers_read_names_the_fences_term_from_the_take_until_the_drain() {
             );
         }
     }
+    // The candidate is alone over its lease, so its take leads at once.
     let (mut elector, phase, _steps, readiness) = fenced();
     assert_eq!(readiness.led().0, None, "no lease is held");
 
@@ -286,9 +280,8 @@ async fn a_reader_sees_the_transitions_and_the_writer_leaving() {
     assert_eq!(within(&mut reader, State::Leader).await, None);
 }
 
-/// The clock alone turns a leader's state where its fence's window
-/// ends: a waiter is woken there, though the election took no step, no
-/// frame came and the run loop did not move.
+/// The clock alone turns a leader's state where its fence's window ends: a waiter is
+/// woken there, with no election step, no frame and no run loop move.
 #[tokio::test]
 async fn a_waiter_is_woken_where_the_fences_window_ends_with_no_step() {
     let (mut elector, phase, _steps, mut reader, writer) = fenced_written();
@@ -321,14 +314,11 @@ fn a_sample_carries_the_takeovers_the_election_loop_counted() {
     assert_eq!(sample.takeovers, [2, 1]);
 }
 
-/// One release of the lease while the writer of the phase holds its
-/// lock, under two readers started there: a sample and the teller's read.
-/// A reader that read its fence ahead of the release does not pass its
-/// read of the phase until the lease is let go. Each reader's word must be one
-/// word of the fence: the lead with its window's end, or no lead and no
-/// turn. A lead with no turn is no word of the fence, and its reader has
-/// no instant to sleep to. Returns whether a reader's word names the
-/// lead: that reader read its fence ahead of the release.
+/// One release of the lease while the phase's writer holds its lock, under two
+/// readers: a sample and the teller's read. Each reader's word must be one word of
+/// the fence: the lead with its window's end, or no lead and no turn (a lead with
+/// no turn leaves the reader no instant to sleep to). Returns whether a reader's
+/// word names the lead: that reader read its fence ahead of the release.
 fn a_release_under_two_readers() -> bool {
     /// How long the two readers are given to read their fence.
     const HELD: Duration = Duration::from_millis(50);
@@ -343,9 +333,8 @@ fn a_release_under_two_readers() -> bool {
     assert!(ends.is_some(), "an open fence names its window's end");
     let (ran, runs) = mpsc::channel();
     let mut readers = None;
-    // The writer of the phase holds its lock: no reader passes its read of
-    // the phase, which stands behind its read of the fence, until the lease
-    // is let go.
+    // No reader passes its read of the phase, which stands behind its read
+    // of the fence, until the lease is let go.
     phase.send_modify(|_| {
         let sample = thread::spawn({
             let (ran, reader) = (ran.clone(), readiness.clone());
@@ -379,13 +368,13 @@ fn a_release_under_two_readers() -> bool {
     sampled.0 == State::Leader || led.0.is_some()
 }
 
-/// A reader inside its sample while the lease is released reads its fence
-/// once. A release that neither reader was ahead of finds no reader inside
-/// its sample, so releases are run until a reader's word names the lead,
-/// twenty at the most. Code that reads the fence once fails the case only
-/// where twenty releases in a row find both readers late.
+/// A reader inside its sample while the lease is released reads its fence once.
+/// Releases run until a reader's word names the lead, twenty at the most.
 #[test]
 fn a_reader_held_while_the_lease_is_released_reads_its_fence_once() {
+    // A release that neither reader was ahead of finds no reader inside its
+    // sample. Code that reads the fence once fails the case only where twenty
+    // releases in a row find both readers late.
     /// How many releases are run for one that finds a reader.
     const RUNS: usize = 20;
     let found = (0..RUNS).any(|_| a_release_under_two_readers());
@@ -409,7 +398,7 @@ fn a_follower_that_runs_a_standby_is_ready_only_while_it_is_synced() {
         takeovers: [0; 2],
     };
 
-    // No standby runs: a follower is ready, as before one existed.
+    // No standby runs: a follower is ready.
     let start = Instant::now();
     assert_eq!(read(start), sample(State::Follower, None, false));
 
@@ -491,10 +480,9 @@ fn a_standby_under_a_bound_its_clock_cannot_add_stays_ready_with_no_lapse_to_wak
     assert_eq!(readiness.sample_at(start).0.state, State::Follower);
     // The lag holds the frame's instant at a whole microsecond.
     let frame = start - lag.age(start).expect("a frame applied");
-    // A day on and sixty days on, with no further frame, it is ready
-    // still and says the frame's age. The sync does not lapse on this
-    // clock, and the fence of a replica that never led has no turn: the
-    // clock alone turns nothing.
+    // A day and sixty days on, with no further frame, it is ready still and
+    // says the frame's age: the sync does not lapse on this clock, and the
+    // fence of a replica that never led has no turn.
     let day = Duration::from_secs(86_400);
     for behind in [day, 60 * day] {
         let ready = Sample {
@@ -627,9 +615,8 @@ fn a_sample_tells_the_restores_the_standby_asked_whatever_the_state() {
     assert_eq!((sample.state, sample.restores), (State::Leader, 2));
 }
 
-/// A host reads the replica's membership log through the handle: where
-/// it stands, and the writes behind a mark in the order written. A place
-/// the log no longer holds is told as the log tells it.
+/// The handle reads where the log stands and the writes behind a mark, in the order written.
+/// A place the log no longer holds is told as the log tells it.
 #[test]
 fn a_handle_reads_the_logs_head_and_the_writes_behind_a_mark() {
     let log = Arc::new(Log::new(2));
