@@ -249,7 +249,7 @@ fn a_pairs_pick_that_is_filed_no_lease_keeps_no_word() {
         let ahead = kept(store);
         (
             ahead,
-            issue_pair(store, world, &taken, 9, &decision, booked),
+            issue_pair(store, world, objects, &taken, 9, &decision, booked),
         )
     });
     assert!(
@@ -299,7 +299,7 @@ pub(super) fn asked_pair(
     store.deciding(|world| {
         let decided = decide_pair(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        let filed = issue_pair(store, world, &taken, 1, &decision, booked);
+        let filed = issue_pair(store, world, objects, &taken, 1, &decision, booked);
         let filed = filed.expect("the store's own term");
         let sides = filed.map(|(prefill, decode)| {
             let decode = decode.expect("issued with its prefill");
@@ -427,7 +427,7 @@ fn two_pairs_of_one_seed_filed_crossed_each_true_up_their_own_tenant() {
             let decided = decide_pair(store, world, objects, &taken, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
             between();
-            let filed = issue_pair(store, world, &taken, 1, &decision, booked);
+            let filed = issue_pair(store, world, objects, &taken, 1, &decision, booked);
             let (prefill, decode) = filed.expect("the store's own term").expect("a pick");
             (prefill, decode.expect("issued with its prefill").booked)
         })

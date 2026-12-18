@@ -161,12 +161,15 @@ pub struct Answers {
     /// Whether one worker served every answer.
     #[serde(default)]
     pub one_worker: bool,
-    /// Whether the workers served the answers in turn: in the order the
-    /// requests were sent, each worker once, and that round again.
-    #[serde(default)]
-    pub in_turn: bool,
+    /// `true`: the workers served the answers in turn, in the order the
+    /// requests were sent, each worker once a round, and that round again.
+    /// `false`: every answer names a worker, and the answers break that order.
+    #[serde(default, deserialize_with = "key_written")]
+    pub in_turn: Written<bool>,
     /// How long each answer took, in milliseconds.
     pub took_ms: Option<Bound>,
+    /// How many worker receipts each request left, by its request ID.
+    pub attempts: Option<Bound>,
     /// The one status whose answers the entry reads: every other rule of
     /// the entry holds of those answers alone.
     pub only: Option<u16>,
