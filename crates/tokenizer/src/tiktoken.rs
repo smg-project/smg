@@ -25,7 +25,7 @@ use crate::{
     chat_template::{
         load_chat_template_from_file, python_isspace, ChatTemplateContentFormat,
         ChatTemplateParams, ChatTemplateState, ConfigChatTemplates, PreparedTools, TemplateFailure,
-        ThinkingKeyName, ThinkingToggle,
+        ThinkingKeyName, ThinkingToggle, WideOwnedMessage,
     },
     encode_path::{self, EncodePath},
     encoders::{
@@ -1210,8 +1210,16 @@ impl TiktokenTokenizer {
             None => params,
         };
         match self.renderer {
-            Renderer::Jinja => self.chat_template.apply_messages(messages, params),
-            Renderer::KimiK25Tools => apply_kimi_k25_tools(&self.chat_template, messages, params),
+            Renderer::Jinja => {
+                self.chat_template
+                    .apply_messages(messages, params, WideOwnedMessage::Hashed)
+            }
+            Renderer::KimiK25Tools => apply_kimi_k25_tools(
+                &self.chat_template,
+                messages,
+                params,
+                WideOwnedMessage::Hashed,
+            ),
             // This is the layer the checkpoint's own `apply_chat_template` sits
             // at, so it applies that wrapper's `thinking_effort` default. K3 does
             // not continue a final message (its prefill is the assistant prefix).

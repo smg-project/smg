@@ -6,7 +6,11 @@ fn apply_owned(
     params: ChatTemplateParams,
 ) -> Result<String> {
     state
-        .apply_messages(Cow::Owned(messages.to_vec()), params)
+        .apply_messages(
+            Cow::Owned(messages.to_vec()),
+            params,
+            WideOwnedMessage::Lazy,
+        )
         .map(|(s, _)| s)
 }
 
@@ -523,10 +527,13 @@ fn owned_message_inline_converts_fields_lazily() {
     let count_converted = |tpl: &str, expected_out: &str| -> usize {
         let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
         let env = state.env.as_ref().unwrap();
-        let msg = OwnedMessage::value(json!({
-            "role": "user",
-            "unused": { "a": [1, 2, 3] },
-        }));
+        let msg = OwnedMessage::value(
+            json!({
+                "role": "user",
+                "unused": { "a": [1, 2, 3] },
+            }),
+            WideOwnedMessage::Lazy,
+        );
         let inline = msg
             .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
             .expect("two-field message uses inline OwnedMessage");
@@ -555,8 +562,8 @@ fn owned_message_inline_converts_fields_lazily() {
     );
 }
 
-/// Owned messages wider than [`OWNED_MAP_LINEAR_MAX`] fall back to a hashed map so keyed
-/// iteration stays linear and matches borrowed rendering.
+/// Wide owned messages (`> OWNED_MAP_LINEAR_MAX`) fall back to a hashed map under
+/// [`WideOwnedMessage::Hashed`] and stay lazy under [`WideOwnedMessage::Lazy`].
 #[test]
 fn owned_message_wide_fields_fall_back_to_hashed_map() {
     let make_wide = |n: usize| -> serde_json::Value {
@@ -566,18 +573,31 @@ fn owned_message_wide_fields_fall_back_to_hashed_map() {
         serde_json::Value::Object(map)
     };
 
-    let at_cap = OwnedMessage::value(make_wide(OWNED_MAP_LINEAR_MAX));
+    let at_cap = OwnedMessage::value(make_wide(OWNED_MAP_LINEAR_MAX), WideOwnedMessage::Hashed);
     assert!(
         at_cap.downcast_object_ref::<OwnedMessage>().is_some(),
         "messages at OWNED_MAP_LINEAR_MAX keep boxed OwnedMessage"
     );
-    let above_cap = OwnedMessage::value(make_wide(OWNED_MAP_LINEAR_MAX + 1));
+    let above_cap_hashed = OwnedMessage::value(
+        make_wide(OWNED_MAP_LINEAR_MAX + 1),
+        WideOwnedMessage::Hashed,
+    );
     assert!(
-        above_cap.downcast_object_ref::<OwnedMessage>().is_none()
-            && above_cap
+        above_cap_hashed
+            .downcast_object_ref::<OwnedMessage>()
+            .is_none()
+            && above_cap_hashed
                 .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
                 .is_none(),
-        "messages wider than OWNED_MAP_LINEAR_MAX fall back to a hashed map"
+        "Hashed mode falls back to a hashed map above OWNED_MAP_LINEAR_MAX"
+    );
+    let above_cap_lazy =
+        OwnedMessage::value(make_wide(OWNED_MAP_LINEAR_MAX + 1), WideOwnedMessage::Lazy);
+    assert!(
+        above_cap_lazy
+            .downcast_object_ref::<OwnedMessage>()
+            .is_some(),
+        "Lazy mode keeps boxed OwnedMessage above OWNED_MAP_LINEAR_MAX"
     );
 
     let tpl = "{% for m in messages %}{% for k in m %}{{ k }}={{ m[k] }};{% endfor %}{% endfor %}";
@@ -586,7 +606,16 @@ fn owned_message_wide_fields_fall_back_to_hashed_map() {
     let borrowed = state
         .apply(&messages, ChatTemplateParams::default())
         .unwrap();
-    let owned = apply_owned(&state, &messages, ChatTemplateParams::default()).unwrap();
-    assert_eq!(owned, borrowed);
-    assert!(owned.starts_with("f0=0;f1=1;") && owned.ends_with("f63=63;"));
+    let owned_lazy = apply_owned(&state, &messages, ChatTemplateParams::default()).unwrap();
+    let owned_hashed = state
+        .apply_messages(
+            Cow::Owned(messages),
+            ChatTemplateParams::default(),
+            WideOwnedMessage::Hashed,
+        )
+        .unwrap()
+        .0;
+    assert_eq!(owned_lazy, borrowed);
+    assert_eq!(owned_hashed, borrowed);
+    assert!(owned_hashed.starts_with("f0=0;f1=1;") && owned_hashed.ends_with("f63=63;"));
 }

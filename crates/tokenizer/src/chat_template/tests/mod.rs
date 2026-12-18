@@ -1776,6 +1776,7 @@ fn the_order_answered_is_the_order_rendered() {
                             tools: Some(&tools),
                             ..ChatTemplateParams::default()
                         },
+                        WideOwnedMessage::Hashed,
                     )
                     .unwrap();
                     assert_eq!(
@@ -3488,7 +3489,10 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     .unwrap();
     let owned = render_values(
         env,
-        messages.into_iter().map(OwnedMessage::value).collect(),
+        messages
+            .into_iter()
+            .map(|m| OwnedMessage::value(m, WideOwnedMessage::Lazy))
+            .collect(),
         ChatTemplateParams::default(),
         &state.output_len,
     )
@@ -3519,7 +3523,10 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     .unwrap();
     let owned = render_values(
         env,
-        messages.into_iter().map(OwnedMessage::value).collect(),
+        messages
+            .into_iter()
+            .map(|m| OwnedMessage::value(m, WideOwnedMessage::Lazy))
+            .collect(),
         ChatTemplateParams::default(),
         &state.output_len,
     )
@@ -3559,7 +3566,7 @@ fn an_entry_of_a_message_that_owns_its_json_converts_as_the_serializer_does() {
     }
     for (expect_inline, message) in table {
         let fields = message.as_object().unwrap();
-        let read = OwnedMessage::value(message.clone());
+        let read = OwnedMessage::value(message.clone(), WideOwnedMessage::Lazy);
         assert_eq!(
             read.downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
                 .is_some(),
@@ -3573,12 +3580,13 @@ fn an_entry_of_a_message_that_owns_its_json_converts_as_the_serializer_does() {
             "field count {}",
             fields.len()
         );
-        let walked: Vec<(Value, Value)> = OwnedMessage::value(message.clone())
-            .as_object()
-            .unwrap()
-            .try_iter_pairs()
-            .unwrap()
-            .collect();
+        let walked: Vec<(Value, Value)> =
+            OwnedMessage::value(message.clone(), WideOwnedMessage::Lazy)
+                .as_object()
+                .unwrap()
+                .try_iter_pairs()
+                .unwrap()
+                .collect();
         assert_eq!(walked.len(), fields.len());
         for ((key, json), (walked_key, walked_value)) in fields.iter().zip(walked) {
             assert_eq!(walked_key.as_str(), Some(key.as_str()));
@@ -3643,7 +3651,9 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
         let borrowed = state
             .apply_with_continuation(&messages, ChatTemplateParams { ..params })
             .unwrap();
-        let owned = state.apply_messages(Cow::Owned(messages), params).unwrap();
+        let owned = state
+            .apply_messages(Cow::Owned(messages), params, WideOwnedMessage::Lazy)
+            .unwrap();
         assert_eq!(owned, borrowed, "{template}");
     }
     let state = ChatTemplateState::new(Some(parts.to_string())).unwrap();
@@ -3651,8 +3661,11 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
     assert_eq!(
         state
             .apply_messages(
-                Cow::Owned(vec![serde_json::json!({"role": "developer", "content": "Be terse."})]),
+                Cow::Owned(vec![
+                    serde_json::json!({"role": "developer", "content": "Be terse."})
+                ]),
                 ChatTemplateParams::default(),
+                WideOwnedMessage::Lazy,
             )
             .unwrap()
             .0,

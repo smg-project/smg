@@ -4117,6 +4117,7 @@ fn render_chat_template(
     messages: Cow<'_, [serde_json::Value]>,
     params: ChatTemplateParams,
     output_len: &RenderedLength,
+    wide: WideOwnedMessage,
 ) -> Result<(String, bool)> {
     if params.continue_final_message {
         return render_continuing_final_message(env, &messages, params, output_len);
@@ -4127,7 +4128,10 @@ fn render_chat_template(
             let input_bytes = estimate_messages_bytes(&messages);
             render_values_sized(
                 env,
-                messages.into_iter().map(OwnedMessage::value).collect(),
+                messages
+                    .into_iter()
+                    .map(|m| OwnedMessage::value(m, wide))
+                    .collect(),
                 params,
                 output_len,
                 input_bytes,
@@ -4205,8 +4209,17 @@ fn render_messages<'a>(
     )
 }
 
-/// Maximum key count stored linearly in [`OwnedMap`] and [`OwnedMessage`] before falling back.
+/// Maximum key count stored linearly in [`OwnedMap`] and hashed-wide [`OwnedMessage`] values.
 const OWNED_MAP_LINEAR_MAX: usize = 16;
+
+/// How owned messages wider than [`OWNED_MAP_LINEAR_MAX`] are handed to Jinja.
+#[derive(Clone, Copy)]
+pub(crate) enum WideOwnedMessage {
+    /// Wrap lazily in [`OwnedMessage`] with linear key lookup.
+    Lazy,
+    /// Convert via `Value::from_serialize` for hashed key lookup unless rewritten.
+    Hashed,
+}
 
 /// Compact JSON object preserving insertion order without hashing.
 struct OwnedMap(Box<[(Value, Value)]>);
@@ -4299,7 +4312,7 @@ struct OwnedMessage<S = Box<[OnceLock<Value>]>> {
 }
 
 impl OwnedMessage {
-    fn value(message: JsonValue) -> Value {
+    fn value(message: JsonValue, wide: WideOwnedMessage) -> Value {
         match message {
             JsonValue::Object(fields) if fields.len() <= OWNED_MESSAGE_INLINE_MAX => {
                 Value::from_object(OwnedMessage {
@@ -4307,13 +4320,18 @@ impl OwnedMessage {
                     values: [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
                 })
             }
-            JsonValue::Object(fields) if fields.len() <= OWNED_MAP_LINEAR_MAX => {
+            JsonValue::Object(fields)
+                if matches!(wide, WideOwnedMessage::Hashed)
+                    && fields.len() > OWNED_MAP_LINEAR_MAX =>
+            {
+                Value::from_serialize(&fields)
+            }
+            JsonValue::Object(fields) => {
                 let values = iter::repeat_with(OnceLock::new)
                     .take(fields.len())
                     .collect();
                 Value::from_object(Self { fields, values })
             }
-            JsonValue::Object(fields) => Value::from_serialize(&fields),
             other => json_to_value(&other),
         }
     }
@@ -4722,8 +4740,14 @@ impl ChatTemplateProcessor {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<String> {
-        render_chat_template(&self.env, Cow::Borrowed(messages), params, &self.output_len)
-            .map(|(prompt, _)| prompt)
+        render_chat_template(
+            &self.env,
+            Cow::Borrowed(messages),
+            params,
+            &self.output_len,
+            WideOwnedMessage::Lazy,
+        )
+        .map(|(prompt, _)| prompt)
     }
 }
 
@@ -5274,7 +5298,7 @@ impl ChatTemplateState {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
-        self.apply_messages(Cow::Borrowed(messages), params)
+        self.apply_messages(Cow::Borrowed(messages), params, WideOwnedMessage::Lazy)
     }
 
     /// [`Self::apply_with_continuation`] on messages the caller may hand
@@ -5285,10 +5309,11 @@ impl ChatTemplateState {
         &self,
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
+        wide: WideOwnedMessage,
     ) -> Result<(String, bool)> {
         let switch = self.kwargs_switch(params.template_kwargs);
         self.template_for(&params)
-            .render_with_continuation(messages, params, switch)
+            .render_with_continuation(messages, params, switch, wide)
     }
 
     /// The template a request renders through (see
@@ -5346,6 +5371,7 @@ impl ChatTemplateState {
         mut messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         switch: Option<bool>,
+        mut wide: WideOwnedMessage,
     ) -> Result<(String, bool)> {
         // A render call carries no template of its own, so the words name
         // what holds for every caller: the model has none, and only its
@@ -5382,6 +5408,7 @@ impl ChatTemplateState {
             && messages.iter().any(needs_text_part_wrap)
         {
             wrap_string_content_in_place(messages.to_mut());
+            wide = WideOwnedMessage::Lazy;
         }
 
         // A template without a `root` branch (the MiniMax templates before
@@ -5395,6 +5422,7 @@ impl ChatTemplateState {
         if !self.root_role_supported {
             if let Some(rewritten) = root_messages_as_system(&messages) {
                 messages = Cow::Owned(rewritten);
+                wide = WideOwnedMessage::Lazy;
             }
         }
 
@@ -5404,6 +5432,7 @@ impl ChatTemplateState {
         if !self.developer_role_supported {
             if let Some(rewritten) = developer_messages_as_system(&messages) {
                 messages = Cow::Owned(rewritten);
+                wide = WideOwnedMessage::Lazy;
             }
         }
 
@@ -5427,11 +5456,11 @@ impl ChatTemplateState {
                     thinking: None,
                     ..params
                 };
-                return render_chat_template(env, messages, params, &self.output_len);
+                return render_chat_template(env, messages, params, &self.output_len, wide);
             }
         }
 
-        render_chat_template(env, messages, params, &self.output_len)
+        render_chat_template(env, messages, params, &self.output_len, wide)
     }
 
     /// Compiles the templates (this one, the `tool_use` one, the processor's)
