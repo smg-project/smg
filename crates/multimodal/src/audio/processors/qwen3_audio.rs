@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     fmt,
     sync::{Arc, OnceLock},
 };
@@ -339,31 +340,33 @@ impl Qwen3AudioProcessor {
         let frontend = self
             .frontend
             .get_or_init(|| Arc::new(MelFrontend::build(&self.params)));
-        let mut scratch = MelScratch::new(frontend, &self.params);
         let mut attention_mask = Vec::with_capacity(batch_size * max_frames);
         let mut feature_lengths = Vec::with_capacity(batch_size);
         let mut token_counts = Vec::with_capacity(batch_size);
         let mut item_sizes = Vec::with_capacity(batch_size);
 
-        for (features, waveform) in all_features.chunks_exact_mut(clip_values).zip(&waveforms) {
-            let feature_length = (waveform.len() / self.params.hop_length).min(max_frames);
-            frontend.log_mel(
-                waveform,
-                feature_length,
-                max_frames,
-                &self.params,
-                &mut scratch,
-                features,
-            );
+        with_mel_scratch(frontend, &self.params, |scratch| {
+            for (features, waveform) in all_features.chunks_exact_mut(clip_values).zip(&waveforms) {
+                let feature_length = (waveform.len() / self.params.hop_length).min(max_frames);
+                frontend.log_mel(
+                    waveform,
+                    feature_length,
+                    max_frames,
+                    &self.params,
+                    scratch,
+                    features,
+                );
 
-            attention_mask.extend((0..max_frames).map(|frame| i64::from(frame < feature_length)));
-            feature_lengths.push(feature_length as i64);
-            token_counts.push(qwen3_audio_output_length(
-                feature_length,
-                self.params.n_window,
-            ));
-            item_sizes.push((self.params.n_mels as u32, feature_length as u32));
-        }
+                attention_mask
+                    .extend((0..max_frames).map(|frame| i64::from(frame < feature_length)));
+                feature_lengths.push(feature_length as i64);
+                token_counts.push(qwen3_audio_output_length(
+                    feature_length,
+                    self.params.n_window,
+                ));
+                item_sizes.push((self.params.n_mels as u32, feature_length as u32));
+            }
+        });
 
         let encoder_input =
             Array3::from_shape_vec((batch_size, self.params.n_mels, max_frames), all_features)
@@ -595,6 +598,61 @@ impl MelScratch {
             power_cols: vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); fft_bins],
         }
     }
+}
+
+/// Bounds on `MelScratch` kept per thread (`<= 512 KiB`).
+const MAX_KEPT_FRAMES: usize = FRAMES_PER_CHUNK * 2048;
+const MAX_KEPT_FFT_SCRATCH: usize = 65_536;
+const MAX_KEPT_POWER_COLS: usize = 1025;
+
+thread_local! {
+    static MEL_SCRATCH: RefCell<Option<MelScratch>> = const { RefCell::new(None) };
+}
+
+fn with_mel_scratch<R>(
+    frontend: &MelFrontend,
+    params: &Qwen3AudioParams,
+    f: impl FnOnce(&mut MelScratch) -> R,
+) -> R {
+    let frames_len = FRAMES_PER_CHUNK * params.n_fft;
+    let fft_len = frontend.fft.get_inplace_scratch_len();
+    let fft_bins = params.n_fft / 2 + 1;
+    let kept = MEL_SCRATCH
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten();
+    let mut scratch = match kept {
+        Some(mut s) => {
+            if s.frames.len() < frames_len {
+                s.frames.reserve_exact(frames_len - s.frames.len());
+                s.frames.resize(frames_len, Complex32::new(0.0, 0.0));
+            }
+            if s.fft_scratch.len() < fft_len {
+                s.fft_scratch.reserve_exact(fft_len - s.fft_scratch.len());
+                s.fft_scratch.resize(fft_len, Complex32::new(0.0, 0.0));
+            }
+            if s.power_cols.len() < fft_bins {
+                s.power_cols.reserve_exact(fft_bins - s.power_cols.len());
+            }
+            s.power_cols
+                .resize(fft_bins, ChunkFrames([0.0; FRAMES_PER_CHUNK]));
+            s
+        }
+        None => MelScratch::new(frontend, params),
+    };
+    let out = f(&mut scratch);
+    if scratch.frames.capacity() <= MAX_KEPT_FRAMES
+        && scratch.fft_scratch.capacity() <= MAX_KEPT_FFT_SCRATCH
+        && scratch.power_cols.capacity() <= MAX_KEPT_POWER_COLS
+    {
+        let _ = MEL_SCRATCH.try_with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(scratch);
+            }
+        });
+    }
+    out
 }
 
 impl MelFrontend {
@@ -1692,5 +1750,155 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("output limit"), "{error}");
+    }
+    /// Pins that `MelScratch` above its `n_fft` cap is dropped, not kept.
+    #[test]
+    fn a_mel_scratch_above_its_bound_is_not_kept() {
+        std::thread::spawn(|| {
+            let wide = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+                n_fft: 4096,
+                ..Qwen3AudioParams::default()
+            });
+            let clip = DecodedAudio {
+                samples: vec![0.1; 16_000],
+                sample_rate: 16_000,
+            };
+            wide.preprocess_decoded_clips(&[&clip]).unwrap();
+            MEL_SCRATCH.with(|slot| {
+                assert!(
+                    slot.borrow().is_none(),
+                    "oversized scratch must not be kept"
+                );
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Pins `MelScratch` reuse across back-to-back clips and mixed `n_fft` sizes.
+    #[test]
+    fn mel_scratch_reuse_matches_fresh_across_lengths_and_n_fft() {
+        std::thread::spawn(|| {
+            let p_def = Qwen3AudioProcessor::default();
+            let p_wide = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+                n_fft: 1024,
+                ..Qwen3AudioParams::default()
+            });
+            let c1 = DecodedAudio {
+                samples: (0..16_000)
+                    .map(|i| (i as f32 * 0.013).sin() * 0.3)
+                    .collect(),
+                sample_rate: 16_000,
+            };
+            let c2 = DecodedAudio {
+                samples: (0..4_123).map(|i| (i as f32 * 0.029).cos() * 0.5).collect(),
+                sample_rate: 16_000,
+            };
+            let want1: Vec<u32> = p_def
+                .preprocess_decoded_clips(&[&c1])
+                .unwrap()
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let _ = p_wide.preprocess_decoded_clips(&[&c1]).unwrap();
+            let got2: Vec<u32> = p_def
+                .preprocess_decoded_clips(&[&c2])
+                .unwrap()
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let got1: Vec<u32> = p_def
+                .preprocess_decoded_clips(&[&c1])
+                .unwrap()
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(got1, want1);
+            // Compare c2 against a fresh thread with no prior MelScratch.
+            let want2: Vec<u32> = std::thread::spawn(move || {
+                Qwen3AudioProcessor::default()
+                    .preprocess_decoded_clips(&[&c2])
+                    .unwrap()
+                    .encoder_input
+                    .as_f32()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect()
+            })
+            .join()
+            .unwrap();
+            assert_eq!(got2, want2);
+        })
+        .join()
+        .unwrap();
+    }
+    /// Pins that `MelScratch` survives in-bound `n_fft` alternation with exact capacity.
+    #[test]
+    fn mel_scratch_survives_in_bound_n_fft_alternation() {
+        std::thread::spawn(|| {
+            let p1024 = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+                n_fft: 1024,
+                ..Qwen3AudioParams::default()
+            });
+            let p2048 = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+                n_fft: 2048,
+                ..Qwen3AudioParams::default()
+            });
+            let p4096 = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+                n_fft: 4096,
+                ..Qwen3AudioParams::default()
+            });
+            let clip = DecodedAudio {
+                samples: vec![0.1; 16_000],
+                sample_rate: 16_000,
+            };
+            p1024.preprocess_decoded_clips(&[&clip]).unwrap();
+            p2048.preprocess_decoded_clips(&[&clip]).unwrap();
+            let ptr_2048 = MEL_SCRATCH.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard.as_ref().expect("1024 -> 2048 must stay kept");
+                assert_eq!(s.power_cols.capacity(), MAX_KEPT_POWER_COLS);
+                assert_eq!(s.frames.capacity(), MAX_KEPT_FRAMES);
+                s.power_cols.as_ptr() as usize
+            });
+            p1024.preprocess_decoded_clips(&[&clip]).unwrap();
+            p2048.preprocess_decoded_clips(&[&clip]).unwrap();
+            MEL_SCRATCH.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard.as_ref().expect("2048 -> 1024 -> 2048 must stay kept");
+                assert_eq!(s.power_cols.capacity(), MAX_KEPT_POWER_COLS);
+                assert_eq!(s.power_cols.as_ptr() as usize, ptr_2048);
+            });
+            p4096.preprocess_decoded_clips(&[&clip]).unwrap();
+            MEL_SCRATCH.with(|slot| {
+                assert!(
+                    slot.borrow().is_none(),
+                    "out-of-bound n_fft must still drop scratch"
+                );
+            });
+            // 1536 -> 2048 is not a doubling: amortized resize overshoots frames,
+            // fft_scratch, and power_cols past exact capacities.
+            let p1536 = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+                n_fft: 1536,
+                ..Qwen3AudioParams::default()
+            });
+            p1536.preprocess_decoded_clips(&[&clip]).unwrap();
+            p2048.preprocess_decoded_clips(&[&clip]).unwrap();
+            MEL_SCRATCH.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard.as_ref().expect("1536 -> 2048 must stay kept");
+                assert_eq!(s.frames.capacity(), MAX_KEPT_FRAMES);
+                assert_eq!(s.power_cols.capacity(), MAX_KEPT_POWER_COLS);
+                assert_eq!(s.fft_scratch.capacity(), s.fft_scratch.len());
+            });
+        })
+        .join()
+        .unwrap();
     }
 }

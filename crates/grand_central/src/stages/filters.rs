@@ -887,6 +887,15 @@ impl RowTests {
         self.0 & Self::HEALTHY != 0 && !cx.stalled.is_empty()
     }
 
+    /// Whether the row's own bits pass every test in this set. The caller must have
+    /// folded `cx.overload_lifted` and ruled out `NotTried` via [`Self::asked`].
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn keeps_row(self, c: &Candidate) -> bool {
+        debug_assert!(!self.tests_tried(), "asked set still holds NotTried");
+        (row_word(c) ^ Self::KEPT_BY) & self.0 == 0
+    }
+
     /// Whether every filter of the set keeps the row, as each one's own
     /// `keep` answers. The four that read a row's own bits are asked in
     /// one compare of the row's word with the set, whatever the set holds.

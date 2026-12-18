@@ -24,8 +24,8 @@ use crate::{
     },
     chat_template::{
         load_chat_template_from_file, python_isspace, ChatTemplateContentFormat,
-        ChatTemplateParams, ChatTemplateState, ConfigChatTemplates, PreparedTools, ThinkingKeyName,
-        ThinkingToggle,
+        ChatTemplateParams, ChatTemplateState, ConfigChatTemplates, PreparedTools, TemplateFailure,
+        ThinkingKeyName, ThinkingToggle,
     },
     encode_path::{self, EncodePath},
     encoders::{
@@ -35,7 +35,7 @@ use crate::{
             apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt, KimiXtml,
             RenderedXtml, SYSTEM_REWRITES,
         },
-        marks, PromptSegment, RendererProfile, TemplateAnswers,
+        marks, mistral_v15, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template, Readings},
@@ -46,7 +46,7 @@ use crate::{
     traits::{
         past_emitted, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob, Encoder, Encoding,
         IncrementalDecoder, PromptEncoding, RendererCapabilities, SpecialTokens, TokenIdType,
-        Tokenizer as TokenizerTrait,
+        Tokenizer as TokenizerTrait, ToolTurn,
     },
 };
 
@@ -57,6 +57,11 @@ enum Renderer {
     /// Kimi-K3 and Kimi-K3.1 render their prompt entirely in the native XTML
     /// encoder (no Jinja chat template). See [`crate::encoders::kimi_k3_xtml`].
     KimiXtml(KimiXtml),
+    /// Mistral v15 `tekken.json` checkpoints (`config.version == "v15"`) that
+    /// ship no chat template (NemoChonk) render prompts natively with
+    /// `[MODEL_SETTINGS]`; a template shipped, given at load or set later takes
+    /// precedence. See [`crate::encoders::mistral_v15`].
+    MistralV15,
 }
 
 impl Renderer {
@@ -66,6 +71,7 @@ impl Renderer {
         match self {
             Self::Jinja | Self::KimiK25Tools => None,
             Self::KimiXtml(model) => Some(model.profile()),
+            Self::MistralV15 => Some(mistral_v15::PROFILE),
         }
     }
 }
@@ -79,10 +85,11 @@ const CL100K_BASE_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N
 /// The split patterns the crate ships. A test builds the file's own encoder
 /// from each, so a load that leaves that encoder unbuilt takes one of them
 /// as it is; any other pattern is compiled at such a load.
-const SHIPPED_PATTERNS: [&str; 3] = [
+const SHIPPED_PATTERNS: [&str; 4] = [
     CL100K_BASE_PATTERN,
     kimi_k2_tokenizer::KIMI_K2_PATTERN,
     tekken::PATTERN,
+    tekken::V15_PATTERN,
 ];
 
 type Rank = u32;
@@ -411,6 +418,12 @@ pub struct TiktokenTokenizer {
     /// `controls`): its templates are marked by their source, a replaced
     /// one too. Any other vocabulary's template is judged by itself.
     structural_controls: bool,
+    /// The `model_settings_builder` block from a v15 `tekken.json`, read by
+    /// [`Renderer::MistralV15`].
+    model_settings_builder: Option<tekken::ModelSettingsBuilder>,
+    /// The first of [`mistral_v15::CONTROLS`] a v15 file does not name: a
+    /// render under [`Renderer::MistralV15`] fails on it.
+    missing_control: Option<&'static str>,
 }
 
 /// The matcher over `spellings`, the added tokens of a vocabulary with their
@@ -454,6 +467,10 @@ struct FileVocabulary<K> {
     /// render under the backend's structural form (see
     /// [`TiktokenTokenizer::controls`]).
     structural_controls: bool,
+    /// `tekken.json`'s `config.version`, when present (e.g. `"v15"`).
+    tekken_version: Option<String>,
+    /// `tekken.json`'s `model_settings_builder` block as written, when present.
+    model_settings_builder: Option<Box<serde_json::value::RawValue>>,
 }
 
 /// Supported Tiktoken models
@@ -534,6 +551,8 @@ impl TiktokenTokenizer {
             special_tokens_marked: None,
             kept: None,
             structural_controls: false,
+            model_settings_builder: None,
+            missing_control: None,
         })
     }
 
@@ -623,6 +642,8 @@ impl TiktokenTokenizer {
                 // The same file gives the pattern and the piece rule.
                 checkpoint_pieces: kimi,
                 structural_controls: false,
+                tekken_version: None,
+                model_settings_builder: None,
             },
             dir,
             chat_template_path,
@@ -691,6 +712,8 @@ impl TiktokenTokenizer {
                 checkpoint_pieces: false,
                 // The file's own reader writes control tokens structurally.
                 structural_controls: true,
+                tekken_version: file.version,
+                model_settings_builder: file.model_settings_builder,
             },
             dir,
             chat_template_path,
@@ -720,6 +743,8 @@ impl TiktokenTokenizer {
             bos,
             checkpoint_pieces,
             structural_controls,
+            tekken_version,
+            model_settings_builder,
         } = vocabulary;
 
         // The added tokens by text: the order the direct encoder takes them
@@ -885,8 +910,32 @@ impl TiktokenTokenizer {
             }),
         );
 
-        // Detect which chat-template renderer to use based on config.json::architectures
-        let renderer = detect_renderer_from_config(dir);
+        // Detect which chat-template renderer to use: a v15 file with no chat
+        // template (the caller's, the config's or the directory's) selects the
+        // native Mistral v15 renderer; a v15 checkpoint that ships a template
+        // (Mistral Medium 3.5, Small 4) renders through it, as the reference
+        // of the checkpoints that ship one is their template. Other files fall
+        // back to `config.json::architectures`.
+        let renderer = if tekken::is_v15(tekken_version.as_deref()) && !chat_template.is_some() {
+            tracing::debug!(?dir, "selected MistralV15 chat-template renderer");
+            Renderer::MistralV15
+        } else {
+            detect_renderer_from_config(dir)
+        };
+        // Only the native renderer reads the builder: checked here, so a v15
+        // checkpoint that renders through its template loads whatever it holds.
+        let model_settings_builder = match renderer {
+            Renderer::MistralV15 => Some(tekken::model_settings_builder(
+                model_settings_builder.as_deref(),
+            )?),
+            Renderer::Jinja | Renderer::KimiK25Tools | Renderer::KimiXtml(_) => None,
+        };
+        let missing_control = match renderer {
+            Renderer::MistralV15 => mistral_v15::CONTROLS
+                .into_iter()
+                .find(|control| !specials.contains_key(*control)),
+            Renderer::Jinja | Renderer::KimiK25Tools | Renderer::KimiXtml(_) => None,
+        };
 
         // The templates of a vocabulary whose own reader writes control
         // tokens structurally are compiled marked over the special spellings
@@ -926,7 +975,7 @@ impl TiktokenTokenizer {
             checkpoint_pieces,
             tools_key_sorted: match renderer {
                 Renderer::KimiK25Tools => true,
-                Renderer::KimiXtml(_) => false,
+                Renderer::KimiXtml(_) | Renderer::MistralV15 => false,
                 Renderer::Jinja => checkpoint_pieces,
             },
             bos,
@@ -934,6 +983,8 @@ impl TiktokenTokenizer {
             special_tokens_marked,
             kept: None,
             structural_controls,
+            model_settings_builder,
+            missing_control,
         };
         tokenizer.mark_built_controls();
         if let Some(native) = &tokenizer.native {
@@ -1087,6 +1138,13 @@ impl TiktokenTokenizer {
         }
     }
 
+    /// Whether [`Self::render`] writes control tokens between marks (`marks::START`
+    /// and `marks::END`), either because the Jinja template was compiled marked or
+    /// because the native Mistral v15 renderer emits marked controls directly.
+    fn uses_marked_render(&self) -> bool {
+        self.chat_template.marked() || matches!(self.renderer, Renderer::MistralV15)
+    }
+
     /// `apply_chat_template`, also saying whether the prompt continues the
     /// final message (see `ChatTemplateState::apply_with_continuation`).
     fn apply_with_continuation(
@@ -1097,7 +1155,7 @@ impl TiktokenTokenizer {
         let (text, continued_final_message) = self.render(messages, params)?;
         // A marked render (see `controls`) is the flat prompt once its marks
         // are gone.
-        let text = if self.chat_template.marked() {
+        let text = if self.uses_marked_render() {
             marks::strip(&text).into_owned()
         } else {
             text
@@ -1123,7 +1181,7 @@ impl TiktokenTokenizer {
             &params,
             self.special_tokens_marked
                 .as_ref()
-                .filter(|_| self.chat_template.marked()),
+                .filter(|_| self.uses_marked_render()),
             &self.special_tokens,
         );
         let params = inputs.split(params);
@@ -1161,6 +1219,17 @@ impl TiktokenTokenizer {
                 apply_kimi_k3_xtml_with_effort_default(model, &messages, &params)?,
                 false,
             )),
+            Renderer::MistralV15 => {
+                // The checkpoint's fault, whatever the request: a template
+                // failure, as a template that cannot render is.
+                if let Some(control) = self.missing_control {
+                    return Err(TemplateFailure::new(format!(
+                        "tekken.json names no {control} special token, which the Mistral v15 renderer writes"
+                    ))
+                    .into());
+                }
+                mistral_v15::render_marked(&messages, &params, self.model_settings_builder.as_ref())
+            }
         }
     }
 
@@ -1948,10 +2017,10 @@ impl TokenizerTrait for TiktokenTokenizer {
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
         let Renderer::KimiXtml(model) = self.renderer else {
-            // A marked template (see `controls`): the prompt is encoded by
-            // segments, so that a control spelling typed in a message stays
-            // text.
-            if self.chat_template.marked() {
+            // A marked template or native marked renderer (see `controls`):
+            // the prompt is encoded by segments, so that a control spelling
+            // typed in a message stays text.
+            if self.uses_marked_render() {
                 return self.apply_marked_with_encoding(messages, params, assistant_prefix);
             }
             let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
@@ -2033,6 +2102,14 @@ impl TokenizerTrait for TiktokenTokenizer {
                 self.chat_template_content_format_for_request(has_tools)
                     == ChatTemplateContentFormat::String,
             ),
+            Renderer::MistralV15 => None,
+        }
+    }
+
+    fn rendered_tool_result_order(&self, turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+        match self.renderer {
+            Renderer::MistralV15 => mistral_v15::rendered_tool_result_order(turns),
+            Renderer::Jinja | Renderer::KimiK25Tools | Renderer::KimiXtml(_) => None,
         }
     }
 
@@ -2092,6 +2169,14 @@ impl TokenizerTrait for TiktokenTokenizer {
         let controls = self.controls.as_ref().filter(|_| self.structural_controls);
         self.chat_template.replace_marked(template, controls)?;
         self.mark_built_controls();
+        // A template given to a v15 checkpoint renders as one given at load
+        // does: through the template, not the native renderer.
+        if matches!(self.renderer, Renderer::MistralV15) {
+            self.renderer = Renderer::Jinja;
+            self.profile = self.renderer.profile();
+            self.tools_key_sorted = self.checkpoint_pieces;
+            self.missing_control = None;
+        }
         Ok(())
     }
 }

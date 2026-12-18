@@ -1678,6 +1678,9 @@ struct OverlapTuning<'a> {
 
 impl LoadBalancingPolicy for CacheAwarePolicy {
     fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
+        if super::is_pre_admitted() {
+            return self.select_worker_pre_admitted(workers, info);
+        }
         // The event-driven decision over a large pool reads the holders of
         // the request's blocks and a bounded sample of the rest; every other
         // path, and a pool the sample would cover anyway, reads the pool.
@@ -1817,9 +1820,6 @@ impl CacheAwarePolicy {
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
-        let request_text = info.request_text;
-        let request_tokens = info.tokens;
-
         // Single O(workers) gather: read each worker once via routing_state()
         // (status + load + processed + overload veto under one ArcSwap guard),
         // replacing the former separate passes whose per-worker guard traffic
@@ -1854,6 +1854,41 @@ impl CacheAwarePolicy {
             return None;
         }
         let spill = spill_acc.finish(healthy_indices.len(), load_ctx, Some(&healthy_indices));
+        self.select_worker_admitted(workers, info, loads.as_deref(), &healthy_indices, spill)
+    }
+
+    #[cold]
+    fn select_worker_pre_admitted(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+    ) -> Option<usize> {
+        if workers.is_empty() {
+            return None;
+        }
+        let loads = self.active_load_snapshot();
+        let load_ctx = loads.as_deref().map(|s| (s, Instant::now()));
+        let mut healthy_indices = Vec::with_capacity(workers.len());
+        let mut spill_acc = SpillAccumulator::new();
+        for (idx, worker) in workers.iter().enumerate() {
+            healthy_indices.push(idx);
+            spill_acc.observe(worker, worker.load(), load_ctx);
+        }
+        let spill = spill_acc.finish(healthy_indices.len(), load_ctx, Some(&healthy_indices));
+        self.select_worker_admitted(workers, info, loads.as_deref(), &healthy_indices, spill)
+    }
+
+    #[inline(always)]
+    fn select_worker_admitted(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+        loads: Option<&LoadSnapshot>,
+        healthy_indices: &[usize],
+        spill: SpillPoolContext<'_>,
+    ) -> Option<usize> {
+        let request_text = info.request_text;
+        let request_tokens = info.tokens;
 
         // Determine the model for this set of workers (router pre-filters by model)
         // All workers should be from the same model
@@ -1862,14 +1897,14 @@ impl CacheAwarePolicy {
         // Hash mode: TTL'd exact-match placement index; the radix trees are
         // neither consulted nor populated.
         if self.config.cache_index == CacheIndexKind::Hash {
-            return self.select_worker_hash(workers, info, &healthy_indices, spill, model_id);
+            return self.select_worker_hash(workers, info, healthy_indices, spill, model_id);
         }
 
         // Abandon cache affinity fleet-wide only under backend KV pressure;
         // request-count and waiting-queue pressure are applied per request to
         // the selected candidate inside each affinity path.
-        if self.is_kv_imbalanced(workers, &healthy_indices, loads.as_deref()) {
-            return self.select_worker_fallback(workers, info, &healthy_indices, model_id);
+        if self.is_kv_imbalanced(workers, healthy_indices, loads) {
+            return self.select_worker_fallback(workers, info, healthy_indices, model_id);
         }
 
         // Cache-aware routing when balanced — three types (mutually exclusive):
@@ -1885,7 +1920,7 @@ impl CacheAwarePolicy {
                 self.select_worker_event_driven(
                     workers,
                     tokens,
-                    &healthy_indices,
+                    healthy_indices,
                     spill,
                     &index,
                     info,
@@ -1894,7 +1929,7 @@ impl CacheAwarePolicy {
                 self.select_worker_with_tokens(
                     workers,
                     tokens,
-                    &healthy_indices,
+                    healthy_indices,
                     spill,
                     model_id,
                     info,
@@ -1902,7 +1937,7 @@ impl CacheAwarePolicy {
             }
         } else {
             let text = request_text.unwrap_or("");
-            self.select_worker_with_text(workers, text, &healthy_indices, spill, model_id, info)
+            self.select_worker_with_text(workers, text, healthy_indices, spill, model_id, info)
         }
     }
 
@@ -2505,7 +2540,7 @@ impl CacheAwarePolicy {
             };
             let worker = &workers[idx];
             let state = worker.routing_state();
-            if !info.admits(state) {
+            if !super::is_pre_admitted() && !info.admits(state) {
                 continue;
             }
             let indexed = table.rows().id_at[row].map(|id| indexer.worker_block_count(id));
@@ -2638,7 +2673,7 @@ impl CacheAwarePolicy {
             };
             let worker = &workers[idx];
             let state = worker.routing_state();
-            if !info.admits(state) {
+            if !super::is_pre_admitted() && !info.admits(state) {
                 continue;
             }
             let indexed = table.rows().id_at[row].map_or(0, |id| indexer.worker_block_count(id));
@@ -3434,7 +3469,7 @@ impl CacheAwarePolicy {
             let Some(idx) = table.candidate(id, workers) else {
                 continue;
             };
-            if !info.admits(workers[idx].routing_state()) {
+            if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
                 continue;
             }
             group.push(OverlapCandidate {
@@ -3480,7 +3515,7 @@ impl CacheAwarePolicy {
             let Some(idx) = table.candidate(id, workers) else {
                 continue;
             };
-            if !info.admits(workers[idx].routing_state()) {
+            if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
                 continue;
             }
             candidates.push(OverlapCandidate {
