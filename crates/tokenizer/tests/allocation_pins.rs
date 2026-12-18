@@ -990,7 +990,7 @@ fn a_token_more_costs_the_load_of_a_byte_fallback_file_no_string() {
             allocations_during(|| HuggingFaceTokenizer::from_file(path_str).expect("the tokenizer"))
         })
     };
-    // Warm one-time process statics before measuring the difference.
+    // Warm one-time process initializers before measuring the difference.
     let _ = load(&common::WORD_MARK_MERGES);
     // A caller's rayon pool is the seed's (`vocabulary_seed_proven`), so on a
     // pool of one thread the seed keys every entry on the counted thread.
