@@ -5594,4 +5594,184 @@ mod tests {
             FOR_NORM_CALLS.with(Cell::get)
         }
     }
+
+    /// Pins `F32PatchFormula` reproduction (uniform, distinct-channel, FMA), rejection, and writes.
+    #[test]
+    fn f32_patch_formula_reproduces_every_byte_and_rejects_mismatched_tables() {
+        let build_levels = |mean: [f64; 3], std: [f64; 3]| -> [[[u8; 4]; 256]; 3] {
+            std::array::from_fn(|ch| {
+                let inv = 1.0 / std[ch];
+                std::array::from_fn(|lv| {
+                    let rescaled = (lv as f64 / 255.0) as f32;
+                    let centred = (f64::from(rescaled) - mean[ch]) as f32;
+                    ((f64::from(centred) * inv) as f32).to_le_bytes()
+                })
+            })
+        };
+        let norms = [
+            ([0.5_f64; 3], [0.5_f64; 3]),
+            ([0.5_f64, 0.25, 0.75], [0.5_f64, 0.5, 0.25]),
+        ];
+        for (mean, std) in norms {
+            let levels = build_levels(mean, std);
+            let formula = F32PatchFormula::reproducing(mean, std, &levels);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let formula = formula.expect("norm must reproduce every f32 byte");
+                for ch in 0..3 {
+                    let mut bad = levels;
+                    bad[ch][127][0] ^= 1;
+                    assert!(
+                        F32PatchFormula::reproducing(mean, std, &bad).is_none(),
+                        "1-ULP mismatch on channel {ch} must be rejected"
+                    );
+                }
+                let src = lcg_bytes(65, 19);
+                for len in 0..=65 {
+                    for (ch, ch_levels) in levels.iter().enumerate() {
+                        let mut got = vec![0xA5u8; len * 4];
+                        formula.write_run(&mut got, &src[..len], ch);
+                        let want: Vec<u8> = src[..len]
+                            .iter()
+                            .flat_map(|&b| ch_levels[usize::from(b)])
+                            .collect();
+                        assert_eq!(got, want, "write_run len={len} ch={ch}");
+                    }
+                }
+                for patch in [1usize, 3, 7, 8, 14, 15, 16, 17, 20] {
+                    for (w, h) in [
+                        (1, 1),
+                        (1, patch + 3),
+                        (patch + 3, 1),
+                        (2 * patch + 5, 2 * patch + 3),
+                    ] {
+                        let (gw, gh) = (w.div_ceil(patch), h.div_ceil(patch));
+                        let layout = PatchGrid {
+                            image: (w, h),
+                            grid: (gw, gh),
+                            patch,
+                        };
+                        let rgb = lcg_bytes(w * h * 3, (patch * 31 + w) as u32);
+                        let mut got = vec![0xA5u8; gw * gh * 3 * patch * patch * 4];
+                        formula.write_patches(&mut got, &rgb, &layout);
+                        let mut want = Vec::with_capacity(got.len());
+                        for py in 0..gh {
+                            for px in 0..gw {
+                                for ch in 0..3 {
+                                    for r in 0..patch {
+                                        for c in 0..patch {
+                                            let (y, x) = (py * patch + r, px * patch + c);
+                                            let v = if y < h && x < w {
+                                                rgb[(y * w + x) * 3 + ch]
+                                            } else {
+                                                0
+                                            };
+                                            want.extend_from_slice(&levels[ch][usize::from(v)]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(got, want, "write_patches patch={patch} {w}x{h}");
+                    }
+                }
+            } else {
+                assert!(formula.is_none());
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            assert!(formula.is_none());
+        }
+
+        // std=1/255: byte 128 is 0x3f00007f with FMA vs 0x3f000000 without.
+        let (fma_mean, fma_std) = ([0.5_f64; 3], [1.0 / 255.0; 3]);
+        let slope = (2.0_f64.powi(-30) / fma_std[0]) as f32;
+        let intercept = (-fma_mean[0] / fma_std[0]) as f32;
+        let fma_levels: [[[u8; 4]; 256]; 3] =
+            [std::array::from_fn(|b| ((((b as u32) * 0x0101_0101) >> 2) + 1) as f32)
+                .map(|u| u.mul_add(slope, intercept).to_le_bytes()); 3];
+        let sep_levels: [[[u8; 4]; 256]; 3] =
+            [std::array::from_fn(|b| ((((b as u32) * 0x0101_0101) >> 2) + 1) as f32)
+                .map(|u| (u * slope + intercept).to_le_bytes()); 3];
+        assert_eq!(fma_levels[0][128], 0x3f00_007f_u32.to_le_bytes());
+        assert_eq!(sep_levels[0][128], 0x3f00_0000_u32.to_le_bytes());
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // A build with AVX2 on for all of its code runs the scalar mul+add (`affine_dispatch!`).
+            let has_fma =
+                std::arch::is_x86_feature_detected!("fma") && !cfg!(target_feature = "avx2");
+            let (accepted, rejected) = if has_fma {
+                (&fma_levels, &sep_levels)
+            } else {
+                (&sep_levels, &fma_levels)
+            };
+            let formula = F32PatchFormula::reproducing(fma_mean, fma_std, accepted)
+                .expect("active AVX2 kernel must reproduce its own rounding table");
+            assert!(
+                F32PatchFormula::reproducing(fma_mean, fma_std, rejected).is_none(),
+                "mismatched FMA vs separate rounding table must be rejected"
+            );
+            // Verify gathered write_patches matches the selected rounding on every byte 0..=255.
+            let (w, h, patch) = (17usize, 15usize, 14usize);
+            let (gw, gh) = (w.div_ceil(patch), h.div_ceil(patch));
+            let layout = PatchGrid {
+                image: (w, h),
+                grid: (gw, gh),
+                patch,
+            };
+            let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i % 256) as u8).collect();
+            let mut got = vec![0xA5u8; gw * gh * 3 * patch * patch * 4];
+            formula.write_patches(&mut got, &rgb, &layout);
+            let mut want = Vec::with_capacity(got.len());
+            for py in 0..gh {
+                for px in 0..gw {
+                    for ch in 0..3 {
+                        for r in 0..patch {
+                            for c in 0..patch {
+                                let (y, x) = (py * patch + r, px * patch + c);
+                                let v = if y < h && x < w {
+                                    rgb[(y * w + x) * 3 + ch]
+                                } else {
+                                    0
+                                };
+                                want.extend_from_slice(&accepted[ch][usize::from(v)]);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(got, want, "gathered write_patches must match FMA selection");
+        } else {
+            assert!(F32PatchFormula::reproducing(fma_mean, fma_std, &fma_levels).is_none());
+            assert!(F32PatchFormula::reproducing(fma_mean, fma_std, &sep_levels).is_none());
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert!(F32PatchFormula::reproducing(fma_mean, fma_std, &fma_levels).is_none());
+            assert!(F32PatchFormula::reproducing(fma_mean, fma_std, &sep_levels).is_none());
+        }
+    }
+
+    /// Pins `F32PatchFormula::write_run`'s length debug assertion on mismatched buffers.
+    #[cfg(all(debug_assertions, target_arch = "x86_64"))]
+    #[test]
+    #[should_panic(expected = "f32 run length mismatch")]
+    fn f32_patch_formula_write_run_refuses_mismatched_lengths() {
+        assert!(
+            std::arch::is_x86_feature_detected!("avx2"),
+            "f32 run length mismatch"
+        );
+        let (mean, std) = ([0.5_f64; 3], [0.5_f64; 3]);
+        let levels: [[[u8; 4]; 256]; 3] = std::array::from_fn(|ch| {
+            let inv = 1.0 / std[ch];
+            std::array::from_fn(|lv| {
+                let rescaled = (lv as f64 / 255.0) as f32;
+                let centred = (f64::from(rescaled) - mean[ch]) as f32;
+                ((f64::from(centred) * inv) as f32).to_le_bytes()
+            })
+        });
+        let formula = F32PatchFormula::reproducing(mean, std, &levels).unwrap();
+        let src = [0u8; 17];
+        let mut dst = vec![0u8; (src.len() + 4) * 4];
+        formula.write_run(&mut dst, &src, 0);
+    }
 }

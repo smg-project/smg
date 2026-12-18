@@ -1695,7 +1695,7 @@ mod tests {
                 EncoderDtype::Float32,
             ] {
                 let label = format!("patch {patch} height {height} {dtype}");
-                let planes = formula && dtype == EncoderDtype::BFloat16 && (8..16).contains(&patch);
+                let planes = dtype == EncoderDtype::BFloat16 && formula && (8..16).contains(&patch);
                 let before = split_counts();
                 let wire = execution::on_caller(|| preprocess_wire(params, &[&image], None, dtype))
                     .unwrap()
@@ -1819,6 +1819,267 @@ mod tests {
                 wire == by_tables.as_flattened(),
                 "{label}: the request's wire"
             );
+        }
+    }
+
+    /// Pins `float32` formula road selection, dirty-buffer parity, and zero-sided errors.
+    #[test]
+    fn float32_wire_formula_matches_tables_across_roads_edges_and_dirty_buffers() {
+        let clip_mean = [0.48145466, 0.4578275, 0.40821073];
+        let clip_std = [0.26862954, 0.26130258, 0.27577711];
+        let clip_levels =
+            normalized_levels(&clip_mean, &clip_std).map(|ch| ch.map(f32::to_le_bytes));
+        assert!(F32PatchFormula::reproducing(clip_mean, clip_std, &clip_levels).is_none());
+
+        let norms = [
+            ([0.5_f64; 3], [0.5_f64; 3]),
+            ([0.5_f64, 0.25, 0.75], [0.5_f64, 0.5, 0.25]),
+        ];
+        for (mean, std) in norms {
+            let f32_levels = normalized_levels(&mean, &std);
+            for patch in [1usize, 7, 8, 14, 15, 16, 17] {
+                let mut params = params_with_patch(patch);
+                params.mean = mean;
+                params.std = std;
+                let cache = MoonVitF32Road::default();
+                let (road, levels) = cache.get_or_init(&params).unwrap();
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    assert!(matches!(road, PatchRoadF32::Gathered(_)), "patch={patch}");
+                }
+                for (w, h, extra_col) in [
+                    (1usize, 1usize, 0usize),
+                    (1, 30, 0),
+                    (30, 1, 0),
+                    (patch, patch, 0),
+                    (patch, patch, 1),
+                    (patch.saturating_sub(1).max(1), patch, 0),
+                    (patch, patch.saturating_sub(1).max(1), 0),
+                    (patch + 1, patch + 1, 0),
+                    (2 * patch + 5, 2 * patch + 3, 0),
+                ] {
+                    let gw = w.div_ceil(patch) + extra_col;
+                    let gh = h.div_ceil(patch);
+                    let layout = PatchGrid {
+                        image: (w, h),
+                        grid: (gw, gh),
+                        patch,
+                    };
+                    let rgb = generated_bytes(w * h * 3, (patch * 101 + w * 7 + h) as u32);
+                    let elems = gw * gh * 3 * patch * patch;
+                    let mut got = vec![0xA5u8; elems * 4];
+                    match road {
+                        PatchRoadF32::Gathered(formula) => {
+                            formula.write_patches(&mut got, &rgb, &layout);
+                        }
+                        PatchRoadF32::Tables => {
+                            write_wire_patches(
+                                &rgb,
+                                (w, h),
+                                (gw, gh),
+                                patch,
+                                levels,
+                                got.as_chunks_mut::<4>().0,
+                            );
+                        }
+                    }
+                    // Independent expected bytes via `write_patches` prove Tables overwrites.
+                    let mut want_f32 = Vec::with_capacity(elems);
+                    write_patches(&rgb, (w, h), (gw, gh), patch, &f32_levels, &mut want_f32);
+                    let want: Vec<u8> = want_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    assert_eq!(
+                        got, want,
+                        "dirty 0xA5 f32 wire mismatch patch={patch} {w}x{h} extra={extra_col}"
+                    );
+                }
+            }
+        }
+
+        // Mixed-size batches (1, 2, 10) and zero-sided refusals match `preprocess`.
+        let p14 = params_with_patch(14);
+        let imgs: Vec<DynamicImage> = [
+            (1u32, 1u32),
+            (1, 29),
+            (29, 1),
+            (14, 14),
+            (15, 13),
+            (28, 28),
+            (37, 29),
+            (56, 42),
+            (63, 19),
+            (80, 50),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (w, h))| {
+            DynamicImage::ImageRgb8(
+                RgbImage::from_raw(w, h, generated_bytes((w * h * 3) as usize, i as u32 + 3))
+                    .unwrap(),
+            )
+        })
+        .collect();
+        for count in [1usize, 2, 10] {
+            let refs: Vec<&DynamicImage> = imgs[..count].iter().collect();
+            let got = preprocess_wire(p14, &refs, None, EncoderDtype::Float32)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            let want = preprocess(p14, &refs, None)
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            assert_eq!(got, want, "mixed batch count={count}");
+        }
+        for (w, h) in [(0u32, 0u32), (0, 14), (14, 0)] {
+            let empty = DynamicImage::ImageRgb8(RgbImage::new(w, h));
+            let wire_err = preprocess_wire(p14, &[&empty], None, EncoderDtype::Float32)
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            let ref_err = preprocess(p14, &[&empty], None).unwrap_err().to_string();
+            assert_eq!(wire_err, ref_err, "zero-sided {w}x{h}");
+        }
+    }
+
+    thread_local! {
+        /// Count of `F32PatchFormula::reproducing` proofs run on this thread.
+        pub(super) static F32_PROOF_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Pins that `float32` road proof runs once per processor across many requests
+    /// and that two processors with distinct configs alive at once keep separate roads.
+    #[test]
+    fn float32_road_proves_once_and_isolates_distinct_processor_configs() {
+        use crate::vision::{
+            processors::{KimiK25Processor, KimiK3Processor},
+            VisionPreProcessor,
+        };
+
+        let img = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(31, 29, generated_bytes(31 * 29 * 3, 19)).unwrap(),
+        );
+        let custom_cfg = PreProcessorConfig {
+            image_mean: Some(vec![0.481_454_66, 0.457_827_5, 0.408_210_73]),
+            image_std: Some(vec![0.268_629_54, 0.261_302_58, 0.275_777_11]),
+            ..Default::default()
+        };
+
+        let k25_def = KimiK25Processor::new();
+        let k25_cus = KimiK25Processor::from_preprocessor_config(&custom_cfg);
+        let k3_def = KimiK3Processor::new();
+        let k3_cus = KimiK3Processor::from_preprocessor_config(&custom_cfg);
+
+        // Non-float32 requests must not run the float32 proof.
+        let before = F32_PROOF_CALLS.get();
+        let _ = k25_def.preprocess_wire(&[&img], EncoderDtype::BFloat16);
+        let _ = k3_def.preprocess_wire(&[&img], EncoderDtype::Float16);
+        assert_eq!(F32_PROOF_CALLS.get() - before, 0);
+
+        let want_k25_def = k25_def
+            .preprocess(&[&img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let want_k25_cus = k25_cus
+            .preprocess(&[&img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let want_k3_def = k3_def
+            .preprocess(&[&img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let want_k3_cus = k3_cus
+            .preprocess(&[&img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        assert_ne!(want_k25_def, want_k25_cus);
+
+        // Interleave 6 requests across all four processors: exactly 4 proofs total (1 each).
+        let before = F32_PROOF_CALLS.get();
+        for rep in 0..6 {
+            for (label, proc, want) in [
+                (
+                    "k25_def",
+                    &k25_def as &dyn VisionPreProcessor,
+                    &want_k25_def,
+                ),
+                (
+                    "k25_cus",
+                    &k25_cus as &dyn VisionPreProcessor,
+                    &want_k25_cus,
+                ),
+                ("k3_def", &k3_def as &dyn VisionPreProcessor, &want_k3_def),
+                ("k3_cus", &k3_cus as &dyn VisionPreProcessor, &want_k3_cus),
+            ] {
+                let got = proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap();
+                assert_eq!(&got, want, "{label} rep={rep}");
+            }
+        }
+        assert_eq!(
+            F32_PROOF_CALLS.get() - before,
+            4,
+            "must prove once per processor"
+        );
+
+        // Cloning a processor starts an empty cache and produces identical bytes.
+        let k25_clone = k25_def.clone();
+        let before_clone = F32_PROOF_CALLS.get();
+        for _ in 0..3 {
+            let got = k25_clone
+                .preprocess_wire(&[&img], EncoderDtype::Float32)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .unwrap();
+            assert_eq!(got, want_k25_def);
+        }
+        assert_eq!(F32_PROOF_CALLS.get() - before_clone, 1);
+
+        // Debug output omits the 3 KiB level table (~14 KB) once initialized.
+        assert!(format!("{k25_def:?}").len() < 1024);
+        assert!(format!("{k3_def:?}").len() < 1024);
+
+        // Reusing a cached road with any mismatched mean[0..3], std[0..3], or patch_size refuses.
+        for base_mean in [[0.5_f64; 3], [0.481_454_66, 0.457_827_5, 0.408_210_73]] {
+            let mut base = params_with_patch(14);
+            base.mean = base_mean;
+            let road = MoonVitF32Road::default();
+            super::preprocess_wire(base, &[&img], None, EncoderDtype::Float32, &road)
+                .unwrap()
+                .unwrap();
+            let mut cases = Vec::with_capacity(7);
+            for ch in 0..3 {
+                let mut m = base;
+                m.mean[ch] += 0.1;
+                cases.push(("mean", ch, m));
+                let mut s = base;
+                s.std[ch] += 0.1;
+                cases.push(("std", ch, s));
+            }
+            let mut bad_patch = base;
+            bad_patch.patch_size = 16;
+            cases.push(("patch_size", 0, bad_patch));
+            for (field, ch, other) in cases {
+                let err =
+                    super::preprocess_wire(other, &[&img], None, EncoderDtype::Float32, &road)
+                        .unwrap()
+                        .unwrap_err();
+                assert!(
+                    matches!(&err, TransformError::ShapeError(m) if m.contains("params mismatch")),
+                    "{field}[{ch}]: expected mismatch refusal, got {err:?}"
+                );
+            }
         }
     }
 }
