@@ -12,7 +12,7 @@ use crate::files::DOCUMENT_BYTES;
 const SPEC_BUILT_BYTES: usize = 80 * DOCUMENT_BYTES;
 
 /// Reads a policy spec's YAML bytes into JSON values for `cell::spec_change::same_spec`,
-/// `cell::mutants`, `invariants`, and `coverage`.
+/// `cell::mutants`, and `coverage`.
 ///
 /// Soundness rule for `same_spec`: this reader must never accept a file that
 /// the gateway's YAML reader (`crates/grand_central/src/document/operator/reader.rs`,

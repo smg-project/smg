@@ -1,31 +1,21 @@
 //! The rules every cell's run keeps, whatever the cell expects. Each is read
 //! once the script has ended and the gateway has come to rest, from the mock
 //! workers' own counts and the gateway's metrics page. Each finding names its
-//! rule and its numbers. An unreadable rule returns an error so callers can
-//! keep harness failures apart from behavioral findings.
+//! rule and its numbers. A rule that cannot be read is a finding too.
 
-use std::{
-    collections::BTreeMap,
-    future::Future,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
+use std::{collections::BTreeMap, future::Future, time::Duration};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use reqwest::Client;
 use serde_json::Value;
-use tokio::{
-    select,
-    time::{sleep, sleep_until, timeout, timeout_at, Instant},
-};
+use tokio::{select, time::sleep};
 
 use crate::{
     bed::Bed,
-    cell::{read_spec, Cell, Loaded, Step},
+    cell::{Cell, Loaded, Step},
     http,
     metrics::{self, Sample},
     script::{self, Seen},
-    suite::Checks,
 };
 
 pub(crate) mod rate_limit;
@@ -65,13 +55,6 @@ const HARNESS_ROUTES: [&str; 3] = ["/workers", "/workers/{worker_id}", "/readine
 /// a request the script cut ends at the gateway a moment after the cut, and
 /// is answered and let go of only then.
 const REST_WITHIN: Duration = Duration::from_secs(5);
-/// How long one at-rest poll of the bed may take before it is treated as a
-/// stalled observation rather than waiting out the rest of `REST_WITHIN`.
-const READ_TIMEOUT: Duration = Duration::from_secs(2);
-/// Short grace given to an in-flight read when `REST_WITHIN` runs out after an
-/// earlier reading broke a rule, so a normal-speed read returns its findings
-/// instead of a harness error while a stalled read still stops promptly.
-const IN_FLIGHT_GRACE: Duration = Duration::from_millis(250);
 /// Wait past one tick of the gateway's scheduler sampler (`SAMPLER_INTERVAL`, 5 s, in
 /// `model_gateway/src/middleware/scheduler/state.rs`) after live drain before reading
 /// `SAMPLED_ZERO_AT_REST`, so neither a stale zero nor a stale busy sample decides the rule.
@@ -95,76 +78,38 @@ pub struct CreditLimit {
     pub load_limit: String,
 }
 
-/// Invariant findings gathered so far alongside the settled gateway metrics
-/// pages and any observation error that interrupted a later stage.
-pub(crate) struct Evaluation {
-    pub findings: Vec<String>,
-    pub gateways: Option<Vec<(String, Vec<Sample>)>>,
-    pub error: Option<anyhow::Error>,
-}
-
 /// The findings of the rules on a cell's run whose script has ended, its
 /// open requests with it.
 pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Vec<String> {
-    let mut evaluation = evaluate(cell, seen, bed, client, Checks::All).await;
-    if let Some(error) = evaluation.error {
-        evaluation.findings.push(format!("{error:#}"));
-    }
-    evaluation.findings
+    check_with_page(cell, seen, bed, client).await.0
 }
 
-/// Evaluates the rules on a cell's run. Under [`Checks::UntilBroken`], stops as
-/// soon as a stage records a behavioral finding so a later read error cannot
-/// mask it. Under [`Checks::All`], keeps every finding gathered before any
-/// observation error.
-pub(crate) async fn evaluate(
+/// Runs the invariants and also returns the settled at-rest metrics pages of every gateway.
+pub(crate) async fn check_with_page(
     cell: &Loaded,
     seen: &Seen,
     bed: &Bed,
     client: &Client,
-    checks: Checks,
-) -> Evaluation {
-    evaluate_with(
-        cell,
-        seen,
-        bed,
-        client,
-        checks,
-        REST_WITHIN,
-        SCHEDULER_SAMPLE_WAIT,
-    )
-    .await
-}
-
-async fn evaluate_with(
-    cell: &Loaded,
-    seen: &Seen,
-    bed: &Bed,
-    client: &Client,
-    checks: Checks,
-    rest_within: Duration,
-    scheduler_wait: Duration,
-) -> Evaluation {
-    let mut findings = Vec::new();
+) -> (Vec<String>, Option<Vec<(String, Vec<Sample>)>>) {
     let Some(spec_bytes) = cell.final_spec() else {
-        return Evaluation {
-            findings,
-            gateways: None,
-            error: Some(anyhow!(
+        return (
+            vec![
                 "the rules could not read the cell's spec: its final spec file was not loaded"
-            )),
-        };
+                    .to_string(),
+            ],
+            None,
+        );
     };
-    let spec = match read_spec(spec_bytes) {
+    let spec = match serde_yaml::from_slice::<Value>(spec_bytes) {
         Ok(spec) => spec,
         Err(error) => {
-            return Evaluation {
-                findings,
-                gateways: None,
-                error: Some(anyhow!("the rules could not read the cell's spec: {error}")),
-            };
+            return (
+                vec![format!("the rules could not read the cell's spec: {error}")],
+                None,
+            )
         }
     };
+    let mut findings = Vec::new();
     let gateway_names = bed.gateway_names();
     let gateways: Vec<(&str, &[Sample])> = gateway_names
         .iter()
@@ -189,70 +134,28 @@ async fn evaluate_with(
         controller,
         &fill,
     ));
-    if checks == Checks::UntilBroken && !findings.is_empty() {
-        return Evaluation {
-            findings,
-            gateways: None,
-            error: None,
-        };
-    }
     let holds: Vec<Series> = holding(&spec).collect();
     let credits = credit_limits(&spec);
     let sent = sent_by_gateway(&cell.cell);
-    let gateways = match settle_within(
-        rest_within,
-        READ_TIMEOUT,
-        IN_FLIGHT_GRACE,
+    let (at_rest_findings, last) = settle(
+        sleep(REST_WITHIN),
         || at_rest(seen, bed, client),
         |read: &AtRest| rules_at_rest(read, &holds, &credits, &sent),
     )
-    .await
-    {
-        Ok((rest_findings, read)) => {
-            findings.extend(rest_findings);
-            Some(read.gateways)
-        }
-        Err(error) => {
-            return Evaluation {
-                findings,
-                gateways: None,
-                error: Some(error),
-            };
-        }
-    };
-    if checks == Checks::UntilBroken && !findings.is_empty() {
-        return Evaluation {
-            findings,
-            gateways,
-            error: None,
-        };
-    }
+    .await;
+    findings.extend(at_rest_findings);
     if priority_scheduler_enabled(&cell.cell.gateway.args) {
-        match settle_after_within(
-            sleep(scheduler_wait),
-            rest_within,
-            READ_TIMEOUT,
-            IN_FLIGHT_GRACE,
-            || gateway_pages(bed, client),
-            |pages| scheduler_rules_at_rest(pages),
-        )
-        .await
-        {
-            Ok((sched_findings, _)) => findings.extend(sched_findings),
-            Err(error) => {
-                return Evaluation {
-                    findings,
-                    gateways,
-                    error: Some(error),
-                };
-            }
-        }
+        findings.extend(
+            settle_after(
+                sleep(SCHEDULER_SAMPLE_WAIT),
+                || sleep(REST_WITHIN),
+                || gateway_pages(bed, client),
+                |pages| scheduler_rules_at_rest(pages),
+            )
+            .await,
+        );
     }
-    Evaluation {
-        findings,
-        gateways,
-        error: None,
-    }
+    (findings, last.map(|read| read.gateways))
 }
 
 /// Applies every at-rest rule across the bed's gateways and controller.
@@ -314,182 +217,65 @@ fn rules_at_rest(
 }
 
 /// The findings of `rules` on the first reading that breaks none, or on the
-/// last breaking reading when the deadline fires between polls or during an
-/// in-flight read that still breaks a rule before `deadline + in_flight_grace`,
-/// alongside that reading. A failed or stalled read, a reading completing at
-/// or after the absolute grace cutoff, a late clean read after the deadline,
-/// or a deadline reached before any reading completed returns `Err`.
-async fn settle_within<T, F: Future<Output = Result<T>>>(
-    within: Duration,
-    read_timeout: Duration,
-    in_flight_grace: Duration,
-    read: impl FnMut() -> F,
-    rules: impl Fn(&T) -> Vec<String>,
-) -> Result<(Vec<String>, T)> {
-    let deadline_at = Instant::now() + within;
-    settle_with(
-        sleep_until(deadline_at),
-        Some(deadline_at),
-        read_timeout,
-        in_flight_grace,
-        read,
-        rules,
-    )
-    .await
-}
-
-#[cfg(test)]
+/// last one read before `deadline`, the reads included.
 async fn settle<T, F: Future<Output = Result<T>>>(
     deadline: impl Future<Output = ()>,
-    read: impl FnMut() -> F,
-    rules: impl Fn(&T) -> Vec<String>,
-) -> Result<Vec<String>> {
-    settle_with(deadline, None, READ_TIMEOUT, IN_FLIGHT_GRACE, read, rules)
-        .await
-        .map(|(findings, _)| findings)
-}
-
-async fn settle_with<T, F: Future<Output = Result<T>>>(
-    deadline: impl Future<Output = ()>,
-    deadline_at: Option<Instant>,
-    read_timeout: Duration,
-    in_flight_grace: Duration,
     mut read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
-) -> Result<(Vec<String>, T)> {
-    tokio::pin!(deadline);
-    let grace_cutoff = deadline_at.map(|at| at + in_flight_grace);
+) -> (Vec<String>, Option<T>) {
     let mut last: Option<(Vec<String>, T)> = None;
-    loop {
-        let started = AtomicBool::new(false);
-        let timed = timeout(read_timeout, async {
-            started.store(true, Ordering::Relaxed);
-            read().await
-        });
-        tokio::pin!(timed);
-        let page = select! {
-            biased;
-            () = &mut deadline => {
-                let Some(previous) = last else {
-                    return Err(anyhow!(
+    let reads = async {
+        loop {
+            let page = match read().await {
+                Ok(page) => page,
+                Err(error) => {
+                    return (
+                        vec![format!(
+                            "the rules could not read the bed at rest: {error:#}"
+                        )],
+                        None,
+                    )
+                }
+            };
+            let findings = rules(&page);
+            if findings.is_empty() {
+                return (findings, Some(page));
+            }
+            last = Some((findings, page));
+            sleep(POLL).await;
+        }
+    };
+    let settled = select! {
+        biased;
+        () = deadline => None,
+        findings = reads => Some(findings),
+    };
+    settled.unwrap_or_else(|| {
+        last.map_or_else(
+            || {
+                (
+                    vec![format!(
                         "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
                          count or the metrics page did not answer"
-                    ));
-                };
-                if !started.load(Ordering::Relaxed) {
-                    return Ok(previous);
-                }
-                let cutoff = grace_cutoff.unwrap_or_else(|| Instant::now() + in_flight_grace);
-                if Instant::now() >= cutoff {
-                    return Err(anyhow!(
-                        "the rules could not read the bed at rest: an at-rest read did not \
-                         finish within {in_flight_grace:?} after {REST_WITHIN:?}"
-                    ));
-                }
-                return match timeout_at(cutoff, &mut timed).await {
-                    Ok(Ok(Ok(page))) => {
-                        if Instant::now() >= cutoff {
-                            return Err(anyhow!(
-                                "the rules could not read the bed at rest: an at-rest read did \
-                                 not finish within {in_flight_grace:?} after {REST_WITHIN:?}"
-                            ));
-                        }
-                        let findings = rules(&page);
-                        if findings.is_empty() {
-                            Err(anyhow!(
-                                "the rules could not confirm the bed came to rest within \
-                                 {REST_WITHIN:?}: a read still in flight answered clean after \
-                                 the deadline"
-                            ))
-                        } else {
-                            Ok((findings, page))
-                        }
-                    }
-                    Ok(Ok(Err(error))) => Err(anyhow!(
-                        "the rules could not read the bed at rest: {error:#}"
-                    )),
-                    Ok(Err(_)) | Err(_) => Err(anyhow!(
-                        "the rules could not read the bed at rest: an at-rest read did not \
-                         finish within {in_flight_grace:?} after {REST_WITHIN:?}"
-                    )),
-                };
-            }
-            page = &mut timed => match page {
-                Ok(result) => result.map_err(|error| {
-                    anyhow!("the rules could not read the bed at rest: {error:#}")
-                })?,
-                Err(_) => {
-                    return Err(anyhow!(
-                        "the rules could not read the bed at rest: at-rest read did not answer \
-                         within {read_timeout:?}"
-                    ));
-                }
-            }
-        };
-        if let Some(deadline_at) = deadline_at {
-            let now = Instant::now();
-            if now >= deadline_at {
-                if last.is_none() {
-                    return Err(anyhow!(
-                        "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
-                         count or the metrics page did not answer"
-                    ));
-                }
-                if now >= deadline_at + in_flight_grace {
-                    return Err(anyhow!(
-                        "the rules could not read the bed at rest: an at-rest read did not \
-                         finish within {in_flight_grace:?} after {REST_WITHIN:?}"
-                    ));
-                }
-                let findings = rules(&page);
-                return if findings.is_empty() {
-                    Err(anyhow!(
-                        "the rules could not confirm the bed came to rest within \
-                         {REST_WITHIN:?}: a read still in flight answered clean after \
-                         the deadline"
-                    ))
-                } else {
-                    Ok((findings, page))
-                };
-            }
-        }
-        let findings = rules(&page);
-        if findings.is_empty() {
-            return Ok((findings, page));
-        }
-        select! {
-            biased;
-            () = &mut deadline => return Ok((findings, page)),
-            () = sleep(POLL) => last = Some((findings, page)),
-        }
-    }
-}
-
-/// Waits for `ready` before polling `read` until `rules` breaks none or
-/// `within` runs out.
-async fn settle_after_within<T, F: Future<Output = Result<T>>>(
-    ready: impl Future<Output = ()>,
-    within: Duration,
-    read_timeout: Duration,
-    in_flight_grace: Duration,
-    read: impl FnMut() -> F,
-    rules: impl Fn(&T) -> Vec<String>,
-) -> Result<(Vec<String>, T)> {
-    ready.await;
-    settle_within(within, read_timeout, in_flight_grace, read, rules).await
+                    )],
+                    None,
+                )
+            },
+            |(findings, page)| (findings, Some(page)),
+        )
+    })
 }
 
 /// Waits for `ready` before polling `read` until `rules` breaks none or
 /// `deadline` runs out.
-#[cfg(test)]
 async fn settle_after<T, F: Future<Output = Result<T>>, D: Future<Output = ()>>(
     ready: impl Future<Output = ()>,
     deadline: impl FnOnce() -> D,
     read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
-) -> Result<Vec<String>> {
+) -> Vec<String> {
     ready.await;
-    settle(deadline(), read, rules).await
+    settle(deadline(), read, rules).await.0
 }
 
 fn priority_scheduler_enabled(args: &[String]) -> bool {

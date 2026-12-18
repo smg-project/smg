@@ -249,11 +249,7 @@ async fn a_spec_change_fails_on_timeout_missing_metrics_and_failed_open_request(
     let mut bed = bed_of(&[]);
     *metrics_of(&mut bed) = format!("{}/metrics", writing(|_| spec_page(1, 1, 0)));
     with_spec(&mut bed, dir.path().to_path_buf(), "spec-2.yaml", b"new\n");
-    open.spawn(async {
-        Err(Failure::Behavior(anyhow!(
-            "`held`: open request 1 ended with status 503"
-        )))
-    });
+    open.spawn(async { Err(anyhow!("`held`: open request 1 ended with status 503")) });
     let error = run_within(
         &change,
         0,

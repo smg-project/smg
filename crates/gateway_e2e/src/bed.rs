@@ -13,7 +13,7 @@
 
 mod controller;
 mod gateway;
-pub(crate) mod membership;
+mod membership;
 mod ports;
 mod run_folder;
 mod tokenizer;
@@ -22,7 +22,6 @@ mod worker;
 
 use std::{
     collections::BTreeMap,
-    future::Future,
     io::{self, Write},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -134,7 +133,6 @@ pub(crate) struct Program {
     pid: Option<u32>,
     pid_file: Option<PublishedFile>,
     child: Child,
-    stopping: bool,
 }
 
 /// The programs of one cell, up.
@@ -466,9 +464,6 @@ impl Bed {
     /// Fails where a program of the bed has ended, with the end of its log.
     pub fn all_alive(&mut self) -> Result<()> {
         for program in &mut self.programs {
-            if program.stopping {
-                continue;
-            }
             if let Some(status) = program.try_wait()? {
                 bail!("{} ended: {status}\n{}", program.name, program.tail());
             }
@@ -479,14 +474,6 @@ impl Bed {
     /// Stops and reaps the named program, removing it from the bed's live list
     /// only once it has ended.
     pub(super) async fn stop_program(&mut self, name: &str) -> Result<()> {
-        self.stop_program_with(name, std::future::ready(())).await
-    }
-
-    async fn stop_program_with(
-        &mut self,
-        name: &str,
-        before_wait: impl Future<Output = ()>,
-    ) -> Result<()> {
         let at = self
             .programs
             .iter()
@@ -498,8 +485,6 @@ impl Bed {
                 .child
                 .start_kill()
                 .with_context(|| format!("stopping `{name}`"))?;
-            program.stopping = true;
-            before_wait.await;
             program.wait().await?;
         }
         self.programs.remove(at);
@@ -633,7 +618,6 @@ impl Program {
             pid,
             pid_file: None,
             child,
-            stopping: false,
         })
     }
 

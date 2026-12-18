@@ -139,7 +139,6 @@ fn finish_run_prints_report_keeps_folder_and_fails_on_cleanup_errors() {
         },
         &out,
         Some(folder),
-        &AtomicBool::new(false),
         &mut stdout,
         &mut stderr,
     );
@@ -181,7 +180,6 @@ fn finish_run_preserves_signal_and_reports_cleanup_errors() {
         },
         &out,
         Some(folder),
-        &AtomicBool::new(false),
         &mut stdout,
         &mut stderr,
     );
@@ -229,12 +227,11 @@ fn finish_mutants_run_prints_report_keeps_folder_and_fails_on_cleanup_errors() {
     let mut stderr = Vec::new();
     let code = finish_mutants_run(
         mutants::Run::Completed {
-            report,
+            outcomes: report,
             cleanup_errors: vec!["removing worker-a.pid: permission denied".to_string()],
         },
         &out,
         Some(folder),
-        &AtomicBool::new(false),
         &mut stdout,
         &mut stderr,
     );
@@ -250,7 +247,9 @@ fn finish_mutants_run_prints_report_keeps_folder_and_fails_on_cleanup_errors() {
         "stdout:\n{stdout}"
     );
     assert!(
-        stdout.contains("1 mutant: 1 killed, 0 failed; 0 of 1 cell without a mutant"),
+        stdout.contains(
+            "1 mutant: 1 killed, 0 failed; 0 of 1 cell without a mutant or not_under spec"
+        ),
         "stdout:\n{stdout}"
     );
     assert!(
@@ -279,7 +278,6 @@ fn finish_mutants_run_preserves_signal_and_reports_cleanup_errors() {
         },
         &out,
         Some(folder),
-        &AtomicBool::new(false),
         &mut stdout,
         &mut stderr,
     );
@@ -302,213 +300,4 @@ fn finish_mutants_run_preserves_signal_and_reports_cleanup_errors() {
         stdout.contains("the run folder is kept:"),
         "stdout:\n{stdout}"
     );
-}
-
-struct FailingWriter(io::ErrorKind);
-
-impl Write for FailingWriter {
-    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-        Err(io::Error::new(self.0, "simulated write failure"))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Err(io::Error::new(self.0, "simulated flush failure"))
-    }
-}
-
-fn killed_mutant_report(out: &Path) -> Report {
-    let entry = mutants::MutantOutcome {
-        cell: "plans/one".to_string(),
-        mutant: "drop-rule".to_string(),
-        outcome: Outcome {
-            name: "plans/one [drop-rule]".to_string(),
-            findings: vec![],
-            took: Duration::from_millis(200),
-            dir: out.join("plans/one/drop-rule"),
-        },
-        killed_by: Some("wrong worker".to_string()),
-    };
-    Report {
-        outcomes: vec![entry],
-        unmutated: vec![],
-        cells: 1,
-    }
-}
-
-#[test]
-fn finish_mutants_run_fails_and_keeps_folder_on_report_write_error() {
-    let (out, folder) = suite::new_run_folder().unwrap();
-    let report = killed_mutant_report(&out);
-    let mut stdout = FailingWriter(io::ErrorKind::StorageFull);
-    let mut stderr = Vec::new();
-    let code = finish_mutants_run(
-        mutants::Run::Completed {
-            report,
-            cleanup_errors: vec![],
-        },
-        &out,
-        Some(folder),
-        &AtomicBool::new(false),
-        &mut stdout,
-        &mut stderr,
-    );
-    let kept = out.exists();
-    let _ = fs::remove_dir_all(&out);
-
-    let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(code, NO_RUN);
-    assert!(kept, "run folder was removed despite report write error");
-    assert!(
-        stderr.contains("simulated write failure"),
-        "stderr did not report write error:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("the run folder is kept:"),
-        "stderr did not report kept folder:\n{stderr}"
-    );
-}
-
-#[test]
-fn finish_mutants_run_preserves_cleanup_exit_code_on_report_write_error() {
-    let (out, folder) = suite::new_run_folder().unwrap();
-    let report = killed_mutant_report(&out);
-    let mut stdout = FailingWriter(io::ErrorKind::StorageFull);
-    let mut stderr = Vec::new();
-    let code = finish_mutants_run(
-        mutants::Run::Completed {
-            report,
-            cleanup_errors: vec!["removing worker-a.pid: permission denied".to_string()],
-        },
-        &out,
-        Some(folder),
-        &AtomicBool::new(false),
-        &mut stdout,
-        &mut stderr,
-    );
-    let kept = out.exists();
-    let _ = fs::remove_dir_all(&out);
-
-    let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(code, suite::CLEANUP_FAILED);
-    assert!(kept, "run folder was removed despite cleanup errors");
-    assert!(
-        stderr.contains("simulated write failure"),
-        "stderr did not report write error:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("removing worker-a.pid: permission denied"),
-        "stderr did not report cleanup error:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("the run folder is kept:"),
-        "stderr did not report kept folder:\n{stderr}"
-    );
-}
-
-#[test]
-fn finish_mutants_run_ignores_broken_pipe() {
-    let (out, folder) = suite::new_run_folder().unwrap();
-    let report = killed_mutant_report(&out);
-    let mut stdout = FailingWriter(io::ErrorKind::BrokenPipe);
-    let mut stderr = Vec::new();
-    let code = finish_mutants_run(
-        mutants::Run::Completed {
-            report,
-            cleanup_errors: vec![],
-        },
-        &out,
-        Some(folder),
-        &AtomicBool::new(false),
-        &mut stdout,
-        &mut stderr,
-    );
-    let kept = out.exists();
-    let _ = fs::remove_dir_all(&out);
-
-    assert_eq!(code, suite::ALL_PASSED);
-    assert!(
-        !kept,
-        "passing temporary folder should still be removed on BrokenPipe"
-    );
-    assert!(
-        stderr.is_empty(),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&stderr)
-    );
-}
-
-#[test]
-fn finish_run_fails_and_keeps_folder_on_report_write_error() {
-    let (out, folder) = suite::new_run_folder().unwrap();
-    let outcome = Outcome {
-        name: "plans/one".to_string(),
-        findings: vec![],
-        took: Duration::from_millis(200),
-        dir: out.join("plans/one"),
-    };
-    let mut stdout = FailingWriter(io::ErrorKind::StorageFull);
-    let mut stderr = Vec::new();
-    let code = finish_run(
-        Run::Completed {
-            outcomes: vec![outcome],
-            cleanup_errors: vec![],
-        },
-        &out,
-        Some(folder),
-        &AtomicBool::new(false),
-        &mut stdout,
-        &mut stderr,
-    );
-    let kept = out.exists();
-    let _ = fs::remove_dir_all(&out);
-
-    let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(code, NO_RUN);
-    assert!(kept, "run folder was removed despite report write error");
-    assert!(
-        stderr.contains("simulated write failure"),
-        "stderr did not report write error:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("the run folder is kept:"),
-        "stderr did not report kept folder:\n{stderr}"
-    );
-}
-
-#[test]
-fn report_mutants_to_propagates_non_broken_pipe_errors_for_empty_plan() {
-    let report = Report {
-        outcomes: vec![],
-        unmutated: vec!["plans/single-least-load".to_string()],
-        cells: 1,
-    };
-    let err =
-        report_mutants_to(&report, &mut FailingWriter(io::ErrorKind::StorageFull)).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
-    assert_eq!(
-        report_mutants_to(&report, &mut FailingWriter(io::ErrorKind::BrokenPipe)).unwrap(),
-        suite::ALL_PASSED
-    );
-}
-
-#[test]
-fn finish_mutants_run_keeps_folder_when_interrupted_during_reporting() {
-    let (out, folder) = suite::new_run_folder().unwrap();
-    let report = killed_mutant_report(&out);
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let _code = finish_mutants_run(
-        mutants::Run::Completed {
-            report,
-            cleanup_errors: vec![],
-        },
-        &out,
-        Some(folder),
-        &AtomicBool::new(true),
-        &mut stdout,
-        &mut stderr,
-    );
-    let kept = out.exists();
-    let _ = fs::remove_dir_all(&out);
-    assert!(kept, "run folder must not be removed once interrupted");
 }

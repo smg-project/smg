@@ -3,24 +3,28 @@
 use std::{
     collections::BTreeMap,
     convert::Infallible,
-    future::{pending, ready, Future},
+    future::{pending, Future},
     path::{Path, PathBuf},
-    pin::pin,
     sync::{Arc, Mutex},
     time::Instant,
 };
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use reqwest::Client;
-use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
+use tokio::time::timeout;
 
 use crate::{
+    bed::{self, Bed},
     cell::{Cell, Loaded},
-    http,
-    suite::{self, CellRun, Checks, Joined, Outcome, RunFolder, Settings},
+    expect, files, script,
+    suite::{self, Outcome, RunFolder, Settings},
 };
 
-/// The mutated cells to run and the selected cells that carry no mutant yet.
+/// How a cancellable mutant run ended.
+pub type Run<S> = suite::Run<S, Report>;
+
+/// The mutated cells to run and the selected cells that carry neither
+/// `mutants` nor `not_under` specs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     cases: Vec<MutantCase>,
@@ -50,7 +54,7 @@ struct MutantCase {
     mutant: String,
     run_name: String,
     dir: PathBuf,
-    // Shared across siblings with `mutants` cleared so planning avoids quadratic copies.
+    // Shared across siblings with `mutants` and `not_under` cleared.
     cell: Arc<Cell>,
     spec_text: Vec<u8>,
 }
@@ -60,11 +64,10 @@ struct MutantCase {
 pub struct MutantOutcome {
     pub cell: String,
     pub mutant: String,
-    /// Passed when the cell failed on gateway behavior under the mutant; failed
-    /// when the cell still passed, timed out, failed to start, or hit a harness
-    /// observation error.
+    /// Passed when an expectation failed while every send got an answer and
+    /// all invariants and traces held; failed otherwise.
     pub outcome: Outcome,
-    /// The first finding of the cell that killed the mutant, where killed.
+    /// The first expectation finding that killed the mutant, where killed.
     pub killed_by: Option<String>,
 }
 
@@ -83,8 +86,7 @@ pub struct Report {
 }
 
 impl Report {
-    /// 0 when every mutant was killed, 1 when any survived, timed out, failed
-    /// to start, or hit a harness observation error.
+    /// 0 when every mutant was killed, 1 when any survived, timed out, or errored.
     pub fn exit_code(&self) -> u8 {
         if self.outcomes.iter().all(MutantOutcome::passed) {
             suite::ALL_PASSED
@@ -101,7 +103,7 @@ impl Report {
 }
 
 /// Validates every selected cell's mutants, applies each spec patch, and lists
-/// the selected cells that carry no mutant yet.
+/// the selected cells that carry neither `mutants` nor `not_under` specs.
 pub fn plan(cells: &[Loaded], names: &[String]) -> Result<Plan> {
     suite::known(cells, names)?;
     let (mut cases, mut unmutated) = (Vec::new(), Vec::new());
@@ -112,14 +114,15 @@ pub fn plan(cells: &[Loaded], names: &[String]) -> Result<Plan> {
         total += 1;
         let mutants = cell.cell.mutants();
         if mutants.is_empty() {
-            unmutated.push(cell.name.clone());
+            if cell.cell.not_under_files().next().is_none() {
+                unmutated.push(cell.name.clone());
+            }
             continue;
         }
         mutated_cells += 1;
-        let mut base_cell = cell.cell.clone();
-        base_cell.mutants = None;
-        base_cell.not_under = None;
-        let shared_cell = Arc::new(base_cell);
+        let mut base = cell.cell.clone();
+        (base.mutants, base.not_under) = (None, None);
+        let shared = Arc::new(base);
         for mutant in mutants {
             let spec_text = mutant.patch_spec(&cell.spec_text).with_context(of)?;
             cases.push(MutantCase {
@@ -127,7 +130,7 @@ pub fn plan(cells: &[Loaded], names: &[String]) -> Result<Plan> {
                 mutant: mutant.name.clone(),
                 run_name: format!("{}/{}", cell.name, mutant.name),
                 dir: cell.dir.clone(),
-                cell: Arc::clone(&shared_cell),
+                cell: Arc::clone(&shared),
                 spec_text,
             });
         }
@@ -140,32 +143,12 @@ pub fn plan(cells: &[Loaded], names: &[String]) -> Result<Plan> {
     })
 }
 
-/// How a cancellable mutant run ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Run<S> {
-    /// Every planned mutant ran to its end, alongside any bed teardown errors.
-    Completed {
-        report: Report,
-        cleanup_errors: Vec<String>,
-    },
-    /// The run stopped before finishing, alongside any bed teardown errors.
-    Stopped {
-        signal: S,
-        cleanup_errors: Vec<String>,
-    },
-}
-
 /// Plans and runs every mutant of the cells `names` select, `settings.jobs` at once.
 pub async fn run(cells: Vec<Loaded>, names: &[String], settings: Settings) -> Result<Report> {
     let planned = plan(&cells, names)?;
-    run_plan(cells, planned, settings).await
-}
-
-/// Runs a planned mutant set, `settings.jobs` at once.
-pub async fn run_plan(cells: Vec<Loaded>, plan: Plan, settings: Settings) -> Result<Report> {
-    match run_plan_until(cells, plan, settings, pending::<Infallible>()).await? {
+    match run_plan_until(cells, planned, settings, pending::<Infallible>()).await? {
         Run::Completed {
-            report,
+            outcomes,
             cleanup_errors,
         } => {
             ensure!(
@@ -173,15 +156,15 @@ pub async fn run_plan(cells: Vec<Loaded>, plan: Plan, settings: Settings) -> Res
                 "failed to clean up every bed program:\n{}",
                 cleanup_errors.join("\n")
             );
-            Ok(report)
+            Ok(outcomes)
         }
         Run::Stopped { signal, .. } => match signal {},
     }
 }
 
-/// Like [`run_plan`], stopping early when `stop` resolves. Every running mutant
-/// task is cancelled and joined so its bed kills and reaps its programs before
-/// this returns [`Run::Stopped`], carrying any teardown errors alongside the result.
+/// Runs a planned mutant set, stopping early when `stop` resolves. Every running
+/// mutant task is cancelled and joined so its bed kills and reaps its programs
+/// before this returns [`Run::Stopped`], carrying any teardown errors alongside.
 pub async fn run_plan_until<F, S>(
     cells: Vec<Loaded>,
     plan: Plan,
@@ -193,7 +176,7 @@ where
 {
     if plan.cases.is_empty() {
         return Ok(Run::Completed {
-            report: Report {
+            outcomes: Report {
                 outcomes: Vec::new(),
                 unmutated: plan.unmutated,
                 cells: plan.cells,
@@ -204,65 +187,51 @@ where
     settings.out = suite::whole(&settings.out)?;
     suite::outside(&cells, &settings.out)?;
     drop(cells);
-    suite::claim_folders(
-        plan.cases
-            .iter()
-            .map(|case| (case.run_name.as_str(), case.cell.as_ref())),
-        &settings.out,
-    )?;
-    let client = http::client()?;
-    let mut stop = pin!(stop);
-    tokio::select! {
-        biased;
-        signal = &mut stop => return Ok(Run::Stopped {
-            signal,
-            cleanup_errors: Vec::new(),
-        }),
-        () = ready(()) => {}
+    for case in &plan.cases {
+        suite::inside(&case.run_name, &settings.out)
+            .with_context(|| format!("the mutant {}", case.run_name))?;
     }
+    let mut by_depth: Vec<&str> = plan.cases.iter().map(|c| c.run_name.as_str()).collect();
+    by_depth.sort_by_key(|name| Path::new(name).components().count());
+    let mut made = Vec::with_capacity(by_depth.len());
+    for name in by_depth {
+        let dir = settings.out.join(name);
+        bed::own_run_folder(&dir).with_context(|| format!("the mutant {name}"))?;
+        made.push((name.to_string(), dir));
+    }
+    suite::unshared(&made)?;
     let settings = Arc::new(settings);
-    let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, plan.cases.len())));
-    let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
-    let mut running = JoinSet::new();
-    for (index, case) in plan.cases.into_iter().enumerate() {
-        let (client, settings, slots, cleanup_errors) = (
-            client.clone(),
-            settings.clone(),
-            slots.clone(),
-            cleanup_errors.clone(),
-        );
-        running.spawn(async move {
-            let _slot = slots.acquire().await;
-            (index, one(case, &settings, &client, cleanup_errors).await)
-        });
-    }
-    match suite::join_until_items(
-        running,
+    let ran = suite::run_parallel_until(
+        plan.cases,
+        settings.jobs,
         stop,
-        cleanup_errors,
         "a mutant's task ended on its own",
+        |case, client, cleanup_errors| {
+            let settings = Arc::clone(&settings);
+            async move { one(case, &settings, &client, cleanup_errors).await }
+        },
     )
-    .await?
-    {
-        Joined::Completed {
-            items,
+    .await?;
+    Ok(match ran {
+        suite::Run::Completed {
+            outcomes,
             cleanup_errors,
-        } => Ok(Run::Completed {
-            report: Report {
-                outcomes: items,
+        } => Run::Completed {
+            outcomes: Report {
+                outcomes,
                 unmutated: plan.unmutated,
                 cells: plan.cells,
             },
             cleanup_errors,
-        }),
-        Joined::Stopped {
+        },
+        suite::Run::Stopped {
             signal,
             cleanup_errors,
-        } => Ok(Run::Stopped {
+        } => Run::Stopped {
             signal,
             cleanup_errors,
-        }),
-    }
+        },
+    })
 }
 
 async fn one(
@@ -282,18 +251,19 @@ async fn one(
     };
     let (findings, killed_by) = match timeout(
         suite::CELL_TIMEOUT,
-        suite::run_cell(
+        run_mutant(
             &loaded,
+            &case.mutant,
             settings,
             &dir,
             client,
-            Checks::UntilBroken,
             cleanup_errors,
         ),
     )
     .await
     {
-        Ok(run) => verdict(&case.mutant, run),
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => (vec![format!("{error:#}")], None),
         Err(_) => (
             vec![format!(
                 "the cell did not end within {} s under mutant `{}`",
@@ -303,43 +273,75 @@ async fn one(
             None,
         ),
     };
-    let name = format!("{} [{}]", case.cell_name, case.mutant);
     MutantOutcome {
-        cell: case.cell_name,
-        mutant: case.mutant,
         outcome: Outcome {
-            name,
+            name: format!("{} [{}]", case.cell_name, case.mutant),
             findings,
             took: start.elapsed(),
             dir,
         },
+        cell: case.cell_name,
+        mutant: case.mutant,
         killed_by,
     }
 }
 
-fn verdict(mutant: &str, run: CellRun) -> (Vec<String>, Option<String>) {
-    match run {
-        CellRun::StartFailed(error) => (
-            vec![format!(
-                "the bed did not come up under mutant `{mutant}`: {error:#}"
-            )],
-            None,
-        ),
-        CellRun::HarnessError(error) => (
-            vec![format!(
-                "the harness could not observe mutant `{mutant}`: {error:#}"
-            )],
-            None,
-        ),
-        CellRun::ScriptFailed(error) => (Vec::new(), Some(format!("{error:#}"))),
-        CellRun::Checked(findings) => match findings.into_iter().next() {
-            Some(reason) => (Vec::new(), Some(reason)),
-            None => (
-                vec![format!("the cell still passed under mutant `{mutant}`")],
-                None,
-            ),
-        },
+async fn run_mutant(
+    loaded: &Loaded,
+    mutant: &str,
+    settings: &Settings,
+    dir: &Path,
+    client: &Client,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
+) -> Result<(Vec<String>, Option<String>)> {
+    let startup = || format!("the bed did not come up under mutant `{mutant}`");
+    bed::own_run_folder(dir)
+        .and_then(|()| files::make_way(&dir.join(suite::SEEN_FILE)))
+        .with_context(startup)?;
+    let mut bed = Bed::start_reporting(loaded, &settings.programs, dir, client, cleanup_errors)
+        .await
+        .with_context(startup)?;
+    let result = eval_mutant_on_bed(loaded, mutant, dir, &mut bed, client).await;
+    bed.stop().await;
+    result
+}
+
+/// Runs the script, expectations, invariants, and decision-origin trace on an
+/// already-started mutant bed. Counts a kill only when every send got an answer,
+/// at least one expectation fails, and all invariants and trace checks hold.
+async fn eval_mutant_on_bed(
+    loaded: &Loaded,
+    mutant: &str,
+    dir: &Path,
+    bed: &mut Bed,
+    client: &Client,
+) -> Result<(Vec<String>, Option<String>)> {
+    let mut seen = script::run(&loaded.cell, bed, client)
+        .await
+        .with_context(|| format!("the cell did not run to its end under mutant `{mutant}`"))?;
+    suite::write_seen(dir, &seen)?;
+    for (of, got) in &seen.answers {
+        if let Some(answer) = got.iter().find(|answer| !answer.came()) {
+            bail!(
+                "mutant `{mutant}`: the send `{of}` got no answer: {}",
+                answer.in_short()
+            );
+        }
     }
+    let fill = |text: &str| script::fill(text, None, bed);
+    let expect_findings = expect::check(&loaded.cell.expect, &seen, &fill);
+    let inv_findings =
+        suite::check_invariants_and_trace(loaded, &mut seen, bed, dir, client).await?;
+    let mut findings = Vec::new();
+    if expect_findings.is_empty() {
+        findings.push(format!("the cell still passed under mutant `{mutant}`"));
+    }
+    findings.extend(inv_findings);
+    let killed_by = findings
+        .is_empty()
+        .then(|| expect_findings.into_iter().next())
+        .flatten();
+    Ok((findings, killed_by))
 }
 
 #[cfg(test)]

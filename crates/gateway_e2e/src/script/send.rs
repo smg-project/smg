@@ -7,14 +7,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{bail, Context, Result};
 use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder};
 use serde_json::{json, Value};
-use tokio::{task::JoinSet, time::sleep};
+use tokio::{
+    task::JoinSet,
+    time::{sleep, timeout},
+};
 
 use super::{
-    beside_open, fill, held_so_far, merge_failure, observe, open::held_open, page_beside, Answer,
-    Failure, OpenEnded, Seen, CHAT, POLL,
+    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, OpenEnded, Seen, CHAT,
+    POLL,
 };
 use crate::{
     bed::Bed,
@@ -40,7 +43,7 @@ const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Mutable script state updated while running a `send` step.
 pub(super) struct State<'a, 'b> {
     pub(super) started: Instant,
-    pub(super) open: &'b mut JoinSet<Result<(), Failure>>,
+    pub(super) open: &'b mut JoinSet<Result<()>>,
     pub(super) open_ended: &'b OpenEnded,
     pub(super) own: &'b mut BTreeMap<&'a str, u64>,
     pub(super) held: &'b mut Option<(f64, u64)>,
@@ -56,7 +59,7 @@ pub(super) async fn run<'a>(
     bed: &mut Bed,
     client: &Client,
     state: &mut State<'a, '_>,
-) -> Result<(), Failure> {
+) -> Result<()> {
     // What the workers this send's requests go to have counted
     // so far: the worker a send names, or all of them together.
     // A read send to the gateway is held against no count, and
@@ -64,7 +67,7 @@ pub(super) async fn run<'a>(
     let to = send.to.as_deref();
     let before = match (to, send.open && !send.held) {
         (None, false) => 0,
-        _ => counted(bed, client, to).await.map_err(Failure::Harness)?,
+        _ => counted(bed, client, to).await?,
     };
     let sent = u64::from(send.count);
     if send.held {
@@ -78,10 +81,8 @@ pub(super) async fn run<'a>(
         bed,
         client,
         &mut state.seen.receipts,
-    )
-    .map_err(Failure::Harness)?;
+    )?;
     if send.open {
-        let to_gateway = to.is_none();
         state
             .open_ended
             .lock()
@@ -92,15 +93,7 @@ pub(super) async fn run<'a>(
             let name = send.name.clone();
             let ended = Arc::clone(state.open_ended);
             state.open.spawn(async move {
-                held_open(name.clone(), number, request)
-                    .await
-                    .map_err(|error| {
-                        if to_gateway {
-                            Failure::Behavior(error)
-                        } else {
-                            Failure::Harness(error)
-                        }
-                    })?;
+                held_open(name.clone(), number, request).await?;
                 let at = started.elapsed();
                 if let Some(slot) = ended
                     .lock()
@@ -132,20 +125,6 @@ pub(super) async fn run<'a>(
         } else {
             in_turn(requests, state.started).await
         };
-        if let Some(worker) = to {
-            if let Some((index, failed)) = answers
-                .iter()
-                .enumerate()
-                .find(|(_, answer)| !answer.came())
-            {
-                return Err(Failure::Harness(anyhow!(
-                    "`{}`: request {} to `{worker}` got {}",
-                    send.name,
-                    index + 1,
-                    failed.in_short()
-                )));
-            }
-        }
         for (number, answer) in answers.iter_mut().enumerate() {
             if send.to.is_none() && answer.came() {
                 if let Some(echoed) = answer.headers.get(REQUEST_ID_HEADER) {
@@ -166,8 +145,8 @@ pub(super) async fn run<'a>(
         // generation route, as a body over its size limit, is
         // none of them, and its answer is still read against
         // the cell.
-        let now = counted(bed, client, to).await.map_err(Failure::Harness)?;
-        let rise = own_rise(worker, before, now, sent).map_err(Failure::Harness)?;
+        let now = counted(bed, client, to).await?;
+        let rise = own_rise(worker, before, now, sent)?;
         *state.own.entry(worker).or_default() += rise;
     }
     Ok(())
@@ -202,85 +181,35 @@ async fn counted(bed: &Bed, client: &Client, to: Option<&str>) -> Result<u64> {
 async fn until_counted(
     bed: &mut Bed,
     client: &Client,
-    open: &mut JoinSet<Result<(), Failure>>,
+    open: &mut JoinSet<Result<()>>,
     to: Option<&str>,
     at_least: u64,
     sent: u64,
-) -> Result<(), Failure> {
-    until_counted_within(bed, client, open, to, at_least, sent, COUNT_TIMEOUT).await
-}
-
-async fn until_counted_within(
-    bed: &mut Bed,
-    client: &Client,
-    open: &mut JoinSet<Result<(), Failure>>,
-    to: Option<&str>,
-    at_least: u64,
-    sent: u64,
-    within: Duration,
-) -> Result<(), Failure> {
-    let deadline = tokio::time::Instant::now() + within;
-    let mut observed = false;
-    loop {
-        // A failure read with the count fails the step, though the count was reached.
-        let count = observe(
-            open,
-            (!observed).then_some(deadline),
-            "reading worker counts",
-            counted(bed, client, to),
-        )
-        .await?;
-        let in_time = tokio::time::Instant::now() < deadline;
-        let mut failed = Ok(());
-        while let Some(ended) = open.try_join_next() {
-            let ended = ended
-                .map_err(|error| Failure::Harness(error.into()))
-                .and_then(|ended| ended);
-            merge_failure(&mut failed, ended);
-        }
-        if !in_time && !observed && matches!(failed, Err(Failure::Behavior(_))) {
-            return Err(Failure::Harness(anyhow!(
-                "no worker count read finished within {within:?}"
-            )));
-        }
-        failed?;
-        if count >= at_least {
-            if in_time {
-                return Ok(());
+) -> Result<()> {
+    let deadline = Instant::now() + COUNT_TIMEOUT;
+    let arrived = async {
+        loop {
+            // A failure read with the count fails the step, though the count was reached.
+            let count = beside_open(open, counted(bed, client, to)).await??;
+            while let Some(ended) = open.try_join_next() {
+                ended??;
             }
-            return Err(Failure::Harness(anyhow!(
-                "worker counts reached {count} only on a read that ended after {within:?}"
-            )));
-        }
-        bed.all_alive().map_err(Failure::Harness)?;
-        if !in_time {
-            if observed {
-                break;
+            // A count read after the step's time does not end the wait.
+            if count >= at_least && Instant::now() < deadline {
+                return Ok::<(), anyhow::Error>(());
             }
-            return Err(Failure::Harness(anyhow!(
-                "no worker count read finished within {within:?}"
-            )));
+            bed.all_alive()?;
+            beside_open(open, sleep(POLL)).await?;
         }
-        observed = true;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        beside_open(open, sleep(POLL.min(remaining))).await?;
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-    }
-    let error = anyhow!(
-        "within {} s {} did not count the {sent} open requests of the step: a worker counts \
-         generation requests alone, and one that the gateway holds back reaches none",
-        within.as_secs(),
-        to.map_or_else(|| "the workers".to_string(), |name| format!("`{name}`"))
-    );
-    if to.is_none() {
-        Err(Failure::Behavior(error))
-    } else {
-        Err(Failure::Harness(error))
+    };
+    match timeout(COUNT_TIMEOUT, arrived).await {
+        Ok(arrived) => arrived,
+        Err(_) => bail!(
+            "within {} s {} did not count the {sent} open requests of the step: a worker counts \
+             generation requests alone, and one that the gateway holds back reaches none",
+            COUNT_TIMEOUT.as_secs(),
+            to.map_or_else(|| "the workers".to_string(), |name| format!("`{name}`"))
+        ),
     }
 }
 

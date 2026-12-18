@@ -204,8 +204,7 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
     let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
     let deadline = Notify::new();
     let mut reads = 0;
-    // The second read passes the deadline before answering a clean page; the
-    // deadline interrupts it as a harness error instead of accepting the late page.
+    // The second read passes the deadline, then answers a clean page.
     let read = || {
         reads += 1;
         let late = reads > 1;
@@ -220,172 +219,19 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
         }
     };
     let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
-    let error = format!(
-        "{:#}",
-        settle(deadline.notified(), read, rules).await.unwrap_err()
-    );
-    assert!(
-        error.contains("answered clean after the deadline"),
-        "{error}"
-    );
-    let never = || pending::<Result<Vec<Sample>>>();
-    let error = format!("{:#}", settle(ready(()), never, rules).await.unwrap_err());
-    assert!(
-        error.starts_with("the rules finished no reading at rest"),
-        "{error}"
-    );
-    let broken_read = || ready(Err::<Vec<Sample>, _>(anyhow!("connection refused")));
-    let error = format!(
-        "{:#}",
-        settle(pending(), broken_read, rules).await.unwrap_err()
-    );
-    assert_eq!(
-        error,
-        "the rules could not read the bed at rest: connection refused"
-    );
-}
-
-#[tokio::test]
-async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findings() {
-    let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
-    let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
-
-    // 1. A stalled read interrupted by the deadline returns Err after in-flight grace.
-    let deadline = Notify::new();
-    let mut reads = 0;
-    let stalled_read = || {
-        reads += 1;
-        let second = reads > 1;
-        let page = breaking.clone();
-        let deadline = &deadline;
-        async move {
-            if second {
-                deadline.notify_one();
-                yield_now().await;
-                return pending::<Result<Vec<Sample>>>().await;
-            }
-            Ok(page)
-        }
-    };
-    let error = format!(
-        "{:#}",
-        settle_with(
-            deadline.notified(),
-            None,
-            Duration::from_secs(2),
-            Duration::from_millis(60),
-            stalled_read,
-            rules,
-        )
-        .await
-        .expect_err("stalled read interrupted by deadline must return Err, not old findings")
-    );
-    assert!(
-        error.contains("an at-rest read did not finish within"),
-        "{error}"
-    );
-
-    // 2. A read that stalls before the deadline still hits `read_timeout`.
-    let mut reads = 0;
-    let timed_out_read = || {
-        reads += 1;
-        let second = reads > 1;
-        let page = breaking.clone();
-        async move {
-            if second {
-                return pending::<Result<Vec<Sample>>>().await;
-            }
-            Ok(page)
-        }
-    };
-    let error = format!(
-        "{:#}",
-        settle_with(
-            pending(),
-            None,
-            Duration::from_millis(80),
-            Duration::from_millis(60),
-            timed_out_read,
-            rules,
-        )
-        .await
-        .expect_err("stalled read must hit read_timeout and return Err")
-    );
-    assert!(
-        error.contains("at-rest read did not answer within"),
-        "{error}"
-    );
-
-    // 3. A deadline reached between polls (during `POLL`) returns the last findings as Ok.
-    let deadline = Notify::new();
-    let mut reads = 0;
-    let between_polls = || {
-        reads += 1;
-        let page = breaking.clone();
-        let deadline = &deadline;
-        async move {
-            deadline.notify_one();
-            Ok(page)
-        }
-    };
-    let (findings, _) = settle_with(
-        deadline.notified(),
-        None,
-        Duration::from_millis(80),
-        Duration::from_millis(60),
-        between_polls,
-        rules,
-    )
-    .await
-    .unwrap();
+    let (findings, _) = settle(deadline.notified(), read, rules).await;
     assert_eq!(findings, nothing_held(&breaking, &[]));
-    assert_eq!(reads, 1);
-}
-
-#[tokio::test]
-async fn a_pending_read_interrupted_by_deadline_stops_at_deadline_without_waiting_for_read_timeout()
-{
-    let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
-    let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
-    let deadline = Notify::new();
-    let mut reads = 0;
-    let stalled_second = || {
-        reads += 1;
-        let second = reads > 1;
-        let page = breaking.clone();
-        let deadline = &deadline;
-        async move {
-            if second {
-                deadline.notify_one();
-                yield_now().await;
-                return pending::<Result<Vec<Sample>>>().await;
-            }
-            Ok(page)
-        }
-    };
-    let start = std::time::Instant::now();
-    let error = format!(
-        "{:#}",
-        settle_with(
-            deadline.notified(),
-            None,
-            Duration::from_secs(2),
-            Duration::from_millis(80),
-            stalled_second,
-            rules,
-        )
-        .await
-        .expect_err("stalled read interrupted by deadline must return Err")
-    );
-    let elapsed = start.elapsed();
-    assert_eq!(reads, 2);
+    let never = || pending::<Result<Vec<Sample>>>();
+    let (findings, _) = settle(ready(()), never, rules).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
-        elapsed < Duration::from_secs(1),
-        "deadline interrupted a pending read but settle waited {elapsed:?} past deadline: {error}"
+        findings[0].starts_with("the rules finished no reading at rest"),
+        "{findings:?}"
     );
-    assert!(
-        error.contains("the rules could not read the bed at rest"),
-        "{error}"
+    let broken = || ready(Err::<Vec<Sample>, _>(anyhow::anyhow!("connection refused")));
+    assert_eq!(
+        settle(pending(), broken, rules).await.0,
+        ["the rules could not read the bed at rest: connection refused"]
     );
 }
 
@@ -1164,9 +1010,7 @@ bindings:
         ..Seen::default()
     };
     let client = http::client().unwrap();
-    let eval = evaluate(&cell, &seen, &bed, &client, Checks::All).await;
-    assert!(eval.error.is_none(), "{:?}", eval.error);
-    let findings = eval.findings;
+    let findings = check(&cell, &seen, &bed, &client).await;
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
         findings[0].starts_with("`lead`: rate limit:") && findings[0].contains("passed 3"),
@@ -1302,16 +1146,12 @@ bindings:
         ..Seen::default()
     };
     let client = http::client().unwrap();
-    let error = format!(
-        "{:#}",
-        evaluate(&cell, &seen, &bed, &client, Checks::All)
-            .await
-            .error
-            .unwrap()
-    );
+    let findings = check(&cell, &seen, &bed, &client).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
-        error.contains("controller `lead`'s metrics page") && !error.contains("the gateway"),
-        "{error}"
+        findings[0].contains("controller `lead`'s metrics page")
+            && !findings[0].contains("the gateway"),
+        "{findings:?}"
     );
 }
 
@@ -1525,8 +1365,7 @@ async fn settle_after_waits_for_fresh_scheduler_sample_and_catches_leak() {
         },
         |pages| scheduler_rules_at_rest(pages),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
         findings[0].contains("smg_scheduler_inflight") && findings[0].contains("reads 1"),
@@ -1545,8 +1384,7 @@ async fn settle_after_waits_for_fresh_scheduler_sample_and_catches_leak() {
         },
         |pages| scheduler_rules_at_rest(pages),
     )
-    .await
-    .unwrap();
+    .await;
     assert!(cleared.is_empty(), "{cleared:?}");
 }
 
@@ -2032,8 +1870,7 @@ async fn scheduler_missing_gauges_after_busy_reading_fails_settle_after() {
         },
         |pages| scheduler_rules_at_rest(pages),
     )
-    .await
-    .unwrap();
+    .await;
     assert!(
         findings
             .iter()
@@ -2456,142 +2293,10 @@ expect: [{ answers: { of: one, status: 200 } }]
     };
     let bed = bed_of(&[]);
     let client = http::client().unwrap();
-    let error = format!(
-        "{:#}",
-        evaluate(&loaded, &Seen::default(), &bed, &client, Checks::All)
-            .await
-            .error
-            .unwrap()
-    );
+    let findings = check(&loaded, &Seen::default(), &bed, &client).await;
     assert_eq!(
-        error,
-        "the rules could not read the cell's spec: its final spec file was not loaded"
-    );
-}
-
-#[tokio::test]
-async fn a_normal_in_flight_read_breaking_a_rule_at_the_deadline_returns_its_findings() {
-    let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
-    let deadline = Notify::new();
-    let mut reads = 0;
-    let read = || {
-        reads += 1;
-        let second = reads > 1;
-        let page = breaking.clone();
-        let deadline = &deadline;
-        async move {
-            if second {
-                deadline.notify_one();
-                yield_now().await;
-            }
-            Ok(page)
-        }
-    };
-    let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
-    let findings = settle(deadline.notified(), read, rules)
-        .await
-        .expect("normal-speed in-flight read still breaking a rule must return its findings");
-    assert_eq!(findings, nothing_held(&breaking, &[]));
-    assert_eq!(reads, 2);
-}
-
-#[tokio::test]
-async fn in_flight_grace_uses_absolute_cutoff_from_original_deadline() {
-    let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
-    let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
-
-    // 1. Task wakes 100 ms past the 200 ms deadline (leaving 50 ms of the 150 ms grace),
-    //    and the in-flight read answers 90 ms later (within a relative 150 ms, but past the
-    //    350 ms absolute cutoff): must be classified as Err, not Ok(findings).
-    let started_second = std::sync::Arc::new(Notify::new());
-    let answer_second = std::sync::Arc::new(Notify::new());
-    let started_task = std::sync::Arc::clone(&started_second);
-    let answer_task = std::sync::Arc::clone(&answer_second);
-    let mut blocker = tokio::task::JoinSet::new();
-    blocker.spawn(async move {
-        started_task.notified().await;
-        std::thread::sleep(Duration::from_millis(250));
-        sleep(Duration::from_millis(90)).await;
-        answer_task.notify_one();
-    });
-    let mut reads = 0;
-    let delayed_read = || {
-        reads += 1;
-        let second = reads > 1;
-        let page = breaking.clone();
-        let started = std::sync::Arc::clone(&started_second);
-        let answer = std::sync::Arc::clone(&answer_second);
-        async move {
-            if second {
-                started.notify_one();
-                answer.notified().await;
-            }
-            Ok(page)
-        }
-    };
-    let error = format!(
-        "{:#}",
-        settle_within(
-            Duration::from_millis(200),
-            Duration::from_secs(2),
-            Duration::from_millis(150),
-            delayed_read,
-            rules,
-        )
-        .await
-        .expect_err("response completing past deadline + in_flight_grace must return Err")
-    );
-    blocker.join_next().await.unwrap().unwrap();
-    assert_eq!(reads, 2);
-    assert!(
-        error.contains("an at-rest read did not finish within"),
-        "{error}"
-    );
-
-    // 2. Task wakes already past `deadline + in_flight_grace` while the in-flight read is ready:
-    //    must still return Err instead of accepting the late breaking reading.
-    let started_late = std::sync::Arc::new(Notify::new());
-    let answer_late = std::sync::Arc::new(Notify::new());
-    let started_late_task = std::sync::Arc::clone(&started_late);
-    let answer_late_task = std::sync::Arc::clone(&answer_late);
-    let mut late_blocker = tokio::task::JoinSet::new();
-    late_blocker.spawn(async move {
-        started_late_task.notified().await;
-        std::thread::sleep(Duration::from_millis(300));
-        answer_late_task.notify_one();
-    });
-    let mut reads = 0;
-    let ready_past_cutoff = || {
-        reads += 1;
-        let second = reads > 1;
-        let page = breaking.clone();
-        let started = std::sync::Arc::clone(&started_late);
-        let answer = std::sync::Arc::clone(&answer_late);
-        async move {
-            if second {
-                started.notify_one();
-                answer.notified().await;
-            }
-            Ok(page)
-        }
-    };
-    let error = format!(
-        "{:#}",
-        settle_within(
-            Duration::from_millis(200),
-            Duration::from_secs(2),
-            Duration::from_millis(100),
-            ready_past_cutoff,
-            rules,
-        )
-        .await
-        .expect_err("ready response after deadline + in_flight_grace must return Err")
-    );
-    late_blocker.join_next().await.unwrap().unwrap();
-    assert_eq!(reads, 2);
-    assert!(
-        error.contains("an at-rest read did not finish within"),
-        "{error}"
+        findings,
+        vec!["the rules could not read the cell's spec: its final spec file was not loaded"]
     );
 }
 
@@ -2693,9 +2398,7 @@ bindings:
         ..Seen::default()
     };
     let client = http::client().unwrap();
-    let eval = evaluate(&loaded, &seen, &bed, &client, Checks::All).await;
-    assert!(eval.error.is_none(), "{:?}", eval.error);
-    let findings = eval.findings;
+    let findings = check(&loaded, &seen, &bed, &client).await;
     assert!(
         findings.is_empty(),
         "two legal pre-edit admissions at 2 RPM followed by reduction to 1 RPM should pass: {findings:?}"
@@ -2922,9 +2625,7 @@ bindings:
         ..Seen::default()
     };
     let client = http::client().unwrap();
-    let eval = evaluate(&loaded, &seen, &bed, &client, Checks::All).await;
-    assert!(eval.error.is_none(), "{:?}", eval.error);
-    let findings = eval.findings;
+    let findings = check(&loaded, &seen, &bed, &client).await;
     assert!(
         findings.is_empty(),
         "standalone gateway keeps startup request-id restatement after sampling is disabled: {findings:?}"
@@ -3353,120 +3054,6 @@ bindings:
         &fill,
     );
     assert!(findings.is_empty(), "{findings:?}");
-}
-
-#[tokio::test]
-async fn scheduler_settle_error_preserves_at_rest_findings_and_until_broken_stops_early() {
-    use std::sync::{atomic::AtomicUsize, Arc};
-
-    use crate::bed::tests::{metrics_of, serving, with_admin, writing};
-
-    let cell = cell::parse(
-        "
-shows: Priority scheduler cell with at-rest violation before failed scheduler scrape.
-gateway: { args: [--priority-scheduler-enabled] }
-workers: [{ name: a }]
-script: [{ send: { as: one } }]
-expect: [{ answers: { of: one, status: 200 } }]
-",
-    )
-    .unwrap();
-    let loaded = Loaded {
-        name: "scheduler/partial".to_string(),
-        dir: PathBuf::new(),
-        cell,
-        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
-        specs: BTreeMap::new(),
-    };
-    let seen = Seen::default();
-    let client = http::client().unwrap();
-
-    // Checks::All returns the at-rest finding alongside the failed scheduler read.
-    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
-    let admin_reads = Arc::new(AtomicUsize::new(0));
-    let admin_reads_in = Arc::clone(&admin_reads);
-    with_admin(
-        &mut bed,
-        "a",
-        &serving(move |_| {
-            admin_reads_in.fetch_add(1, Ordering::SeqCst);
-            json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })
-        }),
-        "http:7001",
-    );
-    let metrics_reads = Arc::new(AtomicUsize::new(0));
-    *metrics_of(&mut bed) = writing(move |_| {
-        // `at_rest` reads worker admin before scraping gateway metrics; the
-        // scheduler settle scrapes gateway metrics alone.
-        if metrics_reads.fetch_add(1, Ordering::SeqCst) < admin_reads.load(Ordering::SeqCst) {
-            let body = "smg_policy_admission_held{admission=\"gate\"} 1\n";
-            format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            )
-        } else {
-            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy"
-                .to_string()
-        }
-    });
-    let eval = evaluate_with(
-        &loaded,
-        &seen,
-        &bed,
-        &client,
-        Checks::All,
-        Duration::from_millis(80),
-        Duration::from_millis(10),
-    )
-    .await;
-    assert!(
-        eval.findings
-            .iter()
-            .any(|f| f.contains("nothing held at rest")),
-        "Checks::All must keep at-rest findings when scheduler scrape fails: {:?}",
-        eval.findings
-    );
-    assert!(
-        eval.error
-            .as_ref()
-            .is_some_and(|e| format!("{e:#}").contains("503")),
-        "expected 503 scheduler scrape error, got: {:?}",
-        eval.error
-    );
-
-    // Checks::UntilBroken stops on the at-rest finding without scraping for the scheduler.
-    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
-    with_admin(
-        &mut bed,
-        "a",
-        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
-        "http:7001",
-    );
-    *metrics_of(&mut bed) = writing(|_| {
-        let body = "smg_policy_admission_held{admission=\"gate\"} 1\n";
-        format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        )
-    });
-    let eval = evaluate_with(
-        &loaded,
-        &seen,
-        &bed,
-        &client,
-        Checks::UntilBroken,
-        Duration::from_millis(80),
-        Duration::from_secs(60),
-    )
-    .await;
-    assert!(eval.error.is_none(), "{:?}", eval.error);
-    assert!(
-        eval.findings
-            .iter()
-            .any(|f| f.contains("nothing held at rest")),
-        "{:?}",
-        eval.findings
-    );
 }
 
 #[test]

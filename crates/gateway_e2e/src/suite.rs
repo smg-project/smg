@@ -33,7 +33,7 @@ use crate::{
 /// spec) may take, from the start of its bed to its last check.
 pub(crate) const CELL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The file of a cell's run folder that holds what the run saw.
-const SEEN_FILE: &str = "seen.json";
+pub(crate) const SEEN_FILE: &str = "seen.json";
 /// The file of a `not_under` run folder that holds the expectations that failed.
 const FINDINGS_FILE: &str = "findings.json";
 /// Subfolder of a cell's run folder holding runs of its `not_under` specs.
@@ -165,7 +165,7 @@ fn standing<T>(path: &Path, read: io::Result<T>) -> Result<Option<T>> {
 /// somewhere else: among the cells, the cell's own spec; in the run folder,
 /// another cell's files, once that cell has made its folder. `out` is the
 /// run folder made whole, so that each part beneath it can be read.
-fn inside(name: &str, out: &Path) -> Result<()> {
+pub(crate) fn inside(name: &str, out: &Path) -> Result<()> {
     ensure!(
         cell::plain(Path::new(name)),
         "the cell's name `{name}` is not a path of plain names"
@@ -188,7 +188,7 @@ fn inside(name: &str, out: &Path) -> Result<()> {
 /// name and its run folder, made already: only a folder that stands says
 /// what it is on the file system. Each is read once, and a read that fails
 /// ends the run: a folder that was not read is not taken for the cell's own.
-fn unshared<S: AsRef<str>>(made: &[(S, PathBuf)]) -> Result<()> {
+pub(crate) fn unshared<S: AsRef<str>>(made: &[(S, PathBuf)]) -> Result<()> {
     let mut read = HashMap::new();
     for (name, dir) in made {
         let name = name.as_ref();
@@ -350,45 +350,12 @@ pub fn known(cells: &[Loaded], names: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Checks each cell to run and its path inside `out`, and creates or claims
-/// each run folder ahead of the run. Shallower folders go first so a folder
-/// holding another's is empty when checked.
-pub(crate) fn claim_folders<'a>(
-    cells: impl IntoIterator<Item = (&'a str, &'a cell::Cell)>,
-    out: &Path,
-) -> Result<()> {
-    let mut by_depth: Vec<(&str, &cell::Cell)> = cells.into_iter().collect();
-    for &(name, cell) in &by_depth {
-        let of = || format!("the cell {name}");
-        inside(name, out).with_context(of)?;
-        cell.check().with_context(of)?;
-        for file in cell.not_under_files() {
-            inside(&not_under_rel(name, file), out).with_context(of)?;
-        }
-    }
-    let mut made = Vec::with_capacity(by_depth.len());
-    by_depth.sort_by_key(|&(name, _)| Path::new(name).components().count());
-    for (name, cell) in by_depth {
-        let dir = out.join(name);
-        bed::own_run_folder(&dir).with_context(|| format!("the cell {name}"))?;
-        made.push((name.to_string(), dir.clone()));
-        for file in cell.not_under_files() {
-            let sub = not_under_dir(&dir, file);
-            bed::own_run_folder(&sub)
-                .with_context(|| format!("the cell {name} (`not_under` `{file}`)"))?;
-            made.push((not_under_rel(name, file), sub));
-        }
-    }
-    unshared(&made)?;
-    Ok(())
-}
-
-/// How a cancellable suite run ended.
+/// How a cancellable suite or mutant run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Run<S> {
-    /// Every named cell ran to its end, alongside any bed teardown errors.
+pub enum Run<S, T = Vec<Outcome>> {
+    /// Every item ran to its end, alongside any bed teardown errors.
     Completed {
-        outcomes: Vec<Outcome>,
+        outcomes: T,
         cleanup_errors: Vec<String>,
     },
     /// The run stopped before finishing, alongside any bed teardown errors.
@@ -446,11 +413,56 @@ where
         let of = || format!("the cell {}", cell.name);
         inside(&cell.name, &settings.out).with_context(of)?;
         cell.check().with_context(of)?;
+        for file in cell.cell.not_under_files() {
+            inside(&not_under_rel(&cell.name, file), &settings.out).with_context(of)?;
+        }
     }
-    claim_folders(
-        cells.iter().map(|cell| (cell.name.as_str(), &cell.cell)),
-        &settings.out,
-    )?;
+    // Each named cell's run folder is made, or taken as the harness's own,
+    // here, ahead of every cell: two names are one where the file system of
+    // the run folder knows them as one folder, and only the folders that
+    // stand say so. None is made where a link refuses a cell: such a run
+    // writes nothing. Shallower first: a folder holding another's is empty then.
+    let mut made = Vec::with_capacity(cells.len());
+    let mut by_depth: Vec<&Loaded> = cells.iter().collect();
+    by_depth.sort_by_key(|cell| Path::new(&cell.name).components().count());
+    for cell in by_depth {
+        let dir = settings.out.join(&cell.name);
+        bed::own_run_folder(&dir).with_context(|| format!("the cell {}", cell.name))?;
+        made.push((cell.name.clone(), dir.clone()));
+        for file in cell.cell.not_under_files() {
+            let sub = not_under_dir(&dir, file);
+            bed::own_run_folder(&sub)
+                .with_context(|| format!("the cell {} (`not_under` `{file}`)", cell.name))?;
+            made.push((not_under_rel(&cell.name, file), sub));
+        }
+    }
+    unshared(&made)?;
+    let settings = Arc::new(settings);
+    run_parallel_until(
+        cells,
+        settings.jobs,
+        stop,
+        "a cell's task ended on its own",
+        |cell, client, cleanup_errors| {
+            let settings = Arc::clone(&settings);
+            async move { one(&cell, &settings, &client, cleanup_errors).await }
+        },
+    )
+    .await
+}
+
+pub(crate) async fn run_parallel_until<I, T, F, S, Fut>(
+    items: Vec<I>,
+    jobs: usize,
+    stop: F,
+    task_context: &str,
+    run_one: impl Fn(I, Client, Arc<Mutex<Vec<String>>>) -> Fut,
+) -> Result<Run<S, Vec<T>>>
+where
+    T: Send + 'static,
+    F: Future<Output = S>,
+    Fut: Future<Output = T> + Send + 'static,
+{
     let client = http::client()?;
     let mut stop = pin!(stop);
     tokio::select! {
@@ -461,47 +473,46 @@ where
         }),
         () = ready(()) => {}
     }
-    let settings = Arc::new(settings);
-    let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, cells.len())));
+    let slots = Arc::new(Semaphore::new(jobs.clamp(1, items.len())));
     let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
     let mut running = JoinSet::new();
-    for (index, cell) in cells.into_iter().enumerate() {
-        let (client, settings, slots, cleanup_errors) = (
+    for (index, item) in items.into_iter().enumerate() {
+        let (client, slots, cleanup_errors) = (
             client.clone(),
-            settings.clone(),
-            slots.clone(),
-            cleanup_errors.clone(),
+            Arc::clone(&slots),
+            Arc::clone(&cleanup_errors),
         );
+        let fut = run_one(item, client, cleanup_errors);
         running.spawn(async move {
             // The semaphore is never closed, so a slot always comes.
             let _slot = slots.acquire().await;
-            (index, one(&cell, &settings, &client, cleanup_errors).await)
+            (index, fut.await)
         });
     }
-    join_until(running, stop, cleanup_errors).await
+    join_until_items(running, stop, cleanup_errors, task_context).await
 }
 
-pub(crate) enum Joined<T, S> {
-    Completed {
-        items: Vec<T>,
-        cleanup_errors: Vec<String>,
-    },
-    Stopped {
-        signal: S,
-        cleanup_errors: Vec<String>,
-    },
+#[cfg(test)]
+async fn join_until<F: Future<Output = S>, S>(
+    running: JoinSet<(usize, Outcome)>,
+    stop: Pin<&mut F>,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
+) -> Result<Run<S>> {
+    join_until_items(
+        running,
+        stop,
+        cleanup_errors,
+        "a cell's task ended on its own",
+    )
+    .await
 }
 
-pub(crate) async fn join_until_items<T, F, S>(
+async fn join_until_items<T: 'static, F: Future<Output = S>, S>(
     mut running: JoinSet<(usize, T)>,
     mut stop: Pin<&mut F>,
     cleanup_errors: Arc<Mutex<Vec<String>>>,
     task_context: &str,
-) -> Result<Joined<T, S>>
-where
-    T: 'static,
-    F: Future<Output = S>,
-{
+) -> Result<Run<S, Vec<T>>> {
     let mut outcomes = Vec::new();
     let mut stopped = None;
     let mut join_error = None;
@@ -539,49 +550,16 @@ where
         ));
     }
     if let Some(signal) = stopped {
-        return Ok(Joined::Stopped {
+        return Ok(Run::Stopped {
             signal,
             cleanup_errors,
         });
     }
     outcomes.sort_by_key(|(index, _)| *index);
-    Ok(Joined::Completed {
-        items: outcomes.into_iter().map(|(_, outcome)| outcome).collect(),
+    Ok(Run::Completed {
+        outcomes: outcomes.into_iter().map(|(_, outcome)| outcome).collect(),
         cleanup_errors,
     })
-}
-
-async fn join_until<F, S>(
-    running: JoinSet<(usize, Outcome)>,
-    stop: Pin<&mut F>,
-    cleanup_errors: Arc<Mutex<Vec<String>>>,
-) -> Result<Run<S>>
-where
-    F: Future<Output = S>,
-{
-    match join_until_items(
-        running,
-        stop,
-        cleanup_errors,
-        "a cell's task ended on its own",
-    )
-    .await?
-    {
-        Joined::Completed {
-            items,
-            cleanup_errors,
-        } => Ok(Run::Completed {
-            outcomes: items,
-            cleanup_errors,
-        }),
-        Joined::Stopped {
-            signal,
-            cleanup_errors,
-        } => Ok(Run::Stopped {
-            signal,
-            cleanup_errors,
-        }),
-    }
 }
 
 /// Runs one cell: its bed, its script, its checks, then each `not_under`
@@ -649,126 +627,6 @@ async fn one(
         findings,
         took: start.elapsed(),
         dir,
-    }
-}
-
-/// Whether to collect every finding or stop once expectations already failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Checks {
-    All,
-    UntilBroken,
-}
-
-/// How one cell's execution ended, keeping startup and harness errors apart
-/// from behavioral failures.
-#[derive(Debug)]
-pub(crate) enum CellRun {
-    StartFailed(anyhow::Error),
-    HarnessError(anyhow::Error),
-    ScriptFailed(anyhow::Error),
-    Checked(Vec<String>),
-}
-
-/// Runs one cell on a fresh bed and evaluates its script, expectations,
-/// invariants, and decision-origin trace, always stopping the bed before returning.
-pub(crate) async fn run_cell(
-    cell: &Loaded,
-    settings: &Settings,
-    dir: &Path,
-    client: &Client,
-    checks: Checks,
-    cleanup_errors: Arc<Mutex<Vec<String>>>,
-) -> CellRun {
-    // What an earlier run of the cell saw goes first, so that a run that
-    // ends before its checks does not leave the older file as its own.
-    if let Err(error) =
-        bed::own_run_folder(dir).and_then(|()| files::make_way(&dir.join(SEEN_FILE)))
-    {
-        return CellRun::StartFailed(error);
-    }
-    let mut bed =
-        match Bed::start_reporting(cell, &settings.programs, dir, client, cleanup_errors).await {
-            Ok(bed) => bed,
-            Err(error) => return CellRun::StartFailed(error),
-        };
-    let outcome = evaluate_on_bed(cell, &mut bed, dir, client, checks).await;
-    bed.stop().await;
-    outcome
-}
-
-/// Runs a cell's script and checks against an already-started bed, writing
-/// `seen.json` even when the script fails.
-pub(crate) async fn evaluate_on_bed(
-    cell: &Loaded,
-    bed: &mut Bed,
-    dir: &Path,
-    client: &Client,
-    checks: Checks,
-) -> CellRun {
-    let (mut seen, ran) = script::execute_to_end(&cell.cell, bed, client).await;
-    if let Err(error) = ran {
-        if let Err(why) = write_seen(dir, &seen) {
-            return CellRun::HarnessError(anyhow!(
-                "{error:#}; also failed to write {SEEN_FILE}: {why:#}"
-            ));
-        }
-        return match error {
-            script::Failure::Behavior(error) => CellRun::ScriptFailed(error),
-            script::Failure::Harness(error) => CellRun::HarnessError(error),
-        };
-    }
-    if let Err(error) = write_seen(dir, &seen) {
-        return CellRun::HarnessError(error);
-    }
-    let fill = |text: &str| script::fill(text, None, bed);
-    let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
-    if checks == Checks::UntilBroken && !findings.is_empty() {
-        return CellRun::Checked(findings);
-    }
-    let evaluation = invariants::evaluate(cell, &seen, bed, client, checks).await;
-    findings.extend(evaluation.findings);
-    let at_rest = evaluation.gateways;
-    if let Some(error) = evaluation.error {
-        if checks == Checks::All {
-            findings.push(format!("{error:#}"));
-        } else {
-            return CellRun::HarnessError(error);
-        }
-    }
-    if checks == Checks::UntilBroken && !findings.is_empty() {
-        return CellRun::Checked(findings);
-    }
-    let gateway_names = cell.cell.gateway_names();
-    let first_gateway = gateway_names.first().map_or("gateway", String::as_str);
-    let pages: Vec<(&str, &[crate::metrics::Sample])> = match at_rest.as_deref() {
-        Some(pages) => pages
-            .iter()
-            .map(|(name, page)| (name.as_str(), page.as_slice()))
-            .collect(),
-        None if seen.gateways.is_empty() => {
-            vec![(first_gateway, seen.metrics.as_slice())]
-        }
-        None => seen
-            .gateways
-            .iter()
-            .filter_map(|name| seen.page(name).map(|page| (name.as_str(), page)))
-            .collect(),
-    };
-    let trace_eval = trace::evaluate(cell, &seen.receipts, bed, client, &pages, checks).await;
-    findings.extend(trace_eval.findings);
-    if let Some(trace) = trace_eval.trace {
-        seen.trace = Some(trace);
-        if let Err(error) = write_seen(dir, &seen) {
-            return CellRun::HarnessError(error);
-        }
-    }
-    match trace_eval.error {
-        None => CellRun::Checked(findings),
-        Some(error) if checks == Checks::All => {
-            findings.push(format!("{error:#}"));
-            CellRun::Checked(findings)
-        }
-        Some(error) => CellRun::HarnessError(error),
     }
 }
 
@@ -851,34 +709,79 @@ async fn findings(
     client: &Client,
     cleanup_errors: Arc<Mutex<Vec<String>>>,
 ) -> Result<Vec<String>> {
-    match run_cell(cell, settings, dir, client, Checks::All, cleanup_errors).await {
-        CellRun::Checked(findings) => Ok(findings),
-        CellRun::StartFailed(error)
-        | CellRun::HarnessError(error)
-        | CellRun::ScriptFailed(error) => Err(error),
-    }
+    // What an earlier run of the cell saw goes first, so that a run that
+    // ends before its checks does not leave the older file as its own.
+    bed::own_run_folder(dir)?;
+    files::make_way(&dir.join(SEEN_FILE))?;
+    let mut bed =
+        Bed::start_reporting(cell, &settings.programs, dir, client, cleanup_errors).await?;
+    let findings = run_on_bed(cell, &mut bed, dir, client).await;
+    bed.stop().await;
+    findings
 }
 
 /// Runs `cell`'s script and checks on an already started `bed`, writing `seen.json`
 /// even when the script fails.
-#[cfg(test)]
 async fn run_on_bed(
     cell: &Loaded,
     bed: &mut Bed,
     dir: &Path,
     client: &Client,
 ) -> Result<Vec<String>> {
-    match evaluate_on_bed(cell, bed, dir, client, Checks::All).await {
-        CellRun::Checked(findings) => Ok(findings),
-        CellRun::StartFailed(error)
-        | CellRun::HarnessError(error)
-        | CellRun::ScriptFailed(error) => Err(error),
+    let (mut seen, ran) = script::run_to_end(&cell.cell, bed, client).await;
+    match ran {
+        Ok(()) => {
+            write_seen(dir, &seen)?;
+            let fill = |text: &str| script::fill(text, None, bed);
+            let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
+            findings.extend(check_invariants_and_trace(cell, &mut seen, bed, dir, client).await?);
+            Ok(findings)
+        }
+        Err(error) => match write_seen(dir, &seen) {
+            Ok(()) => Err(error),
+            Err(why) => Err(anyhow!(
+                "{error:#}; also failed to write {SEEN_FILE}: {why:#}"
+            )),
+        },
     }
+}
+
+/// Runs invariants and decision-origin trace checks on an already-ended script,
+/// updating `seen.json` when trace evidence is collected.
+pub(crate) async fn check_invariants_and_trace(
+    cell: &Loaded,
+    seen: &mut Seen,
+    bed: &Bed,
+    dir: &Path,
+    client: &Client,
+) -> Result<Vec<String>> {
+    let (mut findings, at_rest) = invariants::check_with_page(cell, seen, bed, client).await;
+    let gateway_names = cell.cell.gateway_names();
+    let first_gateway = gateway_names.first().map_or("gateway", String::as_str);
+    let pages: Vec<(&str, &[crate::metrics::Sample])> = match at_rest.as_deref() {
+        Some(pages) => pages
+            .iter()
+            .map(|(name, page)| (name.as_str(), page.as_slice()))
+            .collect(),
+        None if seen.gateways.is_empty() => vec![(first_gateway, seen.metrics.as_slice())],
+        None => seen
+            .gateways
+            .iter()
+            .filter_map(|name| seen.page(name).map(|page| (name.as_str(), page)))
+            .collect(),
+    };
+    let (trace, trace_findings) = trace::check(cell, &seen.receipts, bed, client, &pages).await;
+    findings.extend(trace_findings);
+    if trace.is_some() {
+        seen.trace = trace;
+        write_seen(dir, seen)?;
+    }
+    Ok(findings)
 }
 
 /// Writes what the run saw into the cell's run folder, for a reader of a
 /// failed cell.
-fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
+pub(crate) fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
     let file = dir.join(SEEN_FILE);
     let text = serde_json::to_string_pretty(seen).map_err(|error| anyhow!(error))?;
     files::publish(&file, text.as_bytes())

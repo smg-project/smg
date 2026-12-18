@@ -550,8 +550,9 @@ async fn until_listed_reports_last_row_and_error_on_timeout() {
     let mut bed = bed_of(&[]);
     let client = http::client().unwrap();
 
-    let err = bed
-        .until_listed(
+    let err = format!(
+        "{:#}",
+        bed.until_listed(
             &client,
             &unhealthy_gw,
             url,
@@ -560,17 +561,14 @@ async fn until_listed_reports_last_row_and_error_on_timeout() {
             |_| false,
         )
         .await
-        .unwrap_err();
-    assert!(
-        err.chain().any(|cause| cause.is::<MembershipMismatch>()),
-        "observed mismatch must return MembershipMismatch, got: {err:#}"
+        .unwrap_err()
     );
-    let err = format!("{err:#}");
     assert!(err.contains("\"is_healthy\":false"), "{err}");
     assert!(err.contains("\"status\":\"pending\""), "{err}");
 
-    let err = bed
-        .until_listed(
+    let err = format!(
+        "{:#}",
+        bed.until_listed(
             &client,
             &failing_gw,
             url,
@@ -579,139 +577,13 @@ async fn until_listed_reports_last_row_and_error_on_timeout() {
             |_| false,
         )
         .await
-        .unwrap_err();
-    assert!(
-        !err.chain().any(|cause| cause.is::<MembershipMismatch>()),
-        "HTTP 503 failure must not return MembershipMismatch, got: {err:#}"
+        .unwrap_err()
     );
-    let err = format!("{err:#}");
     assert!(err.contains("HTTP 503"), "{err}");
-
-    // A valid mismatch followed by a stalled `/workers` read fails observation, not mismatch.
-    let stalled_after_mismatch = {
-        let count = Arc::new(AtomicUsize::new(0));
-        let url_copy = url.to_string();
-        mock_server(move |_, _| {
-            let n = count.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                ok(&json!({
-                    "workers": [{ "id": "wid-b", "url": url_copy, "is_healthy": false }]
-                })
-                .to_string())
-            } else {
-                thread::sleep(Duration::from_secs(2));
-                String::new()
-            }
-        })
-        .0
-    };
-    let err = bed
-        .until_listed_with(
-            &client,
-            &stalled_after_mismatch,
-            url,
-            Instant::now() + Duration::from_millis(200),
-            Duration::from_millis(120),
-            "timed out waiting for b",
-            |_| false,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        !err.chain().any(|cause| cause.is::<MembershipMismatch>()),
-        "stalled read after mismatch must not return MembershipMismatch, got: {err:#}"
-    );
 
     assert_eq!(last_row(r#"{"workers":[]}"#, url), "absent");
     assert_eq!(last_row("{}", url), "unexpected `{}`");
     assert_eq!(last_row("not json", url), "unexpected `not json`");
-}
-
-#[tokio::test]
-async fn malformed_worker_rows_fail_observation_instead_of_killing_mutants() {
-    let url = "http://127.0.0.1:7002";
-    let bad_health = serving({
-        let url = url.to_string();
-        move |_| json!({ "workers": [{ "id": "wid-b", "url": url, "is_healthy": "true" }] })
-    });
-    let mut bed = bed_of(&[]);
-    let client = http::client().unwrap();
-    let err = bed
-        .until_listed(
-            &client,
-            &bad_health,
-            url,
-            Instant::now() + Duration::from_millis(150),
-            "timed out waiting for b",
-            |list| all_healthy(list, slice::from_ref(&url.to_string())),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        !err.chain().any(|cause| cause.is::<MembershipMismatch>()),
-        "malformed is_healthy row must fail observation, got: {err:#}"
-    );
-
-    let bad_url =
-        serving(|_| json!({ "workers": [{ "id": "wid-b", "url": 123, "is_healthy": true }] }));
-    let err = bed
-        .until_listed(
-            &client,
-            &bad_url,
-            url,
-            Instant::now() + Duration::from_millis(150),
-            "timed out removing b",
-            |list| absent(list, url),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        !err.chain().any(|cause| cause.is::<MembershipMismatch>()),
-        "malformed url row must fail observation rather than match absent, got: {err:#}"
-    );
-}
-
-#[tokio::test]
-async fn earlier_observation_failure_is_not_erased_by_a_later_mismatch() {
-    let url = "http://127.0.0.1:7002";
-    let count = Arc::new(AtomicUsize::new(0));
-    let url_copy = url.to_string();
-    let gw = mock_server(move |_, _| {
-        let n = count.fetch_add(1, Ordering::SeqCst);
-        if n == 0 {
-            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy"
-                .to_string()
-        } else {
-            ok(&json!({
-                "workers": [{ "id": "wid-b", "url": url_copy, "is_healthy": true }]
-            })
-            .to_string())
-        }
-    })
-    .0;
-
-    let mut bed = bed_of(&[]);
-    let client = http::client().unwrap();
-    let err = bed
-        .until_listed(
-            &client,
-            &gw,
-            url,
-            Instant::now() + Duration::from_millis(200),
-            "timed out removing b",
-            |list| absent(list, url),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        !err.chain().any(|cause| cause.is::<MembershipMismatch>()),
-        "503 followed by valid mismatch must fail observation, got: {err:#}"
-    );
-    let text = format!("{err:#}");
-    assert!(text.contains("a `/workers` read failed:"), "{text}");
-    assert!(text.contains("HTTP 503"), "{text}");
-    assert!(text.contains("it last listed:"), "{text}");
-    assert!(text.contains("\"id\":\"wid-b\""), "{text}");
 }
 
 #[tokio::test]

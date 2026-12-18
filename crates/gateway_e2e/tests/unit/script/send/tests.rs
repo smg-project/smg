@@ -1,13 +1,6 @@
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
-
-use tokio::time::timeout;
-
 use super::*;
 use crate::{
-    bed::tests::{add_gateway, bed_of, hanging_up, serving, with_admin, writing},
+    bed::tests::{add_gateway, hanging_up, serving, with_admin},
     script::tests::bed,
 };
 
@@ -219,12 +212,7 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
     let client = http::client().unwrap();
     let refusing = hanging_up("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n");
     let mut open = JoinSet::new();
-    let request = client.post(&refusing);
-    open.spawn(async move {
-        held_open("backlog".to_string(), 1, request)
-            .await
-            .map_err(Failure::Behavior)
-    });
+    open.spawn(held_open("backlog".to_string(), 1, client.post(&refusing)));
     let refused = until_counted(&mut bed, &client, &mut open, Some("busy"), 1, 1)
         .await
         .unwrap_err();
@@ -266,12 +254,7 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
     let client = http::client().unwrap();
     let refusing = hanging_up("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n");
     let mut open = JoinSet::new();
-    let request = client.post(&refusing);
-    let failed = open.spawn(async move {
-        held_open("backlog".to_string(), 0, request)
-            .await
-            .map_err(Failure::Behavior)
-    });
+    let failed = open.spawn(held_open("backlog".to_string(), 0, client.post(&refusing)));
     let finished = async {
         while !failed.is_finished() {
             sleep(POLL).await;
@@ -285,39 +268,6 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
         format!("{refused:#}"),
         "`backlog`: open request 1 ended with status 500 Internal Server Error"
     );
-}
-
-#[tokio::test]
-async fn direct_worker_transport_failures_are_harness_errors_not_recorded_answers() {
-    for mode in ["", ", at_once: true"] {
-        let worker = hanging_up("");
-        let admin = serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] }));
-        let mut bed = bed_of(&[("only", &worker)]);
-        with_admin(&mut bed, "only", &admin, "http:7001");
-        let client = http::client().unwrap();
-        let step: SendStep =
-            serde_yaml::from_str(&format!("{{ as: direct, to: only, count: 2{mode} }}")).unwrap();
-        let mut open = JoinSet::new();
-        let open_ended = OpenEnded::default();
-        let mut own = BTreeMap::new();
-        let mut held = None;
-        let mut seen = Seen::default();
-        let mut state = State {
-            started: Instant::now(),
-            open: &mut open,
-            open_ended: &open_ended,
-            own: &mut own,
-            held: &mut held,
-            seen: &mut seen,
-            id_headers: &[],
-        };
-        let err = run(&step, &mut bed, &client, &mut state).await.unwrap_err();
-        assert!(
-            matches!(err, Failure::Harness(_)),
-            "expected Harness failure for mode `{mode}`, got: {err:?}"
-        );
-        assert!(seen.answers.is_empty(), "{:?}", seen.answers);
-    }
 }
 
 #[test]
@@ -362,39 +312,6 @@ fn every_request_carries_a_unique_request_id_unless_the_send_states_one() {
         assert_eq!(id, "custom-id", "{name}");
         assert_eq!(values, ["custom-id"], "{name}");
     }
-}
-
-#[tokio::test]
-async fn a_stalled_worker_count_read_after_an_initial_poll_is_a_harness_error() {
-    let admin = writing(|read| {
-        if read == 0 {
-            let body = json!({ "workers": [{ "worker": "http:7002", "requests": 0 }] }).to_string();
-            format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-                 connection: close\r\n\r\n{body}",
-                body.len()
-            )
-        } else {
-            std::thread::sleep(Duration::from_secs(12));
-            String::new()
-        }
-    });
-    let mut bed = bed();
-    with_admin(&mut bed, "busy", &admin, "http:7002");
-    with_admin(
-        &mut bed,
-        "idle",
-        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
-        "http:7001",
-    );
-    let client = http::client().unwrap();
-    let err = until_counted(&mut bed, &client, &mut JoinSet::new(), None, 1, 1)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, Failure::Harness(_)),
-        "stalled worker count read after initial poll must be Harness, got: {err:?}"
-    );
 }
 
 #[tokio::test]
@@ -452,98 +369,6 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
         seen.receipts.sent.is_empty(),
         "unsent held batch must not be registered: {:?}",
         seen.receipts.sent
-    );
-}
-
-#[tokio::test]
-async fn until_counted_handles_boundary_reads_and_late_matches_after_open_joins() {
-    let client = http::client().unwrap();
-
-    // 1. A healthy worker-count read crossing the deadline after a timely mismatch stays Behavior.
-    let count_reads = Arc::new(AtomicUsize::new(0));
-    let seen_reads = Arc::clone(&count_reads);
-    let slow_zero = writing(move |read| {
-        seen_reads.fetch_add(1, Ordering::SeqCst);
-        if read > 0 {
-            std::thread::sleep(Duration::from_millis(120));
-        }
-        let body = json!({ "workers": [{ "worker": "http:7002", "requests": 0 }] }).to_string();
-        format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-             connection: close\r\n\r\n{body}",
-            body.len()
-        )
-    });
-    let mut bed_miss = bed();
-    with_admin(&mut bed_miss, "busy", &slow_zero, "http:7002");
-    with_admin(
-        &mut bed_miss,
-        "idle",
-        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
-        "http:7001",
-    );
-    let err = until_counted_within(
-        &mut bed_miss,
-        &client,
-        &mut JoinSet::new(),
-        None,
-        1,
-        1,
-        Duration::from_millis(120),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        count_reads.load(Ordering::SeqCst) >= 2,
-        "expected a second worker-count read crossing the deadline"
-    );
-    assert!(
-        matches!(err, Failure::Behavior(_)),
-        "healthy count read crossing deadline after mismatch must stay Behavior, got: {err:?}"
-    );
-
-    // 2. A matching worker count completed after the deadline while draining ready open joins
-    // must return Harness rather than passing the step.
-    let mut open = JoinSet::new();
-    let mut handles = Vec::new();
-    for _ in 0..200 {
-        handles.push(open.spawn(async { Ok(()) }));
-    }
-    while handles.iter().any(|handle| !handle.is_finished()) {
-        tokio::task::yield_now().await;
-    }
-    let mut bed_hit = bed();
-    with_admin(
-        &mut bed_hit,
-        "busy",
-        &serving(|_| json!({ "workers": [{ "worker": "http:7002", "requests": 1 }] })),
-        "http:7002",
-    );
-    with_admin(
-        &mut bed_hit,
-        "idle",
-        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
-        "http:7001",
-    );
-    let mut blocker = JoinSet::new();
-    blocker.spawn(async {
-        std::thread::sleep(Duration::from_millis(80));
-    });
-    let err = until_counted_within(
-        &mut bed_hit,
-        &client,
-        &mut open,
-        None,
-        1,
-        1,
-        Duration::from_millis(40),
-    )
-    .await
-    .expect_err("count read completing past deadline must not pass the step");
-    blocker.join_next().await;
-    assert!(
-        matches!(err, Failure::Harness(_)),
-        "late count match after draining open joins must be Harness, got: {err:?}"
     );
 }
 
