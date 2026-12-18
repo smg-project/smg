@@ -187,9 +187,9 @@ impl LeastLoad {
     /// the cache (a full but reclaimable prefix cache is no pressure).
     #[inline(always)]
     fn wait_of(&self, r: &LoadRow, owed: f32, drain: f32) -> f32 {
-        // The active share, at the legacy formula's clamp: a saturated row
-        // prices its barrier at 999 times the weight, not a million.
-        let k = r.active_kv().clamp(0.0, 0.999);
+        // Flat cap at 0.97 (~32.3x weight, 4.85 s at default 0.15) so owed work
+        // orders saturated workers instead of the pole near 1.0.
+        let k = r.active_kv().clamp(0.0, 0.97);
         owed / drain + self.kv_pressure_weight * k / (1.0 - k)
     }
 
