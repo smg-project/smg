@@ -70,8 +70,8 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        Candidate, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
-        WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
+        PoolFacts, RequestFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -259,29 +259,30 @@ thread_local! {
     pub(crate) static RECORDS_WRITTEN: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Borrow the exact snapshot a decision used to write the rows. A draw
-/// knows only its selected workers. Wider decisions use the pool's coverage.
-#[derive(Debug)]
-pub(crate) struct DecodeView<'a> {
-    loads: Option<&'a LoadSnapshot>,
-    covered: bool,
-}
-
-impl super::view::DecodeKv for DecodeView<'_> {
-    fn tokens(&self, slot: std::num::NonZeroU32, pair: bool) -> u32 {
-        if self.covered || pair {
-            self.loads.map_or(0, |loads| loads.decode_tokens(slot))
+impl DecodeKv<'_> {
+    /// A standalone decode can use the same scorer as the decode side of
+    /// a pair. Leave every other phase's request in place.
+    fn standalone<'a>(
+        &'a self,
+        facts: &'a RequestFacts<'a>,
+    ) -> std::borrow::Cow<'a, RequestFacts<'a>> {
+        use std::borrow::Cow;
+        if facts.phase == Phase::Decode {
+            Cow::Owned(RequestFacts {
+                decode_kv: Some(self),
+                ..*facts
+            })
         } else {
-            0
+            Cow::Borrowed(facts)
         }
     }
 }
 
 impl<'a> Live<'a> {
-    /// A decision's measurements, borrowed through scoring only.
-    pub(crate) fn decode_kv(&self, covered: bool) -> DecodeView<'a> {
-        DecodeView {
-            loads: self.loads.map(Arc::as_ref),
+    /// Lend the snapshot's column without a lookup for each scored worker.
+    pub(crate) fn decode_kv(&self, covered: bool) -> DecodeKv<'a> {
+        DecodeKv {
+            pages: self.loads.map_or(&[], |loads| loads.decode_pages()),
             covered,
         }
     }
@@ -2055,19 +2056,19 @@ impl PoolRecords {
                 .load()
                 .as_deref()
                 .filter(|reported| reported.is_of(loads))
-                .map(|reported| (reported.serial, reported.all)),
-            None => Some((self.serial, self.fixed.is_empty())),
+                .map(|reported| (reported.serial, reported.all, reported.decode_covered)),
+            None => Some((self.serial, self.fixed.is_empty(), false)),
         };
         let standing = |source| Standing {
             source: Some(source),
             keyed: live.counted_key.is_some(),
             sessions: live.row.sessions(),
         };
-        let reported = match source {
-            Some((source, reported))
+        let (reported, covered) = match source {
+            Some((source, reported, covered))
                 if *stands == standing(source) && rows.len() == workers.len() =>
             {
-                reported
+                (reported, covered)
             }
             _ => return self.write_over::<true, false>(workers, live, rows, stands),
         };
@@ -2105,7 +2106,9 @@ impl PoolRecords {
                 }
             }
         }
-        (rows.as_mut_slice(), self.facts(live, reported))
+        let mut facts = self.facts(live, reported);
+        facts.decode_covered = covered;
+        (rows.as_mut_slice(), facts)
     }
 
     /// The list's rows with the reports of `loads` written, where the

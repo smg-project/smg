@@ -84,7 +84,7 @@ wit! {
     DecodePlacing => "host-only",
     ModelFingerprint => "host-only",
     Option<std::num::NonZeroU32> => "host-only",
-    Option<&dyn DecodeKv> => "host-only",
+    Option<&DecodeKv<'_>> => "host-only",
     // Host-only: a guest reads the request's affinity column as five fields
     // of each candidate.
     &[AffinityFacts] => "host-only",

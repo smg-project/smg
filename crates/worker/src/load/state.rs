@@ -364,15 +364,10 @@ impl LoadSnapshot {
             .then_some((sample.load.as_ref(), sample.sampled_at))
     }
 
-    /// Active KV tokens at a position returned by [`Self::decode_report`]
-    /// on this same snapshot.
-    #[inline]
-    pub fn decode_tokens(&self, slot: NonZeroU32) -> u32 {
-        let i = (slot.get() - 1) as usize;
-        self.counts
-            .pages
-            .get(i / 256)
-            .map_or(0, |page| page[i % 256])
+    /// Borrow the column once. Positions returned by [`Self::decode_report`]
+    /// are one-based offsets into this snapshot's pages.
+    pub fn decode_pages(&self) -> &[Arc<[u32; 256]>] {
+        &self.counts.pages
     }
 
     /// The scoring report and its decode position. Only the worker that
@@ -1469,8 +1464,9 @@ mod tests {
         state.publish(vec![(Arc::clone(&worker), Empty)]);
         let (new, after) = publish(0.25);
         assert_eq!(before, after);
-        assert_eq!(old.decode_tokens(before), 96_000);
-        assert_eq!(new.decode_tokens(after), 32_000);
+        assert_eq!(before.get(), 1);
+        assert_eq!(old.decode_pages()[0][0], 96_000);
+        assert_eq!(new.decode_pages()[0][0], 32_000);
         let other = ready_worker(worker.url(), "m");
         let mut covered = true;
         assert!(old

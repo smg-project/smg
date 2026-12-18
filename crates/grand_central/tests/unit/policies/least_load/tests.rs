@@ -116,13 +116,15 @@ fn decode_prices_active_kv_after_credit_release() {
 
     use crate::{
         document::spec::{AppliedSpec, PolicySpec},
-        engine::records::{DecisionClock, Live, PoolRecords},
+        engine::{
+            records::{decide, DecisionClock, Live, PoolRecords},
+            view::{Constraints, Phase},
+        },
     };
 
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
-    let mut document = PolicySpec::preset("least_load").unwrap();
-    document.generation = 1;
-    let spec = AppliedSpec::validate(&document).unwrap();
+    let preset = |name| AppliedSpec::validate(&PolicySpec::preset(name).unwrap()).unwrap();
+    let spec = preset("least_load");
     let clock = DecisionClock::new();
     let workers = ["http://a:1", "http://b:2", "http://c:3"]
         .map(|url| worker_with_model_aliases(url, "model", &[], WorkerType::Decode));
@@ -153,57 +155,64 @@ fn decode_prices_active_kv_after_credit_release() {
                 .collect(),
             |url| workers.iter().find(|w| w.url() == url).cloned(),
         );
+        if third.is_none() {
+            let pair = &workers[..2];
+            let cx = Constraints::default();
+            for name in ["least_load", "power_of_two"] {
+                let plan = preset(name);
+                let engine = plan.engine();
+                let pool = PoolRecords::new(pair, &plan, &clock);
+                let live = Live::at(engine, &clock, at, Some(&loads), None);
+                let mut facts = RequestFacts {
+                    model: "model",
+                    phase: Phase::Decode,
+                    ..Default::default()
+                };
+                let decision = decide(engine, &pool, pair, &live, &mut facts, &cx);
+                let pick = decision.pick().expect(name);
+                assert_eq!(
+                    pick.targets.first().unwrap().position,
+                    1,
+                    "standalone {name}"
+                );
+            }
+        }
         let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
         let mut rows = Vec::new();
-        let claim = records.hold_conversion();
-        let (pool, coverage) = records.write(&workers, &live, &mut rows);
-        let view = live.decode_kv(coverage.decode_covered);
-        let facts = RequestFacts {
-            decode_kv: Some(&view),
-            ..Default::default()
-        };
-        send_to(&ll, &pool[0], 1_000, 84_000);
-        assert_eq!(ll.held(pool[0].id), 1);
-        let mut scores = [0.0; 2];
-        ll.score(&facts, pool, &kept(2), &mut scores);
-        assert_eq!(ll.held(pool[0].id), 0);
-        assert_eq!(scores, [0.0, 1.0]);
-
-        // A ratio-only peer disables the floor even outside the front.
-        ll.score_front(&facts, pool, &kept(3), &kept(2), &mut scores);
-        assert_eq!(scores, expected);
-        if third.is_none() {
-            let mut all = [0.0; 3];
-            ll.score(&facts, pool, &kept(3), &mut all);
-            assert_eq!(
-                all,
-                [0.0, 1.0, 1.0],
-                "a missing peer takes the best baseline"
-            );
-        }
-        if third == Some(128_000) {
-            let mut all = [0.0; 3];
-            ll.score(&facts, pool, &kept(3), &mut all);
-            assert_eq!(
-                (all[0], all[1]),
-                (0.0, 1.0),
-                "all three report under contention"
-            );
-        }
-        drop(claim);
-        let (pool, coverage) = records.write(&workers, &live, &mut rows);
-        let view = live.decode_kv(coverage.decode_covered);
-        let facts = RequestFacts {
-            decode_kv: Some(&view),
-            ..Default::default()
-        };
-        ll.score_front(&facts, pool, &kept(3), &kept(2), &mut scores);
-        assert_eq!(scores, expected, "conversion leaves the front unchanged");
-        for role in [Role::Single, Role::Prefill] {
-            pool[0].role = role;
-            pool[1].role = role;
+        for contended in [true, false] {
+            let _claim = contended.then(|| records.hold_conversion());
+            let (pool, coverage) = records.write(&workers, &live, &mut rows);
+            let view = live.decode_kv(coverage.decode_covered);
+            let facts = RequestFacts {
+                decode_kv: Some(&view),
+                ..Default::default()
+            };
+            send_to(&ll, &pool[0], 1_000, 84_000);
+            assert_eq!(ll.held(pool[0].id), 1);
+            let mut scores = [0.0; 2];
             ll.score(&facts, pool, &kept(2), &mut scores);
-            assert_eq!(scores, [1.0, 0.0], "{role:?} keeps the count estimate");
+            assert_eq!(ll.held(pool[0].id), 0);
+            assert_eq!(scores, [0.0, 1.0]);
+
+            // A ratio-only peer disables the floor even outside the front.
+            scores.fill(f32::NAN);
+            let (_, front) = ll.score_front(&facts, pool, &kept(3), &kept(2), &mut scores);
+            assert_eq!(front, ScoreFront::Unsaid);
+            assert_eq!(scores, expected);
+            if third != Some(0) {
+                let mut all = [0.0; 3];
+                ll.score(&facts, pool, &kept(3), &mut all);
+                assert_eq!((all[0], all[1]), (0.0, 1.0));
+                if third.is_none() {
+                    assert_eq!(all[2], 1.0, "a missing peer takes the best baseline");
+                }
+            }
+            for role in [Role::Single, Role::Prefill] {
+                pool[0].role = role;
+                pool[1].role = role;
+                ll.score(&facts, pool, &kept(2), &mut scores);
+                assert_eq!(scores, [1.0, 0.0], "{role:?} keeps the count estimate");
+            }
         }
     }
 }
@@ -1694,19 +1703,14 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
         }
 
         // Drawn reported pairs over all roles, KV barriers, excess in-flight, and sized/unsized sends.
-        #[derive(Debug)]
-        struct Measured;
-        impl DecodeKv for Measured {
-            fn tokens(&self, slot: std::num::NonZeroU32, pair: bool) -> u32 {
-                if pair && slot.get() == 2 {
-                    80_000
-                } else {
-                    0
-                }
-            }
-        }
+        let mut page = [0; 256];
+        page[1] = 80_000;
+        let view = DecodeKv {
+            pages: &[Arc::new(page)],
+            covered: false,
+        };
         let req_facts = RequestFacts {
-            decode_kv: Some(&Measured),
+            decode_kv: Some(&view),
             ..req_facts
         };
         let mut state = 0x517c_c1b7_2722_0a95_u64 ^ u64::from(limited);

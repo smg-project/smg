@@ -1251,10 +1251,12 @@ impl SessionCountedUnder {
     }
 }
 
-/// Snapshot-backed decode work. Only the in-process host lends this view.
-pub(crate) trait DecodeKv: std::fmt::Debug + Send + Sync {
-    /// The count for a comparable pair or a fully covered pool, else zero.
-    fn tokens(&self, slot: std::num::NonZeroU32, pair: bool) -> u32;
+/// Worker-owned pages borrowed once for the decision. The slot on each
+/// candidate is already joined to its report, including after narrowing.
+#[derive(Debug)]
+pub(crate) struct DecodeKv<'a> {
+    pub pages: &'a [std::sync::Arc<[u32; 256]>],
+    pub covered: bool,
 }
 
 /// One request as a decision sees it. Borrowed from the host for the
@@ -1521,7 +1523,7 @@ pub struct RequestFacts<'a> {
     /// had spare: a count of tokens would grow them. No frame carries it.
     pub(crate) held_blocks: u16,
     /// Worker-owned measurements for the decode side of this decision.
-    pub(crate) decode_kv: Option<&'a dyn DecodeKv>,
+    pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

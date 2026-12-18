@@ -15,7 +15,7 @@ use crate::{
     engine::{
         decision::Target,
         framework::{ScoreFront, Scorer, TieBand},
-        view::{Candidate, LoadRow, RequestFacts, Role, WorkerId},
+        view::{Candidate, DecodeKv, LoadRow, RequestFacts, Role, WorkerId},
     },
     policies::standard_filters,
     stages::{
@@ -316,14 +316,17 @@ impl LeastLoad {
         c: &Candidate,
         r: &LoadRow,
         sends: &impl ReportedSends,
-        pair_covered: bool,
+        kv: Option<&DecodeKv<'_>>,
     ) -> f32 {
         let sent = sends.reported(c);
         let tokens =
             sent.tokens + u64::from(sent.unsized_requests) * u64::from(self.mean_prefill_tokens);
         let work = self.credit_work(r, facts.in_flight(c), tokens, u64::from(sent.requests));
-        let floor = match (c.role, c.decode_slot, facts.decode_kv) {
-            (Role::Decode, Some(slot), Some(view)) => view.tokens(slot, pair_covered),
+        let floor = match (c.role, c.decode_slot, kv) {
+            (Role::Decode, Some(slot), Some(view)) => {
+                let i = (slot.get() - 1) as usize;
+                view.pages.get(i / 256).map_or(0, |page| page[i % 256])
+            }
             _ => 0,
         };
         self.owed_work(r, work, floor)
@@ -350,13 +353,13 @@ impl LeastLoad {
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
         sends: &impl ReportedSends,
         walked: &mut Walked,
-        pair_covered: bool,
+        kv: Option<&DecodeKv<'_>>,
     ) {
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match load(c) {
                 Some(report) => {
-                    let owed = self.owed_of(facts, c, report, sends, pair_covered);
+                    let owed = self.owed_of(facts, c, report, sends, kv);
                     // Decode and aggregated (`Single`) `gen_throughput` grows with
                     // the batch (and dips during prefill stalls on aggregated
                     // servers), so draining at it cancels `running` and routes
@@ -436,7 +439,8 @@ impl LeastLoad {
             }
         };
         let covered = c0.decode_comparable() && c1.decode_comparable();
-        let owed = |c, r| self.owed_of(facts, c, r, sends, covered);
+        let kv = facts.decode_kv.filter(|v| v.covered || covered);
+        let owed = |c, r| self.owed_of(facts, c, r, sends, kv);
         Self::normalize_pair(
             self.wait_of(r0, owed(c0, r0), drain(c0, s0, s1)),
             self.wait_of(r1, owed(c1, r1), drain(c1, s1, s0)),
@@ -464,33 +468,16 @@ impl LeastLoad {
         // waits on it. No allocation. Rows that wait for the mean rate or the
         // peer baseline are costed after the walk, once that is known.
         let mut walked = Walked::default();
-        let pair_covered = matches!(*kept, [a,b] if candidates[a as usize].decode_comparable() && candidates[b as usize].decode_comparable());
+        let kv = facts.decode_kv.filter(|v| v.covered || matches!(*kept, [a,b]
+            if candidates[a as usize].decode_comparable() && candidates[b as usize].decode_comparable()));
         if self.sent.limited() {
             let pass = self.sent.pass(facts);
             let sends = pass.rows();
-            self.walk::<WHOLE>(
-                facts,
-                candidates,
-                rows,
-                out,
-                load,
-                &sends,
-                &mut walked,
-                pair_covered,
-            );
+            self.walk::<WHOLE>(facts, candidates, rows, out, load, &sends, &mut walked, kv);
         } else {
             let pass = self.sent.reads_unlimited();
             let sends = pass.rows();
-            self.walk::<WHOLE>(
-                facts,
-                candidates,
-                rows,
-                out,
-                load,
-                &sends,
-                &mut walked,
-                pair_covered,
-            );
+            self.walk::<WHOLE>(facts, candidates, rows, out, load, &sends, &mut walked, kv);
         }
         // The mean rate a row drains at that states none or holds no
         // report: the walk's own sum over the kept rows, in their order, or
