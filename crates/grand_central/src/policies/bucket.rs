@@ -84,7 +84,7 @@ const KEEPS: u8 = 1 << 1;
 const SETTLES: u8 = 1 << 2;
 
 /// A request's size: its token-id count, else its text length in characters. The classic `bucket`
-/// sizes a request so (`model_gateway/src/policies/bucket.rs:106-110`).
+/// sizes a request so (the `char_count` match in `model_gateway/src/policies/bucket.rs`).
 const fn sized_by(tokens: u32, chars: u32) -> u32 {
     if tokens == 0 {
         chars
@@ -178,6 +178,7 @@ struct Pool {
     open: Vec<Range>,
     /// The bookings of the window, oldest first.
     window: VecDeque<Booking>,
+    /// The tokens the window holds.
     total: u64,
     /// A worker's share of the window at the last cut. Zero after the
     /// listing changed, so the next cut is made whatever the share.
