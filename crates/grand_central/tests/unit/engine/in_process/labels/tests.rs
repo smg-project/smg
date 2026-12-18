@@ -167,15 +167,12 @@ fn apply_before_publish_and_profile_labels_include_override_effective_labels() {
         })
         .expect("apply g2");
     assert_eq!(seen_gen, 1, "callback must run before publishing g2");
-    assert!(
-        offered.contains(&"random"),
-        "apply_before_publish missed override effective label 'random': {offered:?}"
+    assert_eq!(
+        offered,
+        vec!["first", "random:m", "random"],
+        "apply_before_publish must deduplicate while preserving first-occurrence order"
     );
     let active = engine.spec().profile_labels();
-    assert!(
-        active.contains(&"random"),
-        "SpecHandle::profile_labels missed override effective label 'random': {active:?}"
-    );
     assert_eq!(offered, active);
 }
 

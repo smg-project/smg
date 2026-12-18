@@ -14,6 +14,7 @@
 use std::{
     any::Any,
     cell::Cell,
+    collections::HashSet,
     num::NonZeroU16,
     ops::Deref,
     rc::Rc,
@@ -1004,13 +1005,15 @@ impl InForce {
     }
 
     fn profile_labels(&self) -> Vec<&'static str> {
-        let mut labels = Vec::new();
-        for &(label, _) in &self.labels {
-            push_unique(&mut labels, label);
-        }
-        for named in self.named_documents() {
-            for &(label, _) in &named.labels {
-                push_unique(&mut labels, label);
+        let mut labels = Vec::with_capacity(self.labels.len());
+        let mut seen = HashSet::with_capacity(self.labels.len());
+        for &(label, _) in self
+            .labels
+            .iter()
+            .chain(self.named_documents().flat_map(|named| &named.labels))
+        {
+            if seen.insert(label) {
+                labels.push(label);
             }
         }
         labels
@@ -1110,12 +1113,6 @@ impl<'d> Loaded<'_, 'd> {
     }
 }
 
-fn push_unique(labels: &mut Vec<&'static str>, label: &'static str) {
-    if !labels.contains(&label) {
-        labels.push(label);
-    }
-}
-
 impl InProcess {
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
@@ -1182,12 +1179,16 @@ impl InProcess {
     /// labels (including surviving override variants) after override validation and before
     /// publication. Not called when `spec` is refused as stale.
     ///
-    /// Runs under the apply/membership lock; `before_publish` must not call back into mutating
-    /// methods on this engine or block.
+    /// Runs under the lock a change of membership is told under, as [`Members::standing`] does:
+    /// `before_publish` must not call [`Self::apply`], [`Self::apply_before_publish`],
+    /// [`Self::joined`] or [`Self::forget`] on this engine, and may take a lock of its own only
+    /// where no holder of that lock calls into this engine.
     ///
     /// # Errors
     ///
     /// [`StaleGeneration`] where `spec`'s number is not above the standing document's.
+    ///
+    /// [`Members::standing`]: super::membership::Members::standing
     pub fn apply_before_publish(
         &self,
         spec: AppliedSpec,
