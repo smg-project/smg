@@ -75,6 +75,7 @@ impl Lists {
             workers: &self.all,
             cell: &self.all_cell,
             facts: Some(self.all_facts.get_or_init(facts)),
+            summary: None,
         }
     }
 
@@ -88,6 +89,7 @@ impl Lists {
             workers,
             cell: &self.decode_cell,
             facts: Some(facts),
+            summary: None,
         }
     }
 }
@@ -248,6 +250,7 @@ fn the_facts_lent_with_a_list_are_in_its_records_by_place() {
         workers: &list,
         cell: &told_cell,
         facts: Some(&facts),
+        summary: None,
     };
     let silent = LentList {
         cell: &silent_cell,
@@ -281,6 +284,7 @@ fn a_cell_holds_a_value_for_each_engine_that_asks_its_list() {
         workers: &list,
         cell: &cell,
         facts: Some(&facts),
+        summary: None,
     };
     let (ones, twos) = (one.members_of(lent), two.members_of(lent));
     assert!(!ptr::eq(ones, twos), "a value for each engine");
@@ -303,6 +307,7 @@ fn engines_that_ask_an_empty_cell_at_once_each_get_one_value() {
         workers: &list,
         cell: &cell,
         facts: None,
+        summary: None,
     };
     let together = Barrier::new(6);
     let asked: Vec<&PoolMembers> = thread::scope(|scope| {
@@ -366,6 +371,7 @@ fn facts_of_another_count_than_the_list_are_refused() {
         workers: &list,
         cell: &cell,
         facts: Some(facts),
+        summary: None,
     };
     for wrong in [&facts[..0], &facts[..2], &more[..]] {
         assert!(refused(&engine, lent(wrong)).contains("one fact a worker"));
@@ -387,6 +393,7 @@ fn a_cell_lent_with_another_list_is_refused() {
         workers: &list,
         cell: &cell,
         facts: None,
+        summary: None,
     };
     assert!(Arc::ptr_eq(engine.members_of(lent).workers(), &list));
     let wrong = LentList {
@@ -410,6 +417,7 @@ fn the_values_behind_the_first_fall_with_their_cell() {
             workers: &list,
             cell: &cell,
             facts: None,
+            summary: None,
         };
         assert!(Arc::ptr_eq(engine.members_of(lent).workers(), &list));
     }
@@ -529,6 +537,7 @@ fn refused_ids(wrong: &[Vec<FixedFacts>]) {
             workers: &list,
             cell: &cell,
             facts: Some(facts.as_slice()),
+            summary: None,
         };
         let said = refused(&engine, lent);
         assert!(said.contains("for every worker or for none"), "{said}");
@@ -619,4 +628,114 @@ fn places_made_of_another_list_answer_no_wrong_place() {
     assert!(fallen.upgrade().is_some(), "the cell's places hold it");
     drop(cell);
     assert!(fallen.upgrade().is_none(), "and fall with the cell");
+}
+
+#[test]
+fn published_list_summary_keeps_new_lock_free_and_cold_fill_takes_no_summary_lock() {
+    use std::{sync::mpsc, time::Duration};
+
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+
+    // PublishedList::new stays lock-free even when every worker's routing_summaries mutex is held.
+    let summary = PoolRoutingSummary::from_workers(&workers).expect("summary from basic workers");
+    let guards: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.lock_routing_summaries_for_test())
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let workers_for_thread = Arc::clone(&workers);
+    let summary_for_thread = Arc::clone(&summary);
+    let handle = thread::spawn(move || {
+        let engine = engine();
+        let plain = PublishedList::new(Arc::clone(&workers_for_thread));
+        assert!(plain.summary().is_none() && plain.lent().summary.is_none());
+
+        let with_sum = PublishedList::with_summary(
+            Arc::clone(&workers_for_thread),
+            Some(Arc::clone(&summary_for_thread)),
+        );
+        let facts = workers_for_thread.iter().map(stated).collect();
+        let stated_sum = PublishedList::stating_with_summary(
+            workers_for_thread,
+            facts,
+            Some(Arc::clone(&summary_for_thread)),
+        );
+        let lent_plain_sum = with_sum.lent();
+        let lent_stated_sum = stated_sum.lent();
+        assert!(Arc::ptr_eq(
+            lent_plain_sum.summary.expect("with_summary lends summary"),
+            &summary_for_thread,
+        ));
+        assert!(Arc::ptr_eq(
+            lent_stated_sum
+                .summary
+                .expect("stating_with_summary lends summary"),
+            &summary_for_thread,
+        ));
+        let members = engine.members_of(lent_stated_sum);
+        assert!(Arc::ptr_eq(
+            members.summary().expect("cold fill preserves lent summary"),
+            &summary_for_thread,
+        ));
+        tx.send(()).expect("send completion");
+    });
+    let completed = rx.recv_timeout(Duration::from_secs(2));
+    drop(guards);
+    handle.join().expect("cold fill thread panicked");
+    completed.expect("cold list fill must not acquire worker routing_summaries lock");
+    for rt in &runtimes {
+        assert_eq!(rt.live_routing_summary_count(), 1);
+        assert_eq!(rt.routing_summary_overflow_len(), 0);
+    }
+}
+
+#[test]
+fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+    let summary = PoolRoutingSummary::from_workers(&workers).expect("summary from basic workers");
+    let list = PublishedList::with_summary(Arc::clone(&workers), Some(Arc::clone(&summary)));
+    let engine = engine();
+
+    let first = engine.members_of(list.lent());
+    assert!(Arc::ptr_eq(
+        first.summary().expect("first generation holds summary"),
+        &summary,
+    ));
+
+    // Apply 8 reloads (past the 4 inline RoutingSummaries slots) on the unchanged list.
+    for gen in 2..=9u64 {
+        let mut next = PolicySpec::preset("round_robin").expect("preset");
+        next.generation = gen;
+        let applied = AppliedSpec::validate(&next).expect("validates");
+        engine.apply(applied).expect("apply higher generation");
+        let lent = if gen % 2 == 0 {
+            list.lent()
+        } else {
+            // Even when a later reload omits summary on LentList, the cell reuses its head summary.
+            LentList {
+                summary: None,
+                ..list.lent()
+            }
+        };
+        let members = engine.members_of(lent);
+        assert!(Arc::ptr_eq(
+            members
+                .summary()
+                .expect("reloaded generation reuses one summary"),
+            &summary,
+        ));
+    }
+
+    for rt in &runtimes {
+        assert_eq!(rt.live_routing_summary_count(), 1);
+        assert_eq!(rt.routing_summary_overflow_len(), 0);
+    }
 }

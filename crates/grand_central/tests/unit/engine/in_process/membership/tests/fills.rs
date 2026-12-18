@@ -131,6 +131,7 @@ impl Program {
             workers: &lists.all,
             cell: &lists.cell,
             facts: short.then_some(&self.two[..]),
+            summary: None,
         }
     }
 
