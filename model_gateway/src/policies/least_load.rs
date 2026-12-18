@@ -221,8 +221,9 @@ impl SincePollDispatch {
 ///   scores `queued_tokens = 0`;
 /// - running requests are estimated
 ///   at `running_reqs · p̄`: a poll releases dispatch credit but does not mean
-///   the request finished. For decode, active KV tokens floor this estimate
-///   when every reporting decode candidate has a comparable count;
+///   the request finished. When every reporting decoder has a comparable
+///   count, active KV floors queued plus running work. A waiting transfer
+///   can already occupy KV;
 /// - prefill workers: the sum of valid computed input rates across all DP
 ///   ranks, or the candidate fleet's nominal input rate when unavailable;
 ///   without any measured candidate, use configured `default_throughput`;
@@ -381,11 +382,11 @@ struct ReportFacts {
 }
 
 impl ReportFacts {
-    /// Running work after resolving the decode pool's measurement coverage.
+    /// Part of the decode floor that the queue has not already charged.
     fn running_tokens(&self, use_kv: bool) -> f64 {
         if use_kv {
             self.running_estimated_tokens
-                .max(f64::from(self.decode_kv_tokens.unwrap_or_default()))
+                .max(f64::from(self.decode_kv_tokens.unwrap_or_default()) - self.queued_tokens)
         } else {
             self.running_estimated_tokens
         }
@@ -1875,6 +1876,21 @@ mod tests {
         ]));
         assert_eq!(policy.load_state_for_test(workers[0].url()), (true, 0, 0));
         assert_eq!(policy.select_worker(&workers, &info), Some(1));
+    }
+
+    #[test]
+    fn decode_transfer_counts_once_while_waiting_and_running() {
+        let policy = LeastLoadPolicy::new();
+        let worker = worker_of("http://decode:1", WorkerType::Decode);
+        for (running, waiting) in [(1, 32_768), (2, 0)] {
+            let mut load = decode_poll(running, 33_792.0 / 128_000.0, true);
+            load.loads[0].num_waiting_reqs = i32::from(waiting > 0);
+            load.loads[0].num_waiting_uncached_tokens = waiting;
+            let facts = policy
+                .report_facts(&worker, &load, true, Instant::now())
+                .unwrap();
+            assert_eq!(facts.queued_tokens + facts.running_tokens(true), 33_792.0);
+        }
     }
 
     #[test]

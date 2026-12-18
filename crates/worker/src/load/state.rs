@@ -506,7 +506,7 @@ impl LoadSnapshot {
     /// A sufficient condition for any subset to have comparable decoder
     /// reports. Retired reports awaiting eviction can only make this conservative.
     pub fn all_decodes_measured(&self) -> bool {
-        self.counts.unmeasured == 0
+        self.counts.unmeasured == 0 && !self.counts.pages.is_empty()
     }
 
     /// The scoring report and its decode position. Only the worker that

@@ -209,6 +209,15 @@ fn decode_prices_active_kv_after_credit_release() {
 }
 
 #[test]
+fn decode_transfer_counts_once_while_waiting_and_running() {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    for row in [report(1, 32_768), report(2, 0)] {
+        assert_eq!(ll.owed_work(&row, 256.0, 33_792), 33_792.0 + 256.0);
+    }
+    assert_eq!(ll.owed_work(&report(1, 40_000), 0.0, 33_792), 41_024.0);
+}
+
+#[test]
 fn a_credit_dates_from_the_dispatch_and_not_from_the_decision() {
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
     let mut pool = [candidate(0, 0)];

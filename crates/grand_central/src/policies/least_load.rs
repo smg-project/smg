@@ -182,9 +182,9 @@ impl LeastLoad {
         } else {
             r.queued as f32 * mean
         };
-        // Reports retire dispatch credit while long contexts still occupy KV.
-        let running = (r.running as f32 * mean).max(decode_kv as f32);
-        queued + running + credit_work
+        // A transfer may already occupy KV while its prompt is still queued.
+        let running = r.running as f32 * mean;
+        (queued + running).max(decode_kv as f32) + credit_work
     }
 
     /// The expected wait of a reporting candidate that owes `owed`
@@ -368,7 +368,8 @@ impl LeastLoad {
         let mut kv = facts.decode_kv;
         // A reporting pair took the shortcut. A smaller whole comparison
         // here has at most one report, so it needs no alternative price.
-        let mixed = (!SUMS || rows.len() > 2) && kv.is_some_and(|v| !v.covered);
+        let mixed =
+            (!SUMS || rows.len() > 2) && kv.is_some_and(|v| !v.covered && !v.pages.is_empty());
         let mut fallback = None;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
@@ -377,15 +378,18 @@ impl LeastLoad {
                     let credit = self.credit_of(facts, c, report, sends);
                     let owed = self.owed_of(c, report, credit, kv);
                     if mixed && kv.is_some() && c.role == Role::Decode {
+                        let waits = fallback.get_or_insert_with(|| {
+                            let mut waits = COUNT_WAITS.take();
+                            waits.reserve(rows.len());
+                            waits
+                        });
                         if c.decode_slot.is_none() {
                             kv = None;
                         } else {
                             let base = self.owed_work(report, credit, 0);
                             if base < owed {
                                 let wait = self.wait_of(report, base, self.default_throughput);
-                                fallback
-                                    .get_or_insert_with(|| COUNT_WAITS.take())
-                                    .push((at as u32, wait));
+                                waits.push((at as u32, wait));
                             }
                         }
                     }
