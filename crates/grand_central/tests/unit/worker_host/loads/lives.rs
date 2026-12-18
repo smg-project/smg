@@ -138,7 +138,14 @@ mod scored {
         // Nothing awaits from here: the monitor's eviction has not run.
         let (_, next) = replica.add(restarted(URL));
         let loads = monitor.load_snapshot();
-        assert!(loads.report_or_kept_for(&next).is_none());
+        assert_eq!(
+            loads
+                .report_or_kept_for_worker(&first)
+                .map(|(load, _)| load.total_waiting_reqs()),
+            Some(9),
+            "the snapshot still holds the first life's report"
+        );
+        assert!(loads.report_or_kept_for_worker(&next).is_none());
         let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
         document.generation = 1;
         let spec = AppliedSpec::validate(&document).expect("the preset validates");
@@ -180,7 +187,12 @@ mod scored {
 
         let (_, next) = replica.add(restarted(URL));
         let loads = monitor.load_snapshot();
-        assert!(loads.report_or_kept_for(&next).is_none());
+        let (first_load, _) = loads
+            .report_or_kept_for_worker(&first)
+            .expect("the snapshot still holds the first life's report");
+        assert_eq!(first_load.loads[0].num_used_tokens, 400);
+        assert_eq!(first_load.loads[0].max_total_num_tokens, 1_000);
+        assert!(loads.report_or_kept_for_worker(&next).is_none());
         let document: PolicySpec = serde_json::from_str(
             r#"{"apiVersion":"smg.policy/v1","generation":1,
                 "signals":{"kv_tokens_capacity":{"unit":"tokens"},
@@ -198,6 +210,11 @@ mod scored {
         let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
         let lent = pool.cells(&workers, &live).expect("held cells");
         let row = lent.cells().expect("cells").row(0).expect("a row of cells");
+        assert_eq!(
+            row.len(),
+            2,
+            "the cells hold no column for the document's two signals"
+        );
         assert!(
             row.iter().all(|cell| cell.is_none()),
             "the next life's signal cells read its last life's report"

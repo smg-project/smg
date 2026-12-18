@@ -704,8 +704,8 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
 
 /// Writes `worker`'s report into `row` and returns whether it found one.
 /// One lookup takes the current report or the last one kept after a failed
-/// fetch ([`LoadSnapshot::report_or_kept_for`]). The decision sets its age
-/// ([`Live::age`]).
+/// fetch ([`LoadSnapshot::report_or_kept_for_worker`]). The decision sets its
+/// age ([`Live::age`]).
 #[inline]
 fn report_into(
     worker: &Arc<dyn Worker>,
@@ -713,7 +713,7 @@ fn report_into(
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let Some((report, sampled_at)) = loads.report_or_kept_for(worker) else {
+    let Some((report, sampled_at)) = loads.report_or_kept_for_worker(worker) else {
         return false;
     };
     let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
@@ -2204,7 +2204,7 @@ impl PoolRecords {
     ) {
         cells.blank(self.fixed.len(), self.signals.len());
         for (fixed, worker) in self.fixed.iter().zip(workers) {
-            let Some((report, sampled_at)) = loads.report_or_kept_for(worker) else {
+            let Some((report, sampled_at)) = loads.report_or_kept_for_worker(worker) else {
                 continue;
             };
             let ranks = || stated_ranks(&worker.metadata().spec);

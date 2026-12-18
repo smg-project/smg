@@ -119,7 +119,8 @@ After a failed load call, the next snapshot omits the worker's entry.
 The monitor keeps the last report separately if it shows running or waiting requests.
 It drops that report no later than the first poll that finds the sample 30 seconds old (decision 12).
 `LoadSnapshot::report_or_kept` reads the live or retained report by URL.
-Controller metrics use `LoadSnapshot::report_or_kept_for` to check that the registered worker produced it.
+Controller metrics use `LoadSnapshot::report_or_kept_for`, and the engine's rows and signal cells use `LoadSnapshot::report_or_kept_for_worker` with its sample instant.
+Both answer only for the worker object that produced the report, so a worker restarted at the same URL reads no report of its last life until the monitor publishes its own.
 
 **Who opens the stream.**
 A worker pushes on a stream that its host opens to it.

@@ -32,9 +32,10 @@
 //!   A failed fetch or registry rebuild preserves the publication and
 //!   sample time. A stop clears them for the next run.
 //! - **A failed fetch retires the live row.** Admission judges the retained
-//!   report's age itself. Scoring ([`LoadSnapshot::report_or_kept`]) keeps
-//!   it only for running or waiting work, until the worker answers or
-//!   leaves, a rebuild resets scoring or a tick finds it 30 seconds old.
+//!   report's age itself. Scoring ([`LoadSnapshot::report_or_kept_for_worker`])
+//!   checks the worker object that produced the report and keeps it only for
+//!   running or waiting work, until the worker answers or leaves, a rebuild
+//!   resets scoring or a tick finds it 30 seconds old.
 
 use std::{
     collections::HashMap,
@@ -309,11 +310,22 @@ impl LoadSnapshot {
             .then_some((sample.load.as_ref(), sample.sampled_at))
     }
 
-    /// The live or retained report with its sample instant, only if `worker`
-    /// produced it. The registry can replace a worker at the same URL before
-    /// its report is evicted.
+    /// The live or retained report only if `worker` produced it. The registry
+    /// can replace a worker at the same URL before its report is evicted.
+    pub fn report_or_kept_for(&self, worker: &Arc<dyn Worker>) -> Option<&WorkerLoadResponse> {
+        let entry = self
+            .entries
+            .get(worker.url())
+            .filter(|e| e.came_from(worker))?;
+        let sample = entry.sample.as_ref()?;
+        sample.scored().then_some(sample.load.as_ref())
+    }
+
+    /// The live or retained report available for scoring with its sample
+    /// instant, verified against `worker`'s incarnation. The registry can
+    /// replace a worker at the same URL before its report is evicted.
     #[inline]
-    pub fn report_or_kept_for(
+    pub fn report_or_kept_for_worker(
         &self,
         worker: &Arc<dyn Worker>,
     ) -> Option<(&WorkerLoadResponse, Instant)> {
@@ -1447,11 +1459,16 @@ mod tests {
         for (snapshot, source, other) in [(before, &old, &new), (after, &new, &old)] {
             let expected = snapshot.report_or_kept(source.url()).map(|(_, at)| at);
             assert!(expected.is_some());
+            let report: &WorkerLoadResponse = snapshot
+                .report_or_kept_for(source)
+                .expect("source worker keeps its report");
+            assert_eq!(report.loads.len(), 1);
+            assert!(snapshot.report_or_kept_for(other).is_none());
             assert_eq!(
-                snapshot.report_or_kept_for(source).map(|(_, at)| at),
+                snapshot.report_or_kept_for_worker(source).map(|(_, at)| at),
                 expected
             );
-            assert!(snapshot.report_or_kept_for(other).is_none());
+            assert!(snapshot.report_or_kept_for_worker(other).is_none());
             assert_eq!(
                 snapshot.sample_for(source).map(|sample| sample.sampled_at),
                 expected

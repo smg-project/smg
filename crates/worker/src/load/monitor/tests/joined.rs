@@ -706,9 +706,7 @@ async fn a_failure_retires_an_earlier_push_even_before_its_flush() {
         assert!(monitor.publish_polled(run, "m", std::slice::from_ref(&worker), vec![failed]));
         let snapshot = monitor.load_snapshot();
         assert_eq!(
-            snapshot
-                .report_or_kept_for(&worker)
-                .map(|(load, _)| rows(load)),
+            snapshot.report_or_kept_for(&worker).map(rows),
             Some(vec![(0, 7)])
         );
         assert!(snapshot.get(worker.url()).is_none());
