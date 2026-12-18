@@ -1,6 +1,6 @@
 [package]
 name = "llm-multimodal"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2021"
 description = "Multimodal processing for vision and other modalities"
 license = "Apache-2.0"

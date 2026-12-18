@@ -29,17 +29,14 @@ pub struct PlacementHolder {
 pub const PLACEMENT_HOLDER_CAP: usize = 3;
 
 /// The hash of a token head, the second half of a [`PlacementMap`] key.
-/// `marker` is the request's partition, where it has one, as its caller
-/// holds it: whatever gives the two token ids the caller states for the
-/// partition. They are read from it here, for a partitioned head alone,
-/// and hashed ahead of the head: one head keys apart under two partitions.
+/// `marker` is the request's partition, if it has one: anything that gives the
+/// two token ids the caller states for the partition. Those ids are read for a
+/// partitioned head alone and hashed ahead of the head, so one head keys apart
+/// under two partitions.
 pub fn hash_token_head(marker: Option<impl Into<[u32; 2]>>, head: &[u32]) -> u64 {
     match marker {
-        // An unpartitioned head hashes exactly as before.
         None => xxhash_rust::xxh3::xxh3_64(bytemuck::cast_slice(head)),
-        // A partitioned head hashes as marker ‖ head (the placement map has
-        // no pages, so the bare marker suffices): a differing partition is a
-        // different key, and a same-partition head keys as before.
+        // marker ‖ head; the placement map has no pages, so the bare marker suffices.
         Some(marker) => {
             let marker: [u32; 2] = marker.into();
             let mut hasher = xxhash_rust::xxh3::Xxh3::new();
@@ -52,16 +49,15 @@ pub fn hash_token_head(marker: Option<impl Into<[u32; 2]>>, head: &[u32]) -> u64
 
 /// Hands `with` the live holders of `key` in one model's `map`: those
 /// touched within `ttl` of `now`. Expired holders are pruned in place (lazy
-/// expiry on read). `with` runs under the key's guard, over the holders the
-/// store's writes left, the cap at most, and the store's own lines of this
-/// read allocate nothing. `None` where the map has no such key.
+/// expiry on read). `None` where the map has no such key.
 ///
-/// `with` asks nothing of any model's map: a read or a write from inside
-/// `with` can wait for good on a guard a caller holds, its own or another's.
+/// `with` runs under the key's guard, over the holders the store's writes left
+/// (the cap at most). This function's own lines allocate nothing.
 ///
-/// Inlined into its callers: the store's own read
-/// ([`ModelPlacements::live_holders`]) is this body, with no call between
-/// the two.
+/// `with` must not read or write any model's map: that can wait forever on a
+/// guard a caller holds, its own or another's.
+///
+/// Inlined: [`ModelPlacements::live_holders`] is this body, with no call between.
 #[inline(always)]
 pub fn live_holders_in<R>(
     map: &PlacementMap,
@@ -86,9 +82,7 @@ pub fn live_holders_in<R>(
 /// boundaries the request reaches. Those ahead of it in `boundaries` are
 /// written by then.
 ///
-/// Inlined into its callers: the store's own write
-/// ([`ModelPlacements::record`]) is this body, with no call between the
-/// two.
+/// Inlined: [`ModelPlacements::record`] is this body, with no call between.
 #[inline(always)]
 pub fn record_in(
     map: &PlacementMap,
@@ -125,18 +119,17 @@ pub fn record_in(
 }
 
 /// The placement maps of one router, by model. A model's map is made at the
-/// model's first write ([`Self::record`]), or where its owner asks for it to
-/// lend ([`Self::get_or_new`]), and is never removed. So a handle on it
-/// stays the model's map, and a walk of it holds no guard of this store.
+/// model's first write ([`Self::record`]) or when its owner calls
+/// [`Self::get_or_new`], and is never removed. So a handle on it stays the
+/// model's map, and a walk of it holds no guard of this store.
 ///
 /// The owner states a holder's lifetime at each call. It bounds the maps by
-/// its sweep ([`Self::sweep`]) and takes a worker that left out of them
+/// its sweep ([`Self::sweep`]) and removes a worker that left
 /// ([`Self::remove_worker`], [`Self::remove_workers_from_model`]).
 #[derive(Debug, Default)]
 pub struct ModelPlacements {
-    /// Keyed by the operator's model ids. Every call that names a model
-    /// looks it up here, a request's read of a head's holders and its
-    /// write among them: the Fx hasher.
+    /// Keyed by the operator's model ids; every call that names a model looks
+    /// it up here, so the Fx hasher.
     maps: DashMap<String, Arc<PlacementMap>, FxBuildHasher>,
 }
 
@@ -146,18 +139,16 @@ impl ModelPlacements {
         Self::default()
     }
 
-    /// `model_id`'s map, where a write named the model ([`Self::record`]) or
-    /// its owner asked for it to lend ([`Self::get_or_new`]).
+    /// `model_id`'s map, if [`Self::record`] or [`Self::get_or_new`] made one.
     pub fn get(&self, model_id: &str) -> Option<Arc<PlacementMap>> {
         self.maps
             .get(model_id)
             .map(|entry| Arc::clone(entry.value()))
     }
 
-    /// `model_id`'s map, made where the model has none yet: the map its
-    /// owner lends for the model. The lender alone asks this. A write makes
-    /// the map of a model that has none ([`Self::record`]), and a read makes
-    /// none.
+    /// `model_id`'s map, made if the model has none, for its owner to lend.
+    /// Only the owner calls this; a write makes a missing map
+    /// ([`Self::record`]), and a read makes none.
     pub fn get_or_new(&self, model_id: &str) -> Arc<PlacementMap> {
         self.get(model_id).unwrap_or_else(|| {
             Arc::clone(self.maps.entry(model_id.to_string()).or_default().value())
@@ -170,8 +161,8 @@ impl ModelPlacements {
     }
 
     /// Hands `with` the live holders of `key` in `model_id`'s map
-    /// ([`live_holders_in`], with its word on what `with` may ask). `None`
-    /// where the model has no map, or its map no such key.
+    /// ([`live_holders_in`], including what `with` must not do). `None` where
+    /// the model has no map, or its map no such key.
     pub fn live_holders<R>(
         &self,
         model_id: &str,
@@ -184,9 +175,8 @@ impl ModelPlacements {
     }
 
     /// Record/touch `worker_url` in `model_id`'s map at every boundary of
-    /// `boundaries` ([`record_in`]). The model's map is made where it has
-    /// none, ahead of the first boundary: a write of no boundary makes it
-    /// too.
+    /// `boundaries` ([`record_in`]). The model's map is made if absent, before
+    /// the first boundary, so a write of no boundary makes it too.
     ///
     /// # Panics
     ///
