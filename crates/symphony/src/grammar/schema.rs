@@ -464,7 +464,7 @@ impl<'a> Definitions<'a> {
 /// The keywords that annotate a schema and constrain nothing.
 const ANNOTATIONS: [&str; 4] = ["title", "description", "examples", "$comment"];
 /// The keywords whose value is one schema, or a list of schemas (`items` in its tuple form).
-const ONE_SCHEMA: [&str; 11] = [
+pub(super) const ONE_SCHEMA: [&str; 11] = [
     "items",
     "additionalItems",
     "additionalProperties",
@@ -479,7 +479,7 @@ const ONE_SCHEMA: [&str; 11] = [
 ];
 /// The keywords whose value maps names to schemas (`dependencies` to a schema or a list of
 /// names, which passes as it is).
-const NAMED_SCHEMAS: [&str; 6] = [
+pub(super) const NAMED_SCHEMAS: [&str; 6] = [
     "properties",
     "patternProperties",
     "dependentSchemas",
@@ -488,7 +488,7 @@ const NAMED_SCHEMAS: [&str; 6] = [
     "definitions",
 ];
 /// The keywords whose value lists schemas.
-const LISTED_SCHEMAS: [&str; 4] = ["anyOf", "oneOf", "allOf", "prefixItems"];
+pub(super) const LISTED_SCHEMAS: [&str; 4] = ["anyOf", "oneOf", "allOf", "prefixItems"];
 
 /// `schema` with its annotations dropped at every schema position (a property named
 /// `description` is a name, not an annotation, and stays), as the engine gets it.

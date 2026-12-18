@@ -16,6 +16,8 @@ use std::{borrow::Cow, collections::HashSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::grammar::schema::{LISTED_SCHEMAS, NAMED_SCHEMAS, ONE_SCHEMA};
+
 /// How deep `$ref`s and combinators are followed within one value.
 const MAX_DEPTH: usize = 32;
 
@@ -335,57 +337,548 @@ impl<'a> Root<'a> {
     }
 }
 
-/// Whether xgrammar's regex converter compiles `pattern`, as far as its syntax tells: no
-/// lookaround, no group modifier other than `(?:`, no backreference, no Unicode property and no
-/// word boundary. xgrammar refuses those (lookahead and `\p` fail the whole structural tag on
-/// 0.2.3 and 0.2.8), so a pattern holding one is left out and the value it types is free text.
+/// Whether xgrammar's regex-to-EBNF converter and EBNF parser compile `pattern` without the
+/// known syntax errors or silent rewrites listed below (verified against xgrammar 0.2.9).
+/// Patterns rejected here are left out on non-strict paths (falling back to free text) and
+/// refused up front on strict tools.
+///
+/// Rejects NUL bytes, standalone escaped NUL or NUL-only non-negated character classes (which
+/// xgrammar lowers to `""`), unescaped newlines (`\n`/`\r`) inside `[...]`, lookaround and any
+/// `(?...)` group modifier other than `(?:`, backreferences and numeric escapes (`\1`–`\9`, `\0`
+/// followed by a digit, `\k`, inside and outside `[...]`), Unicode properties (`\p`/`\P`), word
+/// boundaries (`\b`/`\B`, inside and outside `[...]`), interior or quantified `^`/`$` anchors
+/// (outside whole-string boundaries through unquantified enclosing groups, since xgrammar drops
+/// anchors at every position), unfinished or invalid escapes, surrogate or out-of-range Unicode
+/// escapes (`\uD800`–`\uDFFF`, `\u{...}` past `U+10FFFF`), non-ASCII escapes (which xgrammar
+/// narrows to `unsigned char`), non-ECMA-262 escapes (`\a`, `\e`, `\U`, and `\x` with 1 or 3+ hex
+/// digits), empty/unclosed `[...]`, inverted character-class ranges, shorthand escapes adjacent
+/// to an unescaped `-` that xgrammar turns into a range (`[\w-z]`, `[0-\w]`, `[0-\d]`, etc.), an
+/// escaped `^` first in a non-negated `[...]` (which xgrammar writes unescaped as a negation
+/// marker), escapes rendered as `\xHH` immediately followed by a hex-starting item inside `[...]`
+/// (which xgrammar's greedy EBNF `\x` lexer merges into a wider codepoint), unbalanced or
+/// over-deep parentheses, malformed/inverted `{m,n}` counts or counts past `i32::MAX` (which
+/// xgrammar narrows with `static_cast<int32_t>`), dangling quantifiers, and stacked quantifiers.
+///
+/// An empty pattern `""` returns `true` because it constrains nothing (xgrammar's JSON-schema
+/// path compiles it directly). xgrammar's structural-tag `regex` leaf refuses an empty pattern,
+/// so a caller emitting `Grammar::Regex` must skip `""` itself (as `OutputSpelling::value` does).
 pub(super) fn compiles(pattern: &str) -> bool {
-    let mut chars = pattern.chars().peekable();
-    while let Some(c) = chars.next() {
+    const GROUP_OPENED_AT_START: u8 = 1 << 0;
+    const GROUP_USED_START: u8 = 1 << 1;
+    const GROUP_USED_END: u8 = 1 << 2;
+
+    if pattern.contains('\0') {
+        return false;
+    }
+    let mut s = pattern;
+    let mut groups = [0u8; MAX_REGEX_NESTING];
+    let mut paren_depth: usize = 0;
+    let mut can_quantify = false;
+    let mut can_start = true;
+    let mut must_end = false;
+
+    while let Some(c) = next_char(s) {
+        let rest = &s[c.len_utf8()..];
         match c {
-            '\\' => match chars.next() {
-                Some('p' | 'P' | 'b' | 'B' | 'k' | '1'..='9') | None => return false,
-                Some(_) => {}
-            },
-            '(' if chars.peek() == Some(&'?') => {
-                chars.next();
-                if chars.next() != Some(':') {
+            // xgrammar's RegexConverter skips `^` and `$` at every position. Only accept them at
+            // whole-string boundaries (including through unquantified enclosing groups) so
+            // dropping them under full-string matching does not silently widen the matched
+            // language.
+            '^' => {
+                if !can_start || must_end {
                     return false;
                 }
+                if paren_depth > 0 {
+                    groups[paren_depth - 1] |= GROUP_USED_START;
+                }
+                s = rest;
+                can_quantify = false;
             }
-            _ => {}
+            '$' => {
+                if paren_depth > 0 {
+                    groups[paren_depth - 1] |= GROUP_USED_END;
+                }
+                s = rest;
+                can_quantify = false;
+                can_start = false;
+                must_end = true;
+            }
+            '[' => {
+                if must_end {
+                    return false;
+                }
+                let Some(next) = parse_char_class(s) else {
+                    return false;
+                };
+                s = next;
+                can_quantify = true;
+                can_start = false;
+            }
+            '(' => {
+                if must_end || paren_depth >= MAX_REGEX_NESTING {
+                    return false;
+                }
+                groups[paren_depth] = if can_start { GROUP_OPENED_AT_START } else { 0 };
+                paren_depth += 1;
+                s = if let Some(after_q) = rest.strip_prefix('?') {
+                    let Some(next) = after_q.strip_prefix(':') else {
+                        return false;
+                    };
+                    next
+                } else {
+                    rest
+                };
+                can_quantify = false;
+            }
+            ')' => {
+                if paren_depth == 0 {
+                    return false;
+                }
+                paren_depth -= 1;
+                let flags = groups[paren_depth];
+                let used_start = flags & GROUP_USED_START != 0;
+                let used_end = flags & GROUP_USED_END != 0;
+                if paren_depth > 0 {
+                    groups[paren_depth - 1] |= flags & (GROUP_USED_START | GROUP_USED_END);
+                }
+                s = rest;
+                can_quantify = !used_start && !used_end;
+                can_start = false;
+                must_end = used_end;
+            }
+            '|' => {
+                s = rest;
+                can_quantify = false;
+                must_end = false;
+                can_start =
+                    paren_depth == 0 || (groups[paren_depth - 1] & GROUP_OPENED_AT_START != 0);
+            }
+            '*' | '+' | '?' | '{' => {
+                if !can_quantify || must_end {
+                    return false;
+                }
+                let after_quant = if c == '{' {
+                    let Some(end) = parse_repetition(s) else {
+                        return false;
+                    };
+                    end
+                } else {
+                    rest
+                };
+                let after_lazy = after_quant.strip_prefix('?').unwrap_or(after_quant);
+                if matches!(
+                    after_lazy.as_bytes().first(),
+                    Some(b'*' | b'+' | b'?' | b'{')
+                ) {
+                    return false;
+                }
+                s = after_lazy;
+                can_quantify = false;
+                can_start = false;
+            }
+            '\\' => {
+                if must_end {
+                    return false;
+                }
+                match next_char(rest) {
+                    None | Some('1'..='9' | 'k' | 'p' | 'P' | 'b' | 'B') => return false,
+                    Some('d' | 'D' | 'w' | 'W' | 's' | 'S') => s = &rest[1..],
+                    Some(_) => {
+                        let Some((cp, next)) = parse_char_escape(s) else {
+                            return false;
+                        };
+                        // xgrammar lowers a standalone escaped NUL (`\0`, `\x00`, `\u0000`) to an
+                        // empty string literal `""`.
+                        if cp == 0 {
+                            return false;
+                        }
+                        s = next;
+                    }
+                }
+                can_quantify = true;
+                can_start = false;
+            }
+            _ => {
+                if must_end {
+                    return false;
+                }
+                s = rest;
+                can_quantify = true;
+                can_start = false;
+            }
         }
     }
-    true
+    paren_depth == 0
 }
 
-/// `schema` without the `pattern`s xgrammar does not compile ([`compiles`]), at every depth;
-/// whether it held one.
-pub(super) fn drop_uncompiled_patterns(schema: &mut Value) -> bool {
-    const VALUES: [&str; 4] = ["const", "enum", "default", "examples"];
-    let mut changed = false;
-    match schema {
-        Value::Object(map) => {
-            if map
-                .get("pattern")
-                .and_then(Value::as_str)
-                .is_some_and(|pattern| !compiles(pattern))
-            {
-                map.remove("pattern");
-                changed = true;
+fn next_char(s: &str) -> Option<char> {
+    s.chars().next()
+}
+
+fn has_at_least_chars(s: &str, count: usize) -> bool {
+    s.chars().take(count).count() == count
+}
+
+/// xgrammar's EBNF parser nesting limit (`max_nest_layer_` in `grammar_parser.cc`).
+const MAX_REGEX_NESTING: usize = 1000;
+
+/// The largest repetition count that keeps its value in xgrammar: the EBNF lexer reads integers up
+/// to `1e15` (`kMaxIntegerInGrammar`), and `grammar_parser.cc` then narrows both bounds via
+/// `static_cast<int32_t>`, refusing a range whose narrowed lower bound is negative and truncating
+/// larger values.
+const MAX_EBNF_INTEGER: u64 = i32::MAX as u64;
+
+/// Whether xgrammar's `EscapeString` renders `cp` as `\xHH`: up to `0xFF`, neither printable ASCII
+/// nor one of its named escapes (`\0`, `\a`..`\r`, `\e`). xgrammar's EBNF lexer reads `\x` with
+/// unbounded hex digits, so a following ASCII hex digit in `[...]` merges into this codepoint.
+fn written_as_hex(cp: u32) -> bool {
+    cp <= 0xFF && !matches!(cp, 0x00 | 0x07..=0x0D | 0x1B | 0x20..=0x7E)
+}
+
+/// Online validator for EBNF character-class ranges (`EBNFParser::ParseCharClass`), equivalent to
+/// scanning a buffered token list in O(1) memory.
+enum RangeState {
+    /// Ready for the start of a standalone character or `lo-hi` range.
+    Start,
+    /// Saw a character (or leading `-`) with codepoint `lo`.
+    HaveLo(u32),
+    /// Saw `lo` followed by `-`; the next token completes `lo..=hi`.
+    HaveDash(u32),
+}
+
+impl RangeState {
+    fn push_char(&mut self, cp: u32) -> Option<()> {
+        match *self {
+            Self::Start | Self::HaveLo(_) => *self = Self::HaveLo(cp),
+            Self::HaveDash(lo) => {
+                if lo > cp {
+                    return None;
+                }
+                *self = Self::Start;
             }
-            for (key, member) in map.iter_mut() {
-                if !VALUES.contains(&key.as_str()) {
-                    changed |= drop_uncompiled_patterns(member);
+        }
+        Some(())
+    }
+
+    fn push_dash(&mut self) -> Option<()> {
+        match *self {
+            Self::Start => *self = Self::HaveLo('-' as u32),
+            Self::HaveLo(lo) => *self = Self::HaveDash(lo),
+            Self::HaveDash(lo) => {
+                if lo > '-' as u32 {
+                    return None;
+                }
+                *self = Self::Start;
+            }
+        }
+        Some(())
+    }
+
+    fn push_range(&mut self, lo: u32, hi: u32) -> Option<()> {
+        self.push_char(lo)?;
+        self.push_dash()?;
+        self.push_char(hi)
+    }
+}
+
+/// Parses an escape starting at `s` beginning with `'\\'` as xgrammar's `HandleCharEscape` does,
+/// returning `(codepoint, remaining_slice)` or `None` when xgrammar rejects the escape or decodes
+/// it differently from ECMA-262 (non-ASCII escapes narrowed to `unsigned char`, `\a`/`\e`/`\U`,
+/// `\0` followed by a digit, or `\x` with 1 or 3+ hex digits).
+fn parse_char_escape(s: &str) -> Option<(u32, &str)> {
+    let after_bs = s.strip_prefix('\\')?;
+    let esc = next_char(after_bs)?;
+    let rest = &after_bs[esc.len_utf8()..];
+    match esc {
+        // xgrammar interprets `\a`, `\e`, and `\UHHHHHHHH` as BEL, ESC, and a codepoint, whereas
+        // ECMA-262 has no such escapes (identity escapes without `u`, syntax errors with `u`);
+        // `\b` is rejected by both callers (word boundary outside `[...]`, kept rejected inside).
+        'a' | 'b' | 'e' | 'U' => None,
+        'f' => Some((0x0C, rest)),
+        'n' => Some((0x0A, rest)),
+        'r' => Some((0x0D, rest)),
+        't' => Some((0x09, rest)),
+        'v' => Some((0x0B, rest)),
+        '0' => {
+            // `\0` followed by a digit is a legacy octal escape in ECMA-262 Annex B (and an error
+            // under `u`), whereas xgrammar reads NUL followed by literal digits.
+            if next_char(rest).is_some_and(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some((0x00, rest))
+        }
+        'x' => {
+            if !has_at_least_chars(s, 4) {
+                return None;
+            }
+            let mut len = 0usize;
+            let mut cp = 0u32;
+            let mut cur = rest;
+            while let Some(d) = next_char(cur).and_then(|c| c.to_digit(16)) {
+                cp = cp.wrapping_mul(16).wrapping_add(d);
+                cur = &cur[1..];
+                len += 1;
+                if len > 2 {
+                    return None;
+                }
+            }
+            match len {
+                0 => Some(('x' as u32, rest)),
+                2 => Some((cp, cur)),
+                _ => None,
+            }
+        }
+        'u' => {
+            if !has_at_least_chars(s, 5) {
+                return None;
+            }
+            if let Some((cp, after)) = parse_fixed_hex(rest, 4) {
+                // Reject surrogate code points (0xD800..=0xDFFF): xgrammar encodes each surrogate
+                // separately instead of pairing them into one Unicode scalar value.
+                char::from_u32(cp).map(|_| (cp, after))
+            } else if let Some(mut cur) = rest.strip_prefix('{') {
+                let mut len = 0usize;
+                let mut cp = 0u32;
+                while len <= 6 {
+                    let Some(d) = next_char(cur).and_then(|c| c.to_digit(16)) else {
+                        break;
+                    };
+                    cp = cp.wrapping_mul(16).wrapping_add(d);
+                    cur = &cur[1..];
+                    len += 1;
+                }
+                if len > 0 && len <= 6 && char::from_u32(cp).is_some() {
+                    cur.strip_prefix('}').map(|after| (cp, after))
+                } else {
+                    None
+                }
+            } else {
+                Some(('u' as u32, rest))
+            }
+        }
+        'c' => {
+            let ctrl = next_char(rest)?;
+            ctrl.is_ascii_alphabetic()
+                .then(|| ((ctrl as u32) % 32, &rest[1..]))
+        }
+        // xgrammar's `ParseNextEscaped` casts escaped characters to `unsigned char` before table
+        // lookup, so escaping a non-ASCII char can map to an ASCII escape or invert a class range.
+        other if !other.is_ascii() => None,
+        other => Some((other as u32, rest)),
+    }
+}
+
+/// Parses `digits` ASCII hex digits (`\uHHHH`) at the start of `s`.
+fn parse_fixed_hex(s: &str, digits: usize) -> Option<(u32, &str)> {
+    let mut cur = s;
+    let mut cp: u32 = 0;
+    for _ in 0..digits {
+        let d = next_char(cur)?.to_digit(16)?;
+        cp = cp.wrapping_mul(16).wrapping_add(d);
+        cur = &cur[1..];
+    }
+    Some((cp, cur))
+}
+
+/// Parses a `[...]` character class starting at `s` beginning with `'['`, expanding shorthands and
+/// validating ranges online as xgrammar's `HandleCharacterClass` and `EBNFParser::ParseCharClass`
+/// do.
+fn parse_char_class(s: &str) -> Option<&str> {
+    let mut cur = s.strip_prefix('[')?;
+    if cur.starts_with(']') {
+        return None;
+    }
+    let negated = if let Some(rest) = cur.strip_prefix('^') {
+        cur = rest;
+        true
+    } else {
+        false
+    };
+    let mut ranges = RangeState::Start;
+    let mut first_item = true;
+    let mut hex_open = false;
+    let mut after_shorthand_lo = false;
+    let mut has_non_nul = false;
+    while let Some(c) = next_char(cur) {
+        if c == ']' {
+            // xgrammar lowers a non-negated class holding only NUL (`[\0]`, `[\0-\0]`) to `""`.
+            if !negated && !has_non_nul && !matches!(ranges, RangeState::HaveDash(_)) {
+                return None;
+            }
+            return Some(&cur[1..]);
+        }
+        let was_open = std::mem::take(&mut hex_open);
+        let was_shorthand_lo = std::mem::take(&mut after_shorthand_lo);
+        match c {
+            '\n' | '\r' => return None,
+            '-' => {
+                // Shorthands ending in a standalone char (`\w` -> `_`, `\s` -> `\ufeff`) turn a
+                // following non-trailing unescaped `-` into an EBNF range (e.g. `[\w-z]` -> `_-z`).
+                if was_shorthand_lo && !cur[1..].starts_with(']') {
+                    return None;
+                }
+                if !matches!(ranges, RangeState::HaveLo(_)) {
+                    has_non_nul = true;
+                }
+                ranges.push_dash()?;
+                cur = &cur[1..];
+            }
+            '\\' => {
+                let after_bs = &cur[1..];
+                match next_char(after_bs) {
+                    None | Some('1'..='9' | 'b' | 'B' | 'k' | 'p' | 'P') => return None,
+                    Some('d' | 'D' | 'w' | 'W' | 's' | 'S')
+                        if matches!(ranges, RangeState::HaveDash(_)) =>
+                    {
+                        // Expanding a shorthand after an open `lo-` turns `lo` and the shorthand's
+                        // first character into a bogus range (e.g. `[0-\w]` -> `0-a`, `-`, `z`).
+                        return None;
+                    }
+                    Some('d' | 'w') if was_open => return None,
+                    Some('d') => {
+                        ranges.push_range(u32::from(b'0'), u32::from(b'9'))?;
+                        has_non_nul = true;
+                        cur = &after_bs[1..];
+                    }
+                    Some('D' | 'W' | 'S') => {
+                        // Leading and trailing ranges of `\D`, `\W`, `\S` (all start at `0x00` and
+                        // end in a range through `0x10_FFFF`).
+                        ranges.push_range(0x00, 0x08)?;
+                        ranges.push_range(0xFF00, 0x10_FFFF)?;
+                        has_non_nul = true;
+                        cur = &after_bs[1..];
+                    }
+                    Some('w') => {
+                        ranges.push_range(u32::from(b'a'), u32::from(b'z'))?;
+                        ranges.push_char(u32::from(b'_'))?;
+                        after_shorthand_lo = true;
+                        has_non_nul = true;
+                        cur = &after_bs[1..];
+                    }
+                    Some('s') => {
+                        // First and last tokens of xgrammar's `kWhitespaceClassBody` (`\f...\ufeff`).
+                        ranges.push_char(0x0C)?;
+                        ranges.push_char(0xFEFF)?;
+                        after_shorthand_lo = true;
+                        has_non_nul = true;
+                        cur = &after_bs[1..];
+                    }
+                    Some(_) => {
+                        let (cp, next) = parse_char_escape(cur)?;
+                        // `EscapeString('^')` writes an unescaped `^`, which first in a non-negated
+                        // class turns `[...]` into a negated EBNF character class.
+                        if !negated && first_item && cp == '^' as u32 {
+                            return None;
+                        }
+                        if was_open && u8::try_from(cp).is_ok_and(|b| b.is_ascii_hexdigit()) {
+                            return None;
+                        }
+                        hex_open = written_as_hex(cp);
+                        if cp != 0 {
+                            has_non_nul = true;
+                        }
+                        ranges.push_char(cp)?;
+                        cur = next;
+                    }
+                }
+            }
+            c => {
+                // Keep `compiles` a strict subset of the prior `(?`-only rule so patterns
+                // previously refused on `main` (such as `^[(?]$`) are never newly admitted.
+                if c == '(' && cur[1..].starts_with('?') && !cur[2..].starts_with(':') {
+                    return None;
+                }
+                if was_open && c.is_ascii_hexdigit() {
+                    return None;
+                }
+                has_non_nul = true;
+                ranges.push_char(c as u32)?;
+                cur = &cur[c.len_utf8()..];
+            }
+        }
+        first_item = false;
+    }
+    None
+}
+
+/// Parses `{m}`, `{m,}`, or `{m,n}` starting at `s` beginning with `'{'`, checking syntax,
+/// ordering, and xgrammar's EBNF integer limit.
+fn parse_repetition(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix('{')?;
+    let (lower, after_lower) = parse_ebnf_uint(rest)?;
+    if let Some(after_close) = after_lower.strip_prefix('}') {
+        return Some(after_close);
+    }
+    let after_comma = after_lower.strip_prefix(',')?;
+    if let Some(after_close) = after_comma.strip_prefix('}') {
+        return Some(after_close);
+    }
+    let (upper, after_upper) = parse_ebnf_uint(after_comma)?;
+    if lower > upper {
+        return None;
+    }
+    after_upper.strip_prefix('}')
+}
+
+/// Parses one or more ASCII digits capped at [`MAX_EBNF_INTEGER`].
+fn parse_ebnf_uint(s: &str) -> Option<(u64, &str)> {
+    let mut cur = s;
+    let mut value: u64 = 0;
+    while let Some(digit) = next_char(cur).and_then(|c| c.to_digit(10)) {
+        value = value.checked_mul(10)?.checked_add(u64::from(digit))?;
+        if value > MAX_EBNF_INTEGER {
+            return None;
+        }
+        cur = &cur[1..];
+    }
+    (cur.len() != s.len()).then_some((value, cur))
+}
+
+/// `schema` without the `pattern`s xgrammar does not compile ([`compiles`]) — and without empty
+/// `pattern: ""` (which constrains nothing in JSON Schema but matches only `""` on xgrammar's
+/// JSON-schema path) — at every schema position; returns whether an uncompilable non-empty
+/// `pattern` was removed.
+///
+/// Mirrors [`crate::grammar::schema::without_annotations`] by descending only into schema-valued
+/// keywords (`ONE_SCHEMA`, `NAMED_SCHEMAS`, `LISTED_SCHEMAS`), so user properties and definitions
+/// named `default`, `const`, `enum`, or `examples` are still cleaned while declared literal values
+/// and non-schema extension metadata (such as `x-ui`) are left untouched.
+pub(super) fn drop_uncompiled_patterns(schema: &mut Value) -> bool {
+    let Value::Object(map) = schema else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(pattern) = map.get("pattern").and_then(Value::as_str) {
+        if pattern.is_empty() {
+            map.remove("pattern");
+        } else if !compiles(pattern) {
+            map.remove("pattern");
+            changed = true;
+        }
+    }
+    for (key, member) in map.iter_mut() {
+        if ONE_SCHEMA.contains(&key.as_str()) {
+            match member {
+                Value::Array(items) => {
+                    for item in items {
+                        changed |= drop_uncompiled_patterns(item);
+                    }
+                }
+                one => changed |= drop_uncompiled_patterns(one),
+            }
+        } else if NAMED_SCHEMAS.contains(&key.as_str()) {
+            if let Value::Object(named) = member {
+                for subschema in named.values_mut() {
+                    changed |= drop_uncompiled_patterns(subschema);
+                }
+            }
+        } else if LISTED_SCHEMAS.contains(&key.as_str()) {
+            if let Value::Array(items) = member {
+                for item in items {
+                    changed |= drop_uncompiled_patterns(item);
                 }
             }
         }
-        Value::Array(members) => {
-            for member in members {
-                changed |= drop_uncompiled_patterns(member);
-            }
-        }
-        _ => {}
     }
     changed
 }
@@ -431,18 +924,222 @@ mod tests {
 
     #[test]
     fn patterns_xgrammar_refuses_are_told_apart() {
-        for pattern in [r"^[A-Z]{3}$", r"(?:ab)+\d"] {
-            assert!(compiles(pattern), "{pattern}");
+        for pattern in [
+            "",
+            r"^$",
+            r"^[A-Z]{3}$",
+            r"^a$|^b$",
+            r"(?:^red$|^blue$)",
+            r"(^\d{5}$)|(^\d{5}-\d{4}$)",
+            r"((?:^a$|^b$))",
+            r"^(?:^a$|^b$)$",
+            r"(?:^a)b$",
+            r"^a(?:b$)",
+            r"(?:^a|b)(?:c|d)",
+            r"(?:a|b)(?:c|d$)",
+            r"(a$|b)|c",
+            r"(a|(^b))c",
+            r"(?:ab)+\d",
+            r"a*?b+?c??d{1,3}?",
+            r"[^]",
+            r"[^]]",
+            r"[\wz]",
+            r"[\w\-z]",
+            r"[\w-]",
+            r"[-\w]",
+            r"[\s-]",
+            r"[\d-z]",
+            r"[\d-\w]",
+            r"[\S-z]",
+            r"[\cA-\cZ]",
+            r"\u{1F600}",
+            "^😀$",
+            r"a{2147483647}",
+            r"[^\n]+",
+            r"[\x00-\x1f]",
+            r"[^\0]+",
+            r"[\0a]",
+            r"[\0-]",
+            r"(|a)(b|)",
+            // A hex digit does not follow an escape xgrammar renders as `\xHH`.
+            r"[A-Z\u00e9]",
+            r"[\u00e9-\u00ff]",
+            r"[\u00e9g-z]",
+            r"[\tA]",
+            r"[a\^]",
+            r"[^\^a]",
+            r"^\x41g$",
+        ] {
+            assert!(compiles(pattern), "expected compiles: {pattern:?}");
         }
-        for pattern in [r"^(?!\s*$).+$", r"^\p{L}+$", r"(a)\1", r"\bword\b"] {
-            assert!(!compiles(pattern), "{pattern}");
+        for pattern in [
+            r"^(?!\s*$).+$",
+            r"(?<=a)b",
+            r"(?i)abc",
+            r"^(?<year>\d{4})-(?<month>\d{2})$",
+            r"(?<>a)",
+            r"(?<n1>a)",
+            r"^\p{L}+$",
+            r"[\p{L}]+",
+            r"(a)\1",
+            r"^[\123]$",
+            r"\012",
+            r"[\012]",
+            r"\k<x>",
+            r"[\k]",
+            r"\bword\b",
+            r"[\b]",
+            r"[\B]",
+            "a\0b",
+            r"a\0b",
+            r"a\x00g",
+            r"a\u0000b",
+            r"a\u{0}b",
+            r"[\0]",
+            r"[\x00]",
+            r"[\u0000]",
+            r"[\0-\0]",
+            "[^\n]+",
+            "[\r]",
+            r"[]",
+            r"[unclosed",
+            r"[z-a]",
+            r"[a-\d]",
+            r"[0-\d]",
+            r"[0-\w]",
+            r"[a-\w]",
+            r"[0-\s]",
+            r"[\0-\D]",
+            r"[\w-z]",
+            r"[\w-a]",
+            r"[\w--]",
+            r"[\w-\d]",
+            r"[\s-z]",
+            r"[\s-\u{10000}]",
+            r"\a",
+            r"\e",
+            r"\U0001F600",
+            r"[a-\a]",
+            r"[a-\e]",
+            r"[\U0001F600-z]",
+            r"[\cZ-\cA]",
+            r"\x4",
+            r"\x4g",
+            r"^\x41B$",
+            r"^[\x1f41]$",
+            r"\u41",
+            r"\uD800",
+            r"\uDFFF",
+            r"^\uD83D\uDE00$",
+            r"\u{}",
+            r"\u{D800}",
+            r"\u{110000}",
+            r"^[\u{110000}]+$",
+            r"\u{1234567}",
+            r"\c",
+            r"\c+",
+            r"\cé",
+            // Non-ASCII escapes are narrowed to `unsigned char` by xgrammar.
+            r"[a-\Ş]",
+            r"[\Şa]",
+            r"(",
+            r"a)",
+            r"(?",
+            r"*a",
+            r"^$?",
+            r"a$?",
+            r"a+$?",
+            r"$^",
+            r"^(?:yes|no|maybe)$?",
+            r"^(?:root$|user)[0-9]*$",
+            r"(?:^a)+",
+            r"(?:^a)?",
+            r"((?:^a)b)+",
+            r"(?:a$)+",
+            r"(?:a$)?",
+            r"(?:a$|b)c",
+            r"(?:a|b$)c",
+            r"((a$|b)|c)d",
+            r"a(?:^b)",
+            r"a(?:b|^c)",
+            r"(a|(^b))+",
+            r"^a$b",
+            r"a^b",
+            r"a**",
+            r"a{2,}+",
+            r"a???",
+            r"a{,3}",
+            r"a{3,2}",
+            r"a{1000000000000001}",
+            // xgrammar narrows `{m,n}` counts to `int32_t`, refusing negative narrowed bounds.
+            r"a{2147483648}",
+            r"a{1000000000000000}",
+            // xgrammar renders these escapes as `\xHH` and merges a following hex digit.
+            r"[\u00e9A-Z]",
+            r"[\x80\d]",
+            r"[\cZ0-9]",
+            r"[\x1f\x41]",
+            // Escaped `^` first in a non-negated class is emitted unescaped and negates the class.
+            r"[\^a]",
+            r"[\u005ea]",
+            // Keep `(?` (non-`:`) inside `[...]` rejected to remain a strict subset of `main`.
+            r"^[(?]$",
+            r"[(?!]",
+        ] {
+            assert!(!compiles(pattern), "expected rejected: {pattern:?}");
         }
-        let mut schema = json!({"type": "object", "properties": {
-            "a": {"type": "string", "pattern": r"^(?!x)"},
-            "b": {"type": "string", "pattern": "^b$"}
-        }});
+        assert!(compiles(&format!(
+            "{}a{}",
+            "(".repeat(1000),
+            ")".repeat(1000)
+        )));
+        assert!(!compiles(&format!(
+            "{}a{}",
+            "(".repeat(1001),
+            ")".repeat(1001)
+        )));
+
+        let mut schema = json!({
+            "type": "object",
+            "default": {"pattern": r"^(?!ignored)"},
+            "const": {"type": "string", "pattern": ""},
+            "x-ui": {"pattern": "*.csv"},
+            "properties": {
+                "a": {"type": "string", "pattern": r"^(?!x)"},
+                "b": {"type": "string", "pattern": "^b$"},
+                "c": {"type": "string", "pattern": "[^\n]+"},
+                "d": {"type": "string", "pattern": ""},
+                "default": {"type": "string", "pattern": "[^\n]+"},
+                "const": {"type": "string", "pattern": r"^(?!x)"},
+            },
+            "$defs": {
+                "default": {"type": "string", "pattern": "(?=x)x"},
+            }
+        });
         assert!(drop_uncompiled_patterns(&mut schema));
+        assert_eq!(schema["default"]["pattern"], r"^(?!ignored)");
+        assert_eq!(schema["const"]["pattern"], "");
+        assert_eq!(schema["x-ui"]["pattern"], "*.csv");
         assert!(schema["properties"]["a"].get("pattern").is_none());
         assert_eq!(schema["properties"]["b"]["pattern"], "^b$");
+        assert!(schema["properties"]["c"].get("pattern").is_none());
+        assert!(schema["properties"]["d"].get("pattern").is_none());
+        assert!(schema["properties"]["default"].get("pattern").is_none());
+        assert!(schema["properties"]["const"].get("pattern").is_none());
+        assert!(schema["$defs"]["default"].get("pattern").is_none());
+
+        // Empty pattern and non-schema metadata alone do not count as lost constraints.
+        let mut clean = json!({
+            "type": "object",
+            "x-ui": {"pattern": "*.csv"},
+            "properties": {
+                "empty": {"type": "string", "pattern": ""},
+                "ok": {"type": "string", "pattern": "^[a-z]+$"},
+            }
+        });
+        assert!(!drop_uncompiled_patterns(&mut clean));
+        assert!(clean["properties"]["empty"].get("pattern").is_none());
+        assert_eq!(clean["properties"]["ok"]["pattern"], "^[a-z]+$");
+        assert_eq!(clean["x-ui"]["pattern"], "*.csv");
     }
 }
