@@ -577,7 +577,10 @@ fn escape_attr_value(value: &str) -> Cow<'_, str> {
 }
 
 fn push_attr(out: &mut Vec<PromptSegment>, key: &str, value: &str) {
-    push_text(out, [" ", key].concat());
+    let mut spaced = String::with_capacity(key.len() + 1);
+    spaced.push(' ');
+    spaced.push_str(key);
+    push_text(out, spaced);
     push_text(out, "=\"");
     push_text(out, escape_attr_value(value));
     push_text(out, "\"");
