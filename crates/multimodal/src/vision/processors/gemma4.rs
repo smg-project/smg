@@ -607,7 +607,7 @@ fn write_patches_with_lut(
     written
 }
 
-/// [`encode`] straight into the wire: the patches of one image or frame
+/// [`BatchEncoder::encode`] straight into the wire: the patches of one image or frame
 /// written once in `writer`'s dtype into `band` (the padding patches as
 /// zeros after them) and its positions into `positions`; the soft-token
 /// count. The channels share one table ([`Pixels::one_table`]), so each
