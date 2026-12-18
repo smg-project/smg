@@ -79,6 +79,8 @@ CACHE_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 # Rust gives an attribute the same name in either identifier spelling.
 RAW_PREFIX = r"(?:r#)?"
 IDENT = RAW_PREFIX + r"[A-Za-z_][A-Za-z0-9_]*"
+IDENT_RE = re.compile(IDENT)
+CFG_CALL = re.compile(r"\s*(not|all|any)\s*\(")
 MOD = re.compile(r"(?:\bpub(?:\s*\([^()]*\))?\s+)?\bmod\s+(?P<name>" + IDENT + r")\s*(?P<end>[;{])")
 CASE = re.compile(rf"#\[\s*(?:{IDENT}\s*::\s*)*{RAW_PREFIX}test\s*[(\]]")
 # A macro whose input the compiler does not read as code where it stands: the
@@ -265,67 +267,161 @@ def gates_to_tests(attribute):
     return predicate.endswith(")]") and only_in_tests(predicate[:-2])
 
 
-def cfg_value(predicate, in_test=False):
-    """The truth value of a cfg predicate that holds or fails in every build
-    (or in every `cfg(test)` build where `in_test` is true), or None where a
-    build decides it."""
-    if predicate == "false":
+def literal_end(code, at, end):
+    """Where the string literal at `at` in blanked `code` ends, or -1."""
+    found = LITERAL.match(code, at, end)
+    if not found:
+        return -1
+    if found.group(1) is not None:
+        mark = '"' + found.group(1)
+        stop = code.find(mark, found.end(), end)
+        return -1 if stop < 0 else stop + len(mark)
+    close = STRING_END.match(code, found.end(), end)
+    return close.end() if close else -1
+
+
+def cfg_expr(text, code, start, end, in_test=False):
+    """Parse `code[start:end]` (reading string literals from `text`) into a
+    boolean expression: `True`, `False`, `("not", e)`, `("all"|"any", (...))`,
+    or an atom tuple."""
+    while start < end and code[start].isspace():
+        start += 1
+    while end > start and code[end - 1].isspace():
+        end -= 1
+    call = CFG_CALL.match(code, start, end)
+    if call and closing(code, call.end() - 1) == end:
+        name = call.group(1)
+        spans = members(code, call.end(), end - 1)
+        if name == "not":
+            if len(spans) != 1:
+                return ("opaque", object())
+            return ("not", cfg_expr(text, code, *spans[0], in_test))
+        return (name, tuple(cfg_expr(text, code, *span, in_test) for span in spans))
+    eq = code.find("=", start, end)
+    if eq >= 0:
+        key = "".join(code[start:eq].split())
+        pos = eq + 1
+        while pos < end and code[pos].isspace():
+            pos += 1
+        lit_end = literal_end(code, pos, end)
+        if IDENT_RE.fullmatch(key) and lit_end > 0 and not code[lit_end:end].strip():
+            val = string_at(text, pos)
+            if val is not None:
+                return ("kv", raw(key), val)
+        return ("opaque", object())
+    word = "".join(code[start:end].split())
+    if word == "false":
         return False
-    if predicate == "true" or (in_test and predicate == "test"):
+    if word == "true" or (in_test and raw(word) == "test"):
         return True
-    if predicate.startswith("not(") and predicate.endswith(")"):
-        spans = members(predicate, 4, len(predicate) - 1)
-        if len(spans) != 1:
-            return None
-        start, end = spans[0]
-        inner = cfg_value(predicate[start:end], in_test)
+    return ("id", raw(word)) if IDENT_RE.fullmatch(word) else ("opaque", object())
+
+
+def fold_cfg(expr):
+    """3-valued constant fold of a parsed cfg expression."""
+    if isinstance(expr, bool):
+        return expr
+    kind = expr[0]
+    if kind == "not":
+        inner = fold_cfg(expr[1])
         return None if inner is None else not inner
-    for name in ("all", "any"):
-        if predicate.startswith(name + "(") and predicate.endswith(")"):
-            spans = members(predicate, len(name) + 1, len(predicate) - 1)
-            values = [cfg_value(predicate[start:end], in_test) for start, end in spans]
-            if name == "all":
-                if any(value is False for value in values):
-                    return False
-                return True if all(value is True for value in values) else None
-            if any(value is True for value in values):
-                return True
-            return False if all(value is False for value in values) else None
+    if kind in ("all", "any"):
+        stop, keep = (False, True) if kind == "all" else (True, False)
+        unknown = False
+        for item in expr[1]:
+            val = fold_cfg(item)
+            if val is stop:
+                return stop
+            if val is None:
+                unknown = True
+        return None if unknown else keep
     return None
 
 
-def never_holds_code(code, in_test=False):
-    """Whether an attribute's blanked content carries a cfg that can never hold."""
+def eval_cfg(expr):
+    """True if `expr` holds in every build, False if it can never hold, else None."""
+    fast = fold_cfg(expr)
+    if fast is not None:
+        return fast
+    atoms = set()
+
+    def collect(node):
+        if isinstance(node, bool):
+            return
+        if node[0] == "not":
+            collect(node[1])
+        elif node[0] in ("all", "any"):
+            for item in node[1]:
+                collect(item)
+        else:
+            atoms.add(node)
+
+    def run(node, env):
+        if isinstance(node, bool):
+            return node
+        if node[0] == "not":
+            return not run(node[1], env)
+        if node[0] == "all":
+            return all(run(item, env) for item in node[1])
+        if node[0] == "any":
+            return any(run(item, env) for item in node[1])
+        return env[node]
+
+    collect(expr)
+    if not atoms or len(atoms) > 8:
+        return None
+    ordered = list(atoms)
+    seen = None
+    for mask in range(1 << len(ordered)):
+        env = {atom: bool(mask & (1 << bit)) for bit, atom in enumerate(ordered)}
+        value = run(expr, env)
+        if seen is None:
+            seen = value
+        elif value != seen:
+            return None
+    return seen
+
+
+def attribute_cfg_code(text, code, in_test=False):
+    """The cfg predicate under which an item survives an attribute's content."""
     head = CFG_ITEM.match(code)
     if head:
         end = closing(code, head.end() - 1)
-        if code[end:].strip():
-            return False
-        items = members(code, head.end(), end - 1)
-        if len(items) != 1:
-            return False
-        start, stop = items[0]
-        predicate = "".join(code[start:stop].split())
-        return cfg_value(predicate, in_test) is False
+        items = [] if code[end:].strip() else members(code, head.end(), end - 1)
+        return cfg_expr(text, code, *items[0], in_test) if len(items) == 1 else True
     head = CFG_ATTR.match(code)
     if not head:
-        return False
+        return True
     end = closing(code, head.end() - 1)
-    if code[end:].strip():
-        return False
-    items = members(code, head.end(), end - 1)
+    items = [] if code[end:].strip() else members(code, head.end(), end - 1)
     if len(items) < 2:
-        return False
-    start, stop = items[0]
-    if cfg_value("".join(code[start:stop].split()), in_test) is not True:
-        return False
-    return any(never_holds_code(code[begin:finish], in_test) for begin, finish in items[1:])
+        return True
+    predicate = cfg_expr(text, code, *items[0], in_test)
+    inner = ("all", tuple(attribute_cfg_code(text[b:e], code[b:e], in_test) for b, e in items[1:]))
+    return ("any", (("not", predicate), inner))
 
 
-def never_holds(attribute, in_test=False):
-    """Whether an attribute (`#[...]` or `#![...]`) holds a cfg that can never hold."""
+def attribute_cfg(attribute, in_test=False):
+    """The cfg predicate under which an item survives `attribute` (`#[...]` or `#![...]`)."""
     code = blanked(attribute)
-    return never_holds_code(code[code.index("[") + 1 : -1], in_test)
+    open_at = code.index("[") + 1
+    return attribute_cfg_code(attribute[open_at:-1], code[open_at:-1], in_test)
+
+
+def first_disabled(spans, in_test=False):
+    """The first attribute in `spans` that never holds on its own or makes
+    their conjunction never hold, or None."""
+    preds = []
+    for place, text in spans:
+        pred = attribute_cfg(text, in_test)
+        if pred is True:
+            continue
+        if eval_cfg(pred) is False:
+            return place, text
+        preds.append(pred)
+        if len(preds) > 1 and eval_cfg(("all", tuple(preds))) is False:
+            return place, text
+    return None
 
 
 def item_head(code, at):
@@ -370,13 +466,9 @@ def quoted(code):
     return [(found.start(), closing(code, found.end() - 1)) for found in QUOTING.finditer(code)]
 
 
-def attribute_paths(text, code):
-    """Each path that an attribute's content (`text`, and `code`, the same
-    blanked) gives its module, with whether it gives it under every cfg. A
-    `path` attribute gives its own. A `cfg_attr` gives, under its predicate,
-    those of the attributes behind the predicate where the predicate can hold
-    and no sibling disables the item. No predicate and no other attribute gives
-    one."""
+def attribute_paths(text, code, in_test=False):
+    """Each `(path, predicate)` that an attribute's content (`text`, and `code`,
+    the same blanked) gives its module."""
     head = PATH_ITEM.match(code)
     if head:
         path = string_at(text, head.end())
@@ -387,39 +479,56 @@ def attribute_paths(text, code):
     items = members(code, head.end(), closing(code, head.end() - 1) - 1)
     if len(items) < 2:
         return []
-    start, stop = items[0]
-    value = cfg_value("".join(code[start:stop].split()))
+    predicate = cfg_expr(text, code, *items[0], in_test)
+    value = eval_cfg(predicate)
     if value is False:
         return []
-    if value is None and any(never_holds_code(code[begin:end]) for begin, end in items[1:]):
+    siblings = tuple(attribute_cfg_code(text[b:e], code[b:e], in_test) for b, e in items[1:])
+    if value is None and eval_cfg(("all", (predicate, *siblings))) is False:
         return []
-    return [
-        (path, value is True and always)
-        for begin, end in items[1:]
-        for path, always in attribute_paths(text[begin:end], code[begin:end])
-    ]
+    out = []
+    for begin, end in items[1:]:
+        for path, inner in attribute_paths(text[begin:end], code[begin:end], in_test):
+            combined = ("all", (predicate, inner))
+            if eval_cfg(combined) is not False:
+                out.append((path, combined))
+    return out
 
 
-def module_paths(attributes):
-    """Each path that `attributes` give their module, with whether it holds
-    under every cfg (see `attribute_paths`)."""
-    return [
-        found
-        for attribute in attributes
-        for found in attribute_paths(attribute[2:-1], blanked(attribute)[2:-1])
-    ]
+def module_paths(attributes, in_test=False):
+    """Each `(path, predicate)` that `attributes` give their module."""
+    out = []
+    for attribute in attributes:
+        code = blanked(attribute)
+        open_at = code.index("[") + 1
+        out.extend(attribute_paths(attribute[open_at:-1], code[open_at:-1], in_test))
+    return out
 
 
-def path_of(attributes):
-    """The path that a path attribute among `attributes` gives, or None."""
-    return next((path for path, always in module_paths(attributes) if always), None)
+def path_of(attributes, in_test=False):
+    """The path that a path attribute among `attributes` always gives, or None."""
+    return next(
+        (path for path, pred in module_paths(attributes, in_test) if eval_cfg(pred) is True),
+        None,
+    )
 
 
-def paths_of(attributes):
+def paths_of(attributes, in_test=False):
     """Each path the attributes may give their module, whatever cfg a `cfg_attr`
-    holds it under, and whether a path attribute gives one under every cfg."""
-    found = module_paths(attributes)
-    return [path for path, _ in found], any(always for _, always in found)
+    holds it under, and whether some path attribute holds in every build."""
+    found = module_paths(attributes, in_test)
+    item_pred = ("all", tuple(attribute_cfg(attr, in_test) for attr in attributes))
+    if eval_cfg(item_pred) is not False:
+        found = [
+            (path, ("all", (item_pred, pred)))
+            for path, pred in found
+            if eval_cfg(("all", (item_pred, pred))) is not False
+        ]
+        covered = ("any", tuple(pred for _, pred in found))
+        always = eval_cfg(("all", (item_pred, ("not", covered)))) is False
+        return [path for path, _ in found], always
+    covered = ("any", tuple(pred for _, pred in found))
+    return [path for path, _ in found], eval_cfg(covered) is True
 
 
 class Source:
@@ -485,7 +594,7 @@ class Source:
             if not any(start <= found.start() < end for start, end in macros)
         ]
 
-    def children(self, at, own, folder):
+    def children(self, at, own, folder, in_test=False):
         """Each folder where a child of the `mod` line at `at` may stand: `own`,
         the folder of the file's first-level children, and each inline module
         the line stands in adds its name. An inline module's path names that
@@ -496,7 +605,7 @@ class Source:
         for head, start, end, name in self.inline:
             if not start < at < end:
                 continue
-            paths, always = paths_of(self.attributes(head)[0])
+            paths, always = paths_of(self.attributes(head)[0], in_test)
             inner = [
                 posixpath.normpath(posixpath.join(base, path))
                 for base, _ in places
@@ -577,28 +686,21 @@ class Source:
             at = end
         return out
 
-    def file_disabled(self):
+    def file_disabled(self, in_test=False):
         """Where a never-true inner cfg opens this file, as (place, text), or None."""
         if "#!" not in self.text or "cfg" not in self.text:
             return None
-        return next(
-            ((at, text) for at, text in self.inner_attributes(0) if never_holds(text)),
-            None,
-        )
+        return first_disabled(self.inner_attributes(0), in_test)
 
     def disabled_gate(self, at, in_test=False):
         """The outermost never-true cfg covering the item at `at` (on an
         enclosing inline module or on the item itself), as (place, text), or None."""
+        spans = []
         for head, start, end, _ in self.inline:
-            if not start < at < end:
-                continue
-            for place, text in self.attribute_spans(head) + self.inner_attributes(start + 1):
-                if never_holds(text, in_test):
-                    return place, text
-        for place, text in self.attribute_spans(at):
-            if never_holds(text, in_test):
-                return place, text
-        return None
+            if start < at < end:
+                spans += self.attribute_spans(head) + self.inner_attributes(start + 1)
+        spans += self.attribute_spans(at)
+        return first_disabled(spans, in_test)
 
 
 def named_by_path(path):
@@ -608,7 +710,15 @@ def named_by_path(path):
     return path, posixpath.dirname(path)
 
 
-def loaded(package, roots, sources, includes=True, switched_off=None):
+def loaded(
+    package,
+    roots,
+    sources,
+    includes=True,
+    switched_off=None,
+    in_test=False,
+    gated_roots=(),
+):
     """The files a set of roots loads, each by its path from the package's
     folder: the roots, and each file a `mod name;` line of a loaded file names.
 
@@ -626,16 +736,19 @@ def loaded(package, roots, sources, includes=True, switched_off=None):
     never-true cfg (such as `cfg(any())` or `cfg(false)`), and files that open
     with one, load nothing into the returned set; where `switched_off` is a
     dict, the walk records each `(file, line, target)` gate (`target` is None
-    for a file's own inner cfg) mapped to the files reached behind it. Any
-    other cfg loads its file, and each file a path under a `cfg_attr` names
-    where its predicate can hold. A file reached in two ways looks for its
-    children in each of their folders."""
+    for a file's own inner cfg) mapped to the files reached behind it, including
+    any `(root, gate)` pairs passed in `gated_roots`. Any other cfg loads its
+    file, and each file a path under a `cfg_attr` names where its predicate can
+    hold. A file reached in two ways looks for its children in each of their
+    folders."""
     named = set()
     # Each file with the folder of its children, as it was reached actively.
     reached = set()
     # Each `(gate, file, children)` already walked behind a never-true cfg.
     masked = set()
     queue = [(*named_by_path(root), None) for root in roots]
+    if switched_off is not None:
+        queue += [(*named_by_path(root), gate) for root, gate in gated_roots]
     home = package.as_posix()
 
     def enqueue(child_file, child_dir, line_gate):
@@ -663,14 +776,12 @@ def loaded(package, roots, sources, includes=True, switched_off=None):
         if file not in sources:
             sources[file] = Source((package / file).read_text(encoding="utf-8"))
         source = sources[file]
-        own_gate = source.file_disabled()
+        own_gate = source.file_disabled(in_test)
         if own_gate is not None:
             if switched_off is None:
                 continue
             file_gate = (file, source.line(own_gate[0]), None)
             switched_off.setdefault(file_gate, set()).add(file)
-            if gate is not None:
-                switched_off.setdefault(gate, set()).add(file)
             active_gate = file_gate
         elif gate is not None and switched_off is not None:
             switched_off.setdefault(gate, set()).add(file)
@@ -681,15 +792,15 @@ def loaded(package, roots, sources, includes=True, switched_off=None):
         for at, name, body, chain in source.mods:
             if body:
                 continue
-            line_gate = active_gate
-            if line_gate is None:
-                dead = source.disabled_gate(at)
-                if dead is not None:
-                    if switched_off is None:
-                        continue
-                    line_gate = (file, source.line(dead[0]), "")
-            paths, always = paths_of(source.attributes(at)[0])
-            for place in source.children(at, children, folder):
+            dead = source.disabled_gate(at, in_test)
+            if dead is not None:
+                if switched_off is None:
+                    continue
+                line_gate = (file, source.line(dead[0]), "")
+            else:
+                line_gate = active_gate
+            paths, always = paths_of(source.attributes(at)[0], in_test)
+            for place in source.children(at, children, folder, in_test):
                 targets = [
                     named_by_path(posixpath.join(place if chain else folder, path))
                     for path in paths
@@ -700,13 +811,13 @@ def loaded(package, roots, sources, includes=True, switched_off=None):
                 for child_file, child_dir in targets:
                     enqueue(child_file, child_dir, line_gate)
         for head, path in source.includes if includes else ():
-            line_gate = active_gate
-            if line_gate is None:
-                dead = source.disabled_gate(head)
-                if dead is not None:
-                    if switched_off is None:
-                        continue
-                    line_gate = (file, source.line(dead[0]), "")
+            dead = source.disabled_gate(head, in_test)
+            if dead is not None:
+                if switched_off is None:
+                    continue
+                line_gate = (file, source.line(dead[0]), "")
+            else:
+                line_gate = active_gate
             child_file, child_dir = named_by_path(posixpath.join(folder, path))
             enqueue(child_file, child_dir, line_gate)
     return named
@@ -879,7 +990,9 @@ def check_package(package, label, sources, moving=False):
     """
     faults = []
     targets = targets_of(package)
-    compiled = loaded(package, [target.path for target in targets if target.tested], sources)
+    compiled = loaded(
+        package, [target.path for target in targets if target.tested], sources, in_test=True
+    )
     shared = None
     pointers = []
     disabled_pointers = []
@@ -908,7 +1021,7 @@ def check_package(package, label, sources, moving=False):
                 bodies.append((at, closing(source.code, source.code.index("{", at))))
             if chain:
                 # In mid-move it waits for its lift only where it stands under src by itself.
-                if not moving or (not body and path_of(attributes) is not None):
+                if not moving or (not body and path_of(attributes, in_test=True) is not None):
                     faults.append(
                         f"{place}: a test module inside the inline module `{chain[-1]}`: that "
                         "module becomes a file of its own, and the pointer stands at that file's "
@@ -922,7 +1035,7 @@ def check_package(package, label, sources, moving=False):
                     )
                 continue
             rule = "/".join(own + [name])
-            string = path_of(attributes)
+            string = path_of(attributes, in_test=True)
             asked = posixpath.relpath(rule + ".rs", folder)
             if string is None:
                 if not moving:
@@ -946,11 +1059,7 @@ def check_package(package, label, sources, moving=False):
                 else:
                     dead = source.disabled_gate(at, in_test=True)
                     if dead is not None:
-                        faults.append(
-                            f"{label}/{rel}:{source.line(dead[0])}: a never-true cfg switches off "
-                            f"{target}: its cases run nowhere"
-                        )
-                        disabled_pointers.append(target)
+                        disabled_pointers.append((target, (rel, source.line(dead[0]), target)))
                     else:
                         pointers.append(target)
                 continue
@@ -978,11 +1087,15 @@ def check_package(package, label, sources, moving=False):
     unit_files = {path.relative_to(package).as_posix() for path in rust_files(package / UNIT)}
     switched_off = {}
     # The rule names a file by a pointer or a `mod` line; an `include!` names none.
-    named = loaded(package, pointers, sources, includes=False, switched_off=switched_off)
-    if disabled_pointers:
-        named |= loaded(
-            package, disabled_pointers, sources, includes=False, switched_off=switched_off
-        )
+    named = loaded(
+        package,
+        pointers,
+        sources,
+        includes=False,
+        switched_off=switched_off,
+        in_test=True,
+        gated_roots=disabled_pointers,
+    )
     masked = set().union(*switched_off.values()) if switched_off else set()
     faults += disabled_faults(label, switched_off, unit_files - named)
     for rel in sorted(unit_files):
