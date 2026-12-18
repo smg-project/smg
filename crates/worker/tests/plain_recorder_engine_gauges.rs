@@ -4,17 +4,31 @@
 #![cfg(feature = "test-util")]
 
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use async_trait::async_trait;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use smg_worker::{
-    identity::basic::Worker,
-    load::port::{LoadSink, PollMode, PolledMember, PolledRanks},
+    common_proto::KvEventBatch,
+    connection::engine::{AdminAnswer, EngineConnection, HealthAnswer, LoadRecordStream},
+    identity::basic::{ConnectionMode, Worker},
+    load::{
+        monitor::poll_group_once_for_test,
+        port::{LoadSink, PollMode, PolledMember, PolledRanks},
+    },
     metrics::writers::is_interned,
-    test_support::{ready_worker, WorkerMonitor, WorkerRegistry},
-    worker::{LoadRecord, LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse},
+    model_card::ModelCard,
+    test_support::{
+        no_health_check, ready_worker, BasicWorkerBuilder, LoadReaders, WorkerMonitor,
+        WorkerRegistry,
+    },
+    worker::{
+        LoadRecord, LoadTelemetry, ProfileOptions, SchedulerLoadSnapshot, WorkerGroupKey,
+        WorkerLoadResponse, WorkerStatus, WorkerType,
+    },
 };
 
 struct NoopSink;
@@ -79,6 +93,59 @@ impl LoadRecord for SampleRecord {
     }
 }
 
+#[derive(Debug)]
+struct StaticLoads(WorkerLoadResponse);
+
+#[async_trait]
+impl EngineConnection for StaticLoads {
+    fn carries_admin_calls(&self) -> bool {
+        false
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in test"))
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        Ok(self.0.clone())
+    }
+
+    async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in test"))
+    }
+
+    async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in test"))
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in test"))
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in test"))
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in test"))
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _: u64,
+    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in test"))
+    }
+
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in test"))
+    }
+}
+
 fn gauge_line<'a>(rendered: &'a str, name: &str, url: &str) -> Option<&'a str> {
     let worker = format!("worker=\"{url}\"");
     rendered.lines().find(|line| {
@@ -139,25 +206,41 @@ async fn removal_eviction_and_stop_clear_gauges_on_a_plain_recorder() {
     assert!(!is_interned(url_evict));
     monitor.stop().await;
 
-    // 2. Removal without event followed by `stop()` (`clear_all`).
+    // 2. Polled-only removal without event followed by `stop()` (`clear_all`).
     let registry = Arc::new(WorkerRegistry::new());
-    let monitor = Arc::new(WorkerMonitor::with_sink(
+    let monitor = Arc::new(WorkerMonitor::new(
         Arc::clone(&registry),
-        Arc::new(NoopSink),
+        Arc::new(LoadReaders::Aware),
         60,
         false,
         false,
     ));
-    let url_stop = "http://plain-stop:8080";
-    let worker = ready_worker(url_stop, "m");
-    let id = registry.register(Arc::clone(&worker)).expect("registered");
-    monitor.apply_pushed_load(
-        &worker,
-        0,
-        &SampleRecord { running_reqs: 5 },
-        Instant::now(),
+    let url_stop = "grpc://plain-stop:9000";
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url_stop)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .engine_connection(StaticLoads(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))
+            .build(),
     );
-    monitor.flush_pushed_for_test();
+    worker.set_status(WorkerStatus::Ready);
+    let id = registry.register(Arc::clone(&worker)).expect("registered");
+    let group = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    poll_group_once_for_test(&monitor, &group, Duration::from_secs(60), Instant::now()).await;
     assert!(
         gauge_line(&handle.render(), "smg_engine_running_requests", url_stop)
             .is_some_and(|l| l.ends_with(" 5"))
