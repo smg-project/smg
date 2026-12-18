@@ -785,13 +785,7 @@ impl PreparedTools {
     fn kept_list_tojson_texts(&self) -> usize {
         self.value
             .downcast_object_ref::<PreparedToolList>()
-            .map_or(0, |list| {
-                list.cache
-                    .texts
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .len()
-            })
+            .map_or(0, |list| list.cache.len())
     }
 
     fn kept_tojson_bytes(&self) -> usize {
@@ -811,12 +805,19 @@ impl PreparedTools {
             .filter_map(|v| v.downcast_object_ref::<PreparedMap>())
             .filter_map(|m| m.cache.as_ref())
             .map(|c| {
-                c.texts
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .iter()
-                    .map(|(_, v)| v.as_str().map_or(0, str::len))
-                    .sum::<usize>()
+                let def = c
+                    .default_text
+                    .get()
+                    .and_then(Value::as_str)
+                    .map_or(0, str::len);
+                let rest: usize = c.other.get().map_or(0, |m| {
+                    m.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .iter()
+                        .map(|(_, v)| v.as_str().map_or(0, str::len))
+                        .sum()
+                });
+                def + rest
             })
             .sum()
     }
@@ -830,12 +831,13 @@ impl PreparedTools {
             .filter_map(|v| v.downcast_object_ref::<PreparedMap>())
             .filter_map(|m| m.cache.as_ref())
             .map(|c| {
-                c.texts
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .iter()
-                    .map(|(a, _)| option_bytes(a.indent.as_deref(), &a.separators).unwrap())
-                    .sum::<usize>()
+                c.other.get().map_or(0, |m| {
+                    m.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .iter()
+                        .map(|(a, _)| option_bytes(a.indent.as_deref(), &a.separators).unwrap())
+                        .sum()
+                })
             })
             .sum()
     }
@@ -875,15 +877,22 @@ impl PreparedTools {
     }
 
     fn cache_owned_bytes(c: &TojsonCache) -> usize {
-        c.texts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|(a, v)| {
-                option_bytes(a.indent.as_deref(), &a.separators).unwrap()
-                    + v.as_str().map_or(0, str::len)
-            })
-            .sum()
+        let def = c
+            .default_text
+            .get()
+            .and_then(Value::as_str)
+            .map_or(0, str::len);
+        let rest: usize = c.other.get().map_or(0, |m| {
+            m.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .map(|(a, v)| {
+                    option_bytes(a.indent.as_deref(), &a.separators).unwrap()
+                        + v.as_str().map_or(0, str::len)
+                })
+                .sum()
+        });
+        def + rest
     }
 
     fn used_tojson_bytes(&self) -> usize {
@@ -902,8 +911,8 @@ impl PreparedTools {
     }
 }
 
-/// Whole-list and top-level tool `tojson` caches match live output across
-/// indents, uncached nested maps, `sort_keys`, and template-mutated copies.
+/// Whole-list, top-level tool, and shallow nested `tojson` caches match live
+/// output across indents, deeper uncached maps, `sort_keys`, and mutated copies.
 #[test]
 fn prepared_tools_tojson_cache_matches_live_for_list_tools_and_mutations() {
     let tools = vec![
@@ -995,7 +1004,8 @@ fn prepared_tools_tojson_cache_matches_live_for_list_tools_and_mutations() {
         );
     }
 
-    // Verify top-level tools retain a text while nested maps hold no cache and still match live.
+    // Verify shallow maps (`tool`, `function`, `parameters`) retain a text while
+    // depth-3 `properties` holds no cache and still matches live output.
     let nested_prep = PreparedTools::new(tools.clone());
     let nested_tpl = "{% for t in tools %}{{ t | tojson }}|{{ t.function | tojson }}|{{ t.function.parameters | tojson }}|{{ t.function.parameters.properties | tojson }}{% endfor %}";
     let nested_state = ChatTemplateState::new(Some(nested_tpl.to_string())).unwrap();
@@ -1113,7 +1123,8 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
 
     // 1. 62 KiB parameter description rendered in 4 formats on list, tool, and
-    //    uncached nested maps: list cache stays bounded by `budget - reserve`.
+    //    shallow nested maps: list fills most of `budget - reserve`, the first
+    //    `parameters` text fits by 11 B, and further nested formats are refused.
     let big_tools = vec![serde_json::json!({
         "type": "function",
         "function": {
@@ -1185,8 +1196,8 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     assert!(prepared.budget_sized());
     assert_eq!(
         BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - size_before,
-        1,
-        "compact_json_len must run once across all stores on a set"
+        0,
+        "float-free set sizes via min_compact_len and compact list without compact_json_len"
     );
     assert!(
         added > 0 && added <= budget.saturating_sub(reserve),
@@ -1201,7 +1212,7 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     assert_eq!(kept, tool_texts + charged);
 
     // 2. 8 threads racing behind a barrier across 200 fresh sets with non-empty
-    //    indents on both top-level tools and the list cache share one capped budget.
+    //    indents on list, top-level tool, and shallow nested caches share one budget.
     let race_tools = vec![
         serde_json::json!({
             "type": "function",
@@ -1457,8 +1468,8 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     assert!(cap_prep.remaining_tojson_budget() > 10_000);
 }
 
-/// Oversized `indent` and `separators` on empty list and tool maps are rejected
-/// from retention; uncached nested maps also return exact live output with 0 B kept.
+/// Oversized `indent` and `separators` on empty list, tool, and shallow nested
+/// maps are rejected from retention under the shared byte budget with 0 B kept.
 #[test]
 fn prepared_tools_budget_charges_owned_option_keys_on_empty_maps() {
     let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
@@ -1472,7 +1483,7 @@ fn prepared_tools_budget_charges_owned_option_keys_on_empty_maps() {
         ("empty list", vec![], "tools"),
         ("empty tool", vec![serde_json::json!({})], "tools[0]"),
         (
-            "empty nested map (uncached parity)",
+            "empty nested map (budget refusal)",
             vec![serde_json::json!({
                 "type": "function",
                 "function": {"name": "f", "parameters": {}}
@@ -1480,7 +1491,7 @@ fn prepared_tools_budget_charges_owned_option_keys_on_empty_maps() {
             "tools[0].function.parameters",
         ),
         (
-            "empty array-nested map (uncached parity)",
+            "empty array-nested map (budget refusal)",
             vec![serde_json::json!({"variants": [{}]})],
             "tools[0].variants[0]",
         ),
@@ -2408,7 +2419,7 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
     let base_tools = vec![serde_json::json!({
         "type": "function",
         "function": {
-            "name": "caf\u{00E9}_\u{65E5}\u{672C}",
+            "name": "resum\u{00E9}_\u{65E5}\u{672C}",
             "parameters": {
                 "type": "object",
                 "properties": {"\u{03B1}": {"type": "string", "title": "v1"}},
@@ -2444,7 +2455,7 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
         )
         .unwrap();
     assert_ne!(raw_utf8, raw_ascii);
-    assert!(raw_utf8.contains("caf\u{00E9}_\u{65E5}\u{672C}"));
+    assert!(raw_utf8.contains("resum\u{00E9}_\u{65E5}\u{672C}"));
     assert!(raw_ascii.contains("\\u00e9_\\u65e5\\u672c"));
 
     let s0 = store_calls();
@@ -2519,7 +2530,10 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
         )
         .unwrap();
     assert!(got_mut.contains("mutated_v2"), "served stale: {got_mut}");
-    assert!(!got_mut.contains("caf\u{00E9}"), "served stale: {got_mut}");
+    assert!(
+        !got_mut.contains("resum\u{00E9}"),
+        "served stale: {got_mut}"
+    );
 
     // 2. Depth bound (`<= 2` cached, `== 3` uncached) including array-nested depth 2.
     let arr_tools = vec![serde_json::json!({"variants": [{"kind": "a"}]})];
@@ -2568,6 +2582,71 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
     assert_eq!(prep_arr.kept_added_tojson_bytes(), raw_arr.len());
     assert_eq!(prep_arr.used_tojson_bytes(), raw_arr.len());
 
+    // Depth-3 map reached only because the enclosing array increments depth must
+    // hold no cache and invoke 0 store calls while matching raw output.
+    let deep_arr = vec![serde_json::json!({"function": {"examples": [{"a": 1}]}})];
+    let deep_arr_st =
+        ChatTemplateState::new(Some("{{ tools[0].function.examples[0] | tojson }}".into()))
+            .unwrap();
+    let prep_deep = PreparedTools::new(deep_arr.clone());
+    let raw_deep = deep_arr_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&deep_arr),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sd0 = store_calls();
+    let got_deep = deep_arr_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(prep_deep.tools()),
+                prepared_tools: Some(&prep_deep),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(got_deep, raw_deep);
+    assert_eq!(store_calls() - sd0, 0);
+    let deep_map = prep_deep
+        .value
+        .get_item(&Value::from(0))
+        .unwrap()
+        .get_attr("function")
+        .unwrap()
+        .get_attr("examples")
+        .unwrap()
+        .get_item(&Value::from(0))
+        .unwrap();
+    assert!(deep_map
+        .downcast_object_ref::<PreparedMap>()
+        .unwrap()
+        .cache
+        .is_none());
+
+    // Single-request nested render fits inside `min_compact_len` without running
+    // a full `compact_json_len` sizing pass.
+    let sz_req0 = BUDGET_SIZE_CALLS.with(std::cell::Cell::get);
+    let req_prep = PreparedTools::new(base_tools.clone());
+    assert_eq!(
+        st_raw
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(req_prep.tools()),
+                    prepared_tools: Some(&req_prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        raw_utf8
+    );
+    assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_req0, 0);
+    assert!(!req_prep.budget_sized());
+
     // 3. Tight budget boundary on empty nested map: `2 + key == added_cap` fits,
     //    `added_cap + 1` refuses without charging `used`.
     let tight = vec![serde_json::json!({"p": {}})];
@@ -2601,7 +2680,9 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
         assert_eq!(p.used_tojson_bytes(), p.kept_added_tojson_bytes());
     }
 
-    // 4. 1 MB `parameters` schema stays bounded by `4 * compact_len` even across 4 formats.
+    // 4. 1 MB `parameters` schema: first (request-only) render skips nested
+    //    retention and sizing; reused renders stay bounded by `budget - reserve`,
+    //    and a follow-up whole-list render is refused while returning exact live output.
     let big_param = vec![serde_json::json!({
         "type": "function",
         "function": {
@@ -2611,6 +2692,36 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
     })];
     let big_prep = PreparedTools::new(big_param.clone());
     let big_limit = compact_json_len(&big_param) * KEPT_TOJSON_TEXTS_PER_TOOL;
+    let big_reserve = big_param.len() * KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES;
+    let big_nested_cap = big_limit.saturating_sub(big_reserve);
+    let big_def_st =
+        ChatTemplateState::new(Some("{{ tools[0].function.parameters | tojson }}".into())).unwrap();
+    let sz_big0 = BUDGET_SIZE_CALLS.with(std::cell::Cell::get);
+    let big_raw0 = big_def_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&big_param),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        big_def_st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(big_prep.tools()),
+                    prepared_tools: Some(&big_prep),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        big_raw0
+    );
+    assert_eq!(big_prep.used_tojson_bytes(), 0);
+    assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_big0, 0);
+    assert!(!big_prep.budget_sized());
     for fmt in [
         "tojson",
         "tojson(indent=2)",
@@ -2642,7 +2753,38 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
             .unwrap();
         assert_eq!(got, raw);
     }
-    assert!(big_prep.used_tojson_bytes() <= big_limit);
+    assert!(big_prep.used_tojson_bytes() <= big_nested_cap);
+    assert_eq!(
+        big_prep.kept_charged_tojson_bytes(),
+        big_prep.used_tojson_bytes()
+    );
+    let list_st = ChatTemplateState::new(Some("{{ tools | tojson }}".into())).unwrap();
+    let list_raw = list_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&big_param),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let list_got = list_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(big_prep.tools()),
+                prepared_tools: Some(&big_prep),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(list_got, list_raw);
+    assert_eq!(
+        big_prep.kept_list_tojson_texts(),
+        0,
+        "list render must be refused once nested texts fill the shared budget"
+    );
+    assert!(big_prep.used_tojson_bytes() <= big_nested_cap);
     assert_eq!(
         big_prep.kept_charged_tojson_bytes(),
         big_prep.used_tojson_bytes()
