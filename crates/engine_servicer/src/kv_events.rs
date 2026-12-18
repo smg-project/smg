@@ -1107,13 +1107,11 @@ struct ReplayedAhead {
 }
 
 impl ReplayedAhead {
-    /// Whether `seq` was replayed with `payload`: `None` when it was not
-    /// replayed at all.
-    fn matches(&self, seq: u64, payload: &[u8]) -> Option<bool> {
+    /// Whether `seq` was replayed with `payload`.
+    fn holds(&self, seq: u64, payload: &[u8]) -> bool {
         self.digests
             .binary_search_by_key(&seq, |(sequence, _)| *sequence)
-            .ok()
-            .map(|at| self.digests[at].1 == PayloadDigest::of(payload))
+            .is_ok_and(|at| self.digests[at].1 == PayloadDigest::of(payload))
     }
 
     /// The live copy of the replayed `seq` was read: whether it is the first
@@ -1195,10 +1193,6 @@ pub(crate) enum RestartReason {
     /// The counter is back at 0 or 1 after a cursor above them (the mock
     /// engine's publisher restart, a vLLM process restart).
     CounterRestarted,
-    /// The sequence the cursor stands on, which a replay relayed, came live
-    /// with another payload than the replay's: a publisher that restarted
-    /// and counted up to it again.
-    ReplayedPayloadChanged,
 }
 
 impl RestartReason {
@@ -1207,7 +1201,6 @@ impl RestartReason {
             Self::SequenceRegression => "sequence_regression",
             Self::StartupClear => "startup_clear",
             Self::CounterRestarted => "counter_restarted",
-            Self::ReplayedPayloadChanged => "replayed_payload_changed",
         }
     }
 }
@@ -1268,24 +1261,14 @@ impl RankRecord {
     /// the payload that sequence was replayed with, is the live copy of it,
     /// a duplicate, even where the sequence alone reads as a restart (a
     /// regression, a startup clear, the counter back at 0 or 1). Any other
-    /// payload is a publisher that restarted since, the cursor's own sequence
-    /// included, which the sequence alone reads as a duplicate.
+    /// payload is a publisher that restarted since.
     fn admit_live(&self, seq: u64, startup_clear: bool, payload: &[u8]) -> Admission {
         let admission = self.admit(seq, startup_clear);
         let Some(ahead) = self.replayed_ahead.as_ref() else {
             return admission;
         };
         match admission {
-            Admission::Restart { .. } if ahead.matches(seq, payload) == Some(true) => {
-                Admission::Duplicate
-            }
-            // A duplicate is the cursor's own sequence.
-            Admission::Duplicate if ahead.matches(seq, payload) == Some(false) => {
-                Admission::Restart {
-                    reason: RestartReason::ReplayedPayloadChanged,
-                    last: seq,
-                }
-            }
+            Admission::Restart { .. } if ahead.holds(seq, payload) => Admission::Duplicate,
             _ => admission,
         }
     }

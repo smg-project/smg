@@ -1495,18 +1495,13 @@ fn restart_rules_read_the_same_on_every_wire() {
         record.admit_live(501, false, &payload(501)),
         Admission::Accept
     );
-    // The cursor's own sequence, which the sequence alone reads as a
-    // duplicate: the replay's payload is the copy, another is a restart.
+    // The cursor's own sequence is a duplicate by its sequence alone,
+    // whatever its payload: a stale frame queued before the replayed one
+    // reads the same as a restarted publisher's.
     assert_eq!(
         record.admit_live(500, false, &payload(500)),
         Admission::Duplicate
     );
-    assert_eq!(
-        record.admit_live(500, false, &payload(499)),
-        restart(RestartReason::ReplayedPayloadChanged)
-    );
-    // With no replay to compare, a repeat of the cursor stays a duplicate.
-    record.replayed_ahead = None;
     assert_eq!(
         record.admit_live(500, false, &payload(499)),
         Admission::Duplicate
@@ -3793,20 +3788,20 @@ async fn a_start_replay_ended_at_a_roll_is_filled_at_the_next_live_batch() {
 }
 
 /// A start replay that ends at the publisher's batch 1, and a live batch 1
-/// with another payload: the sequence alone reads as a repeat of the
-/// cursor's, but the payload is not the one the replay gave, so it is a
-/// publisher that restarted and counted up to 1 again (its live 0 missed).
+/// with another payload: a repeat of the cursor's sequence, read by its
+/// sequence alone as a duplicate. Nothing restarts, and the replayed
+/// history from 0 stays whole.
 #[tokio::test]
-async fn the_replay_tips_sequence_live_with_another_payload_is_a_restart() {
+async fn a_live_batch_under_the_replays_last_sequence_is_read_by_its_sequence() {
     let mut lab = start_lab_unanswered(100, true).await;
-    let old = store_payload(1.0, &[-1], None);
+    let old = |seq: u64| store_payload(1.0 + seq as f64, &[-1 - seq as i64], None);
     let new = store_payload(100.0, &[-10], None);
     let request = lab.replay_requested(0).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    lab.send_replay(&request, &[(0, old.clone()), (1, old.clone())])
-        .await;
+    lab.send_replay(&request, &[(0, old(0)), (1, old(1))]).await;
     wait_relayed(&lab.relay, 2).await;
     lab.publish(1, &new).await;
+    lab.publish(2, &old(2)).await;
     wait_relayed(&lab.relay, 3).await;
     let counts = lab.relay.counts();
     assert_eq!(
@@ -3814,9 +3809,55 @@ async fn the_replay_tips_sequence_live_with_another_payload_is_a_restart() {
             counts.relayed,
             counts.publisher_restarts,
             counts.live_duplicates,
+            counts.unknown_before_start,
         ),
-        (3, 1, 0),
+        (3, 0, 1, 0),
         "{counts:?}"
+    );
+    let mut fresh = lab.subscribe(0).expect("history from 0");
+    let mut hashes = Vec::new();
+    for _ in 0..3 {
+        hashes.extend(stored_hashes(&read(&mut fresh).await));
+    }
+    assert_eq!(
+        hashes,
+        vec![(None, vec![-1]), (None, vec![-2]), (None, vec![-3])],
+        "batch 0 and the replayed 1 stay"
+    );
+}
+
+/// A frame of an earlier publisher queued on the live socket while the
+/// start replay ran, under the sequence the replay ended on: (0, A), then
+/// the restarted publisher's (0, B), with the replay giving (0, B). Both
+/// live frames are repeats of the cursor's sequence, duplicates, so the
+/// replayed B stays and the rank does not restart.
+#[tokio::test]
+async fn a_stale_frame_under_the_replays_last_sequence_keeps_the_replayed_batch() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let stale = store_payload(1.0, &[-1], None);
+    let current = store_payload(2.0, &[-2], None);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.publish(0, &stale).await;
+    lab.publish(0, &current).await;
+    lab.send_replay(&request, &[(0, current.clone())]).await;
+    lab.publish(1, &store_payload(3.0, &[-3], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.publisher_restarts,
+            counts.live_duplicates,
+        ),
+        (2, 0, 2),
+        "{counts:?}"
+    );
+    let mut fresh = lab.subscribe(0).expect("history");
+    assert_eq!(
+        stored_hashes(&read(&mut fresh).await),
+        vec![(None, vec![-2])],
+        "B, not A's -1"
     );
 }
 
@@ -4023,10 +4064,13 @@ async fn a_restart_between_start_replay_pages_without_live_prefix_is_detected() 
 }
 
 /// Startup replay installs sequence 0=A, then a restarted vLLM publisher sends
-/// a non-clearing live batch 0=B: comparing the outstanding replayed-ahead
-/// digest must classify 0=B as a restart rather than a sequence-only duplicate.
+/// a non-clearing live batch 0=B: under the replay's last sequence it is read
+/// by its sequence alone, a duplicate, since a stale frame of an earlier
+/// publisher reads the same way. The window keeps A; the restart goes
+/// unseen until the sequence tells it (a known gap, left for a design that
+/// can tell the two apart).
 #[tokio::test]
-async fn a_restarted_vllm_batch_at_same_sequence_zero_is_a_restart() {
+async fn a_restarted_vllm_batch_at_same_sequence_zero_reads_as_a_duplicate() {
     let mut lab = start_lab_unanswered(100, true).await;
     let old_zero = store_payload(1.0, &[-11], None);
     let new_zero = store_payload(200.0, &[-22], None);
@@ -4035,8 +4079,9 @@ async fn a_restarted_vllm_batch_at_same_sequence_zero_is_a_restart() {
     wait_relayed(&lab.relay, 1).await;
 
     // Restarted publisher emits a non-clearing batch at sequence 0 with a
-    // different payload.
+    // different payload, then its 1.
     lab.publish(0, &new_zero).await;
+    lab.publish(1, &store_payload(201.0, &[-33], None)).await;
     wait_relayed(&lab.relay, 2).await;
 
     let counts = lab.relay.counts();
@@ -4047,16 +4092,16 @@ async fn a_restarted_vllm_batch_at_same_sequence_zero_is_a_restart() {
             counts.publisher_restarts,
             counts.live_duplicates,
         ),
-        (2, 1, 1, 0),
+        (2, 1, 0, 1),
         "{counts:?}"
     );
-    let mut fresh = lab.subscribe(0).expect("resynced history");
+    let mut fresh = lab.subscribe(0).expect("history");
     let chunk = read(&mut fresh).await;
     let hashes: Vec<i64> = stored_hashes(&chunk)
         .into_iter()
         .flat_map(|(_, hs)| hs)
         .collect();
-    assert_eq!(hashes, vec![-22], "stale 0=A must be replaced by 0=B");
+    assert_eq!(hashes, vec![-11], "0 is read by its sequence: A stays");
 }
 
 /// A start replay ended at a roll whose last page closed on the engine's end
