@@ -1209,11 +1209,13 @@ impl TiktokenTokenizer {
             }
             None => params,
         };
+        let wide = if inputs.messages_rewritten() {
+            WideOwnedMessage::Lazy
+        } else {
+            WideOwnedMessage::Hashed
+        };
         match self.renderer {
-            Renderer::Jinja => {
-                self.chat_template
-                    .apply_messages(messages, params, WideOwnedMessage::Hashed)
-            }
+            Renderer::Jinja => self.chat_template.apply_messages(messages, params, wide),
             Renderer::KimiK25Tools => apply_kimi_k25_tools(
                 &self.chat_template,
                 messages,

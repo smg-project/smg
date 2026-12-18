@@ -527,6 +527,7 @@ pub(crate) struct TemplateInputs<'a> {
     documents: Option<Cow<'a, [Value]>>,
     template_kwargs: Option<Cow<'a, HashMap<String, Value>>>,
     special_tokens: Cow<'a, SpecialTokens>,
+    messages_rewritten: bool,
 }
 
 impl<'a> TemplateInputs<'a> {
@@ -548,6 +549,7 @@ impl<'a> TemplateInputs<'a> {
                 documents: params.documents.map(Cow::Borrowed),
                 template_kwargs: params.template_kwargs.map(Cow::Borrowed),
                 special_tokens: Cow::Borrowed(params.special_tokens.unwrap_or(special_tokens)),
+                messages_rewritten: false,
             };
             return (messages, inputs);
         };
@@ -555,6 +557,7 @@ impl<'a> TemplateInputs<'a> {
             Cow::Owned(unmarked) => Some(unmarked),
             Cow::Borrowed(_) => None,
         };
+        let messages_rewritten = unmarked.is_some();
         (
             unmarked.map_or(messages, Cow::Owned),
             Self {
@@ -565,8 +568,14 @@ impl<'a> TemplateInputs<'a> {
                     Some(given) => Cow::Owned(marked_special_tokens(given)),
                     None => Cow::Borrowed(marked_tokens),
                 },
+                messages_rewritten,
             },
         )
+    }
+
+    /// Whether mark stripping copied `messages` into a new vector.
+    pub(crate) fn messages_rewritten(&self) -> bool {
+        self.messages_rewritten
     }
 
     /// `params` with its strings replaced by these (a prepared form of the
