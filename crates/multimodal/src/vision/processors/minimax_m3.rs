@@ -206,6 +206,7 @@ impl MiniMaxM3VisionProcessor {
     /// A present but malformed `img_token_compression_config` value fails
     /// here, at construction, rather than silently falling back to the
     /// defaults and hiding the real cause until the first request.
+    /// Layering over `Self::new()` validates `float16` twice (three times on custom norm).
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Result<Self, TransformError> {
         Self::new().layered_over(config)
     }

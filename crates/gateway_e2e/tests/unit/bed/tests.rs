@@ -40,7 +40,9 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                     ports: (0, 0),
                 },
                 listed: true,
+                alive: true,
                 prior_received: 0,
+                prior_received_at_replace: 0,
                 prior_receipts: Vec::new(),
             })
             .collect(),
@@ -131,6 +133,17 @@ pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> Strin
     writing(move |number| json_answer(&answer(number)))
 }
 
+/// A mock worker's admin API for `listener` reporting `requests` received on
+/// `/admin/ops/all` and an empty page on `/admin/received`.
+pub(crate) fn idle_admin(listener: &str, requests: u64) -> String {
+    let body = json!({
+        "workers": [{ "worker": listener, "requests": requests }],
+        "records": [],
+        "next": 0,
+    });
+    serving(move |_| body.clone())
+}
+
 /// An answer of status 200 with the JSON `body`.
 fn json_answer(body: &Value) -> String {
     let body = body.to_string();
@@ -146,6 +159,17 @@ fn json_answer(body: &Value) -> String {
 /// than follows it, a request gets an answer that is cut.
 pub(crate) fn hanging_up(answer: &'static str) -> String {
     writing(move |_| answer.to_string())
+}
+
+#[tokio::test]
+async fn idle_admin_answers_received_and_receipts() {
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin = idle_admin("http:7001", 3);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    let client = http::client().unwrap();
+    let worker = bed.worker("a").unwrap();
+    assert_eq!(bed.received(&client, worker).await.unwrap(), 3);
+    assert!(bed.receipts(&client, worker).await.unwrap().is_empty());
 }
 
 #[tokio::test]

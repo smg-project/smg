@@ -62,8 +62,8 @@ fn queued_token_work_is_the_youngest_waiting_prompts_discounted_by_the_hit_rate(
     let now = Instant::now();
     assert_eq!(tracker.estimate_at(0, 5, now), LoadEstimate::default());
 
-    // Three in flight, none started: the engine says two are waiting, so
-    // the oldest is in prefill and the two youngest are queued work.
+    // Three in flight, none started, two waiting per the engine: the oldest is in prefill,
+    // the two youngest are queued.
     tracker.submitted(0, &Arc::from("a"), 1_000);
     tracker.submitted(0, &Arc::from("b"), 300);
     tracker.submitted(0, &Arc::from("c"), 200);
@@ -75,8 +75,7 @@ fn queued_token_work_is_the_youngest_waiting_prompts_discounted_by_the_hit_rate(
         "never more than we hold"
     );
 
-    // The first output of `a`: half its prompt was cached. Queued prompts
-    // are discounted by that rate.
+    // First output of `a`: half its prompt was cached; queued prompts are discounted by that rate.
     tracker.first_output(0, "a", 1_000, 500);
     assert_eq!(tracker.pending(), 2);
     let estimate = tracker.estimate_at(0, 2, now);
@@ -144,9 +143,8 @@ fn the_hit_rate_averages_recent_first_outputs_and_ignores_empty_prompts() {
     assert!(tracker.estimate_at(0, 0, now).cache_hit_rate <= 1.0);
 }
 
-/// One recorded sequence of prefills reads the same capacity whether its
-/// ends come from an engine's clock or from the servicer's instants (the
-/// wires without engine timing): the two paths share the estimator.
+/// A recorded sequence of prefills reads the same capacity from engine-clock ends or from
+/// servicer instants (wires without engine timing): both paths share the estimator.
 #[test]
 fn servicer_clock_samples_read_the_same_capacity_as_engine_clock_ones() {
     let recorded = [
@@ -167,8 +165,8 @@ fn servicer_clock_samples_read_the_same_capacity_as_engine_clock_ones() {
             origin + Duration::from_secs_f64(end),
         );
     }
-    // 3600 computed tokens over 3 + 0.5 active seconds, the overlap of
-    // the first two prefills counted once.
+    // 3600 computed tokens over 3 + 0.5 active seconds; the first two prefills' overlap is
+    // counted once.
     let expected = 3_600.0 / 3.5;
     assert_eq!(
         engine_timed.estimate_at(0, 0, now).prefill_throughput,
@@ -188,8 +186,7 @@ fn servicer_clock_samples_read_the_same_capacity_as_engine_clock_ones() {
 #[test]
 fn a_probe_samples_the_computed_tokens_once_when_armed() {
     let tracker = LoadTracker::default();
-    // On the tracker's epoch with whole-second offsets, so the seconds
-    // the probe reads are exact and the quotients below compare exactly.
+    // On the tracker's epoch with whole-second offsets, so the quotients below compare exactly.
     let start = tracker.epoch;
     let second = Duration::from_secs(1);
     let mut unarmed = PrefillProbe::default();
@@ -215,17 +212,13 @@ fn a_probe_samples_the_computed_tokens_once_when_armed() {
     assert_eq!(tracker.prefill_samples(0), 2);
 }
 
-/// Every submitted request carries an armed probe, queue or no queue:
-/// eight requests handed over together and answered together after one batch
-/// read the batch's tokens over its seconds once, and a request answered
-/// behind another adds its tokens while its wait, spent on the one ahead
-/// of it, is counted once.
+/// Every submitted request carries an armed probe, queue or not: a batch answered together
+/// reads its tokens over its seconds once, and a request behind another counts its wait once.
 #[test]
 fn overlapping_prefills_count_their_seconds_once() {
     let loads = LoadTracker::default();
-    // On the tracker's epoch with whole-second offsets: exact seconds,
-    // exact quotients (an instant read from the clock lands microseconds
-    // past the epoch and a measured quotient is off by an ulp).
+    // Whole-second offsets from the tracker's epoch give exact quotients (a clock instant lands
+    // microseconds past it, an ulp off).
     let now = loads.epoch;
     let second = Duration::from_secs(1);
     let submit = |request_id: &Arc<str>, at: Instant| {
@@ -252,8 +245,8 @@ fn overlapping_prefills_count_their_seconds_once() {
         loads.estimate_at(0, 0, now + 2 * second).prefill_throughput,
         Some(4_000.0)
     );
-    // Two handed over together and answered one after the other, a
-    // second each: the second one's wait was the first one's prefill.
+    // Two handed over together, answered one after the other, a second each: the second's wait
+    // was the first's prefill.
     let later = now + 10 * second;
     let mut ahead = ChoiceLoad::new(0, 0, submit(&Arc::from("ahead"), later));
     let mut behind = ChoiceLoad::new(0, 0, submit(&Arc::from("behind"), later));
@@ -273,13 +266,8 @@ fn overlapping_prefills_count_their_seconds_once() {
     );
 }
 
-/// Samples whose intervals overlap merge into one entry as they arrive,
-/// so a burst of any size is one busy period with every token counted
-/// over its seconds once (a ring of per-request samples kept the newest
-/// 64 over the seconds of all); a gap starts the next entry; the ring
-/// bounds busy periods; a sample arriving after an entry's span opens
-/// the next entry with its own interval, and each entry is forgotten a
-/// window after its own newest sample, its seconds with it.
+/// Overlapping samples merge into one entry as they arrive, so a burst of any size counts
+/// every token over its seconds once; a gap starts the next entry and the ring bounds entries.
 #[test]
 fn a_busy_period_is_one_entry_however_many_prefills_it_held() {
     let tracker = LoadTracker::default();
@@ -326,10 +314,9 @@ fn a_busy_period_is_one_entry_however_many_prefills_it_held() {
         Some(100.0)
     );
 
-    // The seconds leave with the tokens and never before them: a sample
-    // arriving after the entry's span opens the next entry with its own
-    // interval (the union counts the overlap once while both are kept),
-    // and each entry is forgotten a window after its own newest sample.
+    // Seconds leave with the tokens, never before them: a sample arriving after an entry's span
+    // opens the next entry with its own interval (the union counts the overlap once while both
+    // are kept); each entry is forgotten a window after its own newest sample.
     let late = LoadTracker::default();
     let origin = late.epoch;
     let later = origin + Duration::from_secs(50);
@@ -354,13 +341,8 @@ fn a_busy_period_is_one_entry_however_many_prefills_it_held() {
     );
 }
 
-/// A rank that never idles reads its recent rate, not the average since
-/// it last idled: an entry takes samples for a second after its first
-/// and is forgotten a window after its newest, so the seconds leave
-/// with the tokens. Three windows without a gap, the mix
-/// shifting at two: within the window after the shift the reading is the
-/// new rate (an unbounded merge read the whole period's average, 1.9x
-/// the new rate here).
+/// A never-idle rank reads its recent rate, not the average since it idled: within a window
+/// after a mid-run rate shift, with no gap, the reading is the new rate.
 #[test]
 fn a_rank_that_never_idles_reads_its_recent_rate() {
     let tracker = LoadTracker::default();
@@ -402,13 +384,8 @@ fn a_rank_that_never_idles_reads_its_recent_rate() {
     assert!(tracker.prefill_entries(0) <= PREFILL_ENTRIES);
 }
 
-/// A long prefill beside sparse short ones reads its tokens over its
-/// own seconds: the short entries own nothing between them, so a sample
-/// that spanned those idle seconds keeps them (a start clipped to the
-/// newest entry's end dropped the seconds and kept the tokens: 19,091
-/// against 8,400 here, 10,462 against 8,160 on the sealed path, and a
-/// sample delivered after a later one counted its tokens over no
-/// seconds at all).
+/// A long prefill beside sparse short ones reads its tokens over its own seconds: a sample
+/// that spanned idle seconds between short entries keeps them, even if delivered late.
 #[test]
 fn a_prefill_that_spanned_idle_seconds_keeps_them() {
     let tracker = LoadTracker::default();
@@ -453,10 +430,8 @@ fn a_prefill_that_spanned_idle_seconds_keeps_them() {
     );
 }
 
-/// Each choice of a request credits its own rank: a fan-out placed per
-/// choice never lands choice `i`'s tokens on choice 0's rank, the first
-/// choice alone counts the prompt (once) and drops the pending entry,
-/// and every choice samples its own prefill.
+/// Each choice credits its own rank, never choice 0's; only the first choice counts the prompt
+/// (once) and drops the pending entry, and every choice samples its own prefill.
 #[test]
 fn choice_loads_credit_their_own_rank() {
     let loads = LoadTracker::default();
@@ -499,9 +474,8 @@ fn choice_loads_credit_their_own_rank() {
     assert_eq!((loads.pending(), loads.prefill_samples(1)), (0, 2));
 }
 
-/// The uncounted share (the servicer's own health probe) records
-/// nothing: no prompt, no prefill sample, no generation; the rank it
-/// met reads idle after it, as before.
+/// The uncounted share (the servicer's own health probe) records nothing: no prompt, prefill
+/// sample or generation; the rank it met reads idle after it.
 #[test]
 fn an_uncounted_choice_records_nothing() {
     let loads = LoadTracker::default();
@@ -527,9 +501,8 @@ fn an_uncounted_choice_records_nothing() {
     );
 }
 
-/// Two ranks serve: each rank's hit rate, throughput and queued work are
-/// its own, and a rank that served nothing reads as idle, not as its
-/// peer.
+/// Two ranks serve: each rank's hit rate, throughput and queued work are its own, and a rank
+/// that served nothing reads as idle, not as its peer.
 #[test]
 fn each_rank_keeps_its_own_hit_rate_throughput_and_queue() {
     let tracker = LoadTracker::default();
@@ -554,8 +527,8 @@ fn each_rank_keeps_its_own_hit_rate_throughput_and_queue() {
     assert_eq!(tracker.estimate_at(2, 1, now), LoadEstimate::default());
 }
 
-/// Every write a load record reads bumps the signal once it is made; reads
-/// and samples that are refused do not.
+/// Every write a load record reads bumps the signal once it is made; refused reads and samples
+/// do not.
 #[test]
 fn every_write_bumps_the_load_signal_and_a_read_does_not() {
     let signal = LoadSignal::default();

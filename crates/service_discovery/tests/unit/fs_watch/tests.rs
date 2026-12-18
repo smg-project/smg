@@ -106,9 +106,8 @@ async fn woken(wake: &mut mpsc::Receiver<()>, within: Duration) -> bool {
     time::timeout(within, wake.recv()).await.is_ok()
 }
 
-/// The real watcher: a rename over the file wakes, a burst of writes
-/// settles into one wake, and another file in the directory does not
-/// wake.
+/// The real watcher: a rename over the file wakes, a burst of writes settles into one
+/// wake, and another file in the directory does not wake.
 #[tokio::test]
 async fn the_watch_reports_the_named_file_and_only_that_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -145,14 +144,8 @@ async fn the_watch_reports_the_named_file_and_only_that_file() {
     );
 }
 
-/// A wake that arrives while a burst settles is drained into that
-/// burst: with two named files, a write inside the settle window leaves
-/// no wake behind the settle, and the watch still wakes for the next
-/// change. Each file's burst is taken and settled first, so the channel
-/// is empty when the window opens and the second file is known to wake
-/// on its own. One file's burst cannot pin this: its writes all land
-/// before the first wake is taken, so the channel's one slot drops all
-/// but one wake and the settle finds nothing to drain.
+/// A wake that arrives while a burst settles is drained into that burst: a write inside the
+/// settle window leaves no wake behind, and the watch still wakes for the next change.
 #[tokio::test]
 async fn a_wake_during_the_settle_is_drained_into_the_burst() {
     let dir = tempfile::tempdir().unwrap();
@@ -162,6 +155,10 @@ async fn a_wake_during_the_settle_is_drained_into_the_burst() {
     let _watch =
         DirectoryWatch::start(dir.path(), names(&["workers.json", "tenants.json"]), tx).unwrap();
 
+    // Two named files, each burst taken and settled first, so the channel is empty when the
+    // window opens and the second file is known to wake on its own. One file's burst cannot
+    // pin this: its writes all land before the first wake is taken, so the channel's one slot
+    // drops all but one wake and the settle finds nothing to drain.
     std::fs::write(&first, "{}").unwrap();
     assert!(
         woken(&mut rx, Duration::from_secs(10)).await,
