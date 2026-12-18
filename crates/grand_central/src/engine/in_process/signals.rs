@@ -536,8 +536,8 @@ pub(super) fn three(
 
 /// Writes into `request` every fact a decision writes, from `lent`, the copy the decision was made
 /// over: the request's entry issues by the request, so what a decision wrote must stand there. A
-/// decision writes one fact, its instant ([`RequestFacts::now_micros`]), which the issue reads as
-/// the lease's; a decision that writes another fact hands it back here.
+/// decision writes one fact today, its instant ([`RequestFacts::now_micros`]), which the issue
+/// reads as the lease's; a decision that comes to write another fact hands it back here.
 pub(super) fn hand_back(request: &mut Request<'_>, lent: &Request<'_>) {
     request.facts.now_micros = lent.facts.now_micros;
 }

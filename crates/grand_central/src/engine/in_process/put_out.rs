@@ -799,10 +799,11 @@ impl InProcess {
     /// later ask reads it ([`Listed::back`]), under the document in force now, which may be later
     /// than the one that placed the request
     /// ([`Tickets::put_back`](super::tickets::Tickets::put_back)).
-    /// A push in between lends the file an earlier one, so the call asks again until an ask is
-    /// taken, as [`Self::untaken`] does: no push turns a put-back into a refusal. The filing also
-    /// says whether the request keeps its charge for its second run ([`Listed::asks`]; see
-    /// [`ends_untrued`]), before anyone knows the ticket's number.
+    /// A push between this call's read of the document and the file's lock lends the file an
+    /// earlier one, so the call asks again until an ask is taken, as [`Self::untaken`] does: no
+    /// push turns a put-back into a refusal. The filing also says whether the request keeps its
+    /// charge for its second run ([`Listed::asks`]; see [`ends_untrued`]), before anyone knows
+    /// the ticket's number.
     #[cold]
     #[inline(never)]
     fn put_back(&self, room: &LoadLimits, listed: &Listed) -> Unplaced {
@@ -870,17 +871,17 @@ impl InProcess {
     /// One word of the lease `held` holds was told, under a spec that lists placed requests or of
     /// a lease an earlier spec issued. A send updates its side's credit; any other word ends the
     /// listing. A pair's guard lends no state of its sides, so the first end of either side ends
-    /// the pair's listing and its charge untrued. Where an arrival put the request out, its room
-    /// goes on here, after the telling ([`Self::ended`]); a given-up pair says its sides' ends one
-    /// by one, so a pair whose room no ticket took keeps its listing for its next word, which
-    /// offers the room again.
+    /// the pair's listing. Where an arrival put the request out, its room goes on here, after the
+    /// telling ([`Self::ended`]); a given-up pair says its sides' ends one by one, so a pair whose
+    /// room no ticket took keeps its listing for its next word, which offers the room again.
     ///
     /// Answers whether the word ends the request's charge untrued, for the limits' part of the
     /// word ([`Self::told_listed`]). `settling` keeps the charges of a spec that states a token
     /// limit: under any other, and for a lease of an earlier spec, no charge is read and the
-    /// answer is `false`. A put-out request is trued up once; its mark is read after the listing
-    /// ends, so no arrival takes it from there. A single's last word is read for its charge out
-    /// of line ([`ends_untrued`]). One load where the engine keeps no listing.
+    /// answer is `false`. A request put out ahead of its first byte is trued up once; its mark is
+    /// read after the listing ends, so no arrival takes it from there. A single's last word is
+    /// read for its charge out of line ([`ends_untrued`]); a pair's charge ends untrued whatever
+    /// the word says. One load where the engine keeps no listing.
     pub(super) fn lease_said(
         &self,
         held: &HeldDecision<'_>,
