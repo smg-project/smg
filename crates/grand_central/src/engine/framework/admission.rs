@@ -305,7 +305,7 @@ impl LoadLimitRule {
         (worker, report): (&Arc<dyn Worker>, Option<&(LoadRow, u64)>),
         cells: &[SignalCell],
         (now_micros, max_age_micros): (u64, u64),
-        before_end: Option<&put_out::Restated>,
+        before_end: Option<&mut Option<BeforeEnd>>,
     ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
         if self.loads {
@@ -372,7 +372,7 @@ impl LoadLimitRule {
             (used, self.bound, reported)
         };
         if let Some(before_end) = before_end {
-            before_end.state(reported, units);
+            *before_end = Some((reported, units));
         }
         Some((used, bound, sends))
     }
@@ -1565,6 +1565,9 @@ fn runtime_state_of(worker: &dyn Worker) -> Option<Arc<WorkerRuntime>> {
     worker.runtime_state()
 }
 
+/// Staged `(reported, sends)` units committed to [`Stated::before_end`] at restate commit.
+type BeforeEnd = (f64, [i128; 3]);
+
 /// Balances `WorkerLoad::restating` across [`Held::restate`], restoring drained
 /// sends and prior `stated`/`near` on unwind before [`Since::restated`].
 #[derive(Default)]
@@ -1596,10 +1599,9 @@ impl Drop for RestatingGuard<'_> {
             }
         }
         since.load.restating.fetch_add(1, SeqCst);
-        if since.load.rejudge.swap(false, SeqCst) {
-            super::contained(|| {
-                let _ = since.rejudged();
-            });
+        let rejudge = since.load.rejudge.swap(false, SeqCst);
+        if !self.committed || rejudge {
+            since.recheck_unwind(rejudge);
         }
     }
 }
@@ -1727,23 +1729,22 @@ impl Held {
             let ready = health.routable_ignoring_overload();
             let mut is = if ready { 0 } else { NOT_READY };
             let mut near = (i64::MAX, i64::MAX, i64::MAX);
-            let mut prev_parts = [None; put_out::RULES];
+            let mut next_parts = [None; put_out::RULES];
+            let mut next_before_end = [None; put_out::RULES];
             let rules = load_limits.readings(load);
-            for (at, ((rule, stated), part)) in rules.zip(&mut member.parts).enumerate() {
+            for (at, ((rule, stated), part)) in rules.zip(&mut next_parts).enumerate() {
                 if rule.pool != pool {
                     continue;
                 }
-                if at < prev_parts.len() {
-                    prev_parts[at] = part.map(|(u, c, _)| (u, c));
-                    restating.prev_stated[at] = Some(stated.read());
-                }
+                restating.prev_stated[at] = Some(stated.read());
+                let before_end = stated.before_end.as_ref().map(|_| &mut next_before_end[at]);
                 *part = rule.part(
                     id,
                     ranks,
                     (worker, report.as_ref()),
                     cells,
                     (now_micros, max_age_micros),
-                    stated.before_end.as_deref(),
+                    before_end,
                 );
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
@@ -1771,8 +1772,7 @@ impl Held {
             restating.prev_near = Some(load.near.read());
             load.near.state(near);
             let mut freed_sized_room = false;
-            for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
-            {
+            for (at, ((rule, _), part)) in load_limits.readings(load).zip(&next_parts).enumerate() {
                 let Some((used, cap, sends)) = *part else {
                     continue;
                 };
@@ -1792,11 +1792,11 @@ impl Held {
                 };
                 let added =
                     rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_flight as f64]);
-                if ready && sized_pool && rule.reads_sends() && at < prev_parts.len() {
+                if ready && sized_pool && rule.reads_sends() {
                     let new_total = used + added;
-                    let more_room = match prev_parts[at] {
+                    let more_room = match member.parts[at] {
                         None => true,
-                        Some((prev_used, prev_cap)) => {
+                        Some((prev_used, prev_cap, _)) => {
                             let prev_total = prev_used
                                 + rule.weighed_units([
                                     prev_on.0 as f64,
@@ -1825,7 +1825,15 @@ impl Held {
                     }
                 }
             }
-            if !ready {
+            for ((_, stated), before_end) in load_limits.readings(load).zip(next_before_end) {
+                if let (Some(dst), Some((reported, units))) = (&stated.before_end, before_end) {
+                    dst.state(reported, units);
+                }
+            }
+            if ready {
+                let len = member.parts.len().min(next_parts.len());
+                member.parts[..len].copy_from_slice(&next_parts[..len]);
+            } else {
                 member.parts.fill(None);
             }
             restating.committed = true;
