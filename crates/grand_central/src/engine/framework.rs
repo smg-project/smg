@@ -4167,9 +4167,11 @@ struct Set<'a> {
     /// veto lifted asks it about a set that is the whole pool
     /// ([`vetoed::emptied`]). A pair's side is handed it too
     /// ([`Self::folded`]) where its profile runs it ([`run_side`]) or an
-    /// assignment places it ([`Engine::assign`]), and the side's own pass
-    /// asks it ([`fold_side`]): the rule's passes over a side are staged.
-    /// `None` from every other caller.
+    /// assignment places it ([`Engine::assign`]), and a sessions rule's run
+    /// hands it to every set it decides ([`Engine::decide_with_session`]);
+    /// a side's own pass asks it ([`fold_side`], through [`fold_survivors`]
+    /// for a sessions rule): the all-vetoed rule's passes over a side are
+    /// staged. `None` from every other caller.
     fold: Option<RowTests>,
     /// The `epd` plan's filters apply: the pool is the encode pool and the
     /// rows' compatibility and vision bits are read.
@@ -4238,9 +4240,11 @@ impl<'a> Set<'a> {
     /// of that profile's filters, and none where the profile folds into
     /// nothing ([`RowTests::of`]). Its callers: a side of a pair's first
     /// decision that its profile runs, the decode of a pair decided again
-    /// so, and the pass of a side an assignment places
-    /// ([`Engine::assign`]). The fold's pass is asked ahead of the stages,
-    /// where the fold is asked about the side ([`fold_side`]).
+    /// so, the pass of a side an assignment places ([`Engine::assign`]),
+    /// and a sessions rule's run over any set it decides
+    /// ([`Engine::decide_with_session`]). The fold's pass is asked ahead of
+    /// the stages, through [`fold_side`] on a pair's side (and
+    /// [`fold_survivors`] for a sessions rule).
     const fn folded(self, fold: Option<RowTests>) -> Self {
         Self { fold, ..self }
     }
@@ -4861,11 +4865,12 @@ fn side_emptied<const TOP: bool>(
 
 /// The filter half of a pass over a pair's side by the profile's fold:
 /// whether the fold's one pass kept rows of the side, which then stand in
-/// `buf.kept`. Two passes ask it: the run of a side by its profile
-/// ([`run_side`]) and the pass of a side an assignment places
-/// ([`Engine::assign`]). Where it says no, its caller asks the stages:
-/// the fold is not asked about the side ([`side_fold`]), or its pass kept
-/// no row ([`keep_side_folded`]).
+/// `buf.kept`. Three passes ask it: the run of a side by its profile
+/// ([`run_side`]), the pass of a side an assignment places
+/// ([`Engine::assign`]), and a sessions rule's folded pass over a non-plain
+/// set ([`fold_survivors`], from [`Engine::decide_with_session`]). Where it
+/// says no, its caller asks the stages: the fold is not asked about the
+/// side ([`side_fold`]), or its pass kept no row ([`keep_side_folded`]).
 ///
 /// A side its host holds to places has its pass out of line
 /// ([`fold_side_held`]). A side held to none is asked the one test of
