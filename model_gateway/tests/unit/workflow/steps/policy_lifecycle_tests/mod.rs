@@ -1845,6 +1845,8 @@ async fn recovery_at_index_cap_enrolls_newcomer_after_spared_victim_is_removed()
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while (monitor.slot_ids(BLOCKER_URL).await != (None, None)
         || monitor.slot_ids(VICTIM_URL).await != (None, None)
+        || monitor.subscription_kind(NEWCOMER_A_URL).await != Some(SubscriptionKind::Events)
+        || monitor.subscription_kind(NEWCOMER_B_URL).await != Some(SubscriptionKind::Events)
         || (indexer.worker_id(NEWCOMER_A_URL).is_none()
             && !monitor.task_ended(NEWCOMER_A_URL).await)
         || (indexer.worker_id(NEWCOMER_B_URL).is_none()

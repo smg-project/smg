@@ -113,14 +113,20 @@ pub(crate) async fn reconcile_kv_streams(
 ) {
     loop {
         let generation = policies.spec_generation();
+        let fleet = workers.global_generation();
         let snapshot = workers.get_all();
+        let stale = || {
+            policies.spec_generation() != generation
+                || !Arc::ptr_eq(&workers.global_generation(), &fleet)
+        };
         monitor.retire_unheld().await;
-        if policies.spec_generation() != generation {
+        if stale() {
             continue;
         }
         let mut opens_events = Vec::new();
+        let mut worker_changed = false;
         for worker in &snapshot {
-            if policies.spec_generation() != generation {
+            if stale() {
                 break;
             }
             let needs_kv_events = policies.worker_needs_kv_events(worker.as_ref());
@@ -129,9 +135,16 @@ pub(crate) async fn reconcile_kv_streams(
                 opens_events.push(worker);
             } else {
                 monitor.reconcile_worker(worker, kind).await;
+                if !workers
+                    .get_by_url(worker.url())
+                    .is_some_and(|cur| std::ptr::addr_eq(Arc::as_ptr(&cur), Arc::as_ptr(worker)))
+                {
+                    worker_changed = true;
+                    break;
+                }
             }
         }
-        if policies.spec_generation() != generation {
+        if worker_changed || stale() {
             continue;
         }
         for worker in opens_events {

@@ -1107,3 +1107,199 @@ async fn consecutive_reloads_refresh_registry_snapshot_before_opening_events() {
     }
     monitor.stop().await;
 }
+
+/// If a mesh peer replaces a retiring prefill worker in place while
+/// `retire_unheld` is paused on another model's removal, `reconcile_kv_streams`
+/// must restart on the membership change so the superseded prefill's Events
+/// stream is retired before decode workers enroll at the 1,024-worker cap.
+#[tokio::test]
+async fn in_place_mesh_replacement_during_sweep_restarts_before_opening_events() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::{
+        identity::basic::RuntimeType,
+        kv_events::{SubscriptionKind, MAX_CONCURRENT_SINK_REMOVALS, SINK_REMOVAL_PERMITS},
+        registry::RemoteWorkerState,
+    };
+
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    let build_spec = |prefill: &str, decode: &str, generation: u64| {
+        let mut doc = PolicySpec::pair_presets(prefill, decode).expect("pair spec");
+        let mut single = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+        let single_cache = single.profiles.remove("cache_aware").expect("profile");
+        doc.profiles.insert("cache_aware".into(), single_cache);
+        doc.bindings.push(single.bindings.remove(0));
+        doc.generation = generation;
+        doc
+    };
+
+    let initial_json = serde_json::to_string(&build_spec("cache_aware", "round_robin", 1))
+        .expect("serializable spec");
+    let file = spec_file("routing.json", &initial_json);
+    let settings = RouterConfig {
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("gateway runs Grand Central");
+
+    const OTHER_MODEL: &str = "other-model";
+    // Sorted URLs ensure `retire_unheld` spares `KEEPER_URL` and `PREFILL_URL`
+    // before pausing on `BLOCKER_URL`'s unheld removal.
+    const KEEPER_URL: &str = "grpc://127.0.0.1:30";
+    const PREFILL_URL: &str = "grpc://127.0.0.1:31";
+    const DECODE_URL: &str = "grpc://127.0.0.1:32";
+    const BLOCKER_URL: &str = "grpc://127.0.0.1:33";
+
+    let make = |url: &str, model: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(model))
+                .worker_type(worker_type)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let import_prefill = |version: u64, priority: u32| {
+        let worker = BasicWorkerBuilder::new(PREFILL_URL)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .priority(priority)
+            .health_config(no_health_check())
+            .build();
+        app.worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: "peer-prefill".to_string(),
+                model_id: MODEL.to_string(),
+                url: PREFILL_URL.to_string(),
+                health: true,
+                version,
+                spec: serde_json::to_vec(&worker.metadata().spec).expect("serializable spec"),
+            });
+    };
+
+    let keeper = make(KEEPER_URL, MODEL, WorkerType::Regular);
+    let decode = make(DECODE_URL, MODEL, WorkerType::Decode);
+    let blocker = make(BLOCKER_URL, OTHER_MODEL, WorkerType::Prefill);
+    for w in [&keeper, &decode, &blocker] {
+        app.worker_registry
+            .register(Arc::clone(w))
+            .expect("worker registers");
+    }
+    import_prefill(1, 50);
+    let prefill_v1 = app
+        .worker_registry
+        .get_by_url(PREFILL_URL)
+        .expect("prefill imported");
+
+    UpdatePoliciesStep::register(&app, &[keeper, decode, blocker], None).await;
+    monitor
+        .on_worker_added(&prefill_v1, SubscriptionKind::Events)
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (!monitor.get_indexer(MODEL).is_some_and(|idx| {
+        idx.worker_id(KEEPER_URL).is_some() && idx.worker_id(PREFILL_URL).is_some()
+    }) || !monitor
+        .get_indexer(OTHER_MODEL)
+        .is_some_and(|idx| idx.worker_id(BLOCKER_URL).is_some()))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let indexer = monitor.get_indexer(MODEL).expect("model indexer exists");
+    assert!(indexer.worker_id(KEEPER_URL).is_some());
+    assert!(indexer.worker_id(PREFILL_URL).is_some());
+    assert!(monitor
+        .get_indexer(OTHER_MODEL)
+        .is_some_and(|idx| idx.worker_id(BLOCKER_URL).is_some()));
+
+    // Fill the remaining 1,022 slots up to CHAIN_INDEX_MAX_WORKERS (1,024).
+    for i in 0..1022 {
+        indexer
+            .intern_worker(&format!("filler-{i}"))
+            .expect("filler fits");
+    }
+    assert!(indexer.intern_worker("overflow").is_err());
+
+    // Pause `retire_unheld` on `BLOCKER_URL` (another model) after sparing `PREFILL_URL`.
+    let permits = SINK_REMOVAL_PERMITS
+        .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+        .await
+        .expect("sink-removal semaphore open");
+    app.worker_registry
+        .remove_by_url(BLOCKER_URL)
+        .expect("blocker removes");
+
+    let swapped = build_spec("round_robin", "cache_aware", engine.spec().generation() + 1);
+    let spec = AppliedSpec::validate(&swapped).expect("valid swap spec");
+    app.policy_registry
+        .put_pushed(engine, &app.worker_registry, swapped, spec)
+        .expect("swap spec applies");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while monitor.slot_ids(BLOCKER_URL).await.1.is_none() && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        monitor.slot_ids(BLOCKER_URL).await.1.is_some(),
+        "retire_unheld must pause on blocker after sparing prefill"
+    );
+    assert!(
+        monitor.slot_ids(PREFILL_URL).await.0.is_some(),
+        "prefill stream must still be active after retire_unheld spared it"
+    );
+
+    // Replace the mesh prefill worker in place while `retire_unheld` is paused on blocker.
+    import_prefill(2, 60);
+    let prefill_v2 = app
+        .worker_registry
+        .get_by_url(PREFILL_URL)
+        .expect("replaced prefill present");
+    assert!(
+        !std::ptr::addr_eq(Arc::as_ptr(&prefill_v1), Arc::as_ptr(&prefill_v2)),
+        "mesh update must replace the prefill worker object in place"
+    );
+    drop(permits);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (monitor.slot_ids(BLOCKER_URL).await != (None, None)
+        || monitor.subscription_kind(DECODE_URL).await != Some(SubscriptionKind::Events)
+        || (indexer.worker_id(DECODE_URL).is_none() && !monitor.task_ended(DECODE_URL).await))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(monitor.slot_ids(BLOCKER_URL).await, (None, None));
+    assert_eq!(
+        monitor.subscription_kind(DECODE_URL).await,
+        Some(SubscriptionKind::Events),
+        "decode must hold an Events stream after the swap"
+    );
+    assert!(
+        !monitor.task_ended(DECODE_URL).await,
+        "decode must not fail enrollment with WorkerIdExhausted"
+    );
+    assert!(
+        indexer.worker_id(DECODE_URL).is_some(),
+        "decode must be interned in the model's KV index"
+    );
+    assert_eq!(
+        monitor.subscription_kind(PREFILL_URL).await,
+        Some(SubscriptionKind::Loads),
+        "replaced prefill must downgrade to Loads before decode enrolls"
+    );
+    monitor.stop().await;
+}

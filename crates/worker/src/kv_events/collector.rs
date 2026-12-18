@@ -642,7 +642,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// business of whatever holds the URL), and a stream started for this
     /// object stays, as it does for an add with another kind. The stop and
     /// its wait run outside the lock, and only the removal's own reservation
-    /// is left, so an add that follows starts afresh.
+    /// is left, so an add that follows starts afresh. A removal already under
+    /// way at the URL is waited out too, as an add with a kind waits for it,
+    /// so the call can block on that removal's sink cleanup. Once no stream
+    /// is left under the URL and the registry still holds this object, its
+    /// `engine_stalled` is cleared: no stream is left to report the stall.
     pub async fn on_worker_added_without_stream(&self, worker: &Arc<dyn Worker>) {
         self.end_stream_for(worker, false).await;
     }
