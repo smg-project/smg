@@ -623,12 +623,8 @@ fn a_rank_rejoining_immediately_after_removal_requests_resync() {
             "immediate rejoin after a seq-0 batch must request resync"
         );
 
-        // Establish a new live cursor and pending gap on rank 2, then detach it again;
-        // a subsequent stream resync must not fold rank 2's dropped replay onto rank 0.
-        assert_eq!(
-            admit(&sink, id, &stored(1, 3_500, Some(2))),
-            BatchOutcome::Applied
-        );
+        // Detach rank 2 again with a pending gap; a subsequent stream resync must not
+        // fold rank 2's dropped replay onto rank 0.
         assert_eq!(
             admit(&sink, id, &stored(6, 4_000, Some(2))),
             BatchOutcome::Gap {
@@ -963,6 +959,289 @@ fn a_detached_rank_with_pending_gap_does_not_request_another_replay() {
         assert!(
             sink.enroll_member(engine, &rank1, Some(1)),
             "rejoining after detach still requests resync"
+        );
+    });
+}
+
+/// Clearing a standalone nonzero carrier's index via reset, ranked restart, ranked snapshot,
+/// or in-band ranked clear drops `saw_unranked` so promotion keeps the carrier's rebuilt blocks.
+#[test]
+fn promoting_a_nonzero_carrier_after_reset_and_ranked_store_preserves_index() {
+    use smg_grpc_client::common_proto::KvCacheCleared;
+
+    // Case 1: DataLoss reset followed by a fresh ranked-1 store.
+    let engine_a = "grpc://dp-reset-unranked:9000";
+    let a1 = format!("{engine_a}@1");
+    let a2 = format!("{engine_a}@2");
+    let index_a = Arc::new(KvIndex::chain());
+    let sink_a = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    sink_a.prepare_engine(engine_a);
+    let row_a = sink_a
+        .open(Arc::clone(&index_a), "m", engine_a, &a1, Some(1))
+        .expect("intern rank 1");
+    assert_eq!(
+        admit(&sink_a, row_a.id, &stored(1, 1_000, None)),
+        BatchOutcome::Applied
+    );
+    sink_a.resync(row_a.id, None, ResyncReason::DataLoss);
+    assert_eq!(
+        admit(&sink_a, row_a.id, &stored(1, 2_000, Some(1))),
+        BatchOutcome::Applied
+    );
+    let a1_id = index_a.worker_id(&a1).unwrap();
+    assert!(!sink_a.enroll_member(engine_a, &a2, Some(2)));
+    assert_eq!(
+        index_a.worker_block_count(a1_id),
+        1,
+        "fresh ranked-1 store after DataLoss must survive promotion"
+    );
+
+    // Case 2: ranked-1 publisher restart clears prior unranked contribution.
+    let engine_b = "grpc://dp-restart-unranked:9000";
+    let b1 = format!("{engine_b}@1");
+    let b2 = format!("{engine_b}@2");
+    let index_b = Arc::new(KvIndex::chain());
+    let sink_b = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    sink_b.prepare_engine(engine_b);
+    let row_b = sink_b
+        .open(Arc::clone(&index_b), "m", engine_b, &b1, Some(1))
+        .expect("intern rank 1");
+    assert_eq!(
+        admit(&sink_b, row_b.id, &stored(1, 1_000, None)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink_b, row_b.id, &stored(5, 1_500, Some(1))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink_b, row_b.id, &stored(1, 2_000, Some(1))),
+        BatchOutcome::Applied
+    );
+    let b1_id = index_b.worker_id(&b1).unwrap();
+    assert!(!sink_b.enroll_member(engine_b, &b2, Some(2)));
+    assert_eq!(index_b.worker_block_count(b1_id), 1);
+
+    // Case 3: ranked snapshot replaces prior unranked contribution.
+    let engine_c = "grpc://dp-snap-unranked:9000";
+    let c1 = format!("{engine_c}@1");
+    let c2 = format!("{engine_c}@2");
+    let index_c = Arc::new(KvIndex::chain());
+    let sink_c = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    sink_c.prepare_engine(engine_c);
+    let row_c = sink_c
+        .open(Arc::clone(&index_c), "m", engine_c, &c1, Some(1))
+        .expect("intern rank 1");
+    assert_eq!(
+        admit(&sink_c, row_c.id, &stored(1, 1_000, None)),
+        BatchOutcome::Applied
+    );
+    let mut snap = stored(10, 2_000, Some(1));
+    snap.snapshot = Some(KvSnapshotChunk {
+        index: 0,
+        count: 1,
+        blocks: 1,
+        unknown_before: 0,
+    });
+    assert_eq!(admit(&sink_c, row_c.id, &snap), BatchOutcome::Applied);
+    let c1_id = index_c.worker_id(&c1).unwrap();
+    assert!(!sink_c.enroll_member(engine_c, &c2, Some(2)));
+    assert_eq!(index_c.worker_block_count(c1_id), 1);
+
+    // Case 4: in-band ranked AllBlocksCleared + Stored clears prior unranked contribution.
+    let engine_d = "grpc://dp-clear-unranked:9000";
+    let d1 = format!("{engine_d}@1");
+    let d2 = format!("{engine_d}@2");
+    let index_d = Arc::new(KvIndex::chain());
+    let sink_d = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    sink_d.prepare_engine(engine_d);
+    let row_d = sink_d
+        .open(Arc::clone(&index_d), "m", engine_d, &d1, Some(1))
+        .expect("intern rank 1");
+    assert_eq!(
+        admit(&sink_d, row_d.id, &stored(1, 1_000, None)),
+        BatchOutcome::Applied
+    );
+    let mut cleared_batch = stored(1, 2_000, Some(1));
+    cleared_batch.events.insert(
+        0,
+        KvCacheEvent {
+            event_id: 0,
+            data: Some(kv_cache_event::Data::Cleared(KvCacheCleared {
+                ownership: None,
+            })),
+        },
+    );
+    assert_eq!(
+        admit(&sink_d, row_d.id, &cleared_batch),
+        BatchOutcome::Applied
+    );
+    let d1_id = index_d.worker_id(&d1).unwrap();
+    assert!(!sink_d.enroll_member(engine_d, &d2, Some(2)));
+    assert_eq!(index_d.worker_block_count(d1_id), 1);
+
+    // Case 5: an unranked restart still leaves saw_unranked set so promotion clears and resyncs.
+    let engine_e = "grpc://dp-unranked-restart:9000";
+    let e1 = format!("{engine_e}@1");
+    let e2 = format!("{engine_e}@2");
+    let index_e = Arc::new(KvIndex::chain());
+    let sink_e = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    sink_e.prepare_engine(engine_e);
+    let row_e = sink_e
+        .open(Arc::clone(&index_e), "m", engine_e, &e1, Some(1))
+        .expect("intern rank 1");
+    assert_eq!(
+        admit(&sink_e, row_e.id, &stored(5, 1_000, None)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink_e, row_e.id, &stored(1, 2_000, None)),
+        BatchOutcome::Applied
+    );
+    let e1_id = index_e.worker_id(&e1).unwrap();
+    assert!(sink_e.enroll_member(engine_e, &e2, Some(2)));
+    assert_eq!(index_e.worker_block_count(e1_id), 0);
+}
+
+/// Detaching rank 0 cancels any pending replay without resetting rank 0's live sequence,
+/// so a reconnect before another rank-0 batch still resumes with a nonzero cursor.
+#[test]
+fn detaching_rank_zero_preserves_resume_sequence_while_canceling_pending_replay() {
+    let engine = "grpc://dp-detach-rank0:9000";
+    let rank0 = format!("{engine}@0");
+    let rank1 = format!("{engine}@1");
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    sink.prepare_engine(engine);
+    let row = sink
+        .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+        .expect("intern rank 0");
+    let id = row.id;
+    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+
+    assert_eq!(
+        admit(&sink, id, &stored(10, 1_000, Some(0))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink, id, &stored(20, 2_000, Some(1))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink, id, &stored(14, 1_500, Some(0))),
+        BatchOutcome::Gap {
+            expected: 11,
+            received: 14
+        }
+    );
+
+    sink.remove_member(engine, &rank0);
+
+    assert_eq!(
+        sink.cursor(id, 0),
+        Some(KvCursor {
+            applied: 10,
+            replay_pending: false,
+            degraded: false,
+        }),
+        "detaching rank 0 must preserve its resume sequence while clearing pending replay"
+    );
+    let rank1_id = index.worker_id(&rank1).unwrap();
+    assert_eq!(index.worker_block_count(rank1_id), 1);
+    assert!(
+        sink.enroll_member(engine, &rank0, Some(0)),
+        "rejoining rank 0 still requests resync"
+    );
+}
+
+/// On a shared row, an unattached rank skips stale duplicates without rewinding its cursor
+/// and detects restarts on reconnect, while still suppressing forward-gap replay requests.
+#[test]
+fn unattached_rank_on_shared_row_skips_stale_duplicates_without_rewinding_cursor() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let engine = "grpc://dp-unattached-stale:9000";
+        let rank1 = format!("{engine}@1");
+        let rank2 = format!("{engine}@2");
+        let rank1_label = format!("worker=\"{rank1}\"");
+        Metrics::init_kv_event_series(&rank1);
+
+        let index = Arc::new(KvIndex::chain());
+        let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+        sink.prepare_engine(engine);
+        let row = sink
+            .open(Arc::clone(&index), "m", engine, &rank1, Some(1))
+            .expect("intern rank 1");
+        let id = row.id;
+        assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+
+        assert_eq!(
+            admit(&sink, id, &stored(1, 1_000, Some(1))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(1, 2_000, Some(2))),
+            BatchOutcome::Applied
+        );
+
+        assert_eq!(
+            admit(&sink, id, &stored(8, 3_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(9, 4_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(8, 3_000, Some(0))),
+            BatchOutcome::Skipped,
+            "duplicate batch on unattached rank must be skipped, not applied"
+        );
+        assert_eq!(
+            applied(&sink, id, 0),
+            Some(9),
+            "stale batch must not rewind the stream's rank-0 resume cursor"
+        );
+
+        // Forward gap on unattached rank advances without requesting replay.
+        assert_eq!(
+            admit(&sink, id, &stored(15, 5_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(applied(&sink, id, 0), Some(15));
+        assert_eq!(
+            admit(&sink, id, &stored(14, 5_100, Some(0))),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(applied(&sink, id, 0), Some(15));
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_gaps_total",
+                &[&rank1_label, "outcome=\"replay_requested\""],
+            ),
+            Some(0.0),
+            "unattached rank forward gap must not request replay"
+        );
+
+        // Restart on reconnect moves rank 0's cursor without clearing attached ranks.
+        sink.reconnected(id);
+        assert_eq!(
+            admit(&sink, id, &stored(2, 6_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(applied(&sink, id, 0), Some(2));
+        assert_eq!(
+            index.worker_block_count(index.worker_id(&rank1).unwrap()),
+            1
+        );
+        assert_eq!(
+            index.worker_block_count(index.worker_id(&rank2).unwrap()),
+            1
         );
     });
 }

@@ -297,6 +297,11 @@ impl IndexSink {
                 Metrics::set_kv_event_degraded_ranks(&row.worker_url, usize::from(deg));
             }
             state.saw_unranked = false;
+            for (&r, cursor) in &mut state.ranks {
+                if r != primary {
+                    cursor.clear_pending_replay();
+                }
+            }
             HashMap::from([(
                 primary,
                 RankTarget {
@@ -318,8 +323,9 @@ impl IndexSink {
         (seen, old)
     }
 
-    /// Attach a sibling rank worker; returns `true` if batches for this rank
-    /// already arrived on the open stream before it joined.
+    /// Attach a sibling rank worker. Returns `true` when the engine stream needs a
+    /// resync: batches for this rank arrived on the row before it joined, or promoting
+    /// a nonzero carrier cleared the unranked blocks (and its own) it had indexed.
     pub(super) fn enroll_member(
         &self,
         engine_key: &str,
@@ -347,8 +353,8 @@ impl IndexSink {
         resync
     }
 
-    /// Detach one rank worker and purge its blocks from `KvIndex`, resetting its
-    /// stream cursor in place so an immediate rejoin still sees the rank and requests a resync.
+    /// Detach one rank worker and purge its blocks from `KvIndex`, canceling any pending
+    /// replay while keeping its live cursor for stream resume and immediate rejoin resync.
     pub(super) fn remove_member(&self, engine_key: &str, worker_url: &str) {
         let open_id = match self.engine_rows.lock().get_mut(engine_key) {
             Some(EngineRow::Pending(members)) => {
@@ -368,7 +374,7 @@ impl IndexSink {
                     .iter()
                     .find_map(|(&r, t)| (t.worker_url == worker_url).then_some(r))?;
                 if let Some(cursor) = ranks.get_mut(&rank) {
-                    cursor.reset();
+                    cursor.clear_pending_replay();
                 }
                 targets.remove(&rank)
             })
