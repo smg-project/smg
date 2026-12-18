@@ -197,22 +197,17 @@ fn a_sweep_overlapping_an_install_cannot_return_places_from_the_new_table() {
     let ready = Replacement::prepare(&limit, &keys, &[1.0, 1.0], 0, 0, MINUTE)
         .expect("two tenants in different shards");
     thread::scope(|scope| {
-        let first = &tenants.shards[0].0;
-        let second = tenants.shards[1].0.lock();
+        let second = tenants.hold_shard(1);
         let sweep = scope.spawn(|| limit.sweep(MINUTE));
-        spin_until(&sweep, || first.lock().counters.is_empty());
-        assert_eq!(
-            tenants.held.load(Relaxed),
-            0,
-            "the first shard gave its place back"
-        );
+        spin_until(&sweep, || tenants.shard_is_empty(0));
+        assert_eq!(tenants.places(), 0, "the first shard gave its place back");
         let install = scope.spawn(|| assert!(ready.install(&limit, MINUTE)));
-        spin_until(&install, || first.is_locked());
+        spin_until(&install, || tenants.shard_is_locked(0));
         drop(second);
     });
     let (sampled, ..) = sample(&limit, MINUTE).expect("the installed table");
     assert_eq!(sampled, keys);
-    assert_eq!(tenants.held.load(Relaxed), sampled.len());
+    assert_eq!(tenants.places(), sampled.len());
 }
 
 /// Fails, rather than spins, where `worker` ends before `done` holds.

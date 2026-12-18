@@ -92,7 +92,7 @@ async fn a_queued_charge_survives_promotion_and_another_gateway_cannot_claim_the
         follower.expect_copies(true);
         let copied = receive_baseline(&source, &leader, &follower, snapshot, stream_now());
         assert_eq!(copied, Ok(true));
-        assert!(election::taken(store, leader.term + 1));
+        assert!(election::taken(store, leader.term + 1, true));
         for (gateway, stated) in [(GATEWAY, None), (GATEWAY, ticket), (GatewayId(12), ticket)] {
             let fresh = ask(&next, gateway, 2, stated);
             assert!(matches!(fresh, Decision::Shed(shed) if shed.reason == ShedReason::FlowLimit));
@@ -164,7 +164,7 @@ async fn every_page_of_a_sample_gets_the_longest_refill_seen_once() {
         assert!(follower
             .restore(cut, told.as_ref(), incoming)
             .expect("restored"));
-        assert!(election::taken(&store, leader.term + 1));
+        assert!(election::taken(&store, leader.term + 1, true));
         for key in 7..=9 {
             assert_eq!(
                 passes(&store, key, 0, stream_now()),

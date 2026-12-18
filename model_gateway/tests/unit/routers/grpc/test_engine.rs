@@ -1,11 +1,8 @@
-//! Engines for the tests of the gRPC routers, on loopback ports: the
-//! `mock_worker` crate's gRPC server, so a test's client has an engine to
-//! connect to, and the serving of a test's own scripted engine. Both bind the
-//! port before they hand it out: a port picked first and bound later is
-//! another test's in between on a loaded host, and the stub then fails with
-//! "address in use". The test supplies the frames it reads itself, or sends
-//! the engine nothing, and aborts the server task when it is done or leaves
-//! it to end with the test process.
+//! Engines for the gRPC router tests, on loopback ports: the `mock_worker` gRPC server, and the
+//! serving of a test's own scripted engine. Both bind the port before they hand it out: a port
+//! picked first and bound later can be taken by another test in between on a loaded host, and the
+//! stub then fails with "address in use". The test aborts the server task when done, or leaves it
+//! to end with the test process.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -17,14 +14,12 @@ use tokio::{
 };
 use tonic::transport::server::{Router, TcpIncoming};
 
-/// A mock engine serving `model_id` on a loopback port, as its URL and its
-/// server task.
+/// A mock engine serving `model_id` on a loopback port: its URL and server task.
 pub(crate) async fn mock_engine(model_id: &str) -> (String, JoinHandle<()>) {
     mock_engine_on_wire(model_id, SchedulerWire::default()).await
 }
 
-/// A mock engine as [`mock_engine`] makes it, on the gRPC wire the test
-/// names.
+/// [`mock_engine`] on the gRPC wire `wire`.
 pub(crate) async fn mock_engine_on_wire(
     model_id: &str,
     wire: SchedulerWire,
@@ -32,8 +27,7 @@ pub(crate) async fn mock_engine_on_wire(
     serve_mock_engine(model_id, wire, None, None).await
 }
 
-/// A mock engine as [`mock_engine`] makes it, whose every gRPC call must
-/// carry `key` as `authorization: Bearer KEY`.
+/// [`mock_engine`] whose every gRPC call must carry `key` as `authorization: Bearer KEY`.
 pub(crate) async fn mock_engine_asking(model_id: &str, key: &str) -> (String, JoinHandle<()>) {
     let key = ApiKey(key.to_owned());
     serve_mock_engine(model_id, SchedulerWire::default(), None, Some(key)).await
@@ -83,19 +77,16 @@ async fn serve_mock_engine(
         grpc_api_key,
         ..mock_worker::config::Config::default()
     });
-    // A port an earlier test's engine served on keeps that engine's
-    // overrides; this engine starts from fresh ones.
+    // A port an earlier test's engine served on keeps that engine's overrides; start fresh.
     mock_worker::overrides::fresh_for_port(port);
     let server = tokio::spawn(mock_worker::grpc::serve_with_listener(config, listener));
     (format!("http://127.0.0.1:{port}"), server)
 }
 
-/// `router` (a tonic server with its services added) served on a loopback
-/// port that is bound before this returns, as the address and the server
-/// task. A connection made right after this returns waits in the listener's
-/// backlog until the task accepts it, so no caller polls for the port. The
-/// accepted connections carry `TCP_NODELAY`, as `serve(addr)` sets it through
-/// the builder's default; tonic leaves a caller-provided stream as given.
+/// `router` served on a loopback port bound before this returns: the address and server task.
+/// A connection made right after waits in the listener's backlog until the task accepts it, so
+/// no caller polls for the port. Accepted connections carry `TCP_NODELAY`, as `serve(addr)` sets
+/// it by default; tonic leaves a caller-provided stream as given.
 #[expect(
     clippy::disallowed_methods,
     reason = "bounded test fixture; the caller aborts the server task or lets it end with the test"
@@ -114,14 +105,11 @@ pub(crate) async fn serve_on_loopback(router: Router) -> (SocketAddr, JoinHandle
     (addr, server)
 }
 
-/// `router` served on `listener`, a socket the caller bound, until `stopped`
-/// resolves (its sender sends or is dropped), as the server task: a worker
-/// that goes away in the case. The task then stops listening, closes every
-/// connection it serves with a GOAWAY and ends once they are closed and the
-/// port refuses a dial, so on a port that stays reserved after it the next
-/// dial is refused. The listening socket can outlive the task's own
-/// descriptor: a child process the test executable starts holds a copy of it
-/// from its fork to its exec, and a dial that copy takes is reset. The task
+/// `router` served on `listener` (bound by the caller) until `stopped` resolves (its sender
+/// sends or is dropped): a worker that goes away. The task then stops listening, closes every
+/// connection with a GOAWAY, and ends once they are closed and the port refuses a dial.
+/// The listening socket can outlive the task's descriptor: a child process the test executable
+/// starts holds a copy from its fork to its exec, and a dial that copy takes is reset. The task
 /// waits such a copy out.
 #[expect(
     clippy::disallowed_methods,

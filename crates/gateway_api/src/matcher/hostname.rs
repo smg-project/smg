@@ -62,12 +62,11 @@ pub(crate) fn intersect(listener: &str, route: &str) -> Option<String> {
 /// admits. `Some(empty)` serves every host the listener admits; `None` serves
 /// none, so the route does not attach to the listener.
 ///
-/// The route's hostnames are kept as written rather than narrowed to their
-/// intersection with the listener's: a request only reaches a listener whose
-/// hostname matches its host, so the listener already narrows them, and
-/// keeping them is what lets a more specific route hostname win precedence.
-/// On listener `api.example.com` a route for `api.example.com` beats one for
-/// `*.example.com`, which beats one without hostnames, whatever their paths.
+/// They are kept as written, not narrowed to their intersection with the
+/// listener's: the listener already narrows them, and keeping them lets a
+/// more specific route hostname win precedence. On listener `api.example.com`
+/// a route for `api.example.com` beats one for `*.example.com`, which beats
+/// one without hostnames, whatever their paths.
 pub fn effective_hostnames(listener: Option<&str>, route: &[String]) -> Option<Vec<String>> {
     let route: Vec<String> = route.iter().map(|h| h.to_ascii_lowercase()).collect();
     let Some(listener) = listener.map(str::to_ascii_lowercase) else {
@@ -88,8 +87,7 @@ pub fn effective_hostnames(listener: Option<&str>, route: &[String]) -> Option<V
 /// The host of a `Host` header or `:authority`, lowercased, without its
 /// port or the brackets of an IPv6 literal.
 ///
-/// Borrows directly from `host` when already lowercase ASCII (zero allocations
-/// on the common hot path).
+/// Borrows from `host` unless it has ASCII uppercase.
 pub(crate) fn normalize_host(host: &str) -> std::borrow::Cow<'_, str> {
     let host = host.trim();
     let bare = if let Some(rest) = host.strip_prefix('[') {
