@@ -135,7 +135,7 @@ impl KvEventHost for IndexHost {
         model: &str,
     ) -> Option<KvEventFeed<OpenRow>> {
         let (engine, url, rank) = (worker.base_url(), worker.url(), worker.dp_rank());
-        match self.sink.open(ticket, model, engine, url, rank) {
+        match self.sink.open(ticket, model, engine, url, rank, false) {
             Ok(row) => Some(row.into_feed()),
             Err(e) => {
                 error!(

@@ -1794,3 +1794,89 @@ fn a_shared_stream_records_sibling_stale_replay_and_resync_metrics_on_sibling_ur
         );
     });
 }
+
+/// A pinned standalone worker indexes unranked batches on rank 0's cursor; a gap on
+/// an unranked batch that goes unrecovered must still mark its degraded-rank gauge.
+#[test]
+fn a_lost_unranked_gap_marks_a_pinned_workers_degraded_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let gauge = || {
+        series_value(
+            &handle,
+            "smg_kv_event_degraded_ranks",
+            &["worker=\"grpc://w1:9000\""],
+        )
+    };
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let mut sim = Sim::new();
+        sim.state.rank = Some(1);
+        assert_eq!(
+            sim.feed(&batch(1, Some(0), vec![stored(None, &[1])])),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(
+            sim.feed(&batch(4, None, vec![removed(&[1])])),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 4
+            }
+        );
+        sim.state.reconnected();
+        assert_eq!(
+            sim.feed(&batch(5, Some(0), vec![stored(None, &[2])])),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(sim.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+    });
+}
+
+/// An in-band clear on a pinned standalone worker's own rank leaves rank 0's degraded
+/// cursor untouched, so the degraded-rank gauge must not dip to zero.
+#[test]
+fn an_in_band_ranked_clear_keeps_a_pinned_workers_degraded_gauge_steady() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let gauge = || {
+        series_value(
+            &handle,
+            "smg_kv_event_degraded_ranks",
+            &["worker=\"grpc://w1:9000\""],
+        )
+    };
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let mut sim = Sim::new();
+        sim.state.rank = Some(1);
+        assert_eq!(
+            sim.feed(&batch(1, None, vec![stored(None, &[1])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(4, None, vec![stored(None, &[2])])),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 4
+            }
+        );
+        assert_eq!(
+            sim.feed(&batch(4, None, vec![stored(None, &[2])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+
+        assert_eq!(
+            sim.feed(&batch(1, Some(1), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+    });
+}

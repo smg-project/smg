@@ -42,9 +42,9 @@ pub(super) struct WorkerStreamState {
     /// ones, every rank's) enter or clear `index`. On a shared row (`targets` is `Some`),
     /// every batch routes strictly to `dp_rank.unwrap_or(0)` when attached in `targets`.
     pub(super) rank: Option<i32>,
-    /// Standalone rows only (never set once `targets` is `Some`, reset on standalone clears):
-    /// whether an unranked batch has ridden rank 0's cursor since the last index clear, so
-    /// that cursor counts toward this worker's degraded ranks even when pinned to another rank.
+    /// Standalone rows only (never set when `targets` is `Some`): whether a batch naming no
+    /// rank has ridden rank 0's cursor, so that cursor counts toward this worker's degraded
+    /// ranks even when the worker stands for another rank.
     pub(super) saw_unranked: bool,
     /// Shared rows only: every attached rank (carrier and siblings) by DP rank.
     pub(super) targets: Option<HashMap<i32, RankTarget>>,
@@ -171,7 +171,13 @@ impl KvEventMonitor {
             );
         }
         let rank = batch.dp_rank.unwrap_or(0);
+        // The first batch naming no rank puts rank 0's cursor into a pinned worker's
+        // degraded count: a gauge change in its own right, republished below.
         let mut degraded_changed = false;
+        if state.targets.is_none() && batch.dp_rank.is_none() {
+            degraded_changed |= !state.saw_unranked;
+            state.saw_unranked = true;
+        }
         let seq = facts.sequence;
         let clears = facts.clears;
         // A clear reaches the index only if the batch's rank is one this worker indexes:
@@ -277,15 +283,6 @@ impl KvEventMonitor {
             }
             return BatchOutcome::Skipped;
         }
-        if state.targets.is_none() {
-            if batch.dp_rank.is_none() {
-                degraded_changed |= !state.saw_unranked;
-                state.saw_unranked = true;
-            } else if clears {
-                degraded_changed |= state.saw_unranked;
-                state.saw_unranked = false;
-            }
-        }
         let took = Self::apply_indexed_batch(
             batch, worker_url, worker_id, indexer, state, "stored", "applied",
         );
@@ -360,7 +357,6 @@ impl KvEventMonitor {
                 }
             } else {
                 apply_cleared(worker_id, indexer, &mut state.index);
-                state.saw_unranked = batch.dp_rank.is_none();
                 Metrics::record_kv_event_resync(worker_url, ResyncReason::Snapshot.as_str());
             }
             for cursor in state.ranks.values_mut() {
@@ -457,7 +453,6 @@ impl KvEventMonitor {
             return 0;
         }
         apply_cleared(worker_id, indexer, &mut state.index);
-        state.saw_unranked = false;
         let mut dropped = 0;
         for (other, cursor) in &mut state.ranks {
             if *other != rank {
@@ -479,18 +474,14 @@ impl KvEventMonitor {
         reason: ResyncReason,
     ) {
         if let Some(targets) = &mut state.targets {
-            let mut unattached = 0_u64;
             for (&r, cursor) in &mut state.ranks {
                 let pending = cursor.pending_gap();
                 cursor.reset();
                 if let Some(t) = targets.get(&r) {
                     Metrics::record_kv_event_missed_batches(&t.worker_url, pending);
-                } else {
-                    unattached += pending;
                 }
             }
             state.snapshot = None;
-            Metrics::record_kv_event_missed_batches(worker_url, unattached);
             for t in targets.values_mut() {
                 apply_cleared(t.worker_id, indexer, &mut t.index);
                 Metrics::record_kv_event_resync(&t.worker_url, reason.as_str());
@@ -500,7 +491,6 @@ impl KvEventMonitor {
             return;
         }
         apply_cleared(worker_id, indexer, &mut state.index);
-        state.saw_unranked = false;
         let pending: u64 = state.ranks.values().map(RankState::pending_gap).sum();
         for cursor in state.ranks.values_mut() {
             cursor.reset();

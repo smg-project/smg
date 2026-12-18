@@ -33,6 +33,7 @@ fn opened(rank: Option<usize>) -> (Arc<KvIndex>, Arc<IndexSink>, OpenRow, RowId)
             "grpc://w1:9000",
             "grpc://w1:9000",
             rank,
+            false,
         )
         .expect("the index interns the worker");
     let id = row.id;
@@ -82,6 +83,7 @@ fn a_removed_worker_leaves_no_cursor_and_starts_from_nothing_when_added_again() 
             "grpc://w1:9000",
             "grpc://w1:9000",
             None,
+            false,
         )
         .expect("the index interns the worker again");
     let next = again.id;
@@ -284,7 +286,7 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
         // Rank 1 enrolled while engine row is pending; ranks 2 & 3 enrolled after open.
         assert!(!sink.enroll_member(engine, &urls[1], Some(1)));
         let _row = sink
-            .open(Arc::clone(&index), "m", engine, &urls[0], Some(0))
+            .open(Arc::clone(&index), "m", engine, &urls[0], Some(0), true)
             .expect("intern rank 0");
         let id = _row.id;
         assert!(!sink.enroll_member(engine, &urls[2], Some(2)));
@@ -391,7 +393,7 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
 /// batch requests a resync, while an upper rank joining after one does not.
 #[test]
 fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_rank_does_not() {
-    // Carrier is rank 1; unranked batch moves cursor 0, so late-joining rank 0 resyncs.
+    // Carrier is rank 1; unranked batch moves cursor 0 without entering rank 1's index, so late-joining rank 0 resyncs.
     let engine_a = "grpc://dp-unranked-a:9000";
     let a0 = format!("{engine_a}@0");
     let a1 = format!("{engine_a}@1");
@@ -399,11 +401,17 @@ fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_ran
     let sink_a = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
     sink_a.prepare_engine(engine_a);
     let _row_a = sink_a
-        .open(Arc::clone(&index_a), "m", engine_a, &a1, Some(1))
+        .open(Arc::clone(&index_a), "m", engine_a, &a1, Some(1), true)
         .expect("intern rank 1");
     assert_eq!(
         admit(&sink_a, _row_a.id, &stored(1, 1_000, None)),
         BatchOutcome::Applied
+    );
+    let a1_id = index_a.worker_id(&a1).unwrap();
+    assert_eq!(
+        index_a.worker_block_count(a1_id),
+        0,
+        "shared nonzero carrier must not index unranked batches"
     );
     assert!(
         sink_a.enroll_member(engine_a, &a0, Some(0)),
@@ -418,7 +426,7 @@ fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_ran
     let sink_b = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
     sink_b.prepare_engine(engine_b);
     let _row_b = sink_b
-        .open(Arc::clone(&index_b), "m", engine_b, &b0, Some(0))
+        .open(Arc::clone(&index_b), "m", engine_b, &b0, Some(0), true)
         .expect("intern rank 0");
     assert_eq!(
         admit(&sink_b, _row_b.id, &stored(1, 2_000, None)),
@@ -448,7 +456,7 @@ fn open_holds_row_state_before_publishing_open_so_concurrent_remove_member_canno
         let sink = Arc::clone(&sink);
         let index = Arc::clone(&index);
         let rank0 = rank0.clone();
-        std::thread::spawn(move || sink.open(index, "m", engine, &rank0, Some(0)))
+        std::thread::spawn(move || sink.open(index, "m", engine, &rank0, Some(0), true))
     };
 
     let row = loop {
@@ -480,7 +488,7 @@ fn open_holds_row_state_before_publishing_open_so_concurrent_remove_member_canno
     assert!(index.worker_id(&rank1).is_none());
     let state = row.state.lock();
     assert!(
-        state.targets.as_ref().is_none_or(|t| !t.contains_key(&1)),
+        state.targets.as_ref().is_some_and(|t| !t.contains_key(&1)),
         "rank 1 is left unattached whichever thread takes engine_rows first"
     );
 }
@@ -513,7 +521,7 @@ fn an_unranked_restart_on_a_shared_row_routes_to_rank_zero_and_keeps_rank_ones_b
 
     sink.prepare_engine(engine);
     let _row = sink
-        .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+        .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
         .expect("intern rank 0");
     let id = _row.id;
     assert!(!sink.enroll_member(engine, &rank1, Some(1)));
@@ -586,7 +594,7 @@ fn a_rank_rejoining_immediately_after_removal_requests_resync() {
 
         sink.prepare_engine(engine);
         let _row = sink
-            .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+            .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
             .expect("intern rank 0");
         let id = _row.id;
         assert!(!sink.enroll_member(engine, &rank1, Some(1)));
@@ -667,7 +675,7 @@ fn an_unranked_gap_and_ranked_zero_recovery_leave_no_stuck_sibling_degraded_gaug
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
         sink.prepare_engine(engine);
         let _row = sink
-            .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+            .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
             .expect("intern rank 0");
         let id = _row.id;
         assert!(!sink.enroll_member(engine, &rank1, Some(1)));
@@ -736,7 +744,7 @@ fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
         sink.prepare_engine(engine);
         let _row = sink
-            .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+            .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
             .expect("intern rank 0");
         let id = _row.id;
         assert!(!sink.enroll_member(engine, &rank1, Some(1)));
@@ -819,10 +827,11 @@ fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
     });
 }
 
-/// Promoting a nonzero carrier after unranked batches clears the carrier's mixed index
-/// and requests a resync even when an upper rank joins.
+/// A shared row opened with a nonzero carrier routes unranked batches strictly to rank 0
+/// from batch 0, so its own ranked blocks survive an upper rank joining without resync;
+/// a standalone row (`shared = false`) is never lazily promoted.
 #[test]
-fn promoting_a_nonzero_carrier_after_unranked_batches_clears_and_requests_resync() {
+fn a_shared_nonzero_carrier_ignores_unranked_batches_and_standalone_rows_do_not_promote() {
     let engine = "grpc://dp-nonzero-unranked:9000";
     let rank1 = format!("{engine}@1");
     let rank2 = format!("{engine}@2");
@@ -831,71 +840,115 @@ fn promoting_a_nonzero_carrier_after_unranked_batches_clears_and_requests_resync
 
     sink.prepare_engine(engine);
     let _row = sink
-        .open(Arc::clone(&index), "m", engine, &rank1, Some(1))
+        .open(Arc::clone(&index), "m", engine, &rank1, Some(1), true)
         .expect("intern rank 1");
     assert_eq!(
         admit(&sink, _row.id, &stored(1, 1_000, None)),
         BatchOutcome::Applied
     );
+    assert_eq!(
+        admit(&sink, _row.id, &stored(1, 2_000, Some(1))),
+        BatchOutcome::Applied
+    );
     let rank1_id = index.worker_id(&rank1).unwrap();
-    assert_eq!(index.worker_block_count(rank1_id), 1);
+    assert_eq!(
+        index.worker_block_count(rank1_id),
+        1,
+        "only rank 1's own block enters rank 1's index"
+    );
 
     assert!(
-        sink.enroll_member(engine, &rank2, Some(2)),
-        "promoting a nonzero carrier with saw_unranked must request resync"
+        !sink.enroll_member(engine, &rank2, Some(2)),
+        "unseen upper rank joining a shared nonzero carrier needs no resync"
     );
     assert_eq!(
         index.worker_block_count(rank1_id),
-        0,
-        "unranked blocks must not remain stranded under rank 1 after promotion"
+        1,
+        "rank 1's block stays intact when rank 2 joins"
     );
+
+    // Standalone rows stay unshared and ignore member enrollment.
+    let solo_engine = "grpc://solo-no-promote:9000";
+    let solo1 = format!("{solo_engine}@1");
+    let solo2 = format!("{solo_engine}@2");
+    sink.prepare_engine(solo_engine);
+    let solo_row = sink
+        .open(Arc::clone(&index), "m", solo_engine, &solo1, Some(1), false)
+        .expect("intern standalone rank 1");
+    assert!(!sink.enroll_member(solo_engine, &solo2, Some(2)));
+    assert!(index.worker_id(&solo2).is_none());
+    assert!(sink
+        .row(solo_row.id)
+        .unwrap()
+        .state
+        .lock()
+        .targets
+        .is_none());
 }
 
-/// A rank whose batch arrived while standalone still requests a resync when it joins
-/// after another rank's cleared gap reset its cursor.
+/// A rank whose batch arrived on a shared row still requests a resync when it joins
+/// after a stream resync resets its cursor in place, and enrolling a sibling preserves
+/// attached ranks' pending replays so a refused resume counts their missed batches.
 #[test]
-fn a_late_joining_rank_still_requests_resync_after_standalone_cursor_reset() {
-    let engine = "grpc://dp-cleared-seen:9000";
-    let rank0 = format!("{engine}@0");
-    let rank1 = format!("{engine}@1");
-    let index = Arc::new(KvIndex::chain());
-    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+fn a_late_joining_rank_requests_resync_after_cursor_reset_and_preserves_pending_replays() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
 
-    sink.prepare_engine(engine);
-    let _row = sink
-        .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
-        .expect("intern rank 0");
-    let id = _row.id;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let engine = "grpc://dp-cleared-seen:9000";
+        let rank0 = format!("{engine}@0");
+        let rank1 = format!("{engine}@1");
+        let rank2 = format!("{engine}@2");
+        let rank0_label = format!("worker=\"{rank0}\"");
+        Metrics::init_kv_event_series(&rank0);
 
-    assert_eq!(
-        admit(&sink, id, &stored(1, 1_000, Some(1))),
-        BatchOutcome::Applied
-    );
-    assert_eq!(
-        admit(&sink, id, &stored(1, 2_000, Some(0))),
-        BatchOutcome::Applied
-    );
-    assert_eq!(
-        admit(&sink, id, &stored(1_027, 3_000, Some(0))),
-        BatchOutcome::Gap {
-            expected: 2,
-            received: 1_027
-        }
-    );
-    assert_eq!(
-        admit(&sink, id, &stored(1_027, 3_000, Some(0))),
-        BatchOutcome::Applied
-    );
-    assert_eq!(
-        sink.cursor(id, 1),
-        Some(KvCursor::default()),
-        "rank 0's cleared gap reset rank 1's cursor"
-    );
+        let index = Arc::new(KvIndex::chain());
+        let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
-    assert!(
-        sink.enroll_member(engine, &rank1, Some(1)),
-        "late-joining rank 1 must still request resync after cursor reset"
-    );
+        sink.prepare_engine(engine);
+        let _row = sink
+            .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
+            .expect("intern rank 0");
+        let id = _row.id;
+
+        assert_eq!(
+            admit(&sink, id, &stored(1, 1_000, Some(1))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(1, 2_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(4, 3_000, Some(0))),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 4
+            }
+        );
+        // Enrolling rank 2 leaves rank 0's pending replay intact for OUT_OF_RANGE accounting.
+        assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+        sink.resync(id, Some(0), ResyncReason::OutOfRange);
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_missed_batches_total",
+                &[&rank0_label],
+            ),
+            Some(2.0),
+            "rank 0's pending replay misses must survive sibling enrollment"
+        );
+        assert_eq!(
+            sink.cursor(id, 1),
+            Some(KvCursor::default()),
+            "resync reset rank 1's cursor in place while keeping its seen entry"
+        );
+        assert!(
+            sink.enroll_member(engine, &rank1, Some(1)),
+            "late-joining rank 1 must still request resync after cursor reset"
+        );
+    });
 }
 
 /// Detaching a rank with a pending gap must not cause the retried or later skipped
@@ -918,7 +971,7 @@ fn a_detached_rank_with_pending_gap_does_not_request_another_replay() {
 
         sink.prepare_engine(engine);
         let _row = sink
-            .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+            .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
             .expect("intern rank 0");
         let id = _row.id;
         assert!(!sink.enroll_member(engine, &rank1, Some(1)));
@@ -963,146 +1016,6 @@ fn a_detached_rank_with_pending_gap_does_not_request_another_replay() {
     });
 }
 
-/// Clearing a standalone nonzero carrier's index via reset, ranked restart, ranked snapshot,
-/// or in-band ranked clear drops `saw_unranked` so promotion keeps the carrier's rebuilt blocks.
-#[test]
-fn promoting_a_nonzero_carrier_after_reset_and_ranked_store_preserves_index() {
-    use smg_grpc_client::common_proto::KvCacheCleared;
-
-    // Case 1: DataLoss reset followed by a fresh ranked-1 store.
-    let engine_a = "grpc://dp-reset-unranked:9000";
-    let a1 = format!("{engine_a}@1");
-    let a2 = format!("{engine_a}@2");
-    let index_a = Arc::new(KvIndex::chain());
-    let sink_a = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-    sink_a.prepare_engine(engine_a);
-    let row_a = sink_a
-        .open(Arc::clone(&index_a), "m", engine_a, &a1, Some(1))
-        .expect("intern rank 1");
-    assert_eq!(
-        admit(&sink_a, row_a.id, &stored(1, 1_000, None)),
-        BatchOutcome::Applied
-    );
-    sink_a.resync(row_a.id, None, ResyncReason::DataLoss);
-    assert_eq!(
-        admit(&sink_a, row_a.id, &stored(1, 2_000, Some(1))),
-        BatchOutcome::Applied
-    );
-    let a1_id = index_a.worker_id(&a1).unwrap();
-    assert!(!sink_a.enroll_member(engine_a, &a2, Some(2)));
-    assert_eq!(
-        index_a.worker_block_count(a1_id),
-        1,
-        "fresh ranked-1 store after DataLoss must survive promotion"
-    );
-
-    // Case 2: ranked-1 publisher restart clears prior unranked contribution.
-    let engine_b = "grpc://dp-restart-unranked:9000";
-    let b1 = format!("{engine_b}@1");
-    let b2 = format!("{engine_b}@2");
-    let index_b = Arc::new(KvIndex::chain());
-    let sink_b = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-    sink_b.prepare_engine(engine_b);
-    let row_b = sink_b
-        .open(Arc::clone(&index_b), "m", engine_b, &b1, Some(1))
-        .expect("intern rank 1");
-    assert_eq!(
-        admit(&sink_b, row_b.id, &stored(1, 1_000, None)),
-        BatchOutcome::Applied
-    );
-    assert_eq!(
-        admit(&sink_b, row_b.id, &stored(5, 1_500, Some(1))),
-        BatchOutcome::Applied
-    );
-    assert_eq!(
-        admit(&sink_b, row_b.id, &stored(1, 2_000, Some(1))),
-        BatchOutcome::Applied
-    );
-    let b1_id = index_b.worker_id(&b1).unwrap();
-    assert!(!sink_b.enroll_member(engine_b, &b2, Some(2)));
-    assert_eq!(index_b.worker_block_count(b1_id), 1);
-
-    // Case 3: ranked snapshot replaces prior unranked contribution.
-    let engine_c = "grpc://dp-snap-unranked:9000";
-    let c1 = format!("{engine_c}@1");
-    let c2 = format!("{engine_c}@2");
-    let index_c = Arc::new(KvIndex::chain());
-    let sink_c = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-    sink_c.prepare_engine(engine_c);
-    let row_c = sink_c
-        .open(Arc::clone(&index_c), "m", engine_c, &c1, Some(1))
-        .expect("intern rank 1");
-    assert_eq!(
-        admit(&sink_c, row_c.id, &stored(1, 1_000, None)),
-        BatchOutcome::Applied
-    );
-    let mut snap = stored(10, 2_000, Some(1));
-    snap.snapshot = Some(KvSnapshotChunk {
-        index: 0,
-        count: 1,
-        blocks: 1,
-        unknown_before: 0,
-    });
-    assert_eq!(admit(&sink_c, row_c.id, &snap), BatchOutcome::Applied);
-    let c1_id = index_c.worker_id(&c1).unwrap();
-    assert!(!sink_c.enroll_member(engine_c, &c2, Some(2)));
-    assert_eq!(index_c.worker_block_count(c1_id), 1);
-
-    // Case 4: in-band ranked AllBlocksCleared + Stored clears prior unranked contribution.
-    let engine_d = "grpc://dp-clear-unranked:9000";
-    let d1 = format!("{engine_d}@1");
-    let d2 = format!("{engine_d}@2");
-    let index_d = Arc::new(KvIndex::chain());
-    let sink_d = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-    sink_d.prepare_engine(engine_d);
-    let row_d = sink_d
-        .open(Arc::clone(&index_d), "m", engine_d, &d1, Some(1))
-        .expect("intern rank 1");
-    assert_eq!(
-        admit(&sink_d, row_d.id, &stored(1, 1_000, None)),
-        BatchOutcome::Applied
-    );
-    let mut cleared_batch = stored(1, 2_000, Some(1));
-    cleared_batch.events.insert(
-        0,
-        KvCacheEvent {
-            event_id: 0,
-            data: Some(kv_cache_event::Data::Cleared(KvCacheCleared {
-                ownership: None,
-            })),
-        },
-    );
-    assert_eq!(
-        admit(&sink_d, row_d.id, &cleared_batch),
-        BatchOutcome::Applied
-    );
-    let d1_id = index_d.worker_id(&d1).unwrap();
-    assert!(!sink_d.enroll_member(engine_d, &d2, Some(2)));
-    assert_eq!(index_d.worker_block_count(d1_id), 1);
-
-    // Case 5: an unranked restart still leaves saw_unranked set so promotion clears and resyncs.
-    let engine_e = "grpc://dp-unranked-restart:9000";
-    let e1 = format!("{engine_e}@1");
-    let e2 = format!("{engine_e}@2");
-    let index_e = Arc::new(KvIndex::chain());
-    let sink_e = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-    sink_e.prepare_engine(engine_e);
-    let row_e = sink_e
-        .open(Arc::clone(&index_e), "m", engine_e, &e1, Some(1))
-        .expect("intern rank 1");
-    assert_eq!(
-        admit(&sink_e, row_e.id, &stored(5, 1_000, None)),
-        BatchOutcome::Applied
-    );
-    assert_eq!(
-        admit(&sink_e, row_e.id, &stored(1, 2_000, None)),
-        BatchOutcome::Applied
-    );
-    let e1_id = index_e.worker_id(&e1).unwrap();
-    assert!(sink_e.enroll_member(engine_e, &e2, Some(2)));
-    assert_eq!(index_e.worker_block_count(e1_id), 0);
-}
-
 /// Detaching rank 0 cancels any pending replay without resetting rank 0's live sequence,
 /// so a reconnect before another rank-0 batch still resumes with a nonzero cursor.
 #[test]
@@ -1115,7 +1028,7 @@ fn detaching_rank_zero_preserves_resume_sequence_while_canceling_pending_replay(
 
     sink.prepare_engine(engine);
     let row = sink
-        .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+        .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
         .expect("intern rank 0");
     let id = row.id;
     assert!(!sink.enroll_member(engine, &rank1, Some(1)));
@@ -1174,7 +1087,7 @@ fn unattached_rank_on_shared_row_skips_stale_duplicates_without_rewinding_cursor
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
         sink.prepare_engine(engine);
         let row = sink
-            .open(Arc::clone(&index), "m", engine, &rank1, Some(1))
+            .open(Arc::clone(&index), "m", engine, &rank1, Some(1), true)
             .expect("intern rank 1");
         let id = row.id;
         assert!(!sink.enroll_member(engine, &rank2, Some(2)));
