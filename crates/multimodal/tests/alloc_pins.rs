@@ -1201,11 +1201,13 @@ fn gemma4_good_then_bad_video_clip_evicts_no_kept_kernels() {
     }
 }
 
-/// A Gemma 4 shared kernel for `[A, A, B, C]` drops after the second `A` so peak live bytes on
-/// wide images (> 4 MiB kernels) stay at one kernel above the batch tensor.
+/// Wide (> 4 MiB) Gemma 4 kernels share across adjacent equal-size runs and drop before any
+/// non-matching size so peak live bytes stay at the one-off peak on every target.
 #[test]
 fn gemma4_shared_wide_kernel_drops_before_unrelated_later_images() {
     use common::counting_alloc::HELD_BYTES;
+    #[cfg(target_arch = "x86_64")]
+    use common::counting_alloc::{record, recorded};
 
     let _window = window();
     assert_eq!(
@@ -1227,61 +1229,156 @@ fn gemma4_shared_wide_kernel_drops_before_unrelated_later_images() {
         wide(299_997),
         wide(299_996),
     );
-    let peak_of = |batch: &[&DynamicImage]| -> (Vec<u8>, usize) {
+    // For N <= 4 frames, the batch tensor is <= 7.74 MB (< 8 MiB), while each wide kernel
+    // allocates >= 1 buffer >= 8 MiB (the ~9.65 MB f64 weights, plus SIMD tables if active).
+    let measure = |batch: &[&DynamicImage]| -> (Vec<u8>, usize, Count, usize) {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let [held, _] = HELD_BYTES.get();
                     HELD_BYTES.set([held, held]);
-                    let out = processor
-                        .preprocess(batch)
-                        .expect("wide batch")
+                    #[cfg(target_arch = "x86_64")]
+                    let _rec = (batch.len() <= 4).then(record);
+                    let (inputs, count) =
+                        counted(|| processor.preprocess(batch).expect("wide batch"));
+                    #[cfg(target_arch = "x86_64")]
+                    let big = if batch.len() <= 4 {
+                        let (sizes, seen) = recorded();
+                        assert!(seen <= sizes.len(), "recorded {seen} > {}", sizes.len());
+                        sizes.iter().filter(|&&n| n >= 8 << 20).count()
+                    } else {
+                        0
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let big = 0;
+                    let out = inputs
                         .encoder_input
                         .into_bytes_as(EncoderDtype::Float32)
                         .expect("f32 bytes");
                     let [_, peak] = HELD_BYTES.get();
-                    (out, peak.saturating_sub(held))
+                    (out, peak.saturating_sub(held), count, big)
                 })
                 .join()
                 .expect("peak thread")
         })
     };
-    let (_, one_off_peak) = peak_of(&[&a, &b, &c, &d]);
-    for (label, batch) in [
-        ("[A, A, B, C]", [&a, &a, &b, &c]),
-        ("[A, A, B, B]", [&a, &a, &b, &b]),
-        ("[A, B, A, C]", [&a, &b, &a, &c]),
-        ("[A, B, B, A]", [&a, &b, &b, &a]),
+    let (single_a_bytes, _, _, single_big) = measure(&[&a]);
+    let single_bytes = |img: &DynamicImage| {
+        processor
+            .preprocess(&[img])
+            .expect("single wide")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float32)
+            .expect("f32")
+    };
+    let single_b_bytes = single_bytes(&b);
+    let single_c_bytes = single_bytes(&c);
+    let (aaa_bytes, aaa_peak, aaa_count, aaa_big) = measure(&[&a, &a, &a]);
+    let (_, abc_peak, abc_count, abc_big) = measure(&[&a, &b, &c]);
+    assert!(
+        aaa_peak <= abc_peak + 256 * 1024,
+        "[A, A, A] peak {aaa_peak} exceeded [A, B, C] peak {abc_peak} by > 256 KiB"
+    );
+    assert!(
+        aaa_bytes == [single_a_bytes.as_slice(); 3].concat(),
+        "[A, A, A] bytes must match single-image calls"
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(single_big >= 1, "expected wide kernel alloc >= 8 MiB");
+        assert_eq!(aaa_big, single_big, "[A, A, A] must build 1 kernel, not 3");
+        assert_eq!(abc_big, 3 * single_big, "[A, B, C] must build 3 kernels");
+        assert!(
+            aaa_count.large < abc_count.large && aaa_count.bytes + 2 * (8 << 20) <= abc_count.bytes,
+            "[A, A, A] ({aaa_count:?}) must share kernel vs [A, B, C] ({abc_count:?})"
+        );
+    }
+
+    let (_, one_off_peak, one_off_count, one_off_big) = measure(&[&a, &b, &c, &d]);
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(
+        one_off_big,
+        4 * single_big,
+        "[A, B, C, D] must build 4 kernels"
+    );
+    for (label, expected_builds, batch) in [
+        ("[A, A, B, C]", 3_usize, [&a, &a, &b, &c]),
+        ("[A, A, B, B]", 2, [&a, &a, &b, &b]),
+        ("[A, B, A, C]", 4, [&a, &b, &a, &c]),
+        ("[A, B, B, A]", 3, [&a, &b, &b, &a]),
     ] {
-        let (bytes, peak) = peak_of(&batch);
+        let (bytes, peak, count, big) = measure(&batch);
         assert!(
             peak <= one_off_peak + 256 * 1024,
             "{label} peak {peak} exceeded one-off peak {one_off_peak} by > 256 KiB"
         );
-        if label == "[A, A, B, C]" || label == "[A, B, A, C]" {
-            let mut expected = Vec::with_capacity(bytes.len());
-            for img in batch {
-                expected.extend_from_slice(
-                    &processor
-                        .preprocess(&[img])
-                        .expect("single wide")
-                        .encoder_input
-                        .into_bytes_as(EncoderDtype::Float32)
-                        .expect("f32"),
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                big,
+                expected_builds * single_big,
+                "{label} must build {expected_builds} kernels"
+            );
+            if expected_builds < 4 {
+                assert!(
+                    count.large < one_off_count.large
+                        && count.bytes + (8 << 20) <= one_off_count.bytes,
+                    "{label} ({count:?}) must share kernels vs one-off ({one_off_count:?})"
                 );
             }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (expected_builds, count, big);
+        if label == "[A, A, B, C]" {
+            let expected = [
+                single_a_bytes.as_slice(),
+                single_a_bytes.as_slice(),
+                single_b_bytes.as_slice(),
+                single_c_bytes.as_slice(),
+            ]
+            .concat();
+            assert!(
+                bytes == expected,
+                "{label} bytes must match single-image calls"
+            );
+        } else if label == "[A, B, A, C]" {
+            let expected = [
+                single_a_bytes.as_slice(),
+                single_b_bytes.as_slice(),
+                single_a_bytes.as_slice(),
+                single_c_bytes.as_slice(),
+            ]
+            .concat();
             assert!(
                 bytes == expected,
                 "{label} bytes must match single-image calls"
             );
         }
     }
-    let (_, one_off_5) = peak_of(&[&a, &b, &c, &d, &e]);
-    let (_, abcaa_peak) = peak_of(&[&a, &b, &c, &a, &a]);
+    let (_, one_off_5, one_off_5_count, _) = measure(&[&a, &b, &c, &d, &e]);
+    let (_, abcaa_peak, abcaa_count, _) = measure(&[&a, &b, &c, &a, &a]);
     assert!(
         abcaa_peak <= one_off_5 + 256 * 1024,
         "[A, B, C, A, A] peak {abcaa_peak} exceeded 5-image one-off peak {one_off_5} by > 256 KiB"
+    );
+    #[cfg(target_arch = "x86_64")]
+    assert!(
+        abcaa_count.large < one_off_5_count.large
+            && abcaa_count.bytes + (8 << 20) <= one_off_5_count.bytes,
+        "[A, B, C, A, A] ({abcaa_count:?}) must share trailing A vs one-off ({one_off_5_count:?})"
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (
+        single_big,
+        aaa_count,
+        aaa_big,
+        abc_count,
+        abc_big,
+        one_off_count,
+        one_off_big,
+        one_off_5_count,
+        abcaa_count,
     );
 }
 
