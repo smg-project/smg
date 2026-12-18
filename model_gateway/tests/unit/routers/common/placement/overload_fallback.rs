@@ -149,13 +149,14 @@ fn a_pair_the_prefill_admission_refuses_counts_no_overload_fallback() {
     assert_eq!(overload_fallbacks(&recorder.handle().render()), 1);
 }
 
-/// A ready worker whose overload veto follows a scripted per-read sequence,
-/// holding its last value once the sequence ends.
+/// A ready worker whose overload (or stall) veto follows a scripted per-read
+/// sequence, holding its last value once the sequence ends.
 #[derive(Debug)]
 struct ScriptedOverload {
     worker: BasicWorker,
     reads: Mutex<VecDeque<bool>>,
     reads_taken: Arc<AtomicUsize>,
+    stall_mode: bool,
 }
 
 impl ScriptedOverload {
@@ -168,6 +169,20 @@ impl ScriptedOverload {
         model: &str,
         sequence: &[bool],
     ) -> (Arc<dyn Worker>, Arc<AtomicUsize>) {
+        Self::build(url, model, sequence, false, false)
+    }
+
+    fn with_stall_sequence(url: &str, sequence: &[bool], overloaded: bool) -> Arc<dyn Worker> {
+        Self::build(url, MODEL, sequence, true, overloaded).0
+    }
+
+    fn build(
+        url: &str,
+        model: &str,
+        sequence: &[bool],
+        stall_mode: bool,
+        overloaded: bool,
+    ) -> (Arc<dyn Worker>, Arc<AtomicUsize>) {
         let worker = BasicWorkerBuilder::new(url)
             .model(ModelCard::new(model))
             .worker_type(WorkerType::Regular)
@@ -175,13 +190,19 @@ impl ScriptedOverload {
             .build();
         worker.set_status(WorkerStatus::Ready);
         let first = sequence.first().copied().unwrap_or(false);
-        worker.set_overloaded(first);
+        if stall_mode {
+            worker.set_overloaded(overloaded);
+            worker.set_stall(first.then_some(StallReason::Wedged));
+        } else {
+            worker.set_overloaded(first);
+        }
         let reads_taken = Arc::new(AtomicUsize::new(0));
         (
             Arc::new(Self {
                 worker,
                 reads: Mutex::new(sequence.iter().copied().collect()),
                 reads_taken: Arc::clone(&reads_taken),
+                stall_mode,
             }),
             reads_taken,
         )
@@ -194,7 +215,11 @@ impl ScriptedOverload {
             queue.pop_front();
         }
         if let Some(&next) = queue.front() {
-            self.worker.set_overloaded(next);
+            if self.stall_mode {
+                self.worker.set_stall(next.then_some(StallReason::Wedged));
+            } else {
+                self.worker.set_overloaded(next);
+            }
         }
     }
 }
@@ -797,4 +822,233 @@ fn classic_prefix_hash_eligibility_miss_preserves_shed_verdict() {
         }
     }
     assert_eq!(reads.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn classic_overload_shed_cache_aware_recovery_records_dispatch_accounting() {
+    use std::collections::HashMap;
+
+    use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+    use smg_worker::load::state::TestFeed;
+
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    let (worker_a, reads) =
+        ScriptedOverload::with_counter("grpc://ca-acct:1", MODEL, &[true, false, true, false]);
+    registry.register(Arc::clone(&worker_a)).unwrap();
+    let policies = PolicyRegistry::new(cache_aware_policy());
+    let policy = policies.get_policy_or_default(MODEL);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    let load_of = |queued: i32, waiting_reqs: i32| WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            num_running_reqs: 1,
+            num_waiting_reqs: waiting_reqs,
+            num_waiting_uncached_tokens: queued,
+            token_usage: 0.1,
+            gen_throughput: 100.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut initial = HashMap::new();
+    initial.insert("grpc://ca-acct:1".to_string(), load_of(0, 0));
+    initial.insert("grpc://ca-acct:2".to_string(), load_of(500, 1));
+    feed.publish(&initial);
+
+    let first = select_single(
+        &registry,
+        &policies,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        PlacementInputs {
+            text: Some("alpha miss"),
+            ..Default::default()
+        },
+        Stated::nothing,
+    )
+    .expect("pass-2 cache_aware recovery must select worker A");
+    assert_eq!(first.url(), "grpc://ca-acct:1");
+    assert_eq!(reads.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        worker_a.processed_requests(),
+        1,
+        "pass-2 cache_aware recovery must increment processed_requests once"
+    );
+
+    // Add worker B with 500 queued tokens and 1 in-flight request; once A holds
+    // the 1,024-token dispatch credit from turn 1, a fresh miss must pick B.
+    let worker_b = ScriptedOverload::with_sequence("grpc://ca-acct:2", &[false]);
+    worker_b.increment_load();
+    registry.register(Arc::clone(&worker_b)).unwrap();
+    let second = select_single(
+        &registry,
+        &policies,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        PlacementInputs {
+            text: Some("zulu miss"),
+            ..Default::default()
+        },
+        Stated::nothing,
+    )
+    .expect("second miss must select");
+    assert_eq!(
+        second.url(),
+        "grpc://ca-acct:2",
+        "turn-1 token credit on A must steer turn-2 miss to B"
+    );
+    assert_eq!(worker_a.processed_requests(), 1);
+    assert_eq!(worker_b.processed_requests(), 1);
+}
+
+#[test]
+fn classic_keyed_retry_prefers_untried_overloaded_worker_under_overload_lift() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-smg-routing-key", "sess-lift".parse().unwrap());
+    let tried_urls = ["grpc://tried:1".to_string()];
+    let inputs = PlacementInputs {
+        headers: Some(&headers),
+        tried: &tried_urls,
+        ..Default::default()
+    };
+
+    // Exact overload sequence: A and B toggle overload while shedding is off and
+    // consistent hashing lifts overload for the session key.
+    let registry = WorkerRegistry::new();
+    registry
+        .register(ScriptedOverload::with_sequence(
+            "grpc://tried:1",
+            &[true, false, false, true, false, false],
+        ))
+        .unwrap();
+    registry
+        .register(ScriptedOverload::with_sequence(
+            "grpc://untried:2",
+            &[true, false, true, false, true],
+        ))
+        .unwrap();
+    let policies = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+    let placed = select_single(
+        &registry,
+        &policies,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        inputs,
+        Stated::nothing,
+    )
+    .expect("keyed retry must select untried worker");
+    assert_eq!(
+        placed.url(),
+        "grpc://untried:2",
+        "overload-lifted keyed retry must not revisit tried A when untried B is only overloaded"
+    );
+
+    // Oscillating liveness stall forces pass-2 veto recovery while untried B stays
+    // overloaded; recovery must still apply info.admits(state) and prefer untried B.
+    let registry = WorkerRegistry::new();
+    registry
+        .register(ScriptedOverload::with_stall_sequence(
+            "grpc://tried:1",
+            &[true, false, true, false],
+            false,
+        ))
+        .unwrap();
+    registry
+        .register(ScriptedOverload::with_stall_sequence(
+            "grpc://untried:2",
+            &[true, false, true, false],
+            true,
+        ))
+        .unwrap();
+    let placed = select_single(
+        &registry,
+        &policies,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        inputs,
+        Stated::nothing,
+    )
+    .expect("pass-2 stalled recovery under overload lift must select");
+    assert_eq!(
+        placed.url(),
+        "grpc://untried:2",
+        "pass-2 recovery under overload lift must prefer untried overloaded B over tried A"
+    );
+}
+
+#[test]
+fn classic_overload_shed_manual_and_sticky_recovery_pin_session_for_next_turn() {
+    let cases = [
+        (
+            "manual",
+            PolicyRegistry::new(PolicyConfig::Manual {
+                eviction_interval_secs: 0,
+                max_idle_secs: 0,
+                assignment_mode: ManualAssignmentMode::MinLoad,
+            }),
+        ),
+        (
+            "sticky_override",
+            PolicyRegistry::with_override(
+                PolicyConfig::RoundRobin,
+                RoutingKeyOverrideConfig {
+                    enabled: true,
+                    assignment_mode: ManualAssignmentMode::MinLoad,
+                    ..Default::default()
+                },
+            ),
+        ),
+    ];
+
+    for (label, policies) in cases {
+        let registry = WorkerRegistry::new();
+        registry.set_overload_shed(true);
+        let (worker_a, reads) =
+            ScriptedOverload::with_counter("grpc://pin-a:1", MODEL, &[true, false, true, false]);
+        registry.register(Arc::clone(&worker_a)).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-smg-routing-key", "sess-pin".parse().unwrap());
+        let inputs = PlacementInputs {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+
+        let first = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            inputs,
+            Stated::nothing,
+        )
+        .unwrap_or_else(|miss| panic!("{label}: turn 1 pass-2 recovery missed: {miss:?}"));
+        assert_eq!(first.url(), "grpc://pin-a:1", "{label}");
+        assert_eq!(reads.load(Ordering::Relaxed), 4, "{label}");
+
+        // Make A busy and add idle B; turn 2 must stay pinned to A.
+        worker_a.increment_load();
+        let worker_b = ScriptedOverload::with_sequence("grpc://pin-b:2", &[false]);
+        registry.register(worker_b).unwrap();
+        let second = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            inputs,
+            Stated::nothing,
+        )
+        .unwrap_or_else(|miss| panic!("{label}: turn 2 missed: {miss:?}"));
+        assert_eq!(
+            second.url(),
+            "grpc://pin-a:1",
+            "{label}: pass-2 recovery must pin session to A so turn 2 does not move to idle B"
+        );
+    }
 }

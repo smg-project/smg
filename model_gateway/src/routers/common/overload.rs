@@ -1,11 +1,11 @@
-//! Single-read veto miss evaluation (`evaluate_veto_miss`) after normal
-//! selection finds no worker. Steers to the least-loaded vetoed worker by
-//! default (`VetoOutcome::Steered`); under `--worker-overload-shed`, refuses an
-//! all-overloaded pool (`VetoOutcome::AllOverloaded`) while liveness vetoes
-//! still steer. If a veto cleared, returns an eligible worker
-//! (`VetoOutcome::AvailableNow`) or `VetoOutcome::TargetMissed` on a missed
-//! strict target. [`fallback_if_all_vetoed`] delegates here;
-//! [`shed_if_all_overloaded`] remains for direct callers.
+//! The answers to a candidate pool whose every routable worker is vetoed, by the
+//! overload thresholds or by the liveness tracker: by default the request
+//! steers to the least-loaded of them ([`fallback_if_all_vetoed`]); under
+//! `--worker-overload-shed` an all-overloaded pool is refused with a distinct
+//! 503 ([`shed_if_all_overloaded`]) while a liveness veto still steers.
+//! `evaluate_veto_miss` decides all outcomes (steering overload-only ahead of
+//! stalled, `AllOverloaded`, or `AvailableNow` when a veto cleared) in one
+//! `routing_state()` scan per candidate.
 //!
 //! The verdict is taken from the candidate pool the caller selected over, never
 //! from the model index: selection narrows by worker type and transport first,
@@ -128,23 +128,18 @@ pub fn vetoed_by_overload_alone(worker: &dyn Worker) -> bool {
     state.overloaded && state.eligible_ignoring_overload()
 }
 
-/// Verdict on a candidate pool after normal selection returned no worker,
-/// decided from one [`Worker::routing_state`] read per candidate.
+/// Verdict on a candidate pool after selection returned no worker, decided from
+/// one [`Worker::routing_state`] read per candidate.
 #[derive(Debug)]
 pub(crate) enum VetoOutcome {
+    /// Every routable candidate was vetoed; steered to the least-loaded one.
     Steered(Arc<dyn Worker>),
+    /// Every routable candidate was overloaded under `--worker-overload-shed`.
     AllOverloaded,
-    AvailableNow(Arc<dyn Worker>),
-    TargetMissed,
+    /// At least one candidate was admitted (`workers`, `any_unvetoed`).
+    AvailableNow(Vec<Arc<dyn Worker>>, bool),
+    /// No candidate was routable (empty pool, unhealthy, or circuit-open).
     Unavailable,
-}
-
-/// How [`evaluate_veto_miss`] picks when a routable candidate is available.
-#[derive(Clone, Copy)]
-pub(crate) enum AvailablePick<'a> {
-    First,
-    Target(Option<usize>),
-    Prefer(&'a dyn Fn(&dyn Worker) -> bool),
 }
 
 /// Judge a selection miss and pick a steering fallback when every routable
@@ -154,14 +149,12 @@ pub(crate) fn evaluate_veto_miss(
     model_id: &str,
     stage: &'static str,
     shedding: bool,
-    pick: AvailablePick<'_>,
+    overload_lifted: bool,
+    collect_available: bool,
 ) -> VetoOutcome {
-    let mut any_routable = false;
-    let mut all_overloaded = true;
-    let mut available_seen = 0usize;
-    let mut fallback_available: Option<&Arc<dyn Worker>> = None;
-    let mut best_overloaded = LeastLoaded::default();
-    let mut best_stalled = LeastLoaded::default();
+    let (mut any_routable, mut any_unvetoed, mut all_overloaded) = (false, false, true);
+    let mut available = Vec::new();
+    let (mut best_overloaded, mut best_stalled) = (LeastLoaded::default(), LeastLoaded::default());
     let mut rng = rand::rng();
 
     for worker in candidates {
@@ -170,29 +163,18 @@ pub(crate) fn evaluate_veto_miss(
             continue;
         }
         any_routable = true;
-        if !state.overloaded && !state.stalled {
-            match pick {
-                AvailablePick::First => return VetoOutcome::AvailableNow(Arc::clone(worker)),
-                AvailablePick::Target(Some(t)) if available_seen == t => {
-                    return VetoOutcome::AvailableNow(Arc::clone(worker));
-                }
-                AvailablePick::Target(Some(_)) => available_seen += 1,
-                AvailablePick::Target(None) => return VetoOutcome::TargetMissed,
-                AvailablePick::Prefer(pred) if pred(worker.as_ref()) => {
-                    return VetoOutcome::AvailableNow(Arc::clone(worker));
-                }
-                AvailablePick::Prefer(_) => {
-                    fallback_available.get_or_insert(worker);
-                }
+        any_unvetoed |= !state.overloaded && !state.stalled;
+        if !state.stalled && (overload_lifted || !state.overloaded) {
+            if !collect_available {
+                return VetoOutcome::AvailableNow(Vec::new(), any_unvetoed);
             }
+            available.push(Arc::clone(worker));
             continue;
         }
-        if available_seen > 0 || fallback_available.is_some() {
+        if !available.is_empty() {
             continue;
         }
-        if !state.overloaded {
-            all_overloaded = false;
-        }
+        all_overloaded &= state.overloaded;
         if !shedding && !state.stalled {
             best_overloaded.consider(worker, state.load, &mut rng);
         }
@@ -201,16 +183,10 @@ pub(crate) fn evaluate_veto_miss(
         }
     }
 
-    if let Some(worker) = fallback_available {
-        return VetoOutcome::AvailableNow(Arc::clone(worker));
+    if !available.is_empty() {
+        return VetoOutcome::AvailableNow(available, any_unvetoed);
     }
-    if available_seen > 0 {
-        return VetoOutcome::TargetMissed;
-    }
-    if !any_routable {
-        return VetoOutcome::Unavailable;
-    }
-    if shedding && all_overloaded {
+    if any_routable && shedding && all_overloaded {
         return VetoOutcome::AllOverloaded;
     }
     let (worker, branch) = if let Some((worker, _)) = best_overloaded.0 {
@@ -271,9 +247,11 @@ pub fn fallback_if_all_vetoed(
     stage: &'static str,
     shedding: bool,
 ) -> Option<Arc<dyn Worker>> {
-    match evaluate_veto_miss(candidates, model_id, stage, shedding, AvailablePick::First) {
+    match evaluate_veto_miss(candidates, model_id, stage, shedding, false, false) {
         VetoOutcome::Steered(worker) => Some(worker),
-        _ => None,
+        VetoOutcome::AllOverloaded | VetoOutcome::AvailableNow(..) | VetoOutcome::Unavailable => {
+            None
+        }
     }
 }
 
