@@ -9,7 +9,7 @@ use super::glm53_flash::splits_short_rows;
 use crate::{
     buffer_pool,
     encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::{F16Formula, F32PatchFormula, PatchGrid, WireWriter},
+    pixel_convert::{F16Formula, F32PatchFormula, PatchGrid, StripWriter, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{ModelSpecificValue, PreprocessedEncoderInputs},
@@ -272,6 +272,10 @@ enum PatchRoad {
 }
 
 impl PatchRoad {
+    fn uses_planes(patch: usize) -> bool {
+        splits_short_rows(patch) && patch <= PLANES_PATCH_MAX
+    }
+
     fn of(formula: Option<WireWriter>, patch: usize) -> Self {
         Self::chosen(formula, patch, splits_short_rows(patch))
     }
@@ -289,14 +293,52 @@ const PLANES_PATCH_MAX: usize = rgb_runs::WHOLE_RUN - 1;
 
 const PLANE_STEP: usize = 16;
 
+/// Writer driving both per-channel plane runs and bottom partial-row gathers.
+trait PatchPlanesWriter: StripWriter {
+    fn write_below(
+        &self,
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+    ) -> bool;
+}
+
+impl PatchPlanesWriter for WireWriter {
+    #[inline(always)]
+    fn write_below(
+        &self,
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        _pad: [[u8; 2]; 3],
+    ) -> bool {
+        self.write_patches(dst, rgb, layout)
+    }
+}
+
+impl PatchPlanesWriter for F16Formula {
+    #[inline(always)]
+    fn write_below(
+        &self,
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+    ) -> bool {
+        F16Formula::write_patches(*self, dst, rgb, layout, pad);
+        true
+    }
+}
+
 /// Words past a run land on later cells of `dst`, which are written afterwards; returns `false`
 /// when the rows below were not written and the caller must rewrite them.
 #[inline(never)]
-fn write_patch_planes(
+fn write_patch_planes<W: PatchPlanesWriter>(
     dst: &mut [u8],
     rgb: &[u8],
     layout: &PatchGrid,
-    formula: &WireWriter,
+    formula: &W,
     pad: [[u8; 2]; 3],
 ) -> bool {
     let PatchGrid {
@@ -368,7 +410,7 @@ fn write_patch_planes(
             patch,
         };
         let cells = &mut dst[2 * full * grid_w * 3 * plane..];
-        formula.write_patches(cells, &rgb[full * patch * image_w * 3..], &below)
+        formula.write_below(cells, &rgb[full * patch * image_w * 3..], &below, pad)
     }
 }
 
@@ -394,86 +436,6 @@ impl MoonVitF16Road {
     }
 }
 
-/// Planes-then-gathered `float16` patch writer for short-row patch sides.
-#[inline(never)]
-fn write_f16_patch_planes(
-    dst: &mut [u8],
-    rgb: &[u8],
-    layout: &PatchGrid,
-    formula: F16Formula,
-    pad: [[u8; 2]; 3],
-) {
-    let PatchGrid {
-        image: (image_w, image_h),
-        grid: (grid_w, grid_h),
-        patch,
-    } = *layout;
-    debug_assert!(
-        splits_short_rows(patch) && patch <= PLANES_PATCH_MAX,
-        "a patch of {patch}: the planes road takes the short-row split's sides"
-    );
-    debug_assert_eq!(dst.len(), grid_w * grid_h * 3 * patch * patch * 2);
-    let plane = patch * patch;
-    let full = (image_h / patch).min(grid_h);
-    let mut scratch = [0u8; 3 * PLANES_PATCH_MAX * PLANES_PATCH_MAX + PLANE_STEP - 1];
-    let splitter = RgbSplitter::detect();
-    let run = plane.next_multiple_of(PLANE_STEP);
-    let corners = (0..full).flat_map(|row| (0..grid_w).map(move |column| (row, column)));
-    for (index, (row, column)) in corners.enumerate() {
-        let left = column * patch;
-        let inside = image_w.saturating_sub(left).min(patch);
-        if inside == 0 {
-            for (channel, pad) in pad.into_iter().enumerate() {
-                let at = (3 * index + channel) * plane;
-                dst[2 * at..2 * (at + plane)]
-                    .as_chunks_mut::<2>()
-                    .0
-                    .fill(pad);
-            }
-            continue;
-        }
-        let (red, rest) = scratch[..3 * plane].split_at_mut(plane);
-        let (green, blue) = rest.split_at_mut(plane);
-        let first = row * patch * image_w + left;
-        if inside == patch {
-            splitter.split_rows_short(&rgb[first * 3..], image_w, red, green, blue, patch);
-        } else {
-            for channel_plane in [&mut *red, &mut *green, &mut *blue] {
-                channel_plane.fill(0);
-            }
-            for patch_y in 0..patch {
-                let start = (first + patch_y * image_w) * 3;
-                let at = patch_y * patch;
-                splitter.split(
-                    &rgb[start..start + inside * 3],
-                    &mut red[at..at + inside],
-                    &mut green[at..at + inside],
-                    &mut blue[at..at + inside],
-                );
-            }
-        }
-        for channel in 0..3 {
-            let at = (3 * index + channel) * plane;
-            let cells = if 2 * (at + run) <= dst.len() {
-                run
-            } else {
-                plane
-            };
-            let source = &scratch[channel * plane..channel * plane + cells];
-            formula.write_run(&mut dst[2 * at..2 * (at + cells)], source, channel);
-        }
-    }
-    if full < grid_h {
-        let below = PatchGrid {
-            image: (image_w, image_h - full * patch),
-            grid: (grid_w, grid_h - full),
-            patch,
-        };
-        let cells = &mut dst[2 * full * grid_w * 3 * plane..];
-        formula.write_patches(cells, &rgb[full * patch * image_w * 3..], &below, pad);
-    }
-}
-
 /// Out-of-line `float16` wire writer using a verified [`F16Formula`].
 #[inline(never)]
 fn preprocess_float16_wire(
@@ -485,18 +447,13 @@ fn preprocess_float16_wire(
 ) -> Result<PreprocessedEncoderInputs, TransformError> {
     let norm = wire_norm(&params);
     let patch = params.patch_size;
-    let use_planes = splits_short_rows(patch) && patch <= PLANES_PATCH_MAX;
+    let use_planes = PatchRoad::uses_planes(patch);
     let written = Cell::new(0);
     batch(
         params,
         images,
         transparent_bg,
-        |elements| {
-            let Some(bytes) = elements.checked_mul(2) else {
-                return buffer_pool::try_take(usize::MAX).map_err(refused);
-            };
-            buffer_pool::try_take(bytes).map_err(refused)
-        },
+        |elements| buffer_pool::try_take(elements.saturating_mul(2)).map_err(refused),
         |wire: &mut Vec<u8>, rgb, size, grid: (usize, usize)| {
             let elements = grid.0 * grid.1 * 3 * patch * patch;
             let cells = &mut wire[2 * written.get()..][..2 * elements];
@@ -506,7 +463,7 @@ fn preprocess_float16_wire(
                 patch,
             };
             if use_planes && size.1 >= patch {
-                write_f16_patch_planes(cells, rgb, &layout, formula, pad);
+                write_patch_planes(cells, rgb, &layout, &formula, pad);
             } else {
                 formula.write_patches(cells, rgb, &layout, pad);
             }
@@ -2057,7 +2014,7 @@ mod tests {
             }
         }
 
-        // Dirty 0xA5 buffer directly into write_f16_patch_planes and F16Formula::write_patches.
+        // Dirty 0xA5 buffer directly into write_patch_planes and F16Formula::write_patches.
         if let Some((formula, pad)) = default_road.0 {
             for (patch, w, h) in [(14usize, 29usize, 27usize), (14, 15, 5), (16, 17, 19)] {
                 let grid = (w.div_ceil(patch), h.div_ceil(patch));
@@ -2084,7 +2041,13 @@ mod tests {
 
                 if splits_short_rows(patch) && h >= patch {
                     let mut got_planes = vec![0xA5u8; bytes];
-                    write_f16_patch_planes(&mut got_planes, &rgb, &layout, formula, pad);
+                    assert!(write_patch_planes(
+                        &mut got_planes,
+                        &rgb,
+                        &layout,
+                        &formula,
+                        pad,
+                    ));
                     assert_eq!(got_planes, want, "planes patch={patch} {w}x{h}");
                 }
             }
