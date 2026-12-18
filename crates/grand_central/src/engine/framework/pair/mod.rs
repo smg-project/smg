@@ -316,6 +316,10 @@ impl Engine {
         // keeps none, and neither does a request that no binding takes:
         // the place an earlier decision left is forgotten here.
         scratch.found = entry.and_then(|entry| entry.sides);
+        if scratch.found.is_some() {
+            scratch.sessions_found.forget();
+            scratch.decode_found.forget();
+        }
         let Some(entry) = entry else {
             *room = shed(ShedReason::PolicyDeclined, BINDING, bare);
             return;
@@ -342,8 +346,10 @@ impl Engine {
         // handed rows written for the decision. A mask beside that side's
         // rows says they are not, and the decision is declined before
         // either scope opens. A side that shows nothing reads no mask here.
-        let prefill_shown = self.marks[usize::from(prefill_index)].scoped();
-        let decode_shown = self.marks[usize::from(decode_index)].scoped();
+        let prefill_marks = self.marks[usize::from(prefill_index)];
+        let decode_marks = self.marks[usize::from(decode_index)];
+        let prefill_shown = prefill_marks.scoped();
+        let decode_shown = decode_marks.scoped();
         if (prefill_shown && !cx.stalled.is_empty())
             || (decode_shown && !decode_cx.stalled.is_empty())
         {
@@ -474,6 +480,11 @@ impl Engine {
         // place of its own first and copied in. A side run by its profile
         // is lent the room, made with the value of a room no road wrote.
         let placed = self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts);
+        let _prefill_pins = (!placed
+            && prefill_marks.session_affinity()
+            && !prefill_facts.session_key.is_none())
+        .then(|| self.arm_live_pins(&prefill_facts, binding.shadow.is_some(), false, scratch))
+        .flatten();
         let mut prefill = if placed {
             // A side its rule places keeps what it reads of the key
             // for the side's shadow, where the binding names one. The
@@ -768,6 +779,7 @@ impl Engine {
             *room = prefill.of_side(PairSide::Prefill);
             return;
         };
+        drop(_prefill_pins);
         let defaulted = scratch.single.lifted != LiftedVeto::None;
         // A pick the weighing lift alone made possible says so, as a kept
         // key's pick does ([`Self::keep`]): where the veto as it stands
@@ -782,6 +794,18 @@ impl Engine {
             vetoed::all_vetoed(prefill_profile, &prefill_facts, shown, cx, buf)
         };
         let named_decode = !defaulted && decode_cx.target_worker.is_some();
+        let _decode_pins = (!decode_placed
+            && decode_marks.session_affinity()
+            && !decode_facts.session_key.is_none())
+        .then(|| {
+            self.arm_live_pins(
+                &decode_facts,
+                binding.decode_shadow.is_some(),
+                true,
+                scratch,
+            )
+        })
+        .flatten();
         let mut last_shed: Option<Shed> = None;
         for prefill_target in prefill_pick.targets.iter() {
             // A target's position is the host's; a row outside the slice
@@ -1407,6 +1431,9 @@ impl Engine {
         // forgotten where the binding names no side's shadow and where no
         // binding stands for the call ([`Self::decide_pair`]).
         scratch.found = entry.and_then(|entry| entry.sides);
+        if scratch.found.is_some() {
+            scratch.decode_found.forget();
+        }
         let Some(entry) = entry else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
@@ -1448,7 +1475,8 @@ impl Engine {
             // The held prefill is the side left with nobody.
             return shed(ShedReason::NoEndpoints, PREFILL_GONE, under).of_side(PairSide::Prefill);
         };
-        let shown = self.marks[usize::from(index)].scoped();
+        let marks = self.marks[usize::from(index)];
+        let shown = marks.scoped();
         if shown && !decode_cx.stalled.is_empty() {
             return rows_not_written(bare, index);
         }
@@ -1523,6 +1551,16 @@ impl Engine {
             undecided()
         };
         if !placed {
+            let _pins = (marks.session_affinity() && !decode_facts.session_key.is_none())
+                .then(|| {
+                    self.arm_live_pins(
+                        &decode_facts,
+                        binding.decode_shadow.is_some(),
+                        true,
+                        scratch,
+                    )
+                })
+                .flatten();
             // The partners carry the profile's fold, as a decode side of
             // a pair's first decision does: the run asks it ahead of the
             // stages where the fold is asked about a side. It writes the

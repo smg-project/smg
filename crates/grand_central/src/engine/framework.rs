@@ -48,7 +48,7 @@ use crate::{
             PARTNERED, PARTNERS, SHADOW_FRAMES, TARGET_WORKER, TRACE_TOP, VISION, WRITTEN_ROWS,
         },
         explain::shadow::SHADOW_FLOOR,
-        sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
+        sticky_sessions::{self, Claim, SessionPins, SessionRule, SessionTable, SessionVerdict},
         view::{
             mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
             PoolFacts, RequestFacts, Session, WorkerId,
@@ -748,6 +748,12 @@ pub trait Scorer: Lifecycle + Debug {
     /// ([`WarmUpRule::list_warming_rows`]). No other stage holds one.
     fn warm_up_rule(&self) -> Option<WarmUpRule> {
         None
+    }
+
+    /// Whether this scorer reads the active decision's session-table pins.
+    /// Built-in `session-affinity` answers `true`; the engine asks once at build.
+    fn reads_session_pins(&self) -> bool {
+        false
     }
 }
 
@@ -1587,6 +1593,44 @@ impl Drop for ShadowRun {
     }
 }
 
+thread_local! {
+    /// Session-table pins armed on the deciding thread while a profile that
+    /// weighs `session-affinity` runs.
+    static ACTIVE_SESSION_PINS: std::cell::Cell<SessionPins> =
+        const { std::cell::Cell::new([WorkerId(0); 2]) };
+}
+
+/// Arms `pins` on the deciding thread until dropped.
+pub(super) struct SessionPinsGuard {
+    was: SessionPins,
+}
+
+impl SessionPinsGuard {
+    #[inline]
+    fn enter(pins: SessionPins) -> Option<Self> {
+        let was = ACTIVE_SESSION_PINS.get();
+        if was == pins {
+            return None;
+        }
+        ACTIVE_SESSION_PINS.set(pins);
+        Some(Self { was })
+    }
+}
+
+impl Drop for SessionPinsGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_SESSION_PINS.set(self.was);
+    }
+}
+
+/// The session-table pins armed for the active decision on this thread, or
+/// empty outside a decision that armed them.
+#[inline]
+pub(crate) fn active_session_pins() -> SessionPins {
+    ACTIVE_SESSION_PINS.get()
+}
+
 /// The open scopes of a pair side's shadow profile for that side's run,
 /// with the thread's mark of the run ([`Engine::open_side_shadow`]). The
 /// fields drop in their order: the scopes close first, and the mark
@@ -1835,6 +1879,15 @@ impl SessionsFound {
     /// Whether the reading is of this request.
     fn is_of(&self, key: u64, facts: &RequestFacts<'_>) -> bool {
         self.key == key && self.now_micros == facts.now_micros && self.seed == facts.seed
+    }
+
+    /// Saves the key's pins read for `facts`.
+    fn record(&mut self, key: u64, facts: &RequestFacts<'_>, pins: SessionPins) {
+        self.key = key;
+        self.now_micros = facts.now_micros;
+        self.seed = facts.seed;
+        self.pins = pins;
+        self.stood = false;
     }
 
     /// Hold no reading.
@@ -8538,23 +8591,23 @@ impl HeadPlaces {
 /// read once when the engine is built. A decision reads the word in one
 /// compare, so a profile that asks nothing pays for no mark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Marks(u16);
+struct Marks(u32);
 
 impl Marks {
     /// A stage holds a [`DecisionScope`] to open.
-    const SCOPED: u16 = 1;
+    const SCOPED: u32 = 1;
     /// The picker leaves the placement to the binding's sessions assignment
     /// ([`Picker::by_assignment`]).
-    const BY_ASSIGNMENT: u16 = 1 << 1;
+    const BY_ASSIGNMENT: u32 = 1 << 1;
     /// The picker draws first and every other stage answers row by row
     /// ([`draws_first`]): a pool of [`DRAW_FROM`] rows or more is decided by
     /// the rows drawn. It asks nothing before the profile's run.
-    const DRAWS_FIRST: u16 = 1 << 2;
+    const DRAWS_FIRST: u32 = 1 << 2;
     /// The rows a host named join the rows the picker draws
     /// ([`Picker::joined_by_named`]): such a profile draws for a request
     /// that names rows in the column's place, and for no other. Set only
     /// beside [`Self::DRAWS_FIRST`].
-    const JOINED: u16 = 1 << 3;
+    const JOINED: u32 = 1 << 3;
     /// The profile's leading stages are ranks ([`Order`]) and nothing else
     /// is asked before its run: a plain decision over a pool of
     /// [`RANK_FROM`] rows or more, each said to hold a report
@@ -8563,24 +8616,24 @@ impl Marks {
     /// ([`Self::JOINED`]) that request is the draw's, and every other is
     /// the ranks'. Never set on a profile that draws for every request:
     /// the draw is asked first there.
-    const RANKED: u16 = 1 << 4;
+    const RANKED: u32 = 1 << 4;
     /// The plain ring alone places a keyed request by its session key:
     /// under a binding that steers, such a request keeps its key's worker
     /// over the overload veto ([`Engine::keep`]), where the kept key's test
     /// passes it ([`vetoed::keeps_its_key`]). The validator sets it for
     /// that one shape of profile, no stage does ([`Self::with_key`]).
-    const KEYED: u16 = 1 << 5;
+    const KEYED: u32 = 1 << 5;
     /// The scope of a profile under the key's mark: its [`Self::SCOPED`]
     /// word stands here. A decision's opening then asks the scope's and the
     /// assignment's marks as it does without a key, and the key's arm opens
     /// the scope.
-    const KEYED_SCOPE: u16 = 1 << 6;
+    const KEYED_SCOPE: u32 = 1 << 6;
     /// The picker's unit is the engine ([`Picker::unit`]): a pool whose host
     /// lists its engines ([`PoolFacts::engines`]) is decided over them
     /// ([`run_engines`]), at any size. Set only beside
     /// [`Self::DRAWS_FIRST`]: the rows such a decision reads are handed to
     /// the stages as a draw's.
-    const ENGINES: u16 = 1 << 7;
+    const ENGINES: u32 = 1 << 7;
     /// The profile's one scorer places a request by itself
     /// ([`Scorer::own`]) and has a weight above zero whose share of itself
     /// is finite ([`WeightedScorer::sole_share`]), every filter answers
@@ -8591,21 +8644,21 @@ impl Marks {
     /// whole pass no score to order by, and the profile runs. Under the
     /// mark a request that carries a session key, over a pool whose host
     /// lists its engines, is the scorer's to place ([`run_owned`]).
-    const OWNS: u16 = 1 << 8;
+    const OWNS: u32 = 1 << 8;
     /// A stage may refuse a request by a report of leases
     /// ([`Filter::refuses_by_reports`]). The engine's run reads nothing of
     /// it: the decision's host does, by its one lookup
     /// ([`Engine::reads_for`]).
-    const BY_REPORTS: u16 = 1 << 9;
+    const BY_REPORTS: u32 = 1 << 9;
     /// A scorer places a request at the place stated for its routing
     /// value's own text on a lent ring ([`Scorer::places_by_key_text`]).
     /// The engine's run reads nothing of it: what makes the request does,
     /// by its one lookup ([`Engine::states_key_place`]).
-    const KEY_PLACE: u16 = 1 << 10;
+    const KEY_PLACE: u32 = 1 << 10;
     /// A scorer reads a ring ([`Needs::ring`](crate::document::spec::Needs::ring))
     /// and places by another text than the routing value's own: the place
     /// stated for that text is not its place. Read by the same lookup.
-    const OTHER_PLACE: u16 = 1 << 11;
+    const OTHER_PLACE: u32 = 1 << 11;
     /// The profile draws for every request and its picker keeps an order
     /// it takes turns of ([`Picker::takes_turns`]). The row its draw lands
     /// on is its rule's answer, where another picker's draw is a faster
@@ -8614,17 +8667,17 @@ impl Marks {
     /// ([`PoolFacts::word`]), and of a session its rule leaves to the
     /// profile ([`Engine::pool_turn`]). One read tells a decision so,
     /// where the picker's own answer is a call.
-    const TURNS: u16 = 1 << 12;
+    const TURNS: u32 = 1 << 12;
     /// A scorer weighs load against affinity by a gate of its own
     /// ([`Scorer::balances_load_against_affinity`]). A pair's decision
     /// reads it for its prefill profile ([`Engine::weighs`]). No single
     /// decision does: each of its masked reads names other marks.
-    const WEIGHS: u16 = 1 << 13;
+    const WEIGHS: u32 = 1 << 13;
     /// A filter declares the ring need ([`Filter::needs`]). The run of a
     /// pair side's shadow that is lent a ring reads it: it asks its
     /// lender ahead of such a profile's filter half ([`run_side_lent`]).
     /// No other decision reads it.
-    const RING_FILTER: u16 = 1 << 14;
+    const RING_FILTER: u32 = 1 << 14;
     /// The profile draws ([`draws_first`]) under a scorer that weighs
     /// every holder of a request ([`Scorer::weighs_every_holder`]): its
     /// lists are named whole, and it draws for a request that names rows,
@@ -8633,7 +8686,11 @@ impl Marks {
     /// place of [`Self::DRAWS_FIRST`] and [`Self::JOINED`], never beside
     /// either: whatever reads those two alone reads such a profile as one
     /// that does not draw.
-    const EVERY_HOLDER: u16 = 1 << 15;
+    const EVERY_HOLDER: u32 = 1 << 15;
+    /// A scorer reads the active decision's session-table pins
+    /// ([`Scorer::reads_session_pins`]). Never set beside
+    /// [`Self::BY_ASSIGNMENT`], whose picker does not score.
+    const SESSION_AFFINITY: u32 = 1 << 16;
 
     fn of(profile: &Profile, order: Order) -> Self {
         let scoped = if profile.scoped() { Self::SCOPED } else { 0 };
@@ -8721,13 +8778,33 @@ impl Marks {
         } else {
             0
         };
+        let session_affinity = if by_assignment == 0
+            && profile
+                .scorers
+                .iter()
+                .any(|stage| stage.scorer.reads_session_pins())
+        {
+            Self::SESSION_AFFINITY
+        } else {
+            0
+        };
         // The three marks no run of the engine reads.
         let for_hosts = by_reports | key_place | other_place;
         // What says when the profile draws, and how.
         let draws = draws_first | joined | every_holder | turns;
         // The two marks a pair's decision alone reads.
         let for_pairs = weighs | ring_filter;
-        Self(scoped | by_assignment | draws | ranked | engines | owns | for_hosts | for_pairs)
+        Self(
+            scoped
+                | by_assignment
+                | draws
+                | ranked
+                | engines
+                | owns
+                | for_hosts
+                | for_pairs
+                | session_affinity,
+        )
     }
 
     /// A profile whose requests take their list's own turn first.
@@ -8752,10 +8829,16 @@ impl Marks {
         self.0 & Self::RING_FILTER != 0
     }
 
+    /// A scorer that reads the active decision's session-table pins.
+    const fn session_affinity(self) -> bool {
+        self.0 & Self::SESSION_AFFINITY != 0
+    }
+
     /// Whether no stage asks anything before the profile's run: no scope
-    /// to open, no assignment that places, no key that lifts the veto.
+    /// to open, no assignment that places, no key that lifts the veto, and
+    /// no `session-affinity` scorer.
     const fn asks_nothing_first(self) -> bool {
-        self.0 & (Self::SCOPED | Self::BY_ASSIGNMENT | Self::KEYED) == 0
+        self.0 & (Self::SCOPED | Self::BY_ASSIGNMENT | Self::KEYED | Self::SESSION_AFFINITY) == 0
     }
 
     /// A scope to open, under the key's mark or under none.
@@ -8815,9 +8898,9 @@ impl Marks {
         own != 0 && live != 0 && own != live
     }
 
-    /// A scope to open and no key's mark: the opening's first arm.
+    /// A scope to open with neither the key's mark nor `session-affinity`.
     const fn opens_first(self) -> bool {
-        self.0 & Self::SCOPED != 0
+        self.0 & (Self::SCOPED | Self::SESSION_AFFINITY) == Self::SCOPED
     }
 
     /// What may stand ahead of the profile's whole pass in a plain
@@ -8830,7 +8913,7 @@ impl Marks {
     /// decision asks once, so a profile that neither draws nor ranks pays
     /// the one compare it paid before the third mark, and one that draws
     /// for every request reads `DRAWS_FIRST` alone: it holds no rank mark.
-    const fn ahead(self) -> u16 {
+    const fn ahead(self) -> u32 {
         self.0 & (Self::DRAWS_FIRST | Self::JOINED | Self::EVERY_HOLDER | Self::RANKED)
     }
 
@@ -8851,7 +8934,7 @@ impl Marks {
     /// ([`Self::ahead`]), whether the picker's unit is the engine and
     /// whether the scorer places a request by itself. A profile that asks
     /// none of it pays the one compare it paid for the draw and the ranks.
-    const fn first(self) -> u16 {
+    const fn first(self) -> u32 {
         let draws = Self::DRAWS_FIRST | Self::JOINED | Self::EVERY_HOLDER;
         self.0 & (draws | Self::RANKED | Self::ENGINES | Self::OWNS)
     }
@@ -8873,7 +8956,7 @@ impl Marks {
     /// A picker that leaves the placement to its rule asks no stage where a
     /// key goes, so its marks stand as they are.
     const fn with_key(self) -> Self {
-        if self.by_assignment() {
+        if self.by_assignment() || self.session_affinity() {
             return self;
         }
         let scope = if self.0 & Self::SCOPED != 0 {
@@ -14291,6 +14374,18 @@ impl Engine {
                     .assign::<true>(profile, index, *placing, facts, pool, set, cx, scratch);
             }
             None
+        } else if marks.session_affinity() {
+            if !facts.session_key.is_none() {
+                return self.decide_with_session_affinity::<KEEPS>(
+                    binding, index, profile, *placing, facts, pool, set, cx, scratch,
+                );
+            }
+            if marks.scoped() && unwritten() {
+                return rows_not_written(bare, index);
+            }
+            marks
+                .scoped()
+                .then(|| profile.open(facts, candidates, pool))
         } else {
             // The key's mark: a keyed request keeps its key's worker over
             // the overload veto, where the binding steers.
@@ -14598,6 +14693,9 @@ impl Engine {
                 profile, index, rule, placing, facts, pool, set, cx, scratch,
             ));
         }
+        if marks.session_affinity() && keyed {
+            return Some(self.shadow_session_affinity(index, facts, pool, set, cx, scratch));
+        }
         let buf = &mut scratch.single;
         if !pool.engines.is_empty() {
             if marks.engines() {
@@ -14822,6 +14920,145 @@ impl Engine {
         })
     }
 
+    /// Reads the live decision's session pins once, saves the snapshot
+    /// (including misses) when `keep` is true, and arms them on this thread.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn arm_live_pins(
+        &self,
+        facts: &RequestFacts<'_>,
+        keep: bool,
+        decode: bool,
+        scratch: &mut Scratch,
+    ) -> Option<SessionPinsGuard> {
+        let key = facts.session();
+        let pins = self.sessions.pins_at(key, facts.now_micros);
+        if keep {
+            let found = if decode {
+                &mut scratch.decode_found
+            } else {
+                &mut scratch.sessions_found
+            };
+            found.record(key.get(), facts, pins);
+            #[cfg(debug_assertions)]
+            {
+                scratch.kept_last = true;
+            }
+        }
+        SessionPinsGuard::enter(pins)
+    }
+
+    /// Arms a shadow decision's session pins from the live decision's saved
+    /// snapshot when it matches `facts`, otherwise from the session table.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn arm_shadow_pins(
+        &self,
+        facts: &RequestFacts<'_>,
+        decode: bool,
+        scratch: &Scratch,
+    ) -> Option<SessionPinsGuard> {
+        let key = facts.session();
+        let found = if decode {
+            scratch.decode_found
+        } else {
+            scratch.sessions_found
+        };
+        let pins = if found.is_of(key.get(), facts) {
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                scratch.kept_last,
+                "the shadow takes a reading behind a plain decision"
+            );
+            found.pins
+        } else {
+            self.sessions.pins_at(key, facts.now_micros)
+        };
+        SessionPinsGuard::enter(pins)
+    }
+
+    /// [`Self::decide_as`] for a keyed profile that weighs `session-affinity`.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the single decision's resolved binding and inputs, out of line from decide_as"
+    )]
+    fn decide_with_session_affinity<const KEEPS: bool>(
+        &self,
+        binding: &Binding,
+        index: u16,
+        profile: &Profile,
+        placing: Assignment,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        set: Set<'_>,
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        let marks = self.marks[usize::from(index)];
+        if marks.scoped() && !cx.stalled.is_empty() {
+            let bare = Trace {
+                seed: facts.seed,
+                generation: pool.generation,
+                ..Trace::default()
+            };
+            return rows_not_written(bare, index);
+        }
+        let _opened = marks
+            .scoped()
+            .then(|| profile.open(facts, set.candidates, pool));
+        if let Some(rule) = binding.sessions {
+            if binding.plan == Plan::Single {
+                return self.decide_session::<false, KEEPS>(
+                    profile, index, &rule, placing, facts, pool, set, cx, scratch,
+                );
+            }
+        }
+        if matches!(
+            (binding.plan, facts.phase),
+            (Plan::Epd { .. }, Phase::Encode)
+        ) {
+            return run_encode(profile, index, facts, pool, set, cx, &mut scratch.single);
+        }
+        let _pins = self.arm_live_pins(facts, KEEPS, false, scratch);
+        self.run_session_affinity(index, facts, pool, set, cx, &mut scratch.single)
+    }
+
+    /// Runs an unruled, keyed shadow profile that weighs `session-affinity`.
+    #[cold]
+    #[inline(never)]
+    fn shadow_session_affinity(
+        &self,
+        index: u16,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        set: Set<'_>,
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        let _pins = self.arm_shadow_pins(facts, false, scratch);
+        self.run_session_affinity(index, facts, pool, set, cx, &mut scratch.single)
+    }
+
+    fn run_session_affinity(
+        &self,
+        index: u16,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        set: Set<'_>,
+        cx: &Constraints<'_>,
+        buf: &mut Buffers,
+    ) -> Decision {
+        if self.marks[usize::from(index)].ranked()
+            && set.candidates.len() >= DRAW_FROM
+            && reports_stand(self, facts, pool, set.candidates, cx)
+        {
+            return run_ranked(self, index, facts, pool, set, cx, buf);
+        }
+        run_whole_for_caller(self, index, facts, pool, set, cx, buf)
+    }
+
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -14944,12 +15181,7 @@ impl Engine {
             // The table's answer to a claim that is not taken is kept
             // where this decision takes it, and the shadow takes it at
             // the same step.
-            let reading = &mut scratch.sessions_found;
-            reading.key = key.get();
-            reading.now_micros = facts.now_micros;
-            reading.seed = facts.seed;
-            reading.pins = pins;
-            reading.stood = false;
+            scratch.sessions_found.record(key.get(), facts, pins);
         }
         // The first pin the filters kept, by the pins' order.
         let owner = pins
@@ -14959,6 +15191,10 @@ impl Engine {
         if let Some(i) = owner {
             let c = &candidates[i as usize];
             if Self::at_cap(rule, c) {
+                let _pins = self.marks[usize::from(index)]
+                    .session_affinity()
+                    .then(|| SessionPinsGuard::enter(pins))
+                    .flatten();
                 // At the cap: the stages place the request again, over every
                 // candidate the filters kept.
                 if let Some(respilled) = self.respill(
@@ -15006,6 +15242,10 @@ impl Engine {
                 return shed;
             }
         }
+        let session_affinity = self.marks[usize::from(index)].session_affinity();
+        let _pins = session_affinity
+            .then(|| SessionPinsGuard::enter(pins))
+            .flatten();
         let mut decision = self.place(profile, index, placing, facts, pool, set, cx, buf);
         if let Decision::Pick(pick) = &mut decision {
             // Under any assignment but `delegate` the rule's own stage
@@ -15116,6 +15356,9 @@ impl Engine {
                                 &mut pick.targets,
                             );
                             if Self::at_cap(rule, c) {
+                                let _standing_pins = session_affinity
+                                    .then(|| SessionPinsGuard::enter(held))
+                                    .flatten();
                                 if let Some(handed) = self.hand_on::<KEPT>(
                                     profile, index, rule, placing, facts, pool, set, cx, buf,
                                     all_vetoed, owner,

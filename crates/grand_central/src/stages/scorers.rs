@@ -11,7 +11,8 @@ use crate::{
     document::spec::{CostMargin, Needs, Unreported},
     engine::{
         decision::{Decision, Overlap, Target},
-        framework::{DecisionScope, ScoreFront, ScoreSpread, Scorer, TieBand},
+        framework::{active_session_pins, DecisionScope, ScoreFront, ScoreSpread, Scorer, TieBand},
+        sticky_sessions::SessionPins,
         view::{Candidate, LoadReportCutoff, LoadRow, PoolFacts, RequestFacts, WorkerId},
         warm_up::WarmUpRule,
     },
@@ -226,6 +227,10 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
     fn said(&self, facts: &RequestFacts<'_>, candidates: &[Candidate], row: u32) -> Overlap {
         self.stage.said(facts, candidates, row)
     }
+
+    fn reads_session_pins(&self) -> bool {
+        self.stage.reads_session_pins()
+    }
 }
 
 /// The rows whose least and greatest cost are found by compares
@@ -320,6 +325,53 @@ impl Scorer for LeastRequests {
     }
 }
 
+/// Scores `kept` against the decision's active session pins (preferred first,
+/// failover only when no preferred survivor matches) and any host-set
+/// [`Candidate::session_hit`] flag.
+fn score_session_affinity(
+    pins: SessionPins,
+    candidates: &[Candidate],
+    kept: &[u32],
+    out: &mut [f32],
+) -> TieBand {
+    let [preferred, failover] = pins;
+    if preferred == WorkerId(0) && failover == WorkerId(0) {
+        for (o, &i) in out.iter_mut().zip(kept) {
+            *o = f32::from(u8::from(candidates[i as usize].session_hit));
+        }
+        return TieBand::NORMALIZED;
+    }
+    let (mut hit_preferred, mut failover_at, mut failover_multi) = (false, usize::MAX, false);
+    for (at, (o, &i)) in out.iter_mut().zip(kept).enumerate() {
+        let row = &candidates[i as usize];
+        let is_preferred = preferred != WorkerId(0) && row.id == preferred;
+        if row.session_hit || is_preferred {
+            *o = 1.0;
+            hit_preferred |= is_preferred;
+        } else if failover != WorkerId(0) && row.id == failover {
+            *o = 1.0;
+            failover_multi |= failover_at != usize::MAX;
+            failover_at = failover_at.min(at);
+        } else {
+            *o = 0.0;
+        }
+    }
+    // Preferred outranks failover when both survive: clear failover's credit.
+    if hit_preferred && failover_at != usize::MAX {
+        if failover_multi {
+            for (o, &i) in out.iter_mut().zip(kept) {
+                let row = &candidates[i as usize];
+                if !row.session_hit && row.id == failover && row.id != preferred {
+                    *o = 0.0;
+                }
+            }
+        } else {
+            out[failover_at] = 0.0;
+        }
+    }
+    TieBand::NORMALIZED
+}
+
 /// The owner of the request's session key scores `1.0`, every other `0.0`.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
@@ -332,26 +384,28 @@ impl Scorer for SessionAffinity {
         "session-affinity"
     }
 
-    // Scores by the session's hit on a row.
+    // Scores by the session's pin or row flag.
     fn refuses_by_reports(&self) -> bool {
         false
     }
 
+    fn reads_session_pins(&self) -> bool {
+        true
+    }
+
     fn score(
         &self,
-        _: &RequestFacts<'_>,
+        facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        for (o, &i) in out.iter_mut().zip(kept) {
-            *o = if candidates[i as usize].session_hit {
-                1.0
-            } else {
-                0.0
-            };
-        }
-        TieBand::NORMALIZED
+        let pins = if facts.session_key.is_none() {
+            [WorkerId(0); 2]
+        } else {
+            active_session_pins()
+        };
+        score_session_affinity(pins, candidates, kept, out)
     }
 
     fn needs(&self) -> Needs {

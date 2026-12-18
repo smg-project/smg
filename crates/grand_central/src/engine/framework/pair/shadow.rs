@@ -273,7 +273,8 @@ impl Engine {
         // of the side that follows reads the answer.
         let asked = OnceCell::new();
         let lent = || *asked.get_or_init(|| self.side_ring_profile(at, side).and_then(lends));
-        let ahead = self.marks[usize::from(index)].ring_filter();
+        let marks = self.marks[usize::from(index)];
+        let ahead = marks.ring_filter();
         // What the hard filters asked outside a run of the side are shown:
         // the lender's answer where a filter of the profile declares the
         // ring need, as in that run.
@@ -291,6 +292,10 @@ impl Engine {
                 // path out of this arm.
                 let _scope =
                     self.side_scope::<SHOWN>(index, &mut prefill_facts, prefills, pool, cx)?;
+                let _pins =
+                    (!placed && marks.session_affinity() && !prefill_facts.session_key.is_none())
+                        .then(|| self.arm_shadow_pins(&prefill_facts, false, scratch))
+                        .flatten();
                 // The prefills the live prefill profile was shown: the
                 // classes with a partner stand in the scratch as the
                 // pair's decision left them ([`Self::decide_pair`]). The
@@ -432,6 +437,10 @@ impl Engine {
                 // prefill's above: opened behind every none of the arm.
                 let _scope =
                     self.side_scope::<SHOWN>(index, &mut decode_facts, decodes, pool, decode_cx)?;
+                let _pins =
+                    (!placed && marks.session_affinity() && !decode_facts.session_key.is_none())
+                        .then(|| self.arm_shadow_pins(&decode_facts, true, scratch))
+                        .flatten();
                 if defaulted == LiftedVeto::None || vetoed != entry.vetoed {
                     // A different rule can change which veto the default
                     // lifts. Ask it over the partners the live pair read.
@@ -637,6 +646,10 @@ impl Engine {
                 scratch,
             ));
         }
+        let marks = self.marks[usize::from(index)];
+        let _pins = (marks.session_affinity() && !decode_facts.session_key.is_none())
+            .then(|| self.arm_shadow_pins(&decode_facts, true, scratch))
+            .flatten();
         Some(run_side_lent(
             profile,
             index,
@@ -646,7 +659,7 @@ impl Engine {
             decode_cx,
             &mut scratch.decode,
             first_decode.filter(|_| keeps_its_first(profile)),
-            self.marks[usize::from(index)].ring_filter(),
+            marks.ring_filter(),
             &lent,
         ))
     }

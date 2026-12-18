@@ -448,6 +448,12 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
     fn scope(&self) -> Option<&dyn DecisionScope> {
         Some(self.bound.as_ref())
     }
+
+    fn reads_session_pins(&self) -> bool {
+        self.fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.reads_session_pins())
+    }
 }
 
 /// The plugin's `pick` stage: the plugin names one surviving position, the
