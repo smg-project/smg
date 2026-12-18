@@ -1,7 +1,5 @@
-//! SSE infrastructure for Anthropic streaming responses
-//!
-//! Provides SSE frame parsing, event formatting, stream wrappers,
-//! and the core stream consumption logic used by the streaming processor.
+//! SSE infrastructure for Anthropic streaming: response building, event emission, and
+//! `consume_and_forward`, which reads an upstream stream and relays it to the client.
 
 use std::{borrow::Cow, fmt, io};
 
@@ -26,15 +24,10 @@ use crate::{
     sse::{SseDecodeError, SseDecoder, SseEncodeError, SseEncoder, SseFrame},
 };
 
-// ============================================================================
-// Constants
-// ============================================================================
-
 /// Sentinel error string returned when the downstream SSE client disconnects.
 pub(crate) const CLIENT_DISCONNECTED_ERROR: &str = "Client disconnected";
 
-/// Why `consume_and_forward` stopped before the upstream stream's end. The
-/// text is the one the loop reported before the variants existed.
+/// Why `consume_and_forward` stopped before the upstream stream's end.
 #[derive(Debug)]
 pub(crate) enum StreamFailure {
     /// The client went away: nothing to count against the worker.
@@ -43,9 +36,8 @@ pub(crate) enum StreamFailure {
     Timeout(String),
     /// The upstream connection failed under the read.
     Read(String),
-    /// The upstream answered bytes the forwarder could not read: a frame
-    /// that is not UTF-8, data that is not JSON, a buffer past its bound, a
-    /// block index past the maximum.
+    /// The upstream sent bytes the forwarder could not read: a non-UTF-8 frame, non-JSON
+    /// data, a buffer past its bound, or a block index past the maximum.
     BadFrame(String),
 }
 
@@ -70,25 +62,16 @@ const MAX_UPSTREAM_BLOCK_INDEX: u32 = 1024;
 /// Prevents unbounded memory growth from a stream of deltas.
 const MAX_BLOCK_ACCUMULATION_SIZE: usize = 10 * 1024 * 1024;
 
-// ============================================================================
-// Public types
-// ============================================================================
-
-/// Result from consuming an upstream SSE stream.
 pub(crate) struct StreamConsumeResult {
     pub iteration: IterationResult,
     pub usage: Option<MessageDeltaUsage>,
 }
 
-// ============================================================================
-// SSE Response Builder
-// ============================================================================
-
 /// Build an SSE response from a status, upstream headers, and body stream.
 ///
-/// The upstream headers cross through the relay's shared block-list
-/// (`should_forward_header_no_alloc`); the three headers the builder sets itself
-/// and the upstream's `content-length` (the body here is a fresh stream) stay out.
+/// Upstream headers pass the relay's shared block-list (`should_forward_header_no_alloc`),
+/// except `content-type`, `cache-control` (set here) and `content-length` (the body is a
+/// fresh stream).
 pub(crate) fn build_sse_response(
     status: StatusCode,
     upstream_headers: HeaderMap,
@@ -115,13 +98,7 @@ pub(crate) fn build_sse_response(
     })
 }
 
-// ============================================================================
-// SSE event formatting and sending
-// ============================================================================
-
-/// Format and send an SSE event through the channel.
-///
-/// Returns `true` if the send succeeded, `false` if the receiver was dropped.
+/// Format and send an SSE event; `false` if the receiver was dropped.
 pub(crate) async fn send_event(
     tx: &mpsc::Sender<Result<Bytes, io::Error>>,
     enc: &mut SseEncoder,
@@ -141,7 +118,6 @@ fn format_sse_event(enc: &mut SseEncoder, event_type: &str, data: &Value) -> Byt
         })
 }
 
-/// Send an SSE error event.
 pub(crate) async fn send_error(
     tx: &mpsc::Sender<Result<Bytes, io::Error>>,
     enc: &mut SseEncoder,
@@ -167,7 +143,6 @@ pub(crate) async fn emit_mcp_tool_result(
 ) -> bool {
     let index = *global_index;
 
-    // content_block_start with mcp_tool_result
     let block_start = serde_json::json!({
         "type": "content_block_start",
         "index": index,
@@ -186,7 +161,6 @@ pub(crate) async fn emit_mcp_tool_result(
         return false;
     }
 
-    // content_block_stop
     let block_stop = serde_json::json!({
         "type": "content_block_stop",
         "index": index
@@ -235,10 +209,6 @@ pub(crate) async fn emit_final(
         debug!("Failed to send message_stop — channel closed");
     }
 }
-
-// ============================================================================
-// Stream consumption
-// ============================================================================
 
 /// Consume an upstream SSE byte stream, parsing events and forwarding them
 /// (with transformations) to the client.
@@ -311,11 +281,6 @@ where
     Ok(processor.into_result())
 }
 
-// ============================================================================
-// Internal: Block accumulator
-// ============================================================================
-
-/// Accumulator for a content block being streamed.
 enum BlockAccumulator {
     Text {
         text: String,
@@ -329,17 +294,15 @@ enum BlockAccumulator {
         thinking: String,
         signature: String,
     },
-    /// Passthrough for block types that don't need delta accumulation
-    /// (e.g. server_tool_use, tool_search_tool_result, tool_reference).
-    /// Stores the raw `content_block` JSON from content_block_start.
+    /// Block types that need no delta accumulation (e.g. `server_tool_use`,
+    /// `tool_reference`): holds the raw `content_block` JSON from `content_block_start`.
     Passthrough {
         content_block: Value,
     },
 }
 
 impl BlockAccumulator {
-    /// Create a new accumulator for the given content block type and
-    /// optional raw `content_block` JSON from `content_block_start`.
+    /// `content_block` is the raw JSON from `content_block_start`, kept only by `Passthrough`.
     fn for_type(block_type: &str, content_block: Option<Value>) -> Self {
         match block_type {
             "thinking" => Self::Thinking {
@@ -349,14 +312,13 @@ impl BlockAccumulator {
             "text" => Self::Text {
                 text: String::new(),
             },
-            // Block types that are forwarded as-is without delta accumulation
             _ => Self::Passthrough {
                 content_block: content_block.unwrap_or(Value::Null),
             },
         }
     }
 
-    /// Accumulate a streaming delta into this block.
+    /// A delta that would take a field past `MAX_BLOCK_ACCUMULATION_SIZE` is dropped.
     fn accumulate_delta(&mut self, delta: &Value) {
         let delta_type = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match self {
@@ -446,11 +408,9 @@ impl BlockAccumulator {
                 None,
             ),
             Self::Passthrough { content_block } => {
-                // Deserialize the raw content_block JSON into a ContentBlock:
-                // any object reads, a kind this build does not know as
-                // `ContentBlock::Other`. A block that is no object (an event
-                // without its `content_block`, read as null) falls back to
-                // empty text.
+                // Any object deserializes (a kind this build does not know becomes
+                // `ContentBlock::Other`); a non-object (an event without its
+                // `content_block`, read as null) falls back to empty text.
                 match serde_json::from_value::<ContentBlock>(content_block.clone()) {
                     Ok(block) => (block, None),
                     Err(e) => {
@@ -472,15 +432,8 @@ impl BlockAccumulator {
     }
 }
 
-// ============================================================================
-// Internal: SSE event processor
-// ============================================================================
-
-/// Processes SSE events from the upstream worker, transforming and forwarding
-/// them to the client with index remapping and tool_use → mcp_tool_use conversion.
-///
-/// Generic over `F` to decouple from `McpToolSession` — the closure resolves
-/// tool names to MCP server labels.
+/// Forwards the upstream's SSE events to the client with index remapping and
+/// tool_use → mcp_tool_use conversion. `F` resolves a tool name to its MCP server label.
 struct EventProcessor<'a, F> {
     tx: &'a mpsc::Sender<Result<Bytes, io::Error>>,
     enc: &'a mut SseEncoder,
@@ -522,7 +475,6 @@ where
         }
     }
 
-    /// Consume the accumulated result.
     fn into_result(self) -> StreamConsumeResult {
         StreamConsumeResult {
             iteration: self.result,
@@ -530,7 +482,7 @@ where
         }
     }
 
-    /// Send an SSE event to the client, returning `Err` on disconnect.
+    /// `Err` when the client has disconnected.
     async fn send(&mut self, event_type: &str, data: &Value) -> Result<(), StreamFailure> {
         if !send_event(self.tx, self.enc, event_type, data).await {
             return Err(StreamFailure::ClientGone);
@@ -538,7 +490,6 @@ where
         Ok(())
     }
 
-    /// Process a single SSE event from the upstream worker.
     async fn process(&mut self, event_type: &str, data: &str) -> Result<(), StreamFailure> {
         let mut parsed: Value = serde_json::from_str(data)
             .map_err(|e| StreamFailure::BadFrame(format!("Failed to parse SSE data: {e}")))?;
@@ -599,7 +550,7 @@ where
             self.emit_mcp_tool_use_start(&content_block, upstream_index, client_index)
                 .await?;
         } else {
-            // Initialize accumulator before mutating parsed (block_type borrows parsed)
+            // Before mutating `parsed`: `block_type` borrows it.
             let raw_block = parsed.get("content_block").cloned();
             self.upstream_blocks[upstream_index as usize] =
                 BlockAccumulator::for_type(block_type, raw_block);
@@ -657,7 +608,7 @@ where
         let upstream_index = parsed.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let client_index = self.index_base + upstream_index;
 
-        // Accumulate before mutating (we need to read delta first)
+        // Accumulate first: the delta is read before `parsed` is mutated.
         if let Some(delta) = parsed.get("delta") {
             if let Some(block) = self.upstream_blocks.get_mut(upstream_index as usize) {
                 block.accumulate_delta(delta);
@@ -692,8 +643,7 @@ where
         Ok(())
     }
 
-    /// Handle a `message_delta` event: capture stop_reason and usage
-    /// (not forwarded — we emit our own combined delta at the end).
+    /// Captures stop_reason and usage; not forwarded, `emit_final` sends the combined delta.
     fn handle_message_delta(&mut self, parsed: &Value) {
         if let Some(delta) = parsed.get("delta") {
             if let Some(stop_str) = delta.get("stop_reason").and_then(|v| v.as_str()) {
@@ -706,10 +656,6 @@ where
         }
     }
 }
-
-// ============================================================================
-// SSE frame resolution
-// ============================================================================
 
 /// Resolve a decoded [`SseFrame`] into `(event_type, data)` pair.
 fn resolve_event(frame: SseFrame<'_>) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
@@ -727,10 +673,6 @@ fn resolve_event(frame: SseFrame<'_>) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
 
     Some((event_type, frame.data))
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 #[path = "../../tests/unit/anthropic/sse/tests.rs"]

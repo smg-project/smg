@@ -195,11 +195,10 @@ fn counted(log: Log) -> (Log, Arc<AtomicUsize>) {
 
 #[test]
 fn a_slot_is_at_most_120_bytes_and_a_membership_row_stands_apart() {
-    // The log's bound in bytes is told from these: a ring's slots, and
-    // apart from its slot a membership event's rows (two for a
-    // replacement), each with its strings. A provider's key stands
-    // apart from its row, behind a pointer's two counts. A pairing
-    // descriptor stands apart from its row too.
+    // The log's bound in bytes is told from these: a ring's slots, and apart from its slot a
+    // membership event's rows (two for a replacement), each with its strings. A provider's key
+    // stands apart from its row, behind a pointer's two counts. A pairing descriptor stands
+    // apart from its row too.
     assert!(size_of::<Entry>() <= 120);
     assert!(size_of::<WorkerRow>() <= 376);
     assert!(size_of::<crate::store::ProviderKey>() + 2 * size_of::<usize>() <= 64);
@@ -275,9 +274,8 @@ fn a_term_never_falls_and_only_a_rise_takes_a_position() {
 
 #[test]
 fn a_reader_continues_only_from_a_place_the_log_has_under_its_term() {
-    // A store that wrote before any lease: the position stands under
-    // term 0, which names no term. A standby does not continue from it;
-    // the log's own reader, which read it here, does.
+    // A store that wrote before any lease: the position is under term 0, which names no term.
+    // A standby does not continue from it; the log's own reader, which read it here, does.
     let unled = Log::new(8);
     status(&unled, 1);
     assert_eq!(unled.head(), at(1, 0));
@@ -302,9 +300,8 @@ fn a_reader_continues_only_from_a_place_the_log_has_under_its_term() {
     assert!(!log.holds(at(5, 3)), "past the head");
     assert!(!log.holds(at(3, 0)), "a position that names no term");
     assert!(!log.holds(at(0, 2)), "a term with no position");
-    // The ring of four takes three more and lets its first three writes
-    // go: the last of them is the place before the ring's oldest, under
-    // its own term.
+    // The ring of four takes three more and lets its first three writes go: the last of them
+    // is the place before the ring's oldest, under its own term.
     for epoch in 1..=3 {
         member(&log, epoch);
     }
@@ -430,7 +427,6 @@ fn writers_on_many_threads_leave_dense_positions_under_rising_terms() {
     wanted.extend([TERM; TERMS as usize]);
     wanted.sort_unstable();
     assert_eq!(seen, wanted);
-    // A term's first position is its mark.
     for term in 1..=u64::from(TERMS) {
         let first = entries.iter().find(|entry| entry.at.term == term);
         assert_eq!(
@@ -444,7 +440,6 @@ fn writers_on_many_threads_leave_dense_positions_under_rising_terms() {
 #[test]
 fn the_log_tells_a_write_once_it_is_released() {
     let (log, told) = counted(Log::new(16));
-    // How often the listener was told, beside the head it would read.
     let told = || (told.load(Ordering::Relaxed), log.head());
     // Nothing is told inside a write: the store that wrote says when
     // its locks are let go.
@@ -560,7 +555,6 @@ fn a_read_that_stops_short_of_the_logs_end_sets_no_stamp() {
     }
     log.term_rose(2);
     member(&log, 6);
-    // A full batch: the next reads what it left behind.
     let mut reader = Reader::default();
     assert_eq!(reader.reads(&log, 2), Ok(vec![MEMBER + 1, MEMBER + 2]));
     assert_eq!(reader.reads(&log, 2), Ok(vec![MEMBER + 3, MEMBER + 4]));
@@ -619,16 +613,14 @@ fn a_limited_policy_and_its_replacement_count_even_if_no_sample_reached_the_log(
     }
 }
 
-/// A search from the head answers, for every place of rings of every
-/// small size, full or not, as a count over the whole ring does: the
-/// events at or before the place, and with them whether the ring has the
-/// place under its term.
+/// For every place, in rings of every small size, full or not, a search from the head answers
+/// as a count over the whole ring does: the events at or before it, and whether the ring has it
+/// under its term.
 #[test]
 fn a_search_from_the_head_answers_as_a_count_of_the_whole_ring() {
     for capacity in [1, 2, 3, 5, 16, 64] {
         for pushed in 0..=capacity + 20 {
-            // Places three apart from 10: the ring's events leave
-            // places between them.
+            // Places three apart from 10, so places lie between the ring's events.
             let mut kept = Kept::of(capacity);
             let mut next = 10;
             for _ in 0..pushed {
@@ -659,11 +651,9 @@ fn a_search_from_the_head_answers_as_a_count_of_the_whole_ring() {
     }
 }
 
-/// The search takes its looks by a place's distance from the end, not
-/// by the row's length: one look where nothing follows the place, two
-/// where one event does (one in a row of one), and at most twice the
-/// bits its distance is written in. The bench holds the time of it,
-/// this case its shape.
+/// The search's looks follow a place's distance from the end, not the row's length: one where
+/// nothing follows the place, two where one event does (one in a row of one), and at most twice the
+/// bits its distance is written in. The bench holds the time; this case, the shape.
 #[test]
 fn a_search_from_the_head_takes_its_looks_by_the_distance_from_it() {
     for len in [1usize, 2, 3, 7, 100, 4_096, 65_536] {
@@ -689,11 +679,9 @@ fn a_search_from_the_head_takes_its_looks_by_the_distance_from_it() {
     }
 }
 
-/// What the search of a reader's place hands it is what a count of the
-/// ring finds: for every place of a log, full or not, under its term and
-/// under two others, a reader is handed nothing unless the ring has the
-/// place and every event after it is retained, then the ring's events
-/// after the place. The rejoin's question answers as the hand does.
+/// For every place of a log, full or not, under its term and two others, a reader is handed
+/// nothing unless the ring has the place and retains every event after it; then it is handed the
+/// ring's events after the place, as a count finds. The rejoin's question answers as the hand does.
 #[test]
 fn a_reader_is_handed_what_a_count_of_the_ring_finds_after_its_place() {
     let has = |kept: &Kept, place: Position| {
@@ -890,10 +878,9 @@ fn make(log: &Log, moves: &[Move]) {
 #[test]
 fn a_place_under_no_term_names_one_write_for_as_long_as_the_log_lives() {
     use Move::{Led, Own, Restart, Row, Take};
-    // A reader stands at the last of the first moves, a write of the
-    // store's own under no term. A restart follows: the reader is lost
-    // at every read after it, whatever is written since, and a reader
-    // that starts again at the head reads on.
+    // A reader stands at the last of the first moves, a write of the store's own under no term.
+    // A restart follows: the reader is lost at every read after it, whatever is written since,
+    // and a reader that starts again at the head reads on.
     let walks: [(&str, &[Move], &[Move]); 9] = [
         (
             "one number under another term",
@@ -1041,12 +1028,9 @@ fn the_count_of_adoptions_wraps_and_a_guard_still_reads_its_own() {
     assert_ne!(log.head(), at(2, 3), "a dropped guard's place was taken");
 }
 
-/// The lock is the log's first field, by the order the log declares
-/// (`repr(C)`): a read addresses the ring off the log's own pointer.
-/// With the lock further in, a read keeps the lock's address in a
-/// register of its own, and its loop runs three instructions more an
-/// entry. Left to the compiler, the order follows the ring's size:
-/// eight bytes more moved the lock behind two fields.
+/// With the lock further in, a read keeps the lock's address in a register of its own and its
+/// loop runs three instructions more an entry. Left to the compiler, the order follows the ring's
+/// size: eight bytes more moved the lock behind two fields.
 #[test]
 fn the_logs_lock_is_its_first_field() {
     assert_eq!(std::mem::offset_of!(Log, ring), 0);
@@ -1058,17 +1042,15 @@ fn a_write_of_the_stores_own_takes_no_place_a_guard_holds_and_ends_the_hold() {
         for led in ["a status write", "a member", "a term's start"] {
             let log = Log::new(16);
             apply(&log, at(1, 3), 1);
-            // The store writes of its own while a guard holds the next
-            // place for its leader's event: a poll's answer that was
-            // out when the store stopped leading.
+            // The store writes of its own while a guard holds the next place for its leader's
+            // event: a poll's answer that was out when the store stopped leading.
             let adopting = log.adopt(at(2, 4)).expect("the next position");
             match own {
                 "a status write" => status(&log, 9),
                 _ => member(&log, 9),
             }
-            // It stands where the store's own writes stand, under no
-            // term, and the hold ended with it: the leader's event
-            // lands nowhere, and the log follows no term by it.
+            // It stands where the store's own writes stand, under no term, and the hold ended with
+            // it: the leader's event lands nowhere, and the log follows no term by it.
             match led {
                 "a status write" => status_at(&log, at(2, 4), 2),
                 "a member" => member_at(&log, at(2, 4), 2),
@@ -1113,9 +1095,8 @@ fn an_appliers_write_that_a_take_overtook_stands_as_the_stores_own() {
     for led in ["a status write", "a member", "a term's start"] {
         let log = Log::new(16);
         apply(&log, at(1, 3), 1);
-        // The store takes a lease between the applier's guard and its
-        // write: the tables take the row under the store's own lead,
-        // and no snapshot follows a take.
+        // The store takes a lease between the applier's guard and its write: the tables take
+        // the row under the store's own lead, and no snapshot follows a take.
         let adopting = log.adopt(at(2, 3)).expect("the next position");
         log.term_rose(4);
         match led {
@@ -1123,10 +1104,9 @@ fn an_appliers_write_that_a_take_overtook_stands_as_the_stores_own() {
             "a member" => member_at(&log, at(2, 3), 2),
             _ => log.term_followed(at(2, 3)),
         }
-        // The event landed at no place of its leader's. A row stands
-        // as a write of the store's own under the term taken, so the
-        // log holds what the tables hold; a term's start wrote no row
-        // and takes no place.
+        // The event landed at no place of its leader's. A row stands as a write of the store's
+        // own under the term taken, so the log holds what the tables hold; a term's start wrote no
+        // row and takes no place.
         assert!(!adopting.landed(), "{led}");
         let (places_held, marks_held) = match led {
             "a status write" => (vec![at(1, 3), at(2, 4), at(3, 4)], vec![1, TERM, 2]),
@@ -1332,12 +1312,10 @@ fn a_log_restarted_at_a_snapshots_place_has_no_first_place() {
     assert_eq!(log.first(), None);
 }
 
-/// A log says which places its own line passed and its ring let go: a
-/// place under a term, numbered from where the line started up to the
-/// floor. It says so of no place it cannot tell: one before the line's
-/// start, one the ring still has, one past the head, one under no term.
-/// A restart starts the line at its place, and no number the log held
-/// before it is part of the line.
+/// A log says which places its own line passed and its ring let go: a place under a term,
+/// numbered from where the line started up to the floor. It says so of no place it cannot tell:
+/// one before the line's start, one the ring still has, one past the head, one under no term.
+/// A restart starts the line at its place; no number the log held before it is part of the line.
 #[cfg(feature = "controller")]
 #[test]
 fn a_log_says_which_places_its_line_passed_and_none_that_it_cannot_tell() {
@@ -1570,11 +1548,9 @@ fn a_store_that_follows_writes_under_no_term_until_it_takes_one() {
     }
 }
 
-/// A write names an applier's place or a term of its own, never both:
-/// an applier's write goes by its leader's place. A membership write
-/// that names both stops a debug build where the log would stamp it. A
-/// status handed as a membership write is refused ahead of that, as it
-/// was.
+/// A write names an applier's place or a term of its own, never both: an applier's write goes
+/// by its leader's place. A membership write that names both stops a debug build where the log
+/// would stamp it. A status handed as a membership write is refused ahead of that.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "a write names an applier's place or a term, never both")]
@@ -1666,12 +1642,10 @@ fn a_term_told_while_its_start_is_applied_is_the_leaders_and_no_take() {
     );
 }
 
-/// A write made under a term meets the log's test where its event would
-/// take its place, by each door that takes a term: a status and a
-/// membership write. Under the term the log leads it lands, stamped with
-/// that term. Under a term the log has not been told, under one a later
-/// take left, and under any term while the store follows, it appends
-/// nothing and answers no. A write that names no term lands as before.
+/// A write made under a term meets the log's test where its event would take its place, by
+/// each door that takes a term: a status and a membership write. Under the term the log leads it
+/// lands, stamped with that term. Under a term the log has not been told, under one a later take
+/// left, and under any term while the store follows, it appends nothing and answers no.
 #[test]
 fn a_write_under_a_term_lands_only_while_the_log_leads_that_term() {
     /// A door's write under a term, by its epoch: whether the log took it.
@@ -1681,7 +1655,6 @@ fn a_write_under_a_term_lands_only_while_the_log_leads_that_term() {
         let change = relabel(epoch);
         log.member(None, Some(term), u64::from(epoch), change, None, None)
     };
-    // Each door with the mark its event reads as, above its epoch.
     for (under, mark) in [(drain, 0), (relabels, MEMBER)] {
         let log = Log::new(16);
         assert!(!under(&log, 3, 1), "a term the log has not been told");
@@ -1777,15 +1750,13 @@ fn a_write_refused_for_its_term_ends_no_hold_of_an_applier() {
     assert_eq!(marks(&all(&log)), [TERM, 1, 2]);
 }
 
-/// A status has its own call. One told as a membership change is
-/// refused, under a term the log leads, under one it does not lead and
-/// under none, with either record, with both and with none: the log
-/// answers no and keeps no entry. A refusal is no move of the log and
-/// owes no telling: with no move untold, the release behind these tells
-/// the listener nothing. A refusal ends no applier's hold either: here
-/// the status handed by its own call behind one lands at the place the
-/// guard holds. Refused at that held place, the call tells nothing of
-/// the followed write that stands untold.
+/// A status has its own call. One told as a membership change is refused, under a term the
+/// log leads, under one it does not lead and under none, with either record, with both and with
+/// none: the log answers no and keeps no entry. A refusal is no move of the log and owes no
+/// telling: with no move untold, the release behind these tells the listener nothing. A refusal
+/// ends no applier's hold either: here the status handed by its own call behind one lands at the
+/// place the guard holds. Refused at that held place, the call tells nothing of the followed
+/// write that stands untold.
 #[test]
 fn a_status_told_as_a_membership_change_is_refused_and_keeps_no_entry() {
     let (log, told) = counted(Log::new(16));
@@ -1836,7 +1807,6 @@ fn a_status_told_as_a_membership_change_is_refused_and_keeps_no_entry() {
         }
     }
     assert_eq!(log.head(), at(1, 3), "the term's start alone");
-    // A refusal is no move: with none untold, this release tells nothing.
     log.released();
     assert_eq!(told.load(Ordering::Relaxed), 1, "the term's start alone");
     // The store follows term 4 from here, and a guard holds the next
@@ -1856,15 +1826,11 @@ fn a_status_told_as_a_membership_change_is_refused_and_keeps_no_entry() {
     assert_eq!(marks(&all(&log)), [TERM, 1, 2]);
 }
 
-/// A status refused at the membership call tells the listener nothing,
-/// whatever move stands untold. Here the term's start is untold when
-/// the status comes: the listener hears nothing inside the refused
-/// call, and of the term's start at the release behind it
-/// ([`Journal::released`]).
+/// Whatever move stands untold, here a term's start, the listener hears nothing inside the
+/// refused call, and of the term's start at the release behind it ([`Journal::released`]).
 #[test]
 fn a_status_refused_at_the_membership_call_tells_nothing_inside_it() {
     let (log, told) = counted(Log::new(16));
-    // The term's start is a move that no release has told yet.
     log.term_rose(3);
     assert_eq!(told.load(Ordering::Relaxed), 0, "told at the term's start");
     let (id, from, to) = (WorkerId(7), WorkerStatus::Ready, WorkerStatus::Draining);
