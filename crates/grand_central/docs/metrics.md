@@ -243,10 +243,10 @@ This is the family an embedded gateway publishes, with its labels and their valu
 - The fleet's count is the sum over the replicas' endpoints.
 
 **The engine's own families.**
-The page ends with the families of a spec's admissions, the refusals by reason and name and, last under any spec, `smg_policy_hosts` and `smg_policy_hosts_wait_seconds`.
+The page ends with the families of a spec's admissions, the refusals by reason and name, `smg_policy_hosts`, `smg_policy_hosts_wait_seconds` and `smg_policy_session_table_full_total`.
 The engine writes them as text at each scrape, so the table above lists none, and no recorder of the controller holds one.
-[Admissions](#admissions) and [Refusals by reason and name](#refusals-by-reason-and-name) have them, and [The spec's generation](#the-specs-generation) has those two gauges.
-On the controller's page that gauge reads the count of gateways that its frames stated last.
+[Admissions](#admissions) and [Refusals by reason and name](#refusals-by-reason-and-name) have the first two, [The spec's generation](#the-specs-generation) has the host gauges, and [The session table's size](#the-session-tables-size) has the session counter.
+On the controller's page `smg_policy_hosts` reads the count of gateways that its frames stated last.
 
 ## Plugin stats
 
@@ -293,6 +293,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_cache_placement_entries` | Same | Kept under a hash index: each sweep of the placement maps the gateway lends the engine writes it, as the classic policy's placement sweep does. |
 | `smg_cache_tree_tokens`, `smg_cache_tree_chars`, `smg_cache_tree_tenants` | Same | Kept for the trees the gateway lends the engine. See [The tree sizes](#the-tree-sizes). |
 | `smg_manual_policy_cache_entries` | Same | Kept. Under the engine it shows the size of the engine's session table. See [The session table's size](#the-session-tables-size). |
+| — | `smg_policy_session_table_full_total` | New with the engine: keyed decisions a full session table turned away at lookup. See [The session table's size](#the-session-tables-size). |
 | `smg_cache_aware_prefix_margin_held_total` | — | Open. An embedded successor requires the scorer to report whether the margin held without an extra read. Otherwise the counter ends with classic routing. |
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
@@ -329,6 +330,10 @@ An untraced request has none, nor has a decode picked behind its prefill.
   Neither name is counted there.
 
 - Under a supplied policy document a single request and a pair's side are counted under their profile's own name.
+
+- Custom profile names are capped at 1,024 distinct names per process and 256 bytes each.
+  Overflow or longer names share the label `other` with a profile named `other`.
+  Built-in presets, `encode`, `prefill` and `decode` take no custom slot.
 
 - A request that a controller placed is counted under `controller`, and so is each side of a pair it placed, under any policy document.
 
@@ -448,6 +453,18 @@ It is read from the engine at each scrape.
 - It shows the table of one gateway process.
 
 - A classic gateway's manual policy writes the gauge as before.
+
+`smg_policy_session_table_full_total` is an unlabelled counter of keyed decisions a full session table turned away at lookup.
+Both an embedded gateway and a standalone controller write it at each scrape.
+
+- Each live keyed decision counts once at lookup when the table is full, whether placed or shed.
+  A pair counts each side its rule covers once per decision, and a decode call, which decides the decode side again, counts that side again.
+
+- The series stands at 0 from the first scrape and keeps its count across policy specs for the process's life.
+
+- Restored pins from gateway `HelloPage` frames, late-dispatch writes and shadow decisions are not counted.
+
+- A classic gateway publishes no such family.
 
 ### Shadow decisions
 

@@ -1582,19 +1582,19 @@ pub(crate) fn decide_decode(
             let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
             let list = (reach, records);
-            // The held prefill's place in the list its role lends, as that
-            // list's records index its id ([`row_word`]).
             let mut prefill_position = 0;
-            let placed = |lent: LentList<'_>| {
+            let mut prefill_moved = || {
+                let lent = objects.lent(generation, Role::Prefill);
                 let prefills = front.members_of(lent).records(spec, front.clock());
-                let place = prefills.place_of(prefill);
-                if let Some(at) = place {
-                    prefill_position = at;
-                }
-                place
+                // `held_place` returns `None` only when no row carries `prefill`.
+                let Some(at) = prefills.held_place(prefill, 0) else {
+                    return false;
+                };
+                prefill_position = at;
+                row_moved(objects, generation, prefill, prefill_row, |_| Some(at))
             };
             let decided = match taken_of(decode_places, joins, leaving, list, asking, vetoes) {
-                Taken::Held(_) if row_moved(objects, generation, prefill, prefill_row, placed) => {
+                Taken::Held(_) if prefill_moved() => {
                     let (seed, generation) = (frame.seed(), spec.generation());
                     let gone = shed(ShedReason::NoEndpoints, PREFILL_GONE, seed, generation);
                     Ok(gone.of_side(PairSide::Prefill))

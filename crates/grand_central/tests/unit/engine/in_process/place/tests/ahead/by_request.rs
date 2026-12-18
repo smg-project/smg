@@ -94,10 +94,14 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
     // Mixing a draw and a pick rules out both shortcuts.
     let drawn = by_size("passthrough", "power_of_two");
     assert_eq!(asked_under(&drawn), decided, "a drawn place");
-    // A visible header requires building the header list for the match.
+    // View headers no longer disable early picks; bindings read headers on demand.
     let mut shown = by_size("passthrough", "round_robin");
     shown.view.headers = vec!["x-team".to_owned()];
-    assert_eq!(asked_under(&shown), decided, "a header in the view");
+    assert_eq!(
+        asked_under(&shown),
+        (SingleFirst::Place, true),
+        "a header in the view"
+    );
     let mut sampled = by_size("passthrough", "round_robin");
     sampled.explain.sample = 1;
     assert_eq!(asked_under(&sampled), decided, "a sample kept");
