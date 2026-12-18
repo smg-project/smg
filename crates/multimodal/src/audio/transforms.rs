@@ -781,26 +781,35 @@ fn convolve_rows(
 const EXACT_RESAMPLE_SAMPLE_BITS: i32 = 40;
 /// Fractional bits of the filter coefficient grid (`|coefficient| <= 1`).
 const EXACT_RESAMPLE_COEFFICIENT_BITS: i32 = 62;
+const EXACT_FILTER_WIDTH: f64 = 6.0;
+const EXACT_ROLLOFF: f64 = 0.99;
 
-/// [`bandlimited_resample`]'s filter (Hann-windowed sinc, width 6, rolloff
-/// 0.99, torchaudio's definition) evaluated exactly: the samples and the
-/// coefficients are placed on fixed-point grids and convolved in integer
-/// arithmetic, and each output is rounded to `f32` once.
-///
-/// For a model whose encoder consumes the resampled samples themselves the
-/// rounding of this step is the feature. A floating-point evaluation depends
-/// on the summation order (which differs between implementations and CPU
-/// kernels) and leaves exact cancellations as rounding noise; the integer
-/// convolution computes one rational number for each output, so every
-/// implementation of the same grids rounds to the same `f32`.
+/// Quantized strip target size in `i64` samples (256 KiB), keeping each strip L2-resident.
+const EXACT_RESAMPLE_STRIP_SAMPLES: usize = 32_768;
+
+/// [`bandlimited_resample`]'s Hann-windowed sinc filter (width 6, rolloff 0.99)
+/// evaluated on fixed-point `i64` grids in exact `i128` arithmetic, rounding
+/// each output to `f32` once. Streaming in L2 strips computes the exact same
+/// rational per output as whole-clip quantization regardless of strip layout.
 pub(super) fn bandlimited_resample_exact(
     samples: &[f32],
     src_sample_rate: usize,
     dst_sample_rate: usize,
 ) -> Result<Vec<f32>, TransformError> {
-    const LOWPASS_FILTER_WIDTH: f64 = 6.0;
-    const ROLLOFF: f64 = 0.99;
+    bandlimited_resample_exact_with_strip(
+        samples,
+        src_sample_rate,
+        dst_sample_rate,
+        EXACT_RESAMPLE_STRIP_SAMPLES,
+    )
+}
 
+fn bandlimited_resample_exact_with_strip(
+    samples: &[f32],
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+    strip_target_samples: usize,
+) -> Result<Vec<f32>, TransformError> {
     if src_sample_rate == 0 || dst_sample_rate == 0 {
         return Err(TransformError::ShapeError(
             "audio resampling rates must be positive".to_string(),
@@ -814,10 +823,10 @@ pub(super) fn bandlimited_resample_exact(
     let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
     let orig_freq = src_sample_rate / gcd;
     let new_freq = dst_sample_rate / gcd;
-    let base_freq = orig_freq.min(new_freq) as f64 * ROLLOFF;
-    let width = (LOWPASS_FILTER_WIDTH * orig_freq as f64 / base_freq).ceil() as usize;
+    let base_freq = orig_freq.min(new_freq) as f64 * EXACT_ROLLOFF;
+    let width = (EXACT_FILTER_WIDTH * orig_freq as f64 / base_freq).ceil() as usize;
     // The shared bounds refuse an impractical rate before anything is built;
-    // the kernel bound is also what keeps the accumulator below in range.
+    // the kernel bound (`MAX_RESAMPLE_KERNEL_LEN`) also keeps `i128` sums under 2^114.
     let (kernel_len, _) =
         resample_kernel_size(src_sample_rate, dst_sample_rate, orig_freq, new_freq, width)?;
 
@@ -835,8 +844,8 @@ pub(super) fn bandlimited_resample_exact(
                 let idx = (kernel_index as f64 - width as f64) / orig_freq_f64;
                 let mut t = (idx - phase as f64 / new_freq_f64) * base_freq;
                 // `(PI / 2.0).cos().powi(2)` is 3.75e-33 (~2^-108), rounding to `0_i64` at 2^-62.
-                t = t.clamp(-LOWPASS_FILTER_WIDTH, LOWPASS_FILTER_WIDTH);
-                let window = (t * PI / LOWPASS_FILTER_WIDTH / 2.0).cos().powi(2);
+                t = t.clamp(-EXACT_FILTER_WIDTH, EXACT_FILTER_WIDTH);
+                let window = (t * PI / EXACT_FILTER_WIDTH / 2.0).cos().powi(2);
                 let radians = t * PI;
                 let sinc = if radians == 0.0 {
                     1.0
@@ -848,60 +857,251 @@ pub(super) fn bandlimited_resample_exact(
         )
     })?;
 
-    // Samples on the 2^-40 grid of the peak bound 2^peak_exponent.
-    let peak = samples
-        .iter()
-        .fold(0.0f32, |peak, &sample| peak.max(sample.abs()));
-    if !peak.is_finite() {
+    // Samples sit on the 2^-40 grid of the peak bound 2^peak_exponent.
+    let Some(peak) = peak_abs_if_finite(samples) else {
         return Err(TransformError::ShapeError(
             "audio samples must be finite".to_string(),
         ));
-    }
+    };
     let peak_exponent = frexp_exponent(peak);
     let sample_scale = 2f64.powi(EXACT_RESAMPLE_SAMPLE_BITS - peak_exponent);
+    let output_scale =
+        2f64.powi(peak_exponent - EXACT_RESAMPLE_SAMPLE_BITS - EXACT_RESAMPLE_COEFFICIENT_BITS);
+
+    let total_blocks = samples.len().div_ceil(orig_freq);
+    let strip_blocks = (strip_target_samples / orig_freq.max(1))
+        .max(4)
+        .min(total_blocks)
+        .max(1);
+    let strip_samples = (strip_blocks - 1) * orig_freq + kernel_len;
     let mut quantized: Vec<i64> = Vec::new();
     quantized
-        .try_reserve_exact(width + samples.len() + kernel_len)
+        .try_reserve_exact(strip_samples)
         .map_err(|error| reserve_refused("failed to allocate resample input", error))?;
-    quantized.resize(width, 0);
-    quantized.extend(
-        samples
-            .iter()
-            .map(|&sample| (f64::from(sample) * sample_scale).round_ties_even() as i64),
-    );
-    quantized.resize(width + samples.len() + kernel_len, 0);
+    quantized.resize(strip_samples, 0);
 
     let mut output = Vec::new();
     output
         .try_reserve_exact(target_len)
         .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
-    let output_scale =
-        2f64.powi(peak_exponent - EXACT_RESAMPLE_SAMPLE_BITS - EXACT_RESAMPLE_COEFFICIENT_BITS);
-    'blocks: for block in 0..samples.len().div_ceil(orig_freq) {
-        let input_start = block * orig_freq;
-        let window = &quantized[input_start..input_start + kernel_len];
-        for span in &kernel.phases {
-            if output.len() == target_len {
-                break 'blocks;
+    output.resize(target_len, 0.0);
+
+    let mut block0 = 0_usize;
+    while block0 < total_blocks {
+        let count = (total_blocks - block0).min(strip_blocks);
+        let q_len = (count - 1) * orig_freq + kernel_len;
+        let v_start = block0 * orig_freq;
+        let v_end = v_start + q_len;
+        let lead = width.saturating_sub(v_start).min(q_len);
+        quantized[..lead].fill(0);
+        let s_start = (v_start + lead).saturating_sub(width);
+        let s_end = v_end.saturating_sub(width).min(samples.len());
+        let mid = s_end.saturating_sub(s_start);
+        if mid > 0 {
+            quantize_exact_strip(
+                &samples[s_start..s_end],
+                sample_scale,
+                &mut quantized[lead..lead + mid],
+            );
+        }
+        quantized[lead + mid..q_len].fill(0);
+
+        let out_off = block0 * new_freq;
+        let out_end = (out_off + count * new_freq).min(target_len);
+        convolve_exact_strip(
+            &quantized[..q_len],
+            &kernel,
+            orig_freq,
+            new_freq,
+            count,
+            output_scale,
+            &mut output[out_off..out_end],
+        );
+        block0 += count;
+    }
+
+    Ok(output)
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn peak_abs_if_finite(samples: &[f32]) -> Option<f32> {
+    let mut peak = 0.0_f32;
+    let mut all_finite = true;
+    for &sample in samples {
+        all_finite &= sample.is_finite();
+        peak = peak.max(sample.abs());
+    }
+    all_finite.then_some(peak)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+fn quantize_exact_strip_avx2(src: &[f32], scale: f64, dst: &mut [i64]) {
+    use std::arch::x86_64::{
+        _mm256_castpd256_pd128, _mm256_cvtps_pd, _mm256_extractf128_pd, _mm256_mul_pd,
+        _mm256_round_pd, _mm256_set1_pd, _mm_cvtsd_f64, _mm_round_sd, _mm_set_sd, _mm_setr_ps,
+        _mm_unpackhi_pd, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
+    };
+
+    const NEAREST_EVEN: i32 = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+    let sc = _mm256_set1_pd(scale);
+    let n = src.len().min(dst.len());
+    let (s_chunks, s_rem) = src[..n].as_chunks::<4>();
+    let (d_chunks, d_rem) = dst[..n].as_chunks_mut::<4>();
+    for (&[a, b, c, d], out) in s_chunks.iter().zip(d_chunks) {
+        let v = _mm256_mul_pd(_mm256_cvtps_pd(_mm_setr_ps(a, b, c, d)), sc);
+        let r = _mm256_round_pd::<NEAREST_EVEN>(v);
+        let lo = _mm256_castpd256_pd128(r);
+        let hi = _mm256_extractf128_pd::<1>(r);
+        out[0] = _mm_cvtsd_f64(lo) as i64;
+        out[1] = _mm_cvtsd_f64(_mm_unpackhi_pd(lo, lo)) as i64;
+        out[2] = _mm_cvtsd_f64(hi) as i64;
+        out[3] = _mm_cvtsd_f64(_mm_unpackhi_pd(hi, hi)) as i64;
+    }
+    for (slot, &sample) in d_rem.iter_mut().zip(s_rem) {
+        let v = _mm_set_sd(f64::from(sample) * scale);
+        *slot = _mm_cvtsd_f64(_mm_round_sd::<NEAREST_EVEN>(v, v)) as i64;
+    }
+}
+
+/// Scales finite samples onto the `2^40` grid using explicit ties-to-even (`vroundpd $0x08`).
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn quantize_exact_strip(src: &[f32], scale: f64, dst: &mut [i64]) {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    multiversion::target::match_target! {
+        "x86_64+avx2" => quantize_exact_strip_avx2(src, scale, dst),
+        _ => {
+            for (slot, &sample) in dst.iter_mut().zip(src) {
+                *slot = (f64::from(sample) * scale).round_ties_even() as i64;
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    for (slot, &sample) in dst.iter_mut().zip(src) {
+        *slot = (f64::from(sample) * scale).round_ties_even() as i64;
+    }
+}
+
+/// Bit-exact IEEE-754 round-to-nearest-even `i128` to `f64`, matching `x as f64` for all `i128`.
+#[inline(always)]
+fn i128_to_f64_exact(x: i128) -> f64 {
+    if x == 0 {
+        return 0.0;
+    }
+    let sign = u64::from(x < 0) << 63;
+    let mag: u128 = x.unsigned_abs();
+    let hi = (mag >> 64) as u64;
+    let lo = mag as u64;
+    if hi != 0 {
+        let exp = 127 - hi.leading_zeros();
+        let shift = exp - 52;
+        let (top, up) = if shift < 64 {
+            let top = (hi << (64 - shift)) | (lo >> shift);
+            let rem = lo & ((1_u64 << shift) - 1);
+            let half = 1_u64 << (shift - 1);
+            (top, rem > half || (rem == half && (top & 1) != 0))
+        } else {
+            let s = shift - 64;
+            let top = hi >> s;
+            let up = if s == 0 {
+                let half = 1_u64 << 63;
+                lo > half || (lo == half && (top & 1) != 0)
+            } else {
+                let hi_rem = hi & ((1_u64 << s) - 1);
+                let hi_half = 1_u64 << (s - 1);
+                hi_rem > hi_half || (hi_rem == hi_half && (lo != 0 || (top & 1) != 0))
+            };
+            (top, up)
+        };
+        let mant = top + u64::from(up);
+        let carry = mant >> 53;
+        let final_exp = u64::from(exp) + carry + 1023;
+        f64::from_bits(sign | (final_exp << 52) | ((mant >> carry) & ((1_u64 << 52) - 1)))
+    } else {
+        f64::from_bits((lo as f64).to_bits() | sign)
+    }
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn convolve_exact_strip(
+    quantized: &[i64],
+    kernel: &PolyphaseKernel<i64>,
+    orig_freq: usize,
+    new_freq: usize,
+    blocks: usize,
+    output_scale: f64,
+    out: &mut [f32],
+) {
+    let full_blocks = (out.len() / new_freq).min(blocks);
+    let mut b = 0_usize;
+    let out_stride4 = 4 * new_freq;
+
+    while b + 4 <= full_blocks {
+        let base0 = b * orig_freq;
+        let out_base = b * new_freq;
+        let out_quad = &mut out[out_base..out_base + out_stride4];
+        for (phase_idx, span) in kernel.phases.iter().enumerate() {
+            let (ts, wo, len) = (
+                span.tap_start as usize,
+                span.window_offset as usize,
+                span.tap_len as usize,
+            );
+            let taps = &kernel.taps[ts..ts + len];
+            let s0 = &quantized[base0 + wo..base0 + wo + len];
+            let s1 = &quantized[base0 + orig_freq + wo..base0 + orig_freq + wo + len];
+            let s2 = &quantized[base0 + 2 * orig_freq + wo..base0 + 2 * orig_freq + wo + len];
+            let s3 = &quantized[base0 + 3 * orig_freq + wo..base0 + 3 * orig_freq + wo + len];
+            // `MAX_RESAMPLE_KERNEL_LEN` (<= 2^12) products of 2^40 * 2^62 stay under 2^114.
+            let (mut acc0, mut acc1, mut acc2, mut acc3) = (0_i128, 0_i128, 0_i128, 0_i128);
+            for i in 0..len {
+                let c = i128::from(taps[i]);
+                acc0 += c * i128::from(s0[i]);
+                acc1 += c * i128::from(s1[i]);
+                acc2 += c * i128::from(s2[i]);
+                acc3 += c * i128::from(s3[i]);
+            }
+            // Exact sum to f64 (one rounding), power-of-two scale (exact), then f32 (one rounding).
+            out_quad[phase_idx] = (i128_to_f64_exact(acc0) * output_scale) as f32;
+            out_quad[new_freq + phase_idx] = (i128_to_f64_exact(acc1) * output_scale) as f32;
+            out_quad[2 * new_freq + phase_idx] = (i128_to_f64_exact(acc2) * output_scale) as f32;
+            out_quad[3 * new_freq + phase_idx] = (i128_to_f64_exact(acc3) * output_scale) as f32;
+        }
+        b += 4;
+    }
+
+    while b < blocks {
+        let base = b * orig_freq;
+        let out_base = b * new_freq;
+        for (phase_idx, span) in kernel.phases.iter().enumerate() {
+            let idx = out_base + phase_idx;
+            if idx >= out.len() {
+                return;
             }
             let (ts, wo, len) = (
                 span.tap_start as usize,
                 span.window_offset as usize,
                 span.tap_len as usize,
             );
-            let mut acc: i128 = 0;
-            for (&coefficient, &sample) in
-                kernel.taps[ts..ts + len].iter().zip(&window[wo..wo + len])
-            {
-                acc += i128::from(coefficient) * i128::from(sample);
+            let taps = &kernel.taps[ts..ts + len];
+            let s = &quantized[base + wo..base + wo + len];
+            let mut acc = 0_i128;
+            for (&c, &v) in taps.iter().zip(s) {
+                acc += i128::from(c) * i128::from(v);
             }
-            // The exact sum to f64 (one rounding), the power-of-two scale
-            // (exact), then f32 (one rounding).
-            output.push(((acc as f64) * output_scale) as f32);
+            // Exact sum to f64 (one rounding), power-of-two scale (exact), then f32 (one rounding).
+            out[idx] = (i128_to_f64_exact(acc) * output_scale) as f32;
         }
+        b += 1;
     }
-
-    Ok(output)
 }
 
 /// `e` with `2^(e-1) <= |value| < 2^e` (C's `frexp` exponent); 0 for zero.
@@ -1447,5 +1647,164 @@ mod tests {
         let held: usize = cache.entries().iter().map(|k| k.byte_size()).sum();
         assert!(cache.entries().len() < 4 && held <= MAX_CACHED_KERNEL_BYTES);
         assert!(get(1, 8_000, 40).byte_size() > MAX_CACHED_KERNEL_BYTES);
+    }
+
+    /// Inlined `i128_to_f64_exact` matches `x as f64` bit-for-bit across all boundary widths,
+    /// ties to even, carry-outs, both signs, and `i128::MIN`/`MAX`.
+    #[test]
+    fn exact_i128_to_f64_matches_cast_at_every_boundary() {
+        let mut cases: Vec<i128> = vec![
+            0,
+            1,
+            -1,
+            2,
+            -2,
+            i128::MIN,
+            i128::MIN + 1,
+            i128::MAX,
+            i128::MAX - 1,
+            (1_i128 << 53) - 1,
+            1_i128 << 53,
+            (1_i128 << 53) + 1,
+            (1_i128 << 64) - 1,
+            1_i128 << 64,
+            (1_i128 << 64) + 1,
+        ];
+        for bits in [
+            53_u32, 54, 63, 64, 65, 105, 106, 107, 115, 116, 117, 126, 127,
+        ] {
+            let shift = bits.saturating_sub(53);
+            let half = if shift > 0 { 1_u128 << (shift - 1) } else { 0 };
+            for mant in [
+                1_u128 << 52,
+                (1_u128 << 52) + 1,
+                (1_u128 << 53) - 2,
+                (1_u128 << 53) - 1,
+            ] {
+                let base = mant << shift;
+                for mag in [
+                    base,
+                    base.saturating_add(half.saturating_sub(1)),
+                    base.saturating_add(half),
+                    base.saturating_add(half).saturating_add(1),
+                ] {
+                    if let Ok(v) = i128::try_from(mag) {
+                        cases.push(v);
+                        cases.push(-v);
+                    }
+                }
+            }
+        }
+        let mut s = 0x2026_1217_CAFE_BABE_u128;
+        for _ in 0..20_000 {
+            s = s.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            let shift = (s as u32) % 128;
+            let v = ((s ^ (s >> 31)) >> shift) as i128;
+            cases.push(if (s & 1) == 0 { v } else { v.wrapping_neg() });
+        }
+        for x in cases {
+            assert_eq!(
+                super::i128_to_f64_exact(x).to_bits(),
+                (x as f64).to_bits(),
+                "x={x}"
+            );
+        }
+    }
+
+    /// AVX2 `quantize_exact_strip` matches ties-to-even `round_ties_even` across halves, extremes,
+    /// and subnormals; `peak_abs_if_finite` rejects NaN and infinities before quantizing.
+    #[test]
+    fn exact_quantize_strip_matches_round_ties_even_on_edges() {
+        let mut src = vec![
+            0.0_f32,
+            -0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            1.0,
+            -1.0,
+        ];
+        for k in 0..=32_i32 {
+            let h = (k as f32 + 0.5) * 0.25;
+            src.push(h);
+            src.push(-h);
+        }
+        let scale = 2_f64.powi(2); // maps `h = (k + 0.5) * 0.25` to exact half-integers `k + 0.5`!
+        let mut got = vec![0_i64; src.len()];
+        super::quantize_exact_strip(&src, scale, &mut got);
+        for (&v, &g) in src.iter().zip(&got) {
+            let want = (f64::from(v) * scale).round_ties_even() as i64;
+            assert_eq!(g, want, "v={v}");
+        }
+        let extremes = [f32::MAX, f32::MIN, f32::MIN_POSITIVE, -f32::MIN_POSITIVE];
+        let e = frexp_exponent(super::peak_abs_if_finite(&extremes).unwrap());
+        let sc = 2_f64.powi(super::EXACT_RESAMPLE_SAMPLE_BITS - e);
+        let mut eg = [0_i64; 4];
+        super::quantize_exact_strip(&extremes, sc, &mut eg);
+        for (&v, &g) in extremes.iter().zip(&eg) {
+            assert_eq!(g, (f64::from(v) * sc).round_ties_even() as i64);
+        }
+        assert!(super::peak_abs_if_finite(&[0.5, f32::NAN, 0.2]).is_none());
+        assert!(super::peak_abs_if_finite(&[0.5, f32::INFINITY]).is_none());
+        assert!(super::peak_abs_if_finite(&[0.5, f32::NEG_INFINITY]).is_none());
+    }
+
+    /// Strip boundaries inside the kernel's reach match whole-clip quantization bit-for-bit,
+    /// including short clips under four blocks.
+    #[test]
+    fn exact_strip_boundaries_equal_whole_clip_quantization() {
+        for &(src_rate, dst_rate, n) in &[
+            (48_000, 24_000, 2),
+            (48_000, 24_000, 6),
+            (48_000, 24_000, 600),
+            (44_100, 24_000, 1_500),
+            (16_000, 24_000, 400),
+            (8_000, 24_000, 200),
+        ] {
+            let input: Vec<f32> = (0..n)
+                .map(|i| (((i * 73 + 19) % 1024) as f32 - 512.0) / 512.0)
+                .collect();
+            let whole = super::bandlimited_resample_exact_with_strip(
+                &input,
+                src_rate,
+                dst_rate,
+                n + 10_000,
+            )
+            .unwrap();
+            for strip_target in [1_usize, 4, 16, 150] {
+                let striped = super::bandlimited_resample_exact_with_strip(
+                    &input,
+                    src_rate,
+                    dst_rate,
+                    strip_target,
+                )
+                .unwrap();
+                let a: Vec<u32> = whole.iter().map(|v| v.to_bits()).collect();
+                let b: Vec<u32> = striped.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(
+                    a, b,
+                    "rate={src_rate}->{dst_rate} n={n} strip={strip_target}"
+                );
+            }
+        }
+    }
+
+    /// Pins exact output capacity on `bandlimited_resample_exact` across rate pairs and lengths.
+    #[test]
+    fn exact_resample_reserves_exact_output_capacity() {
+        for (src_rate, dst_rate, len) in [
+            (48_000, 24_000, 1_003),
+            (44_100, 24_000, 1_000),
+            (16_000, 24_000, 777),
+            (8_000, 24_000, 513),
+        ] {
+            let samples: Vec<f32> = (0..len).map(|i| ((i % 29) as f32 - 14.0) / 14.0).collect();
+            let out = bandlimited_resample_exact(&samples, src_rate, dst_rate).unwrap();
+            assert_eq!(
+                out.capacity(),
+                out.len(),
+                "src={src_rate} dst={dst_rate} len={len}"
+            );
+        }
     }
 }
