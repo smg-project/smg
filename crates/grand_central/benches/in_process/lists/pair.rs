@@ -79,8 +79,12 @@ const DECODE_LATER: &str = "pair_decode_later";
 const DECODE_LATER_DECODES: usize = 8;
 
 static NAMES: AtomicBool = AtomicBool::new(false);
+static DECODE_LATER_ASKED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn word() -> Option<&'static str> {
+    if DECODE_LATER_ASKED.load(Ordering::Relaxed) {
+        return Some(" entry=decide_decode");
+    }
     NAMES
         .load(Ordering::Relaxed)
         .then_some(" entry=place_named")
@@ -1007,33 +1011,41 @@ fn decode_later_rows(count: usize, role: Role, first: u64) -> Vec<Candidate> {
 }
 
 fn run_decode_later(run: &Run) {
-    assert!(
-        run.entry == "decide_at"
-            && run.admission.is_none()
-            && run.limit.is_none()
-            && run.limit_mode == super::admitted::Mode::Counted
-            && run.limit_tokens
-            && !run.limit_kinds
-            && !run.limit_elsewhere
-            && run.line == super::admitted::Term::Requests
-            && run.hosts == 0
-            && run.tenants == 0
-            && run.publish_ms == 0
-            && run.engines == 1
-            && run.priority_header.is_none()
-            && run.refused == Refused::No
-            && run.no_room == NoRoom::Last(0)
-            && run.classes == 1
-            && !run.live_gates
-            && !run.refused_set
-            && !run.flips
-            && run.labels == 0
-            && run.canary == 0
-            && run.shadow == Shadowed::No
-            && !run.overloaded,
-        "pair_decode_later runs plain decide_decode over `--workers` prefills and 8 decodes \
-         without --admission, --limit, or --publish-ms"
-    );
+    for (allowed, switch) in [
+        (run.entry == "decide_at", "--entry"),
+        (run.admission.is_none(), "--admission"),
+        (run.limit.is_none(), "--limit"),
+        (
+            run.limit_mode == super::admitted::Mode::Counted,
+            "--limit-mode",
+        ),
+        (run.limit_tokens, "--limit-tokens"),
+        (!run.limit_kinds, "--limit-kinds"),
+        (!run.limit_elsewhere, "--limit-elsewhere"),
+        (run.line == super::admitted::Term::Requests, "--line"),
+        (run.hosts == 0, "--hosts"),
+        (run.tenants == 0, "--tenants"),
+        (run.publish_ms == 0, "--publish-ms"),
+        (run.engines == 1, "--engines"),
+        (run.priority_header.is_none(), "--priority-header"),
+        (run.refused == Refused::No, "--refused"),
+        (run.no_room == NoRoom::Last(0), "--no-room"),
+        (run.classes == 1, "--classes"),
+        (!run.live_gates, "--live-gates"),
+        (!run.refused_set, "--refused-set"),
+        (!run.flips, "--flips"),
+        (run.labels == 0, "--labels"),
+        (run.canary == 0, "--canary"),
+        (run.shadow == Shadowed::No, "--shadow"),
+        (!run.overloaded, "--overloaded"),
+    ] {
+        assert!(
+            allowed,
+            "pair_decode_later runs plain decide_decode over `--workers` prefills and 8 decodes \
+             without {switch}"
+        );
+    }
+    DECODE_LATER_ASKED.store(true, Ordering::Relaxed);
     let document = (run.cell.document)();
     let spec = super::admitted::validator(run, (run.cell.catalog)())(&document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));

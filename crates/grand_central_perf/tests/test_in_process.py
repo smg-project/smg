@@ -388,11 +388,14 @@ class InProcess(unittest.TestCase):
             ("--admission", "held", ""),
             ("--limit", "admission", ""),
             ("--publish-ms", "10", "--upkeep-thread 1"),
+            ("--hosts", "2", ""),
+            ("--engines", "2", ""),
         ]:
             with self.subTest(switch=switch, value=value):
                 self.refuses(switch, value, "--cell", "pair_decode_later", *extra.split())
         run = self.bench("--cell", "pair_decode_later")
         self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("entry=decide_decode", run.stdout.split())
 
 
 if __name__ == "__main__":
