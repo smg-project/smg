@@ -436,6 +436,22 @@ const _: () = assert!(
 #[cfg(target_arch = "x86_64")]
 const RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ: usize = 16;
 
+/// Adds `row[0..VECS * 8] * coefficient` into `acc` in exact per-lane `mul_add` order.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn accumulate_tile_row<const VECS: usize>(
+    acc: &mut [[f32; 8]; VECS],
+    row: &[f32],
+    coefficient: f32,
+) {
+    for (vec_idx, lane_acc) in acc.iter_mut().enumerate() {
+        let chunk = &row[vec_idx * 8..vec_idx * 8 + 8];
+        for k in 0..8 {
+            lane_acc[k] = chunk[k].mul_add(coefficient, lane_acc[k]);
+        }
+    }
+}
+
 /// Convolves `VECS * 8` consecutive output blocks for one phase in registers,
 /// applying the exact per-lane `mul_add` tap chain of [`convolve_blocks`].
 #[cfg(target_arch = "x86_64")]
@@ -449,22 +465,77 @@ fn convolve_tile<const VECS: usize>(
     mut shift: usize,
 ) -> [[f32; 8]; VECS] {
     let mut acc = [[0.0_f32; 8]; VECS];
-    let mut row_off = strand * strand_len + shift;
-    for &coefficient in taps {
-        let row = &strands[row_off..row_off + VECS * 8];
-        for (vec_idx, lane_acc) in acc.iter_mut().enumerate() {
-            let chunk = &row[vec_idx * 8..vec_idx * 8 + 8];
-            for k in 0..8 {
-                lane_acc[k] = chunk[k].mul_add(coefficient, lane_acc[k]);
+    let tile_width = VECS * 8;
+    if taps.is_empty() {
+        return acc;
+    }
+    // One entry proof covers every epoch so the inner tap loops carry no bounds checks or wraps.
+    let max_shift = shift + (strand + taps.len() - 1) / orig_freq;
+    assert!(
+        orig_freq > 0
+            && strand < orig_freq
+            && max_shift + tile_width <= strand_len
+            && strands.len() == orig_freq * strand_len,
+        "convolve_tile strand bounds"
+    );
+    if orig_freq == 1 {
+        let span = &strands[shift..max_shift + tile_width];
+        for (&coefficient, row) in taps.iter().zip(span.windows(tile_width)) {
+            accumulate_tile_row(&mut acc, row, coefficient);
+        }
+        return acc;
+    }
+    if orig_freq == 3 && VECS >= 4 {
+        let (s0, rest_s) = strands.split_at(strand_len);
+        let (s1, s2) = rest_s.split_at(strand_len);
+        let mut rest = taps;
+        while strand != 0 && !rest.is_empty() {
+            let row = if strand == 1 { s1 } else { s2 };
+            accumulate_tile_row(&mut acc, &row[shift..shift + tile_width], rest[0]);
+            rest = &rest[1..];
+            strand += 1;
+            if strand == 3 {
+                strand = 0;
+                shift += 1;
             }
         }
-        strand += 1;
-        row_off += strand_len;
-        if strand == orig_freq {
-            strand = 0;
-            shift += 1;
-            row_off = shift;
+        let (triples, tail) = rest.as_chunks::<3>();
+        if !triples.is_empty() {
+            let span_end = shift + triples.len() + tile_width - 1;
+            for (&[c0, c1, c2], ((r0, r1), r2)) in triples.iter().zip(
+                s0[shift..span_end]
+                    .windows(tile_width)
+                    .zip(s1[shift..span_end].windows(tile_width))
+                    .zip(s2[shift..span_end].windows(tile_width)),
+            ) {
+                accumulate_tile_row(&mut acc, r0, c0);
+                accumulate_tile_row(&mut acc, r1, c1);
+                accumulate_tile_row(&mut acc, r2, c2);
+            }
+            shift += triples.len();
         }
+        for (idx, &c) in tail.iter().enumerate() {
+            let row = if idx == 0 { s0 } else { s1 };
+            accumulate_tile_row(&mut acc, &row[shift..shift + tile_width], c);
+        }
+        return acc;
+    }
+    let mut rest = taps;
+    while !rest.is_empty() {
+        let take = (orig_freq - strand).min(rest.len());
+        let (epoch_taps, next_rest) = rest.split_at(take);
+        let col_end = shift + tile_width;
+        assert!(col_end <= strand_len);
+        let epoch_strands = &strands[strand * strand_len..(strand + take) * strand_len];
+        for (&coefficient, strand_row) in epoch_taps
+            .iter()
+            .zip(epoch_strands.chunks_exact(strand_len))
+        {
+            accumulate_tile_row(&mut acc, &strand_row[shift..col_end], coefficient);
+        }
+        rest = next_rest;
+        strand = 0;
+        shift += 1;
     }
     acc
 }
@@ -481,19 +552,45 @@ fn convolve_tail_8(
     len: usize,
 ) -> [f32; 8] {
     let mut acc = [0.0_f32; 8];
+    if taps.is_empty() || len == 0 {
+        return acc;
+    }
+    let max_shift = shift + (strand + taps.len() - 1) / orig_freq;
+    assert!(
+        orig_freq > 0
+            && strand < orig_freq
+            && max_shift + len <= strand_len
+            && strands.len() == orig_freq * strand_len,
+        "convolve_tail_8 strand bounds"
+    );
     let out = &mut acc[..len];
-    let mut row_off = strand * strand_len + shift;
-    for &coefficient in taps {
-        for (a, &s) in out.iter_mut().zip(&strands[row_off..row_off + len]) {
-            *a = s.mul_add(coefficient, *a);
+    if orig_freq == 1 {
+        let span = &strands[shift..max_shift + len];
+        for (&coefficient, row) in taps.iter().zip(span.windows(len)) {
+            for (a, &s) in out.iter_mut().zip(row) {
+                *a = s.mul_add(coefficient, *a);
+            }
         }
-        strand += 1;
-        row_off += strand_len;
-        if strand == orig_freq {
-            strand = 0;
-            shift += 1;
-            row_off = shift;
+        return acc;
+    }
+    let mut rest = taps;
+    while !rest.is_empty() {
+        let take = (orig_freq - strand).min(rest.len());
+        let (epoch_taps, next_rest) = rest.split_at(take);
+        let col_end = shift + len;
+        assert!(col_end <= strand_len);
+        let epoch_strands = &strands[strand * strand_len..(strand + take) * strand_len];
+        for (&coefficient, strand_row) in epoch_taps
+            .iter()
+            .zip(epoch_strands.chunks_exact(strand_len))
+        {
+            for (a, &s) in out.iter_mut().zip(&strand_row[shift..col_end]) {
+                *a = s.mul_add(coefficient, *a);
+            }
         }
+        rest = next_rest;
+        strand = 0;
+        shift += 1;
     }
     acc
 }
@@ -508,6 +605,34 @@ fn fill_strands(
     strand_len: usize,
     first_block: usize,
 ) {
+    // Fast single-pass 3-way deinterleave for interior 3:1 rows (48 kHz -> 16 kHz).
+    if orig_freq == 3 {
+        if let Some(src_base) = first_block
+            .checked_mul(3)
+            .and_then(|start| start.checked_sub(width))
+        {
+            if let Some(src) = strand_len
+                .checked_mul(3)
+                .and_then(|n| src_base.checked_add(n))
+                .and_then(|end| samples.get(src_base..end))
+            {
+                let (s0, rest) = strands.split_at_mut(strand_len);
+                let (s1, s2) = rest.split_at_mut(strand_len);
+                let triples = src.as_chunks::<3>().0;
+                for (((a, b), c), &[x0, x1, x2]) in s0
+                    .iter_mut()
+                    .zip(s1.iter_mut())
+                    .zip(s2.iter_mut())
+                    .zip(triples)
+                {
+                    *a = x0;
+                    *b = x1;
+                    *c = x2;
+                }
+                return;
+            }
+        }
+    }
     for (strand, positions) in strands.chunks_exact_mut(strand_len).enumerate() {
         let start = first_block * orig_freq + strand;
         let lead = width
@@ -526,12 +651,15 @@ fn fill_strands(
                 if orig_freq == 1 {
                     dst.copy_from_slice(&samples[src_start..src_start + count]);
                 } else {
-                    for (slot, &sample) in dst
+                    let last_idx = src_start + (count - 1) * orig_freq;
+                    let (head, tail) = dst.split_at_mut(count - 1);
+                    for (slot, chunk) in head
                         .iter_mut()
-                        .zip(samples[src_start..].iter().step_by(orig_freq))
+                        .zip(samples[src_start..last_idx].chunks_exact(orig_freq))
                     {
-                        *slot = sample;
+                        *slot = chunk[0];
                     }
+                    tail[0] = samples[last_idx];
                 }
                 count
             } else {
@@ -703,11 +831,18 @@ fn convolve_rows(
                 orig_freq,
                 row_blocks,
                 |tile_start, phase, vals| {
-                    let Some(tail) = row_out.get_mut(tile_start * new_freq + phase..) else {
+                    let Some(tail) = row_out.get_mut(tile_start * new_freq..) else {
                         return;
                     };
-                    for (slot, &value) in tail.iter_mut().step_by(new_freq).zip(vals.iter()) {
-                        *slot = value;
+                    let mut chunks = tail.chunks_exact_mut(new_freq);
+                    let mut vals_iter = vals.iter();
+                    for (block_out, &value) in (&mut chunks).zip(&mut vals_iter) {
+                        block_out[phase] = value;
+                    }
+                    if let Some(&value) = vals_iter.next() {
+                        if let Some(slot) = chunks.into_remainder().get_mut(phase) {
+                            *slot = value;
+                        }
                     }
                 },
             );
