@@ -80,7 +80,7 @@ fn decode_label<'r, 'a>(
 /// the decode profile of the binding `request` takes by `call`'s own facts
 /// ([`Made::asked`]). A match by estimated uncached tokens reads the call's
 /// one count, a ticket's or not, so the label names the binding that decided
-/// the pair. States the side's word on the routing key ([`decode_key_read_by`]).
+/// the pair.
 #[cold]
 #[inline(never)]
 fn decode_asked<'r, 'a>(
@@ -127,7 +127,8 @@ fn decode_key_read_by(
 /// [`decode_asked`]) run only where the model's lookup answers none: under a spec two pair
 /// bindings of which name a decode profile each for one request (their canaries', for a pair
 /// the canary decided), or where no pair binding names the model. Those lookups alone state
-/// the side's word on the routing key; the walk stated it where the model's lookup answers.
+/// the side's word on the routing key ([`decode_key_read_by`]); the walk stated it where the
+/// model's lookup answers.
 #[inline(always)]
 pub(super) fn decode_label_under<'r, 'a>(
     engine: Loaded<'a, '_>,
@@ -149,8 +150,7 @@ pub(super) fn decode_label_under<'r, 'a>(
 /// [`decode_label_under`]'s lookup by the request for a pair the canary
 /// decided: the canary's decode profile of the binding `request` takes,
 /// found as [`decode_asked`] finds it; where no pair binding takes it, the
-/// model's own decode profile, then the one of the binding it takes. States
-/// the side's word on the routing key under that profile ([`decode_key_read_by`]).
+/// model's own decode profile, then the one of the binding it takes.
 #[cold]
 #[inline(never)]
 fn canary_label<'r, 'a>(
@@ -199,17 +199,16 @@ fn side_trees(engine: Loaded<'_, '_>, lists: &PairLists<'_>) -> bool {
     holds(lists.prefill) && holds(lists.decode)
 }
 
-/// One ask of `call` for a pair over `lists`, the caller's two lists with their pair classes:
-/// one decision lent `lent` that leaves out the workers the call missed so far
-/// ([`Call::missed`]), and the first of its targets both of whose workers can be sent to
-/// ([`sides`]). `lent` is the request's own lists, or those with each side's places beside
-/// it: the rule's workers ([`again`]), a named worker's ([`target::pair`](super::target::pair)),
-/// or every place ([`EveryPlace`]). `None` where no target holds: each side that could not be
-/// sent to joins the missed workers by its own id, never the pair whole. `RULE` says whether
-/// the request may state a rule. Under `TURNLESS`, the first ask for a request nobody can take
-/// ([`asks_turnless`]), the sides the crate's own rotation picks take no turn for its one
-/// decision ([`Turnless`]); the stages that hear its issue, and the walk behind it, which asks
-/// the route's rule, run under no such word.
+/// One ask of `call` for a pair over `lists`: one decision lent `lent` that leaves out the
+/// workers the call missed so far ([`Call::missed`]), and the first of its targets both of
+/// whose workers can be sent to ([`sides`]). `lent` is the request's own lists, or those with
+/// each side's places beside it: the rule's workers ([`again`]), a named worker's
+/// ([`target::pair`](super::target::pair)), or every place ([`EveryPlace`]). `None` where no
+/// target holds: each side that could not be sent to joins the missed workers by its own id,
+/// never the pair whole. `RULE` says whether the request may state a rule. Under `TURNLESS`
+/// (the first ask for a request nobody can take, [`asks_turnless`]) the sides the crate's own
+/// rotation picks take no turn for its one decision ([`Turnless`]); the stages that hear its
+/// issue, and the walk behind it, run under no such word.
 ///
 /// # Errors
 ///
@@ -356,8 +355,7 @@ pub(super) fn place<'a>(
 ///
 /// # Invariants
 ///
-/// - The hold is none of the call's asks ([`Call::again`]); its time is the request's
-///   ([`Call::begin`]).
+/// - The hold is none of the call's asks ([`Call::again`]).
 /// - The rule is asked of a target's two workers all the same, and its answer there decides.
 /// - Where places are kept, every ask and [`again`] read the lists with them: the rule is
 ///   asked of the kept places alone, and no word of a list the decision counted is acted on.
@@ -471,7 +469,6 @@ pub(super) struct EveryPlace {
 }
 
 impl EveryPlace {
-    /// The places of `lists`.
     pub(super) fn of(lists: &PairLists<'_>) -> Self {
         let every = |list: LentList<'_>, stated: Option<&[u32]>| -> Vec<u32> {
             stated.map_or_else(|| (0..).take(list.workers.len()).collect(), <[u32]>::to_vec)
@@ -571,13 +568,12 @@ pub(super) struct Ahead {
 }
 
 impl Ahead {
-    /// Asks `request`'s rule of `lists` ahead of its call's first ask
-    /// ([`Ahead`]). The rule's time is the request's: the budget's count
-    /// starts ahead of the rule's first call ([`Call::begin`]). Where
-    /// nothing is asked here, no clock is read. Its error is the refusal of a list lent wrong,
-    /// where the walk of a hard demand reads it ([`meeting`]): refused once and counted once,
-    /// as the decision would. A request with no demand is refused none here: such a list is
-    /// its decision's to refuse.
+    /// Asks `request`'s rule of `lists` ahead of its call's first ask ([`Ahead`]). The
+    /// budget's count starts ahead of the rule's first call ([`Call::begin`]); where nothing
+    /// is asked, no clock is read. Its error is the refusal of a list lent wrong, where the
+    /// walk of a hard demand reads it ([`meeting`]): refused once and counted once, as the
+    /// decision would. A request with no demand is refused none here: such a list is its
+    /// decision's to refuse.
     #[inline(always)]
     pub(super) fn of(
         engine: Loaded<'static, '_>,
@@ -1072,8 +1068,6 @@ struct FirstShed {
 }
 
 impl FirstShed {
-    /// Reads the first shed before the rule can make another decision on this thread.
-    ///
     /// # Errors
     ///
     /// `shed` where it is saturated over the encoders: it stands, and no rule is asked.
