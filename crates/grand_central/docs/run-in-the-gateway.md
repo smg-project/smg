@@ -392,6 +392,7 @@ Some families are new with Grand Central:
 | `smg_policy_placed_without_controller_total` | Requests a gateway under a controller placed by itself, by why. |
 | `smg_policy_spec_generation`, `smg_policy_spec_apply_total` | The number of the spec the gateway's own engine runs, and the specs it took or refused. |
 | `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: the gateways its `--router-selector` or, without one, its mesh counts, or its controller's count. It reads 0 with neither. |
+| `smg_policy_session_table_full_total` | Keyed decisions a full session table turned away at lookup. |
 
 Eight families stop, since the built-in policies alone write them.
 Four are the per-policy branch counters of `cache_aware`, `manual`, `consistent_hashing` and `prefix_hash`.
