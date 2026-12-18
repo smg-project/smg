@@ -254,7 +254,7 @@ fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> vllm::S
 /// as the other wires answer it; a rank this servicer does not serve answers
 /// no entry.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoadsResponse, Status> {
-    let client = state.shared.engine()?;
+    let client = state.shared.loads_engine()?;
     let ready = client.ready_response();
     let capacity = Capacity::of(&state.shared, state.model.max_num_seqs);
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
