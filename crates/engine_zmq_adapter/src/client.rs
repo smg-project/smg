@@ -2110,16 +2110,20 @@ impl ZmqEngineClient {
     /// vLLM's `reset_prefix_cache(reset_running_requests=False,
     /// reset_connector=False)` on every connected rank, as the Python
     /// servicer's `admin.py` issues it per rank: `true` only when every rank
-    /// reset. The wait is bounded by `timeout` (DEADLINE_EXCEEDED); an engine
-    /// failure is INTERNAL, a dead engine UNAVAILABLE. TokenSpeed has no such
-    /// RPC on the ZMQ wire.
+    /// reset. Every rank is awaited to its answer or the shared `timeout`
+    /// deadline (DEADLINE_EXCEEDED) even after a failure; an engine failure is
+    /// INTERNAL, a dead engine UNAVAILABLE. TokenSpeed has no such RPC on the
+    /// ZMQ wire. See [`Self::reset_prefix_cache_with_hook`].
     pub async fn reset_prefix_cache(&self, timeout: Duration) -> Result<bool, tonic::Status> {
         self.reset_prefix_cache_with_hook(timeout, |_| {}).await
     }
 
     /// Like [`Self::reset_prefix_cache`], invoking `on_rank_reset` with each
     /// rank's DP index as soon as that rank confirms `true`, before waiting for
-    /// slower ranks and even when another rank refuses or fails.
+    /// slower ranks and even when another rank refuses or fails. Every rank is
+    /// awaited to its answer or the shared `timeout` deadline (including send
+    /// admission) even after a failure; each failure is logged, and the error
+    /// returned is the first failure to complete.
     pub async fn reset_prefix_cache_with_hook<F>(
         &self,
         timeout: Duration,
@@ -2132,6 +2136,7 @@ impl ZmqEngineClient {
             return Err(only_on("FlushCache", "a vLLM ZMQ backend"));
         };
         let args = vec![OpaqueValue::from(false), OpaqueValue::from(false)];
+        let deadline = Instant::now() + timeout;
         let mut pending: futures::stream::FuturesUnordered<_> = client
             .engines()
             .iter()
@@ -2147,7 +2152,16 @@ impl ZmqEngineClient {
                     args.clone(),
                     timeout,
                 );
-                async move { (rank, call.await) }
+                async move {
+                    let outcome = match tokio::time::timeout_at(deadline, call).await {
+                        Ok(outcome) => outcome,
+                        Err(_elapsed) => Err(engine_zmq_client::Error::UtilityTimeout {
+                            method: "reset_prefix_cache".to_string(),
+                            timeout,
+                        }),
+                    };
+                    (rank, outcome)
+                }
             })
             .collect();
         let mut all_reset = true;
@@ -2165,7 +2179,7 @@ impl ZmqEngineClient {
                     let status = utility_status(error);
                     tracing::warn!(
                         rank,
-                        code = %status.code(),
+                        grpc_code = ?status.code(),
                         error = status.message(),
                         "vLLM rank reset_prefix_cache failed"
                     );
@@ -5088,8 +5102,8 @@ mod tests {
         assert!(result.unwrap());
     }
 
-    /// Per-rank reset hooks fire as each rank confirms, even before slower
-    /// ranks reply and even when another rank refuses.
+    /// Per-rank reset hooks fire as each rank confirms, both across multiple
+    /// confirmations and after an earlier rank refuses.
     #[tokio::test]
     async fn reset_prefix_cache_with_hook_reports_each_rank_as_it_confirms() {
         use tokio::sync::mpsc;
@@ -5109,6 +5123,48 @@ mod tests {
                 let EngineInbound::Utility(call1) = engines[1].recv().await.unwrap() else {
                     panic!("expected utility call on rank 1");
                 };
+                engines[1]
+                    .send_utility_reply(1, call1.call_id, Ok(OpaqueValue::from(true)))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                        .await
+                        .expect("rank 1 hook fires before rank 0 replies"),
+                    Some(1)
+                );
+                engines[0]
+                    .send_utility_reply(0, call0.call_id, Ok(OpaqueValue::from(true)))
+                    .await
+                    .unwrap();
+            }
+        );
+        assert!(result.unwrap());
+        assert_eq!(rx.try_recv().ok(), Some(0));
+        assert!(rx.try_recv().is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 3).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let (result, ()) = tokio::join!(
+            client.reset_prefix_cache_with_hook(Duration::from_secs(5), |rank| {
+                tx.send(rank).unwrap();
+            }),
+            async {
+                let EngineInbound::Utility(call0) = engines[0].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 0");
+                };
+                let EngineInbound::Utility(call1) = engines[1].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 1");
+                };
+                let EngineInbound::Utility(call2) = engines[2].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 2");
+                };
+                engines[1]
+                    .send_utility_reply(1, call1.call_id, Ok(OpaqueValue::from(false)))
+                    .await
+                    .unwrap();
                 engines[0]
                     .send_utility_reply(0, call0.call_id, Ok(OpaqueValue::from(true)))
                     .await
@@ -5116,16 +5172,17 @@ mod tests {
                 assert_eq!(
                     tokio::time::timeout(Duration::from_secs(2), rx.recv())
                         .await
-                        .expect("rank 0 hook fires before rank 1 replies"),
+                        .expect("rank 0 hook fires after refusal and before rank 2 replies"),
                     Some(0)
                 );
-                engines[1]
-                    .send_utility_reply(1, call1.call_id, Ok(OpaqueValue::from(false)))
+                engines[2]
+                    .send_utility_reply(2, call2.call_id, Ok(OpaqueValue::from(true)))
                     .await
                     .unwrap();
             }
         );
         assert!(!result.unwrap());
+        assert_eq!(rx.try_recv().ok(), Some(2));
         assert!(rx.try_recv().is_err());
     }
 
@@ -5134,8 +5191,6 @@ mod tests {
     /// is returned.
     #[tokio::test]
     async fn reset_prefix_cache_with_hook_logs_all_rank_errors_while_draining() {
-        use std::sync::{Arc, Mutex};
-
         use tokio::sync::mpsc;
         use tracing::{
             field::{Field, Visit},
@@ -5151,7 +5206,6 @@ mod tests {
             }
         }
         struct Capture {
-            events: Arc<Mutex<Vec<String>>>,
             tx: mpsc::UnboundedSender<String>,
         }
         impl Subscriber for Capture {
@@ -5166,9 +5220,7 @@ mod tests {
             fn event(&self, event: &Event<'_>) {
                 let mut fields = Fields(String::new());
                 event.record(&mut fields);
-                let line = fields.0;
-                self.events.lock().unwrap().push(line.clone());
-                let _ = self.tx.send(line);
+                let _ = self.tx.send(fields.0);
             }
             fn enter(&self, _: &span::Id) {}
             fn exit(&self, _: &span::Id) {}
@@ -5178,17 +5230,16 @@ mod tests {
         let (client, mut engines) = connected_ranks(dir.path(), 3).await;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (log_tx, mut log_rx) = mpsc::unbounded_channel();
-        let events = Arc::new(Mutex::new(Vec::new()));
+        // Keep a second live dispatcher so tracing-core cannot cache the warn!
+        // callsite as disabled on another parallel test thread.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
 
         let (result, ()) = tokio::join!(
             client
                 .reset_prefix_cache_with_hook(Duration::from_secs(5), |rank| {
                     tx.send(rank).unwrap();
                 })
-                .with_subscriber(Capture {
-                    events: Arc::clone(&events),
-                    tx: log_tx,
-                }),
+                .with_subscriber(Capture { tx: log_tx }),
             async {
                 let EngineInbound::Utility(call0) = engines[0].recv().await.unwrap() else {
                     panic!("expected utility call on rank 0");
@@ -5205,7 +5256,9 @@ mod tests {
                     .unwrap();
                 let first_log = log_rx.recv().await.expect("rank 0 warning logged");
                 assert!(
-                    first_log.contains("rank=0") && first_log.contains("rank 0 boom"),
+                    first_log.contains("rank=0")
+                        && first_log.contains("grpc_code=Internal")
+                        && first_log.contains("rank 0 boom"),
                     "expected rank 0 warning first: {first_log}"
                 );
                 engines[2]
@@ -5214,7 +5267,9 @@ mod tests {
                     .unwrap();
                 let second_log = log_rx.recv().await.expect("rank 2 warning logged");
                 assert!(
-                    second_log.contains("rank=2") && second_log.contains("rank 2 boom"),
+                    second_log.contains("rank=2")
+                        && second_log.contains("grpc_code=Internal")
+                        && second_log.contains("rank 2 boom"),
                     "expected rank 2 warning second: {second_log}"
                 );
                 engines[1]
@@ -5227,20 +5282,6 @@ mod tests {
         assert_eq!(status.code(), Code::Internal);
         assert!(status.message().contains("rank 0 boom"));
         assert_eq!(rx.try_recv().ok(), Some(1));
-
-        let logged = events.lock().unwrap();
-        assert!(
-            logged
-                .iter()
-                .any(|line| line.contains("rank=0") && line.contains("rank 0 boom")),
-            "expected rank 0 failure logged: {logged:?}"
-        );
-        assert!(
-            logged
-                .iter()
-                .any(|line| line.contains("rank=2") && line.contains("rank 2 boom")),
-            "expected rank 2 failure logged: {logged:?}"
-        );
     }
 
     /// The wait expiring is the caller's deadline; an engine failure is the
@@ -5270,6 +5311,71 @@ mod tests {
         let status = status.expect_err("engine failure");
         assert_eq!(status.code(), Code::Internal);
         assert!(status.message().contains("boom"), "{status:?}");
+    }
+
+    /// A queued utility admission plus draining a silent peer stays within the
+    /// caller's shared reset deadline and still surfaces the first failure.
+    #[tokio::test]
+    async fn reset_prefix_cache_with_hook_bounds_queued_admission_and_drain_by_shared_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 2).await;
+        let ZmqBackend::Vllm(ref inner) = client.backend else {
+            panic!("expected vLLM backend");
+        };
+        let stall = vec![OpaqueValue::Binary(vec![0u8; 32 << 20])];
+        let rank1_id = inner.engines()[1].engine_id.clone();
+        let stalls = futures::future::join_all((0..3).map(|_| {
+            inner.call_utility(&rank1_id, "stall", stall.clone(), Duration::from_secs(5))
+        }));
+        tokio::pin!(stalls);
+        tokio::select! {
+            biased;
+            _ = &mut stalls => panic!("stall calls returned while rank 1 was unread"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+
+        let budget = Duration::from_millis(1000);
+        let queue_delay = Duration::from_millis(300);
+        let started = Instant::now();
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_millis(1200),
+                client.reset_prefix_cache_with_hook(budget, |_| {})
+            ),
+            async {
+                tokio::select! {
+                    biased;
+                    _ = &mut stalls => panic!("stall calls returned before rank 1 drained"),
+                    () = tokio::time::sleep(queue_delay) => {}
+                }
+                for _ in 0..3 {
+                    let EngineInbound::Utility(call) = engines[1].recv().await.unwrap() else {
+                        panic!("expected queued stall call on rank 1");
+                    };
+                    assert_eq!(call.method, "stall");
+                }
+                let EngineInbound::Utility(call0) = engines[0].recv().await.unwrap() else {
+                    panic!("expected reset call on rank 0");
+                };
+                engines[0]
+                    .send_utility_reply(0, call0.call_id, Err("rank 0 boom".to_string()))
+                    .await
+                    .unwrap();
+                let EngineInbound::Utility(_) = engines[1].recv().await.unwrap() else {
+                    panic!("expected reset call on rank 1");
+                };
+            }
+        );
+        let elapsed = started.elapsed();
+        let status = result
+            .expect("reset should finish within the shared deadline")
+            .expect_err("rank 0 failure should surface");
+        assert_eq!(status.code(), Code::Internal);
+        assert!(status.message().contains("rank 0 boom"), "{status:?}");
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "reset exceeded shared deadline: {elapsed:?}"
+        );
     }
 
     /// TokenSpeed has no prefix-cache reset on the ZMQ wire.
