@@ -59,6 +59,7 @@ pub struct MeshServerHandler {
     /// identity when the mesh has one.
     dialer: Arc<Dialer>,
     peers_sought: Arc<AtomicBool>,
+    membership_tx: Arc<watch::Sender<u64>>,
 }
 
 impl MeshServerHandler {
@@ -67,6 +68,23 @@ impl MeshServerHandler {
     /// live member. True from the start with no join peer.
     pub fn peers_sought(&self) -> bool {
         self.peers_sought.load(Ordering::Acquire)
+    }
+
+    /// Watches the membership revision, advancing when a membership-table write
+    /// changes an entry or initial peer discovery finishes. Internal probe
+    /// bookkeeping (own probe metadata and aliases on `Down` discovery entries)
+    /// does not advance the revision.
+    pub fn watch_membership(&self) -> watch::Receiver<u64> {
+        self.membership_tx.subscribe()
+    }
+
+    /// Returns a table writer that also notifies membership watchers on change.
+    pub fn member_table(&self) -> MemberTable {
+        MemberTable {
+            state: Arc::clone(&self.state),
+            self_name: self.self_name.clone(),
+            membership: Some(Arc::clone(&self.membership_tx)),
+        }
     }
 
     /// Get partition detector
@@ -109,7 +127,10 @@ impl MeshServerHandler {
                 .map(|(_, leaving)| (leaving, alive_nodes))
         };
         let (leaving_node, alive_nodes) = match maybe_leaving {
-            Some(values) => values,
+            Some(values) => {
+                notify_membership(&self.membership_tx);
+                values
+            }
             None => {
                 self.signal_tx.send(true).ok();
                 return Ok(());
@@ -206,6 +227,8 @@ impl MeshServerBuilder {
         // dial to a peer, from any of them, goes through the same channel.
         let dialer = Dialer::new(self.mtls_manager.clone());
         let peers_sought = Arc::new(AtomicBool::new(self.init_peers.is_empty()));
+        let (membership_tx, _) = watch::channel(0u64);
+        let membership_tx = Arc::new(membership_tx);
         (
             MeshServer {
                 state: self.state.clone(),
@@ -218,6 +241,7 @@ impl MeshServerBuilder {
                 dialer: Arc::clone(&dialer),
                 mesh_kv: mesh_kv.clone(),
                 peers_sought: Arc::clone(&peers_sought),
+                membership_tx: Arc::clone(&membership_tx),
             },
             MeshServerHandler {
                 state: self.state.clone(),
@@ -227,6 +251,7 @@ impl MeshServerBuilder {
                 mesh_kv,
                 dialer,
                 peers_sought,
+                membership_tx,
             },
         )
     }
@@ -261,6 +286,7 @@ pub struct MeshServer {
     /// Node-wide MeshKV handle shared by the gossip controller and service.
     mesh_kv: Arc<MeshKV>,
     peers_sought: Arc<AtomicBool>,
+    membership_tx: Arc<watch::Sender<u64>>,
 }
 
 impl MeshServer {
@@ -272,6 +298,7 @@ impl MeshServer {
             &self.self_name,
         )
         .with_mesh_kv(self.mesh_kv.clone())
+        .with_membership_watch(Arc::clone(&self.membership_tx))
     }
 
     fn build_controller(&self) -> GossipController {
@@ -284,6 +311,7 @@ impl MeshServer {
             Arc::clone(&self.peers_sought),
         )
         .with_mesh_kv(self.mesh_kv.clone())
+        .with_membership_watch(Arc::clone(&self.membership_tx))
     }
 
     pub async fn start(self) -> Result<()> {
@@ -1821,6 +1849,14 @@ impl Write<'_> {
 /// The entry a write held before, and the one it wrote.
 pub type Written = (Option<NodeState>, NodeState);
 
+pub(crate) fn notify_membership(tx: &watch::Sender<u64>) {
+    tx.send_modify(|version| *version = version.wrapping_add(1));
+}
+
+pub(crate) fn membership_changed(written: Option<&Written>) -> bool {
+    written.is_some_and(|(held, entry)| held.as_ref() != Some(entry))
+}
+
 /// Writes `write` into `table`, node `self_name`'s, where the rule of
 /// [`Write`] lets it.
 pub(crate) fn write_member(
@@ -2075,6 +2111,7 @@ fn replaces(
 pub struct MemberTable {
     state: ClusterState,
     self_name: String,
+    membership: Option<Arc<watch::Sender<u64>>>,
 }
 
 impl MemberTable {
@@ -2083,6 +2120,7 @@ impl MemberTable {
         Self {
             state,
             self_name: self_name.into(),
+            membership: None,
         }
     }
 
@@ -2174,7 +2212,13 @@ impl MemberTable {
     }
 
     fn write(&self, write: Write<'_>) -> Option<Written> {
-        write_member(&mut self.state.write(), &self.self_name, write)
+        let written = write_member(&mut self.state.write(), &self.self_name, write);
+        if membership_changed(written.as_ref()) {
+            if let Some(tx) = &self.membership {
+                notify_membership(tx);
+            }
+        }
+        written
     }
 }
 
