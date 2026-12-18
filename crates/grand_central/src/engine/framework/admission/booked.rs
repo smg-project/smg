@@ -294,27 +294,58 @@ impl LoadLimits {
         })
     }
 
-    /// Whether every enforced pool in `pools` still has at least one free worker at `level`,
-    /// ignoring `turns_out` because the returning ticket already holds a turn.
+    /// Reserves one returning booked turn across the enforced pools in `pools`
+    /// when every such pool still has more free workers at `level` than turns
+    /// already placing, or when the admission is unstaffed. Paired with
+    /// [`Self::unclaim_turn`] when the request finishes placing or unwinds.
     #[inline(always)]
-    pub(crate) fn has_room(&self, pools: u8, level: usize) -> bool {
-        if self.unbooking_closed() {
-            return false;
-        }
+    pub(crate) fn claim_turn(&self, pools: u8, level: usize) -> bool {
         let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
-        if on == FIRST {
-            return self.pools[0]
-                .free
-                .get(level)
-                .is_some_and(|free| free.load(SeqCst) > 0);
+        if on == 0 {
+            return true;
         }
-        self.pools.iter().enumerate().all(|(pool, room)| {
-            on & (1 << pool) == 0
-                || room
-                    .free
-                    .get(level)
-                    .is_some_and(|free| free.load(SeqCst) > 0)
-        })
+        if on == FIRST {
+            let room = &self.pools[0];
+            let prev = room.placing.fetch_add(1, SeqCst);
+            let stands = self.unstaffed()
+                || (!self.unbooking_closed()
+                    && room
+                        .free
+                        .get(level)
+                        .is_some_and(|free| i64::from(free.load(SeqCst)) > i64::from(prev)));
+            if !stands {
+                room.placing.fetch_sub(1, SeqCst);
+            }
+            return stands;
+        }
+        let mut stands = true;
+        for (pool, room) in self.pools.iter().enumerate() {
+            if on & (1 << pool) == 0 {
+                continue;
+            }
+            let prev = room.placing.fetch_add(1, SeqCst);
+            let unbooking = self.unbooking_closed();
+            let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
+            stands &= self.unstaffed() || (!unbooking && i64::from(free) > i64::from(prev));
+        }
+        if !stands {
+            self.unclaim_turn(pools);
+        }
+        stands
+    }
+
+    /// Releases a returning-turn claim taken by [`Self::claim_turn`] without
+    /// unbooking `turns_out`.
+    pub(crate) fn unclaim_turn(&self, pools: u8) {
+        let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
+        if on == 0 {
+            return;
+        }
+        for (pool, room) in self.pools.iter().enumerate() {
+            if on & (1 << pool) != 0 {
+                room.placing.fetch_sub(1, SeqCst);
+            }
+        }
     }
 
     /// Ends a turn on the pools of `pools`: the request's placing call

@@ -190,6 +190,8 @@ struct Pool {
     sought: Cell<(bool, bool)>,
     /// Whether an unbook hold or stale refresh is active on this mock room.
     unbooking: Cell<bool>,
+    /// Whether `begin_unbook_hold` engages an unbook hold on this mock room.
+    holds_unbook: Cell<bool>,
 }
 
 impl Pool {
@@ -199,6 +201,7 @@ impl Pool {
             turns: RefCell::default(),
             sought: Cell::new((true, true)),
             unbooking: Cell::new(false),
+            holds_unbook: Cell::new(false),
             free: Cell::new(free),
             booked: Cell::new(0),
             by_tokens: Cell::new(false),
@@ -276,7 +279,7 @@ impl Room for Pool {
         self.book(part, pools, Some(band))
     }
 
-    fn turn_stands(&self, _: u8, band: Option<i32>) -> bool {
+    fn claim_turn(&self, _: u8, band: Option<i32>) -> bool {
         if self.unstaffed.get() {
             return true;
         }
@@ -302,6 +305,18 @@ impl Room for Pool {
 
     fn unbook(&self, part: Part, _: u8) {
         self.booked.set(self.booked.get() - self.asks(part));
+    }
+
+    fn begin_unbook_hold(&self) -> bool {
+        if !self.holds_unbook.get() {
+            return false;
+        }
+        self.unbooking.set(true);
+        true
+    }
+
+    fn end_unbook_hold(&self) {
+        self.unbooking.set(false);
     }
 
     fn unbooking_closed(&self) -> bool {
@@ -1409,4 +1424,340 @@ fn a_turned_ticket_waits_again_when_room_disappeared_before_its_return() {
         ended(spec.pool()),
         [(-100, TicketEnd::Turn, Duration::from_millis(20))]
     );
+}
+
+#[test]
+fn a_stale_turn_keeps_its_original_part_through_requeue_and_booking() {
+    use crate::engine::framework::admission::BandTerms;
+
+    let entry = BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms: 500,
+        queue_size: 8,
+        queue_order: QueueOrder::SmallestFirst,
+        reserved_share: 0.0,
+    };
+    let pool = Pool {
+        entries: BandEntries::of([entry]),
+        terms: Terms {
+            queue_size: 8,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let original = Part {
+        tokens: 500,
+        uncached: 400,
+    };
+    let first = held(tickets.admit(
+        &Asked {
+            part: original,
+            ..asked(-100, 1)
+        },
+        spec.pool(),
+        &spec,
+        now,
+    ));
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    spec.pool().free.set(0);
+
+    let later = now + Duration::from_millis(10);
+    let smaller_retry = Asked {
+        ticket: Some(first),
+        part: Part {
+            tokens: 100,
+            uncached: 50,
+        },
+        ..asked(-100, 1)
+    };
+    assert!(matches!(
+        tickets.admit(&smaller_retry, spec.pool(), &spec, later),
+        Admitted::Held {
+            id,
+            filed: false,
+            ..
+        } if id == first
+    ));
+    assert_eq!(
+        tickets.file.lock().tickets[&first].part,
+        original,
+        "re-queued stale ticket must preserve its original Part"
+    );
+
+    // A newer 200-token ticket is smaller than original (500) but larger than retry (100).
+    let second = held(tickets.admit(
+        &Asked {
+            part: Part {
+                tokens: 200,
+                uncached: 200,
+            },
+            ..asked(-100, 2)
+        },
+        spec.pool(),
+        &spec,
+        later,
+    ));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), later);
+    assert_eq!(
+        (stands(&tickets, second), stands(&tickets, first)),
+        (Some(Wait::Now), None),
+        "smallest-first must index the stale ticket by its original 500-token Part"
+    );
+
+    // Reopen a second slot and verify first's booked Part stays the original 500/400.
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), later);
+    match tickets.admit(&smaller_retry, spec.pool(), &spec, later) {
+        Admitted::Passed {
+            booked: Some((part, _)),
+        } => assert_eq!(
+            part, original,
+            "returning stale ticket must book its original Part"
+        ),
+        other => panic!("expected Passed with original Part, got {other:?}"),
+    }
+}
+
+#[test]
+fn dropping_preemptible_after_stale_requeue_does_not_cancel_the_ticket() {
+    let spec = Spec::of(0);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let back_ask = Asked {
+        minted_under: PUT_BACK,
+        ..asked(-100, 1)
+    };
+    let id = held(tickets.admit(&back_ask, spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    tickets.waiter(id).expect("waiter on file").take();
+
+    spec.pool().free.set(0);
+    let later = now + Duration::from_millis(10);
+    let returning = Asked {
+        ticket: Some(id),
+        ..asked(-100, 1)
+    };
+    assert!(matches!(
+        tickets.admit(&returning, spec.pool(), &spec, later),
+        Admitted::Held {
+            id: kept,
+            filed: false,
+            ..
+        } if kept == id
+    ));
+
+    // Preemptible::drop runs before the host calls turn() on the replacement ticket.
+    assert!(tickets.give_up_untaken(id, &spec, later));
+    assert!(
+        tickets.file.lock().tickets.contains_key(&id),
+        "give_up_untaken must not cancel a replacement ticket whose first turn was already taken"
+    );
+}
+
+#[test]
+fn a_stale_put_back_is_not_relisted_for_a_second_eviction() {
+    use crate::{document::spec::QueuePreemptible, engine::framework::admission::BandTerms};
+
+    let entry = BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms: 0,
+        queue_size: 8,
+        queue_order: QueueOrder::Fifo,
+        reserved_share: 0.0,
+    };
+    let entries = BandEntries::of([entry]).putting_out([(true, QueuePreemptible::BeforeFirstByte)]);
+    let pool = Pool {
+        entries,
+        terms: Terms {
+            queue_size: 8,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let id = held(tickets.admit(
+        &Asked {
+            minted_under: PUT_BACK,
+            ..asked(-100, 1)
+        },
+        spec.pool(),
+        &spec,
+        now,
+    ));
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    spec.pool().free.set(0);
+
+    // Returning host supplies LeaseId::OWN, not PUT_BACK.
+    let later = now + Duration::from_millis(10);
+    let returning = Asked {
+        ticket: Some(id),
+        ..asked(-100, 1)
+    };
+    assert!(matches!(
+        tickets.admit(&returning, spec.pool(), &spec, later),
+        Admitted::Held {
+            id: kept,
+            filed: false,
+            ..
+        } if kept == id
+    ));
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), later);
+    assert!(matches!(
+        tickets.admit(&returning, spec.pool(), &spec, later),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    assert!(
+        spec.pool().turns.borrow().is_empty(),
+        "stale put-back must not be listed for a second eviction"
+    );
+}
+
+#[test]
+fn an_ordinary_stale_turn_respects_waiting_caps_while_a_put_back_is_exempt() {
+    let pool = Pool {
+        terms: Terms {
+            queue_size: 1,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+
+    // Ordinary ticket A takes the one slot, gets a turn (freeing the slot), and B fills it.
+    let a = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    spec.pool().free.set(0);
+    let _b = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+
+    // A's stale return must be refused under the cap rather than pushing waiting past 1.
+    let later = now + Duration::from_millis(10);
+    let a_again = Asked {
+        ticket: Some(a),
+        ..asked(-100, 1)
+    };
+    assert!(
+        matches!(
+            tickets.admit(&a_again, spec.pool(), &spec, later),
+            Admitted::Full {
+                band_alone: false,
+                returned: true,
+                ..
+            }
+        ),
+        "ordinary stale turn must obey admission waiting cap"
+    );
+    assert_eq!(spec.pool().booked.get(), 0, "refused stale turn unbooked");
+    assert_eq!(tickets.file.lock().held[ADMISSION].waiting, 1);
+
+    // Put-back P is exempt from the cap even while B still occupies the one slot.
+    let p = held(tickets.admit(
+        &Asked {
+            minted_under: PUT_BACK,
+            ..asked(-100, 3)
+        },
+        spec.pool(),
+        &spec,
+        later,
+    ));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), later);
+    spec.pool().free.set(0);
+    let p_again = Asked {
+        ticket: Some(p),
+        ..asked(-100, 3)
+    };
+    assert!(
+        matches!(
+            tickets.admit(&p_again, spec.pool(), &spec, later),
+            Admitted::Held {
+                id,
+                filed: false,
+                ..
+            } if id == p
+        ),
+        "stale put-back remains exempt from the waiting cap"
+    );
+}
+
+#[test]
+fn a_stale_turn_refreshes_unobservable_state_outside_the_file_lock() {
+    struct CheckedRooms<'a> {
+        spec: &'a Spec,
+        tickets: &'a Tickets,
+        refreshed: Cell<bool>,
+    }
+
+    impl Rooms for CheckedRooms<'_> {
+        type Room<'a>
+            = &'a Pool
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<&'a Pool> {
+            self.spec.room(admission, model, pools)
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+
+        fn refresh_unobservable(&self, room: &&Pool) {
+            assert!(
+                !self.tickets.file.is_locked(),
+                "stale-return refresh must not hold the ticket-file mutex"
+            );
+            assert!(
+                room.unbooking.get(),
+                "unbook hold must stay active across refresh so the latch cannot reopen prematurely"
+            );
+            self.refreshed.set(true);
+        }
+    }
+
+    let spec = Spec::of(0);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    spec.pool().free.set(0);
+    spec.pool().holds_unbook.set(true);
+
+    let rooms = CheckedRooms {
+        spec: &spec,
+        tickets: &tickets,
+        refreshed: Cell::new(false),
+    };
+    let returning = Asked {
+        ticket: Some(id),
+        ..asked(-100, 1)
+    };
+    assert!(matches!(
+        tickets.admit(&returning, spec.pool(), &rooms, now),
+        Admitted::Held {
+            id: kept,
+            filed: false,
+            ..
+        } if kept == id
+    ));
+    assert!(rooms.refreshed.get(), "refresh_unobservable ran");
+    assert!(!spec.pool().unbooking.get(), "unbook hold ended cleanly");
 }

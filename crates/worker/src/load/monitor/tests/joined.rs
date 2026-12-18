@@ -1208,14 +1208,18 @@ async fn a_polled_report_is_sampled_when_the_poll_begins_not_when_its_answer_arr
     let interval = Duration::from_secs(10);
     let tick = time::Instant::now().into_std();
     let poll = poll_group_once(&monitor, &key, interval, tick);
-    let gate = async {
-        entered_rx.await.expect("poll reached worker");
-        let after_read = time::Instant::now().into_std();
-        time::advance(Duration::from_millis(15)).await;
-        let _ = release_tx.send(());
-        after_read
+    tokio::pin!(poll);
+    let after_read = tokio::select! {
+        () = &mut poll => panic!("poll finished before reaching /v1/loads"),
+        res = entered_rx => {
+            res.expect("poll reached worker");
+            let after_read = time::Instant::now().into_std();
+            time::advance(Duration::from_millis(15)).await;
+            let _ = release_tx.send(());
+            after_read
+        }
     };
-    let ((), after_read) = tokio::join!(poll, gate);
+    poll.await;
     let sampled_at = monitor
         .load_snapshot()
         .sample_for(&worker)
@@ -1225,5 +1229,119 @@ async fn a_polled_report_is_sampled_when_the_poll_begins_not_when_its_answer_arr
     assert!(
         sampled_at <= after_read,
         "poll sampled_at ({sampled_at:?}) must precede response delivery after worker read ({after_read:?})"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fallback_gauge_poll_is_sampled_when_the_fallback_begins_not_when_native_probing_started()
+{
+    use axum::{http::StatusCode, routing::get, Router};
+    use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
+
+    let (native_tx, native_rx) = oneshot::channel::<()>();
+    let (native_done_tx, native_done_rx) = oneshot::channel::<()>();
+    let (metrics_tx, metrics_rx) = oneshot::channel::<()>();
+    let (metrics_done_tx, metrics_done_rx) = oneshot::channel::<()>();
+    let native_entered = Arc::new(Mutex::new(Some(native_tx)));
+    let native_release = Arc::new(tokio::sync::Mutex::new(Some(native_done_rx)));
+    let metrics_entered = Arc::new(Mutex::new(Some(metrics_tx)));
+    let metrics_release = Arc::new(tokio::sync::Mutex::new(Some(metrics_done_rx)));
+
+    let app = Router::new()
+        .route(
+            "/v1/loads",
+            get(move || {
+                let entered = Arc::clone(&native_entered);
+                let release = Arc::clone(&native_release);
+                async move {
+                    if let Some(tx) = entered.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        )
+        .route(
+            "/metrics",
+            get(move || {
+                let entered = Arc::clone(&metrics_entered);
+                let release = Arc::clone(&metrics_release);
+                async move {
+                    if let Some(tx) = entered.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    "vllm:num_requests_running 2.0\nvllm:kv_cache_usage_perc 0.4\n"
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let mut server = JoinSet::new();
+    server.spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (registry, monitor) = build_monitor();
+    let url = format!("http://{addr}");
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let key = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let interval = Duration::from_secs(10);
+    let tick = time::Instant::now().into_std();
+    let poll = poll_group_once(&monitor, &key, interval, tick);
+    tokio::pin!(poll);
+
+    // Wait for /v1/loads, stall it for 4 seconds, then let it fail so /metrics fallback runs.
+    tokio::select! {
+        () = &mut poll => panic!("poll finished before reaching /v1/loads"),
+        res = native_rx => res.expect("native probe reached worker"),
+    }
+    time::advance(Duration::from_secs(4)).await;
+    let before_fallback = time::Instant::now().into_std();
+    let _ = native_done_tx.send(());
+
+    let after_metrics_read = tokio::select! {
+        () = &mut poll => panic!("poll finished before reaching /metrics"),
+        res = metrics_rx => {
+            res.expect("fallback /metrics reached worker");
+            let after_read = time::Instant::now().into_std();
+            time::advance(Duration::from_millis(15)).await;
+            let _ = metrics_done_tx.send(());
+            after_read
+        }
+    };
+    poll.await;
+
+    let sampled_at = monitor
+        .load_snapshot()
+        .sample_for(&worker)
+        .expect("published fallback sample")
+        .sampled_at;
+    server.abort_all();
+    assert!(
+        sampled_at >= before_fallback && sampled_at <= after_metrics_read,
+        "fallback sampled_at ({sampled_at:?}) must lie in [{before_fallback:?}, {after_metrics_read:?}]"
     );
 }

@@ -488,6 +488,9 @@ struct PoolRoom {
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
     turns_out: AtomicU32,
+    /// Returning booked turns currently between `Tickets::admit` and pick recording or
+    /// cancellation, so concurrent returns cannot claim the same remaining free worker.
+    placing: AtomicU32,
     /// Only sized ticket orders consult the members. Weak links let a pool
     /// and its workers go together when their document leaves.
     sizing: Option<Box<Sizing>>,

@@ -1900,3 +1900,282 @@ bindings:
     }
     drop(p1);
 }
+
+#[test]
+fn a_turned_ticket_does_not_overadmit_when_two_returns_overlap_after_a_worker_leaves() {
+    use std::{
+        sync::{mpsc, Mutex},
+        thread,
+        time::Duration,
+    };
+
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    #[derive(Debug)]
+    struct PauseFirstPicker {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl Lifecycle for PauseFirstPicker {}
+
+    impl Picker for PauseFirstPicker {
+        fn name(&self) -> &'static str {
+            "pause-first"
+        }
+
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            _: &[f32],
+            _: TieBand,
+            out: &mut Targets,
+        ) {
+            let tx = self.entered.lock().expect("lock").take();
+            if let Some(tx) = tx {
+                let _ = tx.send(());
+                let rx = self.release.lock().expect("lock").take();
+                if let Some(rx) = rx {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            push_drawn(candidates, kept, out);
+        }
+    }
+
+    let spec: PolicySpec = serde_yaml::from_str(
+        r#"apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    score: [least-load]
+    pick: pause-first
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 4
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 64
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate
+    overload: { enabled: true, shed_when_all_vetoed: false }
+"#,
+    )
+    .expect("valid policy");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mut catalog = StageRegistry::builtin().holding_requests();
+    let picker = Arc::new(PauseFirstPicker {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    // Register a one-shot picker wrapper that shares the channels.
+    #[derive(Debug)]
+    struct SharedPicker(Arc<PauseFirstPicker>);
+    impl Lifecycle for SharedPicker {}
+    impl Picker for SharedPicker {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn pick(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            scores: &[f32],
+            tie: TieBand,
+            out: &mut Targets,
+        ) {
+            self.0.pick(facts, candidates, kept, scores, tie, out);
+        }
+    }
+    let shared = Arc::clone(&picker);
+    catalog
+        .picker("pause-first", move || {
+            Box::new(SharedPicker(Arc::clone(&shared)))
+        })
+        .expect("free picker name");
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let w1 = ready_worker(&url(1), MODEL);
+    let w2 = ready_worker(&url(2), MODEL);
+    let two = PublishedList::new(Arc::from([Arc::clone(&w1), Arc::clone(&w2)]));
+    let now = Instant::now();
+    let snap = |at: Instant, r1: i32, r2: Option<i32>| {
+        let mut rows = Vec::new();
+        let mut l1 = one_rank_load_reqs_only(0, 0.0, 0.0);
+        l1.sampled_at = Some(at);
+        l1.loads[0].num_running_reqs = r1;
+        rows.push((url(1), l1));
+        if let Some(r2) = r2 {
+            let mut l2 = one_rank_load_reqs_only(0, 0.0, 0.0);
+            l2.sampled_at = Some(at);
+            l2.loads[0].num_running_reqs = r2;
+            rows.push((url(2), l2));
+        }
+        Arc::new(LoadSnapshot::from_loads_for_test(rows))
+    };
+
+    engine.reported(&snap(now, 4, Some(4)), now);
+    let ask_two = |ticket| PlaceRequest {
+        ticket,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(two.lent()))
+    };
+    let t1 = match engine.place(&ask_two(None)) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected first ticket, got {other:?}"),
+    };
+    let t2 = match engine.place(&ask_two(None)) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected second ticket, got {other:?}"),
+    };
+
+    // Both workers drop to 3/4, granting turns to t1 and t2.
+    let t_open = now + Duration::from_millis(10);
+    engine.reported(&snap(t_open, 3, Some(3)), t_open);
+
+    // Worker 2 departs while both turns are outstanding (`free == 1`, `turns_out == 2`).
+    let one = Arc::new(PublishedList::new(Arc::from([Arc::clone(&w1)])));
+    drop(two);
+    let t_left = t_open + Duration::from_millis(10);
+    engine.reported(&snap(t_left, 3, None), t_left);
+    engine.upkeep(t_left);
+
+    // Thread 1 starts placing t1 and pauses after Tickets::admit, before Booking::keep records it.
+    let one_t1 = Arc::clone(&one);
+    let first = thread::spawn(move || {
+        let req = PlaceRequest {
+            ticket: Some(t1),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(one_t1.lent()))
+        };
+        engine.place(&req).map(|p| p.worker.url().to_owned())
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first return entered decide");
+
+    // While t1 has not yet recorded its pick, t2 returns concurrently and must re-queue.
+    let req2 = PlaceRequest {
+        ticket: Some(t2),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(one.lent()))
+    };
+    let second = engine.place(&req2);
+    let _ = release_tx.send(());
+    let p1_url = first
+        .join()
+        .expect("first thread finished")
+        .expect("first return takes worker 1's fourth slot");
+    assert_eq!(p1_url, w1.url());
+
+    match second {
+        Err(Unplaced::Held(ticket)) => assert_eq!(ticket.id, t2.id),
+        Ok(picked) => panic!(
+            "overlapping return over-admitted 5th pick onto {}",
+            picked.worker.url()
+        ),
+        Err(other) => panic!("expected re-queued ticket, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_stale_lower_band_turn_wakes_a_waiting_higher_band_ticket() {
+    use std::time::Duration;
+
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    let spec: PolicySpec = serde_yaml::from_str(
+        r#"apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    score: [least-load]
+    pick: best
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 4
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: -10
+          size: 8
+          timeout_ms: 60000
+          reserved_share: 0.5
+        - priority: -100
+          size: 8
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate
+    overload: { enabled: true, shed_when_all_vetoed: false }
+"#,
+    )
+    .expect("valid policy");
+    let engine = hosted(&spec);
+    let w1 = ready_worker(&url(1), MODEL);
+    let one = PublishedList::new(Arc::from([Arc::clone(&w1)]));
+    let now = Instant::now();
+    let snap = |at: Instant, r1: i32| {
+        let mut l1 = one_rank_load_reqs_only(0, 0.0, 0.0);
+        l1.sampled_at = Some(at);
+        l1.loads[0].num_running_reqs = r1;
+        Arc::new(LoadSnapshot::from_loads_for_test(vec![(url(1), l1)]))
+    };
+
+    // Worker 1 is full at 4/4, so the low-band arrival takes a ticket.
+    engine.reported(&snap(now, 4), now);
+    let ask = |priority, ticket| PlaceRequest {
+        priority,
+        ticket,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(one.lent()))
+    };
+    let low = match engine.place(&ask(-100, None)) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected low-band ticket, got {other:?}"),
+    };
+
+    // Worker 1 drops to 1/4 (below low band's 50% mark of 2): low band receives a booked turn.
+    let t_open = now + Duration::from_millis(10);
+    engine.reported(&snap(t_open, 1), t_open);
+
+    // Worker 1 rises to 3/4: low band has no room (free[1] == 0), while high band has reserved
+    // room (free[0] == 1), blocked only by low band's outstanding turn (`turns_out == 1`).
+    let t_fill = t_open + Duration::from_millis(10);
+    engine.reported(&snap(t_fill, 3), t_fill);
+    let high = match engine.place(&ask(-10, None)) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected high-band ticket to wait behind low turn, got {other:?}"),
+    };
+
+    // Low band's stale return releases its turn and must wake the waiting high-band ticket.
+    match engine.place(&ask(-100, Some(low))) {
+        Err(Unplaced::Held(ticket)) => assert_eq!(ticket.id, low.id),
+        other => panic!("expected low-band ticket to re-queue, got {other:?}"),
+    }
+
+    // High band must now be woken immediately and able to place without waiting for upkeep.
+    let placed = engine
+        .place(&ask(-10, Some(high)))
+        .expect("releasing stale lower-band turn must wake waiting higher-band ticket");
+    assert_eq!(placed.worker.url(), w1.url());
+    drop(placed);
+}

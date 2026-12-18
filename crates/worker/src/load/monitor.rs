@@ -1910,7 +1910,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 true
             });
-            let times = (answer.asked, answer.sampled);
+            let times = (answer.asked, answer.received);
             let capacity =
                 self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
             for ((worker, response), carries_capacity) in engine.into_iter().zip(capacity) {
@@ -3020,13 +3020,18 @@ impl<G: Generation> WorkerMonitor<G> {
             return Err(no_gauges);
         }
 
-        match worker.metadata().spec.runtime_type {
+        let sampled = tokio::time::Instant::now().into_std();
+        let answer = match worker.metadata().spec.runtime_type {
             RuntimeType::Vllm => Self::fetch_http_load_vllm(worker).await,
             RuntimeType::Sglang => Self::fetch_http_load_sglang(worker).await,
             // Custom engines expose no gauge schema we can parse; the native
             // routes above were their only path.
             _ => Err(no_gauges),
-        }
+        };
+        answer.map(|mut load| {
+            load.sampled_at.get_or_insert(sampled);
+            load
+        })
     }
 
     /// Probe one native load route.
@@ -3080,6 +3085,7 @@ impl<G: Generation> WorkerMonitor<G> {
 
     /// What a native load route answers `request`.
     async fn read_native_loads(request: reqwest::RequestBuilder) -> NativeLoads {
+        let sampled = tokio::time::Instant::now().into_std();
         let resp = match request.send().await {
             Ok(resp) => resp,
             // Transport error or timeout: says nothing about the route.
@@ -3130,6 +3136,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 mut response,
             }) => {
                 response.loads = loads;
+                response.sampled_at.get_or_insert(sampled);
                 // Native HTTP `/v1/loads` and `/loads` JSON responses do not carry
                 // a `dp_rank_count_verified` field, so keep them unverified.
                 response.dp_rank_count_unverified = true;
@@ -3300,11 +3307,13 @@ impl<G: Generation> WorkerMonitor<G> {
         // group's poll (the group awaits every worker's poll together). A
         // poll that times out is a slow worker, not a dead one: the keepalive
         // on the connection is what reports those.
+        let sampled = tokio::time::Instant::now().into_std();
         match tokio::time::timeout(LOAD_POLL_DEADLINE, backend_client.get_loads()).await {
             Ok(Ok(mut load)) => {
                 for member in members {
                     liveness::on_contact(member);
                 }
+                load.sampled_at.get_or_insert(sampled);
                 load.source = LoadReportSource::Poll;
                 Ok(load)
             }
@@ -3340,8 +3349,10 @@ impl<G: Generation> WorkerMonitor<G> {
         worker: &Arc<dyn Worker>,
         source: &dyn LoadSource,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
+        let sampled = tokio::time::Instant::now().into_std();
         match tokio::time::timeout(LOAD_POLL_DEADLINE, source.get_loads()).await {
             Ok(Ok(mut load)) => {
+                load.sampled_at.get_or_insert(sampled);
                 load.source = LoadReportSource::Poll;
                 Ok(load)
             }
@@ -3886,7 +3897,7 @@ async fn group_monitor_loop<G: Generation>(
 
 struct PollAnswer {
     asked: Instant,
-    sampled: Instant,
+    received: Instant,
     version: Option<(u64, u64)>,
     engine: EngineAnswer,
     completed: u64,
@@ -3895,25 +3906,10 @@ struct PollAnswer {
 static NEXT_POLL_COMPLETION: AtomicU64 = AtomicU64::new(1);
 
 impl PollAnswer {
-    #[cfg(test)]
     fn new(asked: Instant, version: Option<(u64, u64)>, engine: EngineAnswer) -> Self {
-        Self::sampled_at(
-            asked,
-            tokio::time::Instant::now().into_std(),
-            version,
-            engine,
-        )
-    }
-
-    fn sampled_at(
-        asked: Instant,
-        sampled: Instant,
-        version: Option<(u64, u64)>,
-        engine: EngineAnswer,
-    ) -> Self {
         Self {
             asked,
-            sampled,
+            received: tokio::time::Instant::now().into_std(),
             version,
             engine,
             completed: NEXT_POLL_COMPLETION.fetch_add(1, Ordering::Relaxed),
@@ -4112,7 +4108,6 @@ impl OpenFetches {
             let counts = Arc::clone(&monitor.poll_counts);
             let connection_mode = group_key.connection_mode;
             self.answers.push(Box::pin(async move {
-                let sampled = tokio::time::Instant::now().into_std();
                 let answer = WorkerMonitor::<G>::fetch_engine_loads(
                     members,
                     connection_mode,
@@ -4120,7 +4115,7 @@ impl OpenFetches {
                     &counts,
                 )
                 .await;
-                PollAnswer::sampled_at(now, sampled, version, answer)
+                PollAnswer::new(now, version, answer)
             }));
         }
     }
