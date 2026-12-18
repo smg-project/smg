@@ -438,9 +438,10 @@ impl Replication {
 
     /// A restore admitted under `term`: the parts of the cut at the head ([`Replication::cut`]),
     /// held for its stream ([`Hold`]), beside the cut itself. `None` where this leader holds
-    /// [`RESTORES`] already: the restore waits for one to end (the holds that ended leave first,
-    /// then the ones whose streams took no part for [`STALLED`]). The room is counted under the
-    /// holds' lock and the cut is made with that lock let go: a cut at a new head copies the store.
+    /// [`RESTORES`] already: the restore waits for one to end. Ahead of the count, the holds that
+    /// ended leave, and so do the ones whose streams took no part for [`STALLED`]. The room is
+    /// counted under the holds' lock and the cut is made with that lock let go: a cut at a new head
+    /// copies the store.
     fn restore(
         &self,
         term: u64,
@@ -1091,7 +1092,7 @@ struct Feed {
     /// ([`Feed::fold_aged`]).
     owed: Vec<(u64, u64)>,
     /// Whether `place` is one this log held when the stream stood there: false from a hello whose
-    /// place the log does not hold until a restore's last part. Acknowledgements up to a place
+    /// place the log does not hold, until a restore's last part. Acknowledgements up to a place
     /// never held vouch for nothing the restore did not send.
     vouched: bool,
 }
