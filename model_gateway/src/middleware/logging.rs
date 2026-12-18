@@ -60,7 +60,9 @@ use crate::{
         otel_trace::{extract_trace_context_http, inject_trace_context_http, is_otel_enabled},
     },
     routers::{
-        common::attempt_ledger::UpstreamAnswer,
+        common::{
+            attempt_ledger::UpstreamAnswer, overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+        },
         error::{extract_error_code_from_response, is_admission_refusal},
     },
     server::ClientCertIdentity,
@@ -474,8 +476,9 @@ impl<B> OnRequest<B> for RequestLogger {
     }
 }
 
-/// The code the gateway minted for a 5xx admission refusal or preemption,
-/// never a worker's answer, whatever code or `X-SMG-Preempted` it bears.
+/// The code the gateway minted for a 5xx admission refusal, overload shed, or
+/// preemption, never a worker's answer, whatever code or `X-SMG-Preempted` it
+/// bears.
 fn policy_refusal_code<B>(response: &Response<B>) -> Option<&str> {
     if !response.status().is_server_error()
         || response.extensions().get::<UpstreamAnswer>().is_some()
@@ -484,7 +487,8 @@ fn policy_refusal_code<B>(response: &Response<B>) -> Option<&str> {
     }
     let code = extract_error_code_from_response(response);
     let preempted = !code.is_empty() && response.headers().contains_key(HEADER_X_SMG_PREEMPTED);
-    (preempted || is_admission_refusal(code)).then_some(code)
+    (preempted || is_admission_refusal(code) || code == WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE)
+        .then_some(code)
 }
 
 /// Custom on_response handler

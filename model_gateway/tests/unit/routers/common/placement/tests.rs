@@ -23,7 +23,10 @@ use smg_grand_central::{
 };
 use smg_worker::{
     connection::engine::EngineConnection,
-    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    health::{
+        circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        resilience::ResolvedResilience,
+    },
     identity::{
         basic::{BasicWorker, WorkerMetadata, WorkerType},
         error::WorkerResult,
@@ -3050,6 +3053,153 @@ fn an_unbound_plans_refusal_is_written_under_its_own_sentence_and_allowance() {
     assert_eq!(count(), before + 1, "an allowance of its own");
 }
 
+/// An overload shed is reported through the same refusal throttle as other
+/// gateway refusals: marked with `ReportedRefusal`, written at WARN with its
+/// reason and pool state, throttled per model under an allowance of its own.
+#[test]
+fn an_overload_shed_is_marked_and_throttled_under_its_own_allowance() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let registry = WorkerRegistry::new();
+    for model in ["shed-1", "shed-2"] {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://{model}:8080"))
+                .model(ModelCard::new(model))
+                .worker_type(WorkerType::Regular)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        registry.register(Arc::clone(&worker)).unwrap();
+        registry.set_worker_overloaded(&worker, true);
+    }
+    let site = RefusalSite {
+        function: "Router::route_typed_request",
+        mode: "Regular",
+        pools: &[("regular", RoutingPool::HttpRegular)],
+    };
+    let throttle = KeyedLogThrottle::new(1, Duration::from_secs(60), REFUSAL_LOG_MODELS);
+    let refuse = |model: &str| {
+        let shed = overload::selection_shed(model);
+        report_refusal_under(&throttle, &registry, site, Some("req-shed"), model, shed)
+    };
+    let count = || lines.lock().unwrap().len();
+
+    let refused = refuse("shed-1");
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&refused),
+        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
+    assert!(refused.extensions().get::<ReportedRefusal>().is_some());
+    assert_eq!(count(), 1);
+    let line = lines.lock().unwrap()[0].clone();
+    for expected in [
+        "message=Overload protection shed request for model",
+        "function=\"Router::route_typed_request\"",
+        "request_id=\"req-shed\"",
+        "model_id=\"shed-1\"",
+        "reason=\"All workers for model 'shed-1' are overloaded\"",
+        "workers=1",
+        "pool=regular 1",
+        "suppressed=0",
+    ] {
+        assert!(line.contains(expected), "{expected} missing from {line:?}");
+    }
+    assert!(
+        !line.contains("available=") && !line.contains("overloaded="),
+        "overload shed must log only pool-scoped O(1) counts: {line:?}"
+    );
+    refuse("shed-1");
+    assert_eq!(count(), 1, "the model's second shed is counted");
+    refuse("shed-2");
+    assert_eq!(count(), 2, "another model's first shed line is its own");
+
+    let model = "shed-1";
+    for _ in 0..=REFUSAL_LINES_PER_SECOND {
+        report_refusal(&registry, site, None, model, no_available_workers("down"));
+    }
+    let before = count();
+    report_refusal(
+        &registry,
+        site,
+        None,
+        model,
+        overload::selection_shed(model),
+    );
+    assert_eq!(count(), before + 1, "an allowance of its own");
+}
+
+#[test]
+fn overload_shed_omits_mismatched_overloaded_field_for_wildcard_and_mixed_transports() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let registry = WorkerRegistry::new();
+    let http_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://mixed-http:8080")
+            .model(ModelCard::new("mixed-m"))
+            .worker_type(WorkerType::Regular)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let grpc_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://mixed-grpc:50051")
+            .model(ModelCard::new("mixed-m"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    for w in [&http_worker, &grpc_worker] {
+        registry.register(Arc::clone(w)).unwrap();
+        registry.set_worker_overloaded(w, true);
+    }
+    let site = RefusalSite {
+        function: "Router::route_typed_request",
+        mode: "Regular",
+        pools: &[("regular", RoutingPool::HttpRegular)],
+    };
+    let throttle = KeyedLogThrottle::new(10, Duration::from_secs(60), REFUSAL_LOG_MODELS);
+
+    report_refusal_under(
+        &throttle,
+        &registry,
+        site,
+        None,
+        "mixed-m",
+        overload::selection_shed("mixed-m"),
+    );
+    report_refusal_under(
+        &throttle,
+        &registry,
+        site,
+        None,
+        openai_protocol::UNKNOWN_MODEL_ID,
+        overload::selection_shed(openai_protocol::UNKNOWN_MODEL_ID),
+    );
+
+    let captured = lines.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    for line in captured.iter() {
+        assert!(
+            line.contains("workers=1") && line.contains("pool=regular 1"),
+            "expected HTTP-pool worker count in {line:?}"
+        );
+        assert!(
+            !line.contains("overloaded="),
+            "must not emit cross-transport or zero wildcard overloaded count: {line:?}"
+        );
+    }
+}
+
 /// A `no_available_workers` 503 for a name with no workers on any role
 /// (the HTTP PD router's answer for a name nobody serves) is an unknown
 /// name: it shares one allowance with every other such name, as the 404
@@ -3908,7 +4058,7 @@ fn a_session_key_still_leaves_an_owner_vetoed_for_another_reason() {
         match veto {
             "not ready" => owner.set_status(WorkerStatus::NotReady),
             "circuit open" => {
-                for _ in 0..5 {
+                for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
                     owner.record_circuit_breaker_outcome(false);
                 }
                 assert!(!owner.circuit_breaker_can_execute());

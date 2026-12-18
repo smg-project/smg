@@ -1699,17 +1699,34 @@ impl Table {
         }
         first.clear();
         first.extend_from_slice(holders);
-        // None of the first draw passes: exclude them, already by row for
-        // the search below.
-        refused.clear();
-        refused.extend(holders.iter().map(|holder| holder.row));
+        // None of the first draw passes: mark them in a reusable bitset for O(1) checks.
+        let words = workers.len().div_ceil(64);
+        if refused.len() < words {
+            refused.resize(words, 0);
+        }
+        for holder in holders.iter() {
+            set(refused, holder.row as usize);
+        }
+        struct ClearRefused<'a> {
+            refused: &'a mut [u64],
+            first: &'a [AffinityHolder],
+        }
+        impl Drop for ClearRefused<'_> {
+            fn drop(&mut self) {
+                for holder in self.first {
+                    unset(self.refused, holder.row as usize);
+                }
+            }
+        }
+        let guard = ClearRefused { refused, first };
         let seed = facts.seed ^ SECOND_READ_STREAM;
         let mut draw = Draw::new(seed);
-        let gone = |row: u32| refused.binary_search(&row).is_ok();
+        let gone = |row: u32| is_set(guard.refused, row as usize);
         let more = self.cap.saturating_mul(MORE_CAPS);
         self.draw_sent(
             sent, blocks, workers, places, gone, more, &mut draw, holders,
         );
+        drop(guard);
         holders.sort_unstable_by_key(|holder| drawn(seed, holder.row));
         stand_kept(holders, first, self.cap, facts, kept);
     }
@@ -2579,9 +2596,9 @@ struct Buffers {
     /// The mask a naming's second read is kept within: the request's own,
     /// less the holders its pass refused.
     passing: Vec<u64>,
-    /// The rows of a tree's first draw that its pass refused, which the
-    /// second draw skips.
-    refused: Vec<u32>,
+    /// Bitset of rows from a tree's first draw that its pass refused, which
+    /// the second draw skips in O(1).
+    refused: Vec<u64>,
     /// The column a single decision is handed where its profile is named
     /// no row.
     column: Column,
@@ -4315,6 +4332,7 @@ impl Table {
             warming: &buffers.warming,
             thin: self.ruled.thin,
             mean_in_flight: None,
+            drawn_idle_peer: false,
             tree: None,
             cap: Cap::Unsaid,
         }

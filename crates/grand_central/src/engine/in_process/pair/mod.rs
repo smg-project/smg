@@ -53,9 +53,9 @@ use crate::{
         decision_engine::{DecideOutcome, HeldDecision, HeldDecode, Leased, Request},
         demands::{Demands, UnmetDemand},
         framework::{
-            admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, written, Apart,
-            Engine, FollowsBy, Issuing, PairPools, PrefillHolders, Scratch, ShedOver,
-            UNWRITTEN_ROOM,
+            admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, prefill_row,
+            written, Apart, Engine, FollowsBy, Issuing, PairPools, PrefillHolders, Scratch,
+            ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -1031,6 +1031,12 @@ impl<'a> PairLists<'a> {
                 decodes,
                 prefill_signal_cells,
                 decode_signal_cells,
+                prefill_places: if held.is_none() {
+                    prefill_records.places_by_id()
+                } else {
+                    None
+                },
+                decode_places: decode_records.places_by_id(),
                 ..PairPools::default()
             };
             let over_columns = |scratch: &mut Scratch,
@@ -1251,9 +1257,8 @@ pub(super) fn tried_engines(
     PoolRecords::tried_engines(records, tried, || single::TRIED.take())
 }
 
-/// Read just the held prefill if possible. Reading another worker can move
-/// its breaker from open to half-open at timeout. If the lookup or read fails
-/// (e.g. a departed worker or duplicate ID), look for it in the full write.
+/// Read only the held prefill in O(1) via [`PoolRecords::held_place`]. Reading another
+/// worker can move its breaker from open to half-open at timeout.
 #[inline(never)]
 fn held_prefill<'a, 'f>(
     records: &'f PoolRecords,
@@ -1262,15 +1267,14 @@ fn held_prefill<'a, 'f>(
     held: &Target,
     rows: &'a mut Vec<Candidate>,
 ) -> (&'a mut [Candidate], PoolFacts<'f>) {
-    let place = records.place_of(held.id);
-    match place.and_then(|place| records.read(workers, live, place)) {
-        Some(row) => {
-            rows.clear();
-            rows.push(row);
-            (rows.as_mut_slice(), PoolFacts::default())
-        }
-        None => records.write(workers, live, rows),
+    rows.clear();
+    if let Some(row) = records
+        .held_place(held.id, held.position)
+        .and_then(|place| records.read(workers, live, place))
+    {
+        rows.push(row);
     }
+    (rows.as_mut_slice(), PoolFacts::default())
 }
 
 /// Thread-local storage shared by pair and encode decisions, prefill first.
@@ -1642,7 +1646,7 @@ fn decode_records(
     held: Held<'_>,
     scratch: &mut Scratch,
 ) -> Decision {
-    let prefill = held.id;
+    let prefill = (held.id, held.position);
     let follows = FollowsBy::Pair(under_canary(held));
     if pools.prefills.is_empty() {
         let none = PoolFacts {
@@ -1652,7 +1656,7 @@ fn decode_records(
         let (no_lists, held) = (PairPools::default(), (prefill, None, follows));
         return engine.decode_again(facts, &none, no_lists, held, cx, scratch);
     }
-    let listed = || pools.prefills.iter().any(|row| row.id == prefill);
+    let listed = || prefill_row(pools.prefills, prefill).is_some();
     if let Some((reason, stage)) = not_decided(cx).filter(|_| listed()) {
         return shed(reason, stage, facts.seed, pool.generation);
     }
@@ -2196,6 +2200,7 @@ fn decided_holding<'p, 'h>(
         }
         Step::Booked(booked) => Some(booked),
     };
+    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
@@ -2248,6 +2253,22 @@ fn decided_sizing<'p, 'h>(
     word: Option<Charged>,
     answer: &mut DecideOutcome,
 ) {
+    let own = match hold::prepare_ticket(
+        own,
+        load_limits,
+        &request.facts,
+        hold::PAIR,
+        late,
+        None,
+        now,
+    ) {
+        Ok(own) => own,
+        Err(decision) => {
+            answer.decision = decision;
+            issued(own, request, answer, None, now, false);
+            return;
+        }
+    };
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
@@ -2338,6 +2359,7 @@ fn decided_settling<'p, 'h>(
         }
         Step::Booked(booked) => Some(booked),
     };
+    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));

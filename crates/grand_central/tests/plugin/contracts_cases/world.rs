@@ -30,7 +30,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
         WitMirror {
             record: "load",
             crate_record: load_row_record(),
-            host_only: &["resident_counted"],
+            host_only: &["resident_counted", "queue_complete"],
             before: &[],
             beside: &[],
         },
@@ -80,7 +80,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
         WitMirror {
             record: "pool",
             crate_record: pool_record(),
-            host_only: &["reach", "reported", "engines", "word"],
+            host_only: &["reach", "reported", "engines", "word", "places"],
             before: &[],
             beside: &[],
         },

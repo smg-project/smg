@@ -1265,7 +1265,7 @@ mod tests {
     use crate::{
         health::circuit_breaker::CircuitBreakerConfig,
         registry::event::{WorkerConnected, WorkerSignal},
-        test_support::BasicWorkerBuilder,
+        test_support::{no_health_check, BasicWorkerBuilder},
     };
 
     fn worker() -> Arc<dyn Worker> {
@@ -2150,7 +2150,7 @@ mod tests {
                 .circuit_breaker_config(CircuitBreakerConfig::default())
                 .build(),
         );
-        for _ in 0..8 {
+        for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
             w.record_circuit_breaker_outcome(false);
         }
         assert!(
@@ -2168,6 +2168,32 @@ mod tests {
         assert!(
             w.circuit_breaker_can_execute(),
             "back in routing at once, breaker closed"
+        );
+    }
+
+    #[test]
+    fn clearing_an_unreachable_veto_publishes_available_after_closing_the_breaker() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig::default())
+                .build(),
+        );
+        for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
+            w.record_circuit_breaker_outcome(false);
+        }
+        assert!(!w.published_available());
+        set(
+            &w,
+            w.runtime_state().as_deref(),
+            Some(StallReason::Unreachable),
+            "test",
+        );
+        on_contact(&w);
+        assert!(w.stall_reason().is_none());
+        assert!(
+            w.published_available(),
+            "resetting the breaker republishes smg_worker_state without waiting for a routing read"
         );
     }
 

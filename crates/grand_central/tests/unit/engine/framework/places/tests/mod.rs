@@ -267,8 +267,18 @@ fn a_pool_over_its_thresholds_is_steered_among_the_places() {
 #[test]
 fn the_draw_steps_aside_for_a_request_held_to_places() {
     let places = [3, 40];
-    for name in ["random", "power_of_two"] {
-        let engine = stock(name, true);
+    let sampled_best = serde_json::from_str::<PolicySpec>(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":{"best":{"sample":16}}}},"bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid policy json")
+    .validate()
+    .expect("the document builds");
+    let engines = [
+        ("random", stock("random", true)),
+        ("power_of_two", stock("power_of_two", true)),
+        ("best_sample", sampled_best),
+    ];
+    for (name, engine) in engines {
         let rows = pool(4 * DRAW_FROM as u32);
         for seed in 0..32 {
             let mut scratch = Scratch::new();
@@ -303,6 +313,37 @@ fn a_written_draw_handed_a_request_held_to_places_stops_a_debug_build() {
     let drawn = engine
         .drawn_for(&request, &unsaid, fixed.len())
         .expect("a draw's decision");
+    let mut rows = vec![Candidate::default(); fixed.len()];
+    let mut write = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
+    let (cx, mut scratch) = (stating(&[3, 40]), Scratch::new());
+    let _decision = engine.decide_drawn::<false>(
+        drawn,
+        &request,
+        &unsaid,
+        &fixed,
+        &mut rows,
+        &mut write,
+        &cx,
+        &mut scratch,
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a request held to places is asked no draw over rows written when asked")]
+fn a_written_four_alike_draw_handed_a_request_held_to_places_stops_a_debug_build() {
+    let engine = serde_json::from_str::<PolicySpec>(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":{"best":{"sample":16}}}},"bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid policy json")
+    .validate()
+    .expect("the document builds");
+    let fixed = pool(4 * DRAW_FROM as u32);
+    let (request, unsaid) = (facts(0), of(&fixed));
+    let drawn = engine
+        .drawn_for(&request, &unsaid, fixed.len())
+        .expect("a four-alike draw's decision");
     let mut rows = vec![Candidate::default(); fixed.len()];
     let mut write = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
     let (cx, mut scratch) = (stating(&[3, 40]), Scratch::new());
@@ -524,6 +565,7 @@ fn a_holder_named_outside_the_places_is_not_handed() {
                 warming: &[],
                 thin: false,
                 mean_in_flight: None,
+                drawn_idle_peer: false,
                 tree: None,
                 cap: Cap::Unsaid,
             }),

@@ -249,6 +249,7 @@ pub fn load_row() -> &'static [&'static str] {
             report_age_ms,
             source,
             max_running,
+            queue_complete,
         }
     )
 }
@@ -291,6 +292,7 @@ pub fn pool_facts() -> &'static [&'static str] {
             reported,
             engines,
             word,
+            places,
         }
     )
 }

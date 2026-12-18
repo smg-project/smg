@@ -1425,18 +1425,36 @@ fn a_stage_that_a_pushed_document_brings_reads_no_send_that_owed_none() {
     assert_eq!(held, vec![0; held.len()], "the report states both sends");
 }
 
-/// `sent_ttl_ms` requires a stage in that profile to read the count. When only load limits
-/// read it, a worker report bounds the gap for unowed sends.
+/// A profile bound to an admission load limit that reads sends may set `sent_ttl_ms` and
+/// `sent_report_delay_ms` even when no stage in that profile reads the count; an unadmitted
+/// sibling profile with no send-reading stage is still refused.
 #[test]
-fn a_spec_whose_counts_serve_its_load_limits_alone_writes_no_time_limit_of_a_send() {
+fn a_spec_whose_counts_serve_its_load_limits_alone_accepts_sent_settings_on_bound_profiles_only() {
     let mut document = beside_a_load_limit_of_sends(1);
     for profile in document.profiles.values_mut() {
         profile.sent_ttl_ms = Some(1_000);
+        profile.sent_report_delay_ms = Some(50);
     }
     let catalog = StageRegistry::builtin();
+    let built = AppliedSpec::validate_in(&document, &catalog, &[])
+        .expect("bound load limit reads sent.requests");
+    assert!(built.engine().sends_serve_load_limits());
+    assert_eq!(built.engine().sent_credits[0].settings.ttl_ms, Some(1_000));
+    assert_eq!(
+        built.engine().sent_credits[0].settings.report_delay_ms,
+        Some(50)
+    );
+
+    // Give the unadmitted `plain` binding its own profile with `sent_ttl_ms`: refused.
+    let mut plain_profile = document.profiles["round_robin"].clone();
+    plain_profile.sent_report_delay_ms = None;
+    document
+        .profiles
+        .insert("plain_only".to_owned(), plain_profile);
+    document.bindings[0].profile = Some("plain_only".into());
     let refused = AppliedSpec::validate_in(&document, &catalog, &[]).err();
-    let why = format!("{:?}", refused.expect("no stage reads the count"));
-    assert!(why.contains("sent_ttl_ms"), "{why}");
+    let why = format!("{:?}", refused.expect("unadmitted profile has no reader"));
+    assert!(why.contains("profiles.plain_only.sent_ttl_ms"), "{why}");
 }
 
 /// The plain pick can bypass request construction. The admitted model needs a decision,

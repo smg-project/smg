@@ -1180,7 +1180,7 @@ impl WorkerMediaPipeline {
         let tokenizer = self.tokenizer.as_ref();
         // This worker holds requests to its own engine's limits through the
         // components' limit overrides; there is no fleet to consult here.
-        let placeholders = prepare_placeholder_tokens(
+        let (placeholders, model_config) = prepare_placeholder_tokens(
             &plan,
             &self.model_id,
             tokenizer,
@@ -1208,6 +1208,7 @@ impl WorkerMediaPipeline {
             &self.components,
             CONFIG_KEY,
             &self.model_dir,
+            Some(model_config),
             image_wire_dtype,
             // In-process: the tensors ride no gRPC message of this worker's
             // own; the framing of the hop that carries them answers.
@@ -2402,6 +2403,7 @@ mod tests {
                     &pipeline.components,
                     CONFIG_KEY,
                     &pipeline.model_dir,
+                    None,
                     pipeline.assembly.image_wire_dtype(),
                     None,
                     llm_multimodal::TransparencyPolicy::CompositeOverWhite,
@@ -3085,6 +3087,7 @@ mod tests {
             &pipeline.components,
             CONFIG_KEY,
             &pipeline.model_dir,
+            None,
             pipeline.assembly.image_wire_dtype(),
             None,
             llm_multimodal::TransparencyPolicy::CompositeOverWhite,
