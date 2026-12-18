@@ -48,19 +48,17 @@ impl RepetitionDetectionParams {
 
 /// Engine-core-facing sampling parameters for text generation.
 ///
-/// The normalized southbound subset the frontend sends to Python engine-core. User-facing
-/// semantics (`stop` strings, `n`, `ignore_eos`, output aggregation) are handled by higher layers
-/// before values reach this DTO. Python's `SamplingParams` is `omit_defaults=True`, so msgpack
-/// drops default-valued keys; the whole struct defaults, with per-field fns for the non-zero
-/// defaults.
+/// The normalized subset the frontend sends to Python engine-core. User-facing semantics (`stop`
+/// strings, `n`, `ignore_eos`, output aggregation) are handled by higher layers before values
+/// reach this DTO. Python's `SamplingParams` is `omit_defaults=True`, so msgpack drops
+/// default-valued keys; the whole struct defaults, with per-field fns for the non-zero defaults.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, DefaultFromSerde)]
 #[serde(default)]
 pub struct EngineCoreSamplingParams {
-    /// Controls randomness. Lower is more deterministic; zero means greedy.
+    /// Controls randomness; zero means greedy.
     #[serde(default = "default_temperature")]
     pub temperature: f32,
-    /// Cumulative probability threshold for nucleus sampling.
     #[serde(default = "default_top_p")]
     pub top_p: f32,
     /// Maximum number of top tokens to consider. `0` means all tokens.
@@ -78,7 +76,6 @@ pub struct EngineCoreSamplingParams {
     pub logprobs: Option<i32>,
     /// Log probabilities per prompt token. `None` disables; `-1` requests the full vocabulary.
     pub prompt_logprobs: Option<i32>,
-    /// Minimum probability threshold for token sampling.
     pub min_p: f32,
     pub frequency_penalty: f32,
     pub presence_penalty: f32,
@@ -91,8 +88,8 @@ pub struct EngineCoreSamplingParams {
     /// `_eos_token_id`, derived by the frontend from tokenizer/model metadata, not from end users.
     #[serde(rename = "_eos_token_id")]
     pub eos_token_id: Option<u32>,
-    /// Complete stop-token set used by engine-core for `min_tokens` masking.
-    /// Mirrors Python's internal `_all_stop_token_ids`.
+    /// Complete stop-token set engine-core uses for `min_tokens` masking (Python's
+    /// `_all_stop_token_ids`).
     #[serde(rename = "_all_stop_token_ids")]
     pub all_stop_token_ids: BTreeSet<u32>,
     /// Logit biases to apply during sampling; keys are token IDs.
