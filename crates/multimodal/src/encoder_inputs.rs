@@ -1106,8 +1106,9 @@ fn write_bf16_words(dst: &mut [u8], src: &[f32]) {
     }
 }
 
-/// Writes whole 8-float chunks of `src` as `float16` bytes into `dst`, returning values written.
-/// Returns `0` when `avx2` and `f16c` are globally enabled so the caller's scalar loop runs safely.
+/// Writes whole 8-float chunks of the floats of `src` that fit in `dst` as `float16` bytes and
+/// returns how many it wrote, never more than `src.len().min(dst.len() / 2)`. Returns `0` when
+/// `avx2` and `f16c` are globally enabled so the caller's scalar loop runs safely.
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx2",
@@ -1117,9 +1118,10 @@ fn write_f16_words(_dst: &mut [u8], _src: &[f32]) -> usize {
     0
 }
 
-/// Writes whole 8-float chunks of `src` as `float16` bytes into `dst`, returning values written.
-/// Uses F16C round-to-nearest-even (`_MM_FROUND_TO_NEAREST_INT`, ignoring MXCSR) and clears NaN
-/// payload bits so every `f32` bit pattern matches [`f32_to_f16_bits`]; returns `0` without F16C.
+/// Writes whole 8-float chunks of the floats of `src` that fit in `dst` as `float16` bytes and
+/// returns how many it wrote, never more than `src.len().min(dst.len() / 2)`. Uses F16C
+/// round-to-nearest-even (`_MM_FROUND_TO_NEAREST_INT`, ignoring MXCSR) and clears NaN payload
+/// bits so every `f32` bit pattern matches [`f32_to_f16_bits`]; returns `0` without F16C.
 #[cfg(all(
     target_arch = "x86_64",
     not(all(target_feature = "avx2", target_feature = "f16c"))
@@ -1151,7 +1153,8 @@ thread_local! {
 }
 
 /// Vectorized `f32` to `float16` chunk writer matching [`f32_to_f16_bits`] on every `f32`.
-/// Masks NaN payload bits `[8:0]` after `vcvtps2ph` so NaNs canonicalize to `sign | 0x7e00`.
+/// Clamps to `src.len().min(dst.len() / 2)` so the returned count never exceeds `dst`, and
+/// masks NaN payload bits `[8:0]` after `vcvtps2ph` so NaNs canonicalize to `sign | 0x7e00`.
 #[cfg(all(
     target_arch = "x86_64",
     not(all(target_feature = "avx2", target_feature = "f16c"))
