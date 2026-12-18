@@ -113,46 +113,70 @@ pub(crate) async fn reconcile_kv_streams(
 ) {
     loop {
         let generation = policies.spec_generation();
-        let snapshot = workers.get_all_with_ids();
+        let mut candidates = workers.get_all_with_ids();
         monitor.retire_unheld().await;
         if policies.spec_generation() != generation {
             continue;
         }
-        let mut opens_events = Vec::new();
-        for (id, worker) in &snapshot {
-            if policies.spec_generation() != generation {
-                break;
+        // Retire non-Events streams and revalidate queued Events candidates so
+        // workers removed or replaced mid-sweep free KV-index slots before opens.
+        let mut revalidated = false;
+        while !candidates.is_empty() && policies.spec_generation() == generation {
+            let before = candidates.len();
+            let mut replaced_any = false;
+            let mut next = Vec::new();
+            for (id, worker) in candidates {
+                if policies.spec_generation() != generation {
+                    break;
+                }
+                let Some(current) = workers.get(&id) else {
+                    monitor.on_worker_removed(worker.url()).await;
+                    continue;
+                };
+                let replaced = !std::ptr::addr_eq(Arc::as_ptr(&current), Arc::as_ptr(&worker));
+                let needs = policies.worker_needs_kv_events(current.as_ref());
+                let kind = desired_kv_stream_kind(&current, worker_monitor, needs);
+                if kind == Some(SubscriptionKind::Events) {
+                    if replaced {
+                        monitor.on_worker_removed(worker.url()).await;
+                        replaced_any = true;
+                    }
+                    next.push((id, current));
+                } else {
+                    monitor.reconcile_worker(&current, kind).await;
+                    if !workers.get(&id).is_some_and(|now| {
+                        std::ptr::addr_eq(Arc::as_ptr(&now), Arc::as_ptr(&current))
+                    }) {
+                        monitor.on_worker_removed(worker.url()).await;
+                    }
+                }
             }
-            let Some(current) = workers.get(id) else {
-                monitor.on_worker_removed(worker.url()).await;
-                continue;
-            };
-            let needs_kv_events = policies.worker_needs_kv_events(current.as_ref());
-            let kind = desired_kv_stream_kind(&current, worker_monitor, needs_kv_events);
-            if kind == Some(SubscriptionKind::Events) {
-                if !std::ptr::addr_eq(Arc::as_ptr(&current), Arc::as_ptr(worker)) {
-                    monitor.on_worker_removed(worker.url()).await;
-                }
-                opens_events.push(id);
+            candidates = next;
+            if candidates.len() < before {
+                revalidated = false;
+            } else if replaced_any && !revalidated {
+                revalidated = true;
             } else {
-                monitor.reconcile_worker(&current, kind).await;
-                if !workers
-                    .get(id)
-                    .is_some_and(|now| std::ptr::addr_eq(Arc::as_ptr(&now), Arc::as_ptr(&current)))
-                {
-                    monitor.on_worker_removed(worker.url()).await;
-                }
+                break;
             }
         }
         if policies.spec_generation() != generation {
             continue;
         }
-        for id in opens_events {
+        for (id, queued) in candidates {
             if policies.spec_generation() != generation {
                 break;
             }
-            if let Some(current) = workers.get(id) {
-                reconcile_kv_stream(policies, monitor, worker_monitor, &current).await;
+            match workers.get(&id) {
+                Some(current) => {
+                    reconcile_kv_stream(policies, monitor, worker_monitor, &current).await;
+                    if !workers.get(&id).is_some_and(|now| {
+                        std::ptr::addr_eq(Arc::as_ptr(&now), Arc::as_ptr(&current))
+                    }) {
+                        monitor.on_worker_removed(queued.url()).await;
+                    }
+                }
+                None => monitor.on_worker_removed(queued.url()).await,
             }
         }
         if policies.spec_generation() == generation {

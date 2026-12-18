@@ -1112,7 +1112,7 @@ async fn consecutive_reloads_refresh_registry_snapshot_before_opening_events() {
 /// must still retire the superseded prefill's Events stream before decode
 /// workers enroll at the 1,024-worker cap.
 #[tokio::test]
-async fn in_place_mesh_replacement_during_sweep_restarts_before_opening_events() {
+async fn in_place_mesh_replacement_during_sweep_retires_before_opening_events() {
     use smg_grand_central::document::PolicySpec;
     use smg_worker::{
         identity::basic::RuntimeType,
@@ -1306,7 +1306,7 @@ async fn in_place_mesh_replacement_during_sweep_restarts_before_opening_events()
 /// reconciliation pass and starve stable workers from opening `Events` streams.
 #[tokio::test]
 async fn unrelated_model_refresh_churn_does_not_starve_event_stream_opening() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use smg_grand_central::document::PolicySpec;
     use smg_worker::kv_events::SubscriptionKind;
@@ -1361,8 +1361,10 @@ async fn unrelated_model_refresh_churn_does_not_starve_event_stream_opening() {
     let unrelated = unrelated.expect("unrelated worker registered");
 
     let stop = Arc::new(AtomicBool::new(false));
+    let refreshes = Arc::new(AtomicU64::new(0));
     let registry = Arc::clone(&app.worker_registry);
     let stop_flag = Arc::clone(&stop);
+    let refresh_count = Arc::clone(&refreshes);
     #[expect(
         clippy::disallowed_methods,
         reason = "test task joined right after timeout"
@@ -1371,14 +1373,17 @@ async fn unrelated_model_refresh_churn_does_not_starve_event_stream_opening() {
         let mut generation = 0u64;
         while !stop_flag.load(Ordering::Relaxed) {
             generation += 1;
-            registry.refresh_models(
+            if registry.refresh_models(
                 &unrelated,
                 vec![ModelCard::new(format!("other-card-{generation}"))],
-            );
+            ) {
+                refresh_count.fetch_add(1, Ordering::Release);
+            }
             tokio::task::yield_now().await;
         }
     });
 
+    let refreshes_before = refreshes.load(Ordering::Acquire);
     let completed = tokio::time::timeout(
         Duration::from_secs(2),
         reconcile_kv_streams(
@@ -1389,12 +1394,17 @@ async fn unrelated_model_refresh_churn_does_not_starve_event_stream_opening() {
         ),
     )
     .await;
+    let refreshes_after = refreshes.load(Ordering::Acquire);
     stop.store(true, Ordering::Relaxed);
-    let _ = churn.await;
+    churn.await.expect("churn task must not panic");
 
     assert!(
         completed.is_ok(),
         "unrelated model-card refreshes must not stall reconcile_kv_streams"
+    );
+    assert!(
+        refreshes_after > refreshes_before,
+        "at least one unrelated model-card refresh must publish during reconciliation"
     );
     assert_eq!(
         monitor.subscription_kind(TARGET_URL).await,
@@ -1593,6 +1603,250 @@ async fn worker_without_url_binding_does_not_trap_reconciliation() {
         monitor.subscription_kind(TARGET_URL).await,
         Some(SubscriptionKind::Events),
         "target worker must still open its Events stream"
+    );
+    monitor.stop().await;
+}
+
+/// During lag recovery at the 1,024-worker KV-index cap, if an already-queued
+/// prefill worker is removed while Pass 1 is still running and a not-yet-visited
+/// loads-only decode worker is replaced in place with a prefill worker,
+/// `reconcile_kv_streams` must retire the removed prefill before opening the
+/// replacement's `Events` feed so it does not fail with `WorkerIdExhausted`.
+#[tokio::test]
+async fn queued_prefill_removed_before_decode_replacement_frees_index_slot() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::{
+        identity::basic::RuntimeType,
+        kv_events::{SubscriptionKind, MAX_CONCURRENT_SINK_REMOVALS, SINK_REMOVAL_PERMITS},
+        registry::RemoteWorkerState,
+    };
+
+    use crate::workflow::steps::shared::reconcile_kv_streams;
+
+    let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(PolicySpec::pair_presets("cache_aware", "round_robin").expect("pair")),
+        disable_load_monitoring: false,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let app = Arc::new(Box::pin(start).await.expect("the gateway starts"));
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+
+    const OTHER_MODEL: &str = "other-model";
+    let import_worker = |peer_id: &str, url: &str, model: &str, wt: WorkerType, version: u64| {
+        let worker = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(model))
+            .worker_type(wt)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .health_config(no_health_check())
+            .build();
+        app.worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: peer_id.to_string(),
+                model_id: model.to_string(),
+                url: url.to_string(),
+                health: true,
+                version,
+                spec: serde_json::to_vec(&worker.metadata().spec).expect("serializable spec"),
+            });
+    };
+
+    let seeds = [
+        ("peer-0", "grpc://127.0.0.1:50"),
+        ("peer-1", "grpc://127.0.0.1:51"),
+        ("peer-2", "grpc://127.0.0.1:52"),
+        ("peer-3", "grpc://127.0.0.1:53"),
+    ];
+    for (peer_id, url) in seeds {
+        import_worker(peer_id, url, OTHER_MODEL, WorkerType::Decode, 1);
+    }
+
+    // Assign roles according to the registry's actual `get_all_with_ids()` order
+    // so Pass 1 deterministically visits keeper and prefill A, pauses on pauser,
+    // then visits decode B. Keeper holds an Events stream so retiring prefill A
+    // does not drop MODEL's KV index and its fillers.
+    let ordered: Vec<_> = app
+        .worker_registry
+        .get_all_with_ids()
+        .into_iter()
+        .map(|(id, w)| {
+            let url = w.url().to_string();
+            let peer_id = seeds
+                .iter()
+                .find_map(|(pid, u)| (*u == url).then_some(*pid))
+                .expect("seeded peer");
+            (id, peer_id, url)
+        })
+        .collect();
+    assert_eq!(ordered.len(), 4);
+    let (keeper_id, keeper_peer, keeper_url) = ordered[0].clone();
+    let (prefill_a_id, prefill_a_peer, prefill_a_url) = ordered[1].clone();
+    let (pauser_id, pauser_peer, pauser_url) = ordered[2].clone();
+    let (decode_b_id, decode_b_peer, decode_b_url) = ordered[3].clone();
+
+    import_worker(keeper_peer, &keeper_url, MODEL, WorkerType::Prefill, 2);
+    import_worker(
+        prefill_a_peer,
+        &prefill_a_url,
+        MODEL,
+        WorkerType::Prefill,
+        2,
+    );
+    import_worker(pauser_peer, &pauser_url, OTHER_MODEL, WorkerType::Decode, 2);
+    import_worker(decode_b_peer, &decode_b_url, MODEL, WorkerType::Decode, 2);
+
+    let after_ids: Vec<_> = app
+        .worker_registry
+        .get_all_with_ids()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        after_ids,
+        vec![keeper_id, prefill_a_id, pauser_id, decode_b_id],
+        "in-place replacements must preserve get_all_with_ids iteration order"
+    );
+
+    let keeper = app
+        .worker_registry
+        .get_by_url(&keeper_url)
+        .expect("keeper registered");
+    let prefill_a = app
+        .worker_registry
+        .get_by_url(&prefill_a_url)
+        .expect("prefill A registered");
+    let pauser = app
+        .worker_registry
+        .get_by_url(&pauser_url)
+        .expect("pauser registered");
+    let decode_b = app
+        .worker_registry
+        .get_by_url(&decode_b_url)
+        .expect("decode B registered");
+
+    monitor
+        .on_worker_added(&keeper, SubscriptionKind::Events)
+        .await;
+    monitor
+        .on_worker_added(&prefill_a, SubscriptionKind::Events)
+        .await;
+    // Give pauser an Events stream so Pass 1 downgrades it to Loads and pauses on permits.
+    monitor
+        .on_worker_added(&pauser, SubscriptionKind::Events)
+        .await;
+    monitor
+        .on_worker_added(&decode_b, SubscriptionKind::Loads)
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (!monitor.get_indexer(MODEL).is_some_and(|idx| {
+        idx.worker_id(&keeper_url).is_some() && idx.worker_id(&prefill_a_url).is_some()
+    }) || !monitor
+        .get_indexer(OTHER_MODEL)
+        .is_some_and(|idx| idx.worker_id(&pauser_url).is_some()))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let indexer = monitor.get_indexer(MODEL).expect("model indexer exists");
+    assert!(indexer.worker_id(&keeper_url).is_some());
+    assert!(indexer.worker_id(&prefill_a_url).is_some());
+    assert!(monitor
+        .get_indexer(OTHER_MODEL)
+        .is_some_and(|idx| idx.worker_id(&pauser_url).is_some()));
+
+    // Fill the remaining 1,022 slots up to CHAIN_INDEX_MAX_WORKERS (1,024).
+    for i in 0..1022 {
+        indexer
+            .intern_worker(&format!("filler-{i}"))
+            .expect("filler fits");
+    }
+    assert!(indexer.intern_worker("overflow").is_err());
+
+    let permits = SINK_REMOVAL_PERMITS
+        .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+        .await
+        .expect("sink-removal semaphore open");
+
+    let reconcile_app = Arc::clone(&app);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test task joined right after permits drop"
+    )]
+    let reconcile = tokio::spawn(async move {
+        let monitor = reconcile_app
+            .kv_event_monitor
+            .as_ref()
+            .expect("monitor present");
+        reconcile_kv_streams(
+            &reconcile_app.policy_registry,
+            &reconcile_app.worker_registry,
+            monitor,
+            reconcile_app.worker_monitor.as_deref(),
+        )
+        .await;
+    });
+
+    // Wait until Pass 1 has queued prefill A and paused on pauser before visiting decode B.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while monitor.slot_ids(&pauser_url).await.1.is_none() && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        monitor.slot_ids(&pauser_url).await.1.is_some(),
+        "Pass 1 must pause on pauser after queuing prefill A"
+    );
+    assert!(
+        monitor.slot_ids(&prefill_a_url).await.0.is_some(),
+        "prefill A must still hold its Events stream when queued"
+    );
+
+    // Remove prefill A and replace decode B in place with a prefill worker.
+    app.worker_registry
+        .remove_by_url(&prefill_a_url)
+        .expect("prefill A removes");
+    import_worker(decode_b_peer, &decode_b_url, MODEL, WorkerType::Prefill, 3);
+    drop(permits);
+
+    tokio::time::timeout(Duration::from_secs(5), reconcile)
+        .await
+        .expect("reconcile_kv_streams finishes")
+        .expect("reconcile task does not panic");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (monitor.subscription_kind(&decode_b_url).await != Some(SubscriptionKind::Events)
+        || (indexer.worker_id(&decode_b_url).is_none() && !monitor.task_ended(&decode_b_url).await))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(&decode_b_url).await,
+        Some(SubscriptionKind::Events),
+        "replaced decode B must hold an Events stream"
+    );
+    assert!(
+        !monitor.task_ended(&decode_b_url).await,
+        "replaced decode B must not fail enrollment with WorkerIdExhausted"
+    );
+    assert!(
+        indexer.worker_id(&decode_b_url).is_some(),
+        "replaced decode B must be interned in the model's KV index"
+    );
+    assert_eq!(
+        monitor.slot_ids(&prefill_a_url).await,
+        (None, None),
+        "removed prefill A must be retired before Pass 2 opens decode B's replacement"
+    );
+    assert!(
+        indexer.worker_id(&prefill_a_url).is_none(),
+        "removed prefill A must release its KV-index slot"
     );
     monitor.stop().await;
 }
