@@ -8,7 +8,8 @@
 //! `/v1/completions`, for the regular router and for the disaggregated
 //! router's decode side. One scan of an answer feeds both readers. Where
 //! the answer states a cached part of its prompt, the reading states it
-//! beside the two ([`RequestEnd::add_cached_tokens`]; see [`CachedPart`]).
+//! beside the two ([`RequestEnd::add_cached_tokens`]). A pair's decode
+//! answer is read for the two alone ([`CachedPart`]).
 //!
 //! A whole `/generate` answer states its tokens on its request's end too,
 //! read by the tenant rate limiter's own reader ([`usage_from_body`]). A
@@ -80,8 +81,9 @@ fn reads_usage(route: &str) -> bool {
 
 /// Whether the request's `end` takes an answer's tokens at all: a stage
 /// hears that end, and the spec in force limits tokens
-/// ([`Callers::limits_tokens`]). Under every other spec no answer is read for
-/// its end.
+/// ([`Callers::limits_tokens`]). A limit of tokens is what asks for an
+/// answer's own counts, so under every other spec no answer is read for its
+/// end.
 ///
 /// A route makes this test ahead of a reader, so a request no reader is owed
 /// builds no reader arguments. The handle is tested first, where the route

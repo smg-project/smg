@@ -310,10 +310,10 @@ async fn the_refusals_that_stay_hold_over_rank_workers_alone() {
 /// single-request plan bound) or 500 `grand_central_decision_failed`, neither with a retry hint.
 #[tokio::test]
 async fn a_transcription_is_answered_by_the_engines_word() {
-    // Judged from the pool, each reads as the 503 `no_available_workers` of a pool that is
-    // down; a spec filter that keeps nobody reads so too. A model no worker serves keeps its
-    // 404 under each. The gateway's own selection has no like case for the 501 and the 500: it
-    // reads no spec and has no engine to refuse.
+    // Judged from the pool, each would read as the 503 `no_available_workers` of a pool that
+    // is down; a spec filter that keeps nobody still reads so. A model no worker serves keeps
+    // its 404 under each. The gateway's own selection has no like case for the 501 and the 500:
+    // it reads no spec and has no engine to refuse.
     const ONE: &[Member] = &[plain(0)];
     const TWO: &[Member] = &[plain(0), plain(1)];
     let answer = |refusing: Refusing, members: &'static [Member]| async move {
