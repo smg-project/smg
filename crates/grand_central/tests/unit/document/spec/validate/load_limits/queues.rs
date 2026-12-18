@@ -188,8 +188,8 @@ fn the_holds_own_wait_is_the_longest_among_the_queues_that_say_no_more() {
     assert_eq!(built, hold(1000, 8, entries));
 }
 
-/// With no cap written, the cap is the sum of the queues' sizes, so each queue is an entry and
-/// the hold's own wait, which no band reads, is the longest of all.
+/// With no cap written, the cap is the sum of the queues' sizes. No queue's size is the cap then,
+/// so each queue is an entry, and the hold's own wait, which no band reads, is the longest of all.
 #[test]
 fn the_cap_is_the_sum_of_the_sizes_where_none_is_written() {
     let written = json!({

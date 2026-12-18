@@ -4,8 +4,8 @@ use serde_json::json;
 
 use super::*;
 
-/// A load limit takes one name more than a stage's rule: `sent.uncached_tokens`, the role's sends
-/// still to prefill. Named alone it counts the engine's own sends, its multiplier held as theirs.
+/// A load limit takes one name more than a stage's rule: `sent.uncached_tokens`, the role's sent
+/// tokens still to prefill. Named alone it counts the engine's own sends, its multiplier as theirs.
 #[test]
 fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefill() {
     // Taken only where the host's engine sizes a held request by its estimate (the engine over
