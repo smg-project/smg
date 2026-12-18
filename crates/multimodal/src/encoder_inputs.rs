@@ -928,10 +928,21 @@ fn write_u8(
             });
         }
         EncoderDtype::Float16 => {
+            // Skip 768-byte validation on tiny slices where scalar lookup is cheaper.
+            const F16_FORMULA_MIN_BYTES: usize = 256;
             let table = norm.table_u16(f32_to_f16_bits);
-            fill_rows_bytes(out, src, row, 2, |dst, src| {
-                pixel_convert::write_u16(dst, src, block, &table);
-            });
+            if let Some(formula) = (src.len() >= F16_FORMULA_MIN_BYTES && f16c_kernel_runs())
+                .then(|| pixel_convert::f16_formula_for_tables(norm, &table))
+                .flatten()
+            {
+                fill_rows_bytes(out, src, row, 2, |dst, src| {
+                    pixel_convert::write_f16_formula(dst, src, block, formula);
+                });
+            } else {
+                fill_rows_bytes(out, src, row, 2, |dst, src| {
+                    pixel_convert::write_u16(dst, src, block, &table);
+                });
+            }
         }
     }
 }
@@ -2791,5 +2802,119 @@ mod buffer_pool_tests {
             assert!(joined[..153_600].iter().all(|&byte| byte == 1));
             assert!(joined[153_600..].iter().all(|&byte| byte == 2));
         });
+    }
+
+    /// Pins `write_u8` on `Float16` against scalar `write_u16` across dirty buffers, unaligned
+    /// tails, non-standard layouts, and non-reproducing norms.
+    #[test]
+    fn write_u8_float16_matches_scalar_table_across_tails_layouts_and_norms() {
+        let into_bytes = (1.0_f64 / (1.0 / 255.0)) as f32;
+        let clip_norm = PixelNorm {
+            scale: 1.0,
+            offset: [
+                0.481_454_66_f64 as f32 * into_bytes,
+                0.457_827_5_f64 as f32 * into_bytes,
+                0.408_210_73_f64 as f32 * into_bytes,
+            ],
+            divisor: [
+                0.268_629_54_f64 as f32 * into_bytes,
+                0.261_302_58_f64 as f32 * into_bytes,
+                0.275_777_11_f64 as f32 * into_bytes,
+            ],
+            channel_block: 392,
+        };
+        let clip_table = clip_norm.table_u16(f32_to_f16_bits);
+
+        assert_eq!(
+            pixel_convert::F16Formula::for_norm(&clip_norm).is_some(),
+            f16c_kernel_runs(),
+            "CLIP norm must select F16Formula iff runtime AVX2+F16C dispatch is active"
+        );
+
+        // Unaligned channel blocks, zero-sided tensors, and < 256 B vs >= 256 B slices.
+        for block in [
+            1usize, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257,
+        ] {
+            let n = (block * 3).max(if block >= 16 { 300 } else { block * 3 });
+            let n = n - (n % block);
+            let bytes: Vec<u8> = (0..n).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
+            let bn = PixelNorm {
+                channel_block: block,
+                ..clip_norm
+            };
+            let patches = Array2::from_shape_vec((1, n), bytes.clone()).unwrap();
+            let mut got = vec![0xA5u8; n * 2];
+            write_u8(
+                &patches.view().into_dyn(),
+                &bn,
+                n,
+                EncoderDtype::Float16,
+                &mut got,
+            );
+            let mut want = vec![0x5Au8; n * 2];
+            pixel_convert::write_u16(&mut want, &bytes, block, &clip_table);
+            assert_eq!(got, want, "block={block} n={n}");
+        }
+
+        // Empty (zero-row and zero-column) tensors write zero bytes cleanly.
+        for shape in [(0usize, 16usize), (4, 0)] {
+            let empty = Array2::<u8>::zeros(shape);
+            let mut got = Vec::new();
+            write_u8(
+                &empty.view().into_dyn(),
+                &clip_norm,
+                shape.1,
+                EncoderDtype::Float16,
+                &mut got,
+            );
+            assert!(got.is_empty());
+        }
+
+        // Non-standard (transposed) ndarray layout matches standard layout bit-for-bit.
+        let flat: Vec<u8> = (0..(17 * 33))
+            .map(|i| ((i * 73 + 5) & 0xff) as u8)
+            .collect();
+        let transposed = Array2::from_shape_vec((33, 17), flat)
+            .unwrap()
+            .reversed_axes();
+        assert!(
+            transposed.as_slice().is_none(),
+            "must be non-standard layout"
+        );
+        let t_norm = PixelNorm {
+            channel_block: 19,
+            ..clip_norm
+        };
+        let t_input = EncoderInput::bytes(transposed.clone(), t_norm);
+        let got = t_input.write_as(EncoderDtype::Float16);
+        let std_bytes = transposed.as_standard_layout();
+        let mut want = vec![0xA5u8; got.len()];
+        pixel_convert::write_u16(&mut want, std_bytes.as_slice().unwrap(), 19, &clip_table);
+        assert_eq!(got, want, "non-standard layout f16");
+
+        // Non-reproducing norm declines F16Formula and matches scalar write_u16 bit-for-bit.
+        let mismatch_norm = PixelNorm {
+            scale: 1.0 / 255.0,
+            offset: [0.2; 3],
+            divisor: [0.003; 3],
+            channel_block: 256,
+        };
+        assert!(
+            pixel_convert::F16Formula::for_norm(&mismatch_norm).is_none(),
+            "mismatch_norm must decline F16Formula"
+        );
+        let bytes: Vec<u8> = (0..768).map(|i| (i & 0xff) as u8).collect();
+        let m_input = EncoderInput::bytes(
+            Array2::from_shape_vec((1, 768), bytes.clone()).unwrap(),
+            mismatch_norm,
+        );
+        let m_table = mismatch_norm.table_u16(f32_to_f16_bits);
+        let mut want_m = vec![0xA5u8; 768 * 2];
+        pixel_convert::write_u16(&mut want_m, &bytes, 256, &m_table);
+        assert_eq!(
+            m_input.write_as(EncoderDtype::Float16),
+            want_m,
+            "mismatch_norm must keep scalar f16 bits"
+        );
     }
 }

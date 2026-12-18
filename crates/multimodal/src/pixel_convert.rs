@@ -74,6 +74,36 @@ pub(crate) fn write_f32(
     write_u32(dst, src, block, tables);
 }
 
+/// Resolves a validated [`F16Formula`] against `tables` when runtime AVX2+F16C is active.
+pub(crate) fn f16_formula_for_tables(
+    norm: &PixelNorm,
+    tables: &[[u16; 256]; 3],
+) -> Option<F16Formula> {
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    {
+        F16Formula::check(norm, tables, crate::encoder_inputs::f16c_kernel_runs())
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    )))]
+    {
+        let _ = (norm, tables);
+        None
+    }
+}
+
+/// [`write_u16`] for `float16` using a pre-validated [`F16Formula`].
+pub(crate) fn write_f16_formula(dst: &mut [u8], src: &[u8], block: usize, formula: F16Formula) {
+    debug_assert_eq!(dst.len(), src.len() * 2);
+    for ((dst, src), channel) in channel_blocks(dst, src, block, 2).zip((0..3).cycle()) {
+        formula.write_run(dst, src, channel);
+    }
+}
+
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2"))
