@@ -242,10 +242,134 @@ pub struct LoadSample<'a> {
     pub starting: bool,
 }
 
+/// Number of consecutive incremental publish deltas retained per snapshot.
+/// Must be a power of two.
+const DELTA_HISTORY: usize = 8;
+
+/// Maximum unique changed keys stored for one publish before degrading to a
+/// full-snapshot scan.
+const MAX_CHANGED_KEYS: usize = 1024;
+
+fn next_stream_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Position of a [`LoadSnapshot`] in its publisher's stream, passed to
+/// [`LoadSnapshot::changed_since`] to read only the workers that changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadCursor {
+    stream: u64,
+    sequence: u64,
+}
+
+#[derive(Clone, Default)]
+enum ChangedKeys {
+    #[default]
+    All,
+    One(Arc<str>),
+    Many(Arc<[Arc<str>]>),
+}
+
+impl ChangedKeys {
+    fn as_slice(&self) -> &[Arc<str>] {
+        match self {
+            Self::All => &[],
+            Self::One(key) => std::slice::from_ref(key),
+            Self::Many(keys) => keys,
+        }
+    }
+}
+
+enum ChangedBuilder {
+    Empty,
+    One(Arc<str>),
+    Many(Vec<Arc<str>>),
+    All,
+}
+
+impl ChangedBuilder {
+    fn record(&mut self, key: Arc<str>) {
+        match self {
+            Self::Empty => *self = Self::One(key),
+            Self::One(first) => {
+                if **first != *key {
+                    let first = Arc::clone(first);
+                    *self = Self::Many(vec![first, key]);
+                }
+            }
+            Self::Many(keys) => {
+                if keys.len() >= MAX_CHANGED_KEYS {
+                    *self = Self::All;
+                } else {
+                    keys.push(key);
+                }
+            }
+            Self::All => {}
+        }
+    }
+
+    fn record_all(&mut self) {
+        *self = Self::All;
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn finish(self) -> ChangedKeys {
+        match self {
+            Self::Empty | Self::All => ChangedKeys::All,
+            Self::One(key) => ChangedKeys::One(key),
+            Self::Many(mut keys) => {
+                keys.sort_unstable();
+                keys.dedup();
+                if keys.len() == 1 {
+                    ChangedKeys::One(keys.swap_remove(0))
+                } else {
+                    ChangedKeys::Many(Arc::from(keys))
+                }
+            }
+        }
+    }
+}
+
+/// Iterator over worker URLs that changed between snapshots.
+pub struct ChangedKeysIter<'a> {
+    deltas: &'a [ChangedKeys; DELTA_HISTORY],
+    next_seq: u64,
+    remaining: u8,
+    current: std::slice::Iter<'a, Arc<str>>,
+}
+
+impl<'a> Iterator for ChangedKeysIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(key) = self.current.next() {
+                return Some(key.as_ref());
+            }
+            if self.remaining == 0 {
+                return None;
+            }
+            let slot = &self.deltas[(self.next_seq as usize) & (DELTA_HISTORY - 1)];
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.remaining -= 1;
+            self.current = slot.as_slice().iter();
+        }
+    }
+}
+
 /// An immutable point-in-time view of every published worker load.
 #[derive(Clone, Default)]
 pub struct LoadSnapshot {
     entries: PersistentMap<LoadEntry>,
+    stream: u64,
+    sequence: u64,
+    delta_len: u8,
+    deltas: [ChangedKeys; DELTA_HISTORY],
 }
 
 impl std::fmt::Debug for LoadSnapshot {
@@ -345,6 +469,73 @@ impl LoadSnapshot {
         self.entries.is_empty()
     }
 
+    fn for_stream(stream: u64) -> Self {
+        Self {
+            stream,
+            ..Self::default()
+        }
+    }
+
+    fn record_change(&mut self, changed: ChangedKeys) {
+        self.sequence = self.sequence.wrapping_add(1);
+        match changed {
+            ChangedKeys::All => {
+                self.delta_len = 0;
+                self.deltas = Default::default();
+            }
+            keys => {
+                let slot = (self.sequence as usize) & (DELTA_HISTORY - 1);
+                self.deltas[slot] = keys;
+                self.delta_len = self.delta_len.saturating_add(1).min(DELTA_HISTORY as u8);
+            }
+        }
+    }
+
+    /// Position of this snapshot in its publisher's stream, for incremental
+    /// reads through [`Self::changed_since`].
+    #[inline]
+    pub fn cursor(&self) -> LoadCursor {
+        LoadCursor {
+            stream: self.stream,
+            sequence: self.sequence,
+        }
+    }
+
+    /// Worker URLs that changed in this snapshot relative to its predecessor,
+    /// or `None` for initial, reset, or unbounded snapshots.
+    #[inline]
+    pub fn changed(&self) -> Option<ChangedKeysIter<'_>> {
+        if self.delta_len == 0 {
+            return None;
+        }
+        Some(ChangedKeysIter {
+            deltas: &self.deltas,
+            next_seq: self.sequence,
+            remaining: 1,
+            current: [].iter(),
+        })
+    }
+
+    /// Worker URLs that changed since `since`, or `None` when the reader must
+    /// scan every worker (different stream, gap past the bounded history, or
+    /// reset). May yield a URL more than once if multiple publishes coalesced.
+    #[inline]
+    pub fn changed_since(&self, since: LoadCursor) -> Option<ChangedKeysIter<'_>> {
+        if self.stream == 0 || since.stream != self.stream {
+            return None;
+        }
+        let missed = self.sequence.checked_sub(since.sequence)?;
+        if missed > u64::from(self.delta_len) {
+            return None;
+        }
+        Some(ChangedKeysIter {
+            deltas: &self.deltas,
+            next_seq: since.sequence.wrapping_add(1),
+            remaining: missed as u8,
+            current: [].iter(),
+        })
+    }
+
     #[cfg(any(test, feature = "test-util"))]
     fn no_source() -> Weak<dyn Worker> {
         Weak::<BasicWorker>::new()
@@ -382,7 +573,10 @@ impl LoadSnapshot {
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
-        Arc::new(Self { entries })
+        Arc::new(Self {
+            entries,
+            ..Self::default()
+        })
     }
 }
 
@@ -455,7 +649,10 @@ impl TestFeed {
                 (Arc::<str>::from(url), entry)
             })
             .collect();
-        self.0.send_replace(Arc::new(LoadSnapshot { entries }));
+        self.0.send_replace(Arc::new(LoadSnapshot {
+            entries,
+            ..LoadSnapshot::default()
+        }));
     }
 
     /// Publish `loads` while reconciling each worker's `local_at_sample`
@@ -489,7 +686,10 @@ impl TestFeed {
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
-        self.0.send_replace(Arc::new(LoadSnapshot { entries }));
+        self.0.send_replace(Arc::new(LoadSnapshot {
+            entries,
+            ..LoadSnapshot::default()
+        }));
     }
 }
 
@@ -570,7 +770,7 @@ pub(crate) struct LoadState<G> {
 
 impl<G: Generation> LoadState<G> {
     pub(crate) fn new(registry: Arc<WorkerRegistry<G>>) -> Self {
-        let (tx, _rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+        let (tx, _rx) = watch::channel(Arc::new(LoadSnapshot::for_stream(next_stream_id())));
         Self {
             registry,
             tx,
@@ -600,7 +800,7 @@ impl<G: Generation> LoadState<G> {
         Self::read_baselines(&mut outcomes);
         let mut gauges = self.gauges.lock();
         let mut touched = Vec::new();
-        self.rebuild(|snapshot| self.apply(snapshot, outcomes, &mut touched));
+        self.rebuild(|snapshot, changed| self.apply(snapshot, outcomes, &mut touched, changed));
         if !touched.is_empty() {
             // Every writer holds `gauges` across its rebuild: this is the snapshot it published.
             let mut updates = Vec::new();
@@ -626,10 +826,10 @@ impl<G: Generation> LoadState<G> {
         snapshot: &mut LoadSnapshot,
         outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>,
         touched: &mut Vec<Arc<str>>,
-    ) -> bool {
+        changed: &mut ChangedBuilder,
+    ) {
         let now = Instant::now();
         let publication = next_publication();
-        let mut changed = false;
         for (worker, outcome) in outcomes {
             if !self.is_current_incarnation(&worker) {
                 continue;
@@ -673,21 +873,27 @@ impl<G: Generation> LoadState<G> {
                             .is_some_and(|s| s.retained_state(Some(now)).is_some())
                         {
                             let was_scored = old.is_scored();
+                            let key = snapshot.entries.key(url);
                             if let Some(slot) = snapshot.entries.get_mut(url) {
-                                changed |=
-                                    slot.sample.as_mut().is_some_and(|s| s.retain(Some(now)));
-                                if was_scored && !slot.is_scored() {
-                                    touched.push(Arc::from(url));
+                                if slot.sample.as_mut().is_some_and(|s| s.retain(Some(now))) {
+                                    if let Some(key) = key {
+                                        if was_scored && !slot.is_scored() {
+                                            touched.push(Arc::clone(&key));
+                                        }
+                                        changed.record(key);
+                                    }
                                 }
                             }
                         }
                     } else {
                         let was_scored = old.is_scored();
-                        snapshot.entries.remove(url);
-                        if was_scored {
-                            touched.push(Arc::from(url));
+                        if let Some(key) = snapshot.entries.key(url) {
+                            snapshot.entries.remove(url);
+                            if was_scored {
+                                touched.push(Arc::clone(&key));
+                            }
+                            changed.record(key);
                         }
-                        changed = true;
                     }
                     continue;
                 }
@@ -702,12 +908,13 @@ impl<G: Generation> LoadState<G> {
             snapshot.entries.upsert(url, entry, |old| {
                 was_scored = old.is_scored();
             });
-            if now_scored || was_scored {
-                touched.push(Arc::from(url));
+            if let Some(key) = snapshot.entries.key(url) {
+                if now_scored || was_scored {
+                    touched.push(Arc::clone(&key));
+                }
+                changed.record(key);
             }
-            changed = true;
         }
-        changed
     }
 
     /// Replacement can preserve a URL and runtime. Only the registered
@@ -741,8 +948,7 @@ impl<G: Generation> LoadState<G> {
 
         let mut gauges = self.gauges.lock();
         let mut cleared = Vec::new();
-        self.rebuild(|snapshot| {
-            let mut changed = false;
+        self.rebuild(|snapshot, changed| {
             for worker in &pending {
                 // A worker back in Ready before this batch keeps its rows.
                 if self.is_current_incarnation(worker) {
@@ -756,14 +962,15 @@ impl<G: Generation> LoadState<G> {
                     continue;
                 }
                 let was_scored = entry.is_scored();
-                if snapshot.entries.remove(url) {
-                    if was_scored {
-                        cleared.push(Arc::from(url));
+                if let Some(key) = snapshot.entries.key(url) {
+                    if snapshot.entries.remove(url) {
+                        if was_scored {
+                            cleared.push(Arc::clone(&key));
+                        }
+                        changed.record(key);
                     }
-                    changed = true;
                 }
             }
-            changed
         });
         for url in &cleared {
             gauges.clear_url(&self.registry, url);
@@ -776,29 +983,29 @@ impl<G: Generation> LoadState<G> {
         Self::read_baselines(&mut starts);
         let mut gauges = self.gauges.lock();
         let mut touched = Vec::new();
-        self.rebuild(|snapshot| {
-            let mut changed = false;
-            snapshot.entries.retain(|url, entry| {
+        self.rebuild(|snapshot, changed| {
+            snapshot.entries.retain(|key, entry| {
                 let current = entry
                     .source
                     .upgrade()
                     .is_some_and(|w| self.is_current_incarnation(&w));
                 if current {
                     let was_scored = entry.is_scored();
-                    changed |= entry.sample.as_mut().is_some_and(|s| s.retain(None));
-                    if was_scored && !entry.is_scored() {
-                        touched.push(Arc::from(url));
+                    if entry.sample.as_mut().is_some_and(|s| s.retain(None)) {
+                        if was_scored && !entry.is_scored() {
+                            touched.push(Arc::clone(key));
+                        }
+                        changed.record(Arc::clone(key));
                     }
                 } else {
                     if entry.is_scored() {
-                        touched.push(Arc::from(url));
+                        touched.push(Arc::clone(key));
                     }
-                    changed = true;
+                    changed.record(Arc::clone(key));
                 }
                 current
             });
-            changed |= self.apply(snapshot, starts, &mut touched);
-            changed
+            self.apply(snapshot, starts, &mut touched, changed);
         });
         if !touched.is_empty() {
             let mut updates = Vec::new();
@@ -810,10 +1017,11 @@ impl<G: Generation> LoadState<G> {
     pub(super) fn clear(&self) {
         self.pending_evictions.lock().clear();
         let mut gauges = self.gauges.lock();
-        self.rebuild(|snapshot| {
-            let changed = !snapshot.entries.is_empty();
-            *snapshot = LoadSnapshot::default();
-            changed
+        self.rebuild(|snapshot, changed| {
+            if !snapshot.entries.is_empty() {
+                snapshot.entries = PersistentMap::default();
+                changed.record_all();
+            }
         });
         gauges.clear_all(&self.registry);
     }
@@ -821,16 +1029,19 @@ impl<G: Generation> LoadState<G> {
     /// Backdate a stored sample's timestamp for deterministic expiry tests.
     #[cfg(test)]
     pub(crate) fn backdate_sample_for_test(&self, url: &str, by: std::time::Duration) {
-        self.rebuild(|snapshot| {
+        self.rebuild(|snapshot, changed| {
+            let Some(key) = snapshot.entries.key(url) else {
+                return;
+            };
             let Some(sample) = snapshot
                 .entries
                 .get_mut(url)
                 .and_then(|entry| entry.sample.as_mut())
             else {
-                return false;
+                return;
             };
             sample.sampled_at -= by;
-            true
+            changed.record(key);
         });
     }
 
@@ -846,17 +1057,27 @@ impl<G: Generation> LoadState<G> {
     /// holds clones only the root handle and copies the paths of changed
     /// entries, so the reader's `Arc` reads as it did. Publishers serialize on
     /// the watch channel's internal lock.
-    fn rebuild(&self, mutate: impl FnOnce(&mut LoadSnapshot) -> bool) {
+    fn rebuild(&self, mutate: impl FnOnce(&mut LoadSnapshot, &mut ChangedBuilder)) {
         self.tx.send_if_modified(|snapshot| {
+            let mut builder = ChangedBuilder::Empty;
             let changed = if let Some(alone) = Arc::get_mut(snapshot) {
-                mutate(alone)
+                mutate(alone, &mut builder);
+                if builder.is_empty() {
+                    false
+                } else {
+                    alone.record_change(builder.finish());
+                    true
+                }
             } else {
                 let mut next = (**snapshot).clone();
-                let changed = mutate(&mut next);
-                if changed {
+                mutate(&mut next, &mut builder);
+                if builder.is_empty() {
+                    false
+                } else {
+                    next.record_change(builder.finish());
                     *snapshot = Arc::new(next);
+                    true
                 }
-                changed
             };
             if changed {
                 self.publishes.fetch_add(1, Ordering::Relaxed);
@@ -1967,5 +2188,110 @@ mod tests {
             Some(Some(0)),
             "zero local load at every busy rank preserves 0 across transient request"
         );
+    }
+
+    #[test]
+    fn snapshots_name_changed_workers_across_publishes_evictions_and_resets() {
+        let (registry, state) = setup();
+        let workers: Vec<Arc<dyn Worker>> = (0..12)
+            .map(|i| {
+                let w = ready_worker(&format!("http://w{i}:8080"), "m");
+                registry.register(Arc::clone(&w)).expect("registered");
+                w
+            })
+            .collect();
+
+        let empty = state.snapshot();
+        assert!(empty.changed().is_none());
+        let c0 = empty.cursor();
+
+        // Single-worker publish while a reader holds `empty`.
+        state.publish(vec![(Arc::clone(&workers[0]), load(1))]);
+        let s1 = state.snapshot();
+        assert_eq!(
+            s1.changed().map(|it| it.collect::<Vec<_>>()),
+            Some(vec!["http://w0:8080"])
+        );
+        assert_eq!(
+            s1.changed_since(c0).map(|it| it.collect::<Vec<_>>()),
+            Some(vec!["http://w0:8080"])
+        );
+        assert_eq!(
+            s1.changed_since(s1.cursor())
+                .map(|it| it.collect::<Vec<_>>()),
+            Some(Vec::<&str>::new())
+        );
+        let c1 = s1.cursor();
+        drop(empty);
+        drop(s1);
+
+        // Multi-worker publish edited in place (no external snapshot held) deduplicates keys.
+        state.publish(vec![
+            (Arc::clone(&workers[2]), load(2)),
+            (Arc::clone(&workers[1]), load(3)),
+            (Arc::clone(&workers[2]), load(4)),
+        ]);
+        let s2 = state.snapshot();
+        assert_eq!(
+            s2.changed().map(|it| it.collect::<Vec<_>>()),
+            Some(vec!["http://w1:8080", "http://w2:8080"])
+        );
+        let c2 = s2.cursor();
+
+        // Coalesced snapshots within DELTA_HISTORY yield every intermediate key.
+        state.publish(vec![(Arc::clone(&workers[3]), load(5))]);
+        state.publish(vec![(Arc::clone(&workers[4]), load(6))]);
+        workers[1].set_status(WorkerStatus::NotReady);
+        state.enqueue_eviction(Arc::clone(&workers[1]));
+        state.apply_pending_evictions();
+        let s5 = state.snapshot();
+        assert_eq!(
+            s5.changed_since(c2).map(|it| it.collect::<Vec<_>>()),
+            Some(vec!["http://w3:8080", "http://w4:8080", "http://w1:8080",])
+        );
+        let c5 = s5.cursor();
+
+        // Exceeding DELTA_HISTORY falls back to None (full scan).
+        for i in 0..=DELTA_HISTORY {
+            state.publish(vec![(Arc::clone(&workers[5]), load(i as i32 + 10))]);
+        }
+        let s_far = state.snapshot();
+        assert!(s_far.changed_since(c5).is_none());
+        assert_eq!(
+            s_far.changed().map(|it| it.collect::<Vec<_>>()),
+            Some(vec!["http://w5:8080"])
+        );
+
+        // clear() resets incremental history; a subsequent publish is incremental from clear.
+        let before_clear = s_far.cursor();
+        state.clear();
+        let cleared = state.snapshot();
+        assert!(cleared.changed().is_none());
+        assert!(cleared.changed_since(before_clear).is_none());
+        assert_eq!(
+            cleared
+                .changed_since(cleared.cursor())
+                .map(|it| it.collect::<Vec<_>>()),
+            Some(Vec::<&str>::new())
+        );
+        let at_clear = cleared.cursor();
+        state.publish(vec![(Arc::clone(&workers[6]), load(7))]);
+        let after_clear = state.snapshot();
+        assert!(after_clear.changed_since(before_clear).is_none());
+        assert_eq!(
+            after_clear
+                .changed_since(at_clear)
+                .map(|it| it.collect::<Vec<_>>()),
+            Some(vec!["http://w6:8080"])
+        );
+
+        // Another LoadState or standalone test snapshot never matches this stream.
+        let (_, other_state) = setup();
+        assert!(after_clear
+            .changed_since(other_state.snapshot().cursor())
+            .is_none());
+        let synthetic = LoadSnapshot::from_loads_for_test(vec![]);
+        assert!(synthetic.changed().is_none());
+        assert!(synthetic.changed_since(c1).is_none());
     }
 }
