@@ -725,6 +725,59 @@ CONTINUED = {
         },
         [("src/a.rs", 13, 6, 5)],
     ),
+    "its lines respelled as the next block's, which moves unchanged": (
+        {
+            "src/a.rs": joined(
+                "// a\n/* b */\n/* c */\n", "fn a() {}\n", letters("bcdefg"), "fn b() {}\n"
+            ),
+            "src/b.rs": "fn keep() {}\n",
+        },
+        {
+            "src/a.rs": joined(letters("abc"), "fn a() {}\n"),
+            "src/b.rs": joined("fn keep() {}\n", letters("bcdefg"), "fn b() {}\n"),
+        },
+        [],
+    ),
+    "moved and edited to two files, each shorter than the block it left": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", letters("abcdefghi"), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("def"), "//\n", letters("ghij"), FN),
+        },
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": "fn keep() {}\n",
+            "src/c.rs": joined(letters("def"), "//\n", letters("ghi"), FN),
+            "src/d.rs": joined(letters("abcdef"), FN),
+        },
+        [],
+    ),
+    "its lines reordered, one of them repeated by a new note elsewhere": (
+        {"src/a.rs": joined(letters("abcdef"), FN), "src/b.rs": "fn b() {}\n"},
+        {"src/a.rs": joined(letters("bcdefa"), FN), "src/b.rs": joined("// a\n", "fn b() {}\n")},
+        [],
+    ),
+    "reworded at its length, a removed line repeated by a new note elsewhere": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", SIX[:5], "// See the docs.\n", FN),
+            "src/b.rs": "fn b() {}\n",
+        },
+        {
+            "src/a.rs": joined("fn keep() {}\n", SIX[:4], NEW_SIX[:2], FN),
+            "src/b.rs": joined("// See the docs.\n", "fn b() {}\n"),
+        },
+        [],
+    ),
+    "made longer, a removed line repeated by a new note elsewhere": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", SIX[:5], "// See the docs.\n", FN),
+            "src/b.rs": "fn b() {}\n",
+        },
+        {
+            "src/a.rs": joined("fn keep() {}\n", SIX[:4], NEW_SIX[:3], FN),
+            "src/b.rs": joined("// See the docs.\n", "fn b() {}\n"),
+        },
+        [("src/a.rs", 2, 7, 6)],
+    ),
 }
 
 

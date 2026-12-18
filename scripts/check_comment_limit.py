@@ -418,17 +418,19 @@ class Continued:
     """Which old length each new block continues. The rule: a new block continues one old block of
     its kind at most, and an old line one new block carries is no other block's; its old length is
     the lines it holds, then a share of the lines of that block no block holds, up to its own
-    length. A block carries the lines it keeps, whichever block it continues, the lines whose words
-    it has when moved, and when rewritten in its file what is left of the block it continues. Only
-    lines counted towards a block's length are held or shared, and every pass ranks a pair by the
-    lines the new block would hold at the moment it is paired. A block that keeps comment lines of
-    old blocks of its kind continues one of them: one with the same words first, holding all of
-    it, then the one it keeps the most lines of. A block that keeps none continues one the change
-    removed whole with the same words (moved code); else, over its cap, one anywhere whose unheld
-    lines share the words of more than half of its lines that have words (moved and edited), else
-    what is left of one its own file lost, so that the most new blocks over their cap continue one
-    at least as long. A block under its cap that is moved and edited goes last: it is never
-    reported, so it takes only what the blocks over their cap leave."""
+    length. A block carries all of a block with its words, else the lines it keeps, whichever block
+    it continues, the lines whose words it has when moved, and when rewritten in its file what is
+    left of the block it continues. Only lines counted towards a block's length are held or shared,
+    and every pass ranks a pair by the lines the new block would hold at the moment it is paired. A
+    block that keeps comment lines of old blocks of its kind continues one of them: one with the
+    same words first, holding all of it, then the one it keeps the most lines of. A block that keeps
+    none continues one the change removed whole with the same words (moved code); else, over its
+    cap, one anywhere whose unheld lines share the words of more than half of its lines that have
+    words (moved and edited), else what is left of one its own file lost, so that the most new
+    blocks over their cap continue one at least as long. A block under its cap that is moved and
+    edited goes last: it is never reported, so it takes lines only from a block that a moved block
+    over its cap continues short of its length, and never those the blocks keeping lines of it need
+    to reach theirs."""
 
     def __init__(self, sides: list[Side]) -> None:
         self.held: dict[FileBlock, int] = {}  # new block to the number of old lines it holds
@@ -469,9 +471,14 @@ class Continued:
         ):
             same = new.block.words == old.block.words
             self.pair(new, old, old.block.lines if same else kept.get((new, old), []))
+        keepers = set(self.held)
+        exact = {
+            n for o, news in self.continuing.items() for n in news if n.block.words == o.block.words
+        }
         for (new, old), lines in kept.items():
-            for at in lines:
-                self.unheld[old].pop(at, None)
+            if new not in exact:
+                for at in lines:
+                    self.unheld[old].pop(at, None)
         self.pair_copies(whole_old, whole_new)
         over, under = [], []
         for n in whole_new:
@@ -479,7 +486,8 @@ class Continued:
                 (over if n.block.counted > BLOCK_CAPS[n.block.style] else under).append(n)
         self.pair_edited_moves(every_old, over)
         self.pair_in_file(every_old, over)
-        self.pair_edited_moves(every_old, under)
+        needed = self.needed_by_keepers(keepers)
+        self.pair_edited_moves(list(needed), under, needed)
         self.was: dict[FileBlock, int] = {}  # new block to the old length it continues
         for old, news in self.continuing.items():
             spare = len(self.unheld[old])
@@ -505,6 +513,18 @@ class Continued:
         length."""
         needed = sum(n.block.counted - self.held[n] for n in self.continuing.get(old, ()))
         return max(len(self.unheld[old]) - needed, 0)
+
+    def needed_by_keepers(self, keepers: set[FileBlock]) -> dict[FileBlock, int]:
+        """The old blocks a moved block over its cap continues short of its length, each with the
+        lines the blocks of ``keepers`` continuing it still need."""
+        found = {}
+        for old, news in self.continuing.items():
+            if any(
+                n not in keepers and self.held[n] < n.block.counted > BLOCK_CAPS[n.block.style]
+                for n in news
+            ):
+                found[old] = sum(n.block.counted - self.held[n] for n in news if n in keepers)
+        return found
 
     def pair_copies(self, old: list[FileBlock], new: list[FileBlock]) -> None:
         """Pairs each new block with a removed block of the same words: code moved unchanged."""
@@ -545,12 +565,16 @@ class Continued:
             for n, (room, o) in zip(reversed(news[fitted:]), reversed(unfit)):
                 self.pair(n, o, list(self.unheld[o])[:room])
 
-    def pair_edited_moves(self, old: list[FileBlock], new: list[FileBlock]) -> None:
+    def pair_edited_moves(
+        self, old: list[FileBlock], new: list[FileBlock], leave: dict[FileBlock, int] | None = None
+    ) -> None:
         """Pairs each new block with a block of its kind anywhere whose lines no block holds share
         the words of more than half of its lines with words: code moved and edited in its new
-        place. The most lines shared go first, then the old block with the most room up to the new
-        block's length, both counted when paired, then the longer old block, then the diff's
-        order."""
+        place. It holds those lines, but leaves unheld as many of their block's as ``leave``
+        gives. The most lines shared go first, then the pair that leaves the new block least short
+        of its length, both counted when paired, then the new block with the fewest old blocks to
+        choose from, then the longer old block, then the diff's order."""
+        leave = leave or {}
         holding: dict[tuple[str, str], list[FileBlock]] = {}
         for o in old:
             for said in set(self.unheld[o].values()) - {""}:
@@ -562,24 +586,26 @@ class Continued:
             lines = self.sharing(worded[at], o)
             if 2 * len(lines) <= len(worded[at]):
                 return None
-            return -len(lines), -min(self.room(o), new[at].block.counted), lines
+            short = max(new[at].block.counted - self.room(o), 0)
+            return -len(lines), short, lines[: max(len(self.unheld[o]) - leave.get(o, 0), 0)]
 
         queue = []
         for at, n in enumerate(new):
-            for o in dict.fromkeys(
+            found = dict.fromkeys(
                 o for w in worded[at] for o in holding.get((n.block.style, w), ())
-            ):
-                if ranked := rank(at, o):
-                    queue.append((*ranked[:2], -o.block.counted, at, position[o]))
+            )
+            fitting = [(r, o) for o in found if (r := rank(at, o))]
+            for r, o in fitting:
+                queue.append((*r[:2], len(fitting), -o.block.counted, at, position[o]))
         heapq.heapify(queue)
         while queue:
-            shared, room, longer, at, o_at = heapq.heappop(queue)
+            shared, short, choices, longer, at, o_at = heapq.heappop(queue)
             if new[at] in self.held or not (ranked := rank(at, old[o_at])):
                 continue
-            if ranked[:2] > (shared, room):
+            if ranked[:2] > (shared, short):
                 # an earlier pair holds some of its lines or needs them now
-                heapq.heappush(queue, (*ranked[:2], longer, at, o_at))
-            else:
+                heapq.heappush(queue, (*ranked[:2], choices, longer, at, o_at))
+            elif ranked[2]:
                 self.pair(new[at], old[o_at], ranked[2])
 
     def sharing(self, said: list[str], old: FileBlock) -> list[int]:
