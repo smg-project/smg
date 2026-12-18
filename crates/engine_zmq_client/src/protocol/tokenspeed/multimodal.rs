@@ -67,8 +67,8 @@ pub fn mm_pad_value(modality: TokenSpeedWireModality, hash: u64) -> u32 {
 
 /// An item's encode-to-prefill rendezvous under EPD disaggregation: the encode worker that ships
 /// the embedding hosts the bootstrap server at `bootstrap_host:bootstrap_port`; the prefill
-/// receives it on `bootstrap_room`. Rides as the engine's `encode_handshake` dict (a msgpack map
-/// under these three keys), one per item.
+/// receives the embedding on `bootstrap_room`. Rides as the engine's `encode_handshake` dict (a
+/// msgpack map under these three keys), one per item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncodeHandshake {
     pub bootstrap_host: String,
