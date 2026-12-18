@@ -402,9 +402,6 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
         fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
             self.pool.book(part, pools, band)
         }
-        fn has_room(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-            self.pool.has_room(part, pools, band)
-        }
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
         }
@@ -724,9 +721,6 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         }
         fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
             self.pool.book(part, pools, band)
-        }
-        fn has_room(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-            self.pool.has_room(part, pools, band)
         }
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)

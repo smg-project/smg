@@ -160,11 +160,7 @@ impl Order {
         self.arrivals.insert(key);
     }
 
-    /// Returns a ticket whose turn lost its room to the arrivals order.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn rejoin(&mut self, key: Key, ticket: &Ticket) {
-        debug_assert!(Self::own(&key, Some(ticket)), "another band's record");
+    pub(super) fn rejoin(&mut self, key: Key) {
         self.arrivals.insert(key);
     }
 

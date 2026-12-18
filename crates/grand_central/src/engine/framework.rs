@@ -99,7 +99,6 @@ mod request_sharing;
 #[cfg(feature = "in-process")]
 mod series;
 mod vetoed;
-
 #[cfg(feature = "in-process")]
 pub(crate) use alone::AloneAsks;
 #[cfg(feature = "in-process")]
@@ -124,6 +123,8 @@ pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
 pub(crate) use series::{render_hosts, render_session_table_full, render_spec};
+#[cfg(feature = "in-process")]
+pub(crate) use vetoed::hold_overload;
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
@@ -14678,7 +14679,11 @@ impl Engine {
             partnered: None,
             fold: None,
             encode: false,
-            vetoed: *vetoed,
+            vetoed: if vetoed::holding_overload() {
+                AllVetoed::Shed
+            } else {
+                *vetoed
+            },
         };
         let marks = self.marks[usize::from(index)];
         // A picker that leaves the placement to its rule is not asked: the
@@ -15380,6 +15385,11 @@ impl Engine {
             let shedding = set.shedding();
             all_vetoed = !fold_survivors(facts, shedding, cx, buf)
                 && filter(profile, facts, cx, buf, shedding).is_some();
+            if all_vetoed && vetoed::holding_overload() {
+                if let Some(answer) = single_survivors(profile, index, facts, pool, set, cx, buf) {
+                    return answer;
+                }
+            }
         } else if !fold_survivors(facts, set, cx, buf) {
             if let Some(answer) = single_survivors(profile, index, facts, pool, set, cx, buf) {
                 return answer;
@@ -15853,7 +15863,9 @@ impl Engine {
         }
         // It keeps nobody: the lifted pass's survivors decide, and the trace
         // says the lift.
-        if vetoed::lifted(profile, index, facts, pool, set, cx, buf).is_none() {
+        if !vetoed::holding_overload()
+            && vetoed::lifted(profile, index, facts, pool, set, cx, buf).is_none()
+        {
             if let Some(mut respilled) = self.respill(
                 profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             ) {

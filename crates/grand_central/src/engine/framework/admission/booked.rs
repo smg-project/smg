@@ -99,7 +99,7 @@ impl LoadLimits {
     fn passes(&self, mask: u64) -> bool {
         match self.latch.load(Relaxed) & mask {
             0 => true,
-            BEFORE_COUNT => self.first.take(FirstPass::USED),
+            BEFORE_COUNT => self.first.take(self.number),
             _ => false,
         }
     }
@@ -113,13 +113,20 @@ impl LoadLimits {
     }
 
     pub(crate) fn pass_first(&self) -> bool {
-        !self.before_count() || self.first.take(FirstPass::USED)
+        !self.before_count() || self.first.take(self.number)
     }
 
     /// Taking up a turn spends its pass. Giving it up returns the pass instead.
     pub(crate) fn took_first_turn(&self) {
         if self.before_count() {
             self.first.finish(self.number, true);
+        }
+    }
+
+    /// Returns a provisional pre-count pass when a speculative admission is cancelled.
+    pub(crate) fn return_first_pass(&self) {
+        if self.before_count() {
+            self.first.finish(self.number, false);
         }
     }
 
@@ -291,23 +298,6 @@ impl LoadLimits {
             }
             let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
             i64::from(free) > i64::from(out)
-        })
-    }
-
-    /// Whether each enforced pool still has at least one worker with room at
-    /// `part`'s level, without comparing against `turns_out`.
-    pub(crate) fn has_room(&self, part: impl Booked, pools: u8) -> bool {
-        if self.unbooking_closed() {
-            return false;
-        }
-        let level = part.level();
-        let enforced = self.enforced_queue_pools();
-        if pools & enforced & (FIRST | DECODES) == 0 {
-            return true;
-        }
-        self.pools.iter().enumerate().all(|(pool, room)| {
-            enforced & (1 << pool) == 0
-                || room.free.get(level).map_or(0, |free| free.load(SeqCst)) > 0
         })
     }
 
@@ -542,16 +532,6 @@ impl LoadLimits {
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();
         self.candidate(part)
-            && (0..self.pools.len())
-                .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), false))
-    }
-
-    /// [`Self::fits`] for a returning turn whose slot is already counted in `turns_out`.
-    #[inline(never)]
-    pub(crate) fn fits_open(&self, part: impl Booked, pools: u8) -> bool {
-        let on = pools & self.enforced_queue_pools();
-        self.has_room(part, pools)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
                 .all(|pool| self.taken_on(pool, (part.level(), part.whole()), false))

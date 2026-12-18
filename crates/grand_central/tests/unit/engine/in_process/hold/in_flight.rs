@@ -7390,3 +7390,113 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
         }
     }
 }
+
+#[tokio::test]
+async fn a_panic_in_worker_load_when_returning_a_first_fit_turn_does_not_leak_turns_out() {
+    let load_limits = json!({
+        "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 4,
+        "timeout_ms": 1000,
+        "order": "first-fit",
+        "starvation_threshold_ms": 500
+    }]);
+    let document = queued(holding(stock("round_robin"), 1, load_limits, 4), queues);
+    let engine = counting_hosted(&document);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+    let g1 = placed_guard(place(None).expect("slot 1"));
+    let g2 = placed_guard(place(None).expect("slot 2"));
+    let Err(Unplaced::Held(ticket)) = place(None) else {
+        panic!("third arrival must queue");
+    };
+    drop(g2);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    assert_eq!(stood(engine).1, 1);
+
+    // Inject a panic during the first `WorkerLoad::in_flight()` read on the returning turn.
+    let fired = Arc::new(AtomicBool::new(false));
+    let saw = Arc::clone(&fired);
+    at_the_in_flight_read(move || {
+        saw.store(true, Ordering::SeqCst);
+        panic!("injected worker.load panic");
+    });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = place(Some(ticket));
+    }));
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "injected worker.load panic must fire"
+    );
+    assert_eq!(
+        stood(engine).1,
+        0,
+        "a panic during a returning turn must not leak turns_out"
+    );
+    drop(g1);
+}
+
+#[tokio::test]
+async fn returning_a_first_fit_turn_does_not_scan_workers_under_the_file_lock() {
+    let load_limits = json!({
+        "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 4,
+        "timeout_ms": 1000,
+        "order": "first-fit",
+        "starvation_threshold_ms": 500
+    }]);
+    let document = queued(holding(stock("round_robin"), 1, load_limits, 4), queues);
+    let engine = counting_hosted(&document);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+    let mut guards = Vec::new();
+    for _ in 0..8 {
+        guards.push(placed_guard(place(None).expect("fill all 4 workers")));
+    }
+    let Err(Unplaced::Held(ticket)) = place(None) else {
+        panic!("9th arrival must queue");
+    };
+    guards.pop();
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    assert_eq!(stood(engine).1, 1);
+
+    // Check whether `in_flight()` is invoked inside `step()` (under `admit_with_aged`'s file lock).
+    let in_step = Arc::new(AtomicBool::new(true));
+    let in_step_after = Arc::clone(&in_step);
+    after_step(move || in_step_after.store(false, Ordering::SeqCst));
+    let scanned_in_step = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&scanned_in_step);
+    at_the_in_flight_read(move || {
+        if in_step.load(Ordering::SeqCst) {
+            seen.store(true, Ordering::SeqCst);
+        }
+    });
+    let placed = place(Some(ticket)).expect("returning first-fit turn places");
+    assert!(
+        !scanned_in_step.load(Ordering::SeqCst),
+        "returning a first-fit turn must not run an O(workers) in_flight scan under the file mutex"
+    );
+    drop(placed);
+    drop(guards);
+}

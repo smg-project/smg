@@ -261,20 +261,6 @@ impl Room for Pool {
         fits
     }
 
-    fn has_room(&self, part: Part, _: u8, band: Option<i32>) -> bool {
-        if self.unbooking.get() {
-            return false;
-        }
-        let level = band.map_or(0, |band| self.entries.level_of(band));
-        let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
-        let room = if self.by_tokens.get() {
-            f64::from(part.tokens) <= ceiling
-        } else {
-            ceiling > 0.0
-        };
-        room && part.tokens <= self.largest.get()
-    }
-
     fn candidate(&self, part: Part, _: u8, band: i32) -> bool {
         if self.blind.get() {
             return false;
