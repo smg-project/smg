@@ -110,6 +110,13 @@ impl PushedLoadSink for PushedRecords {
                 .apply_pushed_load(worker, dp_rank, record, received_at);
         }
     }
+
+    fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+        let runs = self.runs.read();
+        if *runs {
+            self.monitor.reset_pushed_verification(worker);
+        }
+    }
 }
 
 impl LoadMonitor {

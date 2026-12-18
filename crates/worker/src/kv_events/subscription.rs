@@ -65,6 +65,11 @@ pub trait PushedLoadSink: Send + Sync {
         record: &EngineLoad,
         received_at: Instant,
     );
+
+    /// Clear prior width attestations when `worker`'s load stream connects
+    /// ([`WorkerMonitor::reset_pushed_verification`]). A sink that forwards
+    /// records to a monitor forwards this too; one that drops them does nothing.
+    fn stream_connected(&self, worker: &Arc<dyn Worker>);
 }
 
 impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
@@ -76,6 +81,10 @@ impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
         received_at: Instant,
     ) {
         self.apply_pushed_load(worker, dp_rank, record, received_at);
+    }
+
+    fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+        self.reset_pushed_verification(worker);
     }
 }
 
@@ -646,6 +655,9 @@ impl Rounds {
                 if let Role::Index { sink, id } = sub.role {
                     Self::set_unavailable(sub.worker, worker_url, false);
                     sink.reconnected(id);
+                }
+                if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
+                    sink.stream_connected(sub.worker);
                 }
                 stream
             }
@@ -2600,5 +2612,212 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn reconnect_clears_pushed_width_attestations_across_partial_remap() {
+        use std::collections::VecDeque;
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct SequenceStreams(Mutex<VecDeque<Script>>);
+
+        #[async_trait::async_trait]
+        impl EngineConnection for SequenceStreams {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn model_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn server_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn subscribe_kv_events(
+                &self,
+                start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                let script = self.0.lock().unwrap().pop_front().expect("next script");
+                ScriptedEngine::new(script)
+                    .subscribe_kv_events(start_seq)
+                    .await
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                let script = self.0.lock().unwrap().pop_front().expect("next script");
+                ScriptedEngine::new(script).subscribe_load_records().await
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnector for SequenceStreams {
+            async fn connect_grpc(
+                &self,
+                _: &str,
+                _: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                let rest = self.0.lock().unwrap().drain(..).collect();
+                Ok(Arc::new(Self(Mutex::new(rest))))
+            }
+            async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("unused".into())
+            }
+            async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let batch = |rank: i32, width: u32| {
+            Ok(KvEventBatch {
+                sequence_number: 1,
+                dp_rank: Some(rank),
+                load: Some(EngineLoad {
+                    running_requests: 1,
+                    dp_rank_count: Some(width),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+
+        let make_worker = |url: &str, scripts: Vec<Script>| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .health_config(no_health_check())
+                    .engine_connector(Arc::new(SequenceStreams(Mutex::new(scripts.into()))))
+                    .build(),
+            )
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Aware),
+            1,
+            false,
+            false,
+        ));
+        let sink = Arc::downgrade(&monitor);
+        let sink: Weak<dyn PushedLoadSink> = sink;
+
+        // Partial remap across reconnect: old [2,3] frontend pushes only rank 2,
+        // then reconnect hits replacement [0,1] frontend which pushes only rank 0.
+        let remapped = make_worker(
+            "grpc://vllm-partial-remap.invalid:50051",
+            vec![
+                Script::Stream(vec![batch(2, 2)]),
+                Script::Stream(vec![batch(0, 2)]),
+            ],
+        );
+        registry.register(Arc::clone(&remapped));
+        let sub = WorkerSubscription {
+            worker: &remapped,
+            worker_url: remapped.url(),
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: Some(&sink),
+            wake: None,
+        };
+        let mut backoff = Backoff::new();
+        let (_leave, mut shutdown_rx) = oneshot::channel::<()>();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        monitor.flush_pushed_for_test();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        monitor.flush_pushed_for_test();
+        let report = monitor
+            .load_snapshot()
+            .get(remapped.url())
+            .expect("published partial remap")
+            .clone();
+        assert_eq!(report.loads.len(), 2);
+        assert!(
+            report.dp_rank_count_unverified,
+            "partial remap across reconnect must stay unverified"
+        );
+        assert_eq!(report.verified_dp_rank_count(), None);
+
+        // Reconnect to the same [2,3] frontend stays unverified after one rank
+        // and re-verifies once both ranks push on the new stream.
+        let same = make_worker(
+            "grpc://vllm-same-reconnect.invalid:50051",
+            vec![
+                Script::Stream(vec![batch(2, 2), batch(3, 2)]),
+                Script::Stream(vec![batch(2, 2)]),
+                Script::Stream(vec![batch(2, 2), batch(3, 2)]),
+            ],
+        );
+        registry.register(Arc::clone(&same));
+        let sub = WorkerSubscription {
+            worker: &same,
+            worker_url: same.url(),
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: Some(&sink),
+            wake: None,
+        };
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        monitor.flush_pushed_for_test();
+        assert_eq!(
+            monitor
+                .load_snapshot()
+                .get(same.url())
+                .unwrap()
+                .verified_dp_rank_count(),
+            Some(2)
+        );
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        monitor.flush_pushed_for_test();
+        assert_eq!(
+            monitor
+                .load_snapshot()
+                .get(same.url())
+                .unwrap()
+                .verified_dp_rank_count(),
+            None
+        );
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        monitor.flush_pushed_for_test();
+        assert_eq!(
+            monitor
+                .load_snapshot()
+                .get(same.url())
+                .unwrap()
+                .verified_dp_rank_count(),
+            Some(2)
+        );
     }
 }

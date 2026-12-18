@@ -51,7 +51,8 @@ use crate::{
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::{WorkerConnected, WorkerSignal},
     runtime::{
-        routing_state_series, AVAILABLE_CODE, CIRCUIT_OPEN_CODE, ROUTING_STATE_SERIES, STALE_BIT,
+        routing_state_series, AVAILABLE_CODE, BREAKER_OPEN_BIT, ROUTING_STATE_SERIES, SERIES_MASK,
+        STALE_BIT,
     },
     worker::{
         EngineDial, ProviderType, WorkerInfo, WorkerLoadResponse, WorkerModels, WorkerStatus,
@@ -1472,10 +1473,10 @@ impl BasicWorker {
     /// Whether the breaker permits execution. A breaker that moves from open
     /// to half-open on this read (its timeout) moves the worker's routing
     /// state with it, and the breaker has no view of that state: the series
-    /// is published here, only when the one published was `circuit_open`.
+    /// is published here whenever the published code carries `BREAKER_OPEN_BIT`.
     fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
         let allows = self.circuit_breaker.load().can_execute();
-        if allows && rt.published_state() == CIRCUIT_OPEN_CODE {
+        if allows && rt.published_state() & BREAKER_OPEN_BIT != 0 {
             self.publish_state_under(rt, false);
         }
         allows
@@ -1505,15 +1506,17 @@ impl BasicWorker {
         if forget_previous {
             rt.swap_published_state(0);
         }
+        let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
         let index = routing_state_series(
             rt.status(),
             rt.is_overloaded(),
             rt.stall_reason(),
-            self.circuit_breaker.load().peek_state() == CircuitState::Open,
+            circuit_open,
         );
-        let code = index as u8 + 1;
-        let previous = rt.swap_published_state(code) & !STALE_BIT;
-        if previous == code {
+        let series = index as u8 + 1;
+        let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
+        let previous = rt.swap_published_state(code) & SERIES_MASK;
+        if previous == series {
             return;
         }
         let (state, reason) = ROUTING_STATE_SERIES[index];
@@ -2102,11 +2105,13 @@ impl Worker for BasicWorker {
 
     fn reset_circuit_breaker(&self) {
         self.circuit_breaker.load().reset();
+        self.publish_state();
     }
 
     fn readmit_circuit_breaker(&self) -> bool {
         let breaker = self.circuit_breaker.load();
         if breaker.try_half_open() {
+            self.publish_state();
             return true;
         }
         breaker.clear_failure_streak();

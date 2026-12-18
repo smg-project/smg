@@ -82,6 +82,18 @@ pub trait KvEventHost: Send + Sync + 'static {
             .map_or(KvEventOpen::Skip, KvEventOpen::Feed)
     }
 
+    /// Another `Events` worker of `engine` (the carrier's `Worker::base_url()`)
+    /// joined an active `Events` stream. Called under the slot lock: must not
+    /// do I/O or call the collector (may briefly acquire a sink row lock).
+    /// Returns `true` when the host needs the engine stream restarted to resync.
+    fn enroll_member(&self, _engine: &str, _worker: &Arc<dyn Worker>, _model: &str) -> bool {
+        false
+    }
+
+    /// An `Events` member of `engine` (the carrier's `Worker::base_url()`) left
+    /// while other members keep the stream alive. Runs on the blocking pool
+    /// under the sink removal concurrency bound.
+    fn remove_member(&self, _engine: &str, _worker_url: &str) {}
     /// The model's last events subscription is gone: no slot of the model
     /// is left, active or held by a removal still under way. Told once each
     /// time the model's slots go to none.
@@ -2311,6 +2323,8 @@ mod tests {
             ) {
                 let _ = self.0.send(record.running_requests);
             }
+
+            fn stream_connected(&self, _worker: &Arc<dyn Worker>) {}
         }
 
         let load_batch = KvEventBatch {
@@ -2413,6 +2427,8 @@ mod tests {
             ) {
                 let _ = self.0.send(record.running_requests);
             }
+
+            fn stream_connected(&self, _worker: &Arc<dyn Worker>) {}
         }
 
         struct RecordingSink {
@@ -2593,6 +2609,8 @@ mod tests {
             ) {
                 let _ = self.0.send(record.running_requests);
             }
+
+            fn stream_connected(&self, _worker: &Arc<dyn Worker>) {}
         }
 
         let load = |running| KvEventBatch {
@@ -2687,6 +2705,8 @@ mod tests {
                 _received_at: Instant,
             ) {
             }
+
+            fn stream_connected(&self, _worker: &Arc<dyn Worker>) {}
         }
 
         struct BlockingReEnrollHost {

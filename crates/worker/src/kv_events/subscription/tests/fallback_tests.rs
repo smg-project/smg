@@ -14,6 +14,8 @@ impl PushedLoadSink for HeardLoads {
     ) {
         let _ = self.0.send((dp_rank, record.running_requests));
     }
+
+    fn stream_connected(&self, _worker: &Arc<dyn Worker>) {}
 }
 
 fn load_only_batch(dp_rank: i32, running_requests: u32) -> KvEventBatch {
