@@ -188,9 +188,12 @@ impl Loaded<'_, '_> {
             summary,
         };
         let spec = &self.document.spec;
-        cell.found_or_made(number, workers, |reused| {
-            self.object.made_of(spec, lent, reused)
-        })
+        cell.found_or_made(
+            number,
+            self.document.thread_keeps_under,
+            workers,
+            |reused| self.object.made_of(spec, lent, reused),
+        )
     }
 }
 
@@ -236,7 +239,10 @@ impl InProcess {
             return None;
         }
         let make = |reused: Option<&Arc<PoolRoutingSummary>>| self.made_of(spec, lent, reused);
-        Some(lent.cell.found_or_made(number, lent.workers, make))
+        Some(
+            lent.cell
+                .found_or_made(number, spec.held_base(), lent.workers, make),
+        )
     }
 }
 
