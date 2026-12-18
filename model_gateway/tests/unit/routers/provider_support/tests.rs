@@ -115,3 +115,66 @@ fn discovered_cards_are_kept_only_when_their_router_is_compiled_in() {
     assert_eq!(unroutable[0].0.id, "claude-3-5-sonnet");
     assert_eq!(unroutable[0].1.feature, "provider-anthropic");
 }
+
+#[test]
+fn provider_of_and_api_provider_agree_on_proxy_paths_queries_and_unrelated_hosts() {
+    use smg_external_router::header_utils::ApiProvider;
+
+    let openai_only = with_compiled(&["openai"]);
+    for (url, expected_provider, expected_api) in [
+        (
+            "https://proxy.internal/anthropic",
+            None,
+            ApiProvider::Generic,
+        ),
+        ("https://api.minimax.ai", None, ApiProvider::Generic),
+        ("https://fakeopenai.com", None, ApiProvider::Generic),
+        ("https://llm-sandbox.ai.corp", None, ApiProvider::Generic),
+        (
+            "https://anthropic:secret@proxy.internal/v1",
+            None,
+            ApiProvider::Generic,
+        ),
+        (
+            "https://api.openai.com/?label=anthropic",
+            Some(ProviderType::OpenAI),
+            ApiProvider::OpenAi,
+        ),
+        (
+            "https://api.openai.com/?label=ANTHROPIC",
+            Some(ProviderType::OpenAI),
+            ApiProvider::OpenAi,
+        ),
+        (
+            "https://api.anthropic.com",
+            Some(ProviderType::Anthropic),
+            ApiProvider::Anthropic,
+        ),
+        (
+            "https://generativelanguage.googleapis.com",
+            Some(ProviderType::Gemini),
+            ApiProvider::Gemini,
+        ),
+    ] {
+        let worker = spec(json!({"url": url, "runtime_type": "external"}));
+        assert_eq!(provider_of(&worker), expected_provider, "{url}");
+        assert_eq!(ApiProvider::from_url(url), expected_api, "{url}");
+    }
+
+    let proxy_path = spec(json!({
+        "url": "https://proxy.internal/anthropic",
+        "runtime_type": "external"
+    }));
+    assert_eq!(missing_router_among(&proxy_path, &openai_only), None);
+
+    let explicit = spec(json!({
+        "url": "https://proxy.internal/anthropic",
+        "runtime_type": "external",
+        "provider": "anthropic"
+    }));
+    assert_eq!(provider_of(&explicit), Some(ProviderType::Anthropic));
+    assert_eq!(
+        missing_router_among(&explicit, &openai_only).map(|m| m.feature),
+        Some("provider-anthropic")
+    );
+}

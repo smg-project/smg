@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, HeaderValue},
 };
 use http::header::HeaderName;
-use openai_protocol::messages::MessagesBetas;
+use openai_protocol::{messages::MessagesBetas, worker::ProviderType};
 
 use crate::error::HEADER_X_SMG_ERROR_CODE;
 
@@ -188,18 +188,18 @@ pub enum ApiProvider {
 }
 
 impl ApiProvider {
-    pub fn from_url(url: &str) -> Self {
-        if url.contains("anthropic") {
-            ApiProvider::Anthropic
-        } else if url.contains("x.ai") {
-            ApiProvider::Xai
-        } else if url.contains("openai.com") {
-            ApiProvider::OpenAi
-        } else if url.contains("googleapis.com") {
-            ApiProvider::Gemini
-        } else {
-            ApiProvider::Generic
+    pub fn from_provider(provider: Option<&ProviderType>) -> Self {
+        match provider {
+            Some(ProviderType::Anthropic) => ApiProvider::Anthropic,
+            Some(ProviderType::XAI) => ApiProvider::Xai,
+            Some(ProviderType::OpenAI) => ApiProvider::OpenAi,
+            Some(ProviderType::Gemini) => ApiProvider::Gemini,
+            Some(ProviderType::Custom(_)) | None => ApiProvider::Generic,
         }
+    }
+
+    pub fn from_url(url: &str) -> Self {
+        Self::from_provider(ProviderType::from_url(url).as_ref())
     }
 
     /// Anthropic prefers `x-api-key` and Gemini prefers `x-goog-api-key` if `to_str` succeeds

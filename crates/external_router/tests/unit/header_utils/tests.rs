@@ -369,6 +369,139 @@ fn test_provider_extract_auth_header_prefers_anthropic_key() {
     assert_eq!(auth.unwrap(), "anthropic-key");
 }
 
+#[test]
+fn api_provider_from_url_matches_real_vendor_hosts() {
+    use openai_protocol::worker::ProviderType;
+
+    for (url, expected_api, expected_type) in [
+        (
+            "https://api.openai.com",
+            ApiProvider::OpenAi,
+            Some(ProviderType::OpenAI),
+        ),
+        (
+            "https://API.OPENAI.COM:443/v1/responses",
+            ApiProvider::OpenAi,
+            Some(ProviderType::OpenAI),
+        ),
+        (
+            "https://api.openai.com.",
+            ApiProvider::OpenAi,
+            Some(ProviderType::OpenAI),
+        ),
+        (
+            "https://api.x.ai",
+            ApiProvider::Xai,
+            Some(ProviderType::XAI),
+        ),
+        (
+            "https://API.X.AI/v1",
+            ApiProvider::Xai,
+            Some(ProviderType::XAI),
+        ),
+        (
+            "https://api.anthropic.com",
+            ApiProvider::Anthropic,
+            Some(ProviderType::Anthropic),
+        ),
+        (
+            "https://API.ANTHROPIC.COM/v1/messages",
+            ApiProvider::Anthropic,
+            Some(ProviderType::Anthropic),
+        ),
+        (
+            "https://generativelanguage.googleapis.com",
+            ApiProvider::Gemini,
+            Some(ProviderType::Gemini),
+        ),
+        (
+            "https://GENERATIVELANGUAGE.GOOGLEAPIS.COM",
+            ApiProvider::Gemini,
+            Some(ProviderType::Gemini),
+        ),
+        ("https://api.example.com", ApiProvider::Generic, None),
+        ("http://127.0.0.1:8080", ApiProvider::Generic, None),
+    ] {
+        assert_eq!(ApiProvider::from_url(url), expected_api, "{url}");
+        assert_eq!(ProviderType::from_url(url), expected_type, "{url}");
+    }
+}
+
+#[test]
+fn api_provider_from_url_ignores_query_userinfo_and_fragment() {
+    for (url, expected) in [
+        (
+            "https://api.openai.com/?label=anthropic",
+            ApiProvider::OpenAi,
+        ),
+        (
+            "https://api.openai.com/?label=ANTHROPIC",
+            ApiProvider::OpenAi,
+        ),
+        ("https://api.openai.com/#anthropic", ApiProvider::OpenAi),
+        (
+            "https://anthropic:secret@api.openai.com/v1",
+            ApiProvider::OpenAi,
+        ),
+        (
+            "https://anthropic:secret@proxy.internal/v1",
+            ApiProvider::Generic,
+        ),
+        (
+            "https://api.openai.com@evil.example/v1",
+            ApiProvider::Generic,
+        ),
+        (
+            "https://proxy.internal/?target=googleapis.com#x.ai",
+            ApiProvider::Generic,
+        ),
+    ] {
+        assert_eq!(ApiProvider::from_url(url), expected, "{url}");
+    }
+}
+
+#[test]
+fn api_provider_from_url_rejects_vendor_words_in_unrelated_hosts() {
+    for url in [
+        "https://llm-sandbox.ai.corp",
+        "https://api.minimax.ai",
+        "https://openai.company.com",
+        "https://fakeopenai.com",
+        "https://anthropic.helicone.ai",
+        "https://fakegoogleapis.com",
+    ] {
+        assert_eq!(ApiProvider::from_url(url), ApiProvider::Generic, "{url}");
+    }
+}
+
+#[test]
+fn api_provider_from_url_agrees_with_provider_type_on_proxy_paths() {
+    use openai_protocol::worker::ProviderType;
+
+    for url in [
+        "https://proxy.internal/anthropic",
+        "http://127.0.0.1:8080/anthropic",
+        "http://127.0.0.1:8080/googleapis.com",
+    ] {
+        assert_eq!(ApiProvider::from_url(url), ApiProvider::Generic, "{url}");
+        assert_eq!(ProviderType::from_url(url), None, "{url}");
+    }
+
+    assert_eq!(
+        ApiProvider::from_provider(Some(&ProviderType::Anthropic)),
+        ApiProvider::Anthropic
+    );
+    assert_eq!(
+        ApiProvider::from_provider(Some(&ProviderType::Gemini)),
+        ApiProvider::Gemini
+    );
+    assert_eq!(
+        ApiProvider::from_provider(Some(&ProviderType::Custom("together".to_string()))),
+        ApiProvider::Generic
+    );
+    assert_eq!(ApiProvider::from_provider(None), ApiProvider::Generic);
+}
+
 fn tokens_hint_headers(value: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert("x-smg-routing-tokens", value.parse().unwrap());

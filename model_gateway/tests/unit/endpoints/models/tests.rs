@@ -279,7 +279,7 @@ async fn a_callers_credential_reaches_the_providers_of_its_api_family_alone() {
     assert_eq!(listed_ids(&listed), ["claude-model"], "{listed}");
     assert_eq!(
         *seen_by_anthropic.lock().unwrap(),
-        ["authorization=Bearer key-for-one-provider"],
+        ["x-api-key=key-for-one-provider"],
         "the Anthropic upstream is asked with the caller's credential"
     );
     assert_eq!(
@@ -983,6 +983,7 @@ async fn an_unparsed_upstream_list_goes_without_the_clients_url_in_its_line() {
     let models = fetch_models_from(
         http_client(),
         format!("http://127.0.0.1:{port}?token=s3cret"),
+        None,
         None,
         None,
     )

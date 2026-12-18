@@ -23,7 +23,7 @@ use tokio::sync::OnceCell;
 
 use crate::routers::{
     common::{
-        header_utils::{apply_provider_headers, extract_auth_header},
+        header_utils::{extract_auth_header, ApiProvider},
         overload,
         snapshot::{WorkerRegistry, WorkerRegistryExt},
     },
@@ -358,7 +358,7 @@ fn filter_by_router(
 
 /// Refresh a single worker's model list by calling its `/v1/models` endpoint.
 ///
-/// Auth headers are adapted per-vendor via [`apply_provider_headers`] (e.g.
+/// Auth headers are adapted per-vendor via [`ApiProvider`] (e.g.
 /// Anthropic uses `x-api-key`, OpenAI uses `Authorization: Bearer`). The
 /// response is parsed via [`ListModelsResponse::parse_upstream`].
 async fn refresh_worker_models(
@@ -370,6 +370,10 @@ async fn refresh_worker_models(
         return Err(());
     };
     let url = worker.endpoint_url("/v1/models");
+    let provider = worker
+        .default_provider()
+        .cloned()
+        .or_else(|| ProviderType::from_url(&url));
     let mut backend_req = client.get(&url);
 
     // Use caller's auth if provided, otherwise fall back to worker's configured API key.
@@ -380,7 +384,8 @@ async fn refresh_worker_models(
             .and_then(|k| HeaderValue::from_str(&format!("Bearer {k}")).ok())
     });
     if let Some(ref auth) = worker_auth {
-        backend_req = apply_provider_headers(backend_req, &url, Some(auth));
+        backend_req =
+            ApiProvider::from_provider(provider.as_ref()).apply_headers(backend_req, Some(auth));
     }
 
     match backend_req.send().await {
@@ -391,7 +396,6 @@ async fn refresh_worker_models(
                         .get("data")
                         .and_then(serde_json::Value::as_array)
                         .ok_or(())?;
-                    let provider = ProviderType::from_url(&url);
                     let model_cards = ListModelsResponse::parse_upstream(&json, provider);
 
                     let complete = data.len() == model_cards.len();

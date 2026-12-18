@@ -172,14 +172,16 @@ fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
 
 /// Resolve the API key to use for model discovery.
 ///
-/// Priority: per-provider env var > config.api_key > None (wildcard).
+/// Priority: per-provider env var (when the URL host matches) > config.api_key > None (wildcard).
 fn resolve_discovery_api_key(
     provider: Option<&ProviderType>,
     url: &str,
     config_api_key: Option<&str>,
+    env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    if let Some(env_name) = provider.and_then(|p| p.admin_key_env_var()) {
-        if let Some(key) = std::env::var(env_name).ok().filter(|k| !k.is_empty()) {
+    let host_provider = ProviderType::from_url(url).filter(|host| provider == Some(host));
+    if let Some(env_name) = host_provider.as_ref().and_then(|p| p.admin_key_env_var()) {
+        if let Some(key) = env_lookup(env_name).filter(|k| !k.is_empty()) {
             debug!(
                 "Using {} for model discovery on {}",
                 env_name,
@@ -273,10 +275,14 @@ impl StepExecutor<WorkerWorkflowData> for DiscoverModelsStep {
         }
 
         let config = &context.data.config;
-        let provider = ProviderType::from_url(&config.url);
+        let provider = provider_support::provider_of(config);
 
-        let discovery_key =
-            resolve_discovery_api_key(provider.as_ref(), &config.url, config.api_key.as_deref());
+        let discovery_key = resolve_discovery_api_key(
+            provider.as_ref(),
+            &config.url,
+            config.api_key.as_deref(),
+            |name| std::env::var(name).ok(),
+        );
 
         if discovery_key.is_none() {
             info!(
