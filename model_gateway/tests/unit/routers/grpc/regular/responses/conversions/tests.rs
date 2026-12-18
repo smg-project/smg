@@ -359,7 +359,8 @@ fn a_result_for_one_of_two_calls_converts_under_the_deepseek_contract() {
 /// A streamed turn with a client function call and multiple MCP calls stores
 /// `[C, A, B]`: replaying it with the client's result groups all calls of that
 /// generation into one assistant message before all tool results for both
-/// DeepSeek and OpenAI models, while still rejecting unknown result ids.
+/// DeepSeek and OpenAI models, while still rejecting unknown result ids and
+/// duplicate outputs for already-completed MCP calls.
 #[test]
 fn a_streamed_mixed_client_and_mcp_turn_replays_as_one_assistant_generation() {
     let history = |result_call_id: &str| {
@@ -388,25 +389,36 @@ fn a_streamed_mixed_client_and_mcp_turn_replays_as_one_assistant_generation() {
             assert_eq!(answered_call_id(&chat, 3), "mcp_b");
             assert_eq!(answered_call_id(&chat, 4), "call_c");
         }
-        let err = responses_to_chat(&items_request(model, history("call_unknown")))
-            .expect_err("unknown result id after mixed turn must still be rejected")
-            .to_string();
-        assert_eq!(
-            err, "No tool call found for function call output with call_id 'call_unknown'",
-            "{model}"
-        );
+        for bad_call_id in ["call_unknown", "mcp_a", "mcp_b"] {
+            let bad_req = items_request(model, history(bad_call_id));
+            let expected =
+                format!("No tool call found for function call output with call_id '{bad_call_id}'");
+            for err in [
+                responses_to_chat(&bad_req)
+                    .expect_err("unknown or duplicate result id after mixed turn must be rejected")
+                    .to_string(),
+                responses_to_chat_in_tool_loop(&bad_req, &[], &mut FoldedInput::default())
+                    .expect_err(
+                        "unknown or duplicate result id after mixed turn must be rejected in tool loop",
+                    )
+                    .to_string(),
+            ] {
+                assert_eq!(err, expected, "{model} ({bad_call_id})");
+            }
+        }
     }
 }
 
 /// A streamed mixed turn that emits assistant text after the client call stores
 /// `[C, msg, A, B]`: merging `msg` (`Message` or `SimpleInputMessage`) into
 /// `C`'s assistant turn keeps the client call open so `A` and `B` stay in that
-/// generation, whereas a non-assistant message (including folded `developer`
-/// `Message` and `SimpleInputMessage` items) or a later assistant message after
-/// a deferred MCP result closes it.
+/// generation (while still rejecting duplicate outputs for completed MCP calls),
+/// whereas a non-assistant message (including folded `developer` `Message` and
+/// `SimpleInputMessage` items) or a later assistant message after a deferred
+/// MCP result closes it.
 #[test]
 fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
-    let text_after_client_call = |assistant_msg: serde_json::Value| {
+    let text_after_client_call = |assistant_msg: serde_json::Value, result_call_id: &str| {
         serde_json::json!([
             {"type": "message", "role": "user", "content": "Check weather and search."},
             {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "wiki", "tools": []},
@@ -417,7 +429,7 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
              "arguments": "{\"q\":\"first\"}", "output": "res_a", "status": "completed"},
             {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
              "arguments": "{\"q\":\"second\"}", "output": "res_b", "status": "completed"},
-            {"type": "function_call_output", "call_id": "call_c", "output": "sunny"}
+            {"type": "function_call_output", "call_id": result_call_id, "output": "sunny"}
         ])
     };
     let structured_assistant_msg = serde_json::json!({
@@ -485,7 +497,10 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
             (structured_assistant_msg.clone(), true),
             (simple_assistant_msg.clone(), false),
         ] {
-            let req = items_request(model, text_after_client_call(assistant_msg));
+            let req = items_request(
+                model,
+                text_after_client_call(assistant_msg.clone(), "call_c"),
+            );
             assert!(matches!(
                 &req.input,
                 ResponseInput::Items(items)
@@ -511,6 +526,27 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
                 assert_eq!(answered_call_id(&chat, 2), "mcp_a");
                 assert_eq!(answered_call_id(&chat, 3), "mcp_b");
                 assert_eq!(answered_call_id(&chat, 4), "call_c");
+            }
+            for dup_call_id in ["mcp_a", "mcp_b"] {
+                let dup_req = items_request(
+                    model,
+                    text_after_client_call(assistant_msg.clone(), dup_call_id),
+                );
+                let expected = format!(
+                    "No tool call found for function call output with call_id '{dup_call_id}'"
+                );
+                for err in [
+                    responses_to_chat(&dup_req)
+                        .expect_err("duplicate MCP output after [C, msg, A, B] must be rejected")
+                        .to_string(),
+                    responses_to_chat_in_tool_loop(&dup_req, &[], &mut FoldedInput::default())
+                        .expect_err(
+                            "duplicate MCP output after [C, msg, A, B] must be rejected in tool loop",
+                        )
+                        .to_string(),
+                ] {
+                    assert_eq!(err, expected, "{model} ({dup_call_id})");
+                }
             }
         }
 
@@ -602,21 +638,23 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
 /// open so `[C, reasoning, A, B, out(C)]` groups all three calls together.
 #[test]
 fn reasoning_between_client_call_and_mcp_calls_keeps_turn_open() {
-    let reasoning_after_client_call = serde_json::json!([
-        {"type": "message", "role": "user", "content": "Check weather and search."},
-        {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "wiki", "tools": []},
-        {"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "user_tool",
-         "arguments": "{\"city\":\"Paris\"}"},
-        {"type": "reasoning", "id": "rs_1", "summary": [],
-         "content": [{"type": "reasoning_text", "text": "Thinking."}]},
-        {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
-         "arguments": "{\"q\":\"first\"}", "output": "res_a", "status": "completed"},
-        {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
-         "arguments": "{\"q\":\"second\"}", "output": "res_b", "status": "completed"},
-        {"type": "function_call_output", "call_id": "call_c", "output": "sunny"}
-    ]);
+    let reasoning_after_client_call = |result_call_id: &str| {
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": "Check weather and search."},
+            {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "wiki", "tools": []},
+            {"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "user_tool",
+             "arguments": "{\"city\":\"Paris\"}"},
+            {"type": "reasoning", "id": "rs_1", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "Thinking."}]},
+            {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
+             "arguments": "{\"q\":\"first\"}", "output": "res_a", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
+             "arguments": "{\"q\":\"second\"}", "output": "res_b", "status": "completed"},
+            {"type": "function_call_output", "call_id": result_call_id, "output": "sunny"}
+        ])
+    };
     for model in ["deepseek-flash", "gpt-4o"] {
-        let req = items_request(model, reasoning_after_client_call.clone());
+        let req = items_request(model, reasoning_after_client_call("call_c"));
         for chat in [
             responses_to_chat(&req).expect("[C, reasoning, A, B, out(C)] converts"),
             responses_to_chat_in_tool_loop(&req, &[], &mut FoldedInput::default())
@@ -636,6 +674,22 @@ fn reasoning_between_client_call_and_mcp_calls_keeps_turn_open() {
             assert_eq!(answered_call_id(&chat, 2), "mcp_a");
             assert_eq!(answered_call_id(&chat, 3), "mcp_b");
             assert_eq!(answered_call_id(&chat, 4), "call_c");
+        }
+        let dup_req = items_request(model, reasoning_after_client_call("mcp_a"));
+        for err in [
+            responses_to_chat(&dup_req)
+                .expect_err("duplicate MCP output after [C, reasoning, A, B] must be rejected")
+                .to_string(),
+            responses_to_chat_in_tool_loop(&dup_req, &[], &mut FoldedInput::default())
+                .expect_err(
+                    "duplicate MCP output after [C, reasoning, A, B] must be rejected in tool loop",
+                )
+                .to_string(),
+        ] {
+            assert_eq!(
+                err, "No tool call found for function call output with call_id 'mcp_a'",
+                "{model}"
+            );
         }
     }
 }
