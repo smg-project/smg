@@ -645,6 +645,10 @@ impl Picker for SampledBest {
         true
     }
 
+    fn draws_without_named(&self) -> bool {
+        true
+    }
+
     /// The sample has its own budget. Refusals do not count against [`DRAW_BOUND`],
     /// which is sized for draws of one or two rows.
     fn draw_first(

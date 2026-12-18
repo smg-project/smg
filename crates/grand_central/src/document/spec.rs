@@ -316,8 +316,7 @@ pub struct Needs {
     /// the warming rows by that draw over their whole list. For an affinity
     /// profile whose host cannot name rows, it fills the column and the pool
     /// is read whole; a profile with no affinity stage draws its sample on
-    /// every request. The cap of a
-    /// decision is its own profile's, which
+    /// every request. The cap of a decision is its own profile's, which
     /// [`Engine::affinity_rows_cap`](crate::engine::Engine::affinity_rows_cap)
     /// says, and it is not always this sample: a profile under a scorer
     /// that weighs every holder keeps its sample and is named every row,

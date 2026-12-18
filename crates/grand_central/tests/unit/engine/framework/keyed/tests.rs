@@ -1304,7 +1304,6 @@ impl Scorer for OwnsAndWeighs {
     fn needs(&self) -> Needs {
         Needs {
             ring: true,
-            affinity: true,
             ..Needs::default()
         }
     }

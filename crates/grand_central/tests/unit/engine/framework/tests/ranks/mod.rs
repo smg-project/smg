@@ -466,7 +466,7 @@ fn a_request_that_names_rows_is_asked_by_rank_where_the_picker_never_draws() {
 /// answers, and the word that it reads each row alone
 /// ([`Scorer::row_wise`]).
 #[derive(Debug)]
-struct RowWise<S>(S);
+struct RowWise<S>(S, bool);
 
 impl<S: Scorer> Lifecycle for RowWise<S> {}
 
@@ -509,7 +509,11 @@ impl<S: Scorer> Scorer for RowWise<S> {
     }
 
     fn needs(&self) -> Needs {
-        self.0.needs().with_affinity()
+        if self.1 {
+            self.0.needs().with_affinity()
+        } else {
+            self.0.needs()
+        }
     }
 
     fn scope(&self) -> Option<&dyn DecisionScope> {
@@ -564,7 +568,7 @@ fn a_joined_picker_draws_for_the_rows_named_and_ranks_by_the_mark_alone() {
     let rows = || handed.lock().expect("the probe's rows").clone();
     // A rank that puts four of sixteen rows in front, and the probe of
     // the rows the stage behind it is handed.
-    let stages = || {
+    let stages = |affinity: bool| {
         let ranks = Levelled {
             levels: (0..16).map(|row| if row < 4 { 1.0 } else { 0.5 }).collect(),
             step: 0.5,
@@ -572,11 +576,11 @@ fn a_joined_picker_draws_for_the_rows_named_and_ranks_by_the_mark_alone() {
         };
         vec![
             WeightedScorer {
-                scorer: Box::new(RowWise(ranks)),
+                scorer: Box::new(RowWise(ranks, affinity)),
                 weight: 4.0,
             },
             WeightedScorer {
-                scorer: Box::new(RowWise(Asked(Arc::clone(&handed)))),
+                scorer: Box::new(RowWise(Asked(Arc::clone(&handed)), false)),
                 weight: 1.0,
             },
         ]
@@ -586,11 +590,11 @@ fn a_joined_picker_draws_for_the_rows_named_and_ranks_by_the_mark_alone() {
         named: Some(AffinityRows::default()),
         ..request(7)
     };
-    // Under the built-in picker of that kind the profile holds the
-    // three marks. A request that names none is asked by rank: the
-    // stage behind the rank of the four rows in front.
+    // Under the built-in picker of that kind with an affinity stage, the
+    // profile holds the three marks. A request that names none is asked by
+    // rank: the stage behind the rank of the four rows in front.
     let sampled = pickers::SampledBest::new(2);
-    let engine = staged(stages(), Box::new(sampled));
+    let engine = staged(stages(true), Box::new(sampled));
     assert_eq!(
         engine.marks[0].ahead(),
         Marks::DRAWS_FIRST | Marks::JOINED | Marks::RANKED
@@ -603,10 +607,9 @@ fn a_joined_picker_draws_for_the_rows_named_and_ranks_by_the_mark_alone() {
     let drew = reported(&engine, &names, &pool);
     assert!(drew.trace().drew_first());
     assert_eq!(rows().len(), 2);
-    // The same stages under a picker that reads every score hold no
-    // rank mark, though the first of them is a rank: a request that
-    // names none is asked whole, every row.
-    let engine = staged(stages(), Box::new(Joining));
+    // A custom joined picker without affinity holds `JOINED` and no rank
+    // mark: a request that names none is asked whole, every row.
+    let engine = staged(stages(false), Box::new(Joining));
     assert_eq!(engine.orders[0].fronts, 0b1);
     assert_eq!(engine.marks[0].ahead(), Marks::DRAWS_FIRST | Marks::JOINED);
     let whole = reported(&engine, &request(7), &pool);

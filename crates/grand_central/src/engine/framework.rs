@@ -1005,11 +1005,21 @@ pub trait Picker: Lifecycle + Debug {
     /// keeps, and hands the stages the drawn rows' mean in flight, so a
     /// named row does not move the mean it is judged against. The engine
     /// asks such a picker to draw for a request that names rows in the
-    /// column's place, and for no other. Under a scorer that weighs every
+    /// column's place, and for no other unless the picker also opts in via
+    /// [`Picker::draws_without_named`] and no stage declares
+    /// [`Needs::affinity`]. Under a scorer that weighs every
     /// holder ([`Scorer::weighs_every_holder`]) it asks only where neither
     /// list of those rows is longer than the profile's sample. The default
     /// is no: what the picker drew is all it compares.
     fn joined_by_named(&self) -> bool {
+        false
+    }
+
+    /// Whether a picker the rows named join ([`Picker::joined_by_named`])
+    /// draws for every request when no stage of its profile declares
+    /// [`Needs::affinity`]. The default is no: a joined picker draws only
+    /// for a request that names rows.
+    fn draws_without_named(&self) -> bool {
         false
     }
 
@@ -5881,8 +5891,16 @@ fn order_joined<const AGAIN: bool>(
         .order_drawn(&joined, candidates, &buf.kept, buf.scores(), band, out);
 }
 
-/// Whether `profile` is unfiltered, scorerless sampled `best` over a pool above twice its sample:
-/// every row passes and ties at zero, so drawing `MAX_TARGETS` rows matches `push_alike` seed for seed.
+/// The crate's own sampled picker, by name. Over an unfiltered, scorerless
+/// pool above twice its sample (with a sample of at least [`MAX_TARGETS`]),
+/// [`draws_four_alike`] stands in for `SampledBest`'s own draw; engines built
+/// in code are read by the same name ([`Engine::new`]).
+const SAMPLED_BEST: &str = "best";
+
+/// Whether `profile` is unfiltered, scorerless sampled `best` with a sample of
+/// at least [`MAX_TARGETS`] over a pool above twice its sample: every row
+/// passes and ties at zero, so drawing [`MAX_TARGETS`] rows matches
+/// `push_alike` seed for seed.
 #[inline(always)]
 fn draws_four_alike(
     engine: &Engine,
@@ -5892,13 +5910,35 @@ fn draws_four_alike(
     rows: usize,
 ) -> bool {
     let sample = engine.profile_needs[at].sample as usize;
-    sample > 0
+    sample >= MAX_TARGETS
         && profile.filters.is_empty()
         && profile.scorers.is_empty()
         && facts.named.is_none()
         && rows > 2 * sample
         && profile.picker.joined_by_named()
-        && profile.picker.name() == "best"
+        && profile.picker.draws_without_named()
+        && profile.picker.name() == SAMPLED_BEST
+}
+
+#[inline(always)]
+fn finish_drawn_four_alike(
+    index: u16,
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    rows: &[Candidate],
+    buf: &mut Buffers,
+) -> Decision {
+    // Sizes `scores` to the rows drawn so `trace_drawn` never indexes past `kept`.
+    let _ = buf.combine(profile, facts, rows);
+    let mut targets = Targets::new();
+    push_drawn(rows, &buf.kept, &mut targets);
+    let trace = trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced());
+    Decision::Pick(Pick {
+        targets,
+        trace,
+        session_verdict: SessionVerdict::None,
+    })
 }
 
 #[inline(never)]
@@ -5913,15 +5953,7 @@ fn run_drawn_four_alike(
     buf.reserve_empty(candidates.len());
     let mut draw = Draw::new(facts.seed);
     draw_four_alike(candidates.len(), &mut buf.kept, &mut draw, |_| {});
-    let _ = buf.combine(profile, facts, candidates);
-    let mut targets = Targets::new();
-    push_drawn(candidates, &buf.kept, &mut targets);
-    let trace = trace_drawn(index, facts, pool, candidates, &buf.kept, buf.traced());
-    Decision::Pick(Pick {
-        targets,
-        trace,
-        session_verdict: SessionVerdict::None,
-    })
+    finish_drawn_four_alike(index, profile, facts, pool, candidates, buf)
 }
 
 #[cfg(feature = "in-process")]
@@ -5951,15 +5983,7 @@ fn run_drawn_written_four_alike(
             write(src, dst);
         }
     });
-    let _ = buf.combine(profile, facts, rows);
-    let mut targets = Targets::new();
-    push_drawn(rows, &buf.kept, &mut targets);
-    let trace = trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced());
-    Decision::Pick(Pick {
-        targets,
-        trace,
-        session_verdict: SessionVerdict::None,
-    })
+    finish_drawn_four_alike(index, profile, facts, pool, rows, buf)
 }
 
 /// A single-plan decision by a picker that draws first
@@ -8080,11 +8104,12 @@ pub struct Engine {
     /// other way ([`DRAWS_BY_ITS_TEST`]): from [`WRITTEN_PAIR_FROM`] rows
     /// under a picker that draws two rows ([`DRAWS_TWO`]) where every
     /// profile of the document draws first under such a picker and keeps a
-    /// row by the one folded test, and from [`DRAW_FROM`] in every other
-    /// case. So the profiles of one document that are asked hold one
-    /// floor, [`Self::written_least`]: it stands per profile for the one
-    /// compare that tells [`Engine::drawn_for`] both whether a profile is
-    /// asked and from what size.
+    /// row by the one folded test, from `DRAW_FROM.max(2 * sample + 1)`
+    /// for a non-affinity sampled picker that draws without named rows
+    /// ([`Picker::draws_without_named`]), and from [`DRAW_FROM`] in every
+    /// other case. It stands per profile for the one compare that tells
+    /// [`Engine::drawn_for`] both whether a profile is asked and from what
+    /// size.
     #[cfg(feature = "in-process")]
     written_from: Box<[usize]>,
     /// The least of [`Self::written_from`]: a smaller pool is no draw's
@@ -8636,9 +8661,11 @@ impl Marks {
     /// the rows drawn. It asks nothing before the profile's run.
     const DRAWS_FIRST: u16 = 1 << 2;
     /// The rows a host named join the rows the picker draws
-    /// ([`Picker::joined_by_named`]) for a profile that reads affinity:
-    /// such a profile draws for a request that names rows in the column's
-    /// place, and for no other. Set only beside [`Self::DRAWS_FIRST`].
+    /// ([`Picker::joined_by_named`]) when a stage reads affinity or the
+    /// picker does not opt into unnamed draws
+    /// ([`Picker::draws_without_named`]): such a profile draws for a
+    /// request that names rows in the column's place, and for no other.
+    /// Set only beside [`Self::DRAWS_FIRST`].
     const JOINED: u16 = 1 << 3;
     /// The profile's leading stages are ranks ([`Order`]) and nothing else
     /// is asked before its run: a plain decision over a pool of
@@ -8738,12 +8765,14 @@ impl Marks {
         } else {
             0
         };
-        let joined =
-            if draws_first != 0 && profile.picker.joined_by_named() && profile.needs().affinity {
-                Self::JOINED
-            } else {
-                0
-            };
+        let joined = if draws_first != 0
+            && profile.picker.joined_by_named()
+            && (profile.needs().affinity || !profile.picker.draws_without_named())
+        {
+            Self::JOINED
+        } else {
+            0
+        };
         let draws_always = draws_first != 0 && joined == 0;
         // The picker says it itself: a name can be answered by a host's
         // picker that reads every score. A profile that draws for every
@@ -9873,12 +9902,21 @@ impl Engine {
         #[cfg(feature = "in-process")]
         let written_from: Box<[usize]> = profiles
             .iter()
-            .map(|profile| {
+            .enumerate()
+            .map(|(at, profile)| {
                 let name = profile.picker.name();
                 if !draws_first(profile) || !DRAWS_BY_ITS_TEST.contains(&name) {
                     usize::MAX
                 } else if pairs_alone && DRAWS_TWO.contains(&name) {
                     WRITTEN_PAIR_FROM
+                } else if marks[at].ahead() == Marks::DRAWS_FIRST
+                    && profile.picker.draws_without_named()
+                    && profile_needs[at].sample > 0
+                {
+                    let above = (profile_needs[at].sample as usize)
+                        .saturating_mul(2)
+                        .saturating_add(1);
+                    DRAW_FROM.max(above)
                 } else {
                     DRAW_FROM
                 }
@@ -13556,7 +13594,8 @@ impl Engine {
     /// takes turns ([`Picker::takes_turns`]) draws under that size too, over
     /// a pool that lends its own word ([`PoolFacts::word`]). A picker the rows
     /// named join ([`Picker::joined_by_named`]) draws on a request that names
-    /// rows when a stage reads affinity, and on every request otherwise. A
+    /// rows, and on every request when it opts in via
+    /// [`Picker::draws_without_named`] and no stage reads affinity. A
     /// pass the overload veto leaves nobody is
     /// put to the binding's all-vetoed rule: the profile places the request
     /// among those workers, or it is shed where the binding says so. A pool the
@@ -13659,9 +13698,11 @@ impl Engine {
     /// no pin to a profile that takes turns and whose filters are one test
     /// of a row: that draw claims ([`Drawn::claims`]), and its host asks
     /// [`Self::decide_claimed`]; no encode item; no list of the
-    /// pool's engines for a profile that decides over them; a pool of
-    /// [`DRAW_FROM`] rows or more, or of [`WRITTEN_PAIR_FROM`] under a
-    /// picker that draws two rows beside no other kind of profile; and a
+    /// pool's engines for a profile that decides over them; a pool at or
+    /// above the profile's floor ([`DRAW_FROM`], [`WRITTEN_PAIR_FROM`] under
+    /// a picker that draws two rows beside no other kind of profile, or
+    /// `DRAW_FROM.max(2 * sample + 1)` for a non-affinity sampled picker
+    /// that draws without named rows); and a
     /// profile that draws for every
     /// request, or for this one, which names rows, within the sample where
     /// a scorer weighs every holder ([`Self::within_sample`]). A smaller
@@ -14443,8 +14484,13 @@ impl Engine {
                 // A profile that draws for every request is the draw's at one
                 // compare, the one it paid before the ranks: it holds no rank
                 // mark, so its marks read `DRAWS_FIRST` alone ([`Marks::of`]).
+                // Skip `run_drawn` at or under `2 * sample` where a sampled
+                // picker cannot draw.
                 if ahead == Marks::DRAWS_FIRST {
-                    return run_drawn(self, index, facts, pool, set, cx, buf);
+                    let sample = self.profile_needs[usize::from(index)].sample as usize;
+                    if candidates.len() > sample.saturating_mul(2) {
+                        return run_drawn(self, index, facts, pool, set, cx, buf);
+                    }
                 }
                 // A picker the rows named join draws for a request that names
                 // rows. The request is asked first: one that names none skips
@@ -14700,7 +14746,8 @@ impl Engine {
         }
         let ahead = marks.ahead();
         if ahead != 0 && candidates.len() >= DRAW_FROM {
-            if ahead == Marks::DRAWS_FIRST
+            let sample = self.profile_needs[usize::from(index)].sample as usize;
+            if (ahead == Marks::DRAWS_FIRST && candidates.len() > sample.saturating_mul(2))
                 || (facts.named.is_some() && ahead & Marks::JOINED != 0)
                 || (ahead & Marks::EVERY_HOLDER != 0
                     && self.within_sample(usize::from(index), facts))

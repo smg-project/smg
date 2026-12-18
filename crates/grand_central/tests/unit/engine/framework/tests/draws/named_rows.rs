@@ -359,6 +359,13 @@ fn non_affinity_sampled_best_draws_sample_without_named_rows_and_stays_flat() {
                     );
                 }
                 if !expects_draw {
+                    #[cfg(feature = "in-process")]
+                    assert!(
+                        engine
+                            .drawn_for(&facts, &PoolFacts::default(), pool.len())
+                            .is_none(),
+                        "{profile_json} {rows} rows, seed {seed}: drawn_for must be None at or under 2*sample"
+                    );
                     continue;
                 }
                 if !matches_pass {
@@ -579,4 +586,141 @@ fn affinity_sampled_best_keeps_whole_pass_when_host_names_no_rows() {
             }
         }
     }
+}
+
+/// Samples under `MAX_TARGETS` stay on the bounded sampler on both decision paths.
+#[test]
+fn non_affinity_sampled_best_under_max_targets_bounds_targets_and_writes() {
+    for sample in [1usize, 2, 3] {
+        let profile = format!(r#"{{"pick":{{"best":{{"sample":{sample}}}}}}}"#);
+        let engine = sampled_doc(&profile);
+        for rows in [16u32, 64] {
+            let pool = pool_of(rows, |_| false);
+            for seed in 0..32u64 {
+                let facts = request(seed ^ u64::from(rows) << 32);
+                let got = drawn(&engine, &facts, &pool);
+                assert!(got.trace().drew_first(), "sample {sample}, {rows} rows");
+                let targets = positions(&got);
+                assert!(
+                    !targets.is_empty() && targets.len() <= sample,
+                    "sample {sample}, {rows} rows, seed {seed}: got {} targets ({targets:?})",
+                    targets.len()
+                );
+                #[cfg(feature = "in-process")]
+                {
+                    let d = engine
+                        .drawn_for(&facts, &PoolFacts::default(), pool.len())
+                        .expect("small sample draws over unwritten rows");
+                    let mut buf = vec![Candidate::default(); pool.len()];
+                    let mut writes = 0usize;
+                    let decided = engine.decide_drawn::<false>(
+                        d,
+                        &facts,
+                        &PoolFacts::default(),
+                        &pool,
+                        &mut buf,
+                        &mut |fixed, dst| {
+                            writes += 1;
+                            *dst = *fixed;
+                        },
+                        &Constraints::default(),
+                        &mut Scratch::new(),
+                    );
+                    assert!(
+                        writes <= sample,
+                        "sample {sample}, {rows} rows, seed {seed}: wrote {writes} rows"
+                    );
+                    assert_eq!(
+                        positions(&decided),
+                        targets,
+                        "sample {sample}, {rows} rows, seed {seed}: decide_drawn matches decide"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A custom `joined_by_named` picker with default `Needs` draws only when the request names rows.
+#[test]
+fn a_custom_joined_picker_without_affinity_draws_only_for_named_rows() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[derive(Debug)]
+    struct CustomJoined(Arc<AtomicUsize>);
+
+    impl Lifecycle for CustomJoined {}
+
+    impl Picker for CustomJoined {
+        fn name(&self) -> &'static str {
+            "custom-joined"
+        }
+
+        fn pick(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            scores: &[f32],
+            band: TieBand,
+            out: &mut Targets,
+        ) {
+            Best.pick(facts, candidates, kept, scores, band, out);
+        }
+
+        fn draws_first(&self) -> bool {
+            true
+        }
+
+        fn joined_by_named(&self) -> bool {
+            true
+        }
+
+        fn draw_first(
+            &self,
+            facts: &RequestFacts<'_>,
+            _: &PoolFacts<'_>,
+            candidates: &[Candidate],
+            keep: &mut dyn FnMut(&Candidate) -> bool,
+            kept: &mut Vec<u32>,
+            _: &mut Draw,
+        ) -> bool {
+            assert!(
+                facts.named.is_some(),
+                "custom joined picker asked to draw with facts.named == None"
+            );
+            self.0.fetch_add(1, Ordering::Relaxed);
+            if let Some(first) = candidates.first().filter(|c| keep(c)) {
+                kept.push(first.position);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = Engine::new(
+        vec![Profile {
+            name: "custom".into(),
+            filters: vec![Box::new(Healthy)],
+            scorers: Vec::new(),
+            picker: Box::new(CustomJoined(Arc::clone(&calls))),
+        }],
+        vec![Binding::of("*".into(), 0)],
+        1,
+        Needs::default(),
+    );
+    let pool = pool_of(32, |_| false);
+    let unnamed = drawn(&engine, &request(7), &pool);
+    assert!(!unnamed.trace().drew_first(), "unnamed must take full pass");
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let holders = [holding(5, 4)];
+    let named = drawn(&engine, &naming(7, &holders), &pool);
+    assert!(named.trace().drew_first(), "named request must draw");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
