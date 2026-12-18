@@ -124,7 +124,6 @@ impl WorkflowData for TokenizerWorkflowData {
 /// context as the host its steps read.
 pub type WorkerRemovalWorkflowData = worker_workflow::WorkerRemovalWorkflowData<AppContext>;
 
-/// Data for worker update workflow
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerUpdateWorkflowData {
     pub config: ProtocolWorkerUpdateRequest,
