@@ -2738,7 +2738,8 @@ impl<G: Generation> WorkerRegistry<G> {
             // Its pool group gives it up in the same step.
             self.pool_sizes.left(worker.as_ref());
             if !keep_reservation {
-                self.url_to_id.remove(worker.url());
+                self.url_to_id
+                    .remove_if(worker.url(), |_, id| id == worker_id);
                 self.worker_mutation_locks.remove(worker_id);
             }
             #[cfg(feature = "workflow")]

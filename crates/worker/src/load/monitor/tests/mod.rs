@@ -5918,19 +5918,22 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
     let key = |model: &str, worker_type: WorkerType| WorkerGroupKey {
         model_id: model.to_string(),
         worker_type,
-        connection_mode: ConnectionMode::Http,
+        connection_mode: ConnectionMode::Grpc,
     };
     let make = |url: &str,
                 model: &str,
                 worker_type: WorkerType,
-                interval: Option<u64>|
+                interval: Option<u64>,
+                polls: Arc<AtomicUsize>|
      -> Arc<dyn Worker> {
         let mut spec = crate::worker::WorkerSpec::new(url);
         spec.load_monitor_interval_secs = interval;
         Arc::new(
             BasicWorkerBuilder::from_spec(spec)
                 .worker_type(worker_type)
+                .connection_mode(ConnectionMode::Grpc)
                 .model(ModelCard::new(model))
+                .engine_connection(CountingLoadsConnection::answering(polls, answer_of(0, 5)))
                 .build(),
         )
     };
@@ -5944,8 +5947,14 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
         false,
     ));
 
-    let url = "http://reuse-race:8000";
-    let regular = make(url, "m-orig", WorkerType::Regular, Some(4));
+    let url = "grpc://reuse-race:9100";
+    let regular = make(
+        url,
+        "m-orig",
+        WorkerType::Regular,
+        Some(4),
+        Arc::new(AtomicUsize::new(0)),
+    );
     let regular_id = registry.register(Arc::clone(&regular)).unwrap();
     monitor.reconcile_from_registry();
     assert!(monitor
@@ -5971,8 +5980,15 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
     // the ID; a same-URL prefill registration for `m-orig` then evicts `regular`
     // from `worker_indexed_models` before removal reaches its deindex loop.
     registry.release_reservation(url);
-    let prefill = make(url, "m-orig", WorkerType::Prefill, Some(6));
-    registry.register(Arc::clone(&prefill)).unwrap();
+    let prefill_polls = Arc::new(AtomicUsize::new(0));
+    let prefill = make(
+        url,
+        "m-orig",
+        WorkerType::Prefill,
+        Some(6),
+        Arc::clone(&prefill_polls),
+    );
+    let prefill_id = registry.register(Arc::clone(&prefill)).unwrap();
 
     resume_tx.send(()).expect("resume removal");
     handle.join().expect("removal completes");
@@ -5998,6 +6014,30 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
             .get(&key("m-orig", WorkerType::Prefill))
             .map(|s| s.interval),
         Some(Duration::from_secs(6))
+    );
+
+    // Promote the surviving successor to Ready and run a tick: the old removal
+    // must not have erased its URL binding or excluded it from polling.
+    registry.transition_status(&prefill_id, WorkerStatus::Ready);
+    poll_group_once(
+        &monitor,
+        &key("m-orig", WorkerType::Prefill),
+        Duration::from_secs(6),
+        Instant::now(),
+    )
+    .await;
+    let snapshot = monitor.load_snapshot();
+    let sample_reqs = snapshot
+        .sample_for(&prefill)
+        .map(|s| s.load.total_running_reqs());
+    assert_eq!(
+        (
+            registry.get_id_by_url(url),
+            prefill_polls.load(Ordering::SeqCst) >= 1,
+            sample_reqs,
+        ),
+        (Some(prefill_id), true, Some(5)),
+        "resumed removal must keep successor URL binding so poll_group polls and publishes it"
     );
     monitor.stop().await;
 }
@@ -6139,9 +6179,13 @@ async fn rebuild_during_grpc_replacement_gap_does_not_poll_retired_worker() {
     monitor.reconcile_from_registry();
     assert!(monitor.group_handles.lock().contains_key(&key("m-alt")));
 
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    poll_group_once(
+        &monitor,
+        &key("m-alt"),
+        Duration::from_secs(30),
+        Instant::now(),
+    )
+    .await;
 
     liveness::sweep_with(
         &new_worker,
@@ -6174,9 +6218,13 @@ async fn rebuild_during_grpc_replacement_gap_does_not_poll_retired_worker() {
     assert!(!monitor.group_handles.lock().contains_key(&key("m-alt")));
     assert!(monitor.group_handles.lock().contains_key(&key("m-next")));
 
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    poll_group_once(
+        &monitor,
+        &key("m-next"),
+        Duration::from_secs(30),
+        Instant::now(),
+    )
+    .await;
     assert!(
         new_polls.load(Ordering::SeqCst) >= 1,
         "successor gRPC handle should be polled once m-next starts"
@@ -6294,24 +6342,76 @@ async fn batched_removal_and_replacement_of_refreshed_workers_reconcile_original
     );
     assert!(monitor.group_handles.lock().contains_key(&key("m-other")));
 
-    // Also pin batched Replaced flushing pre-unlink models for a refreshed worker.
+    // Queue a refreshed worker's removal ahead of a refreshed worker's
+    // replacement in a two-write batch: replace forces publication of the
+    // queued event and then emits Replaced, both with pre-unlink model IDs,
+    // before the batch closure returns.
+    let worker_d = make("http://batch-d:8000", "m-queued");
+    let id_d = registry.register(Arc::clone(&worker_d)).unwrap();
+    let reg_d = events_rx.try_recv().expect("Registered event for worker_d");
+    let (tx, rx) = broadcast::channel(4);
+    tx.send(reg_d).unwrap();
+    drop(tx);
+    run_event_loop(Arc::downgrade(&monitor), rx).await;
+    assert!(monitor.group_handles.lock().contains_key(&key("m-queued")));
+
+    assert!(registry.refresh_models(&worker_d, vec![ModelCard::new("m-queued-stale")]));
     assert!(registry.refresh_models(&worker_b, vec![ModelCard::new("m-stale")]));
     let worker_c = make("http://batch-b:8000", "m-next");
-    registry.batch_membership(1, || {
+
+    let mut flushed_in_batch = Vec::new();
+    registry.batch_membership(2, || {
+        registry.remove(&id_d).unwrap();
+        assert!(
+            matches!(
+                events_rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ),
+            "Removed must remain queued while the batch is open"
+        );
         assert!(registry.replace(&id_b, Arc::clone(&worker_c)));
+        while let Ok(ev) = events_rx.try_recv() {
+            flushed_in_batch.push(ev);
+        }
     });
+    assert!(
+        matches!(
+            events_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ),
+        "both monitor events should arrive before the batch closure returns"
+    );
+    assert_eq!(flushed_in_batch.len(), 2);
+    assert!(matches!(
+        &flushed_in_batch[0],
+        (WorkerEvent::Removed { worker_id, .. }, Some(models))
+            if *worker_id == id_d && models.as_ref() == ["m-queued"]
+    ));
+    assert!(matches!(
+        &flushed_in_batch[1],
+        (WorkerEvent::Replaced { worker_id, .. }, Some(models))
+            if *worker_id == id_b && models.as_ref() == ["m-other"]
+    ));
 
     let (tx, rx) = broadcast::channel(8);
-    while let Ok(ev) = events_rx.try_recv() {
+    for ev in flushed_in_batch {
         tx.send(ev).unwrap();
     }
     drop(tx);
     run_event_loop(Arc::downgrade(&monitor), rx).await;
 
     assert!(
-        !monitor.group_handles.lock().contains_key(&key("m-other")),
-        "batched Replaced must flush pre-unlink models and stop m-other"
+        !monitor.group_handles.lock().contains_key(&key("m-queued")),
+        "replacement-forced batch flush must retain pre-unlink models and stop m-queued"
     );
+    assert!(
+        !monitor.group_handles.lock().contains_key(&key("m-other")),
+        "Replaced must retain pre-unlink models and stop m-other"
+    );
+    assert!(!monitor
+        .group_handles
+        .lock()
+        .contains_key(&key("m-queued-stale")));
     assert!(!monitor.group_handles.lock().contains_key(&key("m-stale")));
     assert!(monitor.group_handles.lock().contains_key(&key("m-next")));
     monitor.stop().await;
