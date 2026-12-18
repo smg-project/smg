@@ -104,6 +104,30 @@ fn holes_keep_their_slot_and_are_skipped_on_resume() {
     assert_eq!((small.oldest(), small.holes()), (Some(2), 0));
 }
 
+/// Only the window after a cursor has to be whole for it: a hole at or
+/// before the cursor does not matter, one after it does.
+#[test]
+fn a_window_is_whole_after_a_cursor_only_without_a_hole_after_it() {
+    let mut history = History::new(10, usize::MAX);
+    history.push(0, EncodedBatch::new(&batch(0, 1)));
+    history.push_lost(1);
+    history.push(2, EncodedBatch::new(&batch(2, 1)));
+    history.push(3, EncodedBatch::new(&batch(3, 1)));
+    assert_eq!(history.whole_after(0).map(|b| seqs(&b)), None);
+    assert_eq!(history.whole_after(1).map(|b| seqs(&b)), Some(vec![2, 3]));
+    assert_eq!(history.whole_after(2).map(|b| seqs(&b)), Some(vec![3]));
+    assert_eq!(history.whole_after(3).map(|b| seqs(&b)), Some(vec![]));
+    assert_eq!(history.whole_after(4).map(|b| seqs(&b)), None, "ahead");
+    history.push_lost(4);
+    assert_eq!(history.whole_after(3).map(|b| seqs(&b)), None);
+    assert_eq!(history.whole_after(4).map(|b| seqs(&b)), Some(vec![]));
+    let mut whole = History::new(10, usize::MAX);
+    whole.push(5, EncodedBatch::new(&batch(5, 1)));
+    whole.push(6, EncodedBatch::new(&batch(6, 1)));
+    assert_eq!(whole.whole_after(5).map(|b| seqs(&b)), Some(vec![6]));
+    assert_eq!(whole.whole_after(3).map(|b| seqs(&b)), None, "behind");
+}
+
 #[test]
 fn a_complete_window_from_zero_is_the_publishers_whole_state() {
     let mut history = History::new(10, usize::MAX);
