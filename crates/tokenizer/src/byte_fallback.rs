@@ -178,11 +178,8 @@ pub(crate) struct PieceTable {
     /// an empty vs non-empty window prefix changes whether
     /// `step_decode_lenient_into` advances past the empty piece.
     has_empty_piece: bool,
-    /// Whether the tokenizer's finalized byte table (`byte_fallback_values`)
-    /// assigns a byte to any non-special id whose entry here is not that exact
-    /// byte (e.g., a WordLevel vocabulary mapping `"x"` or a second `<0xHH>`
-    /// spelling to the same id); initialized `true` (fails closed) until
-    /// [`Self::with_bytes`] checks the finalized byte table.
+    /// Whether `byte_fallback_values` disagrees with `entries` in either
+    /// direction; initialized `true` until [`Self::with_bytes`] clears it.
     has_byte_alias: bool,
     /// First non-special `<0xHH>` token id per byte (`u32::MAX` when absent)
     /// for `O(1)` byte-to-id mapping when spilling an inline run into `BfWindow`.
@@ -346,16 +343,19 @@ impl PieceTable {
         }))
     }
 
-    /// Checks this table against the tokenizer's finalized byte table
-    /// (`byte_fallback_values`) to clear `has_byte_alias` when every
-    /// non-special byte id agrees on the exact byte; a table that skips this
-    /// step stays closed on [`Self::supports_direct_stream`].
+    /// Clears `has_byte_alias` only when `entries` and `byte_fallback_values`
+    /// agree in both directions on every non-special byte id; skipping this
+    /// keeps [`Self::supports_direct_stream`] closed.
     pub(crate) fn with_bytes(mut self: Arc<Self>, vs: &[Option<u8>]) -> Arc<Self> {
         if let Some(t) = Arc::get_mut(&mut self) {
-            t.has_byte_alias = vs.iter().enumerate().any(|(i, &b)| {
+            let vs_disagrees = vs.iter().enumerate().any(|(i, &b)| {
                 let Some(b) = b else { return false };
                 !matches!(t.entries.get(i), Some(&e) if e == Entry::byte(b) || e.is_special())
             });
+            let entries_disagree = t.entries.iter().enumerate().any(|(i, &e)| {
+                e.flag() == BYTE && vs.get(i).copied().flatten() != Some(e.byte_value())
+            });
+            t.has_byte_alias = vs_disagrees || entries_disagree;
         }
         self
     }
@@ -538,12 +538,9 @@ impl PieceTable {
     const MAX_SEED_SKIP: usize = 16;
 
     /// Whether this vocabulary is eligible for [`ByteFallbackStream`].
-    /// Vocabularies with a non-special empty piece (`""`), a special `<0xHH>`
-    /// byte token, or a non-special id whose finalized byte-table entry
-    /// (`byte_fallback_values`) does not match a `BYTE` entry of the same byte
-    /// here (`has_byte_alias`, also set when built without the byte table) stay
-    /// on `Sequence`'s generic window road whole (identical to `main` by
-    /// construction); none of the 16 real model vocabularies has one.
+    /// Excludes vocabularies with a non-special empty piece, a special `<0xHH>`
+    /// byte token, or byte-table disagreement (`has_byte_alias`), keeping them
+    /// on `Sequence`'s generic window road.
     #[inline]
     pub(crate) const fn supports_direct_stream(&self) -> bool {
         !self.has_empty_piece && !self.has_special_byte && !self.has_byte_alias
@@ -791,7 +788,9 @@ impl ByteFallbackStream {
             let mut buf = [0u8; 4];
             let s = ch.encode_utf8(&mut buf);
             for &b in s.as_bytes() {
-                if let Some(id) = self.table.byte_id(b) {
+                let id = self.table.byte_id(b);
+                debug_assert!(id.is_some(), "emitted byte 0x{b:02X} missing from byte_ids");
+                if let Some(id) = id {
                     w.token_ids.push(id);
                 }
             }
@@ -814,7 +813,9 @@ impl ByteFallbackStream {
         }
         for i in 0..plen {
             let b = (run_buf >> (8 * (i + 1))) as u8;
-            if let Some(id) = self.table.byte_id(b) {
+            let id = self.table.byte_id(b);
+            debug_assert!(id.is_some(), "pending byte 0x{b:02X} missing from byte_ids");
+            if let Some(id) = id {
                 w.token_ids.push(id);
             }
         }
