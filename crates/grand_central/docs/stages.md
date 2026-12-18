@@ -160,7 +160,7 @@ A fraction's range includes its ends unless its line says otherwise.
 
 A host can state a rule with a request: which workers the request may be sent to.
 Six scorers compare a worker with the others they are handed.
-`prefix-affinity` and `warmup-slice` read the mean of the requests in flight at their spill gate, and `consistent-hash` for its bound where it sets `bounded_load`.
+`prefix-affinity` and `consistent-hash` (under `bounded_load`) read the mean requests in flight, and `warmup-slice` reads the fewest requests in flight.
 `least-load`, `resident-work` and `least-cost` cost a worker with no report over the least cost among the workers that report.
 `least-cost` does so where its `unreported` says `over-least`, and it ties the workers within its `margin` of the least cost.
 
@@ -395,11 +395,9 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 - It can divert shallow hits to refill a thin cache.
 
-- It favors a warming worker on a miss only while that worker is under the profile's spill gate.
+- It favors a warming worker on a miss only while no eligible peer has fewer requests in flight.
 
-- The gate is the `spill.rel` and `spill.abs` of the profile's `prefix-affinity` entries: the defaults for a bare name.
-
-- Beside a `warmup-slice` those entries write the same two limits, or the document is refused.
+- Beside a `warmup-slice`, every `prefix-affinity` entry in the profile writes the same `spill.rel` and `spill.abs` limits, or the document is refused.
 
 | Parameter | Default | Meaning |
 |---|---|---|

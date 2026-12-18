@@ -4,9 +4,11 @@
 //! Here `ruled` excludes the third worker. Otherwise the list contains just the first two.
 //! `loads` counts requests in flight at placement.
 //!
-//! In both `cache_aware` cases the spill gate uses the admitted workers' mean load.
-//! Counting the excluded worker would raise the first mean enough to prevent a spill
-//! and lower the second enough to cause one.
+//! In the prefix-affinity case the spill gate uses the admitted workers' mean load;
+//! counting the excluded worker would raise the first mean enough to prevent a spill
+//! and lower the second enough to cause one. In the warmup-slice case the slice uses
+//! the admitted workers' minimum load, so excluding an idle worker lets a busy warming
+//! worker tied with the admitted peer take the miss.
 
 use kv_index::ChainIndex;
 
@@ -129,16 +131,16 @@ fn miss_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     at.expect("a worker of the list")
 }
 
-/// For this miss, the least loaded warming worker gets the request if under the spill gate.
+/// For this miss, the least loaded warming worker gets the request when no admitted peer has less in flight.
 #[test]
 fn a_warming_worker_is_held_to_the_spill_gate_over_the_workers_a_routes_rule_takes() {
     let mut read = Vec::new();
-    for loads in [[20, 0, 200], [30, 28, 0]] {
+    for loads in [[20, 0, 200], [28, 28, 0]] {
         let alone = miss_sent_to(loads, false);
         let ruled = miss_sent_to(loads, true);
         read.push((loads, alone, ruled));
     }
-    let expected = vec![([20, 0, 200], 1, 1), ([30, 28, 0], 0, 0)];
+    let expected = vec![([20, 0, 200], 1, 1), ([28, 28, 0], 0, 0)];
     assert_eq!(read, expected, "(loads, alone, ruled)");
 }
 

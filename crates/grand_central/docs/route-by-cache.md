@@ -168,7 +168,7 @@ A worker is warming while it is young or its cache is thin, and the settings say
 | `divert_every` | 8 | At most one hit in this many goes to a thin worker; 0 turns this off. |
 | `miss_share` | 0.3 | The cached share of a prompt at or under which a request is a miss. |
 
-A warming worker gets a miss only while its load is under the spill bounds of the profile's `prefix-affinity`.
+A warming worker gets a miss only while no eligible peer has fewer requests in flight.
 While the model's index of cache events is empty, nobody warms: not a single request, and not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode).
 A request of text, or one that states no prompt, warms nobody either.
 

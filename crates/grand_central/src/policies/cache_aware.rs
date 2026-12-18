@@ -6,10 +6,10 @@
 //! - `kv-pressure`: orders nothing; it configures the fleet gate under which affinity yields to
 //!   load.
 //!
-//! The three read one [`Gates`], so a profile's spill and KV-pressure parameters configure all
-//! of them; the slice checks its candidates against the affinity stage's spill gate. What they
-//! read of a candidate beyond its row (blocks held, age in the pool, index size) is the affinity
-//! column ([`RequestFacts::affinity`]) or the rows the host names in its place
+//! The three read one [`Gates`], so a profile's KV-pressure and block-size parameters configure
+//! all of them; the slice holds a warming worker to the pool's minimum requests in flight. What
+//! they read of a candidate beyond its row (blocks held, age in the pool, index size) is the
+//! affinity column ([`RequestFacts::affinity`]) or the rows the host names in its place
 //! ([`AffinityRows`]), never the row. A stateful part (the slice's period, the diversion's
 //! window per worker) keeps its state behind the lifecycle alone, and no stage allocates per
 //! decision.
@@ -1828,15 +1828,24 @@ impl WarmupSlice {
 
     /// The slot of the kept row the slice sends this miss to, if it is due.
     fn slice<const DRAWN: bool>(&self, pass: &mut Pass<'_>) -> Option<usize> {
-        let avg = spill_mean(
-            pass.feed.drawn_mean(),
-            pass.facts,
-            pass.candidates,
-            pass.kept,
-        );
         let mut warming = self.warming::<DRAWN>(pass.warm, pass.feed);
-        let slot =
-            pass.least_loaded(|i, _, load| warming(i) && !self.gates.over(load as f32, avg, 0.0))?;
+        let (mut min_load, mut pick, mut tied) = (u32::MAX, None, 0usize);
+        for (slot, &i) in pass.kept.iter().enumerate() {
+            let load = pass.facts.in_flight(&pass.candidates[i as usize]);
+            if load < min_load {
+                (min_load, pick, tied) = (load, warming(i).then_some(slot), 0);
+            } else if load == min_load && warming(i) {
+                if pick.is_none() {
+                    pick = Some(slot);
+                } else {
+                    tied += 1;
+                    if pass.draw.below(tied + 1) == 0 {
+                        pick = Some(slot);
+                    }
+                }
+            }
+        }
+        let slot = pick?;
         let seen = self.misses.fetch_add(1, Ordering::Relaxed);
         seen.is_multiple_of(self.period()).then_some(slot)
     }
@@ -1931,9 +1940,9 @@ impl Scorer for WarmupSlice {
         false
     }
 
-    /// The slice sends a miss only to a warming worker under the spill gate
-    /// (`Gates::over`), and diverts a deep hit only to a worker with less
-    /// in flight than the hit's holder.
+    /// The slice sends a miss only to a warming worker at or under the
+    /// least-loaded kept peer, and diverts a deep hit only to a worker with
+    /// less in flight than the hit's holder.
     fn balances_load_against_affinity(&self) -> bool {
         true
     }
@@ -1945,9 +1954,9 @@ impl Scorer for WarmupSlice {
         !self.gates.kv_configured()
     }
 
-    /// Yes: the spill gate holds a warming worker against the mean of the
-    /// requests in flight of the rows handed, and a configured KV gate
-    /// reads the hottest and the coldest of them.
+    /// Yes: the slice holds a warming worker against the fewest requests in
+    /// flight among the rows handed, and a configured KV gate reads the
+    /// hottest and the coldest of them.
     fn orders_by_its_rows(&self) -> bool {
         true
     }
