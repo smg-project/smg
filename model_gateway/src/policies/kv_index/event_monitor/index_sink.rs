@@ -1,8 +1,6 @@
-//! The index sink: the KV event port over each model's [`KvIndex`]. It holds
-//! what a worker's subscription task held as a local before the port stood
-//! between the two: the worker's stream state (the admission cursor of each
-//! rank over the worker's index state), found by the row's id on every call
-//! and gone when the worker is removed.
+//! The index sink: the KV event port over each model's [`KvIndex`]. It keeps each
+//! worker's stream state (the admission cursor of each rank over the worker's index
+//! state), found by the row's id on every call and gone when the worker is removed.
 
 use std::{
     collections::HashMap,
@@ -31,8 +29,8 @@ use super::{
 };
 use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
 
-/// The sink's name for one engine's row: made at [`IndexSink::open_engine`] and
-/// given back by the collector on every call.
+/// The sink's name for one engine's row: made at [`IndexSink::open_engine`] and given back by
+/// the collector on every call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RowId(u64);
 
@@ -42,8 +40,7 @@ enum EngineRow {
     Open(RowId),
 }
 
-/// What the sink keeps for one worker: where its blocks go, and the state of
-/// its stream.
+/// What the sink keeps for one worker: where its blocks go, and the state of its stream.
 struct Row {
     index: Arc<KvIndex>,
     /// The worker's id in `index`.
@@ -57,8 +54,8 @@ struct Row {
 
 /// The sink of every events subscription of one monitor.
 pub(crate) struct IndexSink {
-    /// The rows by id, read on every call: the ids are the sink's own
-    /// counter, so the map takes the cheap hasher.
+    /// The rows by id, read on every call; the ids are the sink's own counter, so the map
+    /// takes the cheap hasher.
     rows: DashMap<RowId, Arc<Row>, FxBuildHasher>,
     engine_rows: Mutex<HashMap<String, EngineRow>>,
     next_row: AtomicU64,
@@ -66,13 +63,11 @@ pub(crate) struct IndexSink {
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
 }
 
-/// A row for the length of one subscription, and the sink its collector
-/// feeds: the collector holds the row and hands it to the job that says the
-/// worker left, so a task aborted while that job is pending takes nothing
-/// from under it. Dropped without [`KvEventSink::removed`] (the task
-/// panicked, or was aborted ahead of that job), it takes the row's state
-/// with it, as the task's local went, and leaves the worker's blocks in the
-/// index, as they stayed.
+/// A row for the length of one subscription, and the sink its collector feeds. The
+/// collector holds the row and hands it to the job that says the worker left, so a task
+/// aborted while that job is pending takes nothing from under it. Dropped without
+/// [`KvEventSink::removed`] (the task panicked, or was aborted ahead of that job), it
+/// takes the row's state with it and leaves the worker's blocks in the index.
 pub(crate) struct OpenRow {
     sink: Arc<IndexSink>,
     id: RowId,
@@ -129,17 +124,11 @@ impl Drop for OpenRow {
 }
 
 impl KvEventMonitor {
-    /// Learn the model's `block_size` from the stored blocks of a batch.
-    ///
-    /// The first stored block replaces a provisional size (a `WorkerSpec`
-    /// seed): the event stream reflects the backend's actual page size.
-    /// After that a block only raises the size. Hybrid engines publish,
-    /// beside their full blocks, partial entries at their hash granularity
-    /// (a fraction of the block, for a prefix boundary a later request can
-    /// resume at); a request chunked at that size would never match a full
-    /// block, so a smaller block never lowers the size of record.
-    /// `CacheAwarePolicy` uses the size to chunk request tokens into blocks
-    /// for overlap scoring.
+    /// Learn the model's block size from the stored blocks of a batch. The first stored
+    /// block replaces a provisional size (a `WorkerSpec` seed), as the event stream carries
+    /// the backend's page size; after that a block only raises it, so a smaller partial
+    /// entry never lowers the size of record (see [`KvBlockSize`]). `CacheAwarePolicy`
+    /// chunks request tokens by it for overlap scoring.
     pub(super) fn learn_block_size(
         block_sizes: &DashMap<String, KvBlockSize>,
         model_id: &str,
@@ -153,8 +142,8 @@ impl KvEventMonitor {
             else {
                 continue;
             };
-            // The common case, a block of the size of record, costs one shared
-            // read; the write lock is taken only to change the size.
+            // The common case, a block of the size of record, costs one shared read; the
+            // write lock is taken only to change the size.
             if block_sizes
                 .get(model_id)
                 .is_some_and(|size| size.from_events && tokens <= size.tokens)
@@ -187,7 +176,6 @@ impl KvEventMonitor {
 }
 
 impl IndexSink {
-    /// A sink with no row, over the monitor's block sizes.
     pub(super) fn new(block_sizes: Arc<DashMap<String, KvBlockSize>>) -> Self {
         Self {
             rows: DashMap::with_hasher(FxBuildHasher),
@@ -210,9 +198,9 @@ impl IndexSink {
         }
     }
 
-    /// Intern the worker in its model's `index` and open a row with nothing
-    /// in it: no cursor, no block. `rank` is the rank the worker stands for,
-    /// `None` for its whole engine.
+    /// Intern the worker in its model's `index` and open a row with nothing in it: no
+    /// cursor, no block. `rank` is the rank the worker stands for, `None` for its whole
+    /// engine.
     #[cfg(test)]
     pub(super) fn open(
         self: &Arc<Self>,
@@ -439,8 +427,8 @@ impl KvEventSink for IndexSink {
     type Batch = KvEventBatch;
     type Id = RowId;
 
-    /// `rank` is not read: the batch is the wire message and names its own
-    /// rank, or none, and the row's cursors are keyed by that.
+    /// `rank` is not read: the batch names its own rank, or none, and the row's cursors
+    /// are keyed by that.
     fn admit(
         &self,
         id: RowId,
@@ -452,9 +440,8 @@ impl KvEventSink for IndexSink {
             return BatchOutcome::Skipped;
         };
         let mut state = row.state.lock();
-        // The admission calls this once the cursor took the batch, before
-        // the batch is applied: a stored block of it confirms the model's
-        // block size there.
+        // The admission calls this once the cursor took the batch, before it is applied:
+        // a stored block of it confirms the model's block size there.
         let mut taken = false;
         let mut on_taken = |batch: &KvEventBatch| {
             taken = true;
@@ -486,9 +473,9 @@ impl KvEventSink for IndexSink {
 
     fn resync(&self, id: RowId, rank: Option<u16>, reason: ResyncReason) {
         if reason == ResyncReason::Snapshot {
-            // A snapshot's start, said ahead of its first chunk. This sink
-            // reads the start in that chunk's own batch, where it clears the
-            // worker and counts the resync: the word ahead changes nothing.
+            // A snapshot's start, announced ahead of its first chunk, changes nothing:
+            // this sink reads it in that chunk's own batch, where it clears the worker
+            // and counts the resync.
             return;
         }
         let Some(row) = self.row(id) else {
@@ -502,10 +489,9 @@ impl KvEventSink for IndexSink {
             }
         }
         if reason == ResyncReason::SnapshotAbandoned {
-            // The snapshot stream cannot be trusted: the cursors start over,
-            // so the next subscription asks from zero, and the blocks stay
-            // until the next snapshot's first chunk clears them. No resync is
-            // counted for it.
+            // The snapshot stream cannot be trusted: the cursors start over, so the next
+            // subscription asks from zero, and the blocks stay until the next snapshot's
+            // first chunk clears them. No resync is counted for it.
             state.abandon_snapshot();
             return;
         }
@@ -554,9 +540,8 @@ impl KvEventSink for IndexSink {
             .and_then(|size| u32::try_from(size.tokens).ok())
     }
 
-    /// A registration's size stands only where none is known: the first
-    /// stored block replaces it, and it never replaces a size the events
-    /// named.
+    /// A registration's size stands only where none is known: the first stored block
+    /// replaces it, and it never replaces a size the events named.
     fn set_block_size(&self, model: &str, size: u32) {
         let known = self
             .block_sizes
@@ -565,9 +550,8 @@ impl KvEventSink for IndexSink {
                 tokens: usize::try_from(size).unwrap_or(usize::MAX),
                 from_events: false,
             });
-        // Under the entry's lock, as the learn site writes it, so a size a
-        // stream learns meanwhile is not overwritten on the gauge by the
-        // seed.
+        // Under the entry's lock, as the learn site writes it, so a size a stream learns
+        // meanwhile is not overwritten on the gauge by the seed.
         Metrics::set_kv_block_size(model, known.tokens);
     }
 }
