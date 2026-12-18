@@ -147,8 +147,6 @@ impl PoolRecords {
         let rows = &mut rows[..self.len()];
         let singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
-        let view = live.decode_kv(false);
-        let facts = &*view.standalone(facts);
         let decision = engine.decide_drawn::<AGAIN>(
             drawn,
             facts,
@@ -193,8 +191,6 @@ impl PoolRecords {
         let rows = &mut rows[..self.len()];
         let singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
-        let view = live.decode_kv(false);
-        let facts = &*view.standalone(facts);
         let claimed = engine.decide_claimed(
             drawn,
             facts,
@@ -234,8 +230,6 @@ impl PoolRecords {
             Some(places) => self.write_held(workers, live, whole, stands, places),
             None => self.write_over::<true, false>(workers, live, whole, stands),
         };
-        let view = live.decode_kv(pool_facts.decode_covered);
-        let facts = &*view.standalone(facts);
         self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     }
 
@@ -545,8 +539,6 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             return decision;
         }
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
-        let view = live.decode_kv(pool_facts.decode_covered);
-        let facts = &*view.standalone(facts);
         pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     };
     with_buffers(decide)
@@ -616,8 +608,6 @@ fn by_canary_as<const VETOED: bool>(
         }
         let (whole, stands) = (&mut buffers.whole, &mut buffers.stands);
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
-        let view = live.decode_kv(pool_facts.decode_covered);
-        let facts = &*view.standalone(facts);
         if engine.turns_a_set() {
             pool.say_whole(rows, &mut buffers.scratch);
         }

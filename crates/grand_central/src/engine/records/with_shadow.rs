@@ -140,8 +140,6 @@ fn decide_as<const APART: bool, const FOUND: bool>(
             ..
         } = buffers;
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
-        let view = live.decode_kv(pool_facts.decode_covered);
-        let facts = &*view.standalone(facts);
         if engine.turns_a_set() {
             pool.say_whole(rows, scratch);
         }

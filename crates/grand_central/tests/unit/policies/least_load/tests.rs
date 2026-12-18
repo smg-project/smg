@@ -116,15 +116,11 @@ fn decode_prices_active_kv_after_credit_release() {
 
     use crate::{
         document::spec::{AppliedSpec, PolicySpec},
-        engine::{
-            records::{decide, DecisionClock, Live, PoolRecords},
-            view::{Constraints, Phase},
-        },
+        engine::records::{DecisionClock, Live, PoolRecords},
     };
 
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
-    let preset = |name| AppliedSpec::validate(&PolicySpec::preset(name).unwrap()).unwrap();
-    let spec = preset("least_load");
+    let spec = AppliedSpec::validate(&PolicySpec::preset("least_load").unwrap()).unwrap();
     let clock = DecisionClock::new();
     let workers = ["http://a:1", "http://b:2", "http://c:3"]
         .map(|url| worker_with_model_aliases(url, "model", &[], WorkerType::Decode));
@@ -155,28 +151,6 @@ fn decode_prices_active_kv_after_credit_release() {
                 .collect(),
             |url| workers.iter().find(|w| w.url() == url).cloned(),
         );
-        if third.is_none() {
-            let pair = &workers[..2];
-            let cx = Constraints::default();
-            for name in ["least_load", "power_of_two"] {
-                let plan = preset(name);
-                let engine = plan.engine();
-                let pool = PoolRecords::new(pair, &plan, &clock);
-                let live = Live::at(engine, &clock, at, Some(&loads), None);
-                let mut facts = RequestFacts {
-                    model: "model",
-                    phase: Phase::Decode,
-                    ..Default::default()
-                };
-                let decision = decide(engine, &pool, pair, &live, &mut facts, &cx);
-                let pick = decision.pick().expect(name);
-                assert_eq!(
-                    pick.targets.first().unwrap().position,
-                    1,
-                    "standalone {name}"
-                );
-            }
-        }
         let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
         let mut rows = Vec::new();
         for contended in [true, false] {

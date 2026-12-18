@@ -70,8 +70,8 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
-        PoolFacts, RequestFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
+        WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -259,27 +259,8 @@ thread_local! {
     pub(crate) static RECORDS_WRITTEN: Cell<u32> = const { Cell::new(0) };
 }
 
-impl DecodeKv<'_> {
-    /// A standalone decode can use the same scorer as the decode side of
-    /// a pair. Leave every other phase's request in place.
-    fn standalone<'a>(
-        &'a self,
-        facts: &'a RequestFacts<'a>,
-    ) -> std::borrow::Cow<'a, RequestFacts<'a>> {
-        use std::borrow::Cow;
-        if facts.phase == Phase::Decode {
-            Cow::Owned(RequestFacts {
-                decode_kv: Some(self),
-                ..*facts
-            })
-        } else {
-            Cow::Borrowed(facts)
-        }
-    }
-}
-
 impl<'a> Live<'a> {
-    /// Lend the snapshot's column without a lookup for each scored worker.
+    /// Lend the worker column for the decode side of a PD placement.
     pub(crate) fn decode_kv(&self, covered: bool) -> DecodeKv<'a> {
         DecodeKv {
             pages: self.loads.map_or(&[], |loads| loads.decode_pages()),
@@ -2056,19 +2037,19 @@ impl PoolRecords {
                 .load()
                 .as_deref()
                 .filter(|reported| reported.is_of(loads))
-                .map(|reported| (reported.serial, reported.all, reported.decode_covered)),
-            None => Some((self.serial, self.fixed.is_empty(), false)),
+                .map(|reported| (reported.serial, reported.all)),
+            None => Some((self.serial, self.fixed.is_empty())),
         };
         let standing = |source| Standing {
             source: Some(source),
             keyed: live.counted_key.is_some(),
             sessions: live.row.sessions(),
         };
-        let (reported, covered) = match source {
-            Some((source, reported, covered))
+        let reported = match source {
+            Some((source, reported))
                 if *stands == standing(source) && rows.len() == workers.len() =>
             {
-                (reported, covered)
+                reported
             }
             _ => return self.write_over::<true, false>(workers, live, rows, stands),
         };
@@ -2106,9 +2087,7 @@ impl PoolRecords {
                 }
             }
         }
-        let mut facts = self.facts(live, reported);
-        facts.decode_covered = covered;
-        (rows.as_mut_slice(), facts)
+        (rows.as_mut_slice(), self.facts(live, reported))
     }
 
     /// The list's rows with the reports of `loads` written, where the

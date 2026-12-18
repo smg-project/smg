@@ -15,7 +15,7 @@ use crate::{
     engine::{
         decision::Target,
         framework::{ScoreFront, Scorer, TieBand},
-        view::{Candidate, DecodeKv, LoadRow, RequestFacts, Role, WorkerId},
+        view::{Candidate, DecodeKv, LoadRow, RequestFacts, Role, WorkerId, DECODE_PAGE},
     },
     policies::standard_filters,
     stages::{
@@ -325,7 +325,9 @@ impl LeastLoad {
         let floor = match (c.role, c.decode_slot, kv) {
             (Role::Decode, Some(slot), Some(view)) => {
                 let i = (slot.get() - 1) as usize;
-                view.pages.get(i / 256).map_or(0, |page| page[i % 256])
+                view.pages
+                    .get(i / DECODE_PAGE)
+                    .map_or(0, |page| page[i % DECODE_PAGE])
             }
             _ => 0,
         };

@@ -1251,11 +1251,14 @@ impl SessionCountedUnder {
     }
 }
 
+/// The worker page type fixes the stride at the borrow site.
+pub(crate) const DECODE_PAGE: usize = 256;
+
 /// Worker-owned pages borrowed once for the decision. The slot on each
 /// candidate is already joined to its report, including after narrowing.
 #[derive(Debug)]
 pub(crate) struct DecodeKv<'a> {
-    pub pages: &'a [std::sync::Arc<[u32; 256]>],
+    pub pages: &'a [std::sync::Arc<[u32; DECODE_PAGE]>],
     pub covered: bool,
 }
 
@@ -1522,7 +1525,7 @@ pub struct RequestFacts<'a> {
     /// prompt. A count of blocks, since it fills the two bytes the facts
     /// had spare: a count of tokens would grow them. No frame carries it.
     pub(crate) held_blocks: u16,
-    /// Worker-owned measurements for the decode side of this decision.
+    /// Worker-owned measurements for the decode side of a PD placement.
     pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
 }
 
