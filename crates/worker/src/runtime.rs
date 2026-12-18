@@ -7,6 +7,7 @@
 //! trait and `BasicWorker` in `basic.rs` read and write it.
 
 use std::{
+    any::Any,
     collections::{BTreeMap, VecDeque},
     fmt,
     sync::{
@@ -51,11 +52,8 @@ impl Drop for LoadObserverGuard {
 
 type LoadObserverEntry = (u64, Arc<dyn WorkerLoadObserver>);
 
-// The trait is named only by the doc links of this module.
-#[cfg(doc)]
-use crate::identity::basic::Worker;
 use crate::{
-    identity::basic::WorkerRoutingKeyLoad,
+    identity::basic::{BasicWorker, Worker, WorkerRoutingKeyLoad},
     kv_events::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
@@ -289,21 +287,61 @@ pub struct PoolRoutingSummary {
 }
 
 impl PoolRoutingSummary {
-    /// Attach to every runtime in `runtimes` (coalescing duplicates by weight), with no size cap.
-    pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
-        let summary = Arc::new(Self {
-            len: runtimes.len(),
+    fn new_empty(len: usize) -> Arc<Self> {
+        Arc::new(Self {
+            len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             seq: AtomicU64::new(0),
-        });
+        })
+    }
+
+    fn add_initial(&self, initial: [usize; 4]) {
+        for (bucket, count) in initial.into_iter().enumerate().filter(|&(_, c)| c != 0) {
+            self.counts[bucket].fetch_add(count, Ordering::AcqRel);
+        }
+    }
+
+    /// Attach to every runtime in `runtimes` (coalescing duplicates by weight), with no size cap.
+    pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
+        let summary = Self::new_empty(runtimes.len());
         let mut initial = [0usize; 4];
         for rt in runtimes {
             initial[rt.attach_routing_summary(Arc::downgrade(&summary)) as usize] += 1;
         }
-        for (bucket, count) in initial.into_iter().enumerate().filter(|&(_, c)| c != 0) {
-            summary.counts[bucket].fetch_add(count, Ordering::AcqRel);
-        }
+        summary.add_initial(initial);
         summary
+    }
+
+    /// Attach to every worker's runtime when `workers` is non-empty and every member is a
+    /// [`BasicWorker`]; returns `None` for empty lists or lists containing any custom [`Worker`].
+    pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
+        fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
+            let object: &dyn Any = &**worker;
+            object.downcast_ref::<BasicWorker>()
+        }
+        if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
+            return None;
+        }
+        let summary = Self::new_empty(workers.len());
+        let mut initial = [0usize; 4];
+        for worker in workers {
+            let runtime = basic_of(worker)?.runtime.load();
+            initial[runtime.attach_routing_summary(Arc::downgrade(&summary)) as usize] += 1;
+        }
+        summary.add_initial(initial);
+        Some(summary)
+    }
+
+    /// Number of pool members tracked by this summary.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether this summary tracks zero members.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     /// Whether every member is [`PublishedRouting::Available`] in one coherent,
@@ -1299,6 +1337,36 @@ impl WorkerRuntime {
     #[inline]
     pub fn published_routing(&self) -> PublishedRouting {
         classify_published_state(self.published_state())
+    }
+
+    /// Number of live [`PoolRoutingSummary`] observers currently attached to this runtime.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn live_routing_summary_count(&self) -> usize {
+        let summaries = self.routing_summaries.lock();
+        summaries
+            .inline
+            .iter()
+            .flatten()
+            .chain(&summaries.overflow)
+            .filter(|(w, _)| w.strong_count() > 0)
+            .count()
+    }
+
+    /// Number of live [`PoolRoutingSummary`] observers currently stored past the inline slots.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn routing_summary_overflow_len(&self) -> usize {
+        let summaries = self.routing_summaries.lock();
+        summaries
+            .overflow
+            .iter()
+            .filter(|(w, _)| w.strong_count() > 0)
+            .count()
+    }
+
+    /// Hold the `routing_summaries` mutex so a test can verify a path does not lock it.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn lock_routing_summaries_for_test(&self) -> impl Drop + '_ {
+        self.routing_summaries.lock()
     }
 
     fn attach_routing_summary(&self, observer: Weak<PoolRoutingSummary>) -> PublishedRouting {

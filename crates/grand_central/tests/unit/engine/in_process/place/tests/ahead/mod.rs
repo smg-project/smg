@@ -317,6 +317,7 @@ fn a_pick_ahead_that_panics_costs_its_request_alone() {
         workers: &list,
         cell: &cell,
         facts: Some(&short),
+        summary: None,
     };
     let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
     assert_eq!(engine.place(&request).err(), faulted, "the pick's fill");
@@ -342,6 +343,7 @@ fn a_fault_at_a_charged_place_costs_its_request_alone() {
         workers: &list,
         cell: &cell,
         facts: Some(&short),
+        summary: None,
     };
     let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
     let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));

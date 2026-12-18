@@ -105,6 +105,7 @@ impl Members {
             workers: &cut.workers[at],
             cell: &self.cells[at],
             facts: Some(&cut.facts[at]),
+            summary: None,
         }
     }
 

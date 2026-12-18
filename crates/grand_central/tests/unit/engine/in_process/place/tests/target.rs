@@ -538,6 +538,7 @@ fn a_list_refused_at_the_count_is_answered_a_fault() {
             workers: &list,
             cell: &cell,
             facts: Some(&short),
+            summary: None,
         };
         let request = PlaceRequest {
             headers,

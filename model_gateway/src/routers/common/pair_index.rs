@@ -177,9 +177,25 @@ impl PdPairIndex {
 
     /// Build once per index on first use by the engine. Concurrent callers wait for initialization.
     fn published(&self) -> &Published {
-        let list = |pool: &Workers| PublishedList::stating(Arc::clone(pool), stated_facts(pool));
+        let (prefill, decode) = self.wire.pools();
+        let list = |kind: RoutingPool, pool: &Workers| {
+            let gen_pool = self.generation.pool(kind);
+            let same_pool = Arc::ptr_eq(gen_pool, pool)
+                || (gen_pool.len() == pool.len()
+                    && gen_pool
+                        .iter()
+                        .zip(pool.iter())
+                        .all(|(a, b)| Arc::ptr_eq(a, b)));
+            let summary = same_pool
+                .then(|| self.generation.pool_summary(kind).cloned())
+                .flatten();
+            PublishedList::stating_with_summary(Arc::clone(pool), stated_facts(pool), summary)
+        };
         self.published.get_or_init(|| Published {
-            lists: [list(&self.prefill_pool), list(&self.decode_pool)],
+            lists: [
+                list(prefill, &self.prefill_pool),
+                list(decode, &self.decode_pool),
+            ],
             classes: pair_classes::of(self),
         })
     }
@@ -529,8 +545,35 @@ mod tests {
         let empty = PdPairIndex::empty(PdWire::Http);
         let ([prefills, decodes], _) = empty.lent();
         assert!(prefills.workers.is_empty() && decodes.workers.is_empty());
+        assert!(prefills.summary.is_none() && decodes.summary.is_none());
         assert_eq!(numbers(prefills), numbers(decodes));
         assert!(numbers(prefills).is_empty());
+    }
+
+    #[test]
+    fn pair_index_lends_generation_pool_summaries() {
+        let (prefill, decode) = three_runtimes();
+        let index = PdPairIndex::build(
+            Arc::clone(&prefill),
+            Arc::clone(&decode),
+            PdWire::Grpc,
+            PdPairingMode::Off,
+        );
+        let ([prefills, decodes], _) = index.lent();
+        assert!(Arc::ptr_eq(
+            prefills.summary.expect("prefill summary"),
+            index
+                .generation()
+                .pool_summary(RoutingPool::GrpcPrefill)
+                .expect("generation prefill summary"),
+        ));
+        assert!(Arc::ptr_eq(
+            decodes.summary.expect("decode summary"),
+            index
+                .generation()
+                .pool_summary(RoutingPool::GrpcDecode)
+                .expect("generation decode summary"),
+        ));
     }
 }
 

@@ -1211,6 +1211,7 @@ fn a_prefill_list_lent_wrong_is_refused_at_the_count_under_a_demand_the_decodes_
             workers: &lists.prefills,
             cell: &cell,
             facts: Some(&short),
+            summary: None,
         };
         let pair = PairLists {
             prefill,

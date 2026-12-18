@@ -954,3 +954,45 @@ fn all_available_rejects_in_flight_two_writer_interleaving() {
     assert!(worker_a.set_stall(None));
     assert!(summary.all_available());
 }
+
+#[test]
+fn from_workers_builds_summary_for_basic_workers_and_rejects_empty_or_custom() {
+    use crate::test_support::without_runtime_state;
+
+    assert!(PoolRoutingSummary::from_workers(&[]).is_none());
+
+    let w1: Arc<dyn Worker> = test_worker("http://fw-1:8000");
+    let w2: Arc<dyn Worker> = test_worker("http://fw-2:8000");
+    w1.set_status(WorkerStatus::Ready);
+    w2.set_status(WorkerStatus::Ready);
+    let rt1 = w1.runtime_state().expect("basic worker runtime");
+    let rt2 = w2.runtime_state().expect("basic worker runtime");
+
+    // Any custom Worker in the slice returns None without partially attaching to BasicWorkers.
+    let wrapped = without_runtime_state(Arc::clone(&w2));
+    assert!(PoolRoutingSummary::from_workers(&[Arc::clone(&w1), wrapped]).is_none());
+    assert_eq!(rt1.live_routing_summary_count(), 0);
+    assert_eq!(rt2.live_routing_summary_count(), 0);
+
+    // Pure BasicWorker slice (including duplicates) attaches once per runtime with coalesced weight.
+    let summary =
+        PoolRoutingSummary::from_workers(&[Arc::clone(&w1), Arc::clone(&w2), Arc::clone(&w1)])
+            .expect("basic workers yield a summary");
+    assert_eq!(summary.len(), 3);
+    assert!(!summary.is_empty());
+    assert!(summary.all_available());
+    assert_eq!(rt1.live_routing_summary_count(), 1);
+    assert_eq!(rt2.live_routing_summary_count(), 1);
+
+    assert!(w1.set_overloaded(true));
+    assert!(!summary.all_available());
+    let snap = summary.try_snapshot().expect("quiescent snapshot");
+    assert_eq!(snap.count(PublishedRouting::Available), 1);
+    assert_eq!(snap.count(PublishedRouting::Overloaded), 2);
+
+    assert!(w1.set_overloaded(false));
+    assert!(summary.all_available());
+    drop(summary);
+    assert_eq!(rt1.live_routing_summary_count(), 0);
+    assert_eq!(rt2.live_routing_summary_count(), 0);
+}

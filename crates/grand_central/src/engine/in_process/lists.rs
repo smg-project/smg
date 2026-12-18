@@ -26,7 +26,10 @@ use std::{
 
 #[cfg(feature = "follower")]
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
+use smg_worker::{
+    identity::basic::{ConnectionMode, RuntimeType, Worker},
+    runtime::PoolRoutingSummary,
+};
 use tracing::warn;
 
 use super::{InProcess, PoolMembers};
@@ -105,9 +108,10 @@ impl ListCell {
         number: u64,
         base: u64,
         workers: &Arc<[Arc<dyn Worker>]>,
-        make: impl Fn() -> PoolMembers,
+        make: impl Fn(Option<&Arc<PoolRoutingSummary>>) -> PoolMembers,
     ) -> &'a PoolMembers {
         let mut cell = self;
+        let mut summary = None;
         let mut older = 0usize;
         let mut warned = false;
         loop {
@@ -118,7 +122,7 @@ impl ListCell {
                 Box::new(Made {
                     under: number,
                     warned: warn,
-                    members: make(),
+                    members: make(summary),
                     next: Self::default(),
                 })
             });
@@ -135,6 +139,9 @@ impl ListCell {
                 Arc::ptr_eq(made.members.workers(), workers),
                 "a cell is lent with the list it stands beside"
             );
+            if summary.is_none() {
+                summary = made.members.summary();
+            }
             warned |= made.warned;
             if made.under < base {
                 older += 1;
@@ -281,6 +288,8 @@ pub struct LentList<'a> {
     ///   their caller; the engine's entries answer `DecisionRefused::Faulted` and count it.
     /// - The engine's task holds and counts it ([`InProcess::upkeep_faults`]).
     pub facts: Option<&'a [FixedFacts]>,
+    /// O(1) routing-state summary for `workers`, built off the request path.
+    pub summary: Option<&'a Arc<PoolRoutingSummary>>,
 }
 
 impl<'a> LentList<'a> {
@@ -296,6 +305,7 @@ impl<'a> LentList<'a> {
             workers,
             cell,
             facts: None,
+            summary: None,
         }
     }
 }
@@ -355,6 +365,7 @@ pub const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u3
 pub struct PublishedList {
     workers: Arc<[Arc<dyn Worker>]>,
     facts: Option<Box<[FixedFacts]>>,
+    summary: Option<Arc<PoolRoutingSummary>>,
     cell: ListCell,
 }
 
@@ -363,9 +374,26 @@ impl PublishedList {
     /// default. Reads no worker and takes no lock.
     #[must_use]
     pub fn new(workers: Arc<[Arc<dyn Worker>]>) -> Self {
+        Self::with_summary(workers, None)
+    }
+
+    /// `workers` published with a pre-built routing summary and default facts.
+    /// Reads no worker and takes no lock.
+    #[must_use]
+    pub fn with_summary(
+        workers: Arc<[Arc<dyn Worker>]>,
+        summary: Option<Arc<PoolRoutingSummary>>,
+    ) -> Self {
+        debug_assert!(
+            summary
+                .as_ref()
+                .is_none_or(|summary| summary.len() == workers.len()),
+            "a list's summary must match its worker count"
+        );
         Self {
             workers,
             facts: None,
+            summary,
             cell: ListCell::default(),
         }
     }
@@ -391,14 +419,35 @@ impl PublishedList {
     /// each ask of it ([`LentList::facts`]).
     #[must_use]
     pub fn stating(workers: Arc<[Arc<dyn Worker>]>, facts: Box<[FixedFacts]>) -> Self {
+        Self::stating_with_summary(workers, facts, None)
+    }
+
+    /// [`Self::stating`] with a pre-built routing summary for `workers`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `facts.len() != workers.len()`.
+    #[must_use]
+    pub fn stating_with_summary(
+        workers: Arc<[Arc<dyn Worker>]>,
+        facts: Box<[FixedFacts]>,
+        summary: Option<Arc<PoolRoutingSummary>>,
+    ) -> Self {
         assert_eq!(
             facts.len(),
             workers.len(),
             "a list is published with one fact a worker"
         );
+        debug_assert!(
+            summary
+                .as_ref()
+                .is_none_or(|summary| summary.len() == workers.len()),
+            "a list's summary must match its worker count"
+        );
         Self {
             workers,
             facts: Some(facts),
+            summary,
             cell: ListCell::default(),
         }
     }
@@ -412,6 +461,7 @@ impl PublishedList {
             workers: &self.workers,
             cell: &self.cell,
             facts: self.facts.as_deref(),
+            summary: self.summary.as_ref(),
         }
     }
 
@@ -420,6 +470,13 @@ impl PublishedList {
     #[must_use]
     pub fn workers(&self) -> &Arc<[Arc<dyn Worker>]> {
         &self.workers
+    }
+
+    /// The pre-built routing summary attached to this list, if any.
+    #[inline]
+    #[must_use]
+    pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
+        self.summary.as_ref()
     }
 }
 

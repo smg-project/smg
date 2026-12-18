@@ -422,7 +422,8 @@ impl ModelWorkerSnapshot {
             .get_or_init(|| {
                 let workers = Arc::clone(self.pool(pool));
                 let facts = stated_facts(&workers);
-                PublishedList::stating(workers, facts)
+                let summary = self.routing.pool_summary(pool).cloned();
+                PublishedList::stating_with_summary(workers, facts, summary)
             })
             .lent()
     }
