@@ -1828,7 +1828,7 @@ mod tests {
         }
     }
 
-    /// `RgbFrameRef::has_valid_rgb` agrees with `rgb` across sizes, lengths, and overflow.
+    /// `RgbFrameRef::has_valid_rgb` and `rgb` match checked `w * h * 3` over sizes and overflow.
     #[test]
     fn rgb_frame_ref_validity_matches_rgb_across_sizes_and_overflow() {
         let buf = vec![0_u8; 64 * 64 * 3 + 3];
@@ -1840,6 +1840,7 @@ mod tests {
             (7, 13),
             (64, 64),
             (1 << 31, 1 << 31),
+            (3_070_130_189, 2_002_818_875),
             (u32::MAX, u32::MAX),
         ] {
             let exact = (w as usize)
@@ -1848,7 +1849,7 @@ mod tests {
             let sat = (w as usize)
                 .saturating_mul(h as usize)
                 .saturating_mul(CHANNELS);
-            let mut lens = vec![0, 1, 3];
+            let mut lens = vec![0, 1, 3, 509];
             if let Some(n) = exact {
                 if n > 0 && n <= buf.len() {
                     lens.push(n - 1);
@@ -1866,15 +1867,17 @@ mod tests {
                     height: h,
                     data: &buf[..len],
                 };
+                let expected = exact == Some(len);
                 let valid = frame.has_valid_rgb();
+                assert_eq!(valid, expected, "{w}x{h} len={len}");
                 let res = frame.rgb();
-                assert_eq!(valid, res.is_ok(), "{w}x{h} len={len}");
+                assert_eq!(res.is_ok(), expected, "{w}x{h} len={len}");
                 if let Err(TransformError::ShapeError(msg)) = res {
                     assert_eq!(
                         msg,
                         format!("Gemma 4 RGB frame has {len} bytes, expected {sat} for {w}x{h}")
                     );
-                } else if !valid {
+                } else if !expected {
                     panic!("expected ShapeError for {w}x{h} len={len}");
                 }
             }
