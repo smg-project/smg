@@ -43,10 +43,15 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("rate-limit-refused", None),
             ("pair", None),
             ("has-capacity", Some("pair")),
+            ("has-capacity-one-in-eight", Some("has-capacity")),
+            ("has-capacity-half", Some("has-capacity")),
+            ("has-capacity-all-but-one", Some("has-capacity")),
+            ("has-capacity-all", Some("has-capacity")),
             ("has-capacity-set", Some("pair")),
             ("pair-two", None),
             ("half-full", Some("pair-two")),
             ("all-but-one-full", Some("pair-two")),
+            ("all-full", Some("pair-two")),
             ("gate-flip", Some("pair-two")),
             ("all-overloaded", Some("plain")),
             ("admitted", Some("plain")),
@@ -1145,6 +1150,30 @@ fn the_refused_set_bench_rejects_a_host_without_sets() {
         bench.contains("!run.refused_set || (run.live_gates && run.refused != Refused::Limit)"),
         "every accepted --refused-set run must use the host with sets"
     );
+}
+
+#[test]
+fn has_capacity_shares_and_all_full_extend_their_control_lines() {
+    let table = Table::current().expect("the current table");
+    let capacity = table.cell("has-capacity").expect("has-capacity");
+    for (name, share) in [
+        ("has-capacity-one-in-eight", "one-in-eight"),
+        ("has-capacity-half", "half"),
+        ("has-capacity-all-but-one", "all-but-one"),
+        ("has-capacity-all", "all"),
+    ] {
+        let cell = table.cell(name).expect(name);
+        assert_eq!(cell.control.as_deref(), Some("has-capacity"), "{name}");
+        let mut expected = capacity.line(64, 100);
+        expected.extend(["--no-capacity".to_owned(), share.to_owned()]);
+        assert_eq!(cell.line(64, 100), expected, "{name}");
+    }
+    let pair_two = table.cell("pair-two").expect("pair-two");
+    let all_full = table.cell("all-full").expect("all-full");
+    assert_eq!(all_full.control.as_deref(), Some("pair-two"));
+    let mut expected = pair_two.line(64, 100);
+    expected.extend(["--no-room".to_owned(), "all".to_owned()]);
+    assert_eq!(all_full.line(64, 100), expected);
 }
 
 /// The bench's mix of a turn's number into its seed, letter for letter.
