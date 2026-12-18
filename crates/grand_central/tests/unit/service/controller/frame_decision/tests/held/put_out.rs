@@ -90,7 +90,7 @@ fn leased_naming(bed: &Bed, id: u8, number: u32) -> Lease {
     let filed = store.deciding(|world| {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue(store, world, &taken, 1, &decision, booked)
+        issue(store, world, objects, &taken, 1, &decision, booked)
     });
     filed.expect("the store files the lease").expect("a pick")
 }
@@ -107,7 +107,7 @@ fn leased_in(bed: &Bed, id: u8, band: i32) -> Lease {
     let filed = store.deciding(|world| {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue(store, world, &taken, 1, &decision, booked)
+        issue(store, world, objects, &taken, 1, &decision, booked)
     });
     filed.expect("the store files the lease").expect("a pick")
 }
