@@ -794,7 +794,6 @@ impl PushedFile {
         if *self.pusher.connection_mode() != ConnectionMode::Grpc || !load.lists_every_rank() {
             return;
         }
-        let pinned = self.pusher.dp_rank().is_some();
         let mut newest = 0_i64;
         let mut incoming = 0_i64;
         let mut ceiling = Some(0_i64);
@@ -803,11 +802,8 @@ impl PushedFile {
             let Some(limit) = sample.pushed_limit else {
                 return;
             };
-            if row.is_placeholder
-                || row.verdict_excluded
-                || (!pinned && sample.pushed_width != width)
-                || limit.width != width
-            {
+            // A replay's width must not override the newest real sample.
+            if row.is_placeholder || row.verdict_excluded || limit.width != width {
                 return;
             }
             if limit.newest == 0 || row.max_running_requests == 0 {
@@ -817,7 +813,7 @@ impl PushedFile {
             newest += i64::from(limit.newest);
             incoming += i64::from(row.max_running_requests);
             ceiling = ceiling
-                .zip(limit.ceiling)
+                .zip(limit.ceiling_at(width))
                 .map(|(sum, value)| sum + i64::from(value));
         }
         // Never combine a partial ceiling with replayed values. If a
@@ -833,10 +829,10 @@ impl PushedFile {
                 } else if newest <= bound.unwrap_or(incoming) {
                     *value = limit.newest;
                 } else if bound.is_some() {
-                    *value = limit.ceiling.unwrap_or(*value);
+                    *value = limit.ceiling_at(width).unwrap_or(*value);
                 }
                 if known {
-                    limit.ceiling = Some(*value);
+                    limit.ceiling = Some((width, *value));
                 }
             }
         }
@@ -958,13 +954,23 @@ impl PushedFile {
 }
 
 /// The newest real push and its contribution to a complete running window.
-/// A poll ends the sequence even if it retains this rank's pushed row.
+/// A poll covering the rank ends the sequence. An omitted concurrent
+/// push remains a push and supplies no new ceiling.
 #[derive(Clone, Copy)]
 struct PushedLimit {
     sampled_at: Instant,
     width: usize,
     newest: i32,
-    ceiling: Option<i32>,
+    // A different advertised width can be transient between flushes.
+    ceiling: Option<(usize, i32)>,
+}
+
+impl PushedLimit {
+    fn ceiling_at(self, width: usize) -> Option<i32> {
+        self.ceiling
+            .filter(|(published, _)| *published == width)
+            .map(|(_, value)| value)
+    }
 }
 
 /// A push can omit either fixed token count. Its age then dates back to
@@ -997,8 +1003,8 @@ impl RankSample {
         // sample can then update its own share of the ceiling.
         let ceiling = self
             .pushed_limit
-            .filter(|old| old.width == width && old.ceiling.is_some())
-            .map(|_| newest);
+            .and_then(|old| old.ceiling)
+            .map(|(published, value)| (published, if published == width { newest } else { value }));
         self.pushed_limit = Some(PushedLimit {
             sampled_at,
             width,
@@ -1792,9 +1798,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut pushed = 0;
         let mut excluded = false;
         file.retain_rows(|row, sample| {
-            // A poll ends the push-only sequence. Do not derive an
-            // admission ceiling from a partial or mixed-source report.
-            sample.pushed_limit = None;
             let rank = &row.dp_rank;
             let (newer, leaving) = match host {
                 Some(host) => {
@@ -1808,7 +1811,13 @@ impl<G: Generation> WorkerMonitor<G> {
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
             };
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
-            if !sample.keeps_rank(version, newer) {
+            // An omitted concurrent push has no competing poll sample.
+            // Never infer a ceiling from the merged report.
+            let keep = sample.keeps_rank(version, newer);
+            if !keep || slot.is_some() {
+                sample.pushed_limit = None;
+            }
+            if !keep {
                 if let Some(i) = slot {
                     let polled_row = &load.loads[i];
                     row.clone_from(polled_row);

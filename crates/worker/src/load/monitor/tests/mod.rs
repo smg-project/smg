@@ -820,6 +820,66 @@ async fn a_grpc_replay_does_not_split_a_transfer_across_widths() {
     check_window(&monitor, &worker, 20);
 }
 
+#[tokio::test]
+async fn a_grpc_replay_after_a_transient_width_keeps_the_published_ceiling() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 50, &[4, 16]);
+    push_window(&monitor, &worker, at, 100, &[4, 4]);
+    check_window(&monitor, &worker, 8);
+    for (rank, width, limit, age) in [(0, 3, 4, 25), (0, 2, 4, 0), (1, 2, 12, 150)] {
+        monitor.apply_pushed_load(&worker, rank, &window_record(width, limit, age), at);
+    }
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_an_empty_poll_keeps_the_pre_placeholder_limit() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() + Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 0, &[4]);
+    check_window(&monitor, &worker, 4);
+    monitor.apply_pushed_load(&worker, 0, &window_record(0, 0, 100), at);
+    poll_window(&monitor, &worker, 1, &[]);
+    push_window(&monitor, &worker, at, 50, &[16]);
+    check_window(&monitor, &worker, 4);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_an_empty_poll_keeps_a_concurrent_push() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() + Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 4, 0), at);
+    monitor.flush_pushed();
+    poll_window(&monitor, &worker, 2, &[]);
+    for (limit, age) in [(4, 0), (16, 50)] {
+        monitor.apply_pushed_load(&worker, 0, &window_record(2, limit, age), at);
+        check_window(&monitor, &worker, 8);
+    }
+}
+
+#[tokio::test]
+async fn a_grpc_replay_with_an_old_width_cannot_fill_an_unknown_rank() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 50, &[4, 6]);
+    check_window(&monitor, &worker, 10);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 0, 0), at);
+    push_window(&monitor, &worker, at, 100, &[16, 32]);
+    monitor.apply_pushed_load(&worker, 1, &window_record(1, 6, 75), at);
+    check_window(&monitor, &worker, 10);
+    assert_eq!(
+        monitor
+            .load_state
+            .snapshot()
+            .get(worker.url())
+            .unwrap()
+            .loads[0]
+            .max_running_requests,
+        0
+    );
+}
+
 /// A record for a worker the registry no longer holds as this incarnation
 /// is dropped at publish by the fence, like a late poll.
 #[tokio::test]
