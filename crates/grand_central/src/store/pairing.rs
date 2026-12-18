@@ -144,22 +144,15 @@ pub struct Member<'a> {
 /// ([`runtime_specific`]), its runtime when it is known and its descriptor.
 /// Two workers of one offer pair alike with every worker, so the rule runs
 /// once a pair of offers and never once a pair of workers.
-///
-/// An unknown runtime is `None` here ([`known`]): the offers are numbered
-/// with a compare a member.
 type Offer<'a> = (bool, Option<&'a str>, &'a PairingDescriptor);
 
-/// A runtime as an offer reads it: `None` when it is unknown, which a
-/// member states as the empty string. Two unknown runtimes are compared so
-/// and never as strings: the C library's compare of two empty strings that
-/// hold no buffer takes a slow path (about 200 ns by a probe, where two
-/// strings of four bytes take 3). A runtime's name is compared as it is
-/// handed and is never read: whoever makes a member hands the reading. A
-/// worker host hands the worker crate's reading of a row's engine kind:
-/// every spelling that crate knows of one runtime is one name there, its
-/// word for no runtime is the empty string, and a kind it does not know is
-/// the row's own text. A descriptor's free text is what the door
-/// normalizes.
+/// A runtime as an offer reads it: `None` when it is unknown, which a member states as `""`.
+/// Two unknown runtimes are never compared as strings: the C library's compare of two empty
+/// strings that hold no buffer takes a slow path (about 200 ns by a probe, against 3 for
+/// strings of four bytes). A name is compared as handed and never read: whoever makes a member
+/// hands the reading. A worker host hands the worker crate's reading of a row's engine kind (one
+/// name for every spelling of a runtime, `""` for none, the row's own text for a kind it does
+/// not know). A descriptor's free text is what the door normalizes.
 pub(crate) fn known(runtime: &str) -> Option<&str> {
     (!runtime.is_empty()).then_some(runtime)
 }
@@ -217,8 +210,8 @@ pub enum Mismatch {
     /// One side states a prepared-input contract and the other states
     /// another or none: refused in every mode.
     PreparedInput,
-    /// A component one side does not report, or a runtime or a transport
-    /// that neither side names, refused under [`Pairing::Strict`] alone.
+    /// A component one side does not report, or a runtime or a transport neither side names;
+    /// refused under [`Pairing::Strict`] alone.
     Unknown(&'static str),
 }
 
@@ -272,10 +265,8 @@ impl Agreement {
         }
     }
 
-    /// The verdict on a hard fact: a known difference is `differ`; a side
-    /// that does not report the fact leaves it unknown, which only strict
-    /// refuses; a fact nobody reports is what `unreported` says of the
-    /// component.
+    /// The verdict on a hard fact: a known difference is `differ`; a fact only one side reports
+    /// is unknown, which only strict refuses; a fact nobody reports is as `unreported` says.
     fn hard_fact(
         self,
         differ: Mismatch,
@@ -359,29 +350,24 @@ pub fn mismatch(prefill: &Member<'_>, decode: &Member<'_>, mode: Pairing) -> Opt
     (strict && versions == Agreement::Differ).then_some(Mismatch::Version)
 }
 
-/// Whether a pair drawn on `wires` must share a runtime: the wire's fact,
-/// in its one home.
+/// Whether a pair drawn on `wires` must share a runtime: the wire's fact, in its one home.
 ///
-/// The HTTP wire forwards one body to both sides of a pair and has no such
-/// fact. Every other wire builds a pair's requests in the message type of
-/// one runtime, so a pair of two known runtimes cannot be dispatched on it
-/// at all. A registration names one wire and a row's type holds a set, so
-/// the function is total: a set that holds HTTP and one wire more is on the
-/// runtime-specific side, as the empty set is, and a worker on that side
-/// never pairs with an HTTP-only one.
+/// The HTTP wire forwards one body to both sides of a pair and has no such fact. Every other
+/// wire builds a pair's requests in the message type of one runtime, so two different known
+/// runtimes cannot be dispatched on it. A registration names one wire and a row's type holds a
+/// set, so the function is total: a set that holds HTTP and one wire more is on the
+/// runtime-specific side, as the empty set is, and a worker on that side never pairs with an
+/// HTTP-only one.
 pub const fn runtime_specific(wires: WireModes) -> bool {
     wires.bits() != WireModes::HTTP.bits()
 }
 
-/// Why `prefill` and `decode`, two workers on one side of
-/// [`runtime_specific`], cannot pair under `mode`: the wire's own fact
-/// first, then the rule of [`mismatch`]: the two workers' prepared-input
-/// contracts, and the handoff as the mode judges it.
+/// Why `prefill` and `decode`, two workers on one side of [`runtime_specific`], cannot pair
+/// under `mode`: the wire's own fact first, then the rule of [`mismatch`].
 ///
-/// The mode says how much of the KV handoff is compared, and off compares
-/// none of it. A known runtime difference on a runtime-specific wire is not
-/// the handoff's fact but the wire's, so no mode switches it off. An
-/// unknown runtime is not a different one and pairs as the mode says.
+/// A known runtime difference on a runtime-specific wire is the wire's fact, not the handoff's,
+/// so no mode switches it off. An unknown runtime is not a different one and pairs as the mode
+/// says.
 pub fn wire_mismatch(prefill: &Member<'_>, decode: &Member<'_>, mode: Pairing) -> Option<Mismatch> {
     if runtime_specific(prefill.wires) && runtimes(prefill, decode) == Agreement::Differ {
         return Some(Mismatch::Runtime);
@@ -395,11 +381,10 @@ pub fn wire_mismatch(prefill: &Member<'_>, decode: &Member<'_>, mode: Pairing) -
 /// version is left out: it counts under strict alone, and a rolling upgrade
 /// would show two keys for workers that pair.
 ///
-/// A worker that states a prepared-input contract has `+prepared=` and the
-/// contract's first twelve bytes behind that name, cut at a character's
-/// boundary. The key is text for a report and no more: two workers of one
-/// group whose contracts differ behind those bytes print alike and do not
-/// pair, and the rule compares the contracts whole, never two keys.
+/// A worker that states a prepared-input contract has `+prepared=` and the contract's first
+/// twelve bytes (cut at a character boundary) behind that name. The key is text for a report
+/// only: two workers of one group whose contracts differ behind those bytes print alike and do
+/// not pair, because the rule compares the contracts whole, never two keys.
 pub fn key(member: &Member<'_>) -> String {
     let descriptor = member.descriptor;
     let mut key = if let Some(protocol) = &descriptor.protocol {
@@ -456,13 +441,12 @@ impl PairClasses {
     ///
     /// A prefill pairs with every decode on its side of [`runtime_specific`] that
     /// [`wire_mismatch`] does not refuse, and first with each of them but one that leaves the
-    /// pair's runtime unknown on the runtime-specific side. Workers of a side that pair, and pair
-    /// first, with the same partners are one class. Each side's classes are numbered from `1` in
-    /// the order their first worker is given; a worker that pairs with nobody is class `0`. The
-    /// table lists, for each prefill class, the decode classes it pairs with, and every decode
-    /// class is named by some list, as [`PairTable::new`] asks. The first partners list the
-    /// decode classes each prefill class pairs with first, whole classes of its own list
-    /// ([`FirstPartners::within`]); none is kept where every pair goes first or none does.
+    /// pair's runtime unknown on the runtime-specific side. Each side's classes are numbered
+    /// from `1` in the order their first worker is given; a worker that pairs with nobody is
+    /// class `0`. The table lists, for each prefill class, the decode classes it pairs with, and
+    /// every decode class is named by some list, as [`PairTable::new`] asks. The first partners
+    /// list the decode classes each prefill class pairs with first, whole classes of its own
+    /// list ([`FirstPartners::within`]); none is kept where every pair goes first or none does.
     pub fn derive(prefills: &[Member<'_>], decodes: &[Member<'_>], mode: Pairing) -> Self {
         Derivation::default().whole(prefills, decodes, mode)
     }
@@ -474,8 +458,8 @@ impl PairClasses {
     /// the worker there was among the members derived. The members derived stand in the lists'
     /// order, so each takes its class as derived; any other place takes class `0`, which pairs
     /// with nobody. A debug build asserts that the places marked and the members derived are
-    /// equal in number. A release build faults nothing: a marked place with no member left takes
-    /// class `0`, and a member left with no marked place is passed over.
+    /// equal in number. A release build takes class `0` for a marked place with no member left
+    /// and passes over a member left with no marked place.
     #[must_use]
     pub fn by_place(
         self,
@@ -544,9 +528,7 @@ impl PairClasses {
         partners.map(|(at, _)| at).collect()
     }
 
-    /// How many pairs the classes hold: for each prefill, the decodes of
-    /// its list. A table that held one list a prefill would be four bytes
-    /// a pair; what is held is a class a worker and the table of classes.
+    /// How many pairs the classes hold: for each prefill, the decodes of its list.
     pub fn pairs(&self) -> usize {
         self.prefills
             .iter()
@@ -649,9 +631,8 @@ impl Offered {
     /// as its first worker comes.
     fn number<'a>(&mut self, pool: &[Member<'a>], numbering: &mut Numbering) {
         numbering.clear();
-        // Neighbours in a pool mostly share an offer: a worker whose offer
-        // is the one before it takes that slot by one compare, and the
-        // numbering is asked where the two differ.
+        // Neighbours in a pool mostly share an offer: one compare with the offer before
+        // it takes its slot, and the numbering is asked only where the two differ.
         let mut before: Option<(Offer<'a>, u32)> = None;
         for (at, member) in pool.iter().enumerate() {
             let offer = member.offer();
@@ -761,8 +742,8 @@ impl Derivation {
             work,
         } = self;
         // One row a prefill offer: the decode offers it pairs with, each beside whether the pair
-        // goes first. Offers stand, and classes are numbered, in the order their first workers
-        // come. One prefill class a distinct row.
+        // goes first. One prefill class a distinct row. Offers and classes are numbered in the
+        // order their first workers come.
         let rows = &mut work.rows;
         rows.resize_with(prefill.slots.len(), Vec::new);
         for (row, verdicts) in rows.iter_mut().zip(&*verdicts) {
@@ -787,9 +768,8 @@ impl Derivation {
         }
         let firsts = &mut work.column_firsts;
         numbered(columns, numbering, &mut work.column_class, firsts);
-        // The table: a prefill class lists the classes of the decode
-        // offers its row names, each once. Then the first partners, laid
-        // out so: the classes of the offers its row names first.
+        // The table: a prefill class lists the classes of the decode offers its row names, each
+        // once. The first partners are laid out alike, from the offers its row names first.
         let list = &mut work.list;
         let class_of = |offer: &u32| work.column_class[(offer >> 1) as usize];
         let tables = [
@@ -813,9 +793,8 @@ impl Derivation {
             work.first_ends.clear();
             work.first_listed.clear();
         }
-        // The table is valid by construction, every decode class named by
-        // some list, and the first partners stand within it: the questions
-        // a host asks where it builds the two.
+        // Valid by construction: every decode class is named by some list, and the first
+        // partners stand within the table.
         let table = PairTable::new(&work.ends, &work.listed);
         debug_assert_eq!(table.validate(), Ok(()));
         let partners = FirstPartners::new(&work.first_ends, &work.first_listed);
@@ -849,7 +828,7 @@ enum Verdict {
     /// The two pair on the runtime-specific side and one names no runtime: the pair goes behind
     /// every first pair. A pair of the plain side is a first pair (module docs).
     Behind,
-    /// No pair: the two stand on two sides of the wire's fact, where nothing is compared, or
+    /// No pair: the two are on opposite sides of the wire's fact (nothing is compared), or
     /// [`wire_mismatch`] refuses them on one side of it.
     Apart,
 }
@@ -860,9 +839,8 @@ impl Verdict {
         if specific != runtime_specific(decode.wires) {
             return Self::Apart;
         }
-        // On the runtime-specific side the wire's fact has refused two known
-        // runtimes that differ, so a pair that stands there goes behind
-        // where either runtime is unknown: none is compared a second time.
+        // On the runtime-specific side the wire's fact has already refused two known runtimes
+        // that differ, so a pair that stands there goes behind where either runtime is unknown.
         let unknown = || prefill.known_runtime().is_none() || decode.known_runtime().is_none();
         match wire_mismatch(prefill, decode, mode) {
             Some(_) => Self::Apart,
