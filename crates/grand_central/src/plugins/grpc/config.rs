@@ -63,10 +63,11 @@ pub enum Transport {
 /// The host must record the plugin's declared inputs in [`Self::needs`] and supply them.
 /// It cannot infer them from the server.
 ///
-/// A missed frame counts as a plugin failure only if the I/O thread was seen running without a
-/// stall, the grant exceeded 4 ms and the plugin hit its own bound. It hits that bound if it
-/// got its full frame, or its prior charges in this decision plus the grant reached the initial
-/// budget. See [`super::Stats::own_misses`] and [`super::Stats::unread`].
+/// The I/O thread runs at least every 4 ms while a frame is in flight (its promise): a longer
+/// gap is a host stall. A missed frame counts as a plugin failure only if the thread was seen
+/// running without a stall, the grant exceeded 4 ms and the plugin hit its own bound. It hits
+/// that bound if it got its full frame, or its prior charges in this decision plus the grant
+/// reached the initial budget. See [`super::Stats::own_misses`] and [`super::Stats::unread`].
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct GrpcPluginSpec {

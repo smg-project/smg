@@ -461,9 +461,9 @@ impl Plugin {
     /// What the plugin shows an operator ([`Shown`]), by atomic reads and a walk of its lanes that
     /// takes no lock. It was handed no bytes, so it shows no digest, and no call of it traps. Its
     /// instances are its lanes: the loading thread's and one per deciding thread, open or not.
-    /// Its budget hits are the two its breaker counts: a budget gone on arrival and a frame
-    /// missed under its own bound. A budget other stages spent ([`Stats::budget_spent`]) is no
-    /// hit; nor is a Busy frame, which counts among the declines.
+    /// Its budget hits are the two its breaker counts: [`Stats::budget_gone`] and
+    /// [`Stats::own_misses`]. A budget other stages spent ([`Stats::budget_spent`]) is no hit;
+    /// nor is a Busy frame, which counts among the declines.
     pub(crate) fn shown(&self) -> Shown {
         let stats = self.stats();
         Shown {
@@ -477,7 +477,7 @@ impl Plugin {
     }
 }
 
-/// The plugin as the stage registry takes it: a spec names it by its row's name, and each
+/// The plugin as a stage catalog takes it: a spec names it by its row's name, and each
 /// engine build takes one binder of it.
 impl Loaded for Plugin {
     type Bound = PluginBinding;
