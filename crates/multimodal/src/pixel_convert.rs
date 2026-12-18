@@ -5210,6 +5210,12 @@ mod tests {
         )))]
         let expect_f16 = false;
 
+        assert_eq!(
+            F16FormulaVerdict::for_norm(&clip).formula().is_some(),
+            expect_f16,
+            "reproducible norm verdict must match target capability"
+        );
+
         let fn_req = f16_formula_probe::for_norm_count();
         for (name, proc) in [
             ("q3_new", &q3_new as &dyn VisionPreProcessor),
@@ -5249,11 +5255,6 @@ mod tests {
 
         // No request (bfloat16, first float16, repeat float16, or fallback) validates again.
         for (name, proc, expect_formula) in procs {
-            let _ = expect_formula;
-            #[cfg(all(
-                target_arch = "x86_64",
-                not(all(target_feature = "avx2", target_feature = "f16c"))
-            ))]
             let b_bf16 = f16_formula_probe::count();
             let got_bf16 = proc
                 .preprocess_wire(&[&img], EncoderDtype::BFloat16)
@@ -5267,10 +5268,6 @@ mod tests {
                 .encoder_input
                 .write_as(EncoderDtype::BFloat16);
             assert_eq!(got_bf16, want_bf16, "{name} bf16 bytes");
-            #[cfg(all(
-                target_arch = "x86_64",
-                not(all(target_feature = "avx2", target_feature = "f16c"))
-            ))]
             assert_eq!(f16_formula_probe::count() - b_bf16, 0, "{name} bf16 hits");
 
             let want_f16 = proc
@@ -5279,10 +5276,6 @@ mod tests {
                 .encoder_input
                 .write_as(EncoderDtype::Float16);
             for rep in 0..2 {
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    not(all(target_feature = "avx2", target_feature = "f16c"))
-                ))]
                 let b0 = f16_formula_probe::count();
                 let got = proc
                     .preprocess_wire(&[&img], EncoderDtype::Float16)
@@ -5291,10 +5284,6 @@ mod tests {
                     .encoder_input
                     .write_as(EncoderDtype::Float16);
                 assert_eq!(got, want_f16, "{name} f16 rep={rep}");
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    not(all(target_feature = "avx2", target_feature = "f16c"))
-                ))]
                 assert_eq!(
                     f16_formula_probe::count() - b0 > 0,
                     expect_formula,
@@ -5332,12 +5321,22 @@ mod tests {
             CALLS.with(|c| c.set(c.get() + 1));
         }
 
-        #[cfg(all(
-            target_arch = "x86_64",
-            not(all(target_feature = "avx2", target_feature = "f16c"))
-        ))]
+        /// `F16Formula::write_run` calls on this thread; 0 where the formula is compiled out.
         pub(super) fn count() -> usize {
-            CALLS.with(Cell::get)
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
+            {
+                CALLS.with(Cell::get)
+            }
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            )))]
+            {
+                0
+            }
         }
 
         pub(crate) fn record_for_norm() {
