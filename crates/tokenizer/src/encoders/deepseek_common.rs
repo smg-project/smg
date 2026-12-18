@@ -1992,4 +1992,16 @@ mod tests {
             assert!(ok_count > 0);
         }
     }
+
+    /// Compile-time pin that `PromptScratchHold` is `!Send` so a hold stays on its thread;
+    /// removing `PhantomData<*const ()>` makes this trait resolution ambiguous.
+    #[test]
+    fn prompt_scratch_hold_is_not_send() {
+        trait NotSend<Marker> {
+            fn check() {}
+        }
+        impl<T: ?Sized> NotSend<()> for T {}
+        impl<T: ?Sized + Send> NotSend<u8> for T {}
+        <PromptScratchHold as NotSend<_>>::check();
+    }
 }
