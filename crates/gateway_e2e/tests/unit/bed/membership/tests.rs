@@ -1020,3 +1020,142 @@ async fn controller_join_leave_and_replace_publish_manifest_and_grpc_waits_for_r
         .iter()
         .all(|line| !line.starts_with("POST ") && !line.starts_with("DELETE ")));
 }
+
+#[tokio::test]
+async fn cancelled_stop_during_reap_keeps_collected_receipts() {
+    use std::{
+        future::{poll_fn, Future},
+        process,
+        task::Poll,
+    };
+
+    use tokio::{sync::oneshot, time::timeout};
+
+    use crate::receipts::Receipt;
+
+    let root = tempfile::tempdir().unwrap();
+    let held = root.path().join("worker-a.held");
+    let made = process::Command::new("mkfifo").arg(&held).status().unwrap();
+    assert!(made.success());
+
+    let (started_tx, started_rx) = oneshot::channel();
+    let (eof_tx, mut eof_rx) = oneshot::channel();
+    let fifo = held.clone();
+    let reader = thread::spawn(move || {
+        // Opening the FIFO blocks until the stand-in opens its write end; EOF fires once killed.
+        let mut pipe = fs::File::open(fifo).unwrap();
+        let _ = started_tx.send(());
+        let _ = pipe.read_to_end(&mut Vec::new());
+        let _ = eof_tx.send(());
+    });
+
+    let listener = "http:7001";
+    let ops_answered = Arc::new(AtomicBool::new(false));
+    let admin_dead = Arc::new(AtomicBool::new(false));
+    let server_ops = Arc::clone(&ops_answered);
+    let server_dead = Arc::clone(&admin_dead);
+    let (admin_addr, _) = mock_server(move |first, _| {
+        if server_dead.load(Ordering::SeqCst) {
+            return String::new();
+        }
+        if first.starts_with("GET /admin/received/") {
+            return ok(&receipts_page(2));
+        }
+        server_ops.store(true, Ordering::SeqCst);
+        ok(&json!({ "workers": [{ "worker": listener, "requests": 2 }] }).to_string())
+    });
+    let mock = stand_in(
+        root.path(),
+        "mock",
+        &format!("exec sleep 60 > '{}'", held.display()),
+    );
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut bed, "a", &admin_addr, listener);
+    bed.workers[0].prior_received = 1;
+    bed.workers[0].prior_receipts = vec![Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 50,
+        request_id: String::new(),
+        x_request_id: Some("req-0".to_string()),
+    }];
+    bed.spawn(
+        "worker-a".to_string(),
+        tokio::process::Command::new(&mock),
+        root.path(),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Drive `kill_worker` one poll at a time and drop it as soon as `start_kill`
+    // kills the stand-in while `program.wait().await` is still pending.
+    let cancelled = {
+        let mut stop = Box::pin(bed.kill_worker("a"));
+        loop {
+            match poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await {
+                Poll::Ready(res) => {
+                    res.unwrap();
+                    break false;
+                }
+                Poll::Pending => {
+                    if ops_answered.load(Ordering::SeqCst)
+                        && timeout(Duration::from_millis(50), &mut eof_rx)
+                            .await
+                            .is_ok()
+                    {
+                        break true;
+                    }
+                    sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+    };
+    assert!(cancelled, "expected kill_worker to pause in reap await");
+    assert_eq!(bed.programs.len(), 1, "cancelled stop left program to reap");
+
+    // Simulate the killed worker's dead admin port when run teardown collects receipts.
+    admin_dead.store(true, Ordering::SeqCst);
+    let client = http::client().unwrap();
+    let (records, status) = bed.collect_receipts(&client).await;
+    let ids: Vec<Option<String>> = records.into_iter().map(|r| r.x_request_id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            Some("req-0".to_string()),
+            Some("req-1".to_string()),
+            Some("req-2".to_string()),
+        ]
+    );
+    status.expect("cancelled stop should not probe dead admin port");
+    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 3);
+    assert!(!bed.workers[0].alive);
+
+    bed.stop().await;
+    reader.join().unwrap();
+}
+
+#[tokio::test]
+async fn stop_failure_before_kill_leaves_worker_state_unchanged() {
+    let listener = "http:7001";
+    let (admin_addr, _) = mock_server(move |first, _| {
+        if first.starts_with("GET /admin/received/") {
+            return ok(&receipts_page(2));
+        }
+        ok(&json!({ "workers": [{ "worker": listener, "requests": 2 }] }).to_string())
+    });
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut bed, "a", &admin_addr, listener);
+
+    let err = format!("{:#}", bed.kill_worker("a").await.unwrap_err());
+    assert!(err.contains("no running program `worker-a`"), "{err}");
+    assert!(bed.workers[0].alive);
+    assert_eq!(bed.workers[0].prior_received, 0);
+    assert!(bed.workers[0].prior_receipts.is_empty());
+}
