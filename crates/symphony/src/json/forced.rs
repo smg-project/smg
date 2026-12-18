@@ -1,23 +1,22 @@
-//! The forced call: the arguments alone, the call named by the request. What the engine writes for
-//! a forced function under the JSON-schema constraint the gateway builds for it (`tool_choice`
-//! naming one function takes that function's `parameters` as the schema), the one shape known from
-//! the request rather than from the model. The table ([`formats::forced`]) has one state, an
-//! arguments state the output starts in, and no marker, so this assembler sees every byte of the
-//! output, and the stream's end closes the call. The variant a forced call makes of a model's
-//! table ([`Format::with_forced_call`](crate::Format::with_forced_call)) enters the assembler
-//! after the thought too, and keeps the table's markers: one moves the reader only before the
-//! value's first byte, and from that byte to the value's last every marker is the value's text,
-//! one the table ignores included.
+//! The forced call: the arguments alone, the call named by the request.
 //!
-//! The value reads through [`Arguments`]: the whitespace before it is dropped, its bytes are
+//! Under the JSON-schema constraint the gateway builds for a forced function (`tool_choice`
+//! naming one function takes that function's `parameters` as the schema), the output is the
+//! arguments value alone. The table ([`formats::forced`]) has one arguments state, which the
+//! output starts in, and no marker: this assembler sees every byte, and the stream's end closes
+//! the call. The variant [`Format::with_forced_call`](crate::Format::with_forced_call) makes of a
+//! model's table also enters the assembler after the thought and keeps the table's markers. A
+//! marker moves the reader only before the value's first byte; from that byte to the value's
+//! last, every marker is the value's text, one the table ignores included.
+//!
+//! The value reads through [`Arguments`]: the whitespace before it is dropped; its bytes are
 //! fragments, a JSON prefix until a `Malformed { InvalidArguments }` event of no bytes says where
 //! they stopped being one, and the model's own from there to the end of the stream. The value's
-//! first byte starts the call, named by the function the request forces
-//! ([`Declared::forced`]) and with no source byte of its own, since no output byte names it; the
-//! call ends where the value is whole, or with the stream. Bytes after a whole value are not
-//! taken: the engine reports them as text after the object. Without a forced function the output
-//! has no call to name, which the gateway never asks for: every byte comes back as
-//! `Malformed { Other }`.
+//! first byte starts the call, named by the function the request forces ([`Declared::forced`])
+//! and with no source byte of its own. The call ends where the value is whole, or with the
+//! stream. Bytes after a whole value are not taken: the engine reports them as text after the
+//! object. Without a forced function (which the gateway never asks for) every byte comes back as
+//! `Malformed { NoForcedFunction }`.
 //!
 //! [`formats::forced`]: crate::formats::forced()
 //! [`Declared::forced`]: crate::Declared::forced
@@ -46,8 +45,7 @@ pub struct Assembler {
 }
 
 impl Assembler {
-    /// An assembler positioned at the output's start, for the call at `index` with the id the
-    /// format minted for it.
+    /// An assembler at the output's start, for the call at `index` with the id the format minted.
     pub fn new(index: u32, id: impl Into<String>) -> Self {
         Self {
             index,
@@ -59,8 +57,8 @@ impl Assembler {
         }
     }
 
-    /// Append the next bytes and push the events they complete; the number of bytes taken: every
-    /// byte up to the value's end, and none after it.
+    /// Pushes the events the next bytes complete; returns the bytes taken: all up to the value's
+    /// end, none after it.
     pub fn feed<'d>(&mut self, bytes: &'d str, declared: &Declared, out: &mut Events<'d>) -> usize {
         if self.unnamed {
             unnamed(bytes, out);
@@ -98,8 +96,8 @@ impl Assembler {
         taken
     }
 
-    /// The stream ended: a value still open ends with what arrived, whole when a number or a word
-    /// the bytes end on completes it.
+    /// The stream ended: a value still open ends with what arrived, whole when a number or a
+    /// word the bytes end on completes it.
     pub fn finish(mut self, out: &mut Events) {
         if self.started && !self.ended {
             self.arguments.finish(out);
@@ -130,26 +128,23 @@ impl crate::engine::CallAssembler for Assembler {
         self.feed(text, declared, out)
     }
 
-    /// A terminal with a row out of the state leaves it only before the value's first byte, where
-    /// a table that reads a thought before the call has the thought's opener
-    /// ([`Format::with_forced_call`](crate::Format::with_forced_call)). Once the value began,
+    /// A terminal with a row out of the state leaves it only before the value's first byte (a
+    /// table that reads a thought first has the thought's opener there). Once the value began,
     /// every terminal is its text, as a JSON string may hold any, or text after it.
     fn closes(&mut self, _terminal: &str) -> bool {
         !self.started && !self.unnamed
     }
 
-    /// A terminal the table ignores is the value's text from the value's first byte to its
-    /// last, as any other terminal is there; before the value and after it the terminal is the
-    /// template's wrapping, which the engine drops.
+    /// A terminal the table ignores is the value's text from the value's first byte to its last;
+    /// before and after the value it is the template's wrapping, which the engine drops.
     fn markers_are_text(&self) -> bool {
         self.started && !self.ended
     }
 
-    /// The call has no delimiter of its own, so the output's end is its end where the value
-    /// is whole there: a number or a literal the bytes end on. A literal is whole at a cut
-    /// too, since no byte continues it; a number is whole only at the model's own stop, since
-    /// the cut may have taken its next digit. A value the end finds unfinished is a call left
-    /// open.
+    /// The call has no delimiter, so the output's end is its end where the value is whole there:
+    /// a number or a literal the bytes end on. A literal is whole at a cut too, since no byte
+    /// continues it; a number is whole only at the model's own stop, since a cut may have taken
+    /// its next digit. A value the end finds unfinished is a call left open.
     fn ends_with_the_output(&self, cut: bool, _declared: &Declared) -> bool {
         self.started
             && !self.ended
@@ -159,7 +154,7 @@ impl crate::engine::CallAssembler for Assembler {
 
     fn close(self: Box<Self>, _terminal: &str, out: &mut Events) -> bool {
         // No terminal closes the call; the end of the stream does. A terminal that leaves the
-        // state before the value began ([`Self::closes`]) finds nothing to end.
+        // state before the value began (see `closes`) finds nothing to end.
         (*self).finish(out);
         false
     }

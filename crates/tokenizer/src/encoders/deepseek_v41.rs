@@ -58,8 +58,8 @@ use super::{
 // every `use` in this block; the version's own constants follow the imports).
 use super::{
     deepseek_common::{
-        mark_grounding_tokens, ASSISTANT, BOS, DSML, EOS, LATEST_REMINDER, THINKING_END,
-        THINKING_START, USER,
+        mark_grounding_tokens, PromptScratchHold, ASSISTANT, BOS, DSML, EOS, LATEST_REMINDER,
+        THINKING_END, THINKING_START, USER,
     },
     marks::{self, control},
 };
@@ -349,7 +349,7 @@ fn blocks_text(blocks: &[Value]) -> String {
 /// becomes a text block holding the placeholder and one without is refused,
 /// a tool result's list content is walked the same way, and a text block may
 /// not carry the placeholder; any other block stays as it is, for
-/// `render_content_block` to mark.
+/// `push_content_block` to mark.
 fn process_content_blocks(role: &str, blocks: &[Value]) -> Result<Vec<Value>, DsEncodingError> {
     blocks
         .iter()
@@ -480,11 +480,12 @@ fn holds_tool_results_alone(message: &Value) -> bool {
 }
 
 /// Mirrors the reference's `render_message`: one turn's text, by role in the
-/// reference's order, then the transition to the next turn. Beside the text,
-/// how the turn ends ([`Ending`]): what the transition wrote, else what the
-/// turn's own render left.
+/// reference's order, then the transition to the next turn. Returns how the
+/// turn ends ([`Ending`]): what the transition wrote, else what the turn's own
+/// render left.
 #[expect(clippy::too_many_arguments)]
 fn render_message<'m>(
+    prompt: &mut String,
     index: usize,
     messages: &'m [Value],
     carried_tools: Option<&Option<Vec<&'m Value>>>,
@@ -493,17 +494,17 @@ fn render_message<'m>(
     last_user_idx: Option<usize>,
     reasoning_effort: Option<ReasoningEffort>,
     effort_table: EffortTable,
-) -> Result<(String, Ending), DsEncodingError> {
+) -> Result<Ending, DsEncodingError> {
     let mut turn = Turn::read(index, messages)?;
     if let Some(tools) = carried_tools {
         turn.tools.clone_from(tools);
     }
-    let mut prompt = render_prefix(&turn, thinking_mode, reasoning_effort, effort_table);
+    push_prefix(prompt, &turn, thinking_mode, reasoning_effort, effort_table);
     let mut ending = Ending::Nothing;
     match turn.role {
-        "system" => render_system(&turn, &mut prompt),
-        "developer" => render_developer(&turn, &mut prompt)?,
-        "user" => render_user(&turn, &mut prompt),
+        "system" => render_system(&turn, prompt),
+        "developer" => render_developer(&turn, prompt)?,
+        "user" => render_user(&turn, prompt),
         "latest_reminder" => {
             prompt.push_str(LATEST_REMINDER);
             prompt.push_str(turn.content);
@@ -516,7 +517,7 @@ fn render_message<'m>(
                 thinking_mode,
                 drop_thinking,
                 last_user_idx,
-                &mut prompt,
+                prompt,
             );
         }
         other => return Err(DsEncodingError::UnknownRole(other.to_string())),
@@ -527,28 +528,27 @@ fn render_message<'m>(
         thinking_mode,
         drop_thinking,
         last_user_idx,
-        &mut prompt,
+        prompt,
     )?;
-    Ok((prompt, transition.unwrap_or(ending)))
+    Ok(transition.unwrap_or(ending))
 }
 
-/// The system token when the conversation opens with a reasoning-effort
-/// prompt or a system message, then the reasoning-effort prompt (index 0,
-/// thinking mode only).
-fn render_prefix(
+/// Writes the system token when the conversation opens with a
+/// reasoning-effort prompt or a system message, then the reasoning-effort
+/// prompt (index 0, thinking mode only).
+fn push_prefix(
+    prompt: &mut String,
     turn: &Turn<'_>,
     thinking_mode: ThinkingMode,
     reasoning_effort: Option<ReasoningEffort>,
     effort_table: EffortTable,
-) -> String {
+) {
     let reasoning_effort_prompt =
         render_reasoning_effort(turn.index, thinking_mode, reasoning_effort, effort_table);
-    let mut prompt = String::new();
     if turn.index == 0 && (!reasoning_effort_prompt.is_empty() || turn.role == "system") {
         prompt.push_str(SYSTEM);
     }
     prompt.push_str(&reasoning_effort_prompt);
-    prompt
 }
 
 /// A system turn: a mid-conversation one carries its own system token; the
@@ -585,23 +585,32 @@ fn render_user(turn: &Turn<'_>, prompt: &mut String) {
         .filter(|blocks| !blocks.is_empty());
     match blocks {
         Some(blocks) => {
-            let parts: Vec<String> = blocks.iter().map(render_content_block).collect();
-            prompt.push_str(&parts.join("\n\n"));
+            for (index, block) in blocks.iter().enumerate() {
+                if index > 0 {
+                    prompt.push_str("\n\n");
+                }
+                push_content_block(prompt, block);
+            }
         }
         None => prompt.push_str(turn.content),
     }
 }
 
-/// One content block: its text, a tool result in its tags, or an
-/// `[Unsupported ...]` marker, as the reference renders them.
-fn render_content_block(block: &Value) -> String {
+/// Appends one content block to `prompt`: its text, a tool result in its
+/// tags, or an `[Unsupported ...]` marker, as the reference renders them.
+fn push_content_block(prompt: &mut String, block: &Value) {
     match text(block, "type") {
-        "text" => text(block, "text").to_string(),
-        "tool_result" => format!(
-            "<tool_result>{}</tool_result>",
-            tool_result_text(block.get("content"))
-        ),
-        other => format!("[Unsupported {other}]"),
+        "text" => prompt.push_str(text(block, "text")),
+        "tool_result" => {
+            prompt.push_str("<tool_result>");
+            prompt.push_str(&tool_result_text(block.get("content")));
+            prompt.push_str("</tool_result>");
+        }
+        other => {
+            prompt.push_str("[Unsupported ");
+            prompt.push_str(other);
+            prompt.push(']');
+        }
     }
 }
 
@@ -902,7 +911,7 @@ pub(crate) fn render_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
     add_generation_prompt: bool,
-) -> Result<(String, Ending), DsEncodingError> {
+) -> Result<(PromptScratchHold, Ending), DsEncodingError> {
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
     // engine's rule); they are read where they lie, never copied into it.
@@ -959,11 +968,6 @@ pub(crate) fn render_messages(
     let normalized = process_image_messages(messages)?;
     let merged = merge_tool_messages(normalized, IncomingBlocks::Kept);
     let mut full_messages = sort_tool_results_by_call_order(merged);
-    let mut prompt = if params.add_default_bos_token {
-        BOS.to_string()
-    } else {
-        String::new()
-    };
     // Thinking is never dropped from a conversation that defines tools.
     let mut effective_drop_thinking = params.drop_thinking;
     if request_tools.is_some() || full_messages.iter().any(has_tools) {
@@ -973,6 +977,11 @@ pub(crate) fn render_messages(
         let last_user_idx = find_last_turn_index(&full_messages);
         full_messages =
             drop_thinking_messages_keeping(full_messages, last_user_idx, KEPT_ROLES, holds_image);
+    }
+    let mut scratch = PromptScratchHold::take();
+    let prompt = scratch.buf();
+    if params.add_default_bos_token {
+        prompt.push_str(BOS);
     }
     let carrier = request_tools.as_ref().and_then(|_| {
         full_messages
@@ -989,7 +998,8 @@ pub(crate) fn render_messages(
     let last_user_idx = find_last_turn_index(&full_messages);
     let mut ending = Ending::Nothing;
     for idx in 0..full_messages.len() {
-        let (message, message_ending) = render_message(
+        ending = render_message(
+            prompt,
             idx,
             &full_messages,
             (carrier == Some(idx)).then_some(&carried_tools),
@@ -999,14 +1009,12 @@ pub(crate) fn render_messages(
             params.reasoning_effort,
             params.effort_table,
         )?;
-        prompt.push_str(&message);
-        ending = message_ending;
     }
     if add_generation_prompt && ends_without_generation_header(&full_messages) {
-        push_assistant_header(&mut prompt, thinking_mode == ThinkingMode::Thinking);
+        push_assistant_header(prompt, thinking_mode == ThinkingMode::Thinking);
         ending = Ending::AssistantHeader;
     }
-    Ok((prompt, ending))
+    Ok((scratch, ending))
 }
 
 // ---------------------------------------------------------------------------
@@ -1606,6 +1614,7 @@ mod tests {
             &params(None),
             add_generation_prompt,
         )
+        .map(|(marked, ending)| (marked.to_owned(), ending))
         .unwrap();
         let last = messages.last();
         let agrees = match ending {
@@ -1876,7 +1885,9 @@ mod tests {
     #[test]
     fn bare_tool_role_reaching_render_message_errors() {
         let msgs = [json!({"role": "tool", "content": "x"})];
+        let mut prompt = String::new();
         let err = render_message(
+            &mut prompt,
             0,
             &msgs,
             None,
@@ -2249,7 +2260,7 @@ mod tests {
             &params(None),
             true,
         )
-        .map(|(marked, _)| marked)
+        .map(|(marked, _)| marked.to_owned())
         .unwrap()
     }
 

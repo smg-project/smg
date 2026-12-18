@@ -1,6 +1,6 @@
 [package]
 name = "smg-worker"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Worker wire types, settings and optional runtime for SMG"
 license = "Apache-2.0"

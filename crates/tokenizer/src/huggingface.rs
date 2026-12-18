@@ -4051,6 +4051,32 @@ impl Decoder for HuggingFaceTokenizer {
     }
 }
 
+/// A marked prompt: owned for Jinja/V4, or a per-thread scratch hold for V3.2/V4.1.
+enum MarkedPrompt {
+    Owned(String),
+    Scratch(crate::encoders::PromptScratchHold),
+}
+
+impl std::ops::Deref for MarkedPrompt {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Owned(text) => text,
+            Self::Scratch(hold) => hold,
+        }
+    }
+}
+
+impl MarkedPrompt {
+    fn push_str(&mut self, suffix: &str) {
+        match self {
+            Self::Owned(text) => text.push_str(suffix),
+            Self::Scratch(hold) => hold.buf().push_str(suffix),
+        }
+    }
+}
+
 /// What a marked render reports of how it ended, beside its text: one
 /// variant per renderer that renders a marked prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4078,23 +4104,31 @@ impl HuggingFaceTokenizer {
         &self,
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
-    ) -> Result<(String, MarkedEnding)> {
+    ) -> Result<(MarkedPrompt, MarkedEnding)> {
         match self.renderer {
             // The template compiled marked: whether it continued the final
             // message comes with the render.
             Renderer::Jinja if self.chat_template.marked() => self
                 .apply_jinja(Cow::Borrowed(messages), params)
-                .map(|(marked, continued)| (marked, MarkedEnding::Jinja(continued))),
+                .map(|(marked, continued)| {
+                    (MarkedPrompt::Owned(marked), MarkedEnding::Jinja(continued))
+                }),
             Renderer::Jinja | Renderer::Glm53(_) | Renderer::Inkling2 => Err(Error::msg(
                 "the Jinja, GLM and Inkling2 renderers render no marked prompt",
             )),
             Renderer::DeepseekV32 => apply_deepseek_v32(messages, &params)
-                .map(|marked| (marked, MarkedEnding::DeepseekV32)),
+                .map(|hold| (MarkedPrompt::Scratch(hold), MarkedEnding::DeepseekV32)),
             Renderer::DeepseekV4 => apply_deepseek_v4(messages, &params)
-                .map(|marked| (marked, MarkedEnding::DeepseekV4)),
+                .map(|marked| (MarkedPrompt::Owned(marked), MarkedEnding::DeepseekV4)),
             // The encoder says how it ended the prompt.
-            Renderer::DeepseekV41(table) => apply_deepseek_v41(messages, &params, table)
-                .map(|(marked, ending)| (marked, MarkedEnding::DeepseekV41(ending))),
+            Renderer::DeepseekV41(table) => {
+                apply_deepseek_v41(messages, &params, table).map(|(hold, ending)| {
+                    (
+                        MarkedPrompt::Scratch(hold),
+                        MarkedEnding::DeepseekV41(ending),
+                    )
+                })
+            }
         }
     }
 
@@ -4677,7 +4711,7 @@ fn inject_tools_and_response_format(
 fn apply_deepseek_v32(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
-) -> Result<String> {
+) -> Result<crate::encoders::PromptScratchHold> {
     // A developer message reaches the encoder as written, as the engine's
     // renderer hands it to its tokenizer wrapper (no developer-to-system
     // rewrite on this path): the encoder renders it as a user turn under a
@@ -4928,7 +4962,7 @@ fn apply_deepseek_v41(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
-) -> Result<(String, deepseek_v41::Ending)> {
+) -> Result<(crate::encoders::PromptScratchHold, deepseek_v41::Ending)> {
     // A developer message reaches the encoder as written, as the engine's
     // renderer hands it to its tokenizer wrapper (no developer-to-system
     // rewrite on this path, see `apply_deepseek_v4`); the request's tools

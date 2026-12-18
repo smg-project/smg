@@ -1,24 +1,21 @@
-//! A sentencepiece-style vocabulary with byte fallback on the native encode
-//! path (Gemma, Llama 2 and their kin). Such a vocabulary has no `ByteLevel`
-//! stage: the spaces of the text become the word marker U+2581 (a `Replace`
-//! normalizer, alone or after a `Prepend` normalizer that puts the marker
-//! before every text between added tokens, or the `Metaspace`
-//! pre-tokenizer of the Llama class, which also prepends the marker by its
-//! scheme), the text between two added tokens is one word of the model,
-//! and the model's `merge_word` makes a symbol of each character the
-//! vocabulary has and of each byte (`<0xHH>`) of one it has not, then
-//! merges. This module gives that word pieces: a cut
-//! between two adjacent bytes that no vocabulary token holds adjacent can
-//! never be crossed by a merge (a merge's product is a vocabulary token, and
-//! it would hold the pair), so the pieces merge on their own to the ids of
-//! the whole, and the piece cache, the seed and the merge table of the
-//! byte-level path serve them. The byte tokens take no part in any merge (a
-//! vocabulary with a token that spells one inside it is declined), so the
-//! cuts are read from the bytes of the tokens' own text. The scan runs over
-//! the raw text, a space standing for the marker (the bridge table is built
-//! in that form), and a piece is keyed in the caches by its raw bytes, so a
-//! hit reads the text once and copies nothing; a piece met for the first
-//! time is merged from its raw text too, a space read as the marker.
+//! A sentencepiece-style vocabulary with byte fallback on the native encode path (Gemma, Llama 2
+//! and their kin). Such a vocabulary has no `ByteLevel` stage: the spaces of the text become the
+//! word marker U+2581 (a `Replace` normalizer, alone or after a `Prepend` normalizer that puts the
+//! marker before every text between added tokens, or the `Metaspace` pre-tokenizer of the Llama
+//! class, which also prepends the marker by its scheme). The text between two added tokens is one
+//! word of the model, and the model's `merge_word` makes a symbol of each character the vocabulary
+//! has and of each byte (`<0xHH>`) of one it has not, then merges.
+//!
+//! This module gives that word pieces:
+//! - A cut between two adjacent bytes that no vocabulary token holds adjacent can never be crossed
+//!   by a merge (a merge's product is a vocabulary token, and it would hold the pair), so the
+//!   pieces merge on their own to the ids of the whole; the piece cache, the seed and the merge
+//!   table of the byte-level path serve them.
+//! - The byte tokens take no part in any merge (a vocabulary with a token that spells one inside
+//!   it is declined), so the cuts are read from the bytes of the tokens' own text.
+//! - The scan runs over the raw text, a space standing for the marker (the bridge table is built
+//!   in that form). A piece is keyed in the caches by its raw bytes, so a hit reads the text once
+//!   and copies nothing; a piece met for the first time is merged from its raw text too.
 
 use tokenizers::{models::ModelWrapper, Model};
 
@@ -33,24 +30,17 @@ use crate::{
 
 /// The word marker of a sentencepiece vocabulary.
 pub(super) const WORD_MARKER: char = '\u{2581}';
-/// The marker's UTF-8 bytes.
 const MARKER_BYTES: [u8; 3] = [0xE2, 0x96, 0x81];
 /// No token for the character.
 const NO_ID: u32 = u32::MAX;
-/// Entries of the bridge table: one byte per pair of bytes, 64 KiB. From a
-/// bit per pair (8 KiB) the gather of [`CharSymbols::pieces`] ran as many
-/// instructions a token as the test it replaced; from a byte, 15 to 21 %
-/// fewer (counted).
+/// Entries of the bridge table: one byte per pair of bytes, 64 KiB. Against a bit per pair (8 KiB)
+/// the gather in [`CharSymbols::pieces`] ran 15 to 21 % fewer instructions a token (counted).
 const BRIDGE_PAIRS: usize = 256 * 256;
-/// Symbols kept on the stack for a short raw piece when the word marker has
-/// a token: an all-ASCII piece of at most this many bytes (one symbol a byte)
-/// merges with no scratch vector; a piece that holds a byte beyond ASCII moves
-/// to the scratch vector at that byte.
+/// Stack symbols for an all-ASCII raw piece of at most this many bytes when the marker has a
+/// token; a piece with a byte beyond ASCII moves to the scratch vector at that byte.
 const STACK_SYMBOLS: usize = 32;
-/// Symbols the thread's scratch list keeps between merges, 16 KiB: a piece
-/// longer than this (a space-free text no vocabulary token cuts can be the
-/// whole unit) hands its list back after the merge, so a thread holds this
-/// much scratch, not the longest piece it ever met.
+/// Symbols the thread's scratch list keeps between merges, 16 KiB: a list grown past this is
+/// shrunk back after the merge, so a thread holds this much, not its longest piece.
 pub(super) const MERGE_SCRATCH_SYMBOLS: usize = 4_096;
 
 /// Where the word marker is prepended: the `Metaspace` prepend scheme
@@ -64,10 +54,8 @@ pub(super) enum Marker {
     First,
     /// Before every text between added tokens.
     Always,
-    /// Before every text between added tokens, one that starts with a space
-    /// or the marker too: the `Prepend` normalizer, which prepends to the
-    /// whole normalized text where `Metaspace` prepends only to one that
-    /// does not start with the marker.
+    /// Before every text between added tokens, also one that starts with a space or the marker:
+    /// the `Prepend` normalizer (`Metaspace` skips one that starts with the marker).
     Every,
 }
 
@@ -183,18 +171,13 @@ impl BeyondTable {
 pub(super) struct CharSymbols {
     /// The token of each ASCII character, [`NO_ID`] for none.
     ascii: [u32; 128],
-    /// Direct initial symbol of each raw ASCII byte: `b' '` holds the word
-    /// marker's token (or [`NO_ID`] if the vocabulary has none), and every
-    /// other ASCII byte holds its character token or its byte-fallback token.
+    /// Initial symbol of each raw ASCII byte: `b' '` the word marker's token ([`NO_ID`] if none),
+    /// any other byte its character token, else its byte-fallback token.
     raw_ascii: [u32; 128],
     /// The token of each other character the vocabulary has, by scalar value.
     beyond: BeyondTable,
-    /// `true` at [`pair_entry`] of `prev` and `cur`: no piece cut goes between
-    /// the raw bytes `prev` and `cur`: some vocabulary token holds them
-    /// adjacent (a space read as the marker, its last byte before the cut and
-    /// its first byte after it), or `cur` continues a UTF-8 character. Read
-    /// from the tokens' text, then rewritten for the raw text by
-    /// [`Self::bridge_raw_text`].
+    /// No cut goes between the raw bytes `prev`, `cur` (`true` at [`pair_entry`]): a token holds
+    /// them adjacent, or `cur` continues a UTF-8 character. See [`Self::bridge_raw_text`].
     bridge: Box<[bool; BRIDGE_PAIRS]>,
     marker: Marker,
     /// The model's merges over its own ids.
@@ -202,21 +185,16 @@ pub(super) struct CharSymbols {
 }
 
 impl CharSymbols {
-    /// The tables of `model`'s vocabulary (a BPE with byte fallback), or why
-    /// the vocabulary declines: `ignore_merges` (it looks the whole text up,
-    /// which pieces cannot), merges the table cannot stand in for (the
-    /// table's own declines, with the `<0xHH>` spelling of the byte tokens),
-    /// a byte token missing for a byte the fallback could reach (one beyond
-    /// ASCII, which may lie inside any character that is no token, or an
-    /// ASCII one whose character is no token; an ASCII character that is a
-    /// token never falls back, so its byte's token is not needed), a token
-    /// that spells a byte token inside it (a merge could then cross a cut).
+    /// The tables of `model`'s vocabulary (a BPE with byte fallback), or why it declines:
+    /// - `ignore_merges` (it looks the whole text up, which pieces cannot);
+    /// - merges the table cannot stand in for (its own declines, with the `<0xHH>` byte spelling);
+    /// - a byte token missing for a byte the fallback could reach: any byte beyond ASCII (it may
+    ///   lie inside a character that is no token) or an ASCII byte whose character is no token;
+    /// - a token that spells a byte token inside it (a merge could then cross a cut).
     ///
-    /// `read` is what the file's one-pass read saw of the model: the merge
-    /// table takes the merges from it, and the entries are read by id when
-    /// it says the ids are the range of the vocabulary (else through the
-    /// vocabulary map, as without a read); `None` for a model built in
-    /// memory.
+    /// `read` is what the file's one-pass read saw of the model: the merge table takes the merges
+    /// from it, and the entries are read by id when it says the ids are the range of the
+    /// vocabulary (else through the vocabulary map); `None` for a model built in memory.
     pub(super) fn from_model<M: Model + ModelView>(
         model: &M,
         marker: Marker,
@@ -242,10 +220,9 @@ impl CharSymbols {
         for (id, token) in entries_of(bpe, read) {
             symbols.read_token(token.as_ref(), id)?;
         }
-        // A byte without a token: the fallback spells the bytes of a
-        // character that is no token, so an ASCII byte whose character is
-        // one is never reached (a character beyond ASCII holds no ASCII
-        // byte); any other missing byte could be, and declines.
+        // The fallback spells the bytes of a character that is no token, so an ASCII byte whose
+        // character is a token is never reached (a character beyond ASCII holds no ASCII byte);
+        // any other missing byte could be, and declines.
         for byte in 0..=255u8 {
             if symbols.merges.lacks_a_token_for_byte(byte)
                 && !(byte.is_ascii() && symbols.ascii[usize::from(byte)] != NO_ID)
@@ -327,7 +304,6 @@ impl CharSymbols {
         }
     }
 
-    /// The merge table over the model's ids.
     pub(super) fn table(&self) -> &MergeTable {
         &self.merges
     }
@@ -345,7 +321,6 @@ impl CharSymbols {
         size_of::<Self>() + self.beyond.bytes() + size_of_val(&*self.bridge) + self.merges.bytes()
     }
 
-    /// Merges the table holds.
     pub(super) fn merges(&self) -> usize {
         self.merges.merges()
     }
@@ -380,8 +355,7 @@ impl CharSymbols {
         self.marker == Marker::Every
     }
 
-    /// Whether no cut goes between the raw bytes `prev` and `cur` (see the
-    /// field).
+    /// Whether no cut goes between the raw bytes `prev` and `cur` (see `bridge`).
     #[inline(always)]
     fn bridged(&self, prev: u8, cur: u8) -> bool {
         self.bridge[pair_entry([prev, cur])]
@@ -405,10 +379,9 @@ impl CharSymbols {
     #[inline(always)]
     pub(super) fn pieces<F: FnMut(usize, usize)>(&self, text: &[u8], mut f: F) {
         let mut start = 0;
-        // The answers of 64 pairs gathered as the bits of one word by a loop
-        // with no branch, then one step per cut: a test and a branch per
-        // pair follows the text, and took more than half of a token's missed
-        // branches on text read a second time (counted).
+        // The answers of 64 pairs are gathered as the bits of one word by a loop with no branch,
+        // then one step per cut: a test and a branch per pair took more than half of a token's
+        // missed branches on text read a second time (counted).
         let mut tested = 0;
         while tested + 1 < text.len() {
             let rest = &text[tested..];
@@ -473,10 +446,9 @@ impl CharSymbols {
             self.merge_raw_no_marker(piece, symbols, ids);
             return;
         }
-        // Decide before any stack buffer exists: pieces starting with a
-        // non-ASCII byte (or a space before one, the common SentencePiece
-        // word shape) go straight to the scratch-vector path with no stack
-        // buffer and no separate `is_ascii` scan.
+        // Decide before any stack buffer exists: a piece starting with a non-ASCII byte (or a
+        // space before one, the common SentencePiece word shape) goes straight to the scratch
+        // vector, with no stack buffer and no separate `is_ascii` scan.
         if bytes[0] < 0x80 && (bytes.len() == 1 || bytes[1] < 0x80) {
             if bytes.len() <= STACK_SYMBOLS {
                 self.merge_raw_ascii_or_mixed_stack(piece, symbols, ids);
@@ -609,12 +581,10 @@ impl CharSymbols {
         }
     }
 
-    // Kept separate from `Self::merge_chars`: delegating through `merge_chars`
-    // probes `beyond` and runs `encode_utf8` for every space, adding
-    // +0.97 insns/tok (+0.59 %) on 256 B and +2.77 (+2.73 %) on 2 KB cold
-    // encodes of a no-marker `llama-2` vocabulary. Held equal to
-    // `push_non_ascii` and `merge_chars` by
-    // `all_three_fallback_loops_agree_on_every_piece_class`.
+    // Kept apart from `Self::merge_chars`: delegating through it probes `beyond` and runs
+    // `encode_utf8` for every space, adding +0.97 insns/tok (+0.59 %) on 256 B and +2.77 (+2.73 %)
+    // on 2 KB cold encodes of a no-marker `llama-2` vocabulary. Held equal to `push_non_ascii` and
+    // `merge_chars` by `all_three_fallback_loops_agree_on_every_piece_class`.
     #[cold]
     #[inline(never)]
     fn merge_raw_no_marker(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
@@ -680,9 +650,8 @@ impl CharSymbols {
             }
             let mut utf8 = [0u8; 4];
             for &byte in c.encode_utf8(&mut utf8).as_bytes() {
-                // The construction declines a missing byte the fallback
-                // could reach (see `from_model`): one spelled here has a
-                // token.
+                // `from_model` declines a missing byte the fallback could reach, so a byte
+                // spelled here has a token.
                 debug_assert!(
                     !self.merges.lacks_a_token_for_byte(byte),
                     "a byte without a token reached the fallback: {byte:#04x} in {c:?}"
@@ -742,11 +711,8 @@ mod tests {
         assert!(CharSymbols::entry_key(&"\u{2581}".repeat(15)).is_some());
     }
 
-    /// `char_tokens` yields the exact ids of the vocabulary's single-character
-    /// tokens (ASCII and beyond, no byte tokens, no multi-character tokens, no
-    /// shifted ids), and the walk with those leaves proves whole multi-character
-    /// entries over both ASCII and non-ASCII characters without proving a
-    /// non-whole entry whose id sits right after a leaf's id.
+    /// `char_tokens` yields exactly the single-character token ids; the walk with those leaves
+    /// proves whole entries (ASCII or not), not a non-whole one whose id follows a leaf's.
     #[test]
     fn char_tokens_are_the_exact_character_ids_and_shifted_ids_are_not_proven() {
         use tokenizers::models::bpe::{Merges, Vocab, BPE};
@@ -1176,9 +1142,8 @@ mod tests {
         assert_eq!(border_tbl.get(0x0010_FFFE), NO_ID);
         assert_eq!(border_tbl.values().count(), 5);
 
-        // 5. Full raw_ascii (all 128 bytes 0..=127) + U+0080 & U+10FFFF end-to-end
-        // through CharSymbols::from_model, merge_raw, and merge_raw_bytes,
-        // including a vocabulary whose non-ASCII tokens land in BeyondTable's last slot.
+        // 5. All 128 raw_ascii bytes, U+0080 and U+10FFFF end-to-end through `from_model`,
+        // `merge_raw` and `merge_raw_bytes`, with non-ASCII tokens in BeyondTable's last slot.
         let mut vocab = Vocab::default();
         let mut add = |token: &str| -> u32 {
             let id = vocab.len() as u32;
@@ -1241,8 +1206,6 @@ mod tests {
             assert_eq!(g2, [expected], "merge_raw_bytes ASCII byte {b:#04x}");
         }
 
-        // Verify U+0080, U+FFFF, U+10FFFF, and every last-slot / wrapped key + miss
-        // through merge_raw and merge_raw_bytes.
         for &(ch, expected_id) in &[
             ('\u{0080}', u80_id),
             ('\u{FFFF}', uffff_id),
@@ -1380,10 +1343,8 @@ mod tests {
         }
     }
 
-    /// Holds all three byte-fallback symbol loops (`merge_chars`,
-    /// `push_non_ascii`, and `merge_raw_no_marker`) to the exact same token
-    /// ids across spaces, ASCII hits/misses, and 2/3/4-byte non-ASCII
-    /// vocabulary hits and byte-fallback misses.
+    /// `merge_chars`, `push_non_ascii` and `merge_raw_no_marker` yield the same token ids across
+    /// spaces, ASCII hits and misses, and 2/3/4-byte non-ASCII hits and byte-fallback misses.
     #[test]
     fn all_three_fallback_loops_agree_on_every_piece_class() {
         use tokenizers::models::bpe::{Merges, Vocab, BPE};

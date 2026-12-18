@@ -245,7 +245,7 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
 /// hit rate this wire's load tail does not carry, each rank's own. The
 /// `include` sections have no source on this wire.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsResponse, Status> {
-    let client = state.shared.engine()?;
+    let client = state.shared.loads_engine()?;
     let kv_capacity = state.shared.kv_capacity_tokens();
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
     let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
@@ -321,6 +321,7 @@ fn reported_entry(
         max_total_num_tokens,
         max_running_requests: state.rank_window(figures.dp_rank),
         token_usage: figures.usage,
+        active_token_usage: load.active_token_usage,
         utilization: figures.usage,
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,

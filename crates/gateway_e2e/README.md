@@ -47,7 +47,7 @@ A name with no folder is read in the folder the run starts in, and never on the 
 | `gateway-e2e list` | Lists the cells, each with what it shows. |
 | `gateway-e2e coverage` | Counts the cells that use each path and choice of the policy spec ([`docs/coverage.md`](docs/coverage.md)). |
 
-The exit code is 0 when every cell passed, 1 when a cell failed, and 2 when the run could not be made.
+The exit code is 0 when every cell passed, 1 when a cell failed, 2 when the run could not be made, 3 when bed cleanup failed after the run (including when a cell also failed), and 130 or 143 when stopped by SIGINT or SIGTERM.
 
 Each cell gets a gateway and mock workers of its own, on free loopback ports.
 No program takes a proxy from the environment, nor a setting by which a gateway asks its callers for a key or a token.
@@ -60,11 +60,16 @@ A cell's run folder holds each program's log, the spec the gateway ran, and `see
 A run writes `seen.json` once its script has ended and the write succeeds.
 A cell that failed before then leaves the spec's copy and the logs its programs had written.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
+On SIGINT or SIGTERM, the harness ends every running program, waits for it to exit, keeps the run folder, and exits with a failure.
+Each program's process id is written to `<name>.pid` in the cell's run folder as it starts and removed once the harness has reaped it.
+If the harness is killed outright (for example with SIGKILL) or a program cannot be reaped, its `.pid` file remains so any surviving programs can be found and stopped.
+A later run removes stale `.pid` files and refuses a cell's run folder while a `.pid` file there names a live process.
+A pid can name another process once its program has ended, so check its command line (for example `ps -o args= -p <pid>`) before stopping it.
 
 The harness runs on Unix only.
 Every folder and file a run makes is open to its owner alone.
-Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and removes it once every cell passed.
-Where a cell failed, the run folder stays and the run's last line names it.
+Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and removes it once every cell passed and every bed program was reaped with its `.pid` file removed.
+Where a cell failed, a program could not be reaped or its `.pid` file removed, or a signal stopped the run, the run folder stays and the run's last line names it.
 A run folder named with `--out` is never removed: name one to keep the logs of a passing run.
 The first line names the run folder as the run writes to it, with every link on its path followed.
 A link on that path that leads to nothing refuses the run: the folder such a path will name is not known yet.

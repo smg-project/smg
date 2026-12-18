@@ -8,7 +8,7 @@ keeps one GitHub issue per active check under the ``ci-node-health`` label. Slac
 the GitHub Slack app subscribed to that label, so the only notifications are
 "issue opened" and "issue closed".
 
-Runs on the in-cluster ``k8s-runner-cpu`` runner, which reaches Prometheus over
+Runs on the in-cluster CPU runner set, which reaches Prometheus over
 its ClusterIP without auth. Needs no kubeconfig and no secret beyond GITHUB_TOKEN.
 
 Usage:
@@ -38,8 +38,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 ISSUE_LABEL = "ci-node-health"
-H100_LABELS = ("1-gpu-h100", "2-gpu-h100", "4-gpu-h100")
-RUNNER_POOLS = (*H100_LABELS, "k8s-runner-cpu")
+REPOSITORY_H100_LABELS = ("1-gpu-h100", "2-gpu-h100", "4-gpu-h100")
+ORGANIZATION_H100_LABELS = tuple(f"smg-org-{label}" for label in REPOSITORY_H100_LABELS)
+H100_LABELS = (*REPOSITORY_H100_LABELS, *ORGANIZATION_H100_LABELS)
+REPOSITORY_RUNNER_POOLS = (*REPOSITORY_H100_LABELS, "k8s-runner-cpu", "k8s-runner-review")
+# Organization pools can serve other repositories, so they report counts without examples.
+ORGANIZATION_RUNNER_POOLS = (*ORGANIZATION_H100_LABELS, "smg-org-ci-cpu", "smg-org-review")
+RUNNER_POOLS = (*REPOSITORY_RUNNER_POOLS, *ORGANIZATION_RUNNER_POOLS)
 RUNNER_FAILURE_CHECKS = {"runner_failed", "runner_monitor_blind"}
 CLOSE_AFTER = timedelta(minutes=90)
 COMMENT_EVERY = timedelta(hours=24)
@@ -347,15 +352,16 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
             raise ValueError("snapshot must be an object")
         if data.get("error"):
             raise ValueError(str(data["error"])[:200])
+        # Snapshots run in collection order (workflow concurrency group), so age is the only check.
         checked_at = datetime.fromisoformat(data["checked_at"])
         if checked_at.tzinfo is None or not -timedelta(minutes=5) <= now - checked_at <= timedelta(
             hours=2
         ):
             raise ValueError("runner snapshot is stale or has an invalid timestamp")
         pools = data["pools"]
-        if not isinstance(pools, list) or len(pools) != len(RUNNER_POOLS):
-            raise ValueError("runner snapshot must cover all repository pools")
-        if {p["name"] for p in pools} != set(RUNNER_POOLS):
+        if not isinstance(pools, list):
+            raise ValueError("runner snapshot pools must be a list")
+        if sorted(p["name"] for p in pools) != sorted(RUNNER_POOLS):
             raise ValueError("runner snapshot contains missing, duplicate, or unknown pools")
         findings = []
         for pool in pools:
@@ -363,7 +369,13 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
             if type(count) is not int or count < 0:
                 raise ValueError("failed runner count must be a nonnegative integer")
             examples = pool["examples"]
-            if not isinstance(examples, list) or len(examples) > 3 or (count and not examples):
+            shared = pool["name"] in ORGANIZATION_RUNNER_POOLS
+            if (
+                not isinstance(examples, list)
+                or len(examples) > 3
+                or (shared and examples)
+                or (count and not shared and not examples)
+            ):
                 raise ValueError("runner error examples are missing or invalid")
             details = []
             for example in examples:
@@ -378,7 +390,7 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
                     Finding(
                         CHECKS["runner_failed"],
                         pool["name"],
-                        f"{count} Failed runner(s) occupy pool slots; " + "; ".join(details),
+                        "; ".join([f"{count} Failed runner(s) occupy pool slots", *details]),
                     )
                 )
         return findings, RUNNER_FAILURE_CHECKS.copy()
