@@ -3975,6 +3975,34 @@ async fn a_restarted_publishers_batch_at_the_replays_last_sequence_is_progress()
     );
 }
 
+/// Live frames under the replay's last sequence, read as duplicates: B0,
+/// another payload than the replayed A0, is the engine's progress once, a
+/// repeat of it is not, and A0's live copy is, once.
+#[tokio::test]
+async fn a_repeated_differing_frame_at_the_replays_last_sequence_is_progress_once() {
+    let loads = StubLoads::new(1, 0);
+    let mut lab = start_lab_unanswered(100, true).await;
+    lab.relay.set_load_source(Arc::<StubLoads>::clone(&loads));
+    let replayed = store_payload(1.0, &[-1], None);
+    let other = store_payload(2.0, &[-2], None);
+    let request = lab.replay_requested(0).await;
+    lab.send_replay(&request, &[(0, replayed.clone())]).await;
+    wait_relayed(&lab.relay, 1).await;
+    lab.publish(0, &other).await;
+    lab.publish(0, &other).await;
+    lab.publish(0, &replayed).await;
+    lab.publish(1, &store_payload(3.0, &[-3], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+    wait_progress(&loads, 3).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (loads.progress(), counts.live_duplicates),
+        (3, 3),
+        "B0 once, A0's copy and the new batch: {counts:?}"
+    );
+}
+
 /// A start replay whose page after the first fails still settles the
 /// start (the next page may come from a restarted engine, so it is not
 /// asked from where the pages stopped): the next live batch fills the rest

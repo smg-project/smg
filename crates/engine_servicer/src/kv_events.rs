@@ -1106,13 +1106,13 @@ enum LiveCopy {
     /// The live copy of a replayed batch, the first past the copies read
     /// before: the engine's progress, once.
     First,
-    /// A copy read before: not progress.
+    /// A copy, or another payload, read before: not progress.
     Repeat,
     /// Another payload than the replayed one, which only the replay's last
     /// sequence reads as a duplicate: a live frame the replay cannot vouch
     /// for (a restarted publisher's, or a stale one of an earlier
-    /// publisher). The engine's progress as a live frame, but not a copy,
-    /// so it takes no copy's credit.
+    /// publisher). The engine's progress as a live frame, once, but not a
+    /// copy, so it takes no copy's credit.
     OtherPayload,
 }
 
@@ -1129,6 +1129,9 @@ struct ReplayedAhead {
     /// The last of those sequences whose live copy was read: the engine's
     /// progress once, for each copy that moves it on.
     copied_through: Option<u64>,
+    /// The other payloads read live under those sequences: each is the
+    /// engine's progress once, and a repeat of one is not.
+    others: Vec<(u64, PayloadDigest)>,
 }
 
 impl ReplayedAhead {
@@ -1148,7 +1151,12 @@ impl ReplayedAhead {
         else {
             return LiveCopy::NotReplayed;
         };
-        if self.digests[at].1 != PayloadDigest::of(payload) {
+        let digest = PayloadDigest::of(payload);
+        if self.digests[at].1 != digest {
+            if self.others.contains(&(seq, digest)) {
+                return LiveCopy::Repeat;
+            }
+            self.others.push((seq, digest));
             return LiveCopy::OtherPayload;
         }
         if self.copied_through.is_some_and(|through| seq <= through) {
