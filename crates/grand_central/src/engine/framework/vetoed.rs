@@ -27,8 +27,8 @@
 use super::{
     classed, engines::run_owned, filter, fold_survivors, leads, places, reason_of, run_single,
     score_and_pick, score_survivors, shed, single_emptied, trace_of, Assignment, Binding, Buffers,
-    ClassBits, Engine, Filter, PairSide, PairTable, Picker, Plan, Profile, Scratch, SessionRule,
-    Set, PARTNERED,
+    ClassBits, Engine, Filter, PairSide, PairTable, Picker, Plan, Planned, Profile, Scratch,
+    SessionRule, Set, PARTNERED,
 };
 use crate::{
     engine::{
@@ -176,6 +176,7 @@ impl Engine {
         } else {
             None
         };
+        let profile = self.planned_at(index);
         let mut decision = match walked {
             Some(decision) => decision,
             None => run_single(profile, index, facts, pool, set, &lifted, buf),
@@ -234,7 +235,7 @@ pub(super) fn regular(candidates: &[Candidate], cx: &Constraints<'_>) -> bool {
 /// tier's pick or the shed; `buf` holds the lifted pass's survivors
 /// otherwise, and the placement runs over them.
 pub(super) fn lifted(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -277,7 +278,7 @@ pub(super) fn lifted(
 /// the lifted pass may have passed over a worker under its thresholds. That
 /// pass overwrites `buf`, and the caller reads nothing of it afterwards.
 pub(super) fn all_vetoed(
-    profile: &Profile,
+    profile: Planned<'_>,
     facts: &RequestFacts<'_>,
     set: Set<'_>,
     cx: &Constraints<'_>,
@@ -296,9 +297,10 @@ fn tests_veto(stage: &str, veto: &str) -> bool {
 /// `emptied_by` ended: that filter is one of the profile's hard filters, at
 /// or before that stage. A pool emptied before a veto ran is no nearer a
 /// worker with the veto lifted.
-fn veto_ran(profile: &Profile, veto: &str, emptied_by: &str) -> bool {
+#[inline(always)]
+fn veto_ran(profile: Planned<'_>, veto: &str, emptied_by: &str) -> bool {
     let mut seen = false;
-    for hard in profile.filters.iter().filter(|f| !f.soft()) {
+    for hard in profile.hard_filters() {
         seen |= tests_veto(hard.name(), veto);
         if hard.name() == emptied_by {
             return seen;
@@ -334,7 +336,7 @@ fn veto_ran(profile: &Profile, veto: &str, emptied_by: &str) -> bool {
 #[inline(never)]
 pub(super) fn emptied(
     emptied_by: &'static str,
-    profile: &Profile,
+    profile: Planned<'_>,
     facts: &RequestFacts<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
@@ -344,14 +346,13 @@ pub(super) fn emptied(
         // A slot counts only if its worker reached the capacity check.
         if emptied_by == HasCapacity.name() && !cx.overload_lifted {
             let earlier = profile
-                .filters
-                .iter()
+                .hard_filters()
                 .take_while(|f| f.name() != emptied_by);
             let refused_by_load = |row: &Candidate| {
                 row.has_capacity
                     && row.health.overloaded
                     && classed(classes, row.pair_class)
-                    && earlier.clone().all(|f| f.soft() || f.keep(facts, row, cx))
+                    && earlier.clone().all(|f| f.keep(facts, row, cx))
             };
             if places::rows(set.candidates, cx).any(refused_by_load) {
                 return NotOverloaded.name();
@@ -427,11 +428,7 @@ pub(super) fn emptied(
     let judged = match set.vetoed {
         AllVetoed::Shed => {
             // Rows the veto refused pass every hard filter if only the veto follows its first one.
-            let mut hard = profile
-                .filters
-                .iter()
-                .filter(|f| !f.soft())
-                .map(|f| f.name());
+            let mut hard = profile.hard_filters().map(|f| f.name());
             let refused_last = ended == NotOverloaded.name()
                 && hard.position(|name| name == ended).is_some()
                 && hard.all(|name| name == ended);
@@ -471,7 +468,7 @@ pub(super) fn emptied(
 /// ([`leads`]); the stages run otherwise and where that pass keeps no row.
 #[inline(always)]
 fn overload_pass(
-    profile: &Profile,
+    profile: Planned<'_>,
     whole: &RequestFacts<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
@@ -503,7 +500,7 @@ fn overload_pass(
 fn doubted(
     emptied_by: &'static str,
     own: bool,
-    profile: &Profile,
+    profile: Planned<'_>,
     facts: &RequestFacts<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
@@ -643,7 +640,7 @@ fn mask_doubts(candidates: &[Candidate], cx: &Constraints<'_>) -> bool {
 /// it in `buf.lifted`): the mark a host counts its steered picks from, each
 /// tier apart.
 pub(super) fn steered(
-    profile: Option<&Profile>,
+    profile: Option<Planned<'_>>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -652,7 +649,7 @@ pub(super) fn steered(
     first: Option<(WorkerId, u16)>,
 ) -> Decision {
     let mut targets = Targets::new();
-    let scored = |p: &&Profile| buf.lifted == LiftedVeto::Overload && !p.picker.by_assignment();
+    let scored = |p: &Planned<'_>| buf.lifted == LiftedVeto::Overload && !p.picker.by_assignment();
     if let Some(profile) = profile.filter(scored) {
         if !buf.turnless || first.is_some() {
             let mut decision = score_survivors(profile, index, facts, pool, candidates, buf, first);
@@ -691,7 +688,7 @@ pub(super) fn steered(
 /// the side's rows and the constraints over them.
 #[derive(Clone, Copy)]
 pub(super) struct Half<'a> {
-    profile: &'a Profile,
+    profile: Planned<'a>,
     index: u16,
     facts: &'a RequestFacts<'a>,
     rows: &'a [Candidate],
@@ -703,7 +700,7 @@ pub(super) struct Half<'a> {
 
 impl<'a> Half<'a> {
     pub(super) const fn new(
-        profile: &'a Profile,
+        profile: Planned<'a>,
         index: u16,
         facts: &'a RequestFacts<'a>,
         rows: &'a [Candidate],
@@ -737,15 +734,12 @@ impl<'a> Half<'a> {
     fn hard(&self) -> impl Iterator<Item = &'a dyn Filter> {
         let aside = self.limit_aside;
         let filters = &self.profile.filters;
-        let hard = filters.iter().filter(|f| !f.soft());
-        hard.filter_map(move |f| {
+        let listed = aside && filters.iter().any(|f| f.name() == NotOverloaded.name());
+        self.profile.hard_filters().filter_map(move |f| {
             if aside && f.name() == HasCapacity.name() {
-                let listed = filters
-                    .iter()
-                    .any(|other| other.name() == NotOverloaded.name());
                 (!listed).then_some(&NotOverloaded as &dyn Filter)
             } else {
-                Some(&**f)
+                Some(f)
             }
         })
     }
@@ -773,7 +767,7 @@ impl<'a> Half<'a> {
     /// before its default asks that profile's filters
     /// ([`Engine::shadow_side`]).
     pub(super) fn reads_rows_alone(&self) -> bool {
-        let mut hard = self.profile.filters.iter().filter(|f| !f.soft());
+        let mut hard = self.profile.hard_filters();
         hard.all(|f| f.row_wise() && f.scope().is_none())
     }
 
@@ -963,9 +957,8 @@ impl<'a> Half<'a> {
 
     fn checks_capacity(&self) -> bool {
         self.profile
-            .filters
-            .iter()
-            .any(|f| !f.soft() && f.name() == HasCapacity.name())
+            .hard_filters()
+            .any(|f| f.name() == HasCapacity.name())
     }
 
     fn tests_overload(&self) -> bool {
