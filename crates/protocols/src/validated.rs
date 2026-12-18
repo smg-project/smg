@@ -1092,7 +1092,9 @@ where
             // as axum's extractor does, which decides what it accepts and how
             // it refuses.
             let data = if has_plain_json_content_type(&req) {
-                let bytes = read_body_bytes(req).await.map_err(json_rejection)?;
+                let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
+                    .await
+                    .map_err(json_rejection)?;
                 // A body long enough to hold this thread for milliseconds is
                 // read on the blocking pool; every other one here, as before.
                 if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
@@ -1105,7 +1107,9 @@ where
                 Box::pin(json_type_taken(req.headers().get(CONTENT_TYPE).cloned()))
                     .await
                     .map_err(json_rejection)?;
-                let bytes = read_body_bytes(req).await.map_err(json_rejection)?;
+                let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
+                    .await
+                    .map_err(json_rejection)?;
                 // From the same bound on the blocking pool, as above.
                 if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
                     return read_on_pool(bytes, stock::<T>).await;
@@ -1119,8 +1123,9 @@ where
 
 /// A one-shot body that immediately fails with its carried error, so the
 /// cold error path of [`read_body_bytes`] delegates rejection classification
-/// (`LengthLimitError`, `BrokenGzip`, `UnknownBodyError`) to axum's own
-/// `Bytes` extractor without duplicating `axum-core`'s private downcasting.
+/// (`LengthLimitError`, `UnknownBodyError`) to axum's own `Bytes` extractor
+/// without duplicating `axum-core`'s private downcasting, while preserving the
+/// error's source chain (including `BrokenGzip`) for [`json_rejection`].
 #[cfg(feature = "axum")]
 struct FailedBody(Option<BoxError>);
 
@@ -1149,8 +1154,12 @@ async fn body_error_rejection(err: axum::Error) -> Result<Bytes, JsonRejection> 
         .map_err(JsonRejection::from)
 }
 
-/// Reads a request's limited body into one [`Bytes`] without allocating a
-/// frame queue on the common empty or single-frame body.
+/// Reads a limited body into one [`Bytes`] without allocating a frame queue on
+/// the common empty or single-frame body.
+///
+/// Callers convert the request with `axum::RequestExt::into_limited_body`
+/// before awaiting this future so the extractor future does not hold a second
+/// `Request` slot while polling frames.
 ///
 /// `Bytes::from_request` (`axum-core` 0.5.6) buffers through
 /// `http_body_util::BodyExt::collect`, whose `BufList` allocates a 128-byte
@@ -1159,8 +1168,7 @@ async fn body_error_rejection(err: axum::Error) -> Result<Bytes, JsonRejection> 
 /// returns 0- and 1-frame bodies with zero extra allocations and coalesces
 /// multi-frame bodies into one exact-sized [`bytes::BytesMut`].
 #[cfg(feature = "axum")]
-async fn read_body_bytes(req: Request) -> Result<Bytes, JsonRejection> {
-    let mut body = axum::RequestExt::into_limited_body(req);
+async fn read_body_bytes(mut body: Body) -> Result<Bytes, JsonRejection> {
     let mut first: Option<Bytes> = None;
     let mut rest: Vec<Bytes> = Vec::new();
     let mut total: usize = 0;
@@ -3742,29 +3750,37 @@ mod tests {
     /// empty `Bytes` and refuse through `ValidatedJson` with the same 400.
     #[tokio::test]
     async fn read_body_bytes_reads_empty_and_zero_length_frame_bodies() {
-        let empty = read_body_bytes(Request::new(Body::empty())).await;
+        let empty = read_body_bytes(Body::empty()).await;
         assert_eq!(empty.ok(), Some(Bytes::new()));
 
-        let zeros = ScriptedBody(
-            [
-                ScriptedStep::Data(Bytes::new()),
-                ScriptedStep::Pending,
-                ScriptedStep::Data(Bytes::new()),
-            ]
-            .into(),
-        );
-        let read = read_body_bytes(Request::new(Body::new(zeros))).await;
+        let make_zeros = || {
+            Body::new(ScriptedBody(
+                [
+                    ScriptedStep::Data(Bytes::new()),
+                    ScriptedStep::Pending,
+                    ScriptedStep::Data(Bytes::new()),
+                ]
+                .into(),
+            ))
+        };
+        let read = read_body_bytes(make_zeros()).await;
         assert_eq!(read.ok(), Some(Bytes::new()));
 
-        let req = Request::builder()
-            .method("POST")
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::empty())
-            .unwrap_or_default();
-        let Err(refused) = ValidatedJson::<TestRequest>::from_request(req, &()).await else {
-            panic!("an empty body is not valid JSON");
-        };
-        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let mut refusals = Vec::with_capacity(2);
+        for body in [Body::empty(), make_zeros()] {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap_or_default();
+            let Err(refused) = ValidatedJson::<TestRequest>::from_request(req, &()).await else {
+                panic!("an empty body is not valid JSON");
+            };
+            let (status, bytes) = rejection_status_and_body(refused).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            refusals.push((status, bytes));
+        }
+        assert_eq!(refusals[0], refusals[1]);
     }
 
     /// A single non-empty frame (even surrounded by empty frames) is returned
@@ -3781,7 +3797,7 @@ mod tests {
             ]
             .into(),
         );
-        let Ok(read) = read_body_bytes(Request::new(Body::new(body))).await else {
+        let Ok(read) = read_body_bytes(Body::new(body)).await else {
             panic!("single-frame body reads");
         };
         assert_eq!(read, payload);
@@ -3791,12 +3807,16 @@ mod tests {
             "single-frame body returns the original buffer without copying"
         );
 
-        for content_type in ["application/json", "application/json; charset=utf-8"] {
+        for (content_type, expect_plain) in [
+            ("application/json", true),
+            ("application/vnd.api+json", false),
+        ] {
             let req = Request::builder()
                 .method("POST")
                 .header(CONTENT_TYPE, content_type)
                 .body(Body::from(payload.clone()))
                 .unwrap_or_default();
+            assert_eq!(has_plain_json_content_type(&req), expect_plain);
             let Ok(ValidatedJson(parsed)) =
                 ValidatedJson::<TestRequest>::from_request(req, &()).await
             else {
@@ -3813,18 +3833,18 @@ mod tests {
         let make_body = || {
             Body::new(ScriptedBody(
                 [
-                    ScriptedStep::Data(Bytes::from_static(br#"{"val"#)),
+                    ScriptedStep::Data(Bytes::from_static(br#"{"value":0."#)),
                     ScriptedStep::Pending,
                     ScriptedStep::Data(Bytes::new()),
-                    ScriptedStep::Data(Bytes::from_static(br#"ue":0.25,"#)),
+                    ScriptedStep::Data(Bytes::from_static(br#"25,"name":"#)),
                     ScriptedStep::Pending,
-                    ScriptedStep::Data(Bytes::from_static(br#""name":"multi"}"#)),
+                    ScriptedStep::Data(Bytes::from_static(br#""multi"}"#)),
                 ]
                 .into(),
             ))
         };
 
-        let Ok(read) = read_body_bytes(Request::new(make_body())).await else {
+        let Ok(read) = read_body_bytes(make_body()).await else {
             panic!("multi-frame body reads");
         };
         assert_eq!(read.as_ref(), br#"{"value":0.25,"name":"multi"}"#);
@@ -3869,16 +3889,17 @@ mod tests {
         assert_eq!(parsed.name, "trailers");
 
         let trailer_only = ScriptedBody([ScriptedStep::Trailers(trailers)].into());
-        let read = read_body_bytes(Request::new(Body::new(trailer_only))).await;
+        let read = read_body_bytes(Body::new(trailer_only)).await;
         assert_eq!(read.ok(), Some(Bytes::new()));
     }
 
     /// A body that crosses `DefaultBodyLimit` produces the exact 413 response
-    /// produced by axum's `Bytes::from_request` on both single- and multi-frame
-    /// inputs.
+    /// produced by axum's `Bytes::from_request` on single- and multi-frame
+    /// inputs, both with a single limit layer and with a stacked inner limit
+    /// (`with_limited_body`, matching the gateway's `RequestBodyLimit`).
     #[tokio::test]
     async fn read_body_bytes_over_limit_matches_bytes_from_request_413() {
-        let make_over_limit = |multi: bool| {
+        let make_over_limit = |multi: bool, stacked: bool| {
             let body = if multi {
                 Body::new(ScriptedBody(
                     [
@@ -3896,23 +3917,34 @@ mod tests {
                 .body(body)
                 .unwrap_or_default();
             axum::extract::DefaultBodyLimit::max(8).apply(&mut req);
-            req
+            if stacked {
+                axum::RequestExt::with_limited_body(req)
+            } else {
+                req
+            }
         };
 
         for multi in [false, true] {
-            let Err(stock_err) = Bytes::from_request(make_over_limit(multi), &()).await else {
-                panic!("axum Bytes rejects over-limit body");
-            };
-            let expected = rejection_status_and_body(json_rejection(stock_err.into())).await;
+            for stacked in [false, true] {
+                let Err(stock_err) =
+                    Bytes::from_request(make_over_limit(multi, stacked), &()).await
+                else {
+                    panic!("axum Bytes rejects over-limit body");
+                };
+                let expected = rejection_status_and_body(json_rejection(stock_err.into())).await;
 
-            let Err(refused) =
-                ValidatedJson::<TestRequest>::from_request(make_over_limit(multi), &()).await
-            else {
-                panic!("ValidatedJson rejects over-limit body");
-            };
-            let actual = rejection_status_and_body(refused).await;
-            assert_eq!(actual.0, StatusCode::PAYLOAD_TOO_LARGE);
-            assert_eq!(actual, expected);
+                let Err(refused) = ValidatedJson::<TestRequest>::from_request(
+                    make_over_limit(multi, stacked),
+                    &(),
+                )
+                .await
+                else {
+                    panic!("ValidatedJson rejects over-limit body");
+                };
+                let actual = rejection_status_and_body(refused).await;
+                assert_eq!(actual.0, StatusCode::PAYLOAD_TOO_LARGE);
+                assert_eq!(actual, expected);
+            }
         }
     }
 
