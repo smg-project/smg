@@ -1,20 +1,17 @@
-//! The cases of a scheduler's `queues`: what a queue states, each of its
-//! words at an edge of its range, the bands a queue's priority gives it,
-//! and the refusals of a bad list of queues or a cap no host keeps.
+//! The cases of a scheduler's `queues`: what a queue states, each word at an edge of its range,
+//! the bands a queue's priority gives it, and the refusals of a bad list or a cap no host keeps.
 
 use serde_json::json;
 
 use super::*;
 use crate::document::{AdmissionQueue, QueueOrder, QueuePreemptible};
 
-/// An admission that no binding names, whose scheduler lists `queues` and
-/// writes no cap.
+/// An admission that no binding names, whose scheduler lists `queues` and writes no cap.
 fn queues(queues: Value) -> PolicySpec {
     listing(scheduled(json!({ "queues": queues })))
 }
 
-/// An admission that no binding names, whose scheduler lists `queues`
-/// under the cap `cap`.
+/// An admission that no binding names, whose scheduler lists `queues` under the cap `cap`.
 fn capped(cap: u32, queues: Value) -> PolicySpec {
     listing(scheduled(json!({ "size": cap, "queues": queues })))
 }
@@ -49,8 +46,8 @@ fn written(document: &PolicySpec) -> Value {
     held["scheduler"]["queues"].clone()
 }
 
-/// A queue states its priority, its size and its longest wait. The
-/// document writes each queue back as it was written.
+/// A queue states its priority, its size and its longest wait; the document writes each queue back
+/// as it was written.
 #[test]
 fn a_scheduler_lists_queues_with_their_size_and_longest_wait() {
     let four = json!([
@@ -70,9 +67,8 @@ fn a_scheduler_lists_queues_with_their_size_and_longest_wait() {
     assert_eq!(written(&document), four);
 }
 
-/// A queue's size and its longest wait have no default: a queue that
-/// leaves one out is refused at the word. A queue that states no priority
-/// takes every band, and is its scheduler's one queue.
+/// A queue's size and longest wait have no default: leaving one out is refused at the word. A queue
+/// that states no priority takes every band, and is its scheduler's one queue.
 #[test]
 fn a_queue_states_its_size_and_its_longest_wait() {
     let bare = queues(json!([{ "priority": 100 }]));
@@ -89,9 +85,8 @@ fn a_queue_states_its_size_and_its_longest_wait() {
     assert!(written(&every)[0].get("priority").is_none());
 }
 
-/// A scheduler lists from one queue to eight. A ninth is refused at the
-/// list, in words that say this build holds eight at the most, and so is a
-/// list of none. A list of eight is taken.
+/// A scheduler lists from one queue to eight. A ninth is refused at the list, in words that say
+/// this build holds eight at the most, and so is a list of none.
 #[test]
 fn a_ninth_queue_and_a_list_of_none_are_refused() {
     let path = "admissions.held.scheduler.queues";
@@ -166,9 +161,8 @@ fn a_queue_that_states_no_priority_is_the_open_top() {
     assert!(queues(json!([every])).validate().is_ok());
 }
 
-/// A range of priorities is the reader's refusal, which names the form
-/// that replaces it: its `max`, or no `priority` for a range with none. A
-/// `min` has no replacement, and an end out of a priority's range is refused.
+/// A range of priorities is the reader's refusal, naming the form that replaces it: its `max`, or
+/// no `priority` for a range with none. A `min` has none; an end out of range is refused.
 #[test]
 fn a_range_of_priorities_is_the_readers_refusal() {
     let refusal_of = |range: Value| {
@@ -236,10 +230,8 @@ fn a_queues_two_words_are_held_to_their_ranges() {
     assert_eq!(refused_field(&over), bad(path, "3600000"));
 }
 
-/// A written cap bounds all queues together, so the queues' sizes may sum
-/// over it. Where no cap is written the cap is the sizes' sum, which one
-/// host keeps to 65535: a sum over it is refused at the cap, in words that
-/// ask for one.
+/// A written cap bounds all queues together, so sizes may sum over it. With none, the cap is the
+/// sizes' sum, which one host keeps to 65535: a sum over it is refused at the cap, asking for one.
 #[test]
 fn sizes_that_sum_over_what_a_host_keeps_ask_for_a_cap() {
     let two = |first: u32, second: u32| {
@@ -258,10 +250,8 @@ fn sizes_that_sum_over_what_a_host_keeps_ask_for_a_cap() {
     assert!(capped(8, two(8, 8)).validate().is_ok());
 }
 
-/// A queue states the age at which its first ticket is starved: from 1 to
-/// under its own longest wait. A ticket ends at that wait, so an age at or
-/// over it is refused. The document writes the word back as it was
-/// written, and a queue that states none writes none.
+/// A queue's starved age runs from 1 to under its own longest wait: a ticket ends at that wait, so
+/// an age at or over it is refused. Written back as written; a queue that states none writes none.
 #[test]
 fn a_queues_threshold_stands_under_its_longest_wait() {
     let aged = |wait: u32, starves: u32| {
@@ -288,12 +278,8 @@ fn a_queues_threshold_stands_under_its_longest_wait() {
     assert!(written(&unaged)[0].get("starvation_threshold_ms").is_none());
 }
 
-/// A queue states the order of its waiting tickets. `fifo` is the
-/// default, and a queue may write it with no other word. `first-fit`,
-/// `best-fit`, `smallest-first` and `tenant-fair` let a ticket pass an
-/// earlier one, so each is taken only beside the queue's threshold. The
-/// document writes the word back as it was written, and a queue that
-/// states none writes none.
+/// A queue's order is `fifo` by default, written with no other word. An order that lets a ticket
+/// pass an earlier one is taken only beside the queue's threshold. Written back as written, if any.
 #[test]
 fn a_queues_order_but_fifo_needs_its_threshold() {
     let ordered = |order: &str, starves: Option<u32>| {
@@ -332,11 +318,8 @@ fn a_queues_order_but_fifo_needs_its_threshold() {
     assert!(written(&unordered)[0].get("order").is_none());
 }
 
-/// `tenant-fair` files a ticket by its request's tenant. Under a host that
-/// states no tenant, an admission that a binding names is refused at its
-/// first queue that says the word, as not in this build, as a rate limit
-/// by tenant is refused there. A host that states tenants takes it, and
-/// every host takes the same admission where no binding names it.
+/// `tenant-fair` files a ticket by its tenant. A named admission with it is refused at its first
+/// such queue, as not in this build (like a tenant rate limit), under a host that states no tenant.
 #[test]
 fn a_host_that_states_no_tenant_refuses_the_tenant_fair_order() {
     let fair = json!({ "order": "tenant-fair", "starvation_threshold_ms": 500 });
@@ -405,12 +388,8 @@ fn a_queue_takes_no_unknown_word() {
     );
 }
 
-/// A queue may say that its bands put a placed request of a lower queue
-/// out. The word is taken where a queue under it lets its requests be put
-/// out: that queue says `preemptible`, and not `never`. A queue that leaves
-/// `preemptible` out says `never`, so `can_preempt` alone puts nobody out,
-/// and the refusal names the word to write. It asks no other word of the
-/// queue, and the document writes each word back only where it is said.
+/// A queue may say that its bands put a placed request of a lower queue out. The word is taken
+/// where a queue under it says `preemptible` and not `never` (the default); it asks no other word.
 #[test]
 fn the_right_to_put_a_request_out_needs_a_lower_queue_that_can_be_put_out() {
     let right = |said: bool| json!({ "can_preempt": said });
@@ -419,16 +398,14 @@ fn the_right_to_put_a_request_out_needs_a_lower_queue_that_can_be_put_out() {
     // A scheduler's one queue has no queue under it.
     let alone = queue_with(100, right(true));
     assert_eq!(refused_field(&queues(json!([alone]))), bad(path, "true"));
-    // The lower of two queues has none either, whatever the upper one says
-    // of its own requests.
+    // The lower of two queues has none either, whatever the upper one says of its own requests.
     let lower = queues(json!([
         queue_with(0, right(true)),
         queue_with(100, reach("always"))
     ]));
     assert_eq!(refused_field(&lower), bad(path, "true"));
-    // Over a queue that says nothing of its own requests, or `never`, the
-    // word is refused: nobody could be put out. The refusal says so, with
-    // the word to write on the lower queue.
+    // Over a queue that says nothing of its own requests, or `never`: refused, as nobody could be
+    // put out; the refusal names the word to write on the lower queue.
     for lower in [queue(0), queue_with(0, reach("never"))] {
         let document = queues(json!([queue_with(100, right(true)), lower]));
         assert_eq!(refused_field(&document), bad(path, "true"));
@@ -441,8 +418,7 @@ fn the_right_to_put_a_request_out_needs_a_lower_queue_that_can_be_put_out() {
             "{refusal}"
         );
     }
-    // Over a queue that lets its requests be put out the word is taken,
-    // and each queue writes its own word back.
+    // Over a queue that lets its requests be put out: taken, each queue writing its own word back.
     for said in ["before_first_byte", "always"] {
         let over = queues(json!([
             queue_with(100, right(true)),
@@ -463,19 +439,16 @@ fn the_right_to_put_a_request_out_needs_a_lower_queue_that_can_be_put_out() {
         queue_with(-51, reach("before_first_byte"))
     ]));
     assert!(three.validate().is_ok());
-    // Said `false`: taken at the scheduler's lowest band, and not written
-    // back.
+    // Said `false`: taken at the scheduler's lowest band, not written back.
     let unsaid = queue_with(100, right(false));
     let document = queues(json!([unsaid]));
     assert!(document.validate().is_ok());
     assert_eq!(written(&document)[0].get("can_preempt"), None);
 }
 
-/// A queue says how far a put-out reaches into its own requests:
-/// `never`, `before_first_byte` or `always`. Left out, it is `never`, and
-/// the document writes `never` back nowhere. The word asks no `can_preempt`
-/// of any queue: with no queue over it that holds the right, nobody is put
-/// out. Any other value is no document.
+/// A queue says how far a put-out reaches into its own requests: `never`, `before_first_byte` or
+/// `always`. Left out it is `never`, written back nowhere. It asks no `can_preempt` of any queue
+/// (with none over it holding the right, nobody is put out). Any other value is no document.
 #[test]
 fn a_queue_says_how_far_a_put_out_reaches_into_its_own_requests() {
     let unsaid = queues(json!([queue(100)]));
@@ -550,11 +523,8 @@ fn reserves_that_sum_to_a_whole_load_limit_are_refused_at_the_list() {
     assert_eq!(refused_field(&reserving([0.75, 0.5])), bad(path, "1.25"));
 }
 
-/// A reserve keeps room from the held bands under its queue. Where no
-/// held band lies under the queue, a reserve above 0 is refused: the queue
-/// is the scheduler's lowest, and every number under its own is its own.
-/// Such a queue is taken with no reserve, and a reserve is taken where a
-/// queue stands under it.
+/// A reserve keeps room from the held bands under its queue. Where none lies under it (the lowest
+/// queue, whose every number under its own is its own), a reserve above 0 is refused.
 #[test]
 fn a_reserve_with_no_held_band_under_its_queue_is_refused() {
     let reserve = json!({ "reserved_share": 0.25 });

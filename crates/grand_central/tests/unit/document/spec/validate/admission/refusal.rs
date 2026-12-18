@@ -1,37 +1,32 @@
-//! The cases of a `refusal` block: the two places that write it, each of
-//! its bounds at the path of its word, the one answer that the rate limits
-//! in `enforce` of an admission give for one amount, and the word that a
-//! written block asks of its host.
+//! Cases of a `refusal` block: the two places that write it, each bound at its word's path, the
+//! one answer that `enforce` rate limits of an admission give for one amount, and the host word
+//! a written block asks.
 
 use serde_json::json;
 
 use super::*;
 use crate::document::RefusalSpec;
 
-/// The path of the block of the one rate limit that [`limited`] writes.
+/// Path of the block of the one rate limit that [`limited`] writes.
 const OF_LIMIT: &str = "admissions.held.rate_limits[0].refusal";
 
-/// The path of the block of the scheduler that [`queued_under`] writes.
+/// Path of the block of the scheduler that [`queued_under`] writes.
 const OF_SCHEDULER: &str = "admissions.held.scheduler.refusal";
 
-/// An admission that no binding names, whose one rate limit of 600
-/// requests a minute writes `refusal`.
+/// An admission, named by no binding, whose one rate limit of 600 requests a minute writes
+/// `refusal`.
 fn limited(refusal: Value) -> PolicySpec {
     let limit = json!({ "requests_per_minute": 600, "refusal": refusal });
     listing(json!({ "rate_limits": [limit] }))
 }
 
-/// The least admission, which no binding names, whose scheduler writes
-/// `refusal`.
+/// The least admission, named by no binding, whose scheduler writes `refusal`.
 fn queued_under(refusal: Value) -> PolicySpec {
     listing(scheduled(json!({ "refusal": refusal })))
 }
 
-/// A rate limit and a scheduler each write the block, with a status, with
-/// headers or with both, and the document writes each back as it was
-/// written. A place that writes none answers by its own status. A block
-/// with nothing in it reads as one left out, down to the document's bytes
-/// and its digest.
+/// Each place writes a block (status, headers or both) that round-trips as written; an empty block
+/// reads as one left out, down to the document's bytes and digest.
 #[test]
 fn a_place_writes_its_block_and_is_written_back_as_written() {
     let block = json!({ "status": 529, "headers": { "x-busy": "queue", "x-team": "a b" } });
@@ -85,10 +80,8 @@ fn a_place_writes_its_block_and_is_written_back_as_written() {
     assert!(read.is_err());
 }
 
-/// A block's status is a client's error or a server's: 400 and 599 are
-/// taken, and a status outside them is refused at the word's own path, in
-/// a rate limit and in a scheduler. One that is no status is refused where
-/// the document is read.
+/// A status from 400 to 599 is taken; one outside it is refused at the word's path, in both places.
+/// A value that is no status is refused where the document is read.
 #[test]
 fn a_status_is_held_from_400_to_599_at_its_path() {
     for status in [400, 429, 503, 599] {
@@ -110,12 +103,8 @@ fn a_status_is_held_from_400_to_599_at_its_path() {
     }
 }
 
-/// A block's headers: each name is a lowercase header name that the
-/// answer's host does not write itself, and each text is printable ASCII
-/// with no space at its start or its end. A text of no byte and a space
-/// inside a text stand. A name is refused at the block's `headers`, and a
-/// text at its own header. A block holds 64 headers at the most, and 8192
-/// bytes of names and texts together.
+/// Names: lowercase, none the answer's host writes (refused at `headers`). Texts: printable ASCII,
+/// no space at either end (refused at the header). At most 64 headers and 8192 bytes together.
 #[test]
 fn a_header_is_held_to_its_name_its_text_and_the_blocks_bounds() {
     let headers = |headers: Value| limited(json!({ "headers": headers }));
@@ -148,7 +137,6 @@ fn a_header_is_held_to_its_name_its_text_and_the_blocks_bounds() {
         let told = bad(&format!("{at}.x-busy"), &format!("{text:?}"));
         assert_eq!(refused, told, "{text:?}");
     }
-    // The scheduler's block is held at its own path.
     let kept = queued_under(json!({ "headers": { "retry-after": "5" } }));
     let told = bad(&format!("{OF_SCHEDULER}.headers"), "retry-after");
     assert_eq!(refused_field(&kept), told);
@@ -166,9 +154,8 @@ fn a_header_is_held_to_its_name_its_text_and_the_blocks_bounds() {
     assert_eq!(refused_field(&long(8193)), bad(&at, "8193 bytes"));
 }
 
-/// A header's name written twice is refused where the document is read,
-/// in JSON and in YAML: the map of the standard library would keep the
-/// last text and say nothing.
+/// A header name written twice is refused where the document is read, in JSON and in YAML: a
+/// standard-library map would keep the last text and say nothing.
 #[test]
 fn a_header_written_twice_is_refused_where_the_document_is_read() {
     let twice = r#"{ "status": 429, "headers": { "x-busy": "a", "x-busy": "b" } }"#;
@@ -180,15 +167,8 @@ fn a_header_written_twice_is_refused_where_the_document_is_read() {
     assert_eq!(read.headers.len(), 2);
 }
 
-/// The rate limits in `enforce` of one admission that state one amount
-/// answer alike: a refusal is answered by the amount it names, whoever's
-/// budget had no room. A later limit that states an amount of an earlier
-/// one and answers apart is refused at its own block, and the refusal
-/// names the earlier limit and the amount. An answer is the block as it
-/// reads: a status left out is the place's own, so a block that writes 429
-/// and one that writes none answer alike. Limits that share no amount each
-/// write their own. A limit in `count-only` refuses nobody: it is held to
-/// no other limit's answer, and no other limit to its.
+/// `enforce` limits of one admission that state one amount answer alike, whichever budget ran out;
+/// a later one that answers apart is refused at its block, naming the earlier limit and amount.
 #[test]
 fn the_limits_in_enforce_of_one_admission_answer_alike_by_amount() {
     let limits = |limits: Value| listing(json!({ "rate_limits": limits }));
@@ -202,17 +182,20 @@ fn the_limits_in_enforce_of_one_admission_answer_alike_by_amount() {
         enforce(json!({ "by": "admission", "requests_per_minute": 6000, "refusal": busy })),
     ]));
     assert!(alike.validate().is_ok());
+    // An answer is the block as it reads: a status left out is the place's own, so 429 and none
+    // answer alike.
     let own = limits(json!([
         enforce(json!({ "requests_per_minute": 600, "refusal": { "status": 429 } })),
         enforce(json!({ "by": "admission", "requests_per_minute": 6000 })),
     ]));
     assert!(own.validate().is_ok());
+    // Limits that share no amount each write their own.
     let apart = limits(json!([
         enforce(json!({ "requests_per_minute": 600, "refusal": busy })),
         enforce(json!({ "by": "admission", "tokens_per_minute": 6000 })),
     ]));
     assert!(apart.validate().is_ok());
-    // A limit in `count-only` beside one in `enforce`, on one amount.
+    // A `count-only` limit refuses nobody: it is held to no other limit's answer, and none to its.
     let counted = limits(json!([
         enforce(json!({ "requests_per_minute": 600, "refusal": busy })),
         { "by": "admission", "requests_per_minute": 6000 },
@@ -239,12 +222,9 @@ fn the_limits_in_enforce_of_one_admission_answer_alike_by_amount() {
     assert_eq!(refused_field(&second), bad(at, told));
 }
 
-/// A written block is its host's to answer by. Under a host that does not
-/// say so on its catalog, a document whose admission that is on writes a
-/// block is refused at the block's path, as what the build lacks there:
-/// the first rate limit that writes one, ahead of the scheduler. A host
-/// that says the word takes the document. An admission that is off asks
-/// no word, and neither does one that writes no block.
+/// A written block of an admission that is on asks the host's word: without it, the first rate
+/// limit that writes one (ahead of the scheduler) is refused at the block. An admission that is
+/// off, or one that writes no block, asks none.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_written_block_of_an_admission_that_is_on_asks_its_hosts_word() {
@@ -270,7 +250,6 @@ fn a_written_block_of_an_admission_that_is_on_asks_its_hosts_word() {
     for document in [&by_limit, &by_scheduler, &by_both] {
         assert!(taken_where_built(document, &answers));
     }
-    // The second limit's block is named at its own place.
     let second = json!([{ "requests_per_minute": 600 }, {
         "by": "admission", "tokens_per_minute": 6000, "refusal": busy,
     }]);
