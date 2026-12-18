@@ -110,8 +110,8 @@ fn a_release_leaves_the_rows_oldest_instant_at_the_lowest_front_of_its_lanes() {
     assert_eq!(oldest(), u64::MAX, "no lane holds a dispatch");
 }
 
-/// Three ranks whose walks start at one slot are all found once the first is dropped: a walk
-/// stops at a free slot, so the table is laid again and no slot is freed in place.
+/// Three ranks whose walks start at one slot are all found, and the two behind once the first is
+/// dropped: a walk stops at a free slot, so the table is laid again and no slot is freed in place.
 #[test]
 fn a_rank_is_found_behind_one_the_table_dropped() {
     let at = |id: u64| RankTable::start(&(WorkerId(id), 0)) & 7;
@@ -540,8 +540,8 @@ fn a_row_that_takes_more_than_its_bound_a_report_settles_at_the_steady_cases_num
 /// below holds the row to it at every read. A history keeps 8,192 entries, each its instant, tokens
 /// and dispatches. A dispatch that makes one more folds the oldest entry into the one behind it,
 /// which keeps its own instant, or the second into the third where the first is sealed. A read lets
-/// every entry go whose instant it reaches, and seals a first entry of several dispatches that it
-/// leaves.
+/// every entry go whose instant it reaches; a read with a sample seals a first entry of several
+/// dispatches that it leaves.
 #[derive(Default)]
 struct PlainHistory {
     entries: VecDeque<(u64, u64, u64)>,
