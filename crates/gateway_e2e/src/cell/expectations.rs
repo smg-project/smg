@@ -196,16 +196,9 @@ fn header_rules<'de, D: Deserializer<'de>>(
 impl Answers {
     /// The first word of the entry that the harness does not run.
     fn unsupported(&self) -> Option<&'static str> {
-        let since_a_mark = |rule: &HeaderRule| matches!(rule, HeaderRule::Loose(loose) if loose.less_seconds_since.is_some());
         first_written([
             (self.stream.is_some(), "`answers.stream`"),
-            (self.ended_before.is_some(), "`answers.ended_before`"),
-            (self.ended_after.is_some(), "`answers.ended_after`"),
             (self.still_open.is_some(), "`answers.still_open`"),
-            (
-                self.headers.values().any(since_a_mark),
-                "`answers.headers` with `less_seconds_since`",
-            ),
         ])
     }
 }
@@ -236,6 +229,23 @@ pub enum EndOrder {
         of: String,
         status: u16,
     },
+}
+
+impl EndOrder {
+    /// The send this order names.
+    pub fn send(&self) -> &str {
+        match self {
+            Self::Send(of) | Self::OfStatus { of, .. } => of,
+        }
+    }
+
+    /// The status this order reads alone, if any.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Send(_) => None,
+            Self::OfStatus { status, .. } => Some(*status),
+        }
+    }
 }
 
 /// What one header of an answer must be.
