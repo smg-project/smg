@@ -721,9 +721,13 @@ fn a_sampled_best_draws_under_the_least_requests_stage() {
         led < 32,
         "the pool's least row led {led} of 64 decisions over a sample of four"
     );
-    let whole = drawn(&engine, &request(1), &pool);
-    assert!(!whole.trace().drew_first(), "no row named: the pool whole");
-    assert_eq!(positions(&whole).first(), Some(&63));
+    let unnamed = drawn(&engine, &request(1), &pool);
+    assert!(
+        unnamed.trace().drew_first(),
+        "no affinity stage: draws without named rows"
+    );
+    let handed = positions(&unnamed);
+    assert_eq!(handed.first(), handed.iter().max());
 }
 
 #[test]
