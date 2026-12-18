@@ -4,8 +4,8 @@
 use std::ops::Deref;
 
 use super::{
-    bandless, Buffers, Candidate, Constraints, Filter, Profile, RequestFacts, TieBand,
-    WeightedScorer,
+    bandless, AscendingMask, Buffers, Candidate, Constraints, Filter, Profile, RequestFacts,
+    TieBand, WeightedScorer,
 };
 use crate::stages::filters::RowTests;
 
@@ -151,8 +151,9 @@ pub(super) fn keep_folded_rows(
         }
     };
     if masked {
+        let mut stalled = AscendingMask::new(cx.stalled);
         for (i, c) in (0u32..).zip(candidates) {
-            if tests.keeps(facts, c, cx) && !cx.masks(i) {
+            if !stalled.contains(i) && tests.keeps(facts, c, cx) {
                 keep_row(i);
             }
         }

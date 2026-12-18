@@ -1693,6 +1693,16 @@ fn a_workers_routing_state_is_one_series_with_the_reason_it_is_out_for() {
         assert_eq!(current_state(&handle.render()), "available/none");
         worker.record_circuit_breaker_outcome(true);
         assert_eq!(current_state(&handle.render()), "available/none");
+
+        worker.record_circuit_breaker_outcome(false);
+        assert_eq!(current_state(&handle.render()), "excluded/circuit_open");
+        worker.reset_circuit_breaker();
+        assert_eq!(current_state(&handle.render()), "available/none");
+
+        worker.record_circuit_breaker_outcome(false);
+        assert_eq!(current_state(&handle.render()), "excluded/circuit_open");
+        assert!(worker.readmit_circuit_breaker());
+        assert_eq!(current_state(&handle.render()), "available/none");
         // Every series the worker was on is still there, at 0: one per
         // reason of the table.
         assert_eq!(
@@ -1902,6 +1912,10 @@ fn every_write_of_a_published_state_moves_the_process_word() {
         false,
     );
     moves(&|| assert!(worker.set_stall(None)), true);
+    moves(&|| worker.record_circuit_breaker_outcome(false), false);
+    moves(&|| worker.reset_circuit_breaker(), true);
+    moves(&|| worker.record_circuit_breaker_outcome(false), false);
+    moves(&|| assert!(worker.readmit_circuit_breaker()), true);
     moves(&|| worker.record_circuit_breaker_outcome(false), false);
     // Past the breaker's timeout the routing read makes the step to
     // half-open and publishes it.

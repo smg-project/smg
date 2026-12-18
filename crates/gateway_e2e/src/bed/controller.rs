@@ -34,11 +34,12 @@ impl Bed {
         deadline: Instant,
     ) -> Result<()> {
         let (dir, client) = (self.dir.clone(), self.client.clone());
-        let workers: Vec<_> = (self.workers.iter())
-            .map(|worker| json!({ "url": worker.url }))
+        let urls: Vec<String> = self
+            .workers
+            .iter()
+            .map(|worker| worker.url.clone())
             .collect();
-        let manifest = json!({ "version": 1, "workers": workers }).to_string();
-        files::publish(&dir.join(WORKERS_FILE), manifest.as_bytes())?;
+        self.publish_controller_workers(&urls)?;
         let program =
             (self.paths.controller.as_deref()).context("no controller program is named")?;
         let command = controller_command(program, &dir, place);
@@ -51,6 +52,12 @@ impl Bed {
         let readiness = format!("http://{HOST}:{}/readiness", place.admin_port);
         self.until_ready(&client, &readiness, deadline, |_| true)
             .await
+    }
+
+    pub(super) fn publish_controller_workers(&self, urls: &[String]) -> Result<()> {
+        let workers: Vec<_> = urls.iter().map(|url| json!({ "url": url })).collect();
+        let manifest = json!({ "version": 1, "workers": workers }).to_string();
+        files::publish(&self.dir.join(WORKERS_FILE), manifest.as_bytes())
     }
 }
 
@@ -68,7 +75,13 @@ fn controller_command(program: &Path, dir: &Path, place: &ControllerPlace) -> Co
         .args(["--admin-listen", &listen(place.admin_port)])
         .args(["--identity-as-told", "gateway,control"])
         .args(["--load-monitor-interval-ms", LOAD_READ_MS])
-        .args(["--discovery-provider", "file", "--discovery-file"])
+        .args([
+            "--discovery-provider",
+            "file",
+            "--discovery-check-interval-secs",
+            "1",
+            "--discovery-file",
+        ])
         .arg(dir.join(WORKERS_FILE));
     command
 }

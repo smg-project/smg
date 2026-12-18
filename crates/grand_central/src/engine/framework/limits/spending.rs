@@ -1,10 +1,6 @@
 //! A sample is outstanding spending on the decision clock. Reporting totals stay local.
 
-use std::mem;
-
-use super::{
-    Amount, Counter, Counters, Limit, RateLimitBy, Relaxed, Slot, Tenants, SHARDS, TENANTS,
-};
+use super::{tenants::SHARDS, Amount, Counter, Counters, Limit, RateLimitBy, Slot, TENANTS};
 
 impl Limit {
     /// What every build agrees on about the budget: each field of its amounts, not the document.
@@ -125,19 +121,7 @@ fn sample_from<const N: usize>(
         }
         Counters::Tenants(tenants) => tenants,
     };
-    let mut rows = Vec::with_capacity(tenants.held.load(Relaxed));
-    let mut blocked = 0;
-    for (index, shard) in tenants.shards.iter().enumerate() {
-        let shard = shard.0.lock();
-        if shard.past_bound != 0 || shard.inherited {
-            blocked |= 1 << index;
-        }
-        if rows.len() + shard.counters.len() > TENANTS {
-            return None;
-        }
-        rows.extend(shard.counters.iter().map(|(&key, &counter)| (key, counter)));
-    }
-    rows.sort_unstable_by_key(|&(key, _)| key);
+    let (rows, blocked) = tenants.rows()?;
     let at = rows
         .iter()
         .fold(now, |at, (_, counter)| at.max(counter.refilled_at));
@@ -167,16 +151,10 @@ impl Rows<'_> {
         match &mut prepared {
             Counters::Admission(whole) => whole.get_mut().0 = row(self.spent),
             Counters::Tenants(tenants) => {
-                for (&key, amounts) in self.keys.iter().zip(self.spent.chunks_exact(self.width)) {
-                    let shard = tenants.shards[Tenants::<N>::index(key)].0.get_mut();
-                    if shard.counters.insert(key, row(amounts)).is_some() {
-                        return None;
-                    }
+                let rows = self.spent.chunks_exact(self.width).map(row);
+                if !tenants.fill(self.keys.iter().copied().zip(rows), self.refund_mask) {
+                    return None;
                 }
-                for (index, shard) in tenants.shards.iter_mut().enumerate() {
-                    shard.0.get_mut().inherited = self.refund_mask & (1 << index) != 0;
-                }
-                *tenants.held.get_mut() = self.keys.len();
             }
         }
         Some(prepared)
@@ -250,15 +228,7 @@ impl Replacement {
             (Counters::Admission(whole), Counters::Admission(new)) => {
                 whole.lock().0 = new.get_mut().0;
             }
-            (Counters::Tenants(tenants), Counters::Tenants(new)) => {
-                let mut locked = tenants.shards.each_ref().map(|shard| shard.0.lock());
-                for (held, next) in locked.iter_mut().zip(&mut new.shards) {
-                    let next = next.0.get_mut();
-                    mem::swap(&mut held.counters, &mut next.counters);
-                    held.inherited = next.inherited;
-                }
-                tenants.held.store(*new.held.get_mut(), Relaxed);
-            }
+            (Counters::Tenants(tenants), Counters::Tenants(new)) => tenants.take_over(new),
             _ => return false,
         }
         true

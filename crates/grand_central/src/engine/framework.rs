@@ -48,6 +48,7 @@ use crate::{
             PARTNERED, PARTNERS, SHADOW_FRAMES, TARGET_WORKER, TRACE_TOP, VISION, WRITTEN_ROWS,
         },
         explain::shadow::SHADOW_FLOOR,
+        masks::AscendingMask,
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
             mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
@@ -116,7 +117,7 @@ use engines::{run_engines, run_owned};
 pub(crate) use issuing::{Apart, Issuing, Stated, Stood};
 pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
-pub(crate) use pair::FollowsBy;
+pub(crate) use pair::{prefill_row, FollowsBy};
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
 #[cfg(feature = "in-process")]
 pub(crate) use request_match::TenantBands;
@@ -5076,6 +5077,7 @@ fn side_pass_over<'r, const HELD: bool>(
     masked: bool,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
+    let mut stalled = AscendingMask::new(cx.stalled);
     let mut refused = 0;
     loop {
         let Some((i, c)) = rows.next() else {
@@ -5089,7 +5091,7 @@ fn side_pass_over<'r, const HELD: bool>(
             if refused == FOLD_LEAD {
                 return false;
             }
-        } else if !(masked && cx.masks(i)) {
+        } else if !(masked && stalled.contains(i)) {
             kept.push(i);
             break;
         }
@@ -5098,7 +5100,7 @@ fn side_pass_over<'r, const HELD: bool>(
     // would cost them more than it spares ([`ROOM_PAYS`]).
     if !HELD || places::count(cx) <= ROOM_PAYS {
         for (i, c) in rows {
-            if of_class(c) && tests.keeps(facts, c, cx) && !(masked && cx.masks(i)) {
+            if of_class(c) && tests.keeps(facts, c, cx) && !(masked && stalled.contains(i)) {
                 kept.push(i);
             }
         }
@@ -5118,7 +5120,7 @@ fn side_pass_over<'r, const HELD: bool>(
     );
     let mut len = 0;
     for (i, c) in rows {
-        if of_class(c) && tests.keeps(facts, c, cx) && !(masked && cx.masks(i)) {
+        if of_class(c) && tests.keeps(facts, c, cx) && !(masked && stalled.contains(i)) {
             let Some(slot) = room.get_mut(len) else {
                 break;
             };
@@ -5510,12 +5512,11 @@ fn leads(
 /// lead sends such a request there ([`leads`]).
 ///
 /// The host's mask is asked about a row only where a veto stands, by the
-/// row's place as the health filter's pass asks it. A mask as long as the
-/// pool is taken to name every row of it ([`Constraints::stalled`]: the
-/// pool's places, in order): the pass then asks no row and keeps none. A
-/// host that holds every worker back would else pay the pass whole, with
-/// one search of the mask for each row the fold's own tests keep, and the
-/// stages behind it.
+/// row's place ahead of the fold's own tests. A mask as long as the pool is
+/// taken to name every row of it ([`Constraints::stalled`]: the pool's
+/// places, in order): the pass then asks no row and keeps none. A host that
+/// holds every worker back would else pay the pass whole, stepping the mask
+/// cursor across every row, and the stages behind it.
 ///
 /// Out of line: the loop holds its own registers. By count, inlined into
 /// the decision it read 72 instructions more over a pool of 8 rows.
@@ -5627,16 +5628,22 @@ fn open_held(
 }
 
 /// Whether a profile's single-plan decision may draw first ([`run_drawn`]):
-/// its picker draws first and every other stage answers row by row. A
-/// scorer that weighs every holder ([`Scorer::weighs_every_holder`]) is
-/// handed them behind a draw the rows named join
-/// ([`Picker::joined_by_named`]) and behind no other: under any other
-/// picker its profile does not draw.
+/// its picker draws first and every other stage answers row by row, or the
+/// profile is unfiltered, scorerless `best` whose draw matches `push_alike`
+/// seed for seed. A scorer that weighs every holder
+/// ([`Scorer::weighs_every_holder`]) is handed them behind a draw the rows
+/// named join ([`Picker::joined_by_named`]) and behind no other: under any
+/// other picker its profile does not draw.
 fn draws_first(profile: &Profile) -> bool {
-    profile.picker.draws_first()
+    let plain = profile.picker.draws_first()
         && profile.filters.iter().all(|f| f.row_wise())
         && profile.scorers.iter().all(|w| w.scorer.row_wise())
-        && (profile.picker.joined_by_named() || !profile.weighs_every_holder())
+        && (profile.picker.joined_by_named() || !profile.weighs_every_holder());
+    plain
+        || (profile.filters.is_empty()
+            && profile.scorers.is_empty()
+            && profile.picker.name() == PICKS_THE_BEST_SCORE
+            && profile.picker.takes_best())
 }
 
 /// The rows a host named join the rows a picker drew
@@ -6279,7 +6286,6 @@ const SCORES_BY_ITS_BOOK: &str = "bucket";
 /// [`SCORES_BY_NO_COUNT`] or of [`SCORES_BY_ITS_BOOK`] and this picker
 /// reads no count where no binding runs it as its encode side
 /// ([`Engine::rows_stand_under`]).
-#[cfg(feature = "in-process")]
 const PICKS_THE_BEST_SCORE: &str = "best";
 
 /// The crate's own pickers that draw two rows and compare them, by name.
