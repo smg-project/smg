@@ -2435,7 +2435,7 @@ mod tests {
                 json!({"role": "tool", "tool_call_id": "unknown", "name": "f1", "content": "r1"}),
             ],
         ];
-        for msgs in &unchanged_cases {
+        for (case_idx, msgs) in unchanged_cases.iter().enumerate() {
             assert!(developer_messages_as_system(msgs).is_none());
             assert!(!needs_tool_result_normalization(msgs));
             let direct = render_xtml(KimiXtml::K3, msgs, &params(Some(true), None), None).unwrap();
@@ -2444,7 +2444,171 @@ mod tests {
                 render_xtml(KimiXtml::K3, &cloned, &params(Some(true), None), None).unwrap();
             assert_eq!(direct.segments, via_old.segments);
             assert_eq!(direct.pending, via_old.pending);
+            if case_idx == 0 {
+                // Pin that caller-supplied `_xtml_json_block` is ignored.
+                let mut without_block = msgs.clone();
+                without_block[2]["tool_calls"][0]["function"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("_xtml_json_block");
+                let baseline = render_xtml(
+                    KimiXtml::K3,
+                    &without_block,
+                    &params(Some(true), None),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(direct.segments, baseline.segments);
+                assert_eq!(direct.pending, baseline.pending);
+                assert!(!join_segments(&direct.segments).contains("ignored_by_normalizer"));
+            }
         }
+    }
+
+    /// Pins fallback arms of `resolve_tool_arguments`: non-object JSON strings
+    /// become `<json>` blocks; non-string/non-object values and `null` become empty.
+    #[test]
+    fn resolve_tool_arguments_fallback_arms_match_reference() {
+        for raw in ["[1, 2]", "42"] {
+            let msgs = vec![json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "f", "arguments": raw}}]
+            })];
+            let rendered = apply_kimi_k3_xtml(&msgs, &params(Some(false), None)).unwrap();
+            let want = format!("<|open|>json type=\"object\"<|sep|>{raw}<|close|>json<|sep|>");
+            assert!(rendered.contains(&want), "raw={raw} got={rendered}");
+        }
+        for bad in [json!(3), json!([1]), json!(true), json!(null)] {
+            let msgs = vec![json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "f", "arguments": bad}}]
+            })];
+            let rendered = apply_kimi_k3_xtml(&msgs, &params(Some(false), None)).unwrap();
+            let want = "<|open|>call tool=\"f\" index=\"1\"<|sep|><|close|>call<|sep|>";
+            assert!(rendered.contains(want), "bad={bad} got={rendered}");
+        }
+    }
+
+    /// Whenever `needs_tool_result_normalization` is false, rendering directly
+    /// matches rendering after `normalize_xtml_tool_result_messages` on both scan and map turns.
+    #[test]
+    fn no_clone_prescan_matches_normalizer_over_generated_turns() {
+        let mut seed = 0x2026_1218_c3b0_0001u64;
+        let mut next = || -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let ids = [
+            json!("a"),
+            json!("b"),
+            json!("c"),
+            json!(1),
+            json!(true),
+            json!(null),
+        ];
+        let names = ["f1", "f2", "f3"];
+        let (mut small_skip, mut large_skip, mut normalized) = (0usize, 0usize, 0usize);
+        for case in 0..1_200 {
+            let n_calls = if case % 3 == 0 {
+                TOOL_INDEX_MAP_MIN + (next() % 5)
+            } else {
+                1 + (next() % 5)
+            };
+            let mut calls = Vec::with_capacity(n_calls);
+            for c in 0..n_calls {
+                let id = if next() % 6 == 0 {
+                    ids[next() % ids.len()].clone()
+                } else {
+                    json!(format!("id_{}", c % (n_calls.min(4) + 1)))
+                };
+                let fname = names[next() % names.len()];
+                let tc = match next() % 4 {
+                    0 => json!({"id": id, "function": {"name": fname, "arguments": {}}}),
+                    1 => json!({"id": id, "name": fname, "arguments": {}}),
+                    2 => json!({"function": {"name": fname, "arguments": {}}}),
+                    _ => json!({"id": id, "function": {"name": fname, "arguments": "{}"}}),
+                };
+                calls.push(tc);
+            }
+            let n_res = 1 + (next() % 4);
+            let mut msgs = vec![json!({"role": "assistant", "content": "", "tool_calls": calls})];
+            for _ in 0..n_res {
+                let mut m = Map::new();
+                m.insert("role".into(), json!("tool"));
+                m.insert("content".into(), json!("ok"));
+                let pick = next() % (n_calls + 1);
+                let tid = if pick < n_calls {
+                    msgs[0]["tool_calls"][pick]
+                        .get("id")
+                        .cloned()
+                        .unwrap_or(json!("miss"))
+                } else {
+                    json!("unknown")
+                };
+                match next() % 3 {
+                    0 => {
+                        m.insert("tool_call_id".into(), tid);
+                    }
+                    1 => {
+                        m.insert("id".into(), tid);
+                    }
+                    _ => {}
+                }
+                match next() % 4 {
+                    0 => {
+                        m.insert("tool".into(), json!(names[next() % names.len()]));
+                    }
+                    1 => {
+                        m.insert("name".into(), json!(names[next() % names.len()]));
+                    }
+                    2 => {
+                        m.insert("tool".into(), json!(names[next() % names.len()]));
+                        m.insert("name".into(), json!(names[next() % names.len()]));
+                    }
+                    _ => {}
+                }
+                msgs.push(Value::Object(m));
+            }
+            let p = params(Some(false), None);
+            if needs_tool_result_normalization(&msgs) {
+                normalized += 1;
+                continue;
+            }
+            if n_calls >= TOOL_INDEX_MAP_MIN {
+                large_skip += 1;
+            } else {
+                small_skip += 1;
+            }
+            let direct =
+                render_xtml(KimiXtml::K3, &msgs, &p, None).map(|r| (r.segments, r.pending));
+            let norm = normalize_xtml_tool_result_messages(&msgs);
+            let via_norm =
+                render_xtml(KimiXtml::K3, &norm, &p, None).map(|r| (r.segments, r.pending));
+            match (direct, via_norm) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "case {case} msgs={msgs:?}"),
+                (Err(_), Err(_)) => {}
+                (a, b) => panic!("result kind mismatch on case {case}: {a:?} vs {b:?}"),
+            }
+        }
+        assert!(small_skip > 100 && large_skip > 100 && normalized > 100);
+        // Hostile repeated-ID large turn uses the borrowed map and preserves parity.
+        let mut big_calls: Vec<Value> = (0..1_999)
+            .map(|_| json!({"id": "a", "function": {"name": "fa", "arguments": {}}}))
+            .collect();
+        big_calls.push(json!({"id": "b", "function": {"name": "fb", "arguments": {}}}));
+        let mut big_msgs =
+            vec![json!({"role": "assistant", "content": "", "tool_calls": big_calls})];
+        for _ in 0..2_000 {
+            big_msgs
+                .push(json!({"role": "tool", "tool_call_id": "b", "name": "fb", "content": "r"}));
+        }
+        assert!(!needs_tool_result_normalization(&big_msgs));
+        big_msgs[1]["name"] = json!("wrong");
+        assert!(needs_tool_result_normalization(&big_msgs));
     }
 
     /// Borrowed attribute emission escapes `&` and `"` while keeping exact

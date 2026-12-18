@@ -49,10 +49,12 @@ fn kimi_k3_xtml_100kb_turn_stays_on_no_clone_road() {
 
     assert_eq!(out_plain, out_unused);
     // One segment copy plus flattened output growth and tag overhead; any
-    // full-message clone adds at least another full `BODY_LEN` copy.
+    // full-message clone adds at least another full `BODY_LEN` copy, and the
+    // lower bound rejects a silent/zero counter.
     assert!(
-        plain_bytes < 340_000,
-        "100 KB render allocated {plain_bytes} bytes (expected < 340000 without message clones)"
+        (2 * BODY_LEN..340_000).contains(&plain_bytes),
+        "100 KB render allocated {plain_bytes} bytes (expected in {}..340000)",
+        2 * BODY_LEN
     );
     assert_eq!(
         unused_bytes, plain_bytes,

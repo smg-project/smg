@@ -1495,8 +1495,8 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         extra_calls, plain_calls,
         "40 ignored fields must add 0 allocs on no-clone road ({extra_calls} vs {plain_calls})"
     );
-    assert!(
-        plain_calls <= 52,
+    assert_eq!(
+        plain_calls, 47,
         "100 KB single-turn XTML render made {plain_calls} allocs (main: 90)"
     );
 
@@ -1539,8 +1539,8 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         d_extra_calls, d_calls,
         "20-turn in-order tool run must stay on the no-clone road ({d_extra_calls} vs {d_calls})"
     );
-    assert!(
-        d_calls <= 440,
-        "20-turn tool XTML render made {d_calls} allocs (borrowed attrs expected <= 440)"
+    assert_eq!(
+        d_calls, 426,
+        "20-turn tool XTML render made {d_calls} allocs (main: 1203)"
     );
 }
