@@ -22,7 +22,8 @@
 //! the store's own file:
 //! - a gateway's own facts return in its hello;
 //! - each replica hears the engines' cache events itself;
-//! - a decision's writes (pins, lease ends) are not journaled.
+//! - a decision's writes (pins, lease ends) are not journaled yet: a promoted standby starts
+//!   without them.
 //!
 //! A generation's document is not the log's to hold: the door that applied it keeps the bytes,
 //! and the stream that sends the event joins them.

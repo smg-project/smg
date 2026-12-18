@@ -141,7 +141,7 @@ impl ListReach {
 
     /// Whether a gateway that states `wires` may take every place of the list, whichever
     /// gateway it is: every gateway dials every worker, and each worker shares a wire with it.
-    /// A gateway that states no wires is held to none.
+    /// A gateway that states no wires is held to no wire: only the first test applies.
     #[cfg_attr(
         all(not(test), not(feature = "controller")),
         expect(
