@@ -479,3 +479,61 @@ fn session_affinity_failover_keeps_credit_when_route_rule_excludes_preferred() {
         "failover keeps affinity credit over idle C"
     );
 }
+
+/// A healthy sticky hit under `session-affinity` alone asks `admits` once for the pinned worker.
+#[test]
+fn session_affinity_sticky_hit_checks_admits_once() {
+    use crate::tracking::lease::{Outcome, Side, TransportClass};
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "affinity": {
+                "filter": ["healthy", "not-tried"],
+                "score": ["session-affinity"],
+                "pick": "best"
+            }
+        },
+        "sessions": { "sticky": {} },
+        "bindings": [{ "match": { "model": "*" }, "profile": "affinity", "sessions": "sticky" }]
+    });
+    let document: PolicySpec = serde_json::from_value(json).expect("spec parses");
+    let engine = hosted(engine_of(&document));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let headers = [("x-session-id", "talk-1")];
+
+    let mut initial = engine
+        .place(&PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("initial placement");
+    let pinned = initial.id();
+    initial.sent(Side::Single);
+    initial.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+
+    let asked = RefCell::new(Vec::new());
+    let admits = |worker: &dyn Worker| {
+        asked.borrow_mut().push(worker_id(worker));
+        true
+    };
+    let placed = engine
+        .place(&PlaceRequest {
+            headers: &headers,
+            admits: Some(&admits),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("sticky hit placed")
+        .id();
+    assert_eq!(placed, pinned);
+    assert_eq!(
+        *asked.borrow(),
+        vec![pinned],
+        "sticky hit should check admits once"
+    );
+}

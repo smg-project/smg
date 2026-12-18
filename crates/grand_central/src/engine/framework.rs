@@ -15373,22 +15373,16 @@ impl Engine {
     /// (including misses) when `keep` is true, and arms them on this thread.
     #[cold]
     #[inline(never)]
-    pub(super) fn arm_live_pins(
+    fn arm_live_pins(
         &self,
         facts: &RequestFacts<'_>,
         keep: bool,
-        decode: bool,
         scratch: &mut Scratch,
     ) -> Option<SessionPinsGuard> {
         let key = facts.session();
         let pins = self.sessions.pins_at(key, facts.now_micros);
         if keep {
-            let found = if decode {
-                &mut scratch.decode_found
-            } else {
-                &mut scratch.sessions_found
-            };
-            found.record(key.get(), facts, pins);
+            scratch.sessions_found.record(key.get(), facts, pins);
             #[cfg(debug_assertions)]
             {
                 scratch.kept_last = true;
@@ -15401,18 +15395,13 @@ impl Engine {
     /// snapshot when it matches `facts`, otherwise from the session table.
     #[cold]
     #[inline(never)]
-    pub(super) fn arm_shadow_pins(
+    fn arm_shadow_pins(
         &self,
         facts: &RequestFacts<'_>,
-        decode: bool,
         scratch: &Scratch,
     ) -> Option<SessionPinsGuard> {
         let key = facts.session();
-        let found = if decode {
-            scratch.decode_found
-        } else {
-            scratch.sessions_found
-        };
+        let found = scratch.sessions_found;
         let pins = if found.is_of(key.get(), facts) {
             #[cfg(debug_assertions)]
             debug_assert!(
@@ -15471,7 +15460,7 @@ impl Engine {
             let _pins = SessionPinsGuard::enter([WorkerId(0); 2]);
             return run_encode(profile, index, facts, pool, set, cx, &mut scratch.single);
         }
-        let _pins = self.arm_live_pins(facts, KEEPS, false, scratch);
+        let _pins = self.arm_live_pins(facts, KEEPS, scratch);
         self.run_session_affinity(index, facts, pool, set, cx, &mut scratch.single)
     }
 
@@ -15487,7 +15476,7 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        let _pins = self.arm_shadow_pins(facts, false, scratch);
+        let _pins = self.arm_shadow_pins(facts, scratch);
         self.run_session_affinity(index, facts, pool, set, cx, &mut scratch.single)
     }
 
