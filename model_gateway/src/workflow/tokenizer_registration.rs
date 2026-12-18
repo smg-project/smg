@@ -27,7 +27,6 @@ use wfaas::{
 use super::{
     data::{require_app_context, TokenizerWorkflowData},
     tokenizer_shares::{self, FilesRead},
-    worker_events::alternate_live_sources,
 };
 use crate::{
     app_context::AppContext,
@@ -236,15 +235,15 @@ impl TokenizerLoadFailures {
             }
             return false;
         }
+        if state.failure == Some(TokenizerLoadFailure::Removed) {
+            return false;
+        }
         match result {
             Ok(_) => {
-                let keep_removed = state.failure == Some(TokenizerLoadFailure::Removed);
-                if !keep_removed {
-                    state.failure = None;
-                    drop(state);
-                    self.forget_if_blank(model);
-                }
-                should_recheck && !keep_removed
+                state.failure = None;
+                drop(state);
+                self.forget_if_blank(model);
+                should_recheck
             }
             Err(error) => {
                 let failure = TokenizerLoadFailure::Failed(error.clone());
@@ -353,7 +352,6 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         &source,
                         chat_template.as_deref(),
                         cache_cfg,
-                        for_worker,
                     )
                     .await?;
                     // Record ownership under the per-name lock before publication so readers
@@ -406,7 +404,6 @@ async fn load_tokenizer(
     source: &str,
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
-    for_worker: bool,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
@@ -423,20 +420,6 @@ async fn load_tokenizer(
             return Err(error.to_string())
         }
         Err(local_err) => {
-            if for_worker {
-                let startup = config
-                    .tokenizer_path
-                    .as_deref()
-                    .or(config.model_path.as_deref());
-                for (src, tpl) in
-                    alternate_live_sources(app_context, model_id, (source, chat_template)).await
-                {
-                    let trust = config.trust_remote_code.then(|| startup == Some(&src));
-                    if let Ok(tok) = load_from_source(&src, tpl.as_deref(), trust).await {
-                        return Ok(with_optional_cache(tok, cache_cfg));
-                    }
-                }
-            }
             debug!(
                     "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
                     source, local_err

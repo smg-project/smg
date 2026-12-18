@@ -686,3 +686,33 @@ async fn removing_last_multi_model_worker_clears_secondary_model_failure() {
         "primary model still served by another worker must keep its state"
     );
 }
+
+/// Removing a refreshed multi-model worker clears failures for dropped registered models.
+#[tokio::test]
+async fn removing_refreshed_multi_model_worker_clears_dropped_model_failure() {
+    use crate::workflow::TokenizerLoadFailure;
+
+    let app_context = app_context();
+    let multi: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-refresh:30000")
+            .models(vec![ModelCard::new("a"), ModelCard::new("b")])
+            .label("tokenizer_path", "/tok/ab")
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    app_context.worker_registry.register(Arc::clone(&multi));
+    assert!(app_context
+        .worker_registry
+        .refresh_models(&multi, vec![ModelCard::new("a")]));
+    assert!(app_context.worker_registry.model_has_workers("b"));
+    assert!(app_context
+        .tokenizer_load_failures
+        .record("b", TokenizerLoadFailure::Removed));
+
+    remove(&app_context, multi).await;
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("b"),
+        None,
+        "dropped registered model with no remaining workers must clear stale Removed"
+    );
+}

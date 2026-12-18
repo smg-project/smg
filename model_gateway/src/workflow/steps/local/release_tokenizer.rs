@@ -8,6 +8,7 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 
 use crate::{
     app_context::AppContext,
+    routers::common::snapshot::WorkerRegistry,
     workflow::data::{require_app_context, WorkerRemovalWorkflowData},
 };
 
@@ -150,7 +151,7 @@ impl ReleaseTokenizerStep {
     }
 
     pub(crate) fn clear_unserved_failures(app_context: &AppContext, worker: &Arc<dyn Worker>) {
-        for model_id in smg_worker::registry::worker_model_ids(worker) {
+        for model_id in WorkerRegistry::policy_model_ids(worker) {
             if !app_context.worker_registry.model_has_workers(&model_id) {
                 app_context.tokenizer_load_failures.clear(&model_id);
             }

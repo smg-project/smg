@@ -198,10 +198,9 @@ pub(crate) async fn reconcile_model_tokenizer(
         if let Some(src) = worker_source(context, w.as_ref()) {
             let tpl = resolve_chat_template(context, w.as_ref(), model_id, *imported).await;
             let key = (
-                require_ready && w.status() != WorkerStatus::Ready,
+                status_rank(w.as_ref()),
                 failed.is_some_and(|(fs, ft)| src == fs && tpl.as_deref() == ft),
                 preferred.is_some_and(|p| p != id),
-                status_rank(w.as_ref()),
                 *imported,
             );
             if best.as_ref().is_none_or(|(k, _, _)| key < *k) {
@@ -211,30 +210,6 @@ pub(crate) async fn reconcile_model_tokenizer(
     }
     let (w, tpl) = best.map_or((&live[0].1, None), |(_, w, tpl)| (w, tpl));
     submit_tokenizer_job(context, job_queue, model_id, &w.metadata().spec.labels, tpl).await;
-}
-
-/// Distinct live `(source, chat_template)` pairs other than `tried`.
-pub(crate) async fn alternate_live_sources(
-    context: &AppContext,
-    model_id: &str,
-    tried: (&str, Option<&str>),
-) -> Vec<(String, Option<String>)> {
-    let mut workers = live_grpc_workers(context, model_id);
-    workers.sort_by_key(|(_, w, imported)| (status_rank(w.as_ref()), *imported));
-    let mut seen = HashSet::from([(tried.0.to_owned(), tried.1.map(str::to_owned))]);
-    let mut out = Vec::new();
-    for (_, w, imported) in workers {
-        if let Some(src) = worker_source(context, w.as_ref()) {
-            let pair = (
-                src.to_owned(),
-                resolve_chat_template(context, w.as_ref(), model_id, imported).await,
-            );
-            if seen.insert(pair.clone()) {
-                out.push(pair);
-            }
-        }
-    }
-    out
 }
 
 fn live_grpc_workers(

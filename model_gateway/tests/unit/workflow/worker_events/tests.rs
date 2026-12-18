@@ -1241,3 +1241,53 @@ async fn auto_released_ok_load_reconciles_deferred_import() {
     assert_eq!(retried.len(), 1);
     assert_eq!(retried[0].source, "/worker-only/v2");
 }
+
+/// Post-load recheck ranks a newly Ready worker ahead of a NotReady peer.
+#[tokio::test]
+async fn post_load_recheck_prefers_ready_worker_over_not_ready_peer() {
+    let mut h = Harness::new(default_config()).await;
+
+    h.import_mesh_worker(
+        "mesh-a",
+        "grpc://127.0.0.1:31091",
+        "recheck-rank",
+        Some("/worker-only/a"),
+        None,
+        false,
+    );
+    let initial = h.drain_tokenizer_jobs().await;
+    assert_eq!(initial.len(), 1);
+    let job1 = initial.into_iter().next().expect("job1");
+
+    // A NotReady peer with a missing template joins while job1 is in flight,
+    // and worker A promotes to Ready.
+    h.import_mesh_worker(
+        "mesh-b",
+        "grpc://127.0.0.1:31092",
+        "recheck-rank",
+        Some("/worker-only/b"),
+        Some("/peer-only/missing.jinja"),
+        false,
+    );
+    h.import_mesh_worker(
+        "mesh-a",
+        "grpc://127.0.0.1:31091",
+        "recheck-rank",
+        Some("/worker-only/a"),
+        None,
+        true,
+    );
+    assert!(h.drain_tokenizer_jobs().await.is_empty());
+
+    assert!(h.execute_tokenizer_job(job1).await.is_err());
+    let rechecked = h.drain_tokenizer_jobs().await;
+    assert_eq!(rechecked.len(), 1);
+    assert_eq!(
+        (
+            rechecked[0].source.as_str(),
+            rechecked[0].chat_template_path.as_deref()
+        ),
+        ("/worker-only/a", None),
+        "Ready worker must outrank NotReady peer on PostLoadRecheck"
+    );
+}
