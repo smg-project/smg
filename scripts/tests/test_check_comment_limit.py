@@ -778,6 +778,84 @@ CONTINUED = {
         },
         [("src/a.rs", 2, 7, 6)],
     ),
+    "copied whole next to the pieces Git keeps of it, a new block written below": (
+        {"src/a.rs": joined(letters("abcdefa"), "fn x() {}\n", letters("bcdefa"), "fn y() {}\n")},
+        {
+            "src/a.rs": joined(
+                letters("abc"),
+                "fn p() {}\n",
+                letters("def"),
+                "fn q() {}\n",
+                letters("abcdefa"),
+                "fn y() {}\n",
+                letters("uvwxyz"),
+                "fn z() {}\n",
+            )
+        },
+        [("src/a.rs", 17, 6, 0)],
+    ),
+    "moved and edited to two files, the shorter one nearer a block the longer one left whole": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", letters("abcdef"), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("defg"), "fn b() {}\n"),
+        },
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": "fn keep() {}\n",
+            "src/c.rs": joined(letters("abcdxy"), FN),
+            "src/d.rs": joined(letters("def"), "fn d() {}\n"),
+        },
+        [],
+    ),
+    "split, its head moved to a new file and its tail made longer in place": (
+        {"src/a.rs": joined("fn keep() {}\n", letters("abcdefghij"), FN)},
+        {
+            "src/a.rs": joined("fn keep() {}\n", letters("fghijk"), FN),
+            "src/b.rs": joined(letters("abcde"), FN),
+        },
+        [("src/a.rs", 2, 6, 5)],
+    ),
+    "moved and edited to two files, each shorter, one fitting only the longer block": (
+        {
+            "src/a.rs": joined(
+                "fn keep() {}\n", letters("ab"), "//\n", letters("cde"), "//\n", letters("fg"), FN
+            ),
+            "src/b.rs": joined("fn keep() {}\n", letters("bcdefgh"), "fn b() {}\n"),
+        },
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": "fn keep() {}\n",
+            "src/c.rs": joined(letters("bcdefg"), FN),
+            "src/d.rs": joined(letters("ab"), "//\n", letters("cde"), "//\n", letters("f"), FN),
+        },
+        [],
+    ),
+    "moved and edited to two files, one as near to both blocks, the other to one": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", letters("abcdefghij"), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("defghijk"), FN),
+        },
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": "fn keep() {}\n",
+            "src/c.rs": joined(letters("abcdef"), FN),
+            "src/d.rs": joined(letters("defghij"), FN),
+        },
+        [],
+    ),
+    "moved and edited to two files, one as near to both blocks as long, the other to one": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", letters("abcdefghij"), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("defghijklm"), FN),
+        },
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": "fn keep() {}\n",
+            "src/c.rs": joined(letters("abcdef"), FN),
+            "src/d.rs": joined(letters("defghij"), FN),
+        },
+        [],
+    ),
 }
 
 
