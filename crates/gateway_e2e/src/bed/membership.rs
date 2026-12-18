@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout_at};
@@ -29,13 +29,13 @@ impl Bed {
     }
 
     /// Ends a worker process abruptly without removing it from the gateways,
-    /// preserving its earlier received count for expectations.
+    /// preserving its earlier received count and receipts for expectations.
     pub async fn kill_worker(&mut self, name: &str) -> Result<()> {
         self.stop_worker_process(name).await
     }
 
     /// Ends a worker process (if still running) and starts it again on the
-    /// same ports, preserving its earlier received count for expectations.
+    /// same ports, preserving its earlier received count and receipts for expectations.
     pub async fn restart_worker(&mut self, name: &str) -> Result<()> {
         let listed = self.worker(name)?.listed;
         self.stop_worker_process(name).await?;
@@ -140,11 +140,19 @@ impl Bed {
             return Ok(());
         }
         let client = self.client.clone();
+        let prior_receipts = self.receipts(&client, &worker).await?;
         let total = self.received(&client, &worker).await?;
+        ensure!(
+            u64::try_from(prior_receipts.len()).ok() == Some(total),
+            "worker `{name}` reported {total} received requests before stopping, \
+             but {} receipt(s) were available",
+            prior_receipts.len()
+        );
         let program = worker.place.program();
         self.stop_program(&program).await?;
         let entry = self.worker_mut(name)?;
         entry.prior_received = total;
+        entry.prior_receipts = prior_receipts;
         entry.alive = false;
         Ok(())
     }

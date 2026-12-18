@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -17,9 +17,11 @@ use tokio::{select, task::JoinSet, time::sleep};
 
 use crate::{
     bed::Bed,
-    cell::{Cell, Kill, Step, REQUEST_NUMBER},
+    cell::{placeholders, Cell, Kill, Step, REQUEST_NUMBER},
     http,
     metrics::{self, Sample},
+    receipts::{Receipts, REQUEST_ID_HEADER},
+    trace::Trace,
 };
 
 mod membership;
@@ -68,6 +70,9 @@ fn open_ended_ms<S: Serializer>(
 /// One answer to a request of the harness.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Answer {
+    /// The request's harness-assigned or explicit ID.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     /// The status, or 0 where no answer came: `body` then says why.
     pub status: u16,
     /// The headers, by their names in small letters.
@@ -155,6 +160,12 @@ pub struct Seen {
     /// Script-own requests a worker counted before its last `replace`.
     #[serde(skip)]
     pub own_before_replace: BTreeMap<String, u64>,
+    /// Every request the script sent and every worker receipt indexed by request ID.
+    #[serde(default)]
+    pub receipts: Receipts,
+    /// Decision origin summary when under a controller or with `explain.sample`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<Trace>,
     /// The first gateway's metrics page once the script has ended.
     #[serde(skip)]
     pub metrics: Vec<Sample>,
@@ -198,8 +209,14 @@ impl Seen {
     }
 }
 
-/// Runs the cell's script against its bed.
+/// Runs the cell's script against its bed, draining open requests on any exit.
 pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
+    let (seen, ran) = run_to_end(cell, bed, client).await;
+    ran.map(|()| seen)
+}
+
+/// Runs the cell's script, always draining open requests and keeping what was seen.
+pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, Result<()>) {
     // The requests that stay open, and how many requests the script sent
     // each worker itself, each of them counted by that worker.
     let started = Instant::now();
@@ -207,26 +224,131 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     let open_ended: OpenEnded = Arc::new(Mutex::new(BTreeMap::new()));
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
     let mut seen = Seen::default();
+    reserve_explicit_ids(cell, bed, &mut seen.receipts);
+    let step_result = run_steps(
+        cell,
+        bed,
+        client,
+        started,
+        &mut open,
+        &open_ended,
+        &mut own,
+        &mut seen,
+    )
+    .await;
+    let outcome = match step_result {
+        Ok(()) => {
+            let finished = finish_seen(bed, client, started, &mut open, &own, &mut seen).await;
+            let drained = open::end_open(&mut open).await;
+            seen.open_ended = std::mem::take(
+                &mut *open_ended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let (records, collected) = bed.collect_receipts(client).await;
+            seen.receipts.ingest(records);
+            match (finished.and(drained), collected) {
+                (Ok(()), collected) => collected,
+                (Err(error), Ok(())) => Err(error),
+                (Err(error), Err(why)) => Err(anyhow!(
+                    "{error:#}; also failed to collect receipts: {why:#}"
+                )),
+            }
+        }
+        Err(error) => {
+            let _ = open::end_open(&mut open).await;
+            seen.open_ended = std::mem::take(
+                &mut *open_ended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let (records, collected) = bed.collect_receipts(client).await;
+            seen.receipts.ingest(records);
+            let error = match collected {
+                Ok(()) => error,
+                Err(why) => anyhow!("{error:#}; also failed to collect receipts: {why:#}"),
+            };
+            Err(error)
+        }
+    };
+    (seen, outcome)
+}
+
+fn reserve_explicit_ids(cell: &Cell, bed: &Bed, receipts: &mut Receipts) {
+    let id_headers = cell.request_id_headers();
+    for step in &cell.script {
+        let Step::Send(send) = step else {
+            continue;
+        };
+        let header_ids = send
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(REQUEST_ID_HEADER))
+            .map(|(_, value)| value.as_str());
+        let selected_custom = send
+            .to
+            .is_none()
+            .then(|| crate::cell::selected_request_id_header(send, &id_headers))
+            .flatten()
+            .and_then(|selected| match selected {
+                crate::cell::SelectedRequestId::Known { name, value }
+                    if !name.eq_ignore_ascii_case(REQUEST_ID_HEADER) =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            });
+        let body_rid = send
+            .body
+            .as_ref()
+            .and_then(|body| body.get("rid"))
+            .and_then(Value::as_str);
+        for template in header_ids.chain(selected_custom).chain(body_rid) {
+            if placeholders(template).contains(&REQUEST_NUMBER) {
+                for number in 0..send.count {
+                    receipts.reserve(fill(template, Some(number), bed));
+                }
+            } else {
+                receipts.reserve(fill(template, None, bed));
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads script state across steps"
+)]
+async fn run_steps<'a>(
+    cell: &'a Cell,
+    bed: &mut Bed,
+    client: &Client,
+    started: Instant,
+    open: &mut JoinSet<Result<()>>,
+    open_ended: &OpenEnded,
+    own: &mut BTreeMap<&'a str, u64>,
+    seen: &mut Seen,
+) -> Result<()> {
     // The count of requests held before a held send, and the requests the
     // send holds: the `until` behind it waits for that count to rise.
     let mut held: Option<(f64, u64)> = None;
+    let id_headers = cell.request_id_headers();
     for (index, step) in cell.script.iter().enumerate() {
         let at = || format!("step {} of the script", index + 1);
         match step {
             Step::Send(send) => {
-                send::run(
-                    send,
-                    bed,
-                    client,
+                let mut state = send::State {
                     started,
-                    &mut open,
-                    &open_ended,
-                    &mut own,
-                    &mut held,
-                    &mut seen,
-                )
-                .await
-                .with_context(at)?;
+                    open,
+                    open_ended,
+                    own,
+                    held: &mut held,
+                    seen,
+                    id_headers: &id_headers,
+                };
+                send::run(send, bed, client, &mut state)
+                    .await
+                    .with_context(at)?;
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
             Step::Mark(name) => {
@@ -234,7 +356,7 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
             }
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
             Step::Spec(spec) => {
-                if let Some(edit) = spec_change::run(spec, index, started, bed, client, &mut open)
+                if let Some(edit) = spec_change::run(spec, index, started, bed, client, open)
                     .await
                     .with_context(at)?
                 {
@@ -242,33 +364,42 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                 }
             }
             Step::Until(until) => {
-                until::run(until, &mut held, bed, client, &mut open)
+                until::run(until, &mut held, bed, client, open)
                     .await
                     .with_context(at)?;
             }
-            Step::Join(worker) => membership::join(worker, bed, &mut open)
+            Step::Join(worker) => membership::join(worker, bed, open).await.with_context(at)?,
+            Step::Leave(worker) => membership::leave(worker, bed, open)
                 .await
                 .with_context(at)?,
-            Step::Leave(worker) => membership::leave(worker, bed, &mut open)
-                .await
-                .with_context(at)?,
-            Step::Restart(worker) => membership::restart(worker, bed, &mut open)
+            Step::Restart(worker) => membership::restart(worker, bed, open)
                 .await
                 .with_context(at)?,
             Step::Replace(worker) => {
-                membership::replace(worker, bed, &mut open)
+                membership::replace(worker, bed, open)
                     .await
                     .with_context(at)?;
                 let prior_own = own.get(worker.as_str()).copied().unwrap_or(0);
                 seen.own_before_replace.insert(worker.clone(), prior_own);
             }
-            Step::Kill(Kill::Process(worker)) => membership::kill(worker, bed, &mut open)
-                .await
-                .with_context(at)?,
+            Step::Kill(Kill::Process(worker)) => {
+                membership::kill(worker, bed, open).await.with_context(at)?;
+            }
             unbuilt => bail!("{}: `{}` is not supported yet", at(), unbuilt.word()),
         }
         bed.all_alive().with_context(at)?;
     }
+    Ok(())
+}
+
+async fn finish_seen(
+    bed: &Bed,
+    client: &Client,
+    started: Instant,
+    open: &mut JoinSet<Result<()>>,
+    own: &BTreeMap<&str, u64>,
+    seen: &mut Seen,
+) -> Result<()> {
     for worker in &bed.workers {
         let all = bed.received(client, worker).await?;
         let own = own.get(worker.name.as_str()).copied().unwrap_or(0);
@@ -280,9 +411,9 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     if gateways.is_empty() {
         bail!("the bed has no gateway");
     }
-    seen.gateways = gateways.clone();
+    seen.gateways.clone_from(&gateways);
     for (index, name) in gateways.iter().enumerate() {
-        let page = page_beside(&mut open, client, bed, Some(name)).await?;
+        let page = page_beside(open, client, bed, Some(name)).await?;
         if index == 0 {
             seen.metrics = page;
         } else {
@@ -290,17 +421,11 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         }
     }
     if let Some(controller) = bed.controller_name().map(str::to_string) {
-        let page = page_beside(&mut open, client, bed, Some(&controller)).await?;
+        let page = page_beside(open, client, bed, Some(&controller)).await?;
         seen.metrics_of.insert(controller, page);
     }
     seen.duration = started.elapsed();
-    open::end_open(&mut open).await?;
-    seen.open_ended = std::mem::take(
-        &mut *open_ended
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    Ok(seen)
+    Ok(())
 }
 
 /// The gateway's share of the requests a worker counted: all of them less

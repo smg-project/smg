@@ -3,13 +3,31 @@
 
 use std::{path::Path, time::Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command;
 
 use super::{rows, tokenizer::TOKENIZER, topology::WorkerPlace, Bed, HOST};
-use crate::{cell, http};
+use crate::{cell, http, receipts::Receipt};
+
+const RECEIPTS_PAGE_LIMIT: usize = 100_000;
+
+#[derive(Deserialize)]
+struct ReceivedPage {
+    records: Vec<WireReceipt>,
+    next: u64,
+}
+
+#[derive(Deserialize)]
+struct WireReceipt {
+    seq: u64,
+    arrived_unix_ns: u64,
+    role: Option<String>,
+    request_id: String,
+    x_request_id: Option<String>,
+}
 
 /// One mock worker of a bed that is up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +50,8 @@ pub struct Worker {
     pub(super) prior_received: u64,
     /// Snapshot of `prior_received` taken at the worker's latest `replace`.
     pub(super) prior_received_at_replace: u64,
+    /// Generation-request receipts collected before earlier stops of this worker.
+    pub(super) prior_receipts: Vec<Receipt>,
 }
 
 impl Worker {
@@ -80,6 +100,7 @@ impl Bed {
                 alive: true,
                 prior_received: 0,
                 prior_received_at_replace: 0,
+                prior_receipts: Vec::new(),
             });
         }
         self.workers.extend(started.iter().cloned());
@@ -151,6 +172,57 @@ impl Bed {
         let current =
             count.ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
         Ok(worker.prior_received + current)
+    }
+
+    /// Generation-request receipts recorded by `worker` across any restarts or
+    /// kills in this bed, mapped to the cell's worker name.
+    pub async fn receipts(&self, client: &Client, worker: &Worker) -> Result<Vec<Receipt>> {
+        if !worker.alive {
+            return Ok(worker.prior_receipts.clone());
+        }
+        let mut since = 0_u64;
+        let mut all = worker.prior_receipts.clone();
+        loop {
+            let url = format!(
+                "{}/admin/received/{}?since={since}&limit={RECEIPTS_PAGE_LIMIT}",
+                worker.admin, worker.listener
+            );
+            let page: ReceivedPage = serde_json::from_value(http::get_json(client, &url).await?)
+                .with_context(|| format!("GET {url}: unexpected receipts shape"))?;
+            let count = page.records.len();
+            all.extend(page.records.into_iter().map(|record| Receipt {
+                worker: worker.name.clone(),
+                role: record.role,
+                seq: record.seq,
+                arrived_unix_ns: record.arrived_unix_ns,
+                request_id: record.request_id,
+                x_request_id: record.x_request_id,
+            }));
+            if count < RECEIPTS_PAGE_LIMIT || page.next <= since {
+                break;
+            }
+            since = page.next;
+        }
+        Ok(all)
+    }
+
+    /// Generation-request receipts across every started worker, keeping all
+    /// readable workers' receipts alongside the first read error.
+    pub async fn collect_receipts(&self, client: &Client) -> (Vec<Receipt>, Result<()>) {
+        let mut all = Vec::new();
+        let mut first_error = Ok(());
+        for worker in &self.workers {
+            match self.receipts(client, worker).await {
+                Ok(records) => all.extend(records),
+                Err(error) => {
+                    all.extend(worker.prior_receipts.iter().cloned());
+                    if first_error.is_ok() {
+                        first_error = Err(error);
+                    }
+                }
+            }
+        }
+        (all, first_error)
     }
 }
 

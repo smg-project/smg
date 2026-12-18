@@ -148,7 +148,7 @@ pub struct Cell {
     /// The gateways' names.
     #[serde(default, deserialize_with = "key_written")]
     pub gateways: Written<Vec<String>>,
-    /// The cases the cell is not run in.
+    /// Neighbouring specs the cell must fail under (or axis cases, not supported yet).
     #[serde(default, deserialize_with = "key_written")]
     pub not_under: Written<Vec<NotUnder>>,
     /// The mock workers the gateway is started with, in order.
@@ -233,7 +233,7 @@ pub struct Loaded {
     pub cell: Cell,
     /// The policy spec's text, which the gateway runs.
     pub spec_text: Vec<u8>,
-    /// Policy specs named by `spec` steps, by file name.
+    /// Policy specs named by `spec` steps or `not_under` entries, by file name.
     pub specs: BTreeMap<String, Vec<u8>>,
 }
 
@@ -244,7 +244,7 @@ impl Loaded {
     }
 
     /// Every file read from the cell's folder: `cell.yaml`, `spec.yaml`, and
-    /// each other file named by a `spec` step.
+    /// each other file named by a `spec` step or `not_under` entry.
     pub fn files(&self) -> Vec<PathBuf> {
         let mut paths = vec![self.dir.join(CELL_FILE), self.spec()];
         for name in self.specs.keys() {
@@ -269,8 +269,8 @@ impl Loaded {
         }
     }
 
-    /// Checks the cell and that every `spec` step names a loaded file that
-    /// differs from the spec in force.
+    /// Checks the cell and that every `spec` step or `not_under` entry names a
+    /// loaded file that differs from the spec in force.
     pub fn check(&self) -> Result<()> {
         self.cell.check()?;
         spec_change::check_loaded(&self.cell, &self.spec_text, &self.specs)
@@ -485,6 +485,16 @@ impl Cell {
         Ok(programs)
     }
 
+    /// The neighbouring spec files named in `not_under`, in written order.
+    pub fn not_under_files(&self) -> impl Iterator<Item = &str> {
+        self.not_under
+            .as_ref()
+            .and_then(Option::as_deref)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.file.as_ref().and_then(Option::as_deref))
+    }
+
     /// The cell held against itself: every name it uses is one it defines.
     pub fn check(&self) -> Result<()> {
         ensure!(!self.shows.trim().is_empty(), "`shows` says nothing");
@@ -498,6 +508,10 @@ impl Cell {
             self.gateways != Some(None),
             "`gateways` is null: name the gateways, or leave the key out"
         );
+        ensure!(
+            self.not_under != Some(None),
+            "`not_under` is null: name neighbouring specs, or leave the key out"
+        );
         let unsupported = first_written([
             (replicas > 1, "`controller.replicas` beyond one"),
             (
@@ -508,10 +522,45 @@ impl Cell {
                 controller.as_ref().is_some_and(|c| c.dial.is_some()),
                 "`controller.dial`",
             ),
-            (self.not_under.is_some(), "`not_under`"),
         ]);
         if let Some(word) = unsupported {
             return Err(not_supported_yet(word));
+        }
+        if let Some(Some(entries)) = &self.not_under {
+            ensure!(!entries.is_empty(), "`not_under` names no spec");
+            let mut seen = BTreeSet::new();
+            for (index, entry) in entries.iter().enumerate() {
+                let at = || format!("entry {} of `not_under`", index + 1);
+                if entry.has_axes() {
+                    ensure!(
+                        entry.file.is_none(),
+                        "{}: cannot combine `file` with axis keys (`mode`, `wire`, `gateways`)",
+                        at()
+                    );
+                    return Err(not_supported_yet("`not_under` with axis keys")).with_context(at);
+                }
+                let file = match &entry.file {
+                    Some(Some(file)) => file.as_str(),
+                    Some(None) => bail!("{}: `file` is null", at()),
+                    None => bail!("{}: `not_under` entry must name `file`", at()),
+                };
+                spec_change::check_not_under_file(file).with_context(at)?;
+                ensure!(
+                    seen.insert(file),
+                    "{}: `{file}` is listed twice in `not_under`",
+                    at()
+                );
+                match &entry.why {
+                    Some(None) => bail!("{}: `why` is null", at()),
+                    Some(Some(why)) => {
+                        ensure!(!why.trim().is_empty(), "{}: `why` says nothing", at());
+                    }
+                    None => {}
+                }
+            }
+            if self.script.iter().any(|step| matches!(step, Step::Spec(_))) {
+                bail!("`not_under` cannot be combined with `spec` steps");
+            }
         }
         ensure!(
             controller.is_none() || replicas == 1,
@@ -587,9 +636,8 @@ impl Cell {
         };
         // The sends whose answers are read, the ones that stay open, and the
         // step indices of sends and marks.
-        let mut read = BTreeSet::new();
+        let mut read: BTreeMap<&str, &SendStep> = BTreeMap::new();
         let mut open = BTreeSet::new();
-        let mut at_once = BTreeSet::new();
         let mut send_at: BTreeMap<&str, usize> = BTreeMap::new();
         let mut marks: BTreeMap<&str, usize> = BTreeMap::new();
         // The first held send: its requests may reach a worker at any step
@@ -617,7 +665,7 @@ impl Cell {
                         held_at = Some(index + 1);
                     }
                     ensure!(
-                        !read.contains(name) && !open.contains(name),
+                        !read.contains_key(name) && !open.contains(name),
                         "{}: two sends are named `{name}`",
                         at()
                     );
@@ -625,10 +673,7 @@ impl Cell {
                     if send.open {
                         open.insert(name);
                     } else {
-                        read.insert(name);
-                    }
-                    if send.at_once.together() {
-                        at_once.insert(name);
+                        read.insert(name, send);
                     }
                     // Nothing else waits for held requests: without such a
                     // step they could still be on their way.
@@ -751,7 +796,7 @@ impl Cell {
         ensure!(!self.expect.is_empty(), "`expect` expects nothing");
         // The read sends that no entry reads. An open request is read by
         // the script itself: it stands open, or the cell fails.
-        let mut unread = read.clone();
+        let mut unread: BTreeSet<&str> = read.keys().copied().collect();
         for (index, entry) in self.expect.iter().enumerate() {
             let at = || format!("entry {} of the expected answers", index + 1);
             if let Some(word) = entry.unsupported() {
@@ -765,11 +810,27 @@ impl Cell {
                         "{}: the send `{of}` stays open, and no answer of it is read",
                         at()
                     );
-                    ensure!(read.contains(of), "{}: no send is named `{of}`", at());
+                    let Some(send) = read.get(of).copied() else {
+                        bail!("{}: no send is named `{of}`", at());
+                    };
                     ensure!(
-                        !(answers.in_turn && at_once.contains(of)),
+                        answers.in_turn != Some(None),
+                        "{}: `in_turn` is null: write `true` or `false`, or leave the key out",
+                        at()
+                    );
+                    ensure!(
+                        !(answers.in_turn.is_some() && send.at_once.together()),
                         "{}: the send `{of}` goes at once, so its answers are in no order \
                          for `in_turn`",
+                        at()
+                    );
+                    ensure!(
+                        answers.in_turn != Some(Some(false))
+                            || (send.count >= 3
+                                && send.to.is_none()
+                                && !answers.one_worker
+                                && self.workers.len() >= 2),
+                        "{}: no order of the answers of `{of}` breaks the turns",
                         at()
                     );
                     // An entry of one status leaves the send's other answers
@@ -802,6 +863,14 @@ impl Cell {
                         "{}: `took_ms` holds of every time",
                         at()
                     );
+                    ensure!(
+                        !answers.attempts.is_some_and(|bound| bound.holds_of_all()),
+                        "{}: `attempts` holds of every count",
+                        at()
+                    );
+                    if answers.attempts.is_some() {
+                        self.check_attempts_ids(of, &at)?;
+                    }
                     for (word, order) in [
                         ("ended_before", &answers.ended_before),
                         ("ended_after", &answers.ended_after),
@@ -817,7 +886,7 @@ impl Cell {
                         };
                         let other = target.send();
                         ensure!(
-                            read.contains(other) || open.contains(other),
+                            read.contains_key(other) || open.contains(other),
                             "{}: `answers.{word}` names no send `{other}`",
                             at()
                         );
@@ -934,6 +1003,429 @@ impl Cell {
         }
         Ok(())
     }
+
+    /// The HTTP headers the gateway checks for a request ID, in order, matching
+    /// `model_gateway`'s `--request-id-headers` flag and default list.
+    pub(crate) fn request_id_headers(&self) -> Vec<String> {
+        request_id_headers(&self.gateway.args)
+    }
+
+    fn check_attempts_ids(&self, of: &str, at: &impl Fn() -> String) -> Result<()> {
+        let has_grpc = self.workers.iter().any(Worker::speaks_grpc);
+        let id_headers = self.request_id_headers();
+        let mut ids = Vec::new();
+        for step in &self.script {
+            let Step::Send(send) = step else {
+                continue;
+            };
+            for (name, value) in &send.headers {
+                if name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) {
+                    ids.push(IdTemplate {
+                        send: &send.name,
+                        template: value,
+                        count: send.count,
+                        kind: "`x-request-id`",
+                    });
+                }
+            }
+            if send.to.is_none() {
+                match selected_request_id_header(send, &id_headers) {
+                    Some(SelectedRequestId::Known { name, value })
+                        if !name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) =>
+                    {
+                        ids.push(IdTemplate {
+                            send: &send.name,
+                            template: value,
+                            count: send.count,
+                            kind: "configured request-id header",
+                        });
+                    }
+                    Some(SelectedRequestId::Transport(name)) => {
+                        bail!(
+                            "{}: the gateway selects HTTP transport header `{name}` as its \
+                             request ID for send `{}`, so `attempts` cannot guarantee unique IDs \
+                             across requests",
+                            at(),
+                            send.name
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if has_grpc {
+                if let Some(rid) = send.body.as_ref().and_then(|body| body.get("rid")) {
+                    match rid {
+                        Value::Null => {}
+                        Value::String(text) if text.is_empty() => {
+                            ensure!(
+                                send.name != of,
+                                "{}: the send `{of}` carries an empty `body.rid`, and gRPC \
+                                 requests carry `body.rid` instead of `x-request-id`, so \
+                                 `attempts` cannot match its receipts",
+                                at()
+                            );
+                        }
+                        Value::String(text) => ids.push(IdTemplate {
+                            send: &send.name,
+                            template: text,
+                            count: send.count,
+                            kind: "gRPC `body.rid`",
+                        }),
+                        _ => {
+                            ensure!(
+                                send.name != of,
+                                "{}: the send `{of}` carries a non-string `body.rid`, and gRPC \
+                                 requests carry `body.rid` instead of `x-request-id`, so \
+                                 `attempts` cannot match its receipts",
+                                at()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for (i, left) in ids.iter().enumerate() {
+            if left.send == of
+                && left.count > 1
+                && !placeholders(left.template).contains(&REQUEST_NUMBER)
+            {
+                let note = if left.kind == "gRPC `body.rid`" {
+                    " (gRPC requests carry `body.rid` instead of `x-request-id`)"
+                } else {
+                    ""
+                };
+                bail!(
+                    "{}: the send `{of}` sends one literal {} on every request, so `attempts` \
+                     cannot tell its requests apart{note}",
+                    at(),
+                    left.kind
+                );
+            }
+            for right in &ids[i + 1..] {
+                if left.send != of && right.send != of {
+                    continue;
+                }
+                if left.send == right.send {
+                    if left.kind != right.kind && left.template != right.template {
+                        if let Some(shared) =
+                            cross_index_collision(left, right, has_grpc).with_context(at)?
+                        {
+                            bail!(
+                                "{}: the send `{of}` reuses `{shared}` across {} and {}, so \
+                                 `attempts` cannot tell its requests apart",
+                                at(),
+                                left.kind,
+                                right.kind
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if let Some(shared) = templates_collide(left, right, has_grpc).with_context(at)? {
+                    let (own, other) = if left.send == of {
+                        (left, right)
+                    } else {
+                        (right, left)
+                    };
+                    bail!(
+                        "{}: the send `{of}` shares `{shared}` ({}) with send `{}` ({}), so \
+                         `attempts` cannot tell their requests apart",
+                        at(),
+                        own.kind,
+                        other.send,
+                        other.kind
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+const DEFAULT_REQUEST_ID_HEADERS: [&str; 4] = [
+    crate::receipts::REQUEST_ID_HEADER,
+    "x-correlation-id",
+    "x-trace-id",
+    "request-id",
+];
+
+/// The HTTP headers the gateway checks for a request ID, in order, matching
+/// `model_gateway`'s `--request-id-headers` flag and default list.
+pub(crate) fn request_id_headers(args: &[String]) -> Vec<String> {
+    let mut headers = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--request-id-headers" {
+            i += 1;
+            while i < args.len() && !args[i].starts_with('-') {
+                headers.push(args[i].to_ascii_lowercase());
+                i += 1;
+            }
+        } else if let Some(value) = args[i].strip_prefix("--request-id-headers=") {
+            if !value.is_empty() {
+                headers.push(value.to_ascii_lowercase());
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if headers.is_empty() {
+        DEFAULT_REQUEST_ID_HEADERS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect()
+    } else {
+        headers
+    }
+}
+
+/// Header selected by the gateway's `--request-id-headers` precedence for a send.
+pub(crate) enum SelectedRequestId<'a> {
+    /// A header with a known template/value (explicit in `send.headers` or
+    /// injected by the harness such as `content-type: application/json`).
+    Known { name: &'a str, value: &'a str },
+    /// An HTTP transport header injected by the client (`host`, `content-length`)
+    /// whose value is chosen at send time, overriding any later configured header.
+    Transport(&'a str),
+}
+
+/// The first header in `id_headers` that the request will carry on the wire
+/// (including harness-injected `x-request-id`, `content-type`, `accept`, and
+/// client transport headers), returning `None` when the harness's generated
+/// `x-request-id` wins or no configured header is present.
+pub(crate) fn selected_request_id_header<'a>(
+    send: &'a SendStep,
+    id_headers: &'a [String],
+) -> Option<SelectedRequestId<'a>> {
+    for configured in id_headers {
+        if let Some((name, value)) = send
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(configured))
+        {
+            return Some(SelectedRequestId::Known {
+                name: name.as_str(),
+                value: value.as_str(),
+            });
+        }
+        if configured.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) {
+            return None;
+        }
+        if configured.eq_ignore_ascii_case("content-type") {
+            return Some(SelectedRequestId::Known {
+                name: "content-type",
+                value: "application/json",
+            });
+        }
+        if configured.eq_ignore_ascii_case("accept") {
+            return Some(SelectedRequestId::Known {
+                name: "accept",
+                value: "*/*",
+            });
+        }
+        if configured.eq_ignore_ascii_case("host")
+            || configured.eq_ignore_ascii_case("content-length")
+        {
+            return Some(SelectedRequestId::Transport(configured.as_str()));
+        }
+    }
+    None
+}
+
+struct IdTemplate<'a> {
+    send: &'a str,
+    template: &'a str,
+    count: u32,
+    kind: &'static str,
+}
+
+const MAX_EXPAND_CHECK: u32 = 4096;
+
+fn fill_number(template: &str, number: u32) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once("${") {
+        let Some((name, behind)) = after.split_once('}') else {
+            break;
+        };
+        out.push_str(before);
+        if name == REQUEST_NUMBER {
+            out.push_str(&number.to_string());
+        } else {
+            out.push_str("${");
+            out.push_str(name);
+            out.push('}');
+        }
+        rest = behind;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn matches_template(literal: &str, template: &str, count: u32) -> Option<u32> {
+    if !placeholders(template).contains(&REQUEST_NUMBER) {
+        return (literal == template).then_some(0);
+    }
+    let (prefix, _) = template.split_once("${n}")?;
+    let after = literal.strip_prefix(prefix)?;
+    let max_digits = after.bytes().take_while(u8::is_ascii_digit).count().min(10);
+    (1..=max_digits).find_map(|len| {
+        let n = after[..len].parse::<u32>().ok()?;
+        (n < count && fill_number(template, n) == literal).then_some(n)
+    })
+}
+
+fn match_exact_or_derived(
+    candidate: &str,
+    other: &IdTemplate<'_>,
+    has_grpc: bool,
+    exclude_index: Option<u32>,
+) -> Option<String> {
+    if matches_template(candidate, other.template, other.count)
+        .is_some_and(|index| exclude_index != Some(index))
+    {
+        return Some(candidate.to_string());
+    }
+    if has_grpc {
+        for base in crate::receipts::derived_bases(candidate) {
+            if matches_template(base, other.template, other.count)
+                .is_some_and(|index| exclude_index != Some(index))
+            {
+                return Some(format!("{candidate} (derived from `{base}`)"));
+            }
+        }
+    }
+    None
+}
+
+fn literal_vs_template_collide(
+    literal: &IdTemplate<'_>,
+    templated: &IdTemplate<'_>,
+    has_grpc: bool,
+) -> Result<Option<String>> {
+    if let Some(found) = match_exact_or_derived(literal.template, templated, has_grpc, None) {
+        return Ok(Some(found));
+    }
+    if !has_grpc {
+        return Ok(None);
+    }
+    if let Some(found) = (0..templated.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+        let candidate = fill_number(templated.template, n);
+        match_exact_or_derived(&candidate, literal, true, None)
+    }) {
+        return Ok(Some(found));
+    }
+    ensure!(
+        templated.count <= MAX_EXPAND_CHECK,
+        "cannot verify that `{}` (count {}) does not overlap gRPC wire IDs derived from `{}` \
+         above {MAX_EXPAND_CHECK} requests",
+        templated.template,
+        templated.count,
+        literal.template
+    );
+    Ok(None)
+}
+
+fn templates_collide(
+    left: &IdTemplate<'_>,
+    right: &IdTemplate<'_>,
+    has_grpc: bool,
+) -> Result<Option<String>> {
+    if left.template == right.template {
+        return Ok(Some(fill_number(left.template, 0)));
+    }
+    let left_has_n = placeholders(left.template).contains(&REQUEST_NUMBER);
+    let right_has_n = placeholders(right.template).contains(&REQUEST_NUMBER);
+    match (left_has_n, right_has_n) {
+        (false, false) => Ok(match_exact_or_derived(left.template, right, has_grpc, None)
+            .or_else(|| match_exact_or_derived(right.template, left, has_grpc, None))),
+        (false, true) => literal_vs_template_collide(left, right, has_grpc),
+        (true, false) => literal_vs_template_collide(right, left, has_grpc),
+        (true, true) if !has_grpc => {
+            let (smaller, larger) = if left.count <= right.count {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            if let Some(found) = (0..smaller.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+                let candidate = fill_number(smaller.template, n);
+                matches_template(&candidate, larger.template, larger.count).map(|_| candidate)
+            }) {
+                return Ok(Some(found));
+            }
+            ensure!(
+                smaller.count <= MAX_EXPAND_CHECK,
+                "cannot verify that templated IDs `{}` (count {}) and `{}` (count {}) do not \
+                 collide above {MAX_EXPAND_CHECK} requests",
+                left.template,
+                left.count,
+                right.template,
+                right.count
+            );
+            Ok(None)
+        }
+        (true, true) => {
+            if let Some(found) = (0..left.count.min(MAX_EXPAND_CHECK))
+                .find_map(|n| {
+                    let candidate = fill_number(left.template, n);
+                    match_exact_or_derived(&candidate, right, true, None)
+                })
+                .or_else(|| {
+                    (0..right.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+                        let candidate = fill_number(right.template, n);
+                        match_exact_or_derived(&candidate, left, true, None)
+                    })
+                })
+            {
+                return Ok(Some(found));
+            }
+            ensure!(
+                left.count <= MAX_EXPAND_CHECK && right.count <= MAX_EXPAND_CHECK,
+                "cannot verify that templated IDs `{}` (count {}) and `{}` (count {}) do not \
+                 overlap above {MAX_EXPAND_CHECK} requests",
+                left.template,
+                left.count,
+                right.template,
+                right.count
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn cross_index_collision(
+    left: &IdTemplate<'_>,
+    right: &IdTemplate<'_>,
+    has_grpc: bool,
+) -> Result<Option<String>> {
+    if left.count <= 1 {
+        return Ok(None);
+    }
+    if let Some(found) = (0..left.count.min(MAX_EXPAND_CHECK))
+        .find_map(|n| {
+            let candidate = fill_number(left.template, n);
+            match_exact_or_derived(&candidate, right, has_grpc, Some(n))
+        })
+        .or_else(|| {
+            has_grpc.then(|| {
+                (0..right.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+                    let candidate = fill_number(right.template, n);
+                    match_exact_or_derived(&candidate, left, true, Some(n))
+                })
+            })?
+        })
+    {
+        return Ok(Some(found));
+    }
+    ensure!(
+        left.count <= MAX_EXPAND_CHECK,
+        "cannot verify that `{}` and `{}` do not collide across indices above \
+         {MAX_EXPAND_CHECK} requests",
+        left.template,
+        right.template
+    );
+    Ok(None)
 }
 
 /// Calls `read` with every text of a JSON value, at any depth.
