@@ -5725,6 +5725,7 @@ fn leads_indexed(
     let row_tests = tests.without_tried();
     let lead = candidates.iter().take(FOLD_LEAD);
     if !lead.clone().any(|c| row_tests.keeps(facts, c, cx)) {
+        exclusions.reserve(facts.tried.len(), cx.excluded.len());
         return None;
     }
     let ids = exclusions.prepare(facts.tried, cx.excluded);

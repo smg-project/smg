@@ -1363,3 +1363,68 @@ bindings:
     );
     assert!(!ex_buf.contains(&placed.encoders().first().expect("encoder").id));
 }
+
+#[test]
+fn lead_miss_reserves_without_filling_table() {
+    let spec = PolicySpec::preset("least_load").expect("preset validates");
+    let applied = AppliedSpec::validate(&spec).expect("spec validates");
+    let mut candidates = pool(8);
+    for c in &mut candidates {
+        c.health.healthy = false;
+    }
+    candidates[4].health.healthy = true;
+    candidates[7].health.healthy = true;
+    let excluded: Vec<WorkerId> = candidates[..5].iter().map(|c| c.id).collect();
+    let facts = RequestFacts::default();
+    let cx = Constraints {
+        excluded: &excluded,
+        ..Constraints::default()
+    };
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+
+    let before = id_set_fill_count();
+    let first = applied
+        .engine()
+        .decide(&facts, &pool_facts, &candidates, &cx, &mut scratch);
+    assert_eq!(
+        first
+            .pick()
+            .expect("row 7 survives")
+            .targets
+            .first()
+            .expect("a target")
+            .position,
+        7
+    );
+    assert_eq!(
+        id_set_fill_count() - before,
+        0,
+        "lead miss must reserve without filling the exclusion table"
+    );
+
+    candidates[4].health.healthy = false;
+    candidates[0].health.healthy = true;
+    let before = id_set_fill_count();
+    let second = applied
+        .engine()
+        .decide(&facts, &pool_facts, &candidates, &cx, &mut scratch);
+    assert_eq!(
+        second
+            .pick()
+            .expect("row 7 survives")
+            .targets
+            .first()
+            .expect("a target")
+            .position,
+        7
+    );
+    assert_eq!(
+        id_set_fill_count() - before,
+        1,
+        "healthy lead row must prepare the exclusion table once"
+    );
+}

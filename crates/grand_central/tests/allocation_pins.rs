@@ -24,8 +24,8 @@ use smg_grand_central::{
     document::{AppliedSpec, PolicySpec, PRESETS},
     engine::{
         AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, Engines,
-        Filter, LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target,
-        WorkerId,
+        Filter, Identity, LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource,
+        Target, WorkerId,
     },
     stages::{Lifecycle, NotTried},
     store::{
@@ -639,6 +639,45 @@ fn a_draw_without_not_tried_does_not_allocate_exclusion_storage() {
         allocations, 0,
         "draw without not-tried allocated exclusion storage"
     );
+}
+
+#[test]
+fn a_lead_miss_to_lead_hit_with_large_exclusions_allocates_nothing_after_warmup() {
+    for (preset, keyed) in [("manual", true), ("least_load", false)] {
+        let engine = engine_of(preset);
+        let mut view = fleet(8);
+        for row in &mut view {
+            row.health.healthy = false;
+        }
+        view[4].health.healthy = true;
+        view[7].health.healthy = true;
+        let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+        let mut req = facts(1);
+        if keyed {
+            req.session_key = Identity::hashed(1);
+        }
+        let mut cx = Constraints::default();
+        cx.excluded = &ids[0..5];
+        let mut scratch = Scratch::new();
+
+        // Lead rows 0..4 are all unhealthy, so `leads_indexed` misses and the
+        // staged pass filters `{4, 7}` linearly without filling the table.
+        let first = engine.decide(&req, &pool(8), &view, &cx, &mut scratch);
+        let pick = first.pick().expect("row 7 survives");
+        assert_eq!(pick.targets.first().expect("a target").position, 7);
+
+        // Next decision: row 0 becomes healthy (still excluded), reaching `prepare`.
+        view[4].health.healthy = false;
+        view[0].health.healthy = true;
+        let (decision, allocations) =
+            allocations_during(|| engine.decide(&req, &pool(8), &view, &cx, &mut scratch));
+        let pick = decision.pick().expect("row 7 survives");
+        assert_eq!(pick.targets.first().expect("a target").position, 7);
+        assert_eq!(
+            allocations, 0,
+            "{preset} (keyed={keyed}): lead miss to lead hit allocated exclusion storage"
+        );
+    }
 }
 
 #[test]
