@@ -1462,8 +1462,15 @@ mod tests {
             let elements = 3 * 630 * 768;
             // Prime this thread's float pool so `give_f32` retains the poisoned buffer.
             drop(scratch::take_f32_cap(16));
-            scratch::give_f32(vec![f32::from_bits(0x7fc0_1234); elements]);
+            let poisoned_nan = vec![f32::from_bits(0x7fc0_1234); elements];
+            let planted_nan = poisoned_nan.as_ptr();
+            scratch::give_f32(poisoned_nan);
             let first = processor.preprocess_video(&frames, &clip).unwrap();
+            assert_eq!(
+                first.encoder_input.as_f32().as_ptr(),
+                planted_nan,
+                "the NaN-poisoned buffer must be reused"
+            );
             let first_bits: Vec<u32> = first
                 .encoder_input
                 .as_f32()
@@ -1479,8 +1486,15 @@ mod tests {
                 first_bits[567 * 768..630 * 768].iter().all(|&b| b == 0),
                 "padding must be overwritten with +0.0"
             );
-            scratch::give_f32(vec![42.0_f32; elements]);
+            let poisoned_val = vec![42.0_f32; elements];
+            let planted_val = poisoned_val.as_ptr();
+            scratch::give_f32(poisoned_val);
             let second = processor.preprocess_video(&frames, &clip).unwrap();
+            assert_eq!(
+                second.encoder_input.as_f32().as_ptr(),
+                planted_val,
+                "the 42.0-poisoned buffer must be reused"
+            );
             let second_bits: Vec<u32> = second
                 .encoder_input
                 .as_f32()
@@ -1488,6 +1502,40 @@ mod tests {
                 .map(|v| v.to_bits())
                 .collect();
             assert_eq!(first_bits, second_bits);
+
+            // Second run with patch_size = 24 (> PATCH_STACK_BYTES) exercises the per-row writer
+            // branch on uncleared poisoned storage as well.
+            let cfg24: PreProcessorConfig = serde_json::from_value(serde_json::json!({
+                "patch_size": 24,
+                "video_processor_type": "Gemma4VideoProcessor"
+            }))
+            .unwrap();
+            let proc24 = Gemma4Processor::from_config_for(&cfg24, Modality::Video).unwrap();
+            let frames24 = vec![gradient(320, 240, 13); 2];
+            let elems24 = 2 * 630 * (24 * 24 * 3);
+            let clean24 = proc24.preprocess_video(&frames24, &clip).unwrap();
+            let clean24_bits: Vec<u32> = clean24
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let poisoned24 = vec![f32::from_bits(0x7fc0_1234); elems24];
+            let planted24 = poisoned24.as_ptr();
+            scratch::give_f32(poisoned24);
+            let dirty24 = proc24.preprocess_video(&frames24, &clip).unwrap();
+            assert_eq!(
+                dirty24.encoder_input.as_f32().as_ptr(),
+                planted24,
+                "the patch_size=24 poisoned buffer must be reused"
+            );
+            let dirty24_bits: Vec<u32> = dirty24
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(dirty24_bits, clean24_bits);
         })
         .join()
         .unwrap();
@@ -1523,7 +1571,8 @@ mod tests {
     #[test]
     fn distinct_channels_non_bicubic_filters_and_other_patch_sizes_stay_exact() {
         let clip = VideoClipOptions::sampled_at(2.0);
-        // 1. Distinct per-channel normalization takes the per-channel LUT path.
+        // 1. Distinct per-channel normalization takes the per-channel LUT path; check the whole
+        // tensor (all patches, rows, pixels with distinct RGB channels, and zero padding).
         let norm_cfg: PreProcessorConfig = serde_json::from_value(serde_json::json!({
             "do_normalize": true,
             "do_resize": false,
@@ -1533,27 +1582,53 @@ mod tests {
         }))
         .unwrap();
         let norm_proc = Gemma4Processor::from_config_for(&norm_cfg, Modality::Video).unwrap();
-        let pixels = gradient_rgb(96, 48, 5);
+        let (width, height) = (96_usize, 48_usize);
+        let pixels = gradient_rgb(width, height, 5);
+        // Confirm pixel (1, 0) carries three distinct bytes so channel swaps cannot pass.
+        assert_ne!(pixels[3], pixels[4]);
+        assert_ne!(pixels[4], pixels[5]);
         let frame_ref = RgbFrameRef {
-            width: 96,
-            height: 48,
+            width: width as u32,
+            height: height as u32,
             data: &pixels,
         };
         let norm_out = norm_proc
             .preprocess_video_rgb(&[frame_ref, frame_ref], &clip)
             .unwrap();
         let lut = pixel_norm(&norm_cfg).unwrap().table_f32();
-        let vals = norm_out.encoder_input.as_f32();
-        for c in 0..3 {
-            assert_eq!(
-                vals[[0, 0, c]].to_bits(),
-                lut[c][pixels[c] as usize].to_bits()
-            );
-            assert_eq!(
-                vals[[1, 0, c]].to_bits(),
-                lut[c][pixels[c] as usize].to_bits()
-            );
+        let video_params = Params::from_config(&norm_cfg, true).unwrap();
+        let (patch, patch_pixels) = (video_params.patch, video_params.patch_pixels());
+        let (grid_w, grid_h) = (width / patch, height / patch);
+        let frame_elems = video_params.max_patches() * patch_pixels;
+        let mut expected_frame = vec![0.0_f32; frame_elems];
+        for patch_y in 0..grid_h {
+            for patch_x in 0..grid_w {
+                for dy in 0..patch {
+                    for dx in 0..patch {
+                        for (channel, table) in lut.iter().enumerate() {
+                            let source = ((patch_y * patch + dy) * width + patch_x * patch + dx)
+                                * CHANNELS
+                                + channel;
+                            let index = (patch_y * grid_w + patch_x) * patch_pixels
+                                + (dy * patch + dx) * CHANNELS
+                                + channel;
+                            expected_frame[index] = table[pixels[source] as usize];
+                        }
+                    }
+                }
+            }
         }
+        let mut expected = Vec::with_capacity(2 * frame_elems);
+        expected.extend_from_slice(&expected_frame);
+        expected.extend_from_slice(&expected_frame);
+        let actual_bits: Vec<u32> = norm_out
+            .encoder_input
+            .as_f32()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let expected_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(actual_bits, expected_bits);
 
         // 2. Non-bicubic filters (Triangle = 2, Nearest = 0) never enter ClipBicubic::torch_aa.
         for resample in [0_u64, 2] {
