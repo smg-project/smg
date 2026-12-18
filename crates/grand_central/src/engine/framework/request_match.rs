@@ -1,7 +1,7 @@
 //! A binding that asks more of a request than its model and its phase.
 //!
-//! A binding's `match` may state facts of the request beside the model: the prompt's size
-//! (`prompt_tokens`), the tenant, the priority band, a header. It takes the requests every such
+//! A binding's `match` may state facts of the request beside the model, such as the prompt's size
+//! (`prompt_tokens`), the tenant, the priority band and a header. It takes the requests every such
 //! field holds for; the first binding in the document's order that takes a request decides it.
 //! The engine of such a document holds a table with no place in it ([`ByModel::asking`]): every
 //! lookup misses it, and the miss asks the bindings in order here. Under any other document a
@@ -110,8 +110,9 @@ impl HeaderAsked {
     }
 
     /// Whether the request of `facts` carries the header, with one of the values where the binding
-    /// names any. Request facts hold a header's value as text only. The request's value is searched
-    /// among the sorted values, so a long list costs one search wherever the match was written.
+    /// names any. A request's facts hold a header whose value is text, and no other. The request's
+    /// value is searched among the sorted values, so a long list costs one search wherever the
+    /// match was written.
     pub(super) fn carried_by(&self, facts: &RequestFacts<'_>) -> bool {
         let mut carried = facts.headers.iter();
         let Some(header) = carried.find(|header| header.name == self.at) else {
@@ -386,8 +387,8 @@ impl ByModel {
     }
 
     /// The place of the binding a request resolves to: the table's own answer where it holds
-    /// one, and the request's on a miss ([`Self::taker`]). Inlined, so a lookup pays one frame
-    /// for the table and none here.
+    /// one, and the request's on a miss ([`Self::taker`]). Inlined: each caller is out of line
+    /// or inside one that is, so a lookup pays one frame for the table and none here.
     #[inline(always)]
     fn find_of(&self, bindings: &[Entry], facts: &RequestFacts<'_>, phase: Phase) -> Option<usize> {
         self.find_or(bindings, facts.model, phase, || {
@@ -446,8 +447,8 @@ impl ByModel {
     }
 
     /// The first binding a request of `model` can take at a pair's prefill, for the model's
-    /// decode profile ([`Engine::first_decoder`]). Out of line, as [`Self::first_taker`] is,
-    /// but for its miss ([`Self::first_decoding`]).
+    /// decode profile ([`Engine::first_decoder`]). Out of line, as [`Self::first_taker`] is, and
+    /// that lookup but for its miss ([`Self::first_decoding`]).
     #[inline(never)]
     #[cfg(feature = "in-process")]
     fn first_decoder<'a, const CANARYS: bool>(
@@ -655,7 +656,8 @@ impl Engine {
     ///
     /// `None` under a document that states no request field, and where one of them asks a
     /// tenant, a header or the estimate: the engine's lookup then answers each request. Where
-    /// the engine makes a request's band, the band asked is the made one (`place::placed_cut`).
+    /// the engine makes a request's band, the band asked by size and band is the made one
+    /// (`place::placed_cut`).
     #[cfg(feature = "in-process")]
     pub(super) fn takers_at<T>(
         &self,
@@ -1268,7 +1270,7 @@ impl Engine {
     /// (`match.uncached_tokens`), which is one of the facts [`Self::matches_requests`] answers for.
     /// The engine's own placing call then takes the estimate of each request it makes under the
     /// document, once a call, and states it in the request's facts: one test of the byte the door
-    /// reads.
+    /// reads. A controller takes it of a single request's frame, where it decides the frame.
     #[cfg(feature = "in-process")]
     pub(crate) const fn matches_by_estimate(&self) -> bool {
         self.seat_flags & super::ESTIMATES != 0
@@ -1442,10 +1444,11 @@ impl Engine {
 /// key `"*"`) a priority and a cap. A document that neither states a priority nor reads one
 /// holds none.
 ///
-/// A request's band is made in two steps: the band it asks ([`Self::asked`]), then the cut to
-/// its tenant's cap ([`Self::cut`]), where the request enters a decision. Readers behind the
-/// cut read the cut band; a binding's match cuts the band it reads by itself, whatever facts
-/// it is asked (`ByModel::walked`).
+/// A request's band is made in two steps: the band it asks ([`Self::asked`]), read where the
+/// engine over worker lists states a request's facts and in a frame it asks a controller by;
+/// then the cut to its tenant's cap ([`Self::cut`]), where the request enters a decision.
+/// Readers behind the cut read the cut band; a binding's match cuts the band it reads by
+/// itself, whatever facts it is asked (`ByModel::walked`).
 #[cfg(feature = "in-process")]
 #[derive(Debug)]
 pub(crate) struct TenantBands {

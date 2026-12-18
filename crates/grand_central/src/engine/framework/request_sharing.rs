@@ -229,8 +229,8 @@ impl<'a> BesideAPair<'a> {
     /// The set of rows each profile reads, by the profile's place, for an engine whose host
     /// keeps a table of holders by profile ([`Engine::rows_apart`]): zero for a profile that
     /// reads the table a list keeps by its model, else a set's number from one for each later
-    /// profile of two that read rows of their own ([`Self::later_at`]); profiles named alike
-    /// share a set.
+    /// profile of two that read rows of their own ([`Self::later_at`]); later profiles named
+    /// alike share a set.
     ///
     /// A profile left at zero reads the list's own table rightly: each binding ahead of its own
     /// that shares a request with it names that profile, one named alike, or one that reads no

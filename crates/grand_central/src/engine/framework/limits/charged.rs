@@ -20,8 +20,8 @@ pub(super) enum Again {
 }
 
 /// Body size and a 16-bit cached estimate capped at the body size. The cached part is exact
-/// under 65,536 tokens; above that it rounds down in units that double per extra bit of body
-/// size ([`shift`]), an error of at most 1/32,768 of the body. Charge the rounded part as
+/// for bodies under 65,536 tokens; for longer bodies it rounds down in units that double per
+/// extra bit of body size ([`shift`]), an error of at most 1/32,768 of the body. Charge the rounded part as
 /// cached and the rest to the costlier uncached budget, so settlement corrects each input
 /// budget against exactly what was charged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
