@@ -1,18 +1,15 @@
 //! Runtime (dlopen) binding to libwebp's simple decoding API for WebP decode.
 //!
-//! The reference image loaders decode WebP with libwebp. The pure-Rust decoder
-//! the `image` crate brings produces the same pixels on the files checked, at
-//! five to ten times the cost of a JPEG of the same size; libwebp decodes them
-//! in the JPEG class. As with libjpeg-turbo, the library is loaded at RUNTIME
-//! by name, so the crate compiles everywhere with no build-time or link-time
-//! dependency: where the shared library is present the decode goes through
-//! it, where it is absent `decode_webp` returns `None` and the caller falls
-//! back to the pure-Rust decoder.
+//! The reference image loaders decode WebP with libwebp. The pure-Rust decoder the `image`
+//! crate brings produces the same pixels on the files checked, at five to ten times the cost of
+//! a JPEG of the same size; libwebp decodes them in the JPEG class. As with libjpeg-turbo, the
+//! library is loaded at RUNTIME by name, so the crate compiles everywhere with no build-time or
+//! link-time dependency: where it is present the decode goes through it, where it is absent
+//! `decode_webp` returns `None` and the caller falls back to the pure-Rust decoder.
 //!
-//! Only still images take this path. An animated file (the extended header's
-//! animation flag) is left to the fallback, which takes its first frame; a
-//! file whose header says it carries alpha is decoded as RGBA, the rest as
-//! RGB, the same image types the fallback produces for them.
+//! Only still images take this path. An animated file (the extended header's animation flag) is
+//! left to the fallback, which takes its first frame; a file whose header says it carries alpha
+//! is decoded as RGBA, the rest as RGB, the image types the fallback produces for them.
 //!
 //! This module is one of the crate's FFI surfaces (with `jpeg_turbo` and the
 //! optional `opencv_buffer`), so it locally overrides the workspace-wide
@@ -281,9 +278,8 @@ mod tests {
         assert_eq!(decoded_buffer_len(16383, 16383, 4), None);
     }
 
-    /// Where the library is present, a lossless file written by the `image`
-    /// crate's encoder decodes to the pixels it was given (lossless), and an
-    /// alpha file to RGBA; where it is absent both return `None`.
+    /// With the library present, a lossless file from the `image` crate's encoder decodes to the
+    /// pixels it was given and an alpha file to RGBA; with it absent both return `None`.
     #[test]
     fn a_lossless_file_round_trips_through_the_library_when_present() {
         use image::{codecs::webp::WebPEncoder, ImageEncoder, Rgb, Rgba};
@@ -325,10 +321,9 @@ mod tests {
         }
     }
 
-    /// A short frame (under the pool's lowest class) takes a kept buffer of
-    /// that class, so the next frame of the thread decodes into the buffer the
-    /// first one handed back; where the library is absent the decode returns
-    /// `None` and there is no buffer to keep.
+    /// A short frame (under the pool's lowest class) takes a kept buffer of that class, so the
+    /// thread's next frame decodes into the buffer the first handed back; with the library absent
+    /// the decode returns `None` and there is no buffer to keep.
     #[test]
     fn a_short_frame_takes_the_returned_buffer_again() {
         use image::{codecs::webp::WebPEncoder, ImageEncoder, Rgb};

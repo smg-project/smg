@@ -1,22 +1,22 @@
 //! Pixtral/Mistral3 Vision image processor implementation.
 //!
-//! This module implements the image preprocessing for Pixtral/Mistral3 models,
-//! matching the behavior of HuggingFace's `PixtralImageProcessor`.
+//! Image preprocessing for Pixtral/Mistral3 models, matching HuggingFace's
+//! `PixtralImageProcessor`.
 //!
 //! Key characteristics:
-//! - CLIP normalization: mean [0.48145466, 0.4578275, 0.40821073], std [0.26862954, 0.26130258, 0.27577711]
+//! - CLIP normalization: mean [0.48145466, 0.4578275, 0.40821073],
+//!   std [0.26862954, 0.26130258, 0.27577711]
 //! - Bicubic resampling for resize: the torchvision `uint8` antialiased kernel
 //!   the reference runs ([`resize_bicubic_torch_aa_rgb`])
 //! - Images resized to fit within the box `size` names: `longest_edge` for
 //!   both sides (default 1024), or its `height` and `width`
 //! - Output dimensions are multiples of patch_size (default 16)
 //! - No tiling - single image output per input
-//! - The output is the image's bytes with their normalization
-//!   ([`EncoderInput::U8`]): a float destination takes, per byte, the value
-//!   of the reference's fused rescale-and-normalize step. A batch of images
-//!   of different sizes is the one output in floats ([`EncoderInput::F32`]):
-//!   the reference pads such a batch to its largest image after normalizing,
-//!   with 0.0, a value no byte maps to
+//! - The output is the image's bytes with their normalization ([`EncoderInput::U8`]): a float
+//!   destination takes, per byte, the value of the reference's fused rescale-and-normalize
+//!   step. A batch of images of different sizes is the one output in floats
+//!   ([`EncoderInput::F32`]): the reference pads such a batch to its largest image after
+//!   normalizing, with 0.0, a value no byte maps to
 
 use std::{alloc::Layout, borrow::Cow, cell::RefCell, sync::Arc};
 
@@ -40,27 +40,22 @@ use crate::{
     },
 };
 
-/// Maximum batch pixel count (`batch_size * height * width`) that the
-/// `< 256 KiB` append road writes per pixel (`append_planes_direct`) instead
-/// of splitting planes and converting them in vector runs: below one 16-pixel
-/// AVX2 step, direct scalar conversion avoids vector setup overhead.
+/// Largest batch pixel count (`batch_size * height * width`) the `< 256 KiB` append road writes
+/// per pixel (`append_planes_direct`): below one 16-pixel AVX2 step, scalar avoids vector setup.
 const DIRECT_BF16_F32_MAX_PIXELS: usize = 15;
 
-/// Wire byte threshold matching `buffer_pool`'s smallest pooled class (256 KiB):
-/// wires below this threshold whose image planes fit inside
-/// [`WIRE_STRIP_PIXELS`] are taken empty via `buffer_pool::take_empty` and
-/// filled by appending each channel plane once, avoiding `try_take`'s zero-fill.
+/// 256 KiB, `buffer_pool`'s smallest pooled class: a smaller wire whose planes fit inside
+/// [`WIRE_STRIP_PIXELS`] is taken empty and filled by appending each plane, skipping zero-fill.
 const APPEND_WIRE_MAX_BYTES: usize = 256 * 1024;
 
 /// L1D-resident strip width (`3 * 8,192 = 24 KiB` across R, G and B).
 const WIRE_STRIP_PIXELS: usize = 8_192;
 
 thread_local! {
-    /// Reusable per-thread planar strip scratch, capped at
-    /// `3 * WIRE_STRIP_PIXELS` (24 KiB): used by `write_wire_images_striped`
-    /// and by `< 256 KiB` append planes between `STACK_SPLIT_MAX_PIXELS + 1`
-    /// and `WIRE_STRIP_PIXELS` pixels so calls avoid zero-filling a 24 KiB
-    /// stack array per request without retaining unbounded per-thread memory.
+    /// Per-thread planar strip scratch, capped at `3 * WIRE_STRIP_PIXELS` (24 KiB) so memory stays
+    /// bounded: used by `write_wire_images_striped` and by `< 256 KiB` append planes of
+    /// `STACK_SPLIT_MAX_PIXELS + 1` to `WIRE_STRIP_PIXELS` pixels, so calls skip a 24 KiB stack
+    /// zero-fill.
     static WIRE_STRIP_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -98,30 +93,24 @@ const DEFAULT_IMAGE_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
 /// Default normalization std values (CLIP)
 const DEFAULT_IMAGE_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 
-/// Default longest edge for resize
 const DEFAULT_LONGEST_EDGE: u32 = 1024;
 
-/// Default patch size
 const DEFAULT_PATCH_SIZE: u32 = 16;
 
 /// Pixtral/Mistral3 Vision image processor.
 ///
-/// This processor handles image preprocessing for Pixtral and Mistral3 vision models.
-/// Unlike tile-based processors (Phi3, LLaMA4), Pixtral processes images at their
-/// natural resolution (up to a maximum), preserving aspect ratio.
+/// Unlike tile-based processors (Phi3, LLaMA4), it processes images at their natural resolution
+/// (up to a maximum), preserving aspect ratio.
 #[derive(Debug, Clone)]
 pub struct PixtralProcessor {
     /// The box an image is fit into: the bounds of its height and its width
     max_size: (u32, u32),
     /// Patch size for calculating output dimensions
     patch_size: u32,
-    /// Normalization mean values
     image_mean: [f64; 3],
-    /// Normalization std values
     image_std: [f64; 3],
-    /// The byte-to-float map of the config's rescale and normalize steps, in
-    /// the reference's fused arithmetic; its channel block is one image plane
-    /// of the batch, set per call.
+    /// Byte-to-float map of the config's rescale and normalize steps, in the reference's fused
+    /// arithmetic; its channel block is one image plane of the batch, set per call.
     norm: PixelNorm,
     /// Precomputed AVX2 `bfloat16` interleaved-RGB plane formula where it
     /// reproduces `PixelNorm::table_f32` bit-for-bit.
@@ -129,8 +118,8 @@ pub struct PixtralProcessor {
     /// Precomputed `bfloat16` per-channel wire writer (reused by `< 256 KiB`
     /// append paths and non-x86 targets).
     bf16_writer: Option<Arc<WireWriter>>,
-    /// Precomputed `float32` per-channel wire writer (reused across calls with
-    /// zero per-request table allocation or formula verification).
+    /// Precomputed `float32` per-channel wire writer, reused across calls so a request allocates
+    /// no table and verifies no formula.
     f32_writer: Option<Arc<WireWriter>>,
 }
 
@@ -141,7 +130,6 @@ impl Default for PixtralProcessor {
 }
 
 impl PixtralProcessor {
-    /// Creates a new Pixtral processor with default settings.
     pub fn new() -> Self {
         Self::from_preprocessor_config(&PreProcessorConfig::default())
     }
@@ -154,7 +142,7 @@ impl PixtralProcessor {
         let side = |key: &str| config.size.as_ref().and_then(|s| s.get(key).copied());
         let square = |edge: u32| (edge, edge);
         // A zero side in `height`, `width` or `shortest_edge` names no box:
-        // the stock bound stands for it, as before these were read.
+        // the stock bound stands for it.
         let stock = (DEFAULT_LONGEST_EDGE, DEFAULT_LONGEST_EDGE);
         let or_stock = |(height, width): (u32, u32)| {
             if height == 0 || width == 0 {
@@ -169,7 +157,6 @@ impl PixtralProcessor {
             .or_else(|| side("shortest_edge").map(square).map(or_stock))
             .unwrap_or(stock);
 
-        // Patch size uses the new PatchSize type from config
         let patch_size = config.get_patch_size(DEFAULT_PATCH_SIZE as usize) as u32;
 
         let image_mean = config
@@ -204,12 +191,10 @@ impl PixtralProcessor {
         }
     }
 
-    /// The processor of a tower that merges `merge` x `merge` patches into
-    /// one token: the image is sized to whole merged patches and counted by
-    /// them, as the reference processor hands the merged patch to its image
-    /// processor. A merged patch larger than a side of the box is refused:
-    /// the image is fitted into the box and each side rounded up to whole
-    /// merged patches, so a resized side stays under its bound plus one
+    /// The processor of a tower that merges `merge` x `merge` patches into one token: the image
+    /// is sized to whole merged patches and counted by them, as the reference does. A merged
+    /// patch larger than a side of the box is refused: the image is fitted into the box and each
+    /// side rounded up to whole merged patches, so a resized side stays under its bound plus one
     /// merged patch, less than twice the box.
     pub(crate) fn with_patch_merge(mut self, merge: u32) -> Result<Self, TransformError> {
         let (max_height, max_width) = self.max_size;
@@ -244,14 +229,14 @@ impl PixtralProcessor {
         let (max_height, max_width) = self.max_size;
         let patch_size = self.patch_size;
 
-        // Calculate ratio for scaling down (only if a side is over its bound)
+        // Scale down only if a side is over its bound.
         let ratio = f64::max(
             height as f64 / max_height as f64,
             width as f64 / max_width as f64,
         );
 
         let (new_height, new_width) = if ratio > 1.0 {
-            // Scale down using floor to ensure we don't exceed max_size
+            // floor, so as not to exceed max_size
             let new_height = (height as f64 / ratio).floor() as u32;
             let new_width = (width as f64 / ratio).floor() as u32;
             (new_height, new_width)
@@ -259,12 +244,10 @@ impl PixtralProcessor {
             (height, width)
         };
 
-        // Calculate number of patches in each dimension
-        // Using: num_tokens = (dim - 1) / patch_size + 1 (i.e., ceiling division)
+        // Patches per dimension: ceiling division, `(dim - 1) / patch_size + 1`.
         let num_height_tokens = (new_height.max(1) - 1) / patch_size + 1;
         let num_width_tokens = (new_width.max(1) - 1) / patch_size + 1;
 
-        // Final size is patches * patch_size
         (
             num_height_tokens * patch_size,
             num_width_tokens * patch_size,
@@ -299,14 +282,12 @@ impl PixtralProcessor {
         Ok(())
     }
 
-    /// Writes a same-size batch directly into a pooled `[B, 3, H, W]` wire
-    /// buffer in `bfloat16` or `float32` without allocating or zero-filling an
-    /// intermediate planar byte buffer. Returns `None` for `uint8`, `float16`,
-    /// mixed-size batches, and representable multi-image batches where a
-    /// trailing image needs RGB conversion or resizing (`batch_tail_allocates`);
-    /// all of these fall back to [`VisionPreProcessor::preprocess`]. Empty
-    /// inputs and overflowing/unrepresentable same-size wires are refused
-    /// directly ahead of the tail guard.
+    /// Writes a same-size batch directly into a pooled `[B, 3, H, W]` wire buffer in `bfloat16`
+    /// or `float32`, with no intermediate planar byte buffer or zero-fill. Returns `None` for
+    /// `uint8`, `float16`, mixed-size batches, and representable multi-image batches where a
+    /// trailing image needs RGB conversion or resizing (`batch_tail_allocates`); these fall back
+    /// to [`VisionPreProcessor::preprocess`]. Empty inputs and overflowing or unrepresentable
+    /// same-size wires are refused here, ahead of the tail guard.
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
@@ -325,9 +306,8 @@ impl PixtralProcessor {
         {
             return None;
         }
-        // Refuse empty inputs ahead of layout validation, the batch guard, and
-        // any storage reservation, delegating to `self.resized` so the error
-        // matches `preprocess`.
+        // Refuse empty inputs ahead of layout validation, the batch guard and any storage
+        // reservation; `self.resized` gives the same error as `preprocess`.
         if let Some(empty) = images
             .iter()
             .find(|image| image.width() == 0 || image.height() == 0)
@@ -336,19 +316,16 @@ impl PixtralProcessor {
                 return Some(Err(err));
             }
         }
-        // Validate the wire's byte length and allocation layout once ahead of
-        // the batch tail guard and `images[0]` resize so overflowing or
-        // unrepresentable batches return `ReserveRefused` instead of falling
-        // back to `preprocess`'s infallible allocation.
+        // Validate the wire's byte length and layout ahead of the tail guard and `images[0]`
+        // resize, so overflowing or unrepresentable batches return `ReserveRefused` instead of
+        // falling back to `preprocess`'s infallible allocation.
         let wire_layout = match validated_wire_layout(images.len(), max_height, max_width, dtype) {
             Ok(layout) => layout,
             Err(err) => return Some(Err(err)),
         };
-        // On a multi-image batch, `write_same_size_wire` holds the whole batch
-        // wire live while walking `images[1..]`. Decline to the two-pass road
-        // whenever any trailing image needs RGB conversion or resizing so zero
-        // trailing-image allocations occur while the wire is held, on any
-        // target and under any parallelism.
+        // `write_same_size_wire` holds the whole batch wire live while walking `images[1..]`, so
+        // decline to the two-pass road when any trailing image needs RGB conversion or
+        // resizing: no trailing-image allocation occurs while the wire is held.
         if batch_tail_allocates(images, max_height, max_width) {
             return None;
         }
@@ -368,9 +345,8 @@ impl PixtralProcessor {
             channel_block: plane,
             ..self.norm
         };
-        // Prepare the first image before taking the wire so a large source
-        // conversion (e.g. grayscale -> RGB) and resize finish and drop before
-        // the output wire buffer is reserved.
+        // Prepare the first image before taking the wire, so a large source conversion (e.g.
+        // grayscale -> RGB) and resize finish and drop before the wire buffer is reserved.
         let first = self.resized(images[0])?;
         let total_pixels = batch_size.saturating_mul(plane);
         let wire = if total < APPEND_WIRE_MAX_BYTES && plane <= WIRE_STRIP_PIXELS {
@@ -558,8 +534,8 @@ impl PixtralProcessor {
         })
     }
 
-    /// One image's RGB bytes at its size behind its resize. An image already
-    /// at its target size passes through, as the reference's resize does.
+    /// One image's RGB bytes at its size behind its resize; an image already at its target size
+    /// passes through, as the reference's resize does.
     fn resized<'a>(&self, image: &'a DynamicImage) -> Result<Cow<'a, [u8]>, TransformError> {
         let (width, height, rgb) = rgb_bytes(image);
         let (target_h, target_w) = self.get_resize_output_size(height as u32, width as u32);
@@ -573,9 +549,8 @@ impl PixtralProcessor {
     }
 }
 
-/// Validates the byte arithmetic and allocation layout of a
-/// `[batch_size, 3, height, width]` wire buffer, returning
-/// `(plane, image_bytes, total)` or `TransformError::ReserveRefused`.
+/// Validates the byte arithmetic and allocation layout of a `[batch_size, 3, height, width]`
+/// wire buffer, returning `(plane, image_bytes, total)` or `TransformError::ReserveRefused`.
 fn validated_wire_layout(
     batch_size: usize,
     height: usize,
@@ -602,10 +577,9 @@ fn validated_wire_layout(
     Ok((plane, image_bytes, total))
 }
 
-/// Returns `true` when `images.len() >= 2` and any trailing image
-/// (`images[1..]`) needs RGB conversion or resizing. Declining those batches
-/// to the two-pass road guarantees zero trailing-image allocations while the
-/// batch wire is live, on every target and under any parallelism.
+/// `true` when `images.len() >= 2` and any trailing image (`images[1..]`) needs RGB conversion
+/// or resizing. The caller declines such batches to the two-pass road, so no trailing-image
+/// allocation occurs while the batch wire is live.
 fn batch_tail_allocates(images: &[&DynamicImage], height: usize, width: usize) -> bool {
     images.len() >= 2
         && images[1..].iter().any(|image| {
@@ -622,13 +596,12 @@ fn split_planes(rgb: &[u8], planes: &mut [u8]) {
     RgbSplitter::detect().split(rgb, r_plane, g_plane, b_plane);
 }
 
-/// Maximum image pixel count split on the stack inside the append helpers so
-/// small images (`<= 1,024` px) allocate zero heap scratch on a fresh thread.
+/// Largest image pixel count split on the stack in the append helpers, so small images
+/// (`<= 1,024` px) allocate no heap scratch on a fresh thread.
 const STACK_SPLIT_MAX_PIXELS: usize = 1_024;
 
-/// Splits `resized` once into three contiguous channel slices via `splitter`
-/// (on the stack for `<= STACK_SPLIT_MAX_PIXELS` so small images allocate no
-/// heap scratch; in `WIRE_STRIP_SCRATCH` above that) and runs `f(r, g, b)`.
+/// Splits `resized` once into three contiguous channel slices via `splitter` (on the stack for
+/// `<= STACK_SPLIT_MAX_PIXELS`, in `WIRE_STRIP_SCRATCH` above that) and runs `f(r, g, b)`.
 #[inline]
 fn with_split_planes(resized: &[u8], splitter: RgbSplitter, f: impl FnOnce(&[u8], &[u8], &[u8])) {
     let plane = resized.len() / 3;
@@ -652,9 +625,8 @@ fn with_split_planes(resized: &[u8], splitter: RgbSplitter, f: impl FnOnce(&[u8]
     }
 }
 
-/// Appends all three channels of interleaved RGB `pixels` as three contiguous
-/// planes into `wire` directly from `norm`, without zero-filling `wire` or
-/// building a channel table.
+/// Appends all three channels of interleaved RGB `pixels` as three contiguous planes into `wire`
+/// directly from `norm`, without zero-filling `wire` or building a channel table.
 fn append_planes_direct(
     wire: &mut Vec<u8>,
     pixels: &[[u8; 3]],
@@ -680,8 +652,8 @@ fn append_planes_direct(
     }
 }
 
-/// Appends one channel plane through `writer` into `wire` in 256-pixel chunks
-/// using caller-provided `out` (1 KiB) so `writer.write_run` runs AVX2 strips.
+/// Appends one channel plane through `writer` into `wire` in 256-pixel chunks via the
+/// caller's `out` (1 KiB), so `writer.write_run` runs AVX2 strips.
 #[inline]
 fn append_writer_plane(
     wire: &mut Vec<u8>,
@@ -699,12 +671,9 @@ fn append_writer_plane(
 }
 
 impl VisionPreProcessor for PixtralProcessor {
-    /// Bytes for every single image and same-size batch, the forms a
-    /// destination that normalizes on device takes. A batch of images of
-    /// different sizes is the exception: the reference pads it after
-    /// normalizing, with 0.0, which no byte expresses, so that batch is
-    /// floats ([`EncoderInput::F32`]) and such a destination has no bytes to
-    /// take for it.
+    /// Bytes for every single image and same-size batch, the forms a destination that normalizes
+    /// on device takes. A batch of different sizes is floats (see the module header), so such a
+    /// destination has no bytes to take for it.
     fn emits_pixel_bytes(&self) -> bool {
         true
     }
@@ -723,9 +692,8 @@ impl VisionPreProcessor for PixtralProcessor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
 
-        // Every image's size behind its resize, read ahead of the pixel work:
-        // a batch of one size is written once, into storage taken for all of
-        // it.
+        // Every image's size behind its resize, read ahead of the pixel work: a batch of one
+        // size is written once, into storage taken for all of it.
         let sizes: Vec<_> = images
             .iter()
             .map(|image| self.resized_size(image))
@@ -745,13 +713,10 @@ impl VisionPreProcessor for PixtralProcessor {
             ..self.norm
         };
         let encoder_input = if sizes.iter().all(|size| *size == (max_height, max_width)) {
-            // Every image at the batch's size: the bytes. One image's planes
-            // are its tensor, taken behind its resize and holding exactly its
-            // length: a cache that charges an entry its length can keep it. A
-            // larger batch's storage comes from the pool a sent tensor's bytes
-            // go back to, each image's planes written into its part of it; one
-            // shorter than the pool's smallest class is served and kept by
-            // that class.
+            // Every image at the batch's size: the bytes. One image's planes are its tensor,
+            // holding exactly its length: a cache that charges an entry its length can keep it.
+            // A larger batch's storage comes from the pool a sent tensor's bytes go back to; one
+            // shorter than the pool's smallest class is served and kept by that class.
             let batch = if let [image] = images {
                 let (planes, _) = self.planes_of(image)?;
                 feature_token_counts
@@ -772,11 +737,10 @@ impl VisionPreProcessor for PixtralProcessor {
                 norm,
             )
         } else {
-            // Images of different sizes: the reference pads the batch to its
-            // largest image (top-left aligned) after normalizing, so the
-            // padding is 0.0, a value no byte maps to. The batch is the
-            // floats: every byte through the table a float destination would
-            // apply, 0.0 beyond each image's own grid.
+            // Images of different sizes: the reference pads the batch to its largest image
+            // (top-left aligned) after normalizing, so the padding is 0.0. The batch is floats:
+            // every byte through the table a float destination would apply, 0.0 beyond each
+            // image's own grid.
             let mut planes = Vec::with_capacity(batch_size);
             for image in images {
                 planes.push(self.planes_of(image)?);
@@ -833,7 +797,6 @@ impl VisionPreProcessor for PixtralProcessor {
         let (target_h, target_w) = self.get_resize_output_size(height, width);
         let patch_size = self.patch_size;
 
-        // Number of tokens = num_patches_h * num_patches_w
         let num_patches_h = target_h / patch_size;
         let num_patches_w = target_w / patch_size;
         Ok((num_patches_h * num_patches_w) as usize)
@@ -844,7 +807,7 @@ impl VisionPreProcessor for PixtralProcessor {
     }
 
     fn get_processed_size(&self) -> Option<(u32, u32)> {
-        // Pixtral has dynamic size based on input
+        // The size depends on the input.
         None
     }
 }
@@ -923,8 +886,7 @@ mod tests {
     fn test_resize_output_size_small_image() {
         let processor = PixtralProcessor::new();
 
-        // Small image that doesn't need resizing - just pad to patch boundary
-        // 100x100 -> patches: ceil(100/16) = 7, output: 7*16 = 112
+        // No resize needed: padded up to the patch boundary, ceil(100/16) * 16 = 112.
         let (h, w) = processor.get_resize_output_size(100, 100);
         assert_eq!((h, w), (112, 112));
     }
@@ -933,11 +895,7 @@ mod tests {
     fn test_resize_output_size_large_image() {
         let processor = PixtralProcessor::new();
 
-        // Large image that needs resizing
-        // 2048x1024: ratio = 2048/1024 = 2.0
-        // scaled: 2048/2 = 1024, 1024/2 = 512
-        // patches h: ceil(1024/16) = 64, patches w: ceil(512/16) = 32
-        // output: 64*16 = 1024, 32*16 = 512
+        // Needs resizing: 2048x1024 scales by 2.0 to 1024x512, already whole patches.
         let (h, w) = processor.get_resize_output_size(2048, 1024);
         assert_eq!((h, w), (1024, 512));
     }
@@ -946,11 +904,7 @@ mod tests {
     fn test_resize_output_size_at_limit() {
         let processor = PixtralProcessor::new();
 
-        // Image exactly at limit
-        // 1024x768: ratio = max(1024/1024, 768/1024) = 1.0
-        // No resize needed
-        // patches h: ceil(1024/16) = 64, patches w: ceil(768/16) = 48
-        // output: 64*16 = 1024, 48*16 = 768
+        // Exactly at the limit: ratio 1.0, no resize; whole patches (64 x 48).
         let (h, w) = processor.get_resize_output_size(1024, 768);
         assert_eq!((h, w), (1024, 768));
     }
@@ -962,17 +916,14 @@ mod tests {
 
         let (planes, size) = processor.planes_of(&image).unwrap();
 
-        // 200x150 -> patches h: ceil(150/16) = 10, patches w: ceil(200/16) = 13
-        // output: 10*16 = 160, 13*16 = 208
+        // 200x150 pads to 10 x 13 patches: 160x208.
         assert_eq!(size, (160, 208));
         assert_eq!(planes.len(), 3 * 160 * 208);
     }
 
-    /// Two images of different sizes: the batch is padded to the larger
-    /// grid, and the padding is the 0.0 the reference writes after
-    /// normalizing, so the batch is floats; inside its own grid every image
-    /// holds the values its bytes map to (the same values its single-image
-    /// byte form takes).
+    /// Two images of different sizes make a float batch padded to the larger grid with the 0.0
+    /// the reference writes after normalizing; inside its grid an image holds the values its
+    /// single-image byte form takes.
     #[test]
     fn a_mixed_size_batch_is_floats_padded_with_the_references_zero() {
         let processor = PixtralProcessor::new();
@@ -983,9 +934,7 @@ mod tests {
             .preprocess(&images.iter().collect::<Vec<_>>())
             .unwrap();
 
-        // First image: 150x200 -> 160x208
-        // Second image: 100x300 -> 112x304 (ceil(100/16)=7, ceil(300/16)=19)
-        // Batch padded to max: 160x304
+        // First image 150x200 -> 160x208; second 100x300 -> 112x304; batch padded to 160x304.
         assert_eq!(result.encoder_input.shape(), &[2, 3, 160, 304]);
         assert_eq!(result.feature_token_counts, vec![130, 133]);
         let Some(ModelSpecificValue::IntTensor { data, shape }) =
@@ -1096,10 +1045,8 @@ mod tests {
         );
     }
 
-    /// The reference's rule on a mixed-size batch of solid images, written
-    /// out: inside its grid an image holds the fused normalize value of its
-    /// level (the bits the single-image test above pins), beyond it +0.0;
-    /// the bfloat16 wire carries the same zeros.
+    /// A mixed-size batch of solid images: inside its grid an image holds its level's fused
+    /// normalize value (the bits the single-image test pins), beyond it +0.0, on bfloat16 too.
     #[test]
     fn a_mixed_size_batch_of_solid_images_takes_the_references_values() {
         let processor = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
@@ -1146,7 +1093,6 @@ mod tests {
     fn test_normalization_values() {
         let processor = PixtralProcessor::new();
 
-        // Verify CLIP normalization values
         assert!((processor.image_mean[0] - 0.48145466).abs() < 1e-6);
         assert!((processor.image_mean[1] - 0.4578275).abs() < 1e-6);
         assert!((processor.image_mean[2] - 0.40821073).abs() < 1e-6);
@@ -1200,10 +1146,9 @@ mod tests {
         assert!(matches!(result, Err(TransformError::EmptyBatch)));
     }
 
-    /// A byte maps to the value the reference's fused rescale-and-normalize
-    /// step gives it: `(byte - mean * 255) / (std * 255)` in `f32`, two
-    /// roundings, not the three of a rescale followed by a normalize. The
-    /// bits are the reference processor's on solid 16x16 images.
+    /// A byte maps to the reference's fused value `(byte - mean * 255) / (std * 255)` in `f32`:
+    /// two roundings, not the three of a rescale then a normalize; the bits are the reference's
+    /// on solid 16x16 images.
     #[test]
     fn a_solid_image_takes_the_fused_normalize_values_of_the_reference() {
         let processor = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
@@ -1229,11 +1174,9 @@ mod tests {
         }
     }
 
-    /// The pixel values of the reference processor, bit for bit, in `f32`
-    /// and as the bfloat16 wire: an image at its own size (the table alone),
-    /// one the grid rounds up (an upscale to the next patch multiple) and one
-    /// over the longest edge (a downscale with the antialiased kernel). The
-    /// digests are SHA-256 of the reference's `pixel_values` bytes.
+    /// The reference's pixels bit for bit, in `f32` and on the bfloat16 wire: at its own size,
+    /// rounded up to the grid, and downscaled over the longest edge. Digests are SHA-256 of its
+    /// `pixel_values` bytes.
     #[test]
     fn pixels_match_the_reference_processor() {
         let processor = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
@@ -1283,13 +1226,9 @@ mod tests {
         }
     }
 
-    /// One-pass `preprocess_wire` matches two-pass `preprocess` + `write_as`
-    /// bit-for-bit across all wire roads (`<= 15` batch pixels direct,
-    /// `< 256 KiB` append with `plane <= WIRE_STRIP_PIXELS`, and pooled
-    /// formula/striped writes above either bound), passthrough (`patch_size = 1`)
-    /// and resized (`patch_size = 16`), every color type, batches of 1/2/10,
-    /// mixed-size fallback (`None`), `Float16`/`Uint8` decline (`None`), and
-    /// empty-image refusals in the middle and at the end of a batch.
+    /// One-pass `preprocess_wire` matches two-pass `preprocess` + `write_as` bit for bit on
+    /// every wire road, passthrough and resized, every color type and batches of 1/2/10, with
+    /// its `None` declines and empty-image refusals.
     #[test]
     fn pixtral_one_pass_wire_matches_two_pass_across_sizes_color_types_dtypes_and_batches() {
         let default_proc = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
@@ -1492,12 +1431,9 @@ mod tests {
         }
     }
 
-    /// Pins each wire road by road counter and exact output bytes: `Float16`
-    /// is declined (`None`, zero one-pass road hits) so the two-pass road
-    /// serves it; `BFloat16`/`Float32` route `<= 15` px direct and `>= 16` px
-    /// vectorized/striped (covering `< 256 KiB` `take_empty` plane appends and
-    /// `>= 256 KiB` pooled writes), and a smaller dark image after a large
-    /// bright image reads no stale bytes from `WIRE_STRIP_SCRATCH`.
+    /// Pins each wire road by counter and exact bytes: `Float16` is declined to the two-pass
+    /// road; `BFloat16`/`Float32` go direct at `<= 15` px, vectorized/striped from 16 px; a
+    /// smaller image after a large one reads no stale `WIRE_STRIP_SCRATCH` bytes.
     #[test]
     fn pixtral_wire_road_bounds_and_scratch_reuse() {
         let mut unit_cfg = checkpoint_config();
@@ -1645,13 +1581,8 @@ mod tests {
         }
     }
 
-    /// Pins the exact `plane <= WIRE_STRIP_PIXELS` (8,192 vs 8,193) append/bounded
-    /// boundary on a cold thread for both `bfloat16` and `float32`: `8,192` px
-    /// enters `append_wire_images_striped` with `<= 24,576 B` retained scratch
-    /// capacity, while `8,193` px bypasses the append road into the bounded writer
-    /// (`0 B` scratch under `PatchFormula`, `24,576 B` under
-    /// `write_wire_images_striped`), and sequential growing requests on one thread
-    /// never double scratch capacity past `24,576 B`.
+    /// Pins the `plane <= WIRE_STRIP_PIXELS` append/bounded boundary (8,192 vs 8,193 px) on a
+    /// cold thread for `bfloat16` and `float32`; scratch stays within `24,576 B`.
     #[test]
     fn pixtral_append_road_cuts_off_between_8192_and_8193_pixels() {
         let mut unit_cfg = checkpoint_config();
@@ -1767,13 +1698,8 @@ mod tests {
         });
     }
 
-    /// Unrepresentable and overflowing same-size wire layouts (`1x1` with
-    /// `patch_size = 1 << 30`: single `float32` 12 EiB exceeding `isize::MAX`,
-    /// 2-image `bfloat16`/`float32`, and 3-image `bfloat16`/`float32` whose
-    /// trailing images would otherwise allocate) are refused with
-    /// `ReserveRefused` ahead of `batch_tail_allocates` and before resizing
-    /// `images[0]`, while `uint8`/`float16`, empty-image refusals, and
-    /// representable allocating-tail batches keep their expected roads.
+    /// Unrepresentable or overflowing same-size wires (`1x1`, `patch_size = 1 << 30`) are refused
+    /// with `ReserveRefused` ahead of `batch_tail_allocates` and before resizing `images[0]`.
     #[test]
     fn pixtral_wire_refuses_unrepresentable_layout_before_resize() {
         let cfg = PreProcessorConfig {
