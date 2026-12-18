@@ -350,7 +350,7 @@ impl HeldLoads {
                 continue;
             };
             let mut ranks = BTreeMap::<_, (f64, f64)>::new();
-            for row in &report.loads {
+            for row in report.current_ranks() {
                 let (running, waiting) = ranks.entry(row.dp_rank).or_default();
                 *running += f64::from(row.num_running_reqs);
                 *waiting += f64::from(row.num_waiting_reqs);
