@@ -81,6 +81,15 @@ fn is_result(status: &str) -> bool {
     persistence_utils::is_result_status(status)
 }
 
+/// Only the work itself writes `completed`, `incomplete`, or `failed` with output item ids;
+/// an external close rewrites the open record, whose `output` is empty.
+fn is_own_terminal(raw: &Value) -> bool {
+    let status = raw["status"].as_str().unwrap_or("");
+    let has_id = |item: &Value| item["id"].as_str().is_some_and(|id| !id.is_empty());
+    let output = raw["output"].as_array();
+    is_result(status) || (status == "failed" && output.is_some_and(|v| v.iter().any(has_id)))
+}
+
 /// The in-flight background responses of this gateway.
 pub(crate) struct BackgroundResponses {
     running: Mutex<HashMap<String, Entry>>,
@@ -259,7 +268,9 @@ pub(crate) async fn finish_unstored(
     request_context: Option<StorageRequestContext>,
 ) {
     raw["store"] = json!(false);
-    match transition(storage, id, request_context, |_| raw).await {
+    let status = raw["status"].as_str().unwrap_or("").to_string();
+    let write = |_| raw.clone();
+    match transition_retrying(storage, id, &status, request_context, STATUS_WATCH, write).await {
         Ok(Transition::Moved(_)) => debug!(
             response_id = %id,
             "Unstored background response finished; its record is kept for the polling window"
@@ -415,21 +426,20 @@ pub(crate) fn spawn_unstored_sweeper(
     })
 }
 
-/// Retry storage errors within `window`, waiting `every` between attempts.
+/// Retry storage errors within [`terminal_write_window`], waiting `every` between attempts.
 /// Warn on the first retry. The caller logs the outcome.
-async fn set_stored_status_retrying(
+async fn transition_retrying(
     storage: &Arc<dyn ResponseStorage>,
     id: &str,
     status: &str,
-    error: Option<Value>,
     request_context: Option<StorageRequestContext>,
     every: Duration,
-    window: Duration,
+    mut next: impl FnMut(Value) -> Value,
 ) -> Result<Transition, ResponseStorageError> {
-    let deadline = tokio::time::Instant::now() + window;
+    let deadline = tokio::time::Instant::now() + terminal_write_window(every);
     let mut attempts = 0u32;
     loop {
-        match set_stored_status(storage, id, status, error.clone(), request_context.clone()).await {
+        match transition(storage, id, request_context.clone(), &mut next).await {
             Ok(transition) => return Ok(transition),
             Err(e) if tokio::time::Instant::now() < deadline => {
                 if attempts == 0 {
@@ -488,10 +498,8 @@ async fn close_retrying(
     request_context: Option<StorageRequestContext>,
     every: Duration,
 ) {
-    let window = terminal_write_window(every);
-    match set_stored_status_retrying(storage, id, status, error, request_context, every, window)
-        .await
-    {
+    let write = |raw| with_status(raw, status, error.clone());
+    match transition_retrying(storage, id, status, request_context, every, write).await {
         Ok(Transition::Moved(_)) => {}
         Ok(Transition::Terminal(raw)) => debug!(
             response_id = %id,
@@ -691,8 +699,8 @@ async fn drive_watching<F>(
             info!(response_id = %id, "Background response cancelled");
             close_retrying(&storage, &id, "cancelled", None, request_context, watch).await;
         }
-        status = closed_elsewhere => {
-            if is_result(&status) {
+        (status, own_terminal) = closed_elsewhere => {
+            if own_terminal {
                 warn!(response_id = %id, status = %status, "Background response stored its result but its work did not end within the terminal write window; the work is dropped");
             } else {
                 info!(response_id = %id, status = %status, "Background response was closed elsewhere; its work is dropped");
@@ -705,8 +713,10 @@ async fn drive_watching<F>(
                     "code": "server_error",
                     "message": "The response ended without a stored result",
                 });
-                let window = terminal_write_window(watch);
-                match set_stored_status_retrying(&storage, &id, "failed", Some(error), request_context, watch, window).await {
+                let write = |raw| with_status(raw, "failed", Some(error.clone()));
+                match transition_retrying(&storage, &id, "failed", request_context, watch, write)
+                    .await
+                {
                     Ok(Transition::Terminal(_)) => debug!(response_id = %id, "Background response finished"),
                     Ok(Transition::Moved(_)) => {
                         warn!(response_id = %id, "Background response ended without a stored result; marked failed");
@@ -744,7 +754,7 @@ async fn drive_watching<F>(
 pub(crate) const DELETED: &str = "deleted";
 
 /// Return [`DELETED`] only if a record seen at the start of the run or on a watch tick disappears.
-/// Retry read errors on the next tick. Return terminal statuses immediately unless [`is_result`]
+/// Retry read errors on the next tick. Return terminal statuses immediately unless [`is_own_terminal`]
 /// identifies the work's own result. Linking conversation items takes at least two more store
 /// round trips. Keep watching for deletion and return a result status only after
 /// [`terminal_write_window`] has elapsed since the first read of a result.
@@ -754,7 +764,7 @@ async fn watch_stored_status(
     request_context: Option<StorageRequestContext>,
     every: Duration,
     mut record_seen: bool,
-) -> String {
+) -> (String, bool) {
     let mut result_read_at: Option<tokio::time::Instant> = None;
     loop {
         tokio::time::sleep(every).await;
@@ -765,17 +775,17 @@ async fn watch_stored_status(
                 record_seen = true;
                 let status = stored.raw_response["status"].as_str().unwrap_or("");
                 if is_terminal(status) {
-                    if !is_result(status) {
-                        return status.to_string();
+                    if !is_own_terminal(&stored.raw_response) {
+                        return (status.to_string(), false);
                     }
                     let read_at = *result_read_at.get_or_insert_with(tokio::time::Instant::now);
                     if read_at.elapsed() >= terminal_write_window(every) {
-                        return status.to_string();
+                        return (status.to_string(), true);
                     }
                 }
             }
             Ok(None) if record_seen => {
-                return DELETED.to_string();
+                return (DELETED.to_string(), false);
             }
             Ok(None) => {
                 debug!(response_id = %id, "Background response record not found while its work runs");

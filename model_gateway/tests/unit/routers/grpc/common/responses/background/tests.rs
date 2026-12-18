@@ -1534,3 +1534,222 @@ fn a_streams_task_holds_its_work_once() {
         "the task of a streamed background response does not grow with its work"
     );
 }
+
+fn failed_response_with_output(id: &str, request: &ResponsesRequest) -> ResponsesResponse {
+    let mut response = completed_response(id, request);
+    response.status = ResponseStatus::Failed;
+    response.error = Some(json!({
+        "code": "model_not_found",
+        "message": "Model not found",
+    }));
+    response
+}
+
+#[tokio::test]
+async fn a_work_finishes_its_linking_after_the_watch_reads_its_own_failed_result() {
+    let storage = storage();
+    let request = store_queued(&storage, "resp_failed_own").await;
+    let registry = Arc::new(BackgroundResponses::new(4));
+    let slot = registry.admit("resp_failed_own").unwrap();
+    let (gate_tx, gate_rx) = oneshot::channel::<()>();
+    let (linked_tx, linked_rx) = oneshot::channel::<()>();
+    let work = {
+        let storage = storage.clone();
+        async move {
+            store_record(
+                &storage,
+                &failed_response_with_output("resp_failed_own", &request),
+                &request,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            if gate_rx.await.is_ok() {
+                let _ = linked_tx.send(());
+            }
+            Ok(())
+        }
+    };
+    let watch = Duration::from_millis(20);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test awaits the task it spawns"
+    )]
+    let task = tokio::spawn(drive_watching(storage.clone(), None, slot, work, watch));
+    wait_for_status(&storage, "resp_failed_own", "failed").await;
+    tokio::time::sleep(watch * 4).await;
+    let _ = gate_tx.send(());
+    task.await.unwrap();
+    assert!(
+        linked_rx.await.is_ok(),
+        "linking after the run's own failed write with output items must run to completion"
+    );
+    assert_eq!(stored_status(&storage, "resp_failed_own").await, "failed");
+    assert_eq!(registry.in_flight(), 0);
+
+    // An external failed close over the open record (no output items) still drops work immediately.
+    store_queued(&storage, "resp_failed_ext").await;
+    let slot = registry.admit("resp_failed_ext").unwrap();
+    let (work, dropped_rx) = pending_work();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test awaits the task it spawns"
+    )]
+    let task = tokio::spawn(drive_watching(storage.clone(), None, slot, work, watch));
+    wait_for_status(&storage, "resp_failed_ext", "in_progress").await;
+    set_stored_status(
+        &storage,
+        "resp_failed_ext",
+        "failed",
+        Some(json!({"code": "server_error", "message": "closed elsewhere"})),
+        None,
+    )
+    .await
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("external failed close ends the run")
+        .unwrap();
+    dropped_rx.await.expect("work dropped");
+    assert!(
+        started.elapsed() < terminal_write_window(watch),
+        "external failed close without output items must drop before the linking window: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_work_that_never_ends_after_its_own_failed_result_is_dropped_at_the_windows_end() {
+    let storage = storage();
+    let request = store_queued(&storage, "resp_failed_hang").await;
+    let registry = Arc::new(BackgroundResponses::new(4));
+    let slot = registry.admit("resp_failed_hang").unwrap();
+    let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+    let flag = DropFlag(Some(dropped_tx));
+    let work = {
+        let storage = storage.clone();
+        async move {
+            let _flag = flag;
+            store_record(
+                &storage,
+                &failed_response_with_output("resp_failed_hang", &request),
+                &request,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    };
+    let watch = Duration::from_millis(10);
+    let started = tokio::time::Instant::now();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test awaits the task it spawns"
+    )]
+    let task = tokio::spawn(drive_watching(storage.clone(), None, slot, work, watch));
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the run ends at the window's end")
+        .unwrap();
+    dropped_rx.await.expect("the work was dropped");
+    assert!(
+        started.elapsed() >= terminal_write_window(watch),
+        "dropped no sooner than the window: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(stored_status(&storage, "resp_failed_hang").await, "failed");
+    assert_eq!(registry.in_flight(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unstored_failed_background_response_retries_transient_store_errors() {
+    let flaky = Arc::new(FlakyStorage::new());
+    let storage: Arc<dyn ResponseStorage> = flaky.clone();
+    let request = unstored_request();
+    store_record(
+        &storage,
+        &queued_response("resp_u_fail", &request),
+        &request,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let registry = Arc::new(BackgroundResponses::new(4));
+    let slot = registry.admit("resp_u_fail").unwrap();
+    let flaky_work = flaky.clone();
+    let store_work = storage.clone();
+    let req_work = request.clone();
+    drive(storage.clone(), None, slot, async move {
+        // Two transient storage failures during `finish_unstored`: the first fails
+        // the initial attempt, the second fails retry 1, retry 2 succeeds.
+        flaky_work.fail_next(2);
+        let failed = failed_response_with_output("resp_u_fail", &req_work);
+        super::super::utils::persist_response_if_needed(
+            Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+            Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+            store_work,
+            std::borrow::Cow::Owned(failed),
+            &req_work,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        Ok(())
+    })
+    .await;
+
+    let raw = stored_raw(&storage, "resp_u_fail").await;
+    assert_eq!(raw["status"], "failed", "{raw}");
+    assert_eq!(
+        raw["error"]["code"], "model_not_found",
+        "unstored background response must preserve the original error after retrying transient store errors: {raw}"
+    );
+    assert_eq!(raw["store"], false, "{raw}");
+    assert!(flaky.calls() > 2, "must retry past transient failures");
+    assert_eq!(registry.in_flight(), 0);
+
+    tokio::time::sleep(UNSTORED_RETENTION + Duration::from_secs(1)).await;
+    assert_eq!(
+        stored_raw(&storage, "resp_u_fail").await,
+        Value::Null,
+        "retried unstored record is retired after its polling window"
+    );
+
+    // If a cancel lands while the store was away, the retried write must not overwrite it.
+    let flaky = Arc::new(FlakyStorage::new());
+    let storage: Arc<dyn ResponseStorage> = flaky.clone();
+    store_record(
+        &storage,
+        &queued_response("resp_u_cancel", &request),
+        &request,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    flaky.fail_next(1);
+    let inner_store: Arc<dyn ResponseStorage> = Arc::new(flaky.inner.clone());
+    let _ = set_stored_status(&inner_store, "resp_u_cancel", "cancelled", None, None)
+        .await
+        .unwrap();
+    finish_unstored(
+        &storage,
+        "resp_u_cancel",
+        serde_json::to_value(failed_response_with_output("resp_u_cancel", &request)).unwrap(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        stored_status(&storage, "resp_u_cancel").await,
+        "cancelled",
+        "retried finish_unstored must not overwrite a cancelled record"
+    );
+}

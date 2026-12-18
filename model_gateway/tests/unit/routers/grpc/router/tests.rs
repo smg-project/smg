@@ -3267,4 +3267,9 @@ async fn retry_reselection_refuses_repointed_alias_after_attempt_one_fails() {
         "retry re-selection must not route prod's token IDs to a repointed alias (status={status}, body={body})"
     );
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        ctx.worker_registry.get_id_by_url(&prod_url).is_none()
+            && ctx.worker_registry.contains_canonical_model(BACKUP),
+        "attempt 1 must reach prod, whose generate hook swaps the registry"
+    );
 }
