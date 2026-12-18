@@ -1,0 +1,452 @@
+//! `POST /flush_cache` clears flushed workers from cache-aware approximate trees and hash placements.
+
+use std::sync::OnceLock;
+
+use axum::{body::Body, http::StatusCode};
+use llm_tokenizer::registry::TokenizerRegistry;
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+use openai_protocol::{
+    model_card::ModelCard,
+    worker::{ConnectionMode, HealthCheckConfig},
+};
+use smg_data_connector::{
+    MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+};
+use smg_worker::identity::basic::{Worker, WorkerType};
+use tower::ServiceExt;
+
+use super::*;
+use crate::{
+    app_context::AppContext,
+    config::{CacheIndexKind, PolicyConfig, RouterConfig},
+    observability::metrics::CACHE_AWARE_MATCH_RATIO_BUCKETS,
+    policies::{
+        kv_index::{event_monitor::KvEventMonitor, index_backend::KvIndex},
+        selection_tag, CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry,
+        SelectWorkerInfo,
+    },
+    routers::{
+        common::snapshot::WorkerRegistry, gateway::Gateway,
+        grpc::backend_client::BasicWorkerBuilder,
+    },
+    server::health::ProbeState,
+};
+
+async fn spawn_flush_stub(status: StatusCode) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/flush_cache", post(move || async move { status }));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test"
+    )]
+    spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+fn http_worker(url: &str, model: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(model))
+            .worker_type(worker_type)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    )
+}
+
+fn context_with_policy(policy_registry: Arc<PolicyRegistry>) -> Arc<AppContext> {
+    let router_config = RouterConfig::default();
+    Arc::new(
+        AppContext::builder()
+            .client(http_client())
+            .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
+            .worker_registry(Arc::new(WorkerRegistry::new()))
+            .policy_registry(policy_registry)
+            .router_config(router_config)
+            .response_storage(Arc::new(MemoryResponseStorage::new()))
+            .conversation_storage(Arc::new(MemoryConversationStorage::new()))
+            .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
+            .worker_monitor(None)
+            .worker_job_queue(Arc::new(OnceLock::new()))
+            .workflow_engines(Arc::default())
+            .mcp_orchestrator(Arc::new(OnceLock::new()))
+            .build()
+            .expect("app context"),
+    )
+}
+
+fn app_of(context: Arc<AppContext>) -> Router {
+    let gateway = Gateway::new(context.worker_registry.clone());
+    let state = Arc::new(AppState {
+        router: Arc::new(gateway),
+        probe_state: ProbeState::new(context.inflight_tracker.clone()),
+        context,
+        admission_queue: None,
+        gateway: None,
+        mesh_handler: None,
+        mesh_adapters: None,
+        secret_sources: Default::default(),
+        secrets: None,
+    });
+    build_app(
+        state,
+        AuthConfig::new(None),
+        AuthConfig::new(None),
+        None,
+        1 << 20,
+        vec![],
+        vec![],
+    )
+    .expect("app")
+}
+
+async fn post_flush_cache(app: Router) -> StatusCode {
+    app.oneshot(
+        http::Request::post("/flush_cache")
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await
+    .expect("response")
+    .status()
+}
+
+async fn select_observing(
+    policy: &Arc<dyn LoadBalancingPolicy>,
+    workers: &[Arc<dyn Worker>],
+    info: SelectWorkerInfo<'_>,
+) -> (String, Option<&'static str>) {
+    let recorder = PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            Matcher::Full(String::from("smg_cache_aware_match_ratio")),
+            CACHE_AWARE_MATCH_RATIO_BUCKETS,
+        )
+        .unwrap()
+        .build_recorder();
+    let handle = recorder.handle();
+    let outcome = selection_tag::scope(async {
+        let idx =
+            ::metrics::with_local_recorder(&recorder, || policy.select_worker(workers, &info))
+                .expect("selected worker");
+        selection_tag::class_for(workers[idx].as_ref()).map(|class| class.outcome)
+    })
+    .await;
+    (handle.render(), outcome)
+}
+
+fn assert_branch_metric(rendered: &str, branch: &str, count: usize) {
+    let line = format!(
+        "smg_cache_aware_policy_branch_total{{selection=\"cache-aware-default\",branch=\"{branch}\"}} {count}"
+    );
+    if count == 0 {
+        assert!(
+            !rendered
+                .lines()
+                .any(|entry| entry.contains(&format!("branch=\"{branch}\""))),
+            "unexpected {branch} metric in:\n{rendered}"
+        );
+    } else {
+        assert!(
+            rendered.lines().any(|entry| entry == line),
+            "missing `{line}` in:\n{rendered}"
+        );
+    }
+}
+
+/// Successful flush clears approximate token and string trees (including behind an empty KV index), while a failed flush keeps them.
+#[tokio::test]
+async fn flush_cache_clears_approximate_tree_and_keeps_failed_worker() {
+    let ok_url = spawn_flush_stub(StatusCode::OK).await;
+    let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+
+    let policy_config = PolicyConfig::CacheAware {
+        cache_threshold: 0.3,
+        balance_abs_threshold: 32,
+        balance_rel_threshold: 1.1,
+        eviction_interval_secs: 0,
+        max_tree_size: 10_000,
+        block_size: 16,
+        balance_token_usage_threshold: 1.0,
+        overload_token_usage_threshold: 1.0,
+        overlap_decay: 0.0,
+        selection_temperature: 0.0,
+        cache_index: CacheIndexKind::Tree,
+        cache_ttl_secs: 300,
+        cache_boundaries: Vec::new(),
+        selection_policy: None,
+        selection_accounting_ttl_ms: 0,
+        balance_prefix_margin_tokens: 0,
+        balance_uncached_credit: false,
+    };
+    let policy_registry = Arc::new(PolicyRegistry::new(policy_config));
+    // Mirror an emptied event-driven KV index so selection falls back to the approximate tree.
+    let monitor = Arc::new(KvEventMonitor::new());
+    monitor
+        .indexers
+        .insert("llama".to_string(), Arc::new(KvIndex::chain()));
+    policy_registry.set_kv_event_monitor(Some(monitor));
+
+    let context = context_with_policy(Arc::clone(&policy_registry));
+    let ok_worker = http_worker(&ok_url, "llama", WorkerType::Regular);
+    let fail_worker = http_worker(&fail_url, "llama", WorkerType::Regular);
+    context
+        .worker_registry
+        .register(Arc::clone(&ok_worker))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::clone(&fail_worker))
+        .unwrap();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens_ok: Vec<u32> = (0..32).collect();
+    let tokens_fail: Vec<u32> = (1000..1032).collect();
+    let text_ok = "alpha system prompt for flushed worker";
+    let text_fail = "omega system prompt for failed worker";
+
+    // Seed both workers' token and string trees and verify pre-flush matches.
+    let ok_slice = [Arc::clone(&ok_worker)];
+    let fail_slice = [Arc::clone(&fail_worker)];
+    policy.select_worker(
+        &ok_slice,
+        &SelectWorkerInfo {
+            tokens: Some(&tokens_ok),
+            ..Default::default()
+        },
+    );
+    policy.select_worker(
+        &ok_slice,
+        &SelectWorkerInfo {
+            request_text: Some(text_ok),
+            ..Default::default()
+        },
+    );
+    policy.select_worker(
+        &fail_slice,
+        &SelectWorkerInfo {
+            tokens: Some(&tokens_fail),
+            ..Default::default()
+        },
+    );
+    policy.select_worker(
+        &fail_slice,
+        &SelectWorkerInfo {
+            request_text: Some(text_fail),
+            ..Default::default()
+        },
+    );
+
+    let (before_rendered, before_outcome) = select_observing(
+        &policy,
+        &ok_slice,
+        SelectWorkerInfo {
+            tokens: Some(&tokens_ok),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_branch_metric(&before_rendered, "tree_match", 1);
+    assert_eq!(before_outcome, Some(selection_tag::DEEPEST_HOLDER));
+
+    let status = post_flush_cache(app_of(context)).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+
+    // Flushed worker must not report an approximate-tree match on tokens or text.
+    let (ok_tok_rendered, ok_tok_outcome) = select_observing(
+        &policy,
+        &ok_slice,
+        SelectWorkerInfo {
+            tokens: Some(&tokens_ok),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_branch_metric(&ok_tok_rendered, "tree_match", 0);
+    assert_branch_metric(&ok_tok_rendered, "expected_wait_fallback", 1);
+    assert_eq!(ok_tok_outcome, Some(selection_tag::MISS));
+
+    let (ok_txt_rendered, ok_txt_outcome) = select_observing(
+        &policy,
+        &ok_slice,
+        SelectWorkerInfo {
+            request_text: Some(text_ok),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_branch_metric(&ok_txt_rendered, "tree_match", 0);
+    assert_branch_metric(&ok_txt_rendered, "expected_wait_fallback", 1);
+    assert_eq!(ok_txt_outcome, Some(selection_tag::MISS));
+
+    // Failed worker retains both token and string approximate-tree entries.
+    let (fail_tok_rendered, fail_tok_outcome) = select_observing(
+        &policy,
+        &fail_slice,
+        SelectWorkerInfo {
+            tokens: Some(&tokens_fail),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_branch_metric(&fail_tok_rendered, "tree_match", 1);
+    assert_eq!(fail_tok_outcome, Some(selection_tag::DEEPEST_HOLDER));
+
+    let (fail_txt_rendered, fail_txt_outcome) = select_observing(
+        &policy,
+        &fail_slice,
+        SelectWorkerInfo {
+            request_text: Some(text_fail),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_branch_metric(&fail_txt_rendered, "tree_match", 1);
+    assert_eq!(fail_txt_outcome, Some(selection_tag::DEEPEST_HOLDER));
+}
+
+/// Flush clears per-model, PD prefill, and hash-index decode policies for flushed workers only.
+#[tokio::test]
+async fn flush_cache_clears_pd_multi_model_and_hash_policies() {
+    let ok_url = spawn_flush_stub(StatusCode::OK).await;
+    let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let model_policy = policy_registry.on_worker_added("model-tree", Some("cache_aware"));
+    let prefill_policy: Arc<dyn LoadBalancingPolicy> =
+        Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            block_size: 16,
+            ..Default::default()
+        }));
+    let decode_hash_policy: Arc<dyn LoadBalancingPolicy> =
+        Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            cache_index: CacheIndexKind::Hash,
+            cache_boundaries: vec![16],
+            balance_abs_threshold: 32,
+            ..Default::default()
+        }));
+    policy_registry.set_prefill_policy(Arc::clone(&prefill_policy));
+    policy_registry.set_decode_policy(Arc::clone(&decode_hash_policy));
+
+    let context = context_with_policy(Arc::clone(&policy_registry));
+    let ok_worker = http_worker(&ok_url, "model-tree", WorkerType::Regular);
+    let fail_worker = http_worker(&fail_url, "model-tree", WorkerType::Regular);
+    let idle_peer = http_worker(
+        "http://idle-peer.invalid:8000",
+        "model-tree",
+        WorkerType::Regular,
+    );
+    context
+        .worker_registry
+        .register(Arc::clone(&ok_worker))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::clone(&fail_worker))
+        .unwrap();
+
+    let tokens_ok: Vec<u32> = (0..32).collect();
+    let tokens_fail: Vec<u32> = (2000..2032).collect();
+    let ok_only = [Arc::clone(&ok_worker)];
+    let fail_only = [Arc::clone(&fail_worker)];
+
+    for policy in [&model_policy, &prefill_policy, &decode_hash_policy] {
+        policy.select_worker(
+            &ok_only,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        );
+        policy.select_worker(
+            &fail_only,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        );
+    }
+
+    // Mild load under the spill gate: hash-mode sticks only while the placement entry exists.
+    ok_worker.increment_load();
+    ok_worker.increment_load();
+    fail_worker.increment_load();
+    fail_worker.increment_load();
+    let ok_and_idle = [Arc::clone(&ok_worker), Arc::clone(&idle_peer)];
+    let fail_and_idle = [Arc::clone(&fail_worker), Arc::clone(&idle_peer)];
+    assert_eq!(
+        decode_hash_policy.select_worker(
+            &ok_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "pre-flush hash placement must stick to ok_worker"
+    );
+
+    let status = post_flush_cache(app_of(context)).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+
+    for (label, policy) in [("per-model", &model_policy), ("prefill", &prefill_policy)] {
+        let (ok_rendered, ok_outcome) = select_observing(
+            policy,
+            &ok_only,
+            SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_branch_metric(&ok_rendered, "tree_match", 0);
+        assert_eq!(ok_outcome, Some(selection_tag::MISS), "{label} flushed");
+
+        let (fail_rendered, fail_outcome) = select_observing(
+            policy,
+            &fail_only,
+            SelectWorkerInfo {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_branch_metric(&fail_rendered, "tree_match", 1);
+        assert_eq!(
+            fail_outcome,
+            Some(selection_tag::DEEPEST_HOLDER),
+            "{label} failed"
+        );
+    }
+
+    // Hash placement cleared for ok_worker (falls back to idle peer), kept for fail_worker.
+    assert_eq!(
+        decode_hash_policy.select_worker(
+            &ok_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        Some(1),
+        "flushed worker must lose its hash placement"
+    );
+    assert_eq!(
+        decode_hash_policy.select_worker(
+            &fail_and_idle,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_fail),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "failed worker must retain its hash placement"
+    );
+}

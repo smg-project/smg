@@ -1968,6 +1968,95 @@ fn test_remove_workers_from_model_does_not_mutate_other_models() {
 }
 
 #[test]
+fn clear_worker_cache_purges_trees_and_hash_placements_without_dropping_load_tally() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        block_size: 16,
+        cache_boundaries: vec![16],
+        ..Default::default()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let model = normalize_model_key(workers[0].model_id());
+    let tokens_a: Vec<u32> = (0..32).collect();
+    let tokens_b: Vec<u32> = (1000..1032).collect();
+
+    policy.select_worker(
+        &workers[..1],
+        &SelectWorkerInfo {
+            tokens: Some(&tokens_a),
+            ..Default::default()
+        },
+    );
+    policy.select_worker(
+        &workers[..1],
+        &SelectWorkerInfo {
+            request_text: Some("flushed worker text"),
+            ..Default::default()
+        },
+    );
+    policy.select_worker(
+        &workers[1..],
+        &SelectWorkerInfo {
+            tokens: Some(&tokens_b),
+            ..Default::default()
+        },
+    );
+    policy.select_worker(
+        &workers[1..],
+        &SelectWorkerInfo {
+            request_text: Some("kept worker text"),
+            ..Default::default()
+        },
+    );
+    policy.record_placement(
+        model,
+        None,
+        &tokens_a,
+        &[16],
+        workers[0].url(),
+        Instant::now(),
+    );
+    policy.record_placement(
+        model,
+        None,
+        &tokens_b,
+        &[16],
+        workers[1].url(),
+        Instant::now(),
+    );
+    let w1_tally_before = policy.load_scorer.load_state_for_test(workers[0].url());
+    assert!(w1_tally_before.2 > 0, "precondition: dispatch credited");
+
+    policy.clear_worker_cache(workers[0].url());
+
+    let string_tree = policy.trees.string_tree(model).unwrap();
+    let token_tree = policy.trees.token_tree(model).unwrap();
+    assert!(!string_tree
+        .get_tenant_char_count()
+        .contains_key(workers[0].url()));
+    assert!(string_tree
+        .get_tenant_char_count()
+        .contains_key(workers[1].url()));
+    assert!(!token_tree
+        .get_tenant_token_counts()
+        .contains_key(workers[0].url()));
+    assert!(token_tree
+        .get_tenant_token_counts()
+        .contains_key(workers[1].url()));
+    let placements = policy.placement_index.get(model).unwrap();
+    assert_eq!(placements.len(), 1);
+    assert!(placements.iter().all(|entry| entry
+        .value()
+        .iter()
+        .all(|h| h.worker_url == workers[1].url())));
+    assert_eq!(
+        policy.load_scorer.load_state_for_test(workers[0].url()),
+        w1_tally_before,
+        "flush must preserve load-scorer tallies for live workers"
+    );
+}
+
+#[test]
 fn test_apply_known_remote_insert_round_trip() {
     // Seed both kinds via `apply_repair_page` (the cold-start path,
     // which inserts every path with its hash), then verify

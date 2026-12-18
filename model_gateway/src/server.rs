@@ -823,9 +823,19 @@ async fn v1_realtime_transcription_session(
 }
 
 async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Response {
-    WorkerManager::flush_cache_all(&state.context.worker_registry)
+    let result = WorkerManager::flush_cache_all(&state.context.worker_registry).await;
+    if !result.successful.is_empty() {
+        let policy_registry = Arc::clone(&state.context.policy_registry);
+        let flushed = result.successful.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            policy_registry.clear_cache_for_workers(&flushed);
+        })
         .await
-        .into_response()
+        {
+            error!(%error, "Failed to clear policy caches after flush_cache");
+        }
+    }
+    result.into_response()
 }
 
 async fn start_profile(
@@ -4781,6 +4791,10 @@ mod beside_a_controller_tests;
 #[cfg(test)]
 #[path = "../tests/unit/server/body_clock_tests.rs"]
 mod body_clock_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/server/flush_cache_tests.rs"]
+mod flush_cache_tests;
 
 #[cfg(test)]
 mod tests {

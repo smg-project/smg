@@ -1046,6 +1046,11 @@ impl CacheAwarePolicy {
     /// size-based eviction alone would retain its subtree forever.
     pub fn remove_worker_by_url(&self, url: &str) {
         self.load_scorer.remove_worker(url);
+        self.clear_worker_cache(url);
+    }
+
+    /// Drop a worker's approximate-tree and hash-placement entries while keeping load tallies.
+    pub(crate) fn clear_worker_cache(&self, url: &str) {
         let tenant: TenantId = Arc::from(url);
         self.trees.remove_tenant(&tenant);
         self.placement_index.remove_worker(url);
