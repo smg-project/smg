@@ -221,7 +221,10 @@ impl SincePollDispatch {
 ///   scores `queued_tokens = 0`;
 /// - running requests are estimated
 ///   at `running_reqs · p̄`: a poll releases dispatch credit but does not mean
-///   the request finished. This is a fallback estimate, not remaining prefill;
+///   the request finished. This is a fallback estimate, not remaining prefill.
+///   On decode and regular workers the KV the running requests hold is its
+///   floor, when every such candidate that reports counts it: a few long
+///   requests are more work than the same count at `p̄`;
 /// - prefill workers: the sum of valid computed input rates across all DP
 ///   ranks, or the candidate fleet's nominal input rate when unavailable;
 ///   without any measured candidate, use configured `default_throughput`;
@@ -369,6 +372,11 @@ struct ReportFacts {
     /// Context tokens of the requests the worker holds, when every rank
     /// reports them (see `WorkerLoadResponse::total_resident_tokens`).
     resident_tokens: Option<f64>,
+    /// Non-evictable KV tokens the running requests hold (see
+    /// `WorkerLoadResponse::running_active_kv_tokens`), read for an
+    /// expected-wait score of a decode or regular worker alone. `None` when
+    /// the report cannot count them.
+    active_kv_tokens: Option<f64>,
     /// The worker's live drain rate when it has one (see
     /// `LeastLoadPolicy::live_drain_rate`): the live output rate of a regular
     /// worker, the measured input capacity of a prefill worker, and `None` for
@@ -376,11 +384,29 @@ struct ReportFacts {
     live_rate: Option<f64>,
 }
 
+impl ReportFacts {
+    /// The running work an expected-wait score charges: the estimate,
+    /// floored at the KV the running requests hold where `kv_floor` lets the
+    /// report's count in (see [`ScoreInputs::kv_floor`]).
+    fn running_work(&self, kv_floor: bool) -> f64 {
+        match self.active_kv_tokens {
+            Some(held) if kv_floor => self.running_estimated_tokens.max(held),
+            _ => self.running_estimated_tokens,
+        }
+    }
+}
+
 /// What one expected-wait score reads besides the candidate and its worker.
 #[derive(Clone, Copy)]
 struct ScoreInputs {
     nominal_throughput: f64,
     fleet_has_loads: bool,
+    /// Whether every reporting decode and regular candidate counts the KV
+    /// its running requests hold, so that count floors their running work.
+    /// One that does not (a ratio-only scrape, an older servicer) keeps the
+    /// whole decision on the request-count estimate: a peer priced by its
+    /// count alone would read lighter than one whose engine reports more.
+    kv_floor: bool,
     /// The best-known reporting peer's score: what a worker without a
     /// fresh report scores before its own in-flight.
     peer_baseline: f64,
@@ -550,20 +576,30 @@ impl LeastLoadPolicy {
         expected_wait: bool,
         sampled_at: Instant,
     ) -> Option<ReportFacts> {
+        let per_request = || -> f64 {
+            load.loads
+                .iter()
+                .map(|rank| rank.num_running_reqs.max(0) as f64 * self.mean_prefill_tokens as f64)
+                .sum()
+        };
+        let (running_estimated_tokens, active_kv_tokens) = if expected_wait {
+            match worker.worker_type() {
+                WorkerType::Prefill => (
+                    self.running_estimated_tokens(load, sampled_at, Instant::now())?,
+                    None,
+                ),
+                WorkerType::Decode | WorkerType::Regular => (
+                    per_request(),
+                    load.running_active_kv_tokens().map(|tokens| tokens as f64),
+                ),
+                WorkerType::Encode => (per_request(), None),
+            }
+        } else {
+            (0.0, None)
+        };
         let facts = ReportFacts {
             queued_tokens: self.queued_tokens(load),
-            running_estimated_tokens: if !expected_wait {
-                0.0
-            } else if worker.worker_type() == &WorkerType::Prefill {
-                self.running_estimated_tokens(load, sampled_at, Instant::now())?
-            } else {
-                load.loads
-                    .iter()
-                    .map(|rank| {
-                        rank.num_running_reqs.max(0) as f64 * self.mean_prefill_tokens as f64
-                    })
-                    .sum()
-            },
+            running_estimated_tokens,
             reported_requests: u64::try_from(load.total_running_reqs() + load.total_waiting_reqs())
                 .unwrap_or(0),
             kv_pressure: load.effective_kv_pressure(),
@@ -571,6 +607,7 @@ impl LeastLoadPolicy {
             resident_tokens: load
                 .total_resident_tokens()
                 .map(|tokens| tokens.max(0) as f64),
+            active_kv_tokens,
             live_rate: Self::live_drain_rate(worker, load),
         };
         (!(expected_wait && facts.kv_pressure.is_nan())).then_some(facts)
@@ -633,12 +670,13 @@ impl LeastLoadPolicy {
         let ScoreInputs {
             nominal_throughput,
             fleet_has_loads,
+            kv_floor,
             peer_baseline,
         } = *inputs;
         match candidate.report {
             Some(report) => {
                 let queued_tokens = report.queued_tokens
-                    + report.running_estimated_tokens
+                    + report.running_work(kv_floor)
                     + Self::unaccounted_requests(
                         worker,
                         report.reported_requests,
@@ -746,11 +784,23 @@ impl LeastLoadPolicy {
     /// starts from: never better than a worker whose load is known, never
     /// starved by one. The baseline is computed only when some candidate
     /// lacks a report, so the common all-reporting case pays nothing for it.
+    /// Whether the KV the running requests hold floors their work
+    /// ([`ScoreInputs::kv_floor`]) is read over the same candidates; a pool
+    /// whose every report counts it asks no worker its role.
     fn score_inputs(&self, workers: &[Arc<dyn Worker>], candidates: &[Candidate]) -> ScoreInputs {
         let (tp_sum, tp_count) = candidates
             .iter()
             .filter_map(|candidate| candidate.report.and_then(|report| report.live_rate))
             .fold((0.0, 0u32), |(s, n), t| (s + t, n + 1));
+        let kv_floor = candidates.iter().all(|candidate| {
+            candidate.report.is_none_or(|report| {
+                report.active_kv_tokens.is_some()
+                    || !matches!(
+                        workers[candidate.idx].worker_type(),
+                        WorkerType::Decode | WorkerType::Regular
+                    )
+            })
+        });
         let nominal_throughput = if tp_count > 0 && tp_sum.is_finite() {
             tp_sum / tp_count as f64
         } else {
@@ -763,6 +813,7 @@ impl LeastLoadPolicy {
         let mut inputs = ScoreInputs {
             nominal_throughput,
             fleet_has_loads: reporting > 0,
+            kv_floor,
             peer_baseline: 0.0,
         };
         if reporting < candidates.len() {
@@ -1140,7 +1191,7 @@ impl LeastLoadPolicy {
                     "source": "expected_wait", "worker": worker.redacted_url(), "score": score,
                     "score_unit": if inputs.fleet_has_loads { "seconds" } else { "requests" },
                     "queued_tokens": report.map(|report| report.queued_tokens),
-                    "running_estimated_tokens": report.map(|report| report.running_estimated_tokens),
+                    "running_estimated_tokens": report.map(|report| report.running_work(inputs.kv_floor)),
                     "kv_pressure": report.map(|report| report.kv_pressure),
                     "resident_token_usage": report.map(|report| report.token_usage),
                     "drain_rate": report.map(|report| {
@@ -2088,6 +2139,7 @@ mod tests {
         let inputs = ScoreInputs {
             nominal_throughput: 2000.0,
             fleet_has_loads: true,
+            kv_floor: false,
             peer_baseline: 0.0,
         };
         let candidates = policy.resolve_for_test(&workers, &[0, 1]);
@@ -3235,5 +3287,155 @@ mod tests {
             "the second pick, after one credit, agrees"
         );
         assert_eq!(seven.2, eight.2, "the tallies agree");
+    }
+
+    /// One verified rank with `running` requests running that holds `usage`
+    /// of `capacity` KV tokens. A capacity of zero is a ratio-only report,
+    /// which counts no token.
+    fn held_load(running: i32, capacity: i32, usage: f64) -> WorkerLoadResponse {
+        let mut load = one_rank_load(0, usage, 0.0);
+        load.loads[0].num_running_reqs = running;
+        load.loads[0].max_total_num_tokens = capacity;
+        load
+    }
+
+    /// The token-work two workers of `role` owe, as the expected-wait score
+    /// prices it with no KV barrier, no credit and a drain of one token a
+    /// second.
+    fn owed_tokens(role: WorkerType, a: WorkerLoadResponse, b: WorkerLoadResponse) -> [f64; 2] {
+        let policy = LeastLoadPolicy::with_params(0.0, 1_024, 1.0);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let workers = [
+            worker_of("http://a:8000", role),
+            worker_of("http://b:8000", role),
+        ];
+        feed.publish(&HashMap::from([
+            (workers[0].url().to_owned(), a),
+            (workers[1].url().to_owned(), b),
+        ]));
+        let candidates = policy.resolve_for_test(&workers, &[0, 1]);
+        let inputs = policy.score_inputs(&workers, &candidates);
+        [0, 1].map(|i| policy.score(&workers[i], &candidates[i], &inputs))
+    }
+
+    /// The picks of `n` prompts of `prompt` tokens each between two workers
+    /// of `role` reporting `a` and `b`, each pick credited to its winner.
+    fn picks(
+        role: WorkerType,
+        a: WorkerLoadResponse,
+        b: WorkerLoadResponse,
+        prompt: usize,
+        n: usize,
+    ) -> Vec<Option<usize>> {
+        let policy = LeastLoadPolicy::new();
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let workers = [
+            worker_of("http://a:8000", role),
+            worker_of("http://b:8000", role),
+        ];
+        feed.publish(&HashMap::from([
+            (workers[0].url().to_owned(), a),
+            (workers[1].url().to_owned(), b),
+        ]));
+        let tokens = vec![1; prompt];
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        (0..n)
+            .map(|_| policy.select_worker(&workers, &info))
+            .collect()
+    }
+
+    /// Three requests holding 80,000 KV tokens are more work than eight
+    /// short ones, though fewer: on decode and regular workers alike the KV
+    /// the running requests hold floors their running work, and the next
+    /// long prompts go to the worker with the free cache.
+    #[test]
+    fn long_contexts_floor_running_work_at_the_kv_they_hold() {
+        for role in [WorkerType::Decode, WorkerType::Regular] {
+            let long = || held_load(3, 131_072, 80_000.0 / 131_072.0);
+            let short = || held_load(8, 131_072, 0.02);
+            assert_eq!(
+                owed_tokens(role, long(), short()),
+                [80_000.0, 8.0 * 1_024.0],
+                "{role:?}"
+            );
+            assert_eq!(
+                picks(role, long(), short(), 28_000, 2),
+                [Some(1), Some(1)],
+                "{role:?}"
+            );
+        }
+    }
+
+    /// A reporting peer that counts no token (a ratio-only report, an
+    /// unverified rank width) keeps the decision on the request-count
+    /// estimate: a worker whose engine counts its KV is not priced above one
+    /// whose engine does not.
+    #[test]
+    fn a_peer_without_a_kv_count_keeps_the_request_count_estimate() {
+        for role in [WorkerType::Decode, WorkerType::Regular] {
+            let long = || held_load(3, 131_072, 80_000.0 / 131_072.0);
+            let estimate = [3.0 * 1_024.0, 8.0 * 1_024.0];
+            assert_eq!(
+                owed_tokens(role, long(), held_load(8, 0, 0.02)),
+                estimate,
+                "{role:?}"
+            );
+            let mut unverified = held_load(8, 131_072, 0.02);
+            unverified.dp_rank_count_unverified = true;
+            assert_eq!(owed_tokens(role, long(), unverified), estimate, "{role:?}");
+            assert_eq!(
+                picks(role, long(), held_load(8, 0, 0.02), 28_000, 1),
+                [Some(0)],
+                "{role:?}"
+            );
+        }
+    }
+
+    /// The floor never lowers the request-count estimate, and a drained
+    /// rank's last usage ratio is no running work.
+    #[test]
+    fn the_kv_floor_never_lowers_the_estimate_and_a_drained_rank_owes_none() {
+        let half = || held_load(1, 200_000, 0.5);
+        assert_eq!(
+            owed_tokens(WorkerType::Decode, held_load(24, 200_000, 0.06), half()),
+            [24.0 * 1_024.0, 100_000.0]
+        );
+        assert_eq!(
+            owed_tokens(WorkerType::Regular, held_load(0, 200_000, 0.7), half()),
+            [0.0, 100_000.0]
+        );
+    }
+
+    /// Short prompts leave the request-count estimate in charge. Two
+    /// running requests of 1,400 context tokens on `a` and four on `b` owe
+    /// their KV, which keeps `a` the lighter, as the estimate does; with a
+    /// shared prefix the KV is under the estimate and the floor reads
+    /// nothing. The floor can keep one more prompt on `a` than the estimate:
+    /// a sent prompt is priced at its length, a running request at its
+    /// context.
+    #[test]
+    fn short_contexts_pick_as_the_request_count_estimate_does() {
+        let a = |usage: f64| held_load(2, 200_000, usage);
+        let b = |usage: f64| held_load(4, 200_000, usage);
+        assert_eq!(
+            owed_tokens(WorkerType::Regular, a(0.014), b(0.028)),
+            [2_800.0, 5_600.0]
+        );
+        assert_eq!(
+            owed_tokens(WorkerType::Regular, a(0.0075), b(0.012)),
+            [2.0 * 1_024.0, 4.0 * 1_024.0]
+        );
+        let ratio_only = held_load(4, 0, 0.028);
+        assert_eq!(
+            picks(WorkerType::Regular, a(0.014), ratio_only, 1_024, 2),
+            [Some(0), Some(0)]
+        );
+        assert_eq!(
+            picks(WorkerType::Regular, a(0.014), b(0.028), 1_024, 3),
+            [Some(0), Some(0), Some(0)]
+        );
     }
 }

@@ -1204,7 +1204,8 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                 } else {
                     mean
                 };
-                ll.wait_of(report, ll.owed_work(report, work), drain)
+                // A prefill row's running work has no KV floor.
+                ll.wait_of(report, ll.owed_work(report, work, false), drain)
             })
         };
         let reported: Vec<Option<f32>> = pool.iter().map(cost).collect();
@@ -1670,4 +1671,92 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
             );
         }
     }
+}
+/// A row of `role` at `position` with `running` requests running that
+/// holds `held` KV-cache tokens, counted by its report or not.
+fn holding(position: u32, role: Role, running: u32, held: u32, counted: bool) -> Candidate {
+    let mut row = candidate(position, 0);
+    row.role = role;
+    row.load = Some(LoadRow {
+        running,
+        active_kv_tokens: if counted { held } else { 0 },
+        active_kv_counted: counted,
+        ..LoadRow::default()
+    });
+    row.load_sampled_at_micros = 1_000;
+    row
+}
+
+/// Three requests holding 80,000 KV tokens are more work than eight
+/// short ones, though fewer: on decode and single rows alike the KV the
+/// running requests hold floors their running work. The same report
+/// costs what the gateway's own policy costs it.
+#[test]
+fn long_contexts_floor_running_work_at_the_kv_they_hold() {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    for role in [Role::Decode, Role::Single] {
+        let pool = [
+            holding(0, role, 3, 80_000, true),
+            holding(1, role, 8, 2_621, true),
+        ];
+        let mut scores = [0.0f32; 2];
+        ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+        assert_eq!(scores, [0.0, 1.0], "{role:?}");
+        let owed = pool.map(|row| ll.owed_work(row.load.as_ref().unwrap(), 0.0, true));
+        assert_eq!(owed, [80_000.0, 8.0 * 1024.0], "{role:?}");
+    }
+}
+
+/// A kept row that counts no held token keeps every row on the
+/// request-count estimate, a row asked in front too; a prefill row holds
+/// none back.
+#[test]
+fn a_row_without_a_kv_count_keeps_the_request_count_estimate() {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    let facts = RequestFacts::default();
+    for role in [Role::Decode, Role::Single] {
+        let mut pool = [
+            holding(0, role, 3, 80_000, true),
+            holding(1, role, 8, 2_621, true),
+            holding(2, role, 8, 0, false),
+        ];
+        let mut scores = [0.0f32; 3];
+        ll.score(&facts, &pool, &kept(3), &mut scores);
+        assert!(scores[0] > scores[1], "{role:?}: {scores:?}");
+        let mut said = [0.0f32; 2];
+        let word = ll
+            .score_front(&facts, &pool, &kept(3), &[0, 1], &mut said)
+            .1;
+        assert_eq!((word, said), (ScoreFront::Unsaid, [1.0, 0.0]), "{role:?}");
+        pool[2].role = Role::Prefill;
+        ll.score(&facts, &pool, &kept(3), &mut scores);
+        assert!(scores[0] < scores[1], "{role:?}: {scores:?}");
+    }
+}
+
+/// Short prompts leave the request-count estimate in charge. Two running
+/// requests of 1,400 context tokens and a sent prompt of 1,024 on the first
+/// row, four running on the second: the floor keeps the first the lighter,
+/// as the estimate does. With a shared prefix the KV is under the estimate
+/// and the floor reads nothing.
+#[test]
+fn short_contexts_cost_as_the_request_count_estimate_orders_them() {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    let facts = RequestFacts::default();
+    for counted in [true, false] {
+        let pool = [
+            holding(0, Role::Single, 2, 2_800, true),
+            holding(1, Role::Single, 4, 5_600, counted),
+        ];
+        send_to(&ll, &pool[0], 2_000, 1_024);
+        let mut scores = [0.0f32; 2];
+        ll.score(&facts, &pool, &kept(2), &mut scores);
+        assert_eq!(scores, [1.0, 0.0], "counted {counted}");
+        ll.on_membership(&Membership::Removed(pool[0].id));
+    }
+    let shared = holding(0, Role::Single, 2, 1_500, true);
+    assert_eq!(
+        ll.owed_work(shared.load.as_ref().unwrap(), 0.0, true),
+        2.0 * 1024.0
+    );
 }

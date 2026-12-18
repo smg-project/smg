@@ -674,3 +674,48 @@ fn a_partially_measured_queue_is_not_a_baseline() {
     report.loads[1].num_waiting_uncached_tokens = -1;
     assert_eq!(queue(&report), None);
 }
+
+/// What a row says of the KV its running requests hold: the tokens and
+/// whether the report counts them.
+fn held_kv(report: &WorkerLoadResponse, role: Role) -> (u32, bool) {
+    let now = Instant::now();
+    let row = load_row(report, role, now, now, SignalSource::Poll);
+    (row.active_kv_tokens, row.active_kv_counted)
+}
+
+/// A decode or single row counts the KV its running ranks hold where the
+/// report verifies its rank width and states every rank's capacity, as the
+/// gateway's own reading of the report does. A drained rank's last ratio
+/// holds none, and a prefill row counts nothing.
+#[test]
+fn a_row_counts_the_kv_its_running_ranks_hold_where_the_report_can() {
+    let held = |dp_rank, running, usage| SchedulerLoadSnapshot {
+        dp_rank,
+        max_total_num_tokens: 100_000,
+        ..rank(running, 0, usage, 0.0, None)
+    };
+    let two = report(vec![held(0, 3, 0.6), held(1, 0, 0.7)]);
+    assert_eq!(two.running_active_kv_tokens(), Some(60_000));
+    assert_eq!(held_kv(&two, Role::Decode), (60_000, true));
+    assert_eq!(held_kv(&two, Role::Single), (60_000, true));
+    assert_eq!(held_kv(&two, Role::Prefill), (0, false));
+    let mut unverified = two.clone();
+    unverified.dp_rank_count_unverified = true;
+    assert_eq!(held_kv(&unverified, Role::Single), (0, false));
+    let mut ratio_only = two;
+    ratio_only.loads[1].max_total_num_tokens = 0;
+    assert_eq!(held_kv(&ratio_only, Role::Single), (0, false));
+}
+
+/// A pressure that is not a number counts no token and still counts: the
+/// gateway's own scorer reads such a report as none, so it holds no peer
+/// back from the floor there, and none here.
+#[test]
+fn a_pressure_that_is_not_a_number_counts_no_held_token() {
+    let nan = report(vec![SchedulerLoadSnapshot {
+        max_total_num_tokens: 100_000,
+        ..rank(2, 0, f64::NAN, 0.0, None)
+    }]);
+    assert_eq!(nan.running_active_kv_tokens(), None);
+    assert_eq!(held_kv(&nan, Role::Decode), (0, true));
+}
