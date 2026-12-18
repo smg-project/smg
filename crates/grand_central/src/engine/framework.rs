@@ -36,6 +36,8 @@ use super::{
     records::{PoolRecords, RowWords},
     RefusedPlaces,
 };
+#[cfg(feature = "in-process")]
+use crate::policies::cache_aware::DEFAULT_THRESHOLD;
 // `Membership` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::tracking::lease::Membership;
@@ -57,8 +59,8 @@ use crate::{
     },
     load::signals::SignalCells,
     policies::{
-        cache_aware::DEFAULT_THRESHOLD, consistent_hashing::LentRing, prefix_hash::HeadRule,
-        random::Random, round_robin::RoundRobin,
+        consistent_hashing::LentRing, prefix_hash::HeadRule, random::Random,
+        round_robin::RoundRobin,
     },
     stages::{
         filters::RowTests,
@@ -1467,11 +1469,6 @@ impl Profile {
             None => Held::Called,
         };
         let needs = self.needs();
-        let threshold = self
-            .scorers
-            .iter()
-            .find_map(|stage| stage.scorer.match_threshold())
-            .unwrap_or(DEFAULT_THRESHOLD);
         NamedBy {
             cap,
             rule,
@@ -1481,7 +1478,6 @@ impl Profile {
             // The validator says a profile's accounting time behind the
             // build ([`Engine::accounts_within`]): no stage is asked it.
             accounting: 0,
-            threshold,
             held,
         }
     }
@@ -7421,7 +7417,6 @@ pub(crate) struct NamedBy {
     /// index holds a block, while a placement is inside the time
     /// (`Engine::accounting_for`).
     pub(crate) accounting: u32,
-    pub(crate) threshold: f32,
     /// The test a naming that fills its cap is held to: the profile's
     /// filters, asked of a row ahead of its naming.
     held: Held,
@@ -7884,6 +7879,9 @@ pub struct Engine {
     /// (`Self::reads_sent_for`, `Self::reads_sent_alone_for`) and
     /// the test a full cap is held to ([`Self::keeps_for`]).
     named_by: Vec<NamedBy>,
+    /// Per profile, its prefix match threshold when it reads affinity, or `-1.0` otherwise.
+    #[cfg(feature = "in-process")]
+    selection_thresholds: Arc<[f32]>,
     /// Per profile, the rows a request it decides is named its holders
     /// from, under a document that matches by a fact of the request
     /// ([`Self::names_holders`]): `0` where the profile reads no holder,
@@ -9954,6 +9952,22 @@ impl Engine {
             .zip(&row_tests)
             .map(|(profile, &folded)| profile.named_by(folded))
             .collect();
+        #[cfg(feature = "in-process")]
+        let selection_thresholds: Arc<[f32]> = profiles
+            .iter()
+            .zip(&profile_needs)
+            .map(|(profile, needs)| {
+                if needs.affinity {
+                    profile
+                        .scorers
+                        .iter()
+                        .find_map(|stage| stage.scorer.match_threshold())
+                        .unwrap_or(DEFAULT_THRESHOLD)
+                } else {
+                    -1.0
+                }
+            })
+            .collect();
         let keepers = StagePlace::keepers(&profiles);
         // The engine's own: the session table follows a dispatch, and at a
         // release takes back the claim of a decision its commit refused or
@@ -10239,6 +10253,8 @@ impl Engine {
             most_rows: u16::from(profile_needs.iter().any(|own| own.affinity)),
             profile_needs,
             named_by,
+            #[cfg(feature = "in-process")]
+            selection_thresholds,
             row_tests,
             own_pickers,
             unasked,
@@ -12942,23 +12958,20 @@ impl Engine {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn profile_affinity_mask(&self) -> u64 {
-        if self.profile_needs.iter().all(|n| n.affinity) {
-            return u64::MAX;
-        }
-        self.profile_needs
+    pub(crate) fn profile_affinity_mask(&self) -> (u64, bool) {
+        let all = self.profile_needs.iter().all(|n| n.affinity);
+        let mask = self
+            .profile_needs
             .iter()
             .enumerate()
             .take(64)
-            .fold(0u64, |m, (i, n)| m | (u64::from(n.affinity) << i))
+            .fold(0u64, |m, (i, n)| m | (u64::from(n.affinity) << i));
+        (mask, all)
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn profile_threshold_for(&self, model: &str, phase: Phase) -> f32 {
-        self.holders(model, phase)
-            .map_or(DEFAULT_THRESHOLD, |(_, i, _)| {
-                self.named_by[usize::from(i)].threshold
-            })
+    pub(crate) fn selection_thresholds(&self) -> Arc<[f32]> {
+        Arc::clone(&self.selection_thresholds)
     }
 
     /// Whether `facts`' prefill side looks up holders, by the profile that decides it.

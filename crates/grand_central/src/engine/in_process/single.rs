@@ -641,7 +641,7 @@ impl WholeDecision for WithoutShadow {
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision {
-        records::decide(engine, records, workers, live, facts, cx)
+        records::decide_plain(engine, records, workers, live, facts, cx)
     }
 }
 
@@ -673,7 +673,7 @@ impl WholeDecision for ByRequest {
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision {
-        records::decide(engine, records, workers, live, facts, cx)
+        records::decide_plain(engine, records, workers, live, facts, cx)
     }
 }
 
@@ -730,7 +730,7 @@ impl WholeDecision for Unmade {
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision {
-        records::decide(engine, records, workers, live, facts, cx)
+        records::decide_plain(engine, records, workers, live, facts, cx)
     }
 }
 

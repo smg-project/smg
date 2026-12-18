@@ -43,6 +43,7 @@ mod places;
 mod record;
 mod request_match;
 mod second_read;
+mod selection;
 mod standing;
 mod stated;
 #[path = "lent/string_tree.rs"]
@@ -1636,7 +1637,8 @@ fn selection_class_records_tree_and_event_branches_and_outcomes() {
         Some(SelectionClass::new(B::EventSpill, O::NonHolder))
     );
 
-    // Non-affinity profile leaves take_selection empty.
+    // Non-affinity profile clears an undrained cache-aware selection.
+    let _ = ask_ev(&prompt, 8, &[]);
     let (rr_affinity, _rr_index, _rr_tree) = lending_whenever();
     let rr_bed = Bed::new(rr_affinity, preset("round_robin"), 3);
     let rr_rows = records(&rr_bed.ids);
@@ -1647,7 +1649,7 @@ fn selection_class_records_tree_and_event_branches_and_outcomes() {
         &rr_bed.spec,
         &rr_bed.workers,
         &rr_bed.ids,
-        &mut request(&prompt, 8, NOW),
+        &mut request(&prompt, 9, NOW),
         None,
         |_| None,
         || None,

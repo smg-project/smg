@@ -26,6 +26,7 @@ use crate::{
             Loaded,
         },
         prompt_hashes::PromptHashes,
+        selection::clear_selection,
         InProcess, WorkerLists,
     },
     tracking::Placement,
@@ -108,6 +109,7 @@ impl InProcess {
         request: &PlaceRequest<'a>,
         profile: &[u8],
     ) -> Result<Placement<'a>, Unplaced> {
+        clear_selection();
         // A single request's list, or an encode request's encoders, and a
         // pair's two lists.
         let (one, pair) = match request.lists {

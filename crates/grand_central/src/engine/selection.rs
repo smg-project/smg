@@ -11,7 +11,9 @@ pub enum CacheAwareBranch {
     EventHit = 3,
     EventMiss = 4,
     EventSpill = 5,
+    /// Warm-up slice placement (classified once warm-up stage tracking is wired).
     WarmupSlice = 6,
+    /// Warm-up diversion placement (classified once warm-up stage tracking is wired).
     WarmupDivert = 7,
 }
 
@@ -112,6 +114,7 @@ mod rt {
     const MISS_EVENT: u16 = pack(B::EventMiss, O::Miss);
     const FLAG_EVERY_HOLDER: u8 = 1 << 0;
     const FLAG_INDEX_ONLY: u8 = 1 << 1;
+    const FLAG_PREDICTOR_ONLY: u8 = 1 << 2;
 
     const fn pack(branch: B, outcome: O) -> u16 {
         PRESENT | (branch as u16) | ((outcome as u16) << 8)
@@ -119,21 +122,20 @@ mod rt {
 
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct TableMeta {
-        pub(crate) threshold: f32,
         pub(crate) affinity_mask: u64,
         pub(crate) miss: [u16; 2],
+        pub(crate) all_affinity: bool,
     }
 
     impl TableMeta {
         pub(crate) const EMPTY: Self = Self {
-            threshold: 0.0,
             affinity_mask: 0,
             miss: [MISS_TREE; 2],
+            all_affinity: false,
         };
 
         pub(crate) const fn new(
-            threshold: f32,
-            affinity_mask: u64,
+            (affinity_mask, all_affinity): (u64, bool),
             no_record: bool,
             index_active: bool,
         ) -> Self {
@@ -143,9 +145,9 @@ mod rt {
                 e[no_record as usize],
             ];
             Self {
-                threshold,
                 affinity_mask,
                 miss,
+                all_affinity,
             }
         }
 
@@ -159,7 +161,14 @@ mod rt {
         static LAST_SELECTION: Cell<u16> = const { Cell::new(0) };
     }
 
-    /// Takes the cache-aware branch and outcome left by the deciding call on this thread.
+    /// Clears the thread-local selection slot at a decision boundary.
+    #[inline(always)]
+    pub(crate) fn clear_selection() {
+        LAST_SELECTION.set(0);
+    }
+
+    /// Takes the cache-aware branch and outcome left by the last single named-holder decision on
+    /// this thread (warm-up, column, host-fed, and pair/encode paths are wired in later parts).
     #[inline]
     #[must_use]
     pub fn take_selection() -> Option<SelectionClass> {
@@ -186,12 +195,18 @@ mod rt {
     }
 
     #[inline(always)]
-    fn records_pick(pick: &Pick, mask: u64) -> bool {
-        pick.placed_by() != PlacedBy::Rule
-            && pick
-                .trace
-                .made_under()
-                .is_some_and(|p| mask == u64::MAX || (p < 64 && (mask >> p) & 1 != 0))
+    fn deciding_profile(pick: &Pick) -> Option<u16> {
+        (pick.placed_by() != PlacedBy::Rule)
+            .then(|| pick.trace.made_under())
+            .flatten()
+    }
+
+    fn profile_threshold(pick: &Pick, thresholds: &[f32]) -> Option<f32> {
+        let p = deciding_profile(pick)?;
+        thresholds
+            .get(usize::from(p))
+            .copied()
+            .filter(|&th| th >= 0.0)
     }
 
     fn whole_clears(blocks: u32, facts: &RequestFacts<'_>, default_block: u32, th: f32) -> bool {
@@ -203,23 +218,35 @@ mod rt {
         blocks.saturating_mul(block) as f32 / size as f32 > th
     }
 
+    /// Handles a miss inline without touching `thresholds`; returns `false` only for a mixed spec
+    /// whose deciding profile index is 64 or above so the caller can tail-call the cold path.
     #[inline(always)]
     pub(crate) fn state_miss_inline(
         decision: &mut Decision,
         facts: &RequestFacts<'_>,
         block: u32,
         table: TableMeta,
-    ) {
+    ) -> bool {
         let Some((pick, _)) = pick_row(decision) else {
-            return;
+            LAST_SELECTION.set(0);
+            return true;
+        };
+        let code = match deciding_profile(pick) {
+            Some(_) if table.all_affinity => table.miss_for(facts.hash_kind),
+            Some(p) if p < 64 => {
+                if (table.affinity_mask >> p) & 1 != 0 {
+                    table.miss_for(facts.hash_kind)
+                } else {
+                    0
+                }
+            }
+            Some(_) => return false,
+            None => 0,
         };
         pick.targets
             .state(Overlap::held(AffinityFacts::default(), facts.blocks(block)));
-        LAST_SELECTION.set(if records_pick(pick, table.affinity_mask) {
-            table.miss_for(facts.hash_kind)
-        } else {
-            0
-        });
+        LAST_SELECTION.set(code);
+        true
     }
 
     #[cold]
@@ -230,9 +257,11 @@ mod rt {
         facts: &RequestFacts<'_>,
         block: u32,
         table: TableMeta,
-        flags: u8,
+        thresholds: &[f32],
+        (deepest_blocks, flags): ((u32, u32), u8),
     ) {
         let Some((pick, row)) = pick_row(decision) else {
+            LAST_SELECTION.set(0);
             return;
         };
         let entry = Feed::Named(named).entry_or_default(row);
@@ -240,14 +269,26 @@ mod rt {
             Some(t) if named.names(row) => Overlap::in_tree(t.matched, t.of, false),
             _ => Overlap::held(entry, facts.blocks(block)),
         });
-        if !records_pick(pick, table.affinity_mask) {
+        let Some(threshold) = profile_threshold(pick, thresholds) else {
             LAST_SELECTION.set(0);
             return;
-        }
+        };
         let tree = named.tree.is_some();
-        let event = !tree && table.miss_for(facts.hash_kind) == MISS_EVENT;
-        let idx = !tree && flags & FLAG_INDEX_ONLY != 0 && facts.hash_kind == HashKind::Token;
-        let depth = |o: u32, p: u32| if idx { o } else { o.max(p) };
+        let pred_only = !tree && flags & FLAG_PREDICTOR_ONLY != 0;
+        let event = !tree && !pred_only && table.miss_for(facts.hash_kind) == MISS_EVENT;
+        let idx = !tree
+            && !pred_only
+            && flags & FLAG_INDEX_ONLY != 0
+            && facts.hash_kind == HashKind::Token;
+        let depth = |o: u32, p: u32| {
+            if pred_only {
+                p
+            } else if idx {
+                o
+            } else {
+                o.max(p)
+            }
+        };
         let (held, deepest, clears) = if let Some(t) = named.tree {
             let d = if named.holders.is_empty() {
                 0
@@ -257,20 +298,15 @@ mod rt {
             (
                 if named.names(row) { d } else { 0 },
                 d,
-                d > 0 && t.clears(table.threshold),
+                d > 0 && t.clears(threshold),
             )
         } else {
             let h = depth(entry.overlap_blocks, entry.predicted_blocks);
-            let d = named
-                .holders
-                .iter()
-                .map(|x| depth(x.overlap_blocks, x.predicted_blocks))
-                .max()
-                .unwrap_or(0);
+            let d = depth(deepest_blocks.0, deepest_blocks.1);
             (
                 h,
                 d,
-                !event && d > 0 && whole_clears(d, facts, block, table.threshold),
+                !event && d > 0 && whole_clears(d, facts, block, threshold),
             )
         };
         let every = !tree && flags & FLAG_EVERY_HOLDER != 0;
@@ -296,4 +332,4 @@ mod rt {
 #[cfg(feature = "in-process")]
 pub use rt::take_selection;
 #[cfg(feature = "in-process")]
-pub(crate) use rt::{state_miss_inline, state_named_slow, TableMeta};
+pub(crate) use rt::{clear_selection, state_miss_inline, state_named_slow, TableMeta};

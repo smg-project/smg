@@ -161,6 +161,7 @@ use crate::{
         in_process::lists::LentList,
         prompt_hashes::{prompt_bytes_of, prompt_chars_of, PromptHashes},
         records::worker_id,
+        selection::clear_selection,
         sticky_sessions::SessionVerdict,
         view::{Constraints, Header, Identity, Phase, RequestFacts, WorkerId},
     },
@@ -1624,6 +1625,7 @@ impl InProcess {
     ///
     /// [`Prompt::entry`]: super::request::Prompt::entry
     pub fn place<'a>(&'static self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
+        clear_selection();
         let placed = self.placed(request);
         #[cfg(feature = "follower")]
         let placed = self.marked(request.without_controller, placed);

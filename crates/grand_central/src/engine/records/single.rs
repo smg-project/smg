@@ -18,6 +18,7 @@ use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly}
 use crate::engine::{
     decision::{Decision, Target},
     framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch},
+    selection::clear_selection,
     view::{Candidate, Constraints, PoolFacts, RequestFacts},
 };
 
@@ -349,6 +350,19 @@ impl PoolRecords {
 /// rows to a plugin. Sets `facts.now_micros`. A target names its worker by its place in `workers`
 /// and by id ([`PoolRecords::ids`]). Records and scratch are thread-local.
 pub fn decide(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    clear_selection();
+    decide_as::<false, false, false>(engine, pool, workers, live, facts, cx)
+}
+
+/// Internal [`decide`] for callers that manage the selection slot themselves.
+pub(crate) fn decide_plain(
     engine: &Engine,
     pool: &PoolRecords,
     workers: &[Arc<dyn Worker>],

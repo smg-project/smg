@@ -119,6 +119,7 @@ use super::{
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
+    selection::clear_selection,
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
 };
@@ -1526,6 +1527,7 @@ impl InProcess {
         list: LentList<'_>,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
+        clear_selection();
         let own = self.under(&document.0);
         own.pick_over(profile, own.members_of(list), admits)
     }
@@ -1835,6 +1837,7 @@ impl InProcess {
         workers: &[Arc<dyn Worker>],
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
+        clear_selection();
         among(self.under(&document.0).picker_of(profile)?, workers, admits)
     }
 }
@@ -1913,6 +1916,7 @@ impl InProcess {
         #[cfg(test)] maker: &dyn LendsLists,
         clock: impl FnOnce() -> Instant,
     ) -> Result<Decided, DecisionRefused> {
+        clear_selection();
         #[cfg(test)]
         let maker = &Handed(maker);
         let mut whole = None;
@@ -2039,6 +2043,7 @@ impl Loaded<'_, '_> {
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
+        clear_selection();
         #[cfg(test)]
         let maker = &Handed(maker);
         let own = self;

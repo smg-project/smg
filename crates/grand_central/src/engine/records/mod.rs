@@ -59,8 +59,8 @@ pub use self::single::decide;
 pub(crate) use self::{
     held_places::HeldPlaces,
     single::{
-        decide_by_canary, decide_by_request, decide_or_again, decide_retried, pick_drawn,
-        pick_drawn_ruled,
+        decide_by_canary, decide_by_request, decide_or_again, decide_plain, decide_retried,
+        pick_drawn, pick_drawn_ruled,
     },
 };
 use self::{kinds::Kinds, places::Places};
