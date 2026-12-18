@@ -711,8 +711,62 @@ fn pair_entry(pair: [u8; 2]) -> usize {
 mod tests {
     use super::*;
 
+    /// Stack-built [`CharSymbols::entry_key`] matches `str::replace` across marker placements,
+    /// length edges (0/1/14/15/16/64 B), multi-byte boundaries, replacement text, and 5k entries.
     #[test]
     fn an_entry_is_keyed_by_its_raw_form_and_one_with_a_space_of_its_own_has_none() {
+        fn old_key(entry: &str) -> Option<ShortPieceKey> {
+            if entry.contains(' ') {
+                return None;
+            }
+            if entry.contains(WORD_MARKER) {
+                ShortPieceKey::of(entry.replace(WORD_MARKER, " ").as_bytes())
+            } else {
+                ShortPieceKey::of(entry.as_bytes())
+            }
+        }
+
+        let explicit = [
+            String::new(),
+            " ".to_owned(),
+            "  ".to_owned(),
+            " the".to_owned(),
+            "\u{2581} ".to_owned(),
+            " \u{2581}".to_owned(),
+            "\u{2581}".to_owned(),
+            "\u{2581}the".to_owned(),
+            "a\u{2581}b".to_owned(),
+            "the\u{2581}".to_owned(),
+            "\u{2581}the\u{2581}".to_owned(),
+            "a\u{2581}b\u{2581}c".to_owned(),
+            "the".to_owned(),
+            "a".to_owned(),
+            "a".repeat(14),
+            "a".repeat(15),
+            "a".repeat(16),
+            "a".repeat(64),
+            format!("{}{}", WORD_MARKER, "a".repeat(13)),
+            format!("{}{}", WORD_MARKER, "a".repeat(14)),
+            format!("{}{}", WORD_MARKER, "a".repeat(15)),
+            format!("{}{}", WORD_MARKER, "a".repeat(61)),
+            format!("{}{}", "a".repeat(14), WORD_MARKER),
+            format!("{}{}", "a".repeat(15), WORD_MARKER),
+            format!("{}{}", "a".repeat(16), WORD_MARKER),
+            "\u{2581}".repeat(14),
+            "\u{2581}".repeat(15),
+            "\u{2581}".repeat(16),
+            format!("{}{}\u{00e9}", WORD_MARKER, "a".repeat(12)),
+            format!("{}{}\u{00e9}", WORD_MARKER, "a".repeat(13)),
+            format!("{}{}\u{4e2d}", WORD_MARKER, "a".repeat(11)),
+            format!("{}{}\u{4e2d}", WORD_MARKER, "a".repeat(12)),
+            format!("{}{}\u{1f600}", WORD_MARKER, "a".repeat(10)),
+            format!("{}{}\u{1f600}", WORD_MARKER, "a".repeat(11)),
+            format!("{}\u{00e9}", "a".repeat(13)),
+            format!("{}\u{00e9}", "a".repeat(14)),
+        ];
+        for entry in &explicit {
+            assert_eq!(CharSymbols::entry_key(entry), old_key(entry), "{entry:?}");
+        }
         assert_eq!(
             CharSymbols::entry_key("\u{2581}the"),
             ShortPieceKey::of(b" the")
@@ -721,10 +775,34 @@ mod tests {
             CharSymbols::entry_key("\u{2581}the\u{2581}"),
             ShortPieceKey::of(b" the ")
         );
-        assert_eq!(CharSymbols::entry_key("the"), ShortPieceKey::of(b"the"));
-        assert_eq!(CharSymbols::entry_key(" the"), None);
+        assert_eq!(CharSymbols::entry_key(" "), None);
         assert_eq!(CharSymbols::entry_key(&"\u{2581}".repeat(16)), None);
         assert!(CharSymbols::entry_key(&"\u{2581}".repeat(15)).is_some());
+
+        let pieces = [
+            "a",
+            "xy",
+            " ",
+            "\u{2581}",
+            "\u{00e9}",
+            "\u{4e2d}",
+            "\u{1f600}",
+        ];
+        let mut rng = 0x5EED_C0DE_1234_5678u64;
+        for _ in 0..5_000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let count = (rng as usize) % 24;
+            let mut entry = String::new();
+            for _ in 0..count {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                entry.push_str(pieces[(rng as usize) % pieces.len()]);
+            }
+            assert_eq!(CharSymbols::entry_key(&entry), old_key(&entry), "{entry:?}");
+        }
     }
 
     /// `char_tokens` yields exactly the single-character token ids; the walk with those leaves
