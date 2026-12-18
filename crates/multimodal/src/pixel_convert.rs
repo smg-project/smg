@@ -4947,7 +4947,10 @@ mod tests {
     /// Verifies `F16Formula` matches table words across normalizations, FMA,
     /// no-FMA, scalar, dirty guard buffers, unaligned offsets, and all lengths.
     #[test]
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
     fn f16_formula_matches_tables_across_normalizations_lengths_and_offsets() {
         let norms = [
             ("clip", three_channel_norm()),
@@ -4991,19 +4994,16 @@ mod tests {
                     formula.write_run(&mut got, &all_bytes, ch);
                     assert_eq!(got, want, "{name} ch {ch} write_run");
 
-                    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
-                    {
-                        let recip = 1.0_f32 / norm.divisor[ch];
-                        let (slope, intercept) = (norm.scale * recip, -norm.offset[ch] * recip);
-                        let mut nofma = vec![0xA5u8; 512];
-                        vector::write_f16_affine_nofma_for_test(
-                            &mut nofma, &all_bytes, slope, intercept,
-                        );
-                        let mut scalar = vec![0xA5u8; 512];
-                        vector::write_f16_affine_scalar(&mut scalar, &all_bytes, slope, intercept);
-                        assert_eq!(nofma, scalar, "{name} ch {ch} nofma vs scalar");
-                        assert_eq!(nofma, want, "{name} ch {ch} nofma vs table");
-                    }
+                    let recip = 1.0_f32 / norm.divisor[ch];
+                    let (slope, intercept) = (norm.scale * recip, -norm.offset[ch] * recip);
+                    let mut nofma = vec![0xA5u8; 512];
+                    vector::write_f16_affine_nofma_for_test(
+                        &mut nofma, &all_bytes, slope, intercept,
+                    );
+                    let mut scalar = vec![0xA5u8; 512];
+                    vector::write_f16_affine_scalar(&mut scalar, &all_bytes, slope, intercept);
+                    assert_eq!(nofma, scalar, "{name} ch {ch} nofma vs scalar");
+                    assert_eq!(nofma, want, "{name} ch {ch} nofma vs table");
                 }
             } else {
                 assert!(formula.is_none());
@@ -5036,18 +5036,23 @@ mod tests {
     /// Verifies missing F16C, corrupted tables, non-reproducible norms, and NaN
     /// scales decline `F16Formula`, and processors dispatch `F16Formula` on `f16`.
     #[test]
-    #[cfg(target_arch = "x86_64")]
     fn f16_formula_fallbacks_and_processor_dispatch() {
         use crate::{
             vision::{
                 preprocessor_config::PreProcessorConfig,
-                processors::{Gemma4Processor, Glm53FlashProcessor, Qwen3VLProcessor},
+                processors::{
+                    Gemma4Processor, Glm53FlashProcessor, MiniMaxM3VisionProcessor,
+                    Qwen2VLProcessor, Qwen3OmniVisionProcessor, Qwen3VLProcessor,
+                },
             },
             VisionPreProcessor,
         };
 
         let clip = three_channel_norm();
-        #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
         {
             let clip_tables = clip.table_f32().map(|ch| ch.map(f32_to_f16_bits));
             assert!(
@@ -5090,9 +5095,8 @@ mod tests {
         let want_nan: Vec<u8> = nan_tables[0].iter().flat_map(|w| w.to_le_bytes()).collect();
         assert_eq!(got_nan, want_nan, "NaN scale keeps main's bfloat16 bytes");
 
-        // Every constructor across all three families decides the verdict at
-        // construction (zero validation on any request, including first and
-        // fallback requests) and Clone copies it.
+        // Pin exact validation count for every constructor (reusing the verdict
+        // when `with_preprocessor_config` keeps the norm, and zero on Clone/requests).
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(28, 28, |x, y| {
             if x == 0 && y == 0 {
                 image::Rgb([112, 112, 112])
@@ -5104,54 +5108,108 @@ mod tests {
             min_pixels: Some(1),
             ..Default::default()
         };
+        let img_cfg = PreProcessorConfig {
+            min_pixels: Some(1),
+            image_mean: Some(vec![0.485, 0.456, 0.406]),
+            image_std: Some(vec![0.229, 0.224, 0.225]),
+            ..Default::default()
+        };
         let fb_cfg = PreProcessorConfig {
             min_pixels: Some(1),
             image_mean: Some(vec![0.5, 0.5, 0.5]),
             image_std: Some(vec![0.41, 0.41, 0.41]),
             ..Default::default()
         };
-        use crate::vision::processors::Qwen2VLProcessor;
-        let fn_ctor = f16_formula_probe::for_norm_count();
-        let q2_new = Qwen2VLProcessor::new();
-        let q2_def = Qwen2VLProcessor::default();
-        let q2_cfg = Qwen2VLProcessor::from_preprocessor_config(&min_cfg);
-        let q3_new = Qwen3VLProcessor::new();
-        let q3_def = Qwen3VLProcessor::default();
-        let q3_cfg = Qwen3VLProcessor::from_preprocessor_config(&min_cfg);
-        let q3_img = Qwen3VLProcessor::from_preprocessor_config(&PreProcessorConfig {
-            min_pixels: Some(1),
-            image_mean: Some(vec![0.485, 0.456, 0.406]),
-            image_std: Some(vec![0.229, 0.224, 0.225]),
-            ..Default::default()
+        fn check_ctor<T>(label: &str, want: usize, build: impl FnOnce() -> T) -> T {
+            let before = f16_formula_probe::for_norm_count();
+            let out = build();
+            assert_eq!(
+                f16_formula_probe::for_norm_count() - before,
+                want,
+                "{label} validation count"
+            );
+            out
+        }
+        let q2_new = check_ctor("q2_new", 1, Qwen2VLProcessor::new);
+        let q2_def = check_ctor("q2_def", 1, Qwen2VLProcessor::default);
+        let q2_cfg = check_ctor("q2_cfg", 1, || {
+            Qwen2VLProcessor::from_preprocessor_config(&min_cfg)
         });
-        let q3_fb = Qwen3VLProcessor::from_preprocessor_config(&fb_cfg);
-        let g4_new = Gemma4Processor::new();
-        let g4_def = Gemma4Processor::default();
-        let g4_cfg = Gemma4Processor::from_config_for(
-            &PreProcessorConfig::default(),
-            crate::Modality::Image,
-        )
-        .unwrap();
-        let glm_new = Glm53FlashProcessor::new();
-        let glm_def = Glm53FlashProcessor::default();
-        let glm_cfg = Glm53FlashProcessor::from_config_for(
-            &PreProcessorConfig::default(),
-            crate::Modality::Image,
-        )
-        .unwrap();
-        let glm_fb = Glm53FlashProcessor::from_config_for(&fb_cfg, crate::Modality::Image).unwrap();
-        assert!(
-            f16_formula_probe::for_norm_count() - fn_ctor >= 15,
-            "every constructor must validate F16Formula eagerly"
+        let q2_fb = check_ctor("q2_fb", 1, || {
+            Qwen2VLProcessor::from_preprocessor_config(&fb_cfg)
+        });
+        let q3_new = check_ctor("q3_new", 1, Qwen3VLProcessor::new);
+        let q3_def = check_ctor("q3_def", 1, Qwen3VLProcessor::default);
+        let q3_cfg = check_ctor("q3_cfg", 1, || {
+            Qwen3VLProcessor::from_preprocessor_config(&min_cfg)
+        });
+        let q3_for = check_ctor("q3_for_img", 1, || {
+            Qwen3VLProcessor::from_config_for(&min_cfg, crate::Modality::Image)
+        });
+        let q3_img = check_ctor("q3_img_custom_norm", 2, || {
+            Qwen3VLProcessor::from_preprocessor_config(&img_cfg)
+        });
+        let q3_fb = check_ctor("q3_fb_custom_norm", 2, || {
+            Qwen3VLProcessor::from_preprocessor_config(&fb_cfg)
+        });
+        let q3_omni_new = check_ctor("q3_omni_new", 1, Qwen3OmniVisionProcessor::new);
+        let q3_omni_cfg = check_ctor("q3_omni_cfg", 1, || {
+            Qwen3OmniVisionProcessor::from_config_for(&min_cfg, crate::Modality::Image)
+        });
+        let q3_omni_fb = check_ctor("q3_omni_fb_custom_norm", 2, || {
+            Qwen3OmniVisionProcessor::from_config_for(&fb_cfg, crate::Modality::Image)
+        });
+        let m3_new = check_ctor("m3_new", 1, MiniMaxM3VisionProcessor::new);
+        let m3_cfg = check_ctor("m3_cfg", 2, || {
+            MiniMaxM3VisionProcessor::from_preprocessor_config(&min_cfg).unwrap()
+        });
+        let m3_fb = check_ctor("m3_fb_custom_norm", 3, || {
+            MiniMaxM3VisionProcessor::from_preprocessor_config(&fb_cfg).unwrap()
+        });
+        let g4_new = check_ctor("g4_new", 1, Gemma4Processor::new);
+        let g4_def = check_ctor("g4_def", 1, Gemma4Processor::default);
+        let g4_cfg = check_ctor("g4_cfg", 1, || {
+            Gemma4Processor::from_config_for(&PreProcessorConfig::default(), crate::Modality::Image)
+                .unwrap()
+        });
+        let glm_new = check_ctor("glm_new", 1, Glm53FlashProcessor::new);
+        let glm_def = check_ctor("glm_def", 1, Glm53FlashProcessor::default);
+        let glm_cfg = check_ctor("glm_cfg", 1, || {
+            Glm53FlashProcessor::from_config_for(
+                &PreProcessorConfig::default(),
+                crate::Modality::Image,
+            )
+            .unwrap()
+        });
+        let glm_fb = check_ctor("glm_fb", 1, || {
+            Glm53FlashProcessor::from_config_for(&fb_cfg, crate::Modality::Image).unwrap()
+        });
+        // Cloning copies the plain formula verdict without re-validating.
+        let q3_clone = check_ctor("q3_clone", 0, || q3_cfg.clone());
+        let g4_clone = check_ctor("g4_clone", 0, || g4_new.clone());
+        let glm_clone = check_ctor("glm_clone", 0, || glm_cfg.clone());
+        let _ = (
+            &q2_fb,
+            &q3_for,
+            &q3_omni_new,
+            &q3_omni_cfg,
+            &q3_omni_fb,
+            &m3_new,
+            &m3_cfg,
+            &m3_fb,
         );
-        // Cloning copies the plain bool verdict without re-validating.
-        let fn_clone = f16_formula_probe::for_norm_count();
-        let q3_clone = q3_cfg.clone();
-        let g4_clone = g4_new.clone();
-        let glm_clone = glm_cfg.clone();
-        assert_eq!(f16_formula_probe::for_norm_count() - fn_clone, 0);
 
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
         let expect_f16 = vector::detected_f16c();
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        )))]
+        let expect_f16 = false;
+
         let fn_req = f16_formula_probe::for_norm_count();
         for (name, proc) in [
             ("q3_new", &q3_new as &dyn VisionPreProcessor),
@@ -5191,6 +5249,11 @@ mod tests {
 
         // No request (bfloat16, first float16, repeat float16, or fallback) validates again.
         for (name, proc, expect_formula) in procs {
+            let _ = expect_formula;
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
             let b_bf16 = f16_formula_probe::count();
             let got_bf16 = proc
                 .preprocess_wire(&[&img], EncoderDtype::BFloat16)
@@ -5204,6 +5267,10 @@ mod tests {
                 .encoder_input
                 .write_as(EncoderDtype::BFloat16);
             assert_eq!(got_bf16, want_bf16, "{name} bf16 bytes");
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
             assert_eq!(f16_formula_probe::count() - b_bf16, 0, "{name} bf16 hits");
 
             let want_f16 = proc
@@ -5212,6 +5279,10 @@ mod tests {
                 .encoder_input
                 .write_as(EncoderDtype::Float16);
             for rep in 0..2 {
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    not(all(target_feature = "avx2", target_feature = "f16c"))
+                ))]
                 let b0 = f16_formula_probe::count();
                 let got = proc
                     .preprocess_wire(&[&img], EncoderDtype::Float16)
@@ -5220,6 +5291,10 @@ mod tests {
                     .encoder_input
                     .write_as(EncoderDtype::Float16);
                 assert_eq!(got, want_f16, "{name} f16 rep={rep}");
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    not(all(target_feature = "avx2", target_feature = "f16c"))
+                ))]
                 assert_eq!(
                     f16_formula_probe::count() - b0 > 0,
                     expect_formula,
@@ -5237,8 +5312,15 @@ mod tests {
     pub(super) mod f16_formula_probe {
         use std::cell::Cell;
 
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
         thread_local! {
             static CALLS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        thread_local! {
             static FOR_NORM_CALLS: Cell<usize> = const { Cell::new(0) };
         }
 
@@ -5250,16 +5332,18 @@ mod tests {
             CALLS.with(|c| c.set(c.get() + 1));
         }
 
-        pub(crate) fn record_for_norm() {
-            FOR_NORM_CALLS.with(|c| c.set(c.get() + 1));
-        }
-
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
         pub(super) fn count() -> usize {
             CALLS.with(Cell::get)
         }
 
-        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn record_for_norm() {
+            FOR_NORM_CALLS.with(|c| c.set(c.get() + 1));
+        }
+
         pub(super) fn for_norm_count() -> usize {
             FOR_NORM_CALLS.with(Cell::get)
         }
