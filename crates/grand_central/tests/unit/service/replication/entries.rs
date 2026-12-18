@@ -84,6 +84,7 @@ const ENTRIES: &[(&str, EntryReplication)] = &[
     ("restore", Rebuilt(HELLO)),
     ("drop_gateways", NotYet(LEASES)),
     ("live", Read),
+    // The entries of the file of the leases' turns: a count, and a decider's place at its file.
     ("lifecycle_faults", Read),
     ("at_work", Read),
     // A hand's frame says a lease's dispatch, completion or release: no journal carries

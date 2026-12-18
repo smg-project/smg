@@ -1315,7 +1315,7 @@ fn a_log_restarted_at_a_snapshots_place_has_no_first_place() {
 /// A log says which places its own line passed and its ring let go: a place under a term,
 /// numbered from where the line started up to the floor. It says so of no place it cannot tell:
 /// one before the line's start, one the ring still has, one past the head, one under no term.
-/// A restart starts the line at its place, and no number the log held before it is part of it.
+/// A restart starts the line at its place; no number the log held before it is part of the line.
 #[cfg(feature = "controller")]
 #[test]
 fn a_log_says_which_places_its_line_passed_and_none_that_it_cannot_tell() {
