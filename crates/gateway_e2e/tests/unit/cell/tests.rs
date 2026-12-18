@@ -1502,7 +1502,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             worker("provider: openai"),
             "the worker `idle`: `workers[].provider`",
         ),
-        (step("mark: before"), "step 3 of the script: `mark`"),
         (step("pause: idle"), "step 3 of the script: `pause`"),
         (step("resume: idle"), "step 3 of the script: `resume`"),
         (step("kill: idle"), "step 3 of the script: `kill`"),
@@ -1588,23 +1587,8 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "entry 1 of the expected answers: `answers.stream`",
         ),
         (
-            answers("ended_before: backlog"),
-            "entry 1 of the expected answers: `answers.ended_before`",
-        ),
-        (
-            answers("ended_after: { of: backlog, status: 200 }"),
-            "entry 1 of the expected answers: `answers.ended_after`",
-        ),
-        (
             answers("still_open: 3"),
             "entry 1 of the expected answers: `answers.still_open`",
-        ),
-        (
-            edited(
-                "retry-after: { min: 1, max: 15 }",
-                "retry-after: { min: 1, max: 15, less_seconds_since: start }",
-            ),
-            "entry 1 of the expected answers: `answers.headers` with `less_seconds_since`",
         ),
         (
             received("- received: { idle: 20, since: start }"),
@@ -1671,23 +1655,8 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "entry 1 of the expected answers: `answers.stream`",
         ),
         (
-            answers("ended_before: ~"),
-            "entry 1 of the expected answers: `answers.ended_before`",
-        ),
-        (
-            answers("ended_after: ~"),
-            "entry 1 of the expected answers: `answers.ended_after`",
-        ),
-        (
             answers("still_open: ~"),
             "entry 1 of the expected answers: `answers.still_open`",
-        ),
-        (
-            edited(
-                "retry-after: { min: 1, max: 15 }",
-                "retry-after: { min: 1, max: 15, less_seconds_since: ~ }",
-            ),
-            "entry 1 of the expected answers: `answers.headers` with `less_seconds_since`",
         ),
         (
             received("- received: { idle: 20 }\n    under: null"),
@@ -1709,7 +1678,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         check(text, key);
     }
     for word in [
-        "mark",
         "pause",
         "resume",
         "kill",
@@ -2357,5 +2325,90 @@ fn a_cells_gateway_args_must_start_with_a_flag() {
             "`gateway.args` starts with `{first}`, not a flag: the gateway would read it as a value of the harness's last flag"
         );
         assert!(refused.contains(&expected), "{args}: {refused}");
+    }
+}
+
+#[test]
+fn marks_end_order_and_less_seconds_since_are_validated_at_load() {
+    let valid = "
+shows: Relative time bounds.
+workers: [{ name: a }]
+script:
+  - mark: start
+  - send: { as: ahead, open: true }
+  - send: { as: mixed, count: 2, at_once: true }
+  - send: { as: behind }
+expect:
+  - answers: { of: mixed, status: { 200: 1, 429: 1 } }
+  - answers:
+      of: mixed
+      only: 429
+      status: 429
+      headers: { retry-after: { min: 30, max: 30, less_seconds_since: start } }
+      ended_before: { of: mixed, status: 200 }
+  - answers: { of: behind, status: 200, ended_after: ahead }
+";
+    parse(valid).unwrap();
+
+    for (text, want) in [
+        (
+            valid.replace("- mark: start", "- mark: BadName"),
+            "the mark name `BadName` is not small letters, digits and dashes",
+        ),
+        (
+            valid.replace("- mark: start", "- mark: start\n  - mark: start"),
+            "two marks are named `start`",
+        ),
+        (
+            valid.replace("less_seconds_since: start", "less_seconds_since: ~"),
+            "`less_seconds_since` of the header `retry-after` is null",
+        ),
+        (
+            valid.replace(
+                "min: 30, max: 30, less_seconds_since: start",
+                "max: 30, less_seconds_since: start",
+            ),
+            "names `less_seconds_since` without `min`",
+        ),
+        (
+            valid.replace("less_seconds_since: start", "less_seconds_since: gone"),
+            "no mark is named `gone`",
+        ),
+        (
+            valid.replace("  - mark: start\n", "").replace(
+                "  - send: { as: behind }\n",
+                "  - mark: start\n  - send: { as: behind }\n",
+            ),
+            "the mark `start` stands after the send `mixed`",
+        ),
+        (
+            valid.replace("ended_after: ahead", "ended_after: ~"),
+            "`answers.ended_after` is null",
+        ),
+        (
+            valid.replace("ended_after: ahead", "ended_after: gone"),
+            "`answers.ended_after` names no send `gone`",
+        ),
+        (
+            valid.replace(
+                "ended_after: ahead",
+                "ended_after: { of: ahead, status: 200 }",
+            ),
+            "reads status 200 of `ahead`, which stays open",
+        ),
+        (
+            valid.replace("ended_after: ahead", "ended_after: behind"),
+            "`answers.ended_after` compares `behind` with itself",
+        ),
+        (
+            valid.replace(
+                "ended_before: { of: mixed, status: 200 }",
+                "ended_before: { of: mixed, status: 429 }",
+            ),
+            "`answers.ended_before` compares `mixed` with itself",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }
 }

@@ -1,8 +1,6 @@
-//! Cache correctness integration test
-//!
-//! This test validates that the tokenizer cache (L0, L1, and L0+L1 combined) produces
-//! exactly the same token IDs as uncached tokenization across multiple chat turns.
-//! Uses the real Qwen/Qwen3-4B-Instruct-2507 tokenizer to test with actual special tokens.
+//! Integration test: the tokenizer cache (L0, L1, and L0+L1 combined) must produce exactly the
+//! token IDs of uncached tokenization across multiple chat turns, using the real
+//! Qwen/Qwen3-4B-Instruct-2507 tokenizer so the special tokens are actual ones.
 
 use std::{
     path::PathBuf,
@@ -16,18 +14,16 @@ use llm_tokenizer::{
     traits::Encoder,
 };
 
-/// Global tokenizer path cache - download once, reuse across all tests
+/// Downloaded once, reused across all tests.
 static TOKENIZER_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// Download Qwen3-4B-Instruct-2507 tokenizer once and cache the path
 #[expect(clippy::print_stdout, reason = "test diagnostic output")]
 async fn get_tokenizer_path() -> Option<PathBuf> {
-    // Check if already downloaded
     if let Some(cached) = TOKENIZER_PATH.get() {
         return cached.clone();
     }
 
-    // Download tokenizer
     let result = match download_tokenizer_from_hf("Qwen/Qwen3-4B-Instruct-2507").await {
         Ok(cache_dir) => {
             let tokenizer_path = cache_dir.join("tokenizer.json");
@@ -49,8 +45,7 @@ async fn get_tokenizer_path() -> Option<PathBuf> {
     result
 }
 
-/// Comprehensive multi-turn chat conversation for testing cache correctness
-/// Uses Qwen's special tokens with diverse content to hit edge cases
+/// Multi-turn chat conversations with Qwen's special tokens and diverse content, to hit edge cases.
 const CHAT_TURNS: [&str; 29] = [
     // Basic conversation patterns
     "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>",
@@ -125,7 +120,6 @@ const CHAT_TURNS: [&str; 29] = [
 #[tokio::test]
 #[expect(clippy::print_stdout, reason = "test diagnostic output")]
 async fn test_cache_produces_identical_tokens() {
-    // Get tokenizer path (download once, cached across tests)
     let tokenizer_path = match get_tokenizer_path().await {
         Some(path) => path,
         None => {
@@ -134,13 +128,11 @@ async fn test_cache_produces_identical_tokens() {
         }
     };
 
-    // Create base tokenizer (no cache)
     let base_tokenizer = Arc::new(
         HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap())
             .expect("Failed to load base tokenizer"),
     );
 
-    // Create cached tokenizers with different configurations
     let l0_only_config = CacheConfig {
         enable_l0: true,
         l0_max_entries: 10_000,
@@ -177,31 +169,26 @@ async fn test_cache_produces_identical_tokens() {
     for (turn_idx, turn) in CHAT_TURNS.iter().enumerate() {
         println!("Turn {}: Testing {} chars", turn_idx + 1, turn.len());
 
-        // Tokenize with base (no cache)
         let base_encoding = base_tokenizer
             .encode(turn, false)
             .expect("Base tokenization failed");
         let base_tokens = base_encoding.token_ids();
 
-        // Tokenize with L0-only
         let l0_encoding = l0_tokenizer
             .encode(turn, false)
             .expect("L0 tokenization failed");
         let l0_tokens = l0_encoding.token_ids();
 
-        // Tokenize with L1-only
         let l1_encoding = l1_tokenizer
             .encode(turn, false)
             .expect("L1 tokenization failed");
         let l1_tokens = l1_encoding.token_ids();
 
-        // Tokenize with L0+L1
         let l0_l1_encoding = l0_l1_tokenizer
             .encode(turn, false)
             .expect("L0+L1 tokenization failed");
         let l0_l1_tokens = l0_l1_encoding.token_ids();
 
-        // Verify all configurations produce identical token IDs
         assert_eq!(
             base_tokens.len(),
             l0_tokens.len(),
@@ -229,7 +216,6 @@ async fn test_cache_produces_identical_tokens() {
             l0_l1_tokens.len()
         );
 
-        // Compare token by token
         for (token_idx, (((base_token, l0_token), l1_token), l0_l1_token)) in base_tokens
             .iter()
             .zip(l0_tokens.iter())
@@ -265,7 +251,6 @@ async fn test_cache_produces_identical_tokens() {
         );
     }
 
-    // Print cache statistics
     if let Some(l0_stats) = l0_tokenizer.cache_stats() {
         println!("\n=== L0 Cache Statistics ===");
         println!("  Hits: {}", l0_stats.hits);
@@ -321,7 +306,6 @@ async fn test_cache_produces_identical_tokens() {
 #[tokio::test]
 #[expect(clippy::print_stdout, reason = "test diagnostic output")]
 async fn test_cache_correctness_with_edge_cases() {
-    // Get tokenizer path (download once, cached across tests)
     let tokenizer_path = match get_tokenizer_path().await {
         Some(path) => path,
         None => {
@@ -330,7 +314,6 @@ async fn test_cache_correctness_with_edge_cases() {
         }
     };
 
-    // Create base and cached tokenizers
     let base_tokenizer = Arc::new(
         HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap())
             .expect("Failed to load base tokenizer"),
@@ -348,7 +331,6 @@ async fn test_cache_correctness_with_edge_cases() {
 
     println!("\n=== Testing Edge Cases and Complex Patterns ===\n");
 
-    // Edge cases that stress-test the cache
     let edge_cases = [
         // Minimal messages
         ("<|im_start|>system\n<|im_end|>", "Empty system message"),
@@ -421,7 +403,6 @@ async fn test_cache_correctness_with_edge_cases() {
                 cached_tokens.len()
             );
 
-            // Show first few mismatching tokens for debugging
             for (i, (base, cached)) in base_tokens.iter().zip(cached_tokens.iter()).enumerate() {
                 if base != cached {
                     println!("    Token {i}: base={base}, cached={cached}");
@@ -438,7 +419,6 @@ async fn test_cache_correctness_with_edge_cases() {
         "{mismatch_count} out of {test_count} edge cases failed!"
     );
 
-    // Print cache statistics
     if let Some(l0_stats) = cached_tokenizer.cache_stats() {
         println!("\n=== Cache Statistics ===");
         println!(
