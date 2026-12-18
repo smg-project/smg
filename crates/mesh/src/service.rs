@@ -70,8 +70,10 @@ impl MeshServerHandler {
         self.peers_sought.load(Ordering::Acquire)
     }
 
-    /// Watches the membership revision, advancing when a member entry changes
-    /// or initial peer discovery finishes.
+    /// Watches the membership revision, advancing when a membership-table write
+    /// changes an entry or initial peer discovery finishes. Internal probe
+    /// bookkeeping (own probe metadata and aliases on `Down` discovery entries)
+    /// does not advance the revision.
     pub fn watch_membership(&self) -> watch::Receiver<u64> {
         self.membership_tx.subscribe()
     }

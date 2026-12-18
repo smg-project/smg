@@ -2254,7 +2254,7 @@ struct MeshFeed {
     self_name: String,
     sought: Box<dyn Fn() -> bool + Send>,
     changes: watch::Receiver<u64>,
-    members: Option<MemberTable>,
+    members: MemberTable,
 }
 
 /// Worker discovery and mesh-router discovery, two independent lifetimes:
@@ -2297,16 +2297,7 @@ async fn start_discovery(
 
     let engine = app_context.policy_registry.engine();
     let watch = engine.and_then(|_| app_context.router_config.router_watch());
-    let members = mesh_feed
-        .as_ref()
-        .and_then(|feed| feed.members.clone())
-        .or_else(|| {
-            let own_name = mesh_feed.as_ref().map(|feed| feed.self_name.clone());
-            mesh_cluster_state
-                .clone()
-                .zip(own_name)
-                .map(|(state, name)| MemberTable::new(state, name))
-        });
+    let members = mesh_feed.as_ref().map(|feed| feed.members.clone());
     let handed = watch_handed(mesh_discovery_config, watch, members);
     let mesh = mesh_cluster_state.zip(mesh_feed);
     let mesh = mesh.filter(|_| source == CountSource::Mesh);
@@ -3446,7 +3437,7 @@ async fn startup_with_inner(
             mesh_handler.clone().map(|handler| MeshFeed {
                 self_name: handler.self_name.clone(),
                 changes: handler.watch_membership(),
-                members: Some(handler.member_table()),
+                members: handler.member_table(),
                 sought: Box::new(move || handler.peers_sought()),
             }),
             mesh_port,

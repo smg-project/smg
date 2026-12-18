@@ -1331,7 +1331,7 @@ fn every_write_into_the_membership_table_goes_through_the_rule() {
         let locks = code.matches("state.write()").count();
         let rules =
             code.matches("write_member(").count() - code.matches("fn write_member(").count();
-        if locks != rules {
+        if locks == 0 || locks != rules {
             outside.push(format!(
                 "{file}: {locks} write locks, {rules} through the rule"
             ));
@@ -1353,6 +1353,7 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
     // Wait until A notices B joining via the membership watch.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
+            watch_a.changed().await.expect("watch open");
             if handler_a
                 .state
                 .read()
@@ -1361,7 +1362,6 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
             {
                 break;
             }
-            watch_a.changed().await.expect("watch open");
         }
     })
     .await
@@ -1405,6 +1405,7 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
     );
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
+            watch_a.changed().await.expect("watch open");
             if handler_a
                 .state
                 .read()
@@ -1413,11 +1414,54 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
             {
                 break;
             }
-            watch_a.changed().await.expect("watch open");
         }
     })
     .await
     .expect("A sees B Leaving via membership watch");
+
+    handler_a.shutdown();
+}
+
+#[tokio::test]
+async fn watch_membership_advances_when_a_peer_crashes_without_leaving() {
+    init();
+    let (addr_a, handler_a) = plain_node("A").await;
+    let mut watch_a = handler_a.watch_membership();
+
+    let (listener_b, addr_b) = bind_node().await;
+    let handler_b = mesh_run!("B", listener_b, addr_b, vec![addr_a]);
+
+    wait_for(
+        || {
+            handler_a
+                .state
+                .read()
+                .get("B")
+                .is_some_and(|n| status_of(n) == NodeStatus::Alive)
+        },
+        Duration::from_secs(10),
+        "A sees B Alive",
+    )
+    .await;
+    let _ = watch_a.borrow_and_update();
+
+    handler_b.shutdown();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            watch_a.changed().await.expect("watch open");
+            if handler_a
+                .state
+                .read()
+                .get("B")
+                .is_some_and(|n| status_of(n) == NodeStatus::Down)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("A sees crashed B Down via membership watch");
 
     handler_a.shutdown();
 }

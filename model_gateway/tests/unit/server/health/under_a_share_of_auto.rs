@@ -8,7 +8,10 @@ use smg_grand_central::{
     document::AppliedSpec,
     engine::{DecisionEngine, InProcess},
 };
-use smg_mesh::gossip::{NodeState, NodeStatus};
+use smg_mesh::{
+    gossip::{NodeState, NodeStatus},
+    MemberTable,
+};
 use tokio::sync::watch;
 use tracing_test::traced_test;
 
@@ -227,15 +230,16 @@ async fn a_mesh_only_start_tells_its_engine_1_once_it_has_sought_its_peers() {
     context.policy_registry.set_engine(engine);
     let sought = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&sought);
+    let restarted = [("g1", "10.1.0.1:7000"), ("g1-before", "10.1.0.1:7000")];
+    let state = mesh_of(&restarted);
     let (membership_tx, changes) = watch::channel(0u64);
     let named = Some(MeshFeed {
         self_name: "g1".to_owned(),
         sought: Box::new(move || flag.load(Ordering::Relaxed)),
         changes,
-        members: None,
+        members: MemberTable::new(Arc::clone(&state), "g1"),
     });
-    let restarted = [("g1", "10.1.0.1:7000"), ("g1-before", "10.1.0.1:7000")];
-    let mesh = Some(mesh_of(&restarted));
+    let mesh = Some(state);
     let mesh_count = CountSource::Mesh;
     let tasks = start_discovery(None, None, &context, mesh, named, Some(39527), mesh_count);
     let tasks = tasks.await;
@@ -270,14 +274,15 @@ async fn a_start_whose_count_is_not_the_meshs_runs_no_mesh_count() {
         CountSource::Controller,
         CountSource::Alone,
     ] {
+        let state = mesh_of(&peers);
         let (_tx, changes) = watch::channel(0u64);
         let named = Some(MeshFeed {
             self_name: "g0".to_owned(),
             sought: Box::new(|| true),
             changes,
-            members: None,
+            members: MemberTable::new(Arc::clone(&state), "g0"),
         });
-        let mesh = Some(mesh_of(&peers));
+        let mesh = Some(state);
         let tasks = start_discovery(None, None, &context, mesh, named, Some(39527), source);
         let tasks = tasks.await;
         assert!(tasks.0.is_empty(), "{source:?}: no task");

@@ -440,16 +440,6 @@ impl GossipController {
     /// address, logging status changes. Returns `None` for other statuses, this
     /// node, a stale socket or a stale reply under the answering name. Only an
     /// `Alive` reply to a probe that saw the latest departure can restore a member.
-    #[cfg(test)]
-    pub(crate) fn record_in_table(
-        state: &ClusterState,
-        self_name: &str,
-        probe: &Probe<'_>,
-        node_update: &NodeUpdate,
-    ) -> Option<NodeState> {
-        Self::record_in_table_with(state, self_name, probe, node_update, None)
-    }
-
     fn record_in_table_with(
         state: &ClusterState,
         self_name: &str,
@@ -516,17 +506,6 @@ impl GossipController {
     /// A reply can prove reachability after a move. A live member must answer
     /// under its own name because another node may now hold the old address.
     /// Starting a stream here would retry the failed direct link.
-    #[cfg(test)]
-    pub(crate) fn record_relayed_answer(
-        state: &ClusterState,
-        self_name: &str,
-        probe: &Probe<'_>,
-        relay_address: &str,
-        node_update: &NodeUpdate,
-    ) -> bool {
-        Self::record_relayed_answer_with(state, self_name, probe, relay_address, node_update, None)
-    }
-
     fn record_relayed_answer_with(
         state: &ClusterState,
         self_name: &str,
@@ -553,7 +532,7 @@ impl GossipController {
     }
 
     /// Record a peer's answer to a direct probe: its status and address
-    /// (`record_in_table`), and for an `Alive` member the sync stream,
+    /// (`record_in_table_with`), and for an `Alive` member the sync stream,
     /// started at the freshest address over the link that has just answered.
     async fn record_answer(&self, probe: &Probe<'_>, node_update: NodeUpdate) {
         log::debug!("Received NodeUpdate from peer: {:?}", node_update);
@@ -675,7 +654,7 @@ impl GossipController {
                         "Failed to connect to peer {peer_name}: direct ping and ping-req both failed"
                     );
                     let Some(probed) = probe.live_target() else {
-                        let written = write_member(
+                        write_member(
                             &mut read_state.write(),
                             &self.self_name,
                             Write::Retire {
@@ -683,9 +662,6 @@ impl GossipController {
                                 answered: None,
                             },
                         );
-                        if membership_changed(written.as_ref()) {
-                            self.notify_membership_change();
-                        }
                         return Err(failed);
                     };
                     // Checked and written under one lock, so no pod end comes between
@@ -1132,6 +1108,28 @@ impl RetryManager {
         // is in the zero-indexed slot one below it.
         self.backoff
             .delay_for_attempt(self.attempt_count.saturating_sub(1))
+    }
+}
+
+#[cfg(test)]
+impl GossipController {
+    pub(crate) fn record_in_table(
+        state: &ClusterState,
+        self_name: &str,
+        probe: &Probe<'_>,
+        node_update: &NodeUpdate,
+    ) -> Option<NodeState> {
+        Self::record_in_table_with(state, self_name, probe, node_update, None)
+    }
+
+    pub(crate) fn record_relayed_answer(
+        state: &ClusterState,
+        self_name: &str,
+        probe: &Probe<'_>,
+        relay_address: &str,
+        node_update: &NodeUpdate,
+    ) -> bool {
+        Self::record_relayed_answer_with(state, self_name, probe, relay_address, node_update, None)
     }
 }
 
