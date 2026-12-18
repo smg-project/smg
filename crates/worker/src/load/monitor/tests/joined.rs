@@ -1164,31 +1164,52 @@ async fn a_worker_that_turns_ready_holding_no_record_starts_idle() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_polled_report_is_sampled_when_the_poll_begins_not_when_its_answer_arrives() {
-    use axum::{routing::get, Router};
+    use axum::{http::StatusCode, routing::get, Router};
     use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
 
+    let (loads_tx, loads_rx) = oneshot::channel::<()>();
+    let (loads_done_tx, loads_done_rx) = oneshot::channel::<()>();
     let (entered_tx, entered_rx) = oneshot::channel::<()>();
     let (release_tx, release_rx) = oneshot::channel::<()>();
+    let loads_entered = Arc::new(Mutex::new(Some(loads_tx)));
+    let loads_release = Arc::new(tokio::sync::Mutex::new(Some(loads_done_rx)));
     let entered = Arc::new(Mutex::new(Some(entered_tx)));
     let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
-    let app = Router::new().route(
-        "/v1/loads",
-        get(move || {
-            let entered = Arc::clone(&entered);
-            let release = Arc::clone(&release);
-            async move {
-                if let Some(tx) = entered.lock().take() {
-                    let _ = tx.send(());
+    let app = Router::new()
+        .route(
+            "/loads",
+            get(move || {
+                let entered = Arc::clone(&loads_entered);
+                let release = Arc::clone(&loads_release);
+                async move {
+                    if let Some(tx) = entered.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    StatusCode::NOT_FOUND
                 }
-                if let Some(rx) = release.lock().await.take() {
-                    let _ = rx.await;
+            }),
+        )
+        .route(
+            "/v1/loads",
+            get(move || {
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                async move {
+                    if let Some(tx) = entered.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    r#"{"dp_rank_count":1,"loads":[{"dp_rank":0,"num_running_reqs":3,"num_total_reqs":3}]}"#
                 }
-                r#"{"dp_rank_count":1,"loads":[{"dp_rank":0,"num_running_reqs":3,"num_total_reqs":3}]}"#
-            }
-        }),
-    );
+            }),
+        );
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
     let mut server = JoinSet::new();
@@ -1209,12 +1230,26 @@ async fn a_polled_report_is_sampled_when_the_poll_begins_not_when_its_answer_arr
     let tick = time::Instant::now().into_std();
     let poll = poll_group_once(&monitor, &key, interval, tick);
     tokio::pin!(poll);
+
+    // Socket I/O runs on the live clock; pause only while each handler blocks.
+    tokio::select! {
+        () = &mut poll => panic!("poll finished before reaching /loads"),
+        res = loads_rx => res.expect("discovery /loads reached worker"),
+    }
+    time::pause();
+    time::advance(Duration::from_secs(2)).await;
+    let before_v1_loads = time::Instant::now().into_std();
+    time::resume();
+    let _ = loads_done_tx.send(());
+
     let after_read = tokio::select! {
         () = &mut poll => panic!("poll finished before reaching /v1/loads"),
         res = entered_rx => {
             res.expect("poll reached worker");
             let after_read = time::Instant::now().into_std();
+            time::pause();
             time::advance(Duration::from_millis(15)).await;
+            time::resume();
             let _ = release_tx.send(());
             after_read
         }
@@ -1227,12 +1262,12 @@ async fn a_polled_report_is_sampled_when_the_poll_begins_not_when_its_answer_arr
         .sampled_at;
     server.abort_all();
     assert!(
-        sampled_at <= after_read,
-        "poll sampled_at ({sampled_at:?}) must precede response delivery after worker read ({after_read:?})"
+        sampled_at >= before_v1_loads && sampled_at <= after_read,
+        "poll sampled_at ({sampled_at:?}) must lie in [{before_v1_loads:?}, {after_read:?}]"
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_fallback_gauge_poll_is_sampled_when_the_fallback_begins_not_when_native_probing_started()
 {
     use axum::{http::StatusCode, routing::get, Router};
@@ -1313,13 +1348,15 @@ async fn a_fallback_gauge_poll_is_sampled_when_the_fallback_begins_not_when_nati
     let poll = poll_group_once(&monitor, &key, interval, tick);
     tokio::pin!(poll);
 
-    // Wait for /v1/loads, stall it for 4 seconds, then let it fail so /metrics fallback runs.
+    // Socket I/O runs on the live clock; pause only while each handler blocks.
     tokio::select! {
         () = &mut poll => panic!("poll finished before reaching /v1/loads"),
         res = native_rx => res.expect("native probe reached worker"),
     }
-    time::advance(Duration::from_secs(4)).await;
+    time::pause();
+    time::advance(Duration::from_secs(2)).await;
     let before_fallback = time::Instant::now().into_std();
+    time::resume();
     let _ = native_done_tx.send(());
 
     let after_metrics_read = tokio::select! {
@@ -1327,7 +1364,9 @@ async fn a_fallback_gauge_poll_is_sampled_when_the_fallback_begins_not_when_nati
         res = metrics_rx => {
             res.expect("fallback /metrics reached worker");
             let after_read = time::Instant::now().into_std();
+            time::pause();
             time::advance(Duration::from_millis(15)).await;
+            time::resume();
             let _ = metrics_done_tx.send(());
             after_read
         }
