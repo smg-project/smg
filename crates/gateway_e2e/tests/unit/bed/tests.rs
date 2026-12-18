@@ -1934,6 +1934,80 @@ async fn reap_reports_timeout_and_wait_error_while_continuing_cleanup() {
 }
 
 #[tokio::test]
+async fn failed_pid_publish_keeps_child_registered_in_bed_for_drop_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+
+    // A 240-byte name fits `<name>.log` (244 bytes) but makes the atomic
+    // `.partial` file name in `PublishedFile::publish` exceed NAME_MAX (255).
+    let long_name = "w".repeat(240);
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let mut bed = bed_of(&[]);
+    bed.cleanup_errors = Some(Arc::clone(&errors));
+    let err = bed
+        .spawn(long_name.clone(), Command::new("true"), &dir)
+        .await
+        .expect_err("oversized partial pid filename should fail publish");
+    assert!(
+        format!("{err:#}").contains(&long_name),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(
+        bed.programs.len(),
+        1,
+        "child must stay registered in Bed when pid publication fails"
+    );
+    let pid = bed.programs[0].pid.unwrap();
+    reap_externally(pid);
+    drop(bed);
+
+    let recorded = errors.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "expected one reap error: {recorded:?}");
+    assert!(
+        recorded[0].contains(&long_name) && recorded[0].contains(&pid.to_string()),
+        "reap error missing program name or pid: {}",
+        recorded[0]
+    );
+
+    // Without an external reap, dropping the bed kills and reaps the child cleanly.
+    let sleeper_name = "s".repeat(240);
+    let clean_errors = Arc::new(Mutex::new(Vec::new()));
+    let mut bed = bed_of(&[]);
+    bed.cleanup_errors = Some(Arc::clone(&clean_errors));
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn(sleeper_name, sleeper, &dir)
+        .await
+        .expect_err("oversized partial pid filename should fail publish");
+    assert_eq!(bed.programs.len(), 1);
+    drop(bed);
+    assert!(
+        clean_errors.lock().unwrap().is_empty(),
+        "unexpected cleanup errors: {:?}",
+        clean_errors.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn standalone_program_spawn_writes_no_pid_file() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    let program = Program::spawn("worker-a".to_string(), sleeper, &dir)
+        .await
+        .unwrap();
+    assert!(
+        !dir.join("worker-a.pid").exists(),
+        "standalone Program::spawn should not publish a pid file"
+    );
+    program.stop().await;
+}
+
+#[tokio::test]
 async fn stop_program_handles_exited_child_and_keeps_child_tracked_on_error() {
     let root = tempfile::tempdir().unwrap();
     let mut bed = bed_of(&[]);

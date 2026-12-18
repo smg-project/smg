@@ -395,11 +395,20 @@ impl Bed {
     /// Starts one program with its output in `<name>.log` and its process id
     /// in `<name>.pid` of the run folder.
     async fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
+        let pid_name = format!("{name}.pid");
+        clear_stale_pid(&dir.join(&pid_name))?;
         for name in NOT_HANDED {
             command.env_remove(name);
         }
-        self.programs
-            .push(Program::spawn(name, command, dir).await?);
+        let program = Program::spawn(name, command, dir).await?;
+        let pid = program.pid;
+        self.programs.push(program);
+        if let Some(pid) = pid {
+            let published = PublishedFile::publish(dir, &pid_name, format!("{pid}\n").as_bytes())?;
+            if let Some(program) = self.programs.last_mut() {
+                program.pid_file = Some(published);
+            }
+        }
         Ok(())
     }
 
@@ -564,7 +573,13 @@ pub(crate) fn standing(programs: &mut [Program]) -> Result<()> {
 
 /// Ends every program, the last started first, and waits for each to be gone.
 pub(crate) async fn stop_all(programs: &mut [Program]) {
-    stop_all_reporting(programs, None).await;
+    for program in programs.iter_mut().rev() {
+        // A program that has ended already is no failure of the stop.
+        let _ = program.child.start_kill();
+    }
+    for program in programs {
+        let _ = program.child.wait().await;
+    }
 }
 
 async fn stop_all_reporting(programs: &mut [Program], sink: Option<&Arc<Mutex<Vec<String>>>>) {
@@ -580,13 +595,9 @@ async fn stop_all_reporting(programs: &mut [Program], sink: Option<&Arc<Mutex<Ve
 }
 
 impl Program {
-    /// Starts one program with its output in `<name>.log` and its process id
-    /// in `<name>.pid` of `dir`.
+    /// Starts one program with its output in `<name>.log` of `dir`.
     pub(crate) async fn spawn(name: String, mut command: Command, dir: &Path) -> Result<Self> {
         let log = dir.join(format!("{name}.log"));
-        let pid_name = format!("{name}.pid");
-        let pid_file = dir.join(&pid_name);
-        clear_stale_pid(&pid_file)?;
         make_way(&log)?;
         let out =
             files::create_own_file(&log).with_context(|| format!("creating {}", log.display()))?;
@@ -601,32 +612,19 @@ impl Program {
             .await
             .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
         let pid = child.id();
-        let mut program = Self {
+        Ok(Self {
             name,
             log,
             pid,
             pid_file: None,
             child,
-        };
-        if let Some(pid) = pid {
-            match PublishedFile::publish(dir, &pid_name, format!("{pid}\n").as_bytes()) {
-                Ok(published) => program.pid_file = Some(published),
-                Err(error) => {
-                    let _ = program.child.start_kill();
-                    let _ = program.child.wait().await;
-                    return Err(error);
-                }
-            }
-        }
-        Ok(program)
+        })
     }
 
     /// Ends the program and waits for it to be gone.
     pub(crate) async fn stop(mut self) {
         let _ = self.child.start_kill();
-        if let Err(error) = self.wait().await {
-            record_cleanup_error(None, &error);
-        }
+        let _ = self.child.wait().await;
     }
 
     fn pid_label(&self) -> String {
