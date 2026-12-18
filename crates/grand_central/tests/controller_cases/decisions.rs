@@ -1252,6 +1252,7 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
 /// A remote gateway with `view.block_size` unset hashes prompts with the controller's learned
 /// 256-token block size from `Welcome.hashing` and matches the controller's KV index; an explicit
 /// `view.block_size` still wins.
+#[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_remote_gateway_hashes_with_the_controllers_learned_block_size_from_welcome() {
     use std::sync::{Arc, Mutex};

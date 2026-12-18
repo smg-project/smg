@@ -2979,8 +2979,9 @@ impl DecisionEngine for InProcess {
         text: Option<&str>,
         seeds: HashSeeds,
     ) -> PromptHashes {
-        let size = self.affinity.block_size(model);
-        PromptHashes::under_document(&self.in_force().spec, size, tokens, text, seeds)
+        let in_force = self.in_force();
+        let size = self.affinity.block_size_under(&in_force.spec, model);
+        PromptHashes::under_document(&in_force.spec, size, tokens, text, seeds)
     }
 
     fn faults(&self) -> u64 {

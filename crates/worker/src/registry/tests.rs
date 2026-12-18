@@ -2218,9 +2218,13 @@ fn the_model_count_is_kept_where_a_model_enters_and_leaves_the_index() {
 
     // An entry that a removal emptied and has not evicted yet takes a
     // worker again.
-    registry
-        .model_index
-        .insert("llama".to_string(), Arc::clone(&registry.empty_generation));
+    registry.model_index.insert(
+        "llama".to_string(),
+        ModelEntry {
+            generation: Arc::clone(&registry.empty_generation),
+            kv_block_size: None,
+        },
+    );
     assert_eq!(counts(), (1, 1));
     registry
         .register(regular("http://llama-3:8080", "llama"))
@@ -5331,4 +5335,66 @@ fn worker_id_index_swap_remove_updates_moved_entry_and_handles_retype() {
         .ids
         .is_empty());
     assert_eq!(registry.get_worker_distribution(), (0, 0));
+}
+
+#[test]
+fn test_model_kv_block_size_tracks_worker_lifecycle() {
+    use crate::worker::{WorkerModels, WorkerSpec};
+
+    let registry = WorkerRegistry::new();
+    let with_size = |url: &str, models: &[&str], alias: Option<&str>, size: Option<usize>| {
+        let mut cards: Vec<ModelCard> = models.iter().map(|id| ModelCard::new(*id)).collect();
+        if let (Some(first), Some(alias)) = (cards.first_mut(), alias) {
+            first.aliases.push(alias.to_owned());
+        }
+        let mut spec = WorkerSpec::new(url);
+        spec.models = WorkerModels::from(cards);
+        spec.kv_block_size = size;
+        Arc::new(BasicWorkerBuilder::from_spec(spec).build()) as Arc<dyn Worker>
+    };
+
+    assert_eq!(registry.model_kv_block_size("m"), None);
+
+    // Zero block size is ignored.
+    let zero_id = registry
+        .register(with_size("http://w0:8000", &["m"], None, Some(0)))
+        .expect("register w0");
+    assert_eq!(registry.model_kv_block_size("m"), None);
+    assert!(registry.remove(&zero_id).is_some());
+
+    // Register 256-token worker on two models with an alias.
+    let w1_id = registry
+        .register(with_size(
+            "http://w1:8000",
+            &["m", "m2"],
+            Some("m-alias"),
+            Some(256),
+        ))
+        .expect("register w1");
+    assert_eq!(registry.model_kv_block_size("m"), Some(256));
+    assert_eq!(registry.model_kv_block_size("m2"), Some(256));
+    assert_eq!(registry.model_kv_block_size("m-alias"), Some(256));
+
+    // A smaller co-resident worker keeps the widest size.
+    let w2_id = registry
+        .register(with_size("http://w2:8000", &["m"], None, Some(64)))
+        .expect("register w2");
+    assert_eq!(registry.model_kv_block_size("m"), Some(256));
+
+    // Removing the wider worker drops the model back to the surviving worker's size.
+    assert!(registry.remove(&w1_id).is_some());
+    assert_eq!(registry.model_kv_block_size("m"), Some(64));
+    assert_eq!(registry.model_kv_block_size("m2"), None);
+
+    // Replacing in place updates immediately.
+    let _ = registry.register_or_replace(with_size("http://w2:8000", &["m"], None, Some(128)));
+    assert_eq!(registry.model_kv_block_size("m"), Some(128));
+
+    // Removing the last worker clears the entry and counter.
+    assert!(registry.remove(&w2_id).is_some());
+    assert_eq!(registry.model_kv_block_size("m"), None);
+    assert_eq!(
+        registry.models_with_kv_block_size.load(Ordering::Acquire),
+        0
+    );
 }

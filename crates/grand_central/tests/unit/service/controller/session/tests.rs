@@ -1661,3 +1661,36 @@ async fn a_welcome_lists_each_models_block_size_of_record() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_welcome_bounds_hashing_within_the_session_frame_limit() {
+    use prost::Message as _;
+
+    use crate::worker_host::tests::block_size_of_record;
+
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let tables = bed
+        .shared
+        .objects
+        .kv_tables()
+        .expect("the bed's objects keep KV tables");
+    let total = 17_000usize;
+    let pad = "a".repeat(247);
+    for i in 0..total {
+        let model = format!("m-{i:06}-{pad}");
+        block_size_of_record(&tables, &model, Some(256));
+    }
+
+    let mut session = open(bed.addr).await;
+    let welcome = session.welcomed(1).await;
+    assert!(!welcome.hashing.is_empty());
+    assert!(welcome.hashing.len() < total);
+    let frame = proto::ControllerFrame {
+        seq: 1,
+        term: 1,
+        gateways: Some(1),
+        frame: Some(controller_frame::Frame::Welcome(welcome)),
+    };
+    assert!(frame.encoded_len() <= 4 * 1024 * 1024);
+}

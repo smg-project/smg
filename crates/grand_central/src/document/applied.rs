@@ -440,7 +440,7 @@ impl AppliedSpec {
     }
 
     /// Explicit `view.block_size` from the spec, or `None` when omitted.
-    #[cfg(feature = "in-process")]
+    #[cfg(any(feature = "follower", feature = "controller"))]
     #[inline]
     pub(crate) const fn view_block_size(&self) -> Option<u32> {
         self.built_from.view.block_size

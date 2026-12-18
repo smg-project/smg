@@ -596,13 +596,13 @@ The `client` feature turns on `follower` and `controller` together.
 
 - It opens no cache-event stream and no load stream to a followed worker: that data goes to the service alone.
 
-- When `view.block_size` is unset, it hashes by the model's size from `Welcome.hashing`, else the followed worker's `kv_block_size`, else 16 tokens.
+- When `view.block_size` is unset, it hashes by the model's size from `Welcome.hashing`, else the followed workers' `kv_block_size`, else 16 tokens.
   An explicit `view.block_size` still wins.
 
-- Set `view.block_size` only when a worker row omits `kv_block_size` and the controller learns the size after the gateway connects.
+- Set `view.block_size` only when a model's size is learned after connect with no worker `kv_block_size`, or changes after connect before a reconnect.
 
-- The service's leader writes one warning for each model whose block size of record is not the spec's, with both sizes.
-  It writes one more where either size moves, and none under a spec that reads no block of a prompt.
+- When `view.block_size` is set explicitly, the service's leader warns once per model whose block size of record differs, naming both sizes.
+  It warns again when either size moves, and not when `view.block_size` is unset or the spec reads no block.
 
 - A model's size of record is the widest that its workers' stored blocks stated.
   It is dropped when the model's last cache-event stream at the service ends.

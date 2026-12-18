@@ -25,8 +25,8 @@ use crate::{
         proto::{
             busy, controller_frame, decide_answer, decision, released, Completed, ControllerFrame,
             Credit, DecideAnswer, EncodeItems, GatewayFrame, GatewayVeto, Header, HelloPage,
-            Identity, Lease, LeaseAssertion, NotLeader, Phase as FramePhase, Principal as Echoed,
-            Queue, Released, RequestFacts, Side, SpecAck, Target,
+            Identity, Lease, LeaseAssertion, ModelHashing, NotLeader, Phase as FramePhase,
+            Principal as Echoed, Queue, Released, RequestFacts, Side, SpecAck, Target,
         },
         protocol::frame_ranges::VETOES_MAX,
     },
@@ -68,6 +68,16 @@ pub(crate) struct Peer {
 impl Peer {
     pub(crate) fn new(window: u32) -> Self {
         Self::over(window, Endpoint::from_static(NOWHERE))
+    }
+
+    /// A peer whose welcome carries the given `hashing` list.
+    pub(crate) fn hashing(window: u32, hashing: Vec<ModelHashing>) -> Self {
+        let link = Link::idle();
+        let told = Welcome {
+            hashing,
+            ..welcome(window, Duration::ZERO)
+        };
+        Self::session(link, Endpoint::from_static(NOWHERE), told)
     }
 
     /// A peer whose welcome chose the protocol version `protocol`.

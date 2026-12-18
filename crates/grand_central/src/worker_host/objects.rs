@@ -32,18 +32,17 @@ use std::{
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
-#[cfg(feature = "controller")]
-use smg_worker::registry::worker_model_ids;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
     identity::basic::{BasicWorker, Worker},
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
-    UNKNOWN_MODEL_ID,
 };
 #[cfg(feature = "in-process")]
 use smg_worker::{labels, worker::WorkerType};
+#[cfg(feature = "controller")]
+use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
 use tracing::warn;
 
 #[cfg(feature = "in-process")]
@@ -353,8 +352,6 @@ fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
     })
 }
 
-type BlockSizeSeed = Arc<dyn Fn(&str, usize) + Send + Sync>;
-
 /// A replica's worker objects: for every row of the membership store, one
 /// object in the registry and none beside, but for a row another gateway dials
 /// once a watcher named the host's own (`follow_as`), whose entry stands alone
@@ -461,7 +458,6 @@ pub struct Objects<G> {
     /// a write of this list alone, and under it nothing is taken.
     #[cfg(feature = "in-process")]
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
-    block_size_seed: Option<BlockSizeSeed>,
 }
 
 impl<G> fmt::Debug for Objects<G> {
@@ -561,7 +557,6 @@ impl<G: Generation> Objects<G> {
             unstated: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
             rings: Mutex::new(Vec::new()),
-            block_size_seed: None,
         }
     }
 
@@ -729,17 +724,6 @@ impl<G: Generation> Objects<G> {
     #[must_use]
     pub fn with_circuit_breaker(mut self, settings: CircuitBreakerConfig) -> Self {
         self.breaker = Some(settings);
-        self
-    }
-
-    /// Seed each followed worker's nonzero `spec.kv_block_size` into `seed` when its object is
-    /// placed into the registry, without opening KV streams on the host.
-    #[must_use]
-    pub fn with_block_size_seed(
-        mut self,
-        seed: impl Fn(&str, usize) + Send + Sync + 'static,
-    ) -> Self {
-        self.block_size_seed = Some(Arc::new(seed));
         self
     }
 
@@ -1609,17 +1593,6 @@ impl<G: Generation> Objects<G> {
             self.registry.register_or_replace_clearing_drain(laid_over);
         } else {
             self.registry.register_or_replace(laid_over);
-        }
-        if let Some(seed) = &self.block_size_seed {
-            if let Some(size) = object.metadata().spec.kv_block_size.filter(|&s| s > 0) {
-                let model = object.model_id();
-                let model = if model.is_empty() {
-                    UNKNOWN_MODEL_ID
-                } else {
-                    model
-                };
-                seed(model, size);
-            }
         }
         // The status the object stands in behind the registry's write: the
         // one it was built in, or the one it took from an object it was

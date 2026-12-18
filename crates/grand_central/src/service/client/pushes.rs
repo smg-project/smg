@@ -64,13 +64,10 @@ pub async fn apply_pushes(
     mut put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
 ) {
     engine.asks_a_controller();
+    engine.affinity().set_told_block_sizes(link.hashing());
     let mut pushes = link.spec_pushes();
     let mut counts = link.gateways();
-    let mut hashing = link.hashing_updates();
     state_hosts(engine, *counts.borrow_and_update());
-    engine
-        .affinity()
-        .set_told_block_sizes(hashing.borrow_and_update().clone());
     link.read_spec_from(engine.digest_in_force());
     loop {
         let push = tokio::select! {
@@ -81,12 +78,6 @@ pub async fn apply_pushes(
                 state_hosts(engine, *counts.borrow_and_update());
                 continue;
             }
-            Ok(()) = hashing.changed() => {
-                engine
-                    .affinity()
-                    .set_told_block_sizes(hashing.borrow_and_update().clone());
-                continue;
-            }
         };
         let Some(push) = push else {
             break;
@@ -94,11 +85,6 @@ pub async fn apply_pushes(
         // The link records any count update before the frame's push. Read again
         // to include that update or a newer one, whichever arm ran first.
         state_hosts(engine, *counts.borrow_and_update());
-        if hashing.has_changed().unwrap_or(false) {
-            engine
-                .affinity()
-                .set_told_block_sizes(hashing.borrow_and_update().clone());
-        }
         let generation = push.generation;
         let answer = match taken(&push, engine, catalog, denied_headers, &mut put) {
             Ok(applied) => {

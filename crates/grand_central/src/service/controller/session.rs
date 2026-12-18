@@ -42,6 +42,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use prost::{
+    encoding::{encoded_len_varint, message},
+    Message as _,
+};
 use tokio::{sync::mpsc, time};
 use tonic::{codegen::tokio_stream::Stream, Code, Status, Streaming};
 use tracing::{debug, info, warn};
@@ -264,23 +268,45 @@ async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) ->
     }
 }
 
-/// Each model's block size of record in `KvTables`, in model order, for `Welcome.hashing`.
-fn model_hashing(shared: &Shared) -> Vec<proto::ModelHashing> {
+/// Tonic's default Session message limit (4 MiB; see `grand_central.proto`).
+const MAX_SESSION_FRAME: usize = 4 * 1024 * 1024;
+
+/// Fill `welcome.hashing` from `KvTables`, stopping before `ControllerFrame` exceeds 4 MiB.
+fn fill_model_hashing(shared: &Shared, welcome: &mut proto::Welcome, term: u64) -> usize {
     let Some(tables) = shared.objects.kv_tables() else {
-        return Vec::new();
+        return 0;
     };
     let mut sizes = tables.block_sizes();
     sizes.retain(|&(_, size)| size > 0);
     sizes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-    sizes
-        .into_iter()
-        .map(|(model, block_size)| proto::ModelHashing {
+    let varint = |n: usize| encoded_len_varint(u64::try_from(n).unwrap_or(u64::MAX));
+    let mut wlen = welcome.encoded_len();
+    let frame = proto::ControllerFrame {
+        seq: 1,
+        term,
+        gateways: Some(u32::MAX),
+        frame: Some(controller_frame::Frame::Welcome(welcome.clone())),
+    };
+    let outer = frame
+        .encoded_len()
+        .saturating_sub(wlen)
+        .saturating_sub(varint(wlen));
+    let total = sizes.len();
+    for (index, (model, block_size)) in sizes.into_iter().enumerate() {
+        let entry = proto::ModelHashing {
             model,
             block_size,
             kind: proto::HashKind::Token.into(),
             seed_rule: String::new(),
-        })
-        .collect()
+        };
+        let next = wlen.saturating_add(message::encoded_len(6, &entry));
+        if outer.saturating_add(varint(next)).saturating_add(next) > MAX_SESSION_FRAME {
+            return total - index;
+        }
+        wlen = next;
+        welcome.hashing.push(entry);
+    }
+    0
 }
 
 /// The `SpecAck` arm: keeps the answer with the seat ([`SessionPlace::answered`]), its reason cut
@@ -552,7 +578,7 @@ async fn session(
     let (generation, _mismatch) = shared.compare_gateway(&hello);
     // The hello stands for the whole session; its digest is not read again.
     hello.settings_digest = Vec::new();
-    let welcome = proto::Welcome {
+    let mut welcome = proto::Welcome {
         protocol,
         generation,
         controller_id: shared.controller_id.clone(),
@@ -563,7 +589,7 @@ async fn session(
             role: String::new(),
         }),
         needs: None,
-        hashing: model_hashing(shared),
+        hashing: Vec::new(),
         // A decide stream's credit at its open, the streams a gateway holds
         // at most, and the time it has to name the dispatch of a lease.
         decide_window: decide::WINDOW,
@@ -575,6 +601,15 @@ async fn session(
         pins_restored,
         vetoes_restored: u32::try_from(vetoes_restored).unwrap_or(u32::MAX),
     };
+    let omitted = fill_model_hashing(shared, &mut welcome, term);
+    if omitted > 0 {
+        warn!(
+            gateway = %principal.subject,
+            included = welcome.hashing.len(),
+            omitted,
+            "Welcome.hashing reached the 4 MiB Session frame limit; omitted remaining models"
+        );
+    }
     if let Err(why) = seat.send_welcome(term, |gateways| answers.welcome(term, gateways, welcome)) {
         hand.back();
         return Some(refused_hello(shared, answers, why).await);

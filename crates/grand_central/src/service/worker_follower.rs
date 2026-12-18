@@ -713,6 +713,9 @@ async fn run<G: Generation>(
     after_event: impl Fn(),
     progress: watch::Sender<bool>,
 ) {
+    if let Some(engine) = settings.engine {
+        engine.affinity().set_told_block_sizes(link.hashing());
+    }
     let mut watcher = Watcher::new(store, objects);
     let mut waits = Waits::of(&settings.gateway_id, Instant::now());
     let mut addresses = settings.address.split(',').cycle();
@@ -722,11 +725,6 @@ async fn run<G: Generation>(
     while let Some(address) = redirect.as_deref().or_else(|| addresses.next()) {
         let error = match settings.redial(&link, address).await {
             Ok(()) => {
-                if let Some(engine) = settings.engine {
-                    engine
-                        .affinity()
-                        .set_told_block_sizes(link.hashing_snapshot());
-                }
                 let welcomed = Instant::now();
                 let (after, told) = (&after_event, &progress);
                 let ended = kept(&link, &mut watcher, after, told, &mut waits, &mut followed).await;

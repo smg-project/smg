@@ -604,7 +604,7 @@ impl<'r, 'a> Made<'r, 'a> {
             if let Some(size) = link.hashing_block_size(model) {
                 return Some(size);
             }
-            return self.engine.affinity.block_size(model);
+            return self.engine.affinity.local_block_size(model);
         }
         self.engine.affinity.block_size_under(spec, model)
     }

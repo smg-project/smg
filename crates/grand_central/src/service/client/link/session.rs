@@ -27,11 +27,10 @@ use std::{
     time::Duration,
 };
 
-use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashMap;
-use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, UNKNOWN_MODEL_ID};
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard},
     task::JoinHandle,
@@ -49,7 +48,10 @@ use super::{
 use crate::{
     engine::{
         framework::admission::put_out::Mark,
-        in_process::{overlap::ModelBlockSizes, DigestInForce, Waiter},
+        in_process::{
+            overlap::{ModelBlockSizes, ToldBlockSizes},
+            DigestInForce, Waiter,
+        },
         view::WorkerId,
     },
     service::{
@@ -82,10 +84,8 @@ pub(super) struct Shared {
     // 0 until one states a count, and 1 where no controller is to state one. Written under
     // the state's lock (`Self::count`).
     gateways: watch::Sender<u32>,
-    // Per-model token block sizes told by the latest `Welcome.hashing`.
-    hashing: ArcSwapOption<ModelBlockSizes>,
-    has_hashing: AtomicBool,
-    hashing_updates: watch::Sender<Option<Arc<ModelBlockSizes>>>,
+    // Per-model token block sizes told by the latest `Welcome.hashing`, shared with `Affinity`.
+    hashing: Arc<ToldBlockSizes>,
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
     says_breaker: AtomicBool,
@@ -256,9 +256,7 @@ impl Shared {
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
             gateways: watch::Sender::new(0),
-            hashing: ArcSwapOption::empty(),
-            has_hashing: AtomicBool::new(false),
-            hashing_updates: watch::Sender::new(None),
+            hashing: Arc::default(),
             says_breaker: AtomicBool::new(false),
             keys: Mutex::default(),
         })
@@ -305,23 +303,11 @@ impl Shared {
 
     #[inline]
     pub(super) fn hashing_block_size(&self, model: &str) -> Option<u32> {
-        if !self.has_hashing.load(Ordering::Acquire) {
-            return None;
-        }
-        let key = if model.is_empty() {
-            UNKNOWN_MODEL_ID
-        } else {
-            model
-        };
-        self.hashing.load().as_deref()?.get(key).copied()
+        self.hashing.get(model)
     }
 
-    pub(super) fn hashing_snapshot(&self) -> Option<Arc<ModelBlockSizes>> {
-        self.hashing.load_full()
-    }
-
-    pub(super) fn hashing_updates(&self) -> watch::Receiver<Option<Arc<ModelBlockSizes>>> {
-        self.hashing_updates.subscribe()
+    pub(super) fn hashing(&self) -> Arc<ToldBlockSizes> {
+        Arc::clone(&self.hashing)
     }
 
     /// Keeps the count of gateways a frame states (`ControllerFrame.gateways`), and says whether
@@ -552,11 +538,7 @@ impl Shared {
                 state.floor = term;
                 open.credit = welcome.decide_window;
             }
-            let hashing = hashing_of(&welcome.hashing);
-            let has = hashing.is_some();
-            self.hashing.store(hashing.clone());
-            self.has_hashing.store(has, Ordering::Release);
-            let old_hashing = self.hashing_updates.send_replace(hashing);
+            let old_hashing = self.hashing.set(hashing_of(&welcome.hashing));
             let welcome = Arc::new(welcome);
             state.unpaged = false;
             state.welcome = Arc::clone(&welcome);

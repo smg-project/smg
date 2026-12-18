@@ -55,9 +55,12 @@ use kv_index::{
 };
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
-use smg_worker::{identity::basic::Worker, UNKNOWN_MODEL_ID};
+use smg_worker::identity::basic::Worker;
+#[cfg(feature = "follower")]
+use smg_worker::UNKNOWN_MODEL_ID;
 
 use self::list_rows::{ListRows, RowsByAddress, RowsById};
+use super::membership::Members;
 use crate::{
     document::spec::{AppliedSpec, IndexKind},
     engine::{
@@ -397,15 +400,55 @@ pub trait CacheIndexes: Send + Sync {
 }
 
 /// Per-model token block sizes told by a controller's `Welcome.hashing`.
+#[cfg(feature = "follower")]
 pub(crate) type ModelBlockSizes = FxHashMap<Box<str>, u32>;
+
+/// Lock-free cache of `Welcome.hashing`, shared by a `Link` and `Affinity`.
+#[cfg(feature = "follower")]
+#[derive(Debug, Default)]
+pub(crate) struct ToldBlockSizes {
+    sizes: ArcSwapOption<ModelBlockSizes>,
+    present: AtomicBool,
+}
+
+#[cfg(feature = "follower")]
+impl ToldBlockSizes {
+    pub(crate) fn set(&self, sizes: Option<Arc<ModelBlockSizes>>) -> Option<Arc<ModelBlockSizes>> {
+        let present = sizes.is_some();
+        let previous = self.sizes.swap(sizes);
+        self.present.store(present, Ordering::Release);
+        previous
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, model: &str) -> Option<u32> {
+        if !self.present.load(Ordering::Acquire) {
+            return None;
+        }
+        let key = if model.is_empty() {
+            UNKNOWN_MODEL_ID
+        } else {
+            model
+        };
+        self.sizes.load().as_deref()?.get(key).copied()
+    }
+}
 
 /// What the engine keeps for the affinity stages across decisions: the host's
 /// indexes of cache events, and its own record of sent prefixes per model.
 #[derive(Default)]
 pub struct Affinity {
     indexes: OnceLock<Arc<dyn CacheIndexes>>,
-    told_sizes: ArcSwapOption<ModelBlockSizes>,
-    has_told_sizes: AtomicBool,
+    /// Worker registry handed at start, read for worker-declared `kv_block_size`.
+    members: OnceLock<Arc<dyn Members>>,
+    /// Controller `Welcome.hashing` cell shared with the active link.
+    #[cfg(feature = "follower")]
+    told: ArcSwapOption<ToldBlockSizes>,
+    /// Whether [`Self::told`] holds an attached link cell.
+    #[cfg(feature = "follower")]
+    has_told: AtomicBool,
+    /// Whether this engine asks a remote controller.
+    #[cfg(feature = "follower")]
     asks_controller: AtomicBool,
     /// Each model's record, by the id a list's first worker lists the model under. A naming or a
     /// write never locks this map: it reaches the record through its table, or a kept write.
@@ -441,44 +484,52 @@ impl Affinity {
         drop(self.indexes.set(indexes));
     }
 
-    #[cfg(feature = "follower")]
-    pub(crate) fn set_told_block_sizes(&self, sizes: Option<Arc<ModelBlockSizes>>) {
-        let has = sizes.is_some();
-        self.told_sizes.store(sizes);
-        self.has_told_sizes.store(has, Ordering::Release);
+    /// Hands the host's worker registry once for O(1) worker-declared `kv_block_size` lookups.
+    pub(super) fn set_members(&self, members: Arc<dyn Members>) {
+        drop(self.members.set(members));
     }
 
+    /// Shares a controller link's `Welcome.hashing` cell with this engine.
+    #[cfg(feature = "follower")]
+    pub(crate) fn set_told_block_sizes(&self, told: Arc<ToldBlockSizes>) {
+        self.told.store(Some(told));
+        self.has_told.store(true, Ordering::Release);
+    }
+
+    /// Marks this engine as asking a remote controller so an explicit `view.block_size` wins.
     #[cfg(feature = "follower")]
     pub(super) fn set_asks_controller(&self) {
         self.asks_controller.store(true, Ordering::Release);
     }
 
+    /// Host-local block size of `model`: cache-event index first, else current workers' metadata.
     #[inline]
-    fn told_block_size(&self, model: &str) -> Option<u32> {
-        if !self.has_told_sizes.load(Ordering::Acquire) {
-            return None;
-        }
-        let key = if model.is_empty() {
-            UNKNOWN_MODEL_ID
-        } else {
-            model
-        };
-        self.told_sizes.load().as_deref()?.get(key).copied()
+    pub(super) fn local_block_size(&self, model: &str) -> Option<u32> {
+        self.indexes
+            .get()
+            .and_then(|indexes| indexes.block_size(model))
+            .or_else(|| self.members.get()?.kv_block_size(model))
     }
 
-    /// The size of one cache block of `model` in tokens, as the controller's
-    /// `Welcome.hashing` or the host's indexes know it. `None` where neither
-    /// knows one, and the spec's size is used.
+    /// The size of one cache block of `model` in tokens, as `Welcome.hashing`, the host's
+    /// indexes, or current workers' metadata know it. `None` where none knows one.
     pub fn block_size(&self, model: &str) -> Option<u32> {
-        if let Some(size) = self.told_block_size(model) {
-            return Some(size);
+        #[cfg(feature = "follower")]
+        if self.has_told.load(Ordering::Acquire) {
+            if let Some(size) = self.told.load().as_deref().and_then(|t| t.get(model)) {
+                return Some(size);
+            }
         }
-        self.indexes.get()?.block_size(model)
+        self.local_block_size(model)
     }
 
+    /// Block size of `model` under `spec`; on a remote gateway an explicit `view.block_size` wins.
     #[inline]
     pub(super) fn block_size_under(&self, spec: &AppliedSpec, model: &str) -> Option<u32> {
-        if self.asks_controller.load(Ordering::Acquire) {
+        #[cfg(not(feature = "follower"))]
+        let _ = spec;
+        #[cfg(feature = "follower")]
+        if self.asks_controller.load(Ordering::Acquire) || self.has_told.load(Ordering::Acquire) {
             if let Some(explicit) = spec.view_block_size() {
                 return Some(explicit);
             }

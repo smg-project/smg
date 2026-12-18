@@ -183,6 +183,27 @@ struct ModelRetry {
     derived: bool,
 }
 
+/// One model's published generation and widest nonzero worker-declared KV block size.
+#[derive(Debug)]
+struct ModelEntry<G> {
+    generation: Arc<G>,
+    kv_block_size: Option<u32>,
+}
+
+impl<G: Generation> ModelEntry<G> {
+    fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+        self.generation.members()
+    }
+}
+
+fn model_kv_block_size(workers: &[Arc<dyn Worker>]) -> Option<u32> {
+    workers
+        .iter()
+        .filter_map(|w| w.metadata().spec.kv_block_size.filter(|&s| s > 0))
+        .map(|s| u32::try_from(s).unwrap_or(u32::MAX))
+        .max()
+}
+
 /// Model index using immutable snapshots for lock-free reads.
 /// Updates create new snapshots (copy-on-write semantics), each with its
 /// host's value of the generation ([`Generation`]).
@@ -194,7 +215,7 @@ struct ModelRetry {
 /// SipHash-1-3 over a 20-40 byte key was 0.7-1.5 % of a request's user
 /// instructions with the map lookups on top. The kv index hashes its tenant
 /// and node maps the same way.
-type ModelIndex<G> = Arc<DashMap<String, Arc<G>, FxBuildHasher>>;
+type ModelIndex<G> = Arc<DashMap<String, ModelEntry<G>, FxBuildHasher>>;
 
 /// Shards of the maps that hold one entry a model: the model index, which
 /// [`WorkerRegistry::get_models`] iterates on request paths, on any host,
@@ -303,6 +324,9 @@ pub struct WorkerRegistry<G> {
     /// The keys of the model index that hold a worker
     /// ([`Self::indexed_model_count`]), moved under the entry's shard lock.
     indexed_models: AtomicUsize,
+    /// Entries of `model_index` carrying a nonzero worker-declared `kv_block_size`
+    /// ([`Self::model_kv_block_size`]): a read that finds none asks no map.
+    models_with_kv_block_size: AtomicUsize,
     /// The models the published fleet shows, and those of the workers a
     /// batch holds back from it ([`Self::model_count`]): raised as such a
     /// worker enters, set with each published fleet.
@@ -456,6 +480,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 MODEL_MAP_SHARDS,
             )),
             indexed_models: AtomicUsize::new(0),
+            models_with_kv_block_size: AtomicUsize::new(0),
             fleet_models: AtomicUsize::new(0),
             unpublished_body_edit: AtomicBool::new(false),
             global_routing_update: parking_lot::Mutex::default(),
@@ -746,7 +771,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let snapshot = self
             .model_index
             .get(model_id)
-            .map(|workers| Arc::clone(workers.value()));
+            .map(|workers| Arc::clone(&workers.generation));
         if snapshot.is_some() {
             return snapshot;
         }
@@ -757,8 +782,46 @@ impl<G: Generation> WorkerRegistry<G> {
         canonical_id.and_then(|canonical_id| {
             self.model_index
                 .get(canonical_id.as_ref())
-                .map(|workers| Arc::clone(workers.value()))
+                .map(|workers| Arc::clone(&workers.generation))
         })
+    }
+
+    /// Widest nonzero `spec.kv_block_size` declared by current workers of `model_id` (alias-aware).
+    pub fn model_kv_block_size(&self, model_id: &str) -> Option<u32> {
+        if self.models_with_kv_block_size.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let key = if model_id.is_empty() {
+            UNKNOWN_MODEL_ID
+        } else {
+            model_id
+        };
+        if let Some(entry) = self.model_index.get(key) {
+            return entry.kv_block_size;
+        }
+        let canonical = Arc::clone(self.model_alias_index.get(key)?.value());
+        self.model_index.get(canonical.as_ref())?.kv_block_size
+    }
+
+    fn replace_model_entry(
+        &self,
+        entry: &mut ModelEntry<G>,
+        workers: Vec<Arc<dyn Worker>>,
+    ) -> Arc<G> {
+        let kv_block_size = model_kv_block_size(&workers);
+        let next = Arc::new(G::of(Arc::from(workers.into_boxed_slice())));
+        let had = entry.kv_block_size.is_some();
+        entry.kv_block_size = kv_block_size;
+        if had != kv_block_size.is_some() {
+            if kv_block_size.is_some() {
+                self.models_with_kv_block_size
+                    .fetch_add(1, Ordering::Release);
+            } else {
+                self.models_with_kv_block_size
+                    .fetch_sub(1, Ordering::Release);
+            }
+        }
+        std::mem::replace(&mut entry.generation, next)
     }
 
     /// One generation for a model, with the wildcard model mapping to the
@@ -2334,9 +2397,9 @@ impl<G: Generation> WorkerRegistry<G> {
     /// One model's snapshot published again over the list it holds. Answers
     /// the snapshot it replaced, for its caller to drop behind the shard
     /// guard.
-    fn published_again(entry: &mut Arc<G>) -> Arc<G> {
+    fn published_again(entry: &mut ModelEntry<G>) -> Arc<G> {
         let members = Arc::clone(entry.members());
-        std::mem::replace(entry, Arc::new(G::of(members)))
+        std::mem::replace(&mut entry.generation, Arc::new(G::of(members)))
     }
 
     /// The models whose index entry holds `worker`, by its handle.
@@ -2882,13 +2945,12 @@ impl<G: Generation> WorkerRegistry<G> {
                     .collect();
                 new_workers.push(worker.clone());
                 self.settle_model_retry(model_id, &new_workers, Some((&worker, origin)));
-                let next = Arc::new(G::of(Arc::from(new_workers.into_boxed_slice())));
                 // An entry a removal emptied and has not evicted yet takes
                 // its first worker again.
                 if existing.members().is_empty() {
                     self.indexed_models.fetch_add(1, Ordering::Relaxed);
                 }
-                previous = Some(std::mem::replace(existing, next));
+                previous = Some(self.replace_model_entry(existing, new_workers));
             })
             .or_insert_with(|| {
                 self.settle_model_retry(
@@ -2896,8 +2958,16 @@ impl<G: Generation> WorkerRegistry<G> {
                     std::slice::from_ref(&worker),
                     Some((&worker, origin)),
                 );
-                let first = Arc::new(G::of(Arc::from(vec![worker].into_boxed_slice())));
+                let kv_block_size = model_kv_block_size(std::slice::from_ref(&worker));
+                let first = ModelEntry {
+                    generation: Arc::new(G::of(Arc::from(vec![worker].into_boxed_slice()))),
+                    kv_block_size,
+                };
                 self.indexed_models.fetch_add(1, Ordering::Relaxed);
+                if kv_block_size.is_some() {
+                    self.models_with_kv_block_size
+                        .fetch_add(1, Ordering::Release);
+                }
                 first
             });
         drop(previous);
@@ -3018,12 +3088,7 @@ impl<G: Generation> WorkerRegistry<G> {
             self.settle_model_retry(model_id, &new_workers, None);
 
             if new_workers.is_empty() {
-                let emptied = std::mem::replace(
-                    &mut *entry,
-                    Arc::new(G::of(Arc::from(
-                        Vec::<Arc<dyn Worker>>::new().into_boxed_slice(),
-                    ))),
-                );
+                let emptied = self.replace_model_entry(&mut entry, Vec::new());
                 // The entry lost its last worker here, unless another
                 // removal emptied it already.
                 if !emptied.members().is_empty() {
@@ -3032,10 +3097,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 previous = Some(emptied);
                 should_remove_entry = true;
             } else {
-                previous = Some(std::mem::replace(
-                    &mut *entry,
-                    Arc::new(G::of(Arc::from(new_workers.into_boxed_slice()))),
-                ));
+                previous = Some(self.replace_model_entry(&mut entry, new_workers));
             }
         }
         drop(previous);

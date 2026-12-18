@@ -27,7 +27,7 @@ use super::{
 use crate::{
     engine::{
         framework::admission::put_out::Mark,
-        in_process::{overlap::ModelBlockSizes, DigestInForce, Waiter},
+        in_process::{overlap::ToldBlockSizes, DigestInForce, Waiter},
         view::{Phase, WorkerId},
     },
     service::{
@@ -267,12 +267,8 @@ impl Link {
         self.shared.hashing_block_size(model)
     }
 
-    pub(crate) fn hashing_snapshot(&self) -> Option<Arc<ModelBlockSizes>> {
-        self.shared.hashing_snapshot()
-    }
-
-    pub(crate) fn hashing_updates(&self) -> watch::Receiver<Option<Arc<ModelBlockSizes>>> {
-        self.shared.hashing_updates()
+    pub(crate) fn hashing(&self) -> Arc<ToldBlockSizes> {
+        self.shared.hashing()
     }
 
     /// Answers the push of `generation`: accepted (every later hello states it) or refused. Sent
