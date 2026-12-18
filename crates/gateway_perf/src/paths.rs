@@ -26,8 +26,6 @@ pub const TOOL_CALL_ANSWER: &str =
 pub const JSON_ANSWER: &str =
     r#"{"answer": "the record is open", "confidence": 42, "status": "ok"}"#;
 
-/// One path: its name, its offered rate at scale 1, the load client's flags, the
-/// scripted answer, the finish reason, and the label the tables print.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathSpec {
     pub name: &'static str,
@@ -35,9 +33,8 @@ pub struct PathSpec {
     pub client: &'static [&'static str],
     pub answer: String,
     pub finish: &'static str,
-    /// The pause between the frames of a streamed answer, in milliseconds: 0
-    /// hands a whole answer over at once (an engine's burst), a pause spaces
-    /// the frames as an engine decoding one token per step does.
+    /// Pause between the frames of a streamed answer, in ms: 0 hands the answer over at once
+    /// (an engine's burst); a pause spaces frames as an engine decoding one token per step does.
     pub frame_pause_ms: u64,
     pub label: &'static str,
 }
@@ -116,9 +113,8 @@ pub static PATHS: LazyLock<Vec<PathSpec>> = LazyLock::new(|| {
             frame_pause_ms: 0,
             label: "Messages API, non-stream, 8 output tokens",
         },
-        // The streamed answers below are not in `DEFAULT_PATHS`: each prices
-        // one stream shape (`PERF_PATHS` names them), at rates that keep the
-        // frames per second near the `stream` path's.
+        // The streamed paths below are not in `DEFAULT_PATHS`: each prices one stream shape
+        // (`PERF_PATHS` names them), at rates that keep frames per second near `stream`'s.
         PathSpec {
             name: "messages_stream",
             rate: 100.0,
@@ -187,12 +183,9 @@ pub static PATHS: LazyLock<Vec<PathSpec>> = LazyLock::new(|| {
             frame_pause_ms: 0,
             label: "generate stream, 2,000 frames of one token, the whole text in every frame",
         },
-        // The generate wire at an engine's pace: the same 300 frames with a
-        // 20 ms pause between them (50 tokens a second per stream), at the rate
-        // that keeps the frames per second at `generate_stream`'s, so about
-        // 600 streams are open at once. The paths above hand a whole answer
-        // over at once (an engine's burst); this one reads the stream loops
-        // as a decoding engine drives them, one frame at a time.
+        // The generate wire at an engine's pace: the same 300 frames 20 ms apart (50 tokens a
+        // second per stream), at the rate that keeps frames per second at `generate_stream`'s,
+        // so about 600 streams are open at once. The paths above hand over a whole answer at once.
         PathSpec {
             name: "generate_stream_spaced",
             rate: 100.0,
@@ -210,9 +203,9 @@ pub static PATHS: LazyLock<Vec<PathSpec>> = LazyLock::new(|| {
             frame_pause_ms: 20,
             label: "generate stream, 300 frames of one token 20 ms apart, the whole text in every frame",
         },
-        // The paced twins of the other streamed shapes: the same answers, 20 ms
-        // between frames, the rates of the burst paths (so the frames per second
-        // hold and the open streams multiply the same way).
+        // The paced twins of the other streamed shapes: the same answers 20 ms between frames,
+        // at the burst paths' rates (so frames per second hold and the open streams multiply
+        // the same way).
         PathSpec {
             name: "stream_spaced",
             rate: 250.0,
@@ -264,25 +257,21 @@ pub static PATHS: LazyLock<Vec<PathSpec>> = LazyLock::new(|| {
             frame_pause_ms: 20,
             label: "Messages stream, 300 deltas of one token 20 ms apart",
         },
-        // The generate wire at an engine's pace on a long answer: 5,000 frames
-        // of one token 20 ms apart, the whole text in every frame, so the text
-        // passes the gateway's 16 KiB frame bound about two thirds of the way
-        // through and each of the last 1,700 or so events fills a frame of its
-        // own, 20 ms after the one before (the shape of a long reasoning
-        // answer). `generate_stream_long` fills its frames from a burst (its
-        // events stay under 10 KiB; two or three make a frame) and the
-        // 300-frame spaced path never reaches the bound; this one reads what a
-        // stream loop's frame buffer does between full frames at an engine's
-        // pace. The rate keeps the frames per second at
-        // `generate_stream`'s: an answer takes about 100 s, so about 600
-        // streams are open at once, and a cell of 10,000 requests runs about
-        // half an hour (a recipe names a smaller `--requests`). The answer's
-        // pauses (about 105 s with the timer's granularity) fit the load
-        // client's 120 s drain with about 15 s to spare, and a `live` ramp on
-        // it names its own `--rates` (the default steps start at 200/s, the
-        // burst paths' pace) and `--slo-e2e-p99-ms` above about 110,000
-        // (above the answer, under the drain); a longer or slower paced path
-        // needs the drain made a knob first.
+        // The generate wire at an engine's pace on a long answer: 5,000 frames of one token
+        // 20 ms apart, the whole text in every frame. The text passes the gateway's 16 KiB frame
+        // bound about two thirds of the way through, so each of the last 1,700 or so events fills
+        // a frame of its own, 20 ms after the one before (the shape of a long reasoning answer).
+        // `generate_stream_long` fills its frames from a burst (its events stay under 10 KiB; two
+        // or three make a frame) and the 300-frame spaced path never reaches the bound; this one
+        // reads what a stream loop's frame buffer does between full frames at an engine's pace.
+        // The rate keeps frames per second at `generate_stream`'s: an answer takes about 100 s,
+        // so about 600 streams are open at once, and a cell of 10,000 requests runs about half
+        // an hour (a recipe names a smaller `--requests`).
+        // The answer's pauses (about 105 s with the timer's granularity) fit the load client's
+        // 120 s drain with about 15 s to spare. A `live` ramp on it names its own `--rates` (the
+        // default steps start at 200/s, the burst paths' pace) and a `--slo-e2e-p99-ms` above
+        // about 110,000 (above the answer, under the drain); a longer or slower paced path needs
+        // the drain made a knob first.
         PathSpec {
             name: "generate_stream_spaced_long",
             rate: 6.0,
@@ -300,14 +289,12 @@ pub static PATHS: LazyLock<Vec<PathSpec>> = LazyLock::new(|| {
             frame_pause_ms: 20,
             label: "generate stream, 5,000 frames of one token 20 ms apart, the whole text in every frame",
         },
-        // The stream with the sampled logprob and five candidates per token,
-        // the gateway reading, converting and decoding six token ids per
-        // delta. Its rate is the gateway's load, not the frame rate: such an
-        // answer costs about 3.5 times the instructions and 13 times the
-        // allocation calls of the plain stream's, so at 100/s the cell runs
-        // about 1.4 times the `stream` cell's gateway instructions per second
-        // and about five times its allocation calls (3.5 and 13 times them at
-        // the `stream` rate).
+        // The stream with the sampled logprob and five candidates per token, the gateway
+        // reading, converting and decoding six token ids per delta. Its rate is the gateway's
+        // load, not the frame rate: such an answer costs about 3.5 times the instructions and
+        // 13 times the allocation calls of the plain stream's, so at 100/s the cell runs about
+        // 1.4 times the `stream` cell's gateway instructions per second and about five times
+        // its allocation calls.
         PathSpec {
             name: "stream_logprobs",
             rate: 100.0,
@@ -334,7 +321,6 @@ pub static PATHS: LazyLock<Vec<PathSpec>> = LazyLock::new(|| {
 pub const DEFAULT_PATHS: &str = "chat,stream,tools,json,messages";
 pub const DEFAULT_GW_ARGS: &str = "--tool-call-parser json";
 
-/// The path by name.
 pub fn path_named(name: &str) -> Option<&'static PathSpec> {
     PATHS.iter().find(|p| p.name == name)
 }
@@ -401,8 +387,7 @@ pub fn answers(spec: &PathSpec, count: usize, wire: &str) -> Vec<Value> {
     });
     if spec.client.contains(&"--logprobs") {
         answer["logprobs"] = if wire == "http" {
-            // The text wire makes up no sampled logprobs (it has no ids): one scripted
-            // value per piece, and the worker draws the candidates from the pieces.
+            // The text wire makes up no logprobs (it has no ids): one scripted value per piece.
             let pieces = answer["output_text"].as_array().map_or(0, Vec::len);
             json!((0..pieces)
                 .map(|i| -0.125 * ((i % 8) as f64 + 1.0))

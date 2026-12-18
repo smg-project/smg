@@ -1,15 +1,12 @@
-//! The engine's own per-request media limits, advertised by the workers as
-//! the `mm_item_limits` label and held to by the router's media pipeline.
+//! The engine's own per-request media limits, advertised by the workers as the `mm_item_limits`
+//! label and held to by the router's media pipeline.
 //!
-//! An engine's front end refuses a prompt above its per-request media limits
-//! (vLLM's `--limit-mm-per-prompt`, SGLang's `--limit-mm-data-per-request`)
-//! but never sees the precomputed inputs the router sends, so the router holds
-//! a request to them itself: the effective per-modality limit is the router's
-//! own (`--mm-per-request-image-limit`, else `SMG_*_MAX_COUNT`, else the model
-//! spec's), never above the smallest limit the model's workers advertise. The
-//! check runs in preparation, before any fetch and before worker selection, so
-//! a model whose workers advertise different limits gets the smallest and a
-//! request never depends on which worker is picked.
+//! An engine's front end refuses a prompt above its per-request media limits (vLLM's
+//! `--limit-mm-per-prompt`, SGLang's `--limit-mm-data-per-request`) but never sees the
+//! precomputed inputs the router sends, so the router holds a request to them itself, at the
+//! limit [`effective_item_limits`] gives. The check runs in preparation, before any fetch and
+//! before worker selection, so a model whose workers advertise different limits gets the smallest
+//! and a request never depends on which worker is picked.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -132,12 +129,11 @@ pub(super) struct ItemLimit {
     pub(super) source: ItemLimitSource,
 }
 
-/// The per-request item limit of every modality the spec declares: the
-/// router's own limit (the flag's override, else the `SMG_*_MAX_COUNT`
-/// environment override, else the spec's), never above the smallest limit the
-/// model's workers advertise for their engine. The engine sizes its encoder
-/// budget by its limit and its own server refuses above it, so the router must
-/// not send it more.
+/// The per-request item limit of every modality the spec declares: the router's own limit (the
+/// `--mm-per-request-image-limit` flag's override, else the `SMG_*_MAX_COUNT` environment
+/// override, else the spec's), never above the smallest limit the model's workers advertise for
+/// their engine. The engine sizes its encoder budget by its limit and its own server refuses
+/// above it, so the router must not send it more.
 pub(super) fn effective_item_limits(
     spec_limits: &HashMap<Modality, usize>,
     engine_limits: &HashMap<Modality, EngineItemLimit>,

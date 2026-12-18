@@ -28,8 +28,9 @@ use smg_worker::identity::basic::{BasicWorker, GuardKept, RuntimeType, Worker, W
 use super::{
     ahead_guard::AheadGuard,
     placement::{Encoders, SendOwed},
+    placement_side::{reported, GuardedSide, RequestEnd},
     rank_credit::RankSend,
-    Outcome, Placement, PlacementSide, SideEnd, TransportClass,
+    Placement, PlacementSide, SideEnd,
 };
 #[cfg(feature = "follower")]
 use crate::engine::WithoutController;
@@ -242,307 +243,6 @@ impl PlacedPair {
             decode: Placed::by_side(decode, decode_side, routing_key, stated),
             runtime,
         })
-    }
-}
-
-/// A handle on one request's end, for whoever reads the request's answer:
-/// the reader reports the answer's status through it ([`Self::report`]),
-/// and may hold it past the request's load guard.
-///
-/// A route asks it of the guard ([`Self::of`]) and tests nothing of who
-/// placed the request. The handle is empty for a guard that keeps no side
-/// of the engine's. A classic guard keeps none. A guard made ahead of
-/// its send keeps none until that send hands it the side: [`Placed::ahead`]
-/// until [`Placed::sent`], the load of a pair's prefill until
-/// [`Unsent::sent`]. A guard made of another keeps none
-/// ([`WorkerLoadGuard::replicate`]). A replica of a pair's prefill load is
-/// the exception: it keeps the first load's handle
-/// ([`Self::kept_by_replica_of`]). The handle is empty too where the
-/// engine's document takes no end: none of its stages takes an outcome,
-/// none of its admissions states a rate limit of tokens, and none states a
-/// load limit beside a count of sends. An empty handle holds nothing, and a
-/// report through it says nothing.
-///
-/// Where the handle is not empty, the engine hears the request's end once
-/// the guard and every handle are gone. It hears the status last reported,
-/// or the end as it heard it before where nobody reported (a client that
-/// left). A failure reported stands against a good answer reported behind
-/// it: a side several readers tell failed once one of them met a failure.
-#[derive(Clone, Debug, Default)]
-pub struct RequestEnd(SideEnd);
-
-impl RequestEnd {
-    /// The handle on the end of the request `guard` counts. A classic
-    /// guard pays one test of the word it keeps nothing in: the word is
-    /// compared where it lies, and read only for a guard that keeps
-    /// something.
-    #[inline]
-    pub fn of(guard: &WorkerLoadGuard) -> Self {
-        if guard.kept().is_none() {
-            return Self::default();
-        }
-        Self(kept_side_end(guard))
-    }
-
-    /// The request ended with `status`, as the reader of its answer took
-    /// it. `answered` says whether the worker itself answered the request:
-    /// at a route's account, whether the answer carries the worker's mark
-    /// (the route's own record of an upstream answer) or is the route's
-    /// refusal of a body the worker gave over the limit.
-    ///
-    /// The end's class is the crate's one mapping of an HTTP status: under
-    /// 400 a success, 408 and 504 a timeout, any other 4xx the client's
-    /// error, and a 5xx the server's error where the worker answered the
-    /// request, a failed connection where it did not.
-    ///
-    /// The outcome is made behind the handle's test: an empty handle pays
-    /// that test, and nothing is asked or classed for it.
-    #[inline]
-    pub fn report(&self, status: u16, answered: impl FnOnce() -> bool) {
-        if !self.0.is_empty() {
-            reported(&self.0, status, answered());
-        }
-    }
-
-    /// [`Self::report`] for a reader that works its status out of what it
-    /// read: `read` is asked only behind the handle's test, and answers the
-    /// status and whether the worker itself answered the request. `None`
-    /// reports nothing: an end that says nothing about its worker.
-    #[inline]
-    pub fn report_with(&self, read: impl FnOnce() -> Option<(u16, bool)>) {
-        if !self.0.is_empty() {
-            if let Some((status, answered)) = read() {
-                reported(&self.0, status, answered);
-            }
-        }
-    }
-
-    /// The answer this handle's holder read took `tokens_in` tokens of its
-    /// request and gave `tokens_out`: the two counts of the outcome the
-    /// engine hears ([`Outcome::tokens_in`], [`Outcome::tokens_out`]). The
-    /// reader of an answer states them once, ahead of its end's report.
-    /// Each call adds, saturating, so the readers of a request's several
-    /// answers each state their own. An end with no outcome reported
-    /// states none: a client that left.
-    ///
-    /// A pair states its counts on its decode's end alone. A prompt counted
-    /// on both ends would be taken twice by whoever sums a request's use.
-    ///
-    /// An empty handle pays its one test, and nothing is added for it.
-    #[inline]
-    pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
-        self.0.add_tokens(tokens_in, tokens_out);
-    }
-
-    /// `tokens_cached` of the request's tokens came from a cache: the third
-    /// count of the outcome the engine hears ([`Outcome::tokens_cached`]).
-    /// It is a part of the tokens [`Self::add_tokens`] states as the
-    /// request's, never a number beside them. The reader of an answer
-    /// states it once, ahead of its end's report, where the answer states
-    /// one. Each call adds, saturating. A reader whose answer states none
-    /// makes no call: the request's tokens then count as uncached, whole.
-    ///
-    /// A pair states it on its decode's end alone, as it states the two.
-    ///
-    /// An empty handle pays its one test, and nothing is added for it.
-    #[inline]
-    pub fn add_cached_tokens(&self, tokens_cached: u32) {
-        self.0.add_cached_tokens(tokens_cached);
-    }
-
-    /// The answer this handle's holder read gave its first output token at
-    /// `read_at`, to a dispatch at `dispatched_at`: the time to a first token
-    /// of the outcome the engine hears ([`Outcome::ttft_micros`]). A host
-    /// that streams states it ahead of its end's report. `dispatched_at` is
-    /// no earlier than the side's send, which is where the outcome's span
-    /// runs from. The least time stated stands, at least one microsecond and
-    /// saturating at `u32::MAX`. A zero span states none; an end carrying a
-    /// stated time falls no earlier than `read_at`.
-    /// An end with no outcome reported, a client that left, is a cancel
-    /// that carries it and none of the stated tokens.
-    ///
-    /// An empty handle pays its one test, and nothing is stated for it.
-    #[inline]
-    pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
-        self.0.state_ttft(dispatched_at, read_at);
-    }
-
-    /// Whether the handle is empty. A reader that would hold something for
-    /// its report alone asks first, and holds nothing for an empty handle.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// A replica of `guard` that keeps the handle on `guard`'s end: asked
-    /// for its own handle, the replica then answers the same side
-    /// ([`Self::of`]). A fan-out's and a batch's prefill loads are such
-    /// replicas, and each child tells the one prefill side through its own.
-    /// A guard whose kept value is no side of the engine's leaves its
-    /// replica with nothing kept. Out of line: a guard that keeps nothing
-    /// is replicated where its load stands, and never comes here.
-    #[inline(never)]
-    pub fn kept_by_replica_of(guard: &WorkerLoadGuard) -> WorkerLoadGuard {
-        let end = Self::of(guard);
-        let replica = guard.replicate();
-        if end.0.is_empty() {
-            replica
-        } else {
-            replica.keeping_with_release(Box::new(end))
-        }
-    }
-}
-
-struct SharedState {
-    end: RequestEnd,
-    ttft: RequestEnd,
-    open: usize,
-}
-
-/// One request's end as several readers of its answers tell it: the streams
-/// of a batch, which is one placement. The first failure one of them meets
-/// takes the handle, told or not, so it stands against whatever a sibling
-/// meets behind it. A good end takes the handle for the last reader alone:
-/// the request ended well once every reader's stream did, and a stream
-/// dropped unread leaves the request untold, as a client that left does.
-pub struct SharedEnd(Mutex<SharedState>);
-
-impl SharedEnd {
-    /// `end` for the readers of one request's answers. Each reader takes
-    /// its share by [`Self::reader`].
-    pub fn among(end: RequestEnd) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(SharedState {
-            ttft: end.clone(),
-            end,
-            open: 0,
-        })))
-    }
-
-    /// One more reader's share of the end. The readers counted are the
-    /// ones that tell: a good end waits on each of them and on no other.
-    pub fn reader(self: &Arc<Self>) -> Arc<Self> {
-        self.0.lock().open += 1;
-        Arc::clone(self)
-    }
-
-    /// One reader's part of the request's tokens, stated ahead of its own
-    /// end ([`RequestEnd::add_tokens`]): added through the handle the
-    /// readers still share. A part stated behind the handle's taking is
-    /// dropped: a reader's failure took the request's end with it.
-    pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
-        self.0.lock().end.add_tokens(tokens_in, tokens_out);
-    }
-
-    /// One reader's part of the request's cached tokens, stated ahead of
-    /// its own end ([`RequestEnd::add_cached_tokens`]) as its part of the
-    /// two counts is ([`Self::add_tokens`]). A part stated behind the
-    /// handle's taking is dropped.
-    pub fn add_cached_tokens(&self, tokens_cached: u32) {
-        self.0.lock().end.add_cached_tokens(tokens_cached);
-    }
-
-    /// One reader's time to the request's first token, stated ahead of its
-    /// own end ([`RequestEnd::state_ttft`]): `dispatched_at` is no earlier
-    /// than the side's send, and the least time its readers state stands
-    /// while any reader stays open, even behind a sibling's failure taking
-    /// the handle. Once every reader has ended, a later time is dropped.
-    pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
-        self.0.lock().ttft.state_ttft(dispatched_at, read_at);
-    }
-
-    /// The handle for a reader that met its end, `failed` or good: the
-    /// request's own for the first failure, told or not, and for the last
-    /// good end, the empty one for any other. A first failure the host
-    /// takes no sample of tells nothing, and a sibling's failure
-    /// behind it is not told either: the request failed, whichever failure
-    /// its client is handed.
-    pub fn take(&self, failed: bool) -> RequestEnd {
-        let mut state = self.0.lock();
-        state.open = state.open.saturating_sub(1);
-        if state.open == 0 {
-            state.ttft = RequestEnd::default();
-        }
-        if failed || state.open == 0 {
-            std::mem::take(&mut state.end)
-        } else {
-            RequestEnd::default()
-        }
-    }
-}
-
-impl GuardKept for RequestEnd {
-    fn as_any(&self) -> &(dyn Any + Send + Sync) {
-        self
-    }
-}
-
-/// Primary guard payload for a listed preemptible single request under
-/// `sent.in_flight`: notifies `GuardHold::before_release` before the worker's
-/// load decrements, then drops the placement side before the guard hold.
-struct GuardedSide {
-    side: Box<PlacementSide>,
-    hold: GuardHold,
-}
-
-impl GuardKept for GuardedSide {
-    fn as_any(&self) -> &(dyn Any + Send + Sync) {
-        self
-    }
-
-    fn before_release(&mut self) {
-        self.hold.before_release();
-    }
-
-    fn release_with(&mut self, decrement: &mut dyn FnMut()) {
-        self.hold.release_with(decrement);
-    }
-}
-
-/// [`RequestEnd::of`] for a guard that keeps something, out of line: a
-/// classic guard never comes here. It takes the guard and reads the kept
-/// value itself, so the caller's test loads nothing.
-#[inline(never)]
-fn kept_side_end(guard: &WorkerLoadGuard) -> SideEnd {
-    if let Some(side) = guard.kept_ref::<PlacementSide>() {
-        return side.side_end();
-    }
-    if let Some(guarded) = guard.kept_ref::<GuardedSide>() {
-        return guarded.side.side_end();
-    }
-    // A replica keeps the handle of the guard it was made of
-    // ([`RequestEnd::kept_by_replica_of`]): the same side.
-    guard
-        .kept_ref::<RequestEnd>()
-        .map_or_else(SideEnd::default, |end| end.0.clone())
-}
-
-/// [`RequestEnd::report`] through a handle a stage hears, out of line. No
-/// good answer is written over a failure told on the same side.
-#[inline(never)]
-fn reported(end: &SideEnd, status: u16, answered: bool) {
-    end.reported_unless_failed(Outcome::reported(status, transport_class(status, answered)));
-}
-
-/// The class of an end of `status`, the one mapping of a host's routes: a
-/// status under 400 is a success, 408 and 504 a timeout, any other 4xx the
-/// client's error. A 5xx follows whether the worker answered the request.
-/// Where it did, the 5xx is the server's error, whoever wrote the status:
-/// the worker's own, the 502 a route makes of an answer it cannot map,
-/// or the 502 a route makes of a worker's body over its limit, which
-/// carries no mark and is known by its code. Where no answer of the
-/// worker stands, the 5xx is the host's own, so it reads as a failed
-/// connection.
-///
-/// A route over gRPC reads the word off the status itself: a status the
-/// transport made, or one of the worker's side ending the call, is no
-/// answer of the worker's.
-fn transport_class(status: u16, answered: bool) -> TransportClass {
-    match status {
-        ..400 => TransportClass::Ok,
-        408 | 504 => TransportClass::Timeout,
-        400..500 => TransportClass::ClientError,
-        _ if answered => TransportClass::ServerError,
-        _ => TransportClass::ConnectFailed,
     }
 }
 
@@ -1798,7 +1498,9 @@ impl ByEngine {
                     *self.end.lock() = side.side_end();
                 }
                 match primary {
-                    Some(hold) => guard.keeping_with_release(Box::new(GuardedSide { side, hold })),
+                    Some(hold) => {
+                        guard.keeping_with_release(Box::new(GuardedSide::new(side, hold)))
+                    }
                     None => {
                         if target.is_some() {
                             side.recheck_in_flight_on_drop();
@@ -1892,7 +1594,9 @@ impl ByEngine {
                     *self.end.lock() = side.side_end();
                 }
                 match primary {
-                    Some(hold) => guard.keeping_with_release(Box::new(GuardedSide { side, hold })),
+                    Some(hold) => {
+                        guard.keeping_with_release(Box::new(GuardedSide::new(side, hold)))
+                    }
                     None => {
                         if let Some((door, (worker, rank), _)) = target {
                             if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))

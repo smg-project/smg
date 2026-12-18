@@ -25,10 +25,10 @@
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
 use super::{
-    classed, engines::run_owned, filter, leads, places, reason_of, run_single, score_and_pick,
-    score_survivors, shed, single_emptied, trace_of, Assignment, Binding, Buffers, ClassBits,
-    Engine, Filter, PairSide, PairTable, Picker, Plan, Profile, Scratch, SessionRule, Set,
-    PARTNERED,
+    classed, engines::run_owned, filter, fold_survivors, leads, places, reason_of, run_single,
+    score_and_pick, score_survivors, shed, single_emptied, trace_of, Assignment, Binding, Buffers,
+    ClassBits, Engine, Filter, PairSide, PairTable, Picker, Plan, Profile, Scratch, SessionRule,
+    Set, PARTNERED,
 };
 use crate::{
     engine::{
@@ -246,6 +246,9 @@ pub(super) fn lifted(
         overload_lifted: true,
         ..*cx
     };
+    if fold_survivors(facts, set, &lifted, buf) {
+        return None;
+    }
     let emptied_by = filter(profile, facts, &lifted, buf, set)?;
     if !buf.is_empty() {
         return Some(steered(None, index, facts, pool, set.candidates, buf, None));
