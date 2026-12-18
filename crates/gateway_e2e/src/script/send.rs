@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -15,7 +16,8 @@ use tokio::{
 };
 
 use super::{
-    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, Seen, CHAT, POLL,
+    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, OpenEnded, Seen, CHAT,
+    POLL,
 };
 use crate::{
     bed::Bed,
@@ -42,6 +44,7 @@ const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) struct State<'a, 'b> {
     pub(super) started: Instant,
     pub(super) open: &'b mut JoinSet<Result<()>>,
+    pub(super) open_ended: &'b OpenEnded,
     pub(super) own: &'b mut BTreeMap<&'a str, u64>,
     pub(super) held: &'b mut Option<(f64, u64)>,
     pub(super) seen: &'b mut Seen,
@@ -80,10 +83,28 @@ pub(super) async fn run<'a>(
         &mut state.seen.receipts,
     )?;
     if send.open {
+        state
+            .open_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(send.name.clone(), vec![None; send.count as usize]);
+        let started = state.started;
         for (number, (_, request)) in requests.into_iter().enumerate() {
-            state
-                .open
-                .spawn(held_open(send.name.clone(), number, request));
+            let name = send.name.clone();
+            let ended = Arc::clone(state.open_ended);
+            state.open.spawn(async move {
+                held_open(name.clone(), number, request).await?;
+                let at = started.elapsed();
+                if let Some(slot) = ended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&name)
+                    .and_then(|slots| slots.get_mut(number))
+                {
+                    *slot = Some(at);
+                }
+                Ok(())
+            });
         }
         // The requests are on their way: each is counted when it
         // arrives, and the step ends when all are. So nothing of
@@ -385,8 +406,8 @@ async fn together(requests: Vec<(String, RequestBuilder)>, started: Instant) -> 
 
 /// Sends one request and reads its answer to the end.
 async fn answer(id: String, request: RequestBuilder, started: Instant) -> Answer {
-    let sent_at = started.elapsed();
     let start = Instant::now();
+    let sent_at = start.saturating_duration_since(started);
     let read = async {
         let response = request.timeout(ANSWER_TIMEOUT).send().await?;
         let status = response.status().as_u16();
@@ -414,9 +435,11 @@ async fn answer(id: String, request: RequestBuilder, started: Instant) -> Answer
             ..Answer::none(format!("{:#}", anyhow::Error::from(error)))
         },
     };
-    answer.took_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let now = Instant::now();
+    answer.took_ms =
+        u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
     answer.sent_at = sent_at;
-    answer.ended_at = started.elapsed();
+    answer.ended_at = now.saturating_duration_since(started);
     answer
 }
 

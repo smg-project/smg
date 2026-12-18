@@ -324,12 +324,14 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
     let client = http::client().unwrap();
     let send: SendStep = serde_yaml::from_str("{ as: direct, to: busy, count: 3 }").unwrap();
     let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
     let mut own = BTreeMap::new();
     let mut held = None;
     let mut seen = Seen::default();
     let mut state = State {
         started: Instant::now(),
         open: &mut open,
+        open_ended: &open_ended,
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -353,6 +355,7 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
     let mut state = State {
         started: Instant::now(),
         open: &mut open,
+        open_ended: &open_ended,
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -385,12 +388,14 @@ async fn echoed_shared_request_id_keeps_answer_ids_distinct_and_records_echoed_i
     let client = http::client().unwrap();
     let send: SendStep = serde_yaml::from_str("{ as: burst, count: 2 }").unwrap();
     let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
     let mut own = BTreeMap::new();
     let mut held = None;
     let mut seen = Seen::default();
     let mut state = State {
         started: Instant::now(),
         open: &mut open,
+        open_ended: &open_ended,
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
