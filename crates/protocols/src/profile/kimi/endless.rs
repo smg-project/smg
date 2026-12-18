@@ -1,35 +1,28 @@
-//! A strict K3 tool whose parameters no finite arguments satisfy: every value
-//! needs another value of the same schema, with no way to stop. No call can
-//! follow such a schema, so `strict` cannot be honored: the tool is refused.
+//! A strict K3 tool whose parameters no finite arguments satisfy (every value needs another value
+//! of the same schema) is refused: no call can follow such a schema, so `strict` cannot be honored.
 //!
-//! The rule is ONE-SIDED. A tool is refused only where the check has proven
-//! that no finite value exists; every keyword it does not read counts as
-//! satisfiable, and the tool is served. Only the root schema of the
-//! parameters is judged: an optional property with an endless schema is
-//! served, as a call can leave it out.
+//! The rule is ONE-SIDED. A tool is refused only where the check has proven that no finite
+//! value exists; every keyword it does not read counts as satisfiable, and the tool is served.
+//! Only the root schema of the parameters is judged: an optional property with an endless schema
+//! is served, as a call can leave it out. So is a tool with a string `$id` or `id` anywhere below
+//! the root, `examples` included: an embedded `$id` can change what `#` means.
 //!
 //! What a value of a schema needs, all of them:
 //! - with OpenAPI's `"nullable": true`, nothing: `null` is a value;
-//! - with `$ref`, its target and nothing else of the schema (drafts up to 7
-//!   ignore the keywords beside it). Only a string `#` or `#/...` without `%`
-//!   is read, from the root of the parameters; any other needs nothing;
-//! - with `"type": "object"`, the schema of each `required` name that
-//!   `properties` holds;
-//! - with `"type": "array"`, a `minItems` above zero, an object `items` and
-//!   no `prefixItems`, the `items` schema;
+//! - with `$ref`, its target and nothing else of the schema (drafts up to 7 ignore the keywords
+//!   beside it). Only a string `#` or `#/...` without `%` is read, from the root of the
+//!   parameters; any other needs nothing;
+//! - with `"type": "object"`, the schema of each `required` name that `properties` holds;
+//! - with `"type": "array"`, a `minItems` above zero, an object `items` and no `prefixItems`,
+//!   the `items` schema;
 //! - each `allOf` branch;
 //! - one branch of `anyOf`, and one of `oneOf`: each is a choice.
 //!
-//! A schema has a finite value once all its needs and one branch of each of
-//! its choices have one. The check grows that set from the schemas that need
-//! nothing, each schema read once, so its cost is linear in the schema. A
-//! tool with a string `$id` or `id` anywhere below the root, `examples`
-//! included, is served: an embedded `$id` can change what `#` means.
-//!
-//! Not read, on purpose: `if`/`then`/`else`, `not`, `dependentRequired`,
-//! `patternProperties`, `propertyNames`, `minProperties`, `contains`,
-//! `prefixItems`, `const`, `enum`, `$dynamicRef`, a list of types, and size
-//! bounds that conflict.
+//! A schema has a finite value once all its needs and one branch of each of its choices have
+//! one. The check grows that set from the schemas that need nothing, each schema read once, so
+//! its cost is linear in the schema. Not read, on purpose: `if`/`then`/`else`, `not`,
+//! `dependentRequired`, `patternProperties`, `propertyNames`, `minProperties`, `contains`,
+//! `const`, `enum`, `$dynamicRef`, a list of types, and size bounds that conflict.
 
 use std::collections::HashMap;
 
