@@ -1261,6 +1261,176 @@ fn tiktoken_owned_parts_render_skips_message_clone() {
     );
 }
 
+/// Wide owned messages (17 fields) stay lazy on HuggingFace and rewritten parts-format Tiktoken
+/// renders, while unrewritten Tiktoken renders switch to the hashed map above 16 fields.
+#[test]
+fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
+    let tpl_str = "{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}";
+    let tpl_parts = "{% for m in messages %}{{ m.role }}:\
+                     {% for p in m.content %}{{ p.text }}{% endfor %}{% endfor %}";
+    let make_msg = |n: usize, parts: bool| -> Vec<serde_json::Value> {
+        let mut map = serde_json::Map::with_capacity(n);
+        map.insert("role".to_string(), serde_json::json!("user"));
+        let content = if parts {
+            serde_json::json!([{ "type": "text", "text": "hi" }])
+        } else {
+            serde_json::json!("hi")
+        };
+        map.insert("content".to_string(), content);
+        for i in 2..n {
+            map.insert(format!("u{i}"), serde_json::json!([i, "unread"]));
+        }
+        vec![serde_json::Value::Object(map)]
+    };
+
+    // HuggingFace owned entry keeps wide messages lazy (17 fields == 3 fields allocs).
+    let (_hf_dir, hf_tok) = tokenizer_of_template(tpl_str);
+    let _ = hf_tok
+        .apply_chat_template_with_encoding_owned(
+            make_msg(3, false),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm hf");
+    let hf_msg_3 = make_msg(3, false);
+    let (hf_3_out, hf_3) = allocations_during(|| {
+        hf_tok
+            .apply_chat_template_with_encoding_owned(hf_msg_3, ChatTemplateParams::default(), None)
+            .expect("hf 3")
+    });
+    let hf_msg_17 = make_msg(17, false);
+    let (hf_17_out, hf_17) = allocations_during(|| {
+        hf_tok
+            .apply_chat_template_with_encoding_owned(hf_msg_17, ChatTemplateParams::default(), None)
+            .expect("hf 17")
+    });
+    assert_eq!(hf_17_out.text, hf_3_out.text);
+    assert_eq!(
+        hf_17, hf_3,
+        "HuggingFace owned entry must keep 17-field messages lazy ({hf_17} vs {hf_3})"
+    );
+
+    // Unrewritten Tiktoken owned entry stays lazy at 16 and switches to hashed at 17.
+    let dir_str = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir_str.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").expect("write vocab");
+    std::fs::write(
+        dir_str.path().join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": tpl_str }).to_string(),
+    )
+    .expect("write config");
+    let tik_str = TiktokenTokenizer::from_dir(dir_str.path()).expect("load str tiktoken");
+    let _ = tik_str
+        .apply_chat_template_with_encoding_owned(
+            make_msg(3, false),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm tik str");
+    let tik_msg_3 = make_msg(3, false);
+    let (_, tik_3) = allocations_during(|| {
+        tik_str
+            .apply_chat_template_with_encoding_owned(tik_msg_3, ChatTemplateParams::default(), None)
+            .expect("tik 3")
+    });
+    let tik_msg_16 = make_msg(16, false);
+    let (tik_16_out, tik_16) = allocations_during(|| {
+        tik_str
+            .apply_chat_template_with_encoding_owned(
+                tik_msg_16,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("tik 16")
+    });
+    let tik_msg_17 = make_msg(17, false);
+    let (tik_17_out, tik_17) = allocations_during(|| {
+        tik_str
+            .apply_chat_template_with_encoding_owned(
+                tik_msg_17,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("tik 17")
+    });
+    assert_eq!(tik_16_out.text, tik_17_out.text);
+    assert_eq!(
+        tik_16, tik_3,
+        "Tiktoken owned entry must stay lazy at 16 fields ({tik_16} vs {tik_3})"
+    );
+    assert!(
+        tik_17 >= tik_16 + 15,
+        "Tiktoken owned entry must convert 17-field message to hashed map ({tik_17} vs {tik_16})"
+    );
+
+    // Rewritten parts-format Tiktoken (string content wrapped in place) keeps 17 fields lazy,
+    // while already-wrapped parts content takes the hashed map above 16 fields.
+    let dir_parts = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir_parts.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n")
+        .expect("write vocab");
+    std::fs::write(
+        dir_parts.path().join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": tpl_parts }).to_string(),
+    )
+    .expect("write config");
+    let tik_parts = TiktokenTokenizer::from_dir(dir_parts.path()).expect("load parts tiktoken");
+    let _ = tik_parts
+        .apply_chat_template_with_encoding_owned(
+            make_msg(3, false),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm tik parts");
+    let p_str_msg_3 = make_msg(3, false);
+    let (_, p_str_3) = allocations_during(|| {
+        tik_parts
+            .apply_chat_template_with_encoding_owned(
+                p_str_msg_3,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("parts str 3")
+    });
+    let p_str_msg_17 = make_msg(17, false);
+    let (p_str_17_out, p_str_17) = allocations_during(|| {
+        tik_parts
+            .apply_chat_template_with_encoding_owned(
+                p_str_msg_17,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("parts str 17")
+    });
+    let p_arr_msg_16 = make_msg(16, true);
+    let (_, p_arr_16) = allocations_during(|| {
+        tik_parts
+            .apply_chat_template_with_encoding_owned(
+                p_arr_msg_16,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("parts arr 16")
+    });
+    let p_arr_msg_17 = make_msg(17, true);
+    let (p_arr_17_out, p_arr_17) = allocations_during(|| {
+        tik_parts
+            .apply_chat_template_with_encoding_owned(
+                p_arr_msg_17,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("parts arr 17")
+    });
+    assert_eq!(p_str_17_out.text, p_arr_17_out.text);
+    assert_eq!(
+        p_str_17, p_str_3,
+        "rewritten Tiktoken parts render must stay lazy at 17 fields ({p_str_17} vs {p_str_3})"
+    );
+    assert!(
+        p_arr_17 >= p_arr_16 + 15,
+        "unrewritten Tiktoken parts render must hash 17-field message ({p_arr_17} vs {p_arr_16})"
+    );
+}
+
 /// A Unigram tokenizer of the common shape whose precompiled character map
 /// has no entry: a trie of the root's block alone, each of its units naming
 /// no byte.
