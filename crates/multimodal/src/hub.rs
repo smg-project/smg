@@ -1180,6 +1180,12 @@ mod tests {
             message.contains("Failed to download tekken.json"),
             "the error must name the refused tekken.json: {message}"
         );
+        // A refusal is the request's error (400), not the hub's fault (a retryable 502).
+        assert!(!HubFetchError::is(&error), "{message}");
+        assert!(
+            message.contains("403"),
+            "the chain keeps the 403: {message}"
+        );
     }
 
     /// A stale `refs/main` cache entry for `tekken.json` is ignored by the
