@@ -828,6 +828,10 @@ pub(crate) fn is_unowned_clear(event: &WireEvent) -> bool {
     matches!(event, WireEvent::AllBlocksCleared { ownership: None })
 }
 
+pub(crate) fn is_owned_clear(event: &WireEvent) -> bool {
+    matches!(event, WireEvent::AllBlocksCleared { ownership: Some(_) })
+}
+
 pub(crate) fn is_residency_agent_event(event: &WireEvent) -> bool {
     match event {
         WireEvent::AllBlocksCleared { ownership } => is_residency_agent(ownership.as_deref()),

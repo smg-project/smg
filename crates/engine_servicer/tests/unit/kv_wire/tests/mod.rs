@@ -1286,6 +1286,26 @@ fn only_unowned_clears_are_unowned_clears() {
 }
 
 #[test]
+fn only_owned_clears_are_owned_clears() {
+    let clear = |ownership: Option<&str>| WireEvent::AllBlocksCleared {
+        ownership: ownership.map(str::to_string),
+    };
+    assert!(is_owned_clear(&clear(Some("engine"))));
+    assert!(is_owned_clear(&clear(Some("kvcr"))));
+    assert!(!is_owned_clear(&clear(None)));
+    assert!(!is_owned_clear(&WireEvent::Unknown));
+    let owned_non_clears = batch_from(one(vec![
+        with(
+            store(&[1], None, &[1, 2, 3, 4]),
+            "ownership",
+            json!("engine"),
+        ),
+        with(remove(&[1]), "ownership", json!("engine")),
+    ]));
+    assert!(!owned_non_clears.events.iter().any(is_owned_clear));
+}
+
+#[test]
 fn residency_agent_events_match_kvcr_ownership_only() {
     let kvcr = batch_from(one(vec![
         with(store(&[1], None, &[1, 2, 3, 4]), "ownership", json!("kvcr")),

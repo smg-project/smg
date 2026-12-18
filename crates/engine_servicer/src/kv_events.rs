@@ -177,8 +177,8 @@ use crate::{
     kv_history::{EncodedBatch, History, Window},
     kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy},
     kv_wire::{
-        is_residency_agent_event, is_unowned_clear, low64_big_endian, Counts as WireCounts,
-        Normalizer, WireBatch,
+        is_owned_clear, is_residency_agent_event, is_unowned_clear, low64_big_endian,
+        Counts as WireCounts, Normalizer, WireBatch,
     },
     servicer::{KvRelayState, Shared as ServicerShared},
     BoxStream,
@@ -1241,7 +1241,7 @@ impl RankRecord {
 
     /// Classify `seq` against the cursor; `startup_clear` says the batch
     /// begins with an unowned `AllBlocksCleared` (after any residency-agent
-    /// events).
+    /// events or owned clears).
     fn admit(&self, seq: u64, startup_clear: bool) -> Admission {
         let Some(last) = self.cursor else {
             return Admission::Accept;
@@ -2571,7 +2571,7 @@ async fn run(
                 if batch
                     .events
                     .iter()
-                    .find(|event| !is_residency_agent_event(event))
+                    .find(|event| !is_residency_agent_event(event) && !is_owned_clear(event))
                     .is_some_and(is_unowned_clear)
         );
         let (first, mut admission) = {
