@@ -840,34 +840,10 @@ impl PreparedTools {
     }
 
     fn kept_added_tojson_bytes(&self) -> usize {
-        fn sum_nested(val: &Value, depth: usize) -> usize {
-            if let Some(m) = val.downcast_object_ref::<PreparedMap>() {
-                let own = if depth > 0 {
-                    m.cache.as_ref().map_or(0, PreparedTools::cache_owned_bytes)
-                } else {
-                    0
-                };
-                let children: usize = m
-                    .entries()
-                    .iter()
-                    .map(|(_, v)| sum_nested(v, depth + 1))
-                    .sum();
-                own + children
-            } else if val.kind() == ValueKind::Seq {
-                val.try_iter()
-                    .into_iter()
-                    .flatten()
-                    .map(|v| sum_nested(&v, depth + 1))
-                    .sum()
-            } else {
-                0
-            }
-        }
         let Some(list) = self.value.downcast_object_ref::<PreparedToolList>() else {
             return 0;
         };
         Self::cache_owned_bytes(&list.cache)
-            + list.items.iter().map(|v| sum_nested(v, 0)).sum::<usize>()
     }
 
     fn cache_owned_bytes(c: &TojsonCache) -> usize {
@@ -898,10 +874,10 @@ impl PreparedTools {
     }
 }
 
-/// Whole-list and shallow nested `tojson` caches match live output across
-/// indents, deeper uncached nodes, `sort_keys`, and template-mutated copies.
+/// Whole-list and top-level tool `tojson` caches match live output across
+/// indents, uncached nested maps, `sort_keys`, and template-mutated copies.
 #[test]
-fn prepared_tools_tojson_cache_matches_live_across_levels_indents_and_mutations() {
+fn prepared_tools_tojson_cache_matches_live_for_list_tools_and_mutations() {
     let tools = vec![
         serde_json::json!({
             "type": "function",
@@ -1089,15 +1065,14 @@ fn prepared_tools_tojson_cache_matches_live_across_levels_indents_and_mutations(
     assert!(prepared.kept_tojson_bytes() <= compact_json_len(&tools) * KEPT_TOJSON_TEXTS_PER_TOOL);
 }
 
-/// Shared byte budget caps retained `tojson` text across list, tool, function,
-/// parameters, and threads while keeping live output exact and per-cache len <= 4.
+/// Shared byte budget caps retained whole-list texts and owned option keys
+/// under concurrent contention while keeping live output exact and len <= 4.
 #[test]
-fn prepared_tools_shared_byte_budget_caps_retention_across_levels_and_threads() {
+fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
 
-    // 1. 62 KiB parameter description rendered in 4 formats at all 4 levels:
-    //    unbounded per-cache retention would hold ~992 KiB; shared budget caps
-    //    total kept bytes at 4 * compact_json_len(&tools) (~255 KiB).
+    // 1. 62 KiB parameter description rendered in 4 formats on list, tool, and
+    //    uncached nested maps: list cache stays bounded by `budget - reserve`.
     let big_tools = vec![serde_json::json!({
         "type": "function",
         "function": {
@@ -1292,7 +1267,8 @@ fn prepared_tools_shared_byte_budget_caps_retention_across_levels_and_threads() 
 
     // 2b. Tight 8-thread contention on `[{"a":1,"pad":"12345678901234567890"}]`
     //     (152 B budget, 32 B tool-key reserve, 120 B list cap): 4 tool indents
-    //     (80..83 B) race 4 list indents (10..13, 79..91 B); at most one fits in 152 B.
+    //     (80..83 B) race 4 list indents (7..10 -> 94, 101, 108, 115 B); each fits
+    //     alone against its cap, while any pair overflows the 152 B budget.
     let tight_tools = vec![serde_json::json!({"a": 1, "pad": "12345678901234567890"})];
     let tight_budget = compact_json_len(&tight_tools) * KEPT_TOJSON_TEXTS_PER_TOOL;
     assert_eq!(tight_budget, 152);
@@ -1301,14 +1277,37 @@ fn prepared_tools_shared_byte_budget_caps_retention_across_levels_and_threads() 
         "{{ tools[0] | tojson(indent=81) }}",
         "{{ tools[0] | tojson(indent=82) }}",
         "{{ tools[0] | tojson(indent=83) }}",
+        "{{ tools | tojson(indent=7) }}",
+        "{{ tools | tojson(indent=8) }}",
+        "{{ tools | tojson(indent=9) }}",
         "{{ tools | tojson(indent=10) }}",
-        "{{ tools | tojson(indent=11) }}",
-        "{{ tools | tojson(indent=12) }}",
-        "{{ tools | tojson(indent=13) }}",
     ]
     .iter()
     .map(|t| ChatTemplateState::new(Some((*t).to_string())).unwrap())
     .collect();
+    // Confirm every one of the 8 templates is individually admissible before racing.
+    for (idx, (st, want)) in tight_states
+        .iter()
+        .zip([80usize, 81, 82, 83, 94, 101, 108, 115])
+        .enumerate()
+    {
+        let solo = PreparedTools::new(tight_tools.clone());
+        let _ = st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(solo.tools()),
+                    prepared_tools: Some(&solo),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            solo.kept_charged_tojson_bytes(),
+            want,
+            "tight template #{idx} must fit alone"
+        );
+    }
     for _ in 0..200 {
         let shared = Arc::new(PreparedTools::new(tight_tools.clone()));
         let barrier = Arc::new(std::sync::Barrier::new(8));
@@ -1417,8 +1416,8 @@ fn prepared_tools_shared_byte_budget_caps_retention_across_levels_and_threads() 
     assert!(cap_prep.remaining_tojson_budget() > 10_000);
 }
 
-/// Oversized `indent` and `separators` on empty maps at list, tool, and shallow
-/// map levels are rejected from retention while returning exact live output.
+/// Oversized `indent` and `separators` on empty list and tool maps are rejected
+/// from retention; uncached nested maps also return exact live output with 0 B kept.
 #[test]
 fn prepared_tools_budget_charges_owned_option_keys_on_empty_maps() {
     let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
@@ -1432,7 +1431,7 @@ fn prepared_tools_budget_charges_owned_option_keys_on_empty_maps() {
         ("empty list", vec![], "tools"),
         ("empty tool", vec![serde_json::json!({})], "tools[0]"),
         (
-            "empty shallow map",
+            "empty nested map (uncached parity)",
             vec![serde_json::json!({
                 "type": "function",
                 "function": {"name": "f", "parameters": {}}
@@ -1440,7 +1439,7 @@ fn prepared_tools_budget_charges_owned_option_keys_on_empty_maps() {
             "tools[0].function.parameters",
         ),
         (
-            "empty map inside array",
+            "empty array-nested map (uncached parity)",
             vec![serde_json::json!({"variants": [{}]})],
             "tools[0].variants[0]",
         ),
@@ -1654,7 +1653,7 @@ fn prepared_tools_budget_charges_owned_option_keys_on_empty_maps() {
 /// Deep schemas, two-model sharing, and saturated list caches keep top-level
 /// tool hits with <= 8 key bytes per slot while bounding whole-list retention.
 #[test]
-fn prepared_tools_keeps_main_tool_hits_bounds_added_caches_and_counts_arrays() {
+fn prepared_tools_keeps_main_tool_hits_and_bounds_list_cache() {
     let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
     let store_calls = || TOJSON_STORE_CALLS.with(std::cell::Cell::get);
     let size_calls = || BUDGET_SIZE_CALLS.with(std::cell::Cell::get);
@@ -1680,7 +1679,8 @@ fn prepared_tools_keeps_main_tool_hits_bounds_added_caches_and_counts_arrays() {
     });
 
     // 1. Single deep `create_event` under `indent=4` (4.05x compact > 4x budget):
-    //    top-level tool stays warm (0 stores on 2nd render); added caches keep 0.
+    //    top-level tool stays warm (0 stores on 2nd render) and charges only its
+    //    4 B key; list cache retains two 867 B forms within `single_budget - 32`.
     let single = vec![create_event.clone()];
     let single_budget = compact_json_len(&single) * KEPT_TOJSON_TEXTS_PER_TOOL;
     let llama_st = ChatTemplateState::new(Some(
@@ -1804,7 +1804,10 @@ fn prepared_tools_keeps_main_tool_hits_bounds_added_caches_and_counts_arrays() {
             },
         )
         .unwrap();
-    // 2a. Added forms first (saturating added cap), then all 4 <= 8 B key tool forms.
+    // 2a. List forms first: `tojson` (337 B) + `indent=4` (771 B) = 1,108 B fit
+    //     `list_cap` (1,168 B) while `indent=5` (874 B -> 1,211 B) is refused by the
+    //     reserve. Four 8 B-key tool forms (2 * 4 * 8 = 64 B) then push charged bytes
+    //     to 1,172 B (> 1,168 B list cap and <= 1,232 B budget) with 0 repeat stores.
     let prep_sat_added = PreparedTools::new(sat_tools.clone());
     for st in &sat_added_states {
         let _ = st
@@ -1818,43 +1821,27 @@ fn prepared_tools_keeps_main_tool_hits_bounds_added_caches_and_counts_arrays() {
             )
             .unwrap();
     }
-    assert!(prep_sat_added.kept_added_tojson_bytes() <= sat_budget - sat_reserve);
-    assert_eq!(
-        llama_st
-            .apply(
-                &messages,
-                ChatTemplateParams {
-                    tools: Some(prep_sat_added.tools()),
-                    prepared_tools: Some(&prep_sat_added),
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        sat_raw_llama
-    );
-    let s_sat1 = store_calls();
-    assert_eq!(
-        llama_st
-            .apply(
-                &messages,
-                ChatTemplateParams {
-                    tools: Some(prep_sat_added.tools()),
-                    prepared_tools: Some(&prep_sat_added),
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        sat_raw_llama
-    );
-    assert_eq!(store_calls() - s_sat1, 0);
-    for extra_tool_tpl in [
+    let sat_list_cap = sat_budget - sat_reserve;
+    assert_eq!(prep_sat_added.kept_added_tojson_bytes(), 1108);
+    assert!(prep_sat_added.kept_added_tojson_bytes() <= sat_list_cap);
+    for tool_8b_tpl in [
         "{% for t in tools %}{{ t | tojson(indent=8) }}{% endfor %}",
-        "{% for t in tools %}{{ t | tojson(indent=2) }}{% endfor %}",
-        "{% for t in tools %}{{ t | tojson(separators=[',', ':']) }}{% endfor %}",
+        "{% for t in tools %}{{ t | tojson(indent=8, ensure_ascii=true) }}{% endfor %}",
+        "{% for t in tools %}{{ t | tojson(indent='\\t\\t\\t\\t\\t\\t\\t\\t') }}{% endfor %}",
+        "{% for t in tools %}{{ t | tojson(separators=['    ', '    ']) }}{% endfor %}",
     ] {
-        let st = ChatTemplateState::new(Some(extra_tool_tpl.into())).unwrap();
-        let _ = st
+        let st = ChatTemplateState::new(Some(tool_8b_tpl.into())).unwrap();
+        let raw = st
             .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(&sat_tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            st.apply(
                 &messages,
                 ChatTemplateParams {
                     tools: Some(prep_sat_added.tools()),
@@ -1862,10 +1849,12 @@ fn prepared_tools_keeps_main_tool_hits_bounds_added_caches_and_counts_arrays() {
                     ..Default::default()
                 },
             )
-            .unwrap();
+            .unwrap(),
+            raw
+        );
         let s_before = store_calls();
-        let _ = st
-            .apply(
+        assert_eq!(
+            st.apply(
                 &messages,
                 ChatTemplateParams {
                     tools: Some(prep_sat_added.tools()),
@@ -1873,18 +1862,107 @@ fn prepared_tools_keeps_main_tool_hits_bounds_added_caches_and_counts_arrays() {
                     ..Default::default()
                 },
             )
-            .unwrap();
-        assert_eq!(store_calls() - s_before, 0, "{extra_tool_tpl}");
+            .unwrap(),
+            raw
+        );
+        assert_eq!(store_calls() - s_before, 0, "{tool_8b_tpl}");
     }
     assert_eq!(
         prep_sat_added.kept_tojson_texts(),
         vec![KEPT_TOJSON_TEXTS_PER_TOOL; 2]
     );
-    assert!(prep_sat_added.kept_charged_tojson_bytes() <= sat_budget);
+    let sat_charged = prep_sat_added.kept_charged_tojson_bytes();
+    assert!(sat_charged > sat_list_cap && sat_charged <= sat_budget);
+    assert_eq!(sat_charged, prep_sat_added.used_tojson_bytes());
+
+    // 2c. Sub-reserve degenerate set `[{}]` (`limit = 16 B < reserve = 32 B`): list
+    //     admission is 0, `used` never exceeds `limit` (a 3rd 8 B-key tool form
+    //     renders live), while four <= 4 B-key tool forms all fit within 16 B.
+    let deg = vec![serde_json::json!({})];
+    let deg_limit = compact_json_len(&deg) * KEPT_TOJSON_TEXTS_PER_TOOL;
+    assert_eq!(deg_limit, 16);
+    let prep_deg = PreparedTools::new(deg.clone());
+    let _ = list_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(prep_deg.tools()),
+                prepared_tools: Some(&prep_deg),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(prep_deg.kept_added_tojson_bytes(), 0);
+    for (tpl, want_stores) in [
+        ("{{ tools[0] | tojson(indent=8) }}", 0usize),
+        ("{{ tools[0] | tojson(indent=8, ensure_ascii=true) }}", 0),
+        (
+            "{{ tools[0] | tojson(indent='\\t\\t\\t\\t\\t\\t\\t\\t') }}",
+            1,
+        ),
+    ] {
+        let st = ChatTemplateState::new(Some(tpl.into())).unwrap();
+        let raw = st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(&deg),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            st.apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep_deg.tools()),
+                    prepared_tools: Some(&prep_deg),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            raw
+        );
+        let s0 = store_calls();
+        assert_eq!(
+            st.apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep_deg.tools()),
+                    prepared_tools: Some(&prep_deg),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            raw
+        );
+        assert_eq!(store_calls() - s0, want_stores, "{tpl}");
+    }
+    assert_eq!(prep_deg.used_tojson_bytes(), deg_limit);
+    let prep_deg4 = PreparedTools::new(deg);
+    for tpl in [
+        "{{ tools[0] | tojson(indent=4) }}",
+        "{{ tools[0] | tojson(indent=4, ensure_ascii=true) }}",
+        "{{ tools[0] | tojson(indent=2) }}",
+        "{{ tools[0] | tojson(separators=[',', ':']) }}",
+    ] {
+        let st = ChatTemplateState::new(Some(tpl.into())).unwrap();
+        let _ = st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep_deg4.tools()),
+                    prepared_tools: Some(&prep_deg4),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
     assert_eq!(
-        prep_sat_added.kept_charged_tojson_bytes(),
-        prep_sat_added.used_tojson_bytes()
+        prep_deg4.kept_tojson_texts(),
+        vec![KEPT_TOJSON_TEXTS_PER_TOOL]
     );
+    assert!(prep_deg4.used_tojson_bytes() <= deg_limit);
     // 2b. Reverse order: Llama `indent=4` first, then the 4 release added forms.
     let prep_sat_tool = PreparedTools::new(sat_tools);
     assert_eq!(
@@ -2210,7 +2288,7 @@ fn prepared_tools_handles_hostile_deep_wide_large_and_ref_schemas() {
     let prepared = PreparedTools::new(tools.clone());
 
     // Hostile tool #1 with 10,000 depth-1 sibling objects falls back to hashed storage
-    // without allocating per-sibling caches, and tool #2 caps shallow caches at the budget.
+    // without allocating per-sibling caches, and tool #2 keeps 0 nested map caches.
     let sib_root = prepared.value.get_item(&Value::from(1)).unwrap();
     let sib_map = sib_root.downcast_object_ref::<PreparedMap>().unwrap();
     assert!(matches!(sib_map.inner, PreparedMapInner::Hashed(_)));
