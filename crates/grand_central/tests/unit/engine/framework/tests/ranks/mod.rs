@@ -509,7 +509,7 @@ impl<S: Scorer> Scorer for RowWise<S> {
     }
 
     fn needs(&self) -> Needs {
-        self.0.needs()
+        self.0.needs().with_affinity()
     }
 
     fn scope(&self) -> Option<&dyn DecisionScope> {

@@ -94,6 +94,7 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("filters-16", Some("pick-best")),
             ("plugins-16-plain-stages", Some("plugins-16")),
             ("compose-prefix-least-load-sample", Some("plain")),
+            ("compose-least-load-sample", Some("plain")),
             ("limit-requests", Some("plain")),
             ("limit-tokens", Some("limit-requests")),
             ("limit-kinds", Some("limit-tokens")),

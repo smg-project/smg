@@ -433,6 +433,21 @@ pub(crate) fn push_drawn(candidates: &[Candidate], kept: &[u32], out: &mut Targe
     }
 }
 
+/// Draw up to `MAX_TARGETS` distinct row indices by [`draw_rank`], matching [`push_alike`] seed for seed.
+pub(crate) fn draw_four_alike(
+    rows: usize,
+    kept: &mut Vec<u32>,
+    draw: &mut Draw,
+    mut visit: impl FnMut(usize),
+) {
+    let (mut ranks, mut order) = ([usize::MAX; MAX_TARGETS], [0usize; MAX_TARGETS]);
+    for slot in 0..MAX_TARGETS.min(rows) {
+        let row = draw_rank(draw, rows, slot, &mut ranks, &mut order);
+        visit(row);
+        kept.push(row as u32);
+    }
+}
+
 /// `kept` must be nonempty. Start at `turn` modulo its length and wrap in kept order.
 pub(crate) fn push_turn(candidates: &[Candidate], kept: &[u32], turn: usize, out: &mut Targets) {
     for k in 0..MAX_TARGETS.min(kept.len()) {
@@ -559,12 +574,12 @@ impl Picker for Best {
 }
 
 /// Ranks a sample by combined score with [`Best`]. Sampling requires at least 16 rows
-/// and more than twice the sample size. The engine checks that the host named the request's
-/// holders and the pool's warming rows ([`AffinityRows`](crate::engine::AffinityRows)).
-/// Draw uniformly with replacement until `sample` distinct rows pass the filters or
-/// `2 * sample` draws are spent. Repeats and refusals each cost a draw. Named rows that
-/// pass join a nonempty sample ([`Picker::joined_by_named`]). An empty sample or ineligible
-/// pool gets a full pass with `Best`.
+/// and more than twice the sample size. When a stage reads affinity, the engine checks
+/// that the host named holders and warming rows ([`AffinityRows`](crate::engine::AffinityRows));
+/// otherwise every request draws. Draw uniformly with replacement until `sample` distinct
+/// rows pass the filters or `2 * sample` draws are spent. Repeats and refusals each cost a
+/// draw. Named rows that pass join a nonempty sample ([`Picker::joined_by_named`]). An
+/// empty sample or ineligible pool gets a full pass with `Best`.
 #[derive(Debug)]
 pub struct SampledBest {
     sample: u32,
@@ -615,7 +630,11 @@ impl Picker for SampledBest {
         band: TieBand,
         out: &mut Targets,
     ) {
-        push_ranked::<true>(Draw::new(facts.seed), candidates, kept, scores, band, out);
+        let draw = Draw::new(facts.seed);
+        if alike(scores, band) {
+            return push_alike(draw, candidates, kept, scores.len(), out);
+        }
+        push_ranked::<true>(draw, candidates, kept, scores, band, out);
     }
 
     fn draws_first(&self) -> bool {

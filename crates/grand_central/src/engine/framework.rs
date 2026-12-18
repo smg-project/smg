@@ -63,7 +63,7 @@ use crate::{
     stages::{
         filters::RowTests,
         lifecycle::Lifecycle,
-        pickers::{push_turn, target_of, Best},
+        pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
     },
     tracking::{
@@ -5881,6 +5881,87 @@ fn order_joined<const AGAIN: bool>(
         .order_drawn(&joined, candidates, &buf.kept, buf.scores(), band, out);
 }
 
+/// Whether `profile` is unfiltered, scorerless sampled `best` over a pool above twice its sample:
+/// every row passes and ties at zero, so drawing `MAX_TARGETS` rows matches `push_alike` seed for seed.
+#[inline(always)]
+fn draws_four_alike(
+    engine: &Engine,
+    at: usize,
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    rows: usize,
+) -> bool {
+    let sample = engine.profile_needs[at].sample as usize;
+    sample > 0
+        && profile.filters.is_empty()
+        && profile.scorers.is_empty()
+        && facts.named.is_none()
+        && rows > 2 * sample
+        && profile.picker.joined_by_named()
+        && profile.picker.name() == "best"
+}
+
+#[inline(never)]
+fn run_drawn_four_alike(
+    index: u16,
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    candidates: &[Candidate],
+    buf: &mut Buffers,
+) -> Decision {
+    buf.reserve_empty(candidates.len());
+    let mut draw = Draw::new(facts.seed);
+    draw_four_alike(candidates.len(), &mut buf.kept, &mut draw, |_| {});
+    let _ = buf.combine(profile, facts, candidates);
+    let mut targets = Targets::new();
+    push_drawn(candidates, &buf.kept, &mut targets);
+    let trace = trace_drawn(index, facts, pool, candidates, &buf.kept, buf.traced());
+    Decision::Pick(Pick {
+        targets,
+        trace,
+        session_verdict: SessionVerdict::None,
+    })
+}
+
+#[cfg(feature = "in-process")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the draw's inputs and the host's two halves of a row"
+)]
+#[inline(never)]
+fn run_drawn_written_four_alike(
+    index: u16,
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    fixed: &[Candidate],
+    rows: &mut [Candidate],
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    buf: &mut Buffers,
+) -> Decision {
+    #[cfg(debug_assertions)]
+    for (row, fixed) in rows.iter_mut().zip(fixed) {
+        *row = unwritten(fixed);
+    }
+    buf.reserve_empty(fixed.len());
+    let mut draw = Draw::new(facts.seed);
+    draw_four_alike(fixed.len(), &mut buf.kept, &mut draw, |row| {
+        if let (Some(src), Some(dst)) = (fixed.get(row), rows.get_mut(row)) {
+            write(src, dst);
+        }
+    });
+    let _ = buf.combine(profile, facts, rows);
+    let mut targets = Targets::new();
+    push_drawn(rows, &buf.kept, &mut targets);
+    let trace = trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced());
+    Decision::Pick(Pick {
+        targets,
+        trace,
+        session_verdict: SessionVerdict::None,
+    })
+}
+
 /// A single-plan decision by a picker that draws first
 /// ([`Picker::draw_first`]), in front of the plan's opening. The picker
 /// draws rows and every filter of the profile is asked about each through
@@ -5936,6 +6017,9 @@ fn run_drawn(
     let at = usize::from(index);
     let (profile, rows) = (&engine.profiles[at], engine.row_tests[at]);
     let candidates = set.candidates;
+    if !places::stated(cx) && draws_four_alike(engine, at, profile, facts, candidates.len()) {
+        return run_drawn_four_alike(index, profile, facts, pool, candidates, buf);
+    }
     buf.reserve_empty(candidates.len());
     let mut draw = Draw::new(facts.seed);
     let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
@@ -6595,6 +6679,13 @@ fn run_drawn_written<const AGAIN: bool>(
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
+    if draws_four_alike(engine, at, profile, facts, fixed.len()) {
+        debug_assert!(
+            !places::stated(cx),
+            "a request held to places is asked no draw over rows written when asked"
+        );
+        return run_drawn_written_four_alike(index, profile, facts, pool, fixed, rows, write, buf);
+    }
     // A host that was answered to ask again asks here once more, and takes
     // its draw up as it was left: the rows kept, the records written and
     // the seed's stream behind it. No value is drawn a second time, and
@@ -8551,9 +8642,9 @@ impl Marks {
     /// the rows drawn. It asks nothing before the profile's run.
     const DRAWS_FIRST: u16 = 1 << 2;
     /// The rows a host named join the rows the picker draws
-    /// ([`Picker::joined_by_named`]): such a profile draws for a request
-    /// that names rows in the column's place, and for no other. Set only
-    /// beside [`Self::DRAWS_FIRST`].
+    /// ([`Picker::joined_by_named`]) for a profile that reads affinity:
+    /// such a profile draws for a request that names rows in the column's
+    /// place, and for no other. Set only beside [`Self::DRAWS_FIRST`].
     const JOINED: u16 = 1 << 3;
     /// The profile's leading stages are ranks ([`Order`]) and nothing else
     /// is asked before its run: a plain decision over a pool of
@@ -8653,11 +8744,12 @@ impl Marks {
         } else {
             0
         };
-        let joined = if draws_first != 0 && profile.picker.joined_by_named() {
-            Self::JOINED
-        } else {
-            0
-        };
+        let joined =
+            if draws_first != 0 && profile.picker.joined_by_named() && profile.needs().affinity {
+                Self::JOINED
+            } else {
+                0
+            };
         let draws_always = draws_first != 0 && joined == 0;
         // The picker says it itself: a name can be answered by a host's
         // picker that reads every score. A profile that draws for every
@@ -13469,8 +13561,9 @@ impl Engine {
     /// pass under that size or when the draw keeps nobody. A picker that
     /// takes turns ([`Picker::takes_turns`]) draws under that size too, over
     /// a pool that lends its own word ([`PoolFacts::word`]). A picker the rows
-    /// named join ([`Picker::joined_by_named`]) draws for a request that
-    /// names rows and for no other. A pass the overload veto leaves nobody is
+    /// named join ([`Picker::joined_by_named`]) draws on a request that names
+    /// rows when a stage reads affinity, and on every request otherwise. A
+    /// pass the overload veto leaves nobody is
     /// put to the binding's all-vetoed rule: the profile places the request
     /// among those workers, or it is shed where the binding says so. A pool the
     /// liveness doubt leaves nobody is put to the rule's second tier under

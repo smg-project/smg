@@ -313,8 +313,10 @@ pub struct Needs {
     /// column's place, each list capped at the decision's cap: the holders
     /// by depth, whole depth groups from the deepest while they fit and the
     /// group at the cap's edge by a uniform draw from the decision's seed;
-    /// the warming rows by that draw over their whole list. A host that
-    /// cannot fills the column, and the pool is read whole. The cap of a
+    /// the warming rows by that draw over their whole list. For an affinity
+    /// profile whose host cannot name rows, it fills the column and the pool
+    /// is read whole; a profile with no affinity stage draws its sample on
+    /// every request. The cap of a
     /// decision is its own profile's, which
     /// [`Engine::affinity_rows_cap`](crate::engine::Engine::affinity_rows_cap)
     /// says, and it is not always this sample: a profile under a scorer
