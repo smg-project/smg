@@ -875,3 +875,281 @@ fn bulk_replacement_rebuilds_refused_links_across_surviving_and_new_lists() {
     );
     assert_eq!(room.load_limits.overloaded_single_count(0), 4);
 }
+
+#[test]
+fn idle_same_url_replacement_wakes_fifo_ticket_filed_during_retirement() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use serde_json::json;
+
+    use crate::{
+        document::spec::{Admission, AppliedSpec, PolicySpec},
+        engine::{
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            PlaceRequest, Turn, Unplaced,
+        },
+        stages::registry::StageRegistry,
+    };
+
+    let mut document = PolicySpec::preset("round_robin").expect("round_robin preset");
+    document.view.max_report_age_ms = Some(60_000);
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    }))
+    .expect("well-formed admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let url = "http://127.0.0.1:19991";
+    let list_old: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(url, MODEL)]);
+    let members_old = PublishedList::new(Arc::clone(&list_old));
+    let req_old = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members_old.lent()))
+    };
+    drop(engine.place(&req_old).expect("prime old list"));
+
+    let spec = engine.spec();
+    let admitted = spec.engine().admitted().expect("admitted");
+    let limits = admitted.load_limits(0, MODEL).expect("model limits");
+    let old_member = admitted
+        .member_of(&limits, 0, (worker_id(&*list_old[0]), 0))
+        .expect("old pool-0 member");
+    let old_ptr = Arc::as_ptr(&old_member) as usize;
+    let guard = old_member.refused_state.lock();
+
+    let list_new: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(url, MODEL)]);
+    let members_new = PublishedList::new(Arc::clone(&list_new));
+    let (at_lock_tx, at_lock_rx) = mpsc::channel();
+    let thread_new = thread::spawn(move || {
+        let mut fired = false;
+        on_refused_sync(move |point, member| {
+            if point == RefusedSyncPoint::BeforeLock && member == old_ptr && !fired {
+                fired = true;
+                let _ = at_lock_tx.send(());
+            }
+        });
+        let req_new = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members_new.lent()))
+        };
+        let _ = engine.place(&req_new);
+        clear_refused_sync();
+    });
+
+    at_lock_rx
+        .recv()
+        .expect("gone() reached old member's refused_state lock");
+    assert!(
+        !limits.open(),
+        "gone() must close the latch while retiring the last worker"
+    );
+    let Err(Unplaced::Held(ticket)) = engine.place(&req_old) else {
+        panic!("cached arrival during retirement must file a FIFO ticket");
+    };
+
+    drop(guard);
+    thread_new.join().expect("replacement join finishes");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("tokio runtime");
+    let _enter = runtime.enter();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        pin!(engine.turn(ticket)).poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "idle same-URL replacement must wake a FIFO ticket filed during retirement"
+    );
+}
+
+#[test]
+fn restate_panic_in_live_load_recheck_still_syncs_refused_set() {
+    use crate::engine::framework::admission::at_the_in_flight_read;
+
+    let in_flight_rule = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+    let queued_rule = load_limit(&[(QUEUED, 1.0)], 10.0, None);
+    let room = room(vec![in_flight_rule, queued_rule], 1);
+    let start = Instant::now();
+    let busy = room.loads(&[(0, 20)], start);
+    let (_, list_refused) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&room.workers, &*room.ids, None),
+        Some(&busy),
+        &room.clock,
+        start,
+    );
+    let list_refused = list_refused.expect("pool-0 list refused");
+    assert_eq!(
+        list_refused.level_set(0).expect("level 0").refused_count(),
+        1,
+        "busy report must refuse the worker"
+    );
+    assert_eq!(room.load_limits.overloaded_single_count(0), 1);
+
+    // First in_flight() read runs in Held::restate; second runs in Since::restated's recheck.
+    at_the_in_flight_read(|| {
+        at_the_in_flight_read(|| {
+            panic!("simulated custom Worker::load panic during restate recheck");
+        });
+    });
+    let later = start + Duration::from_secs(1);
+    let idle = room.loads(&[(0, 0)], later);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        room.admitted.reported(&idle, &room.clock, later);
+    }));
+    assert!(
+        unwound.is_err(),
+        "test hook must panic inside Since::restated live-load recheck"
+    );
+
+    // Upkeep catches the panic and subsequent unchanged sweeps see was == next.
+    room.admitted.swept(&room.clock, later);
+    assert_eq!(
+        list_refused.level_set(0).expect("level 0").refused_count(),
+        0,
+        "caught live-load recheck panic must not leave the cleared worker refused"
+    );
+    assert_eq!(
+        room.load_limits.overloaded_single_count(0),
+        0,
+        "caught live-load recheck panic must not leave overloaded_single stale"
+    );
+}
+
+#[test]
+fn decode_replacement_and_sweep_restore_transfer_surviving_refused_links() {
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let pool0 = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let mut pool1 = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    pool1.role = "decode";
+    pool1.pool = 1;
+    let mut admitted = Admitted::new(1, max_age);
+    admitted.admit("batch", (i32::MIN, -1), vec![pool0, pool1], Hold::NONE, [0]);
+    let limits_a = admitted.load_limits(0, "model-a").expect("model-a limits");
+    let limits_b = admitted.load_limits(0, "model-b").expect("model-b limits");
+    let workers_a = list(0, 1);
+    let workers_b = list(1, 1);
+    let ids_a: Box<[_]> = workers_a.iter().map(|w| worker_id(&**w)).collect();
+    let ids_b: Box<[_]> = workers_b.iter().map(|w| worker_id(&**w)).collect();
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let (_, list_a) =
+        admitted.staffed_with_refused(&limits_a, 0, (&workers_a, &*ids_a, None), None, &clock, now);
+    let list_a = list_a.expect("model-a pool-0 list refused");
+    let (_, list_b) =
+        admitted.staffed_with_refused(&limits_b, 0, (&workers_b, &*ids_b, None), None, &clock, now);
+    let _list_b = list_b.expect("model-b pool-0 list refused");
+
+    // Hold unrelated model-b's lock while model-a replaces worker 0 via a decode (pool 1) join.
+    let member_b = admitted
+        .member_of(&limits_b, 0, (ids_b[0], 0))
+        .expect("model-b member");
+    let _guard_b = member_b.refused_state.lock();
+
+    let decode_replacement: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker(workers_a[0].url(), MODEL)]);
+    let (_, decode_refused) = admitted.staffed_with_refused(
+        &limits_a,
+        1,
+        (&decode_replacement, &*ids_a, None),
+        None,
+        &clock,
+        now,
+    );
+    assert!(decode_refused.is_none(), "decode pool has no pool-0 bitmap");
+
+    // Booking the replaced pool-0 worker must mark surviving list_a refused.
+    let target_a = Target {
+        id: ids_a[0],
+        ..Target::default()
+    };
+    let picked = admitted.record(Key::Seed(101), &limits_a, Part::default(), FIRST, &target_a);
+    assert!(picked);
+    assert_eq!(
+        list_a.level_set(0).expect("level 0").refused_count(),
+        1,
+        "decode-triggered stand_as must transfer surviving pool-0 refusal links"
+    );
+    admitted.unbook(Key::Seed(101), FIRST);
+    assert_eq!(list_a.level_set(0).expect("level 0").refused_count(), 0);
+
+    // Dropping the decode replacement list lets sweep restore the original worker via stand_as.
+    drop(decode_replacement);
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert!(admitted.record(Key::Seed(102), &limits_a, Part::default(), FIRST, &target_a));
+    assert_eq!(
+        list_a.level_set(0).expect("level 0").refused_count(),
+        1,
+        "sweep-restored stand_as must keep surviving pool-0 refusal links"
+    );
+    admitted.unbook(Key::Seed(102), FIRST);
+}
+
+#[test]
+fn unsorted_distinct_and_duplicate_positions_sync_once_per_member() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let room = room(vec![rule], 3);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 0), (1, 0), (2, 0)], start);
+
+    // Reverse/interleaved worker order with a repeated worker at positions 0 and 3.
+    let mixed: Arc<[Arc<dyn Worker>]> = Arc::from([
+        Arc::clone(&room.workers[2]),
+        Arc::clone(&room.workers[0]),
+        Arc::clone(&room.workers[1]),
+        Arc::clone(&room.workers[2]),
+    ]);
+    let mixed_ids = [room.ids[2], room.ids[0], room.ids[1], room.ids[2]];
+
+    let sync_locks = Arc::new(AtomicUsize::new(0));
+    let sync_locks_hook = Arc::clone(&sync_locks);
+    on_refused_sync(move |point, _| {
+        if point == RefusedSyncPoint::BeforeLock {
+            sync_locks_hook.fetch_add(1, SeqCst);
+        }
+    });
+    let (_, list_mixed) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&mixed, &mixed_ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    clear_refused_sync();
+    let list_mixed = list_mixed.expect("mixed list refused");
+
+    assert_eq!(
+        sync_locks.load(SeqCst),
+        3,
+        "three distinct workers across four unsorted positions must force-sync once each"
+    );
+    assert!(room.pick(201, 2, Part::default()));
+    assert_eq!(
+        list_mixed.level_set(0).expect("level 0").refused_count(),
+        2,
+        "both duplicate positions of worker 2 must be marked refused"
+    );
+    room.admitted.unbook(Key::Seed(201), FIRST);
+    assert_eq!(list_mixed.level_set(0).expect("level 0").refused_count(), 0);
+}
