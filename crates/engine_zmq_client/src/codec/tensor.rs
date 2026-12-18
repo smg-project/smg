@@ -817,8 +817,8 @@ mod tests {
         assert_eq!(elsewhere, array);
     }
 
-    /// A known dtype spelling is borrowed and an unknown one kept; both encode back to the same
-    /// bytes.
+    /// A known dtype spelling is borrowed and an unknown one kept; each encodes back to the bytes
+    /// it came from.
     #[test]
     fn a_dtype_spelling_is_borrowed_when_known_and_kept_otherwise() {
         for (spelling, known) in [("<i8", true), ("float32", true), ("complex64", false)] {
@@ -1006,8 +1006,9 @@ mod tests {
         assert!(error.to_string().contains("expected dtype in"), "{error}");
     }
 
-    /// Tensors leave at the auxiliary size, not below; a payload already addressing frames keeps
-    /// all; frames follow visiting order, share storage, and leave the caller's payload as is.
+    /// Tensors leave the payload at the auxiliary size, not below; a payload already addressing
+    /// frames keeps every tensor inline; the frames follow visiting order and share the tensors'
+    /// storage, and the caller's payload is untouched.
     #[test]
     fn large_tensors_leave_the_payload_as_frames_in_order_without_a_copy() {
         let tensor = |n: usize| WireNdArray::from_raw("uint8", vec![n], vec![n as u8; n]);

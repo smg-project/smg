@@ -108,8 +108,8 @@ where
 }
 
 /// The encoder's buffer: a `Vec<u8>` whose growth failure is an I/O error the encode reports,
-/// not an abort. `rmp_serde::to_vec_named` uses such a writer, but it is private and starts
-/// empty, so a reserved buffer needs its own.
+/// not an abort. `rmp_serde::to_vec_named` uses the same writer, but that writer is private and
+/// starts empty, so a reserved buffer needs its own.
 struct FallibleBuffer(Vec<u8>);
 
 impl Write for FallibleBuffer {
@@ -153,7 +153,7 @@ pub fn add_request_capacity(prompt_tokens: usize) -> usize {
 const VALUE_FALLBACK_MAX_BYTES: usize = 512;
 
 /// The longest error text of a refused message; a longer text is cut at a character boundary
-/// and names its full length.
+/// and names its full length, so the decoder's words stay small too, whatever the message holds.
 const DECODE_ERROR_MAX_BYTES: usize = 4096;
 
 /// The error text of a refused message: the decoder's words, then the value fallback, cut to

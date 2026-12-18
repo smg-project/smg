@@ -38,10 +38,10 @@ fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     (out, calls() - before)
 }
 
-/// One output with inline logprobs allocates the outputs vector, token ids, logprobs payload,
-/// the arrays' shapes and decoded columns, positions and entries. The request id, raw views and
-/// dtypes borrow the frame, whose shared header the warm decode makes; field names are formatted
-/// on the error path only.
+/// One output with inline logprobs allocates the outputs vector, the batch, token ids, the boxed
+/// logprobs payload, three shape vectors, three decoded columns, positions and entries. The
+/// request id and raw views point into the frame (whose shared header the warm decode makes),
+/// dtypes are borrowed spellings, and field names are formatted on the error path only.
 #[test]
 fn decoding_one_output_with_inline_logprobs_allocates_this_much() {
     let frames = one_token_five_candidates();
@@ -166,7 +166,7 @@ fn encode_allocations<P: EngineProtocol>(
 }
 
 /// The payload buffer is allocated once, sized from the prompt; grown from empty it takes one
-/// allocation per doubling and requests a third more bytes.
+/// allocation per doubling and requests a third more bytes than the payload.
 #[test]
 fn encoding_an_add_request_allocates_once_on_every_wire() {
     let mut rows = Vec::new();
