@@ -322,8 +322,9 @@ pub struct WorkerRegistry<G> {
     ///
     /// Lock order: `global_routing_update` precedes an entry of this map, which
     /// precedes `model_index`; never take them in the reverse order. All alias
-    /// writes run under `global_routing_update`, so `publish_global` snapshots
-    /// workers and aliases together.
+    /// writes run under `global_routing_update`, so the aliases a batch holds
+    /// back activate in the same critical section as the fleet publication that
+    /// shows their workers (`publish_global` flushes them first).
     model_alias_index: ModelAliasIndex,
 
     #[cfg(any(test, feature = "test-util"))]
@@ -3056,22 +3057,38 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn flush_held_aliases(&self, update: &mut FleetUpdate) {
-        for alias in std::mem::take(&mut update.held_aliases) {
+        let held = std::mem::take(&mut update.held_aliases);
+        let mut seen = FxHashSet::default();
+        for alias in &held {
+            if !seen.insert(alias.as_str()) {
+                continue;
+            }
             if let Some(existing) = self
                 .model_alias_index
-                .get(&alias)
-                .map(|entry| entry.canonical_id.to_string())
+                .get(alias.as_str())
+                .map(|entry| Arc::clone(&entry.canonical_id))
             {
-                self.activate_model_alias(update, &alias, &existing, false);
+                self.activate_model_alias(update, alias, &existing, false);
                 continue;
             }
             let targets: Vec<String> = update
                 .alias_claims
-                .indexed_claimants_for(&alias, None, |id| self.model_index.contains_key(id))
+                .indexed_claimants_for(alias, None, |id| self.model_index.contains_key(id))
                 .map(|(id, _)| id.to_owned())
                 .collect();
-            for canonical_id in targets {
-                self.activate_model_alias(update, &alias, &canonical_id, false);
+            let Some((winner, losers)) = targets.split_first() else {
+                continue;
+            };
+            self.activate_model_alias(update, alias, winner, false);
+            if !losers.is_empty() && self.model_alias_index.contains_key(alias.as_str()) {
+                for ignored_canonical_id in losers {
+                    tracing::warn!(
+                        alias,
+                        existing_canonical_id = winner.as_str(),
+                        ignored_canonical_id = ignored_canonical_id.as_str(),
+                        "Model alias already maps to a different canonical model"
+                    );
+                }
             }
         }
     }
