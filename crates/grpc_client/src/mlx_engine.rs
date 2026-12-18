@@ -6,7 +6,8 @@ use openai_protocol::{
 use crate::{
     channel::Channel,
     request_fields::{
-        logit_bias_by_token_id, non_negative_folded_i32, non_negative_seed_i32, OutputConstraint,
+        checked_top_logprobs_i32, logit_bias_by_token_id, non_negative_folded_i32,
+        non_negative_seed_i32, OutputConstraint,
     },
     BoxedTraceInjector,
 };
@@ -135,7 +136,7 @@ impl MlxEngineClient {
             body.response_format.is_some() && !constraint.set_aside.response_format,
         )?;
 
-        let sampling_params = Self::build_sampling_params_from_chat(body);
+        let sampling_params = Self::build_sampling_params_from_chat(body)?;
         Ok(Self::make_generate_request(
             request_id,
             processed_text,
@@ -257,14 +258,16 @@ impl MlxEngineClient {
     // ── Private sampling param builders ─────────────────────────────────
 
     #[expect(deprecated, reason = "seed is legacy but still forwarded to backends")]
-    fn build_sampling_params_from_chat(request: &ChatCompletionRequest) -> proto::SamplingParams {
+    fn build_sampling_params_from_chat(
+        request: &ChatCompletionRequest,
+    ) -> Result<proto::SamplingParams, String> {
         let logprobs = if request.logprobs {
-            Some(request.top_logprobs.unwrap_or(1).min(20) as i32)
+            Some(checked_top_logprobs_i32(request.top_logprobs.unwrap_or(1))?)
         } else {
             None
         };
 
-        proto::SamplingParams {
+        Ok(proto::SamplingParams {
             temperature: request.temperature,
             top_p: request.top_p.unwrap_or(1.0),
             top_k: request.top_k.map(|v| v.max(0) as u32).unwrap_or(0),
@@ -282,7 +285,7 @@ impl MlxEngineClient {
                 .sampling_seed
                 .map(non_negative_folded_i32)
                 .or_else(|| request.seed.map(non_negative_seed_i32)),
-        }
+        })
     }
 
     fn build_sampling_params_from_completion(request: &CompletionRequest) -> proto::SamplingParams {
@@ -402,6 +405,7 @@ mod tests {
                 seed,
                 ..Default::default()
             })
+            .expect("sampling params")
             .seed
         };
         assert_eq!(chat(Some(42)), Some(42));
@@ -421,7 +425,9 @@ mod tests {
                 "sampling_seed": sampling_seed, "seed": seed
             }))
             .expect("a chat request");
-            MlxEngineClient::build_sampling_params_from_chat(&request).seed
+            MlxEngineClient::build_sampling_params_from_chat(&request)
+                .expect("sampling params")
+                .seed
         };
         let completion = |sampling_seed: Option<u64>, seed: Option<i64>| {
             let request: CompletionRequest = serde_json::from_value(serde_json::json!({
@@ -449,5 +455,21 @@ mod tests {
         let refused = refused_endpoint();
         let result = MlxEngineClient::connect(&refused.url).await;
         assert!(result.is_err(), "a refused dial fails the connect");
+    }
+
+    #[test]
+    fn chat_sampling_params_preserve_top_logprobs_above_20_and_reject_overflow() {
+        let req = |top_logprobs: u32| ChatCompletionRequest {
+            logprobs: true,
+            top_logprobs: Some(top_logprobs),
+            ..Default::default()
+        };
+        let params = MlxEngineClient::build_sampling_params_from_chat(&req(63))
+            .expect("top_logprobs=63 should be preserved");
+        assert_eq!(params.logprobs, Some(63));
+
+        let err = MlxEngineClient::build_sampling_params_from_chat(&req(u32::MAX))
+            .expect_err("top_logprobs > i32::MAX must be rejected");
+        assert!(err.contains("top_logprobs"), "{err}");
     }
 }
