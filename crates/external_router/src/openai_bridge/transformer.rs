@@ -376,7 +376,7 @@ impl ResponseTransformer {
             }
         };
 
-        // Direct object fields:{ result | image_base64 | b64_json, revised_prompt }
+        // Direct object fields: { result | image_base64 | b64_json, revised_prompt }
         if let Some(obj) = result.as_object() {
             update_fields(obj);
         }
