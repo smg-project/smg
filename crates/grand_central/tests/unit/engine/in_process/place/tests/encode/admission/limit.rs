@@ -170,7 +170,9 @@ const fn state(
 /// the limit listed first it would end at the health stage (it drops the prefill over its
 /// thresholds). So the shed takes its name under the presets' order: `partnered`.
 ///
-/// Seventeenth: the count sheds the hard demand as saturated ahead of the pass that reads a stage.
+/// Seventeenth: the count sheds the hard demand as saturated ahead of the pass that reads a stage,
+/// and the gateway's own selection sheds it for overload (`all_overloaded` in
+/// `model_gateway/src/routers/common/overload.rs`).
 /// Eighteenth: the pass that reads the shed's stage sets the limit aside and ends at the health
 /// stage: no endpoint under `healthy`. With the limit listed first it would end at the veto (the
 /// limit drops the prefill that is not ready): a shed with no endpoint under `partnered`.

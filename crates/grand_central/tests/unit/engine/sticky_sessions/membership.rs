@@ -483,8 +483,10 @@ fn a_mark_whose_pin_a_respill_dropped_goes_where_a_rename_brings_a_pin_under_it(
     assert_eq!(table.pins(s(1)), Some(moved), "the served pin stands");
 }
 
-/// A claim written ahead of the table's word of a rename: under `latest` a respill there drops the
-/// served pin, so the claim is unconfirmed and a commit on the respill's worker withdraws it.
+/// A limit held as it stands: a claim written ahead of the table's word of a rename. Under `latest`
+/// a respill there drops the served pin as any failover, as nothing yet says the two ids are one
+/// worker; the claim stays unconfirmed and a commit on the respill's worker withdraws it, leaving
+/// the key no pin on that worker where a respill behind the walk keeps one.
 #[test]
 fn a_respill_ahead_of_the_tables_word_drops_the_served_pin_under_latest() {
     let table = SessionTable::new(RULE.sweep_micros);

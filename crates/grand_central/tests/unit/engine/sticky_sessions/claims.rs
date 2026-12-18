@@ -5,8 +5,9 @@
 
 use super::*;
 
-/// An older request's commit on the owner does not settle a retry's claim: only the claiming
-/// decision's own commit confirms it, and the retries after it read it as the pin of record.
+/// An older request's commit on the owner does not settle a retry's claim: a commit on the
+/// claimed worker confirms it, here the retry's own, and the retries after it read it as the pin
+/// of record.
 #[test]
 fn an_older_requests_commit_on_the_owner_keeps_a_retrys_claim() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -716,8 +717,9 @@ fn a_move_at_the_cap_writes_nothing_into_a_life_its_decision_did_not_read() {
 
 /// An entry a claim makes again after a sweep of its key has no reader's date, so the dispatch of a
 /// request that read the key's earlier entry is written there though dated before the claim.
-/// The gateway's sticky map lets a later selection follow an entry made since its miss, by the
-/// first of its workers the request may take, and a refused send takes no pin back there
+/// The gateway's sticky map answers so where it assigns the worker itself and the third request
+/// may take it: a later selection follows an entry made since its miss, by the first of its
+/// workers the request may take, and a refused send takes no pin back there
 /// (`ManualPolicy::select_by_routing_id` in `model_gateway/src/policies/manual.rs`).
 #[test]
 fn an_entry_a_claim_makes_again_takes_an_older_requests_dispatch() {

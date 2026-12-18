@@ -407,12 +407,12 @@ fn an_encode_request_with_no_rule_keeps_the_shed_of_its_first_decision() {
 fn a_shed_is_made_over_the_prefills_an_encoder_serves() {
     // That shed is the answer under no rule and stands under a rule that takes no prefill, as a
     // pair's does; so it does with both prefills served and over their thresholds. The gateway's
-    // own selection, under its one filter (`worker_selection.rs`, which refuses a prefill no
-    // available encoder pairs with), judges the first prefill and answers its overload shed, as the
-    // decision here does under no rule. Under a filter that takes neither prefill, as with this
-    // rule, it judges the prefill list whole (`admitted_pool` in `placement.rs`): the second
-    // prefill is under its thresholds, so the answer is that there is no worker. The call here
-    // keeps the shed made over the first prefill.
+    // own selection, under its one filter (`placed_encode_prefill_decode_workers`, which refuses a
+    // prefill no available encoder pairs with), judges the first prefill and answers its overload
+    // shed, as the decision here does under no rule. Under a filter that takes neither prefill, as
+    // with this rule, it judges the prefill list whole (`pair_pass` and `admitted_pool` in
+    // `placement.rs`): the second prefill is under its thresholds, so the answer is that there is
+    // no worker. The call here keeps the shed made over the first prefill.
     let engine = shedding();
     let beside = |encode_classes| Beside {
         encode_classes,
@@ -432,10 +432,11 @@ fn a_shed_is_made_over_the_decodes_that_take_the_images() {
     // That shed is the answer under no rule; it stands under a rule that takes the prefill and no
     // decode, as a pair's does, and with both decodes taking images and over their thresholds. The
     // gateway's own selection, under its one filter taking a decode that takes images where the
-    // decode must (`worker_selection.rs`), judges the first decode and answers its overload shed
-    // (`placement.rs`). Under a filter that takes no decode it judges the decode list whole: the
-    // second decode is under its thresholds, so the answer is that there is no worker. The call
-    // here keeps the shed made over the first decode.
+    // decode must (`placed_encode_prefill_decode_workers`), judges the first decode and answers
+    // its overload shed (`pair_pass` and `admitted_pool` in `placement.rs`). Under a filter that
+    // takes no decode it judges the decode list whole: the second decode is under its thresholds,
+    // so the answer is that there is no worker. The call here keeps the shed made over the first
+    // decode.
     let engine = shedding();
     let beside = |sees: fn(usize, usize) -> bool| Beside {
         encode_classes: &[1],
@@ -457,9 +458,9 @@ fn a_shed_over_the_decodes_stands_beside_a_prefill_no_encoder_serves() {
     // rule's name, as a pair's is behind a shed made over the decodes. With both prefills served it
     // stands the same way. The gateway's own selection would hold the request to the first prefill
     // by its filter; under a filter that takes no prefill it judges the prefill list whole
-    // (`placement.rs`): both prefills are under their thresholds, so the answer is that there is
-    // no worker. Under the rule that takes the second prefill the call keeps the shed made over
-    // the decodes.
+    // (`pair_pass` and `admitted_pool` in `placement.rs`): both prefills are under their
+    // thresholds, so the answer is that there is no worker. Under the rule that takes the second
+    // prefill the call keeps the shed made over the decodes.
     let engine = shedding();
     let beside = |encode_classes| Beside {
         encode_classes,
@@ -479,7 +480,7 @@ fn a_shed_over_the_decodes_stands_beside_a_prefill_no_encoder_serves() {
 fn places_of_the_encoders_hold_the_pair_to_the_prefills_they_serve() {
     // The decision sheds over the prefills left in and the shed stands; with no places stated both
     // prefills are served and it stands the same way. The gateway's own selection states no places
-    // (`worker_selection.rs`): the state is a host's own.
+    // (`placed_encode_prefill_decode_workers`): the state is a host's own.
     let engine = shedding();
     let first: &[u32] = &[0];
     // The second encoder is of the class `second`, and the request is held
