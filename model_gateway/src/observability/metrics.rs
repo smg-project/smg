@@ -418,6 +418,9 @@ pub(crate) const DISPATCH_WAIT_SECONDS: &str = "smg_router_dispatch_wait_seconds
 pub(crate) const DISPATCH_WAIT_AFTER_BODY_SECONDS: &str =
     "smg_router_dispatch_wait_after_body_seconds";
 
+/// Time spent waiting for a decode admission slot in PD mode.
+pub(crate) const PD_ADMISSION_WAIT_SECONDS: &str = "smg_pd_admission_wait_seconds";
+
 const CONTROLLER_ASK_DURATION_SECONDS: &str = "smg_router_controller_ask_duration_seconds";
 
 /// Six buckets per decade cover first-token objectives from 10 ms to 10 s. Coarser buckets
@@ -765,6 +768,14 @@ pub(crate) fn init_metrics() {
     describe_counter!(
         "smg_pd_prefill_admission_rejections_total",
         "Prefill admission rejections by reason"
+    );
+    describe_gauge!(
+        "smg_pd_admission_queued",
+        "PD dispatches waiting for a decode admission slot"
+    );
+    describe_histogram!(
+        PD_ADMISSION_WAIT_SECONDS,
+        "Time spent waiting for a decode admission slot"
     );
     describe_counter!(
         "smg_pd_admission_waits_total",
@@ -1243,9 +1254,9 @@ const DEFAULT_SUMMARY_QUANTILES: &[f64] = &[0.0, 0.5, 0.9, 0.95, 0.99, 0.999, 1.
 
 /// Matched names render as histograms. Others yield summary quantiles, unsuitable for heatmaps
 /// or aggregation across workers, gateways or time windows. TTFT and TPOT keep request-duration
-/// buckets for recording rules that depend on `le`. Both dispatch waits share those buckets.
-/// `--prometheus-duration-buckets` overrides all four but leaves the dedicated first-token
-/// and per-output-token buckets alone.
+/// buckets for recording rules that depend on `le`. Both dispatch waits and decode admission wait
+/// share those buckets. `--prometheus-duration-buckets` overrides them but leaves the dedicated
+/// first-token and per-output-token buckets alone.
 fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Matcher, Vec<f64>> {
     let duration_matcher = Matcher::Suffix(String::from("duration_seconds"));
     let duration_bucket: Vec<f64> = duration_buckets.unwrap_or_else(|| {
@@ -1265,6 +1276,7 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
     let dispatch_wait_matcher = Matcher::Full(String::from(DISPATCH_WAIT_SECONDS));
     let dispatch_wait_after_body_matcher =
         Matcher::Full(String::from(DISPATCH_WAIT_AFTER_BODY_SECONDS));
+    let pd_admission_wait_matcher = Matcher::Full(String::from(PD_ADMISSION_WAIT_SECONDS));
 
     let first_token_matcher = Matcher::Full(String::from(TIME_TO_FIRST_TOKEN_SECONDS));
     let selection_first_token_matcher =
@@ -1293,7 +1305,8 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
         (ttft_matcher, duration_bucket.clone()),
         (tpot_matcher, duration_bucket.clone()),
         (dispatch_wait_matcher, duration_bucket.clone()),
-        (dispatch_wait_after_body_matcher, duration_bucket),
+        (dispatch_wait_after_body_matcher, duration_bucket.clone()),
+        (pd_admission_wait_matcher, duration_bucket),
         (first_token_matcher, TIME_TO_FIRST_TOKEN_BUCKETS.to_vec()),
         (
             selection_first_token_matcher,
@@ -2144,6 +2157,21 @@ impl Metrics {
     /// Record a PD dispatch that had to wait for a decode admission slot.
     pub fn record_pd_admission_wait() {
         counter!("smg_pd_admission_waits_total").increment(1);
+    }
+
+    /// Track a PD dispatch entering the decode admission wait queue.
+    pub fn record_pd_admission_queue_entered() {
+        gauge!("smg_pd_admission_queued").increment(1.0);
+    }
+
+    /// Track a PD dispatch leaving the decode admission wait queue.
+    pub fn record_pd_admission_queue_exited() {
+        gauge!("smg_pd_admission_queued").decrement(1.0);
+    }
+
+    /// Record time spent waiting in the decode admission queue.
+    pub fn record_pd_admission_wait_duration(duration: Duration) {
+        histogram!(PD_ADMISSION_WAIT_SECONDS).record(duration.as_secs_f64());
     }
 
     /// Record a PD dispatch shed because no decode slot freed in time.

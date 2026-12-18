@@ -4786,7 +4786,7 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     )
     .await;
     chunk(stream.message().bounded().await.unwrap().unwrap());
-    let busy = h.client.get_loads(own).await.unwrap().into_inner();
+    let busy = h.client.get_loads(own.clone()).await.unwrap().into_inner();
     assert_eq!(
         (
             busy.loads[0].num_running_reqs,
@@ -4795,12 +4795,27 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
         (1, 2),
         "the tail reached the report: {busy:?}"
     );
-    let state = &h.server.state;
+    assert_eq!(idle.loads[0].active_token_usage, None, "placeholder");
+    assert_eq!(busy.loads[0].active_token_usage, None, "busy, no estimate");
     assert_eq!(
-        state.rank_load(Some(0)),
+        h.server.state.rank_load(Some(0)),
         Some(record_of(&busy.loads[0])),
         "after the load tail"
     );
+    send(
+        &mut h.engine_out,
+        &batch("rl", vec![11], 2, Some("stop"), Some((0, 0, 950, 1000))),
+    )
+    .await;
+    chunk(stream.message().bounded().await.unwrap().unwrap());
+    let drained = h.client.get_loads(own).await.unwrap().into_inner();
+    let drained = &drained.loads[0];
+    assert!(drained.token_usage > 0.8, "{drained:?}");
+    assert_eq!(drained.active_token_usage, Some(0.0), "confirmed idle");
+    let state = &h.server.state;
+    let record = state.rank_load(Some(0)).expect("reported relay rank");
+    assert_eq!(record.active_token_usage, Some(0.0));
+    assert_eq!(record, record_of(drained));
     assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
     assert!(state.rank_load(Some(1)).is_none());
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
