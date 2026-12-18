@@ -1,23 +1,22 @@
 //! Lock-free engine member roster for O(1) per-rank dispatch from one shared
 //! engine subscription stream.
 
-use std::{collections::hash_map::Entry, sync::Arc};
+use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap;
 
 use crate::identity::basic::Worker;
 
-/// Dense array bound for O(1) rank indexing before overflowing to `sparse`.
+/// Dense array bound for O(1) rank indexing before overflowing to `overflow`.
 const DENSE_RANK_CAP: usize = 256;
 
 /// Immutable snapshot of an engine's currently subscribed workers.
 #[derive(Default)]
 pub(super) struct EngineRoster {
     by_rank: Vec<Option<Arc<dyn Worker>>>,
-    sparse: FxHashMap<usize, Arc<dyn Worker>>,
-    unpinned: Option<Arc<dyn Worker>>,
-    extra: Vec<(Option<usize>, Arc<dyn Worker>)>,
+    overflow: FxHashMap<usize, Vec<Arc<dyn Worker>>>,
+    unpinned: Vec<Arc<dyn Worker>>,
     all: Vec<Arc<dyn Worker>>,
 }
 
@@ -34,23 +33,21 @@ impl EngineRoster {
                     if roster.by_rank[rank].is_none() {
                         roster.by_rank[rank] = Some(Arc::clone(worker));
                     } else {
-                        roster.extra.push((Some(rank), Arc::clone(worker)));
+                        roster
+                            .overflow
+                            .entry(rank)
+                            .or_default()
+                            .push(Arc::clone(worker));
                     }
                 }
                 Some(rank) => {
-                    if let Entry::Vacant(entry) = roster.sparse.entry(rank) {
-                        entry.insert(Arc::clone(worker));
-                    } else {
-                        roster.extra.push((Some(rank), Arc::clone(worker)));
-                    }
+                    roster
+                        .overflow
+                        .entry(rank)
+                        .or_default()
+                        .push(Arc::clone(worker));
                 }
-                None => {
-                    if roster.unpinned.is_none() {
-                        roster.unpinned = Some(Arc::clone(worker));
-                    } else {
-                        roster.extra.push((None, Arc::clone(worker)));
-                    }
-                }
+                None => roster.unpinned.push(Arc::clone(worker)),
             }
         }
         roster
@@ -66,9 +63,7 @@ impl EngineRoster {
         &self.all
     }
 
-    /// Rank pin for `subscribe_load_records_for`: pins only when this roster
-    /// holds a single rank-pinned worker; multi-rank or unpinned rosters ask
-    /// for all ranks (`None`).
+    /// Pins `subscribe_load_records_for` only for a single rank-pinned worker.
     pub(super) fn single_dp_rank(&self) -> Option<usize> {
         match self.all.as_slice() {
             [only] => only.dp_rank(),
@@ -76,42 +71,28 @@ impl EngineRoster {
         }
     }
 
-    fn has_pinned(&self) -> bool {
-        !self.by_rank.is_empty() || !self.sparse.is_empty()
-    }
-
-    /// Visit every subscribed worker that receives records for `dp_rank` in O(1).
+    /// Visit every worker subscribed to `dp_rank` in O(1) lookup time.
+    /// Unpinned members receive every non-negative rank.
     pub(super) fn for_rank(&self, dp_rank: i32, mut visit: impl FnMut(&Arc<dyn Worker>)) -> bool {
         let Ok(rank) = usize::try_from(dp_rank) else {
             return false;
         };
         let mut hit = false;
-        if let Some(worker) = self
-            .by_rank
-            .get(rank)
-            .and_then(Option::as_ref)
-            .or_else(|| self.sparse.get(&rank))
-        {
+        if let Some(worker) = self.by_rank.get(rank).and_then(Option::as_ref) {
             visit(worker);
             hit = true;
         }
-        let unpinned_takes = rank == 0 || !self.has_pinned();
-        if unpinned_takes {
-            if let Some(worker) = &self.unpinned {
-                visit(worker);
-                hit = true;
-            }
-        }
-        if !self.extra.is_empty() {
-            for (slot, worker) in &self.extra {
-                if match slot {
-                    Some(r) => *r == rank,
-                    None => unpinned_takes,
-                } {
+        if !self.overflow.is_empty() {
+            if let Some(workers) = self.overflow.get(&rank) {
+                for worker in workers {
                     visit(worker);
                     hit = true;
                 }
             }
+        }
+        for worker in &self.unpinned {
+            visit(worker);
+            hit = true;
         }
         hit
     }
@@ -119,43 +100,13 @@ impl EngineRoster {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Weak};
-
-    use arc_swap::ArcSwap;
+    use std::sync::Arc;
 
     use super::EngineRoster;
     use crate::{
-        common_proto::{EngineLoad, KvEventBatch},
-        identity::basic::{ConnectionMode, StallReason, Worker},
-        kv_events::{
-            port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
-            subscription::{PushedLoadSink, Role, Rounds, WorkerSubscription},
-        },
-        test_support::{
-            no_health_check, BasicWorkerBuilder, LoadReaders, WorkerMonitor, WorkerRegistry,
-        },
+        identity::basic::{ConnectionMode, Worker},
+        test_support::{no_health_check, BasicWorkerBuilder},
     };
-
-    struct NoopSink;
-
-    impl KvEventSink for NoopSink {
-        type Batch = KvEventBatch;
-        type Id = ();
-
-        fn admit(&self, (): (), _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
-            BatchOutcome::Skipped
-        }
-        fn reconnected(&self, (): ()) {}
-        fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
-        fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
-            None
-        }
-        fn removed(&self, (): ()) {}
-        fn block_size(&self, _: &str) -> Option<u32> {
-            None
-        }
-        fn set_block_size(&self, _: &str, _: u32) {}
-    }
 
     fn rank_worker(base: &str, rank: usize, size: usize) -> Arc<dyn Worker> {
         Arc::new(
@@ -199,65 +150,80 @@ mod tests {
         assert!(!roster.for_rank(99, |_| {}));
     }
 
-    #[tokio::test]
-    async fn forward_record_fans_out_pushed_loads_and_liveness_across_all_ranks() {
-        let registry = Arc::new(WorkerRegistry::new());
-        let monitor = Arc::new(WorkerMonitor::new(
-            Arc::clone(&registry),
-            Arc::new(LoadReaders::Blind),
-            1,
-            false,
-            false,
-        ));
-        let workers: Vec<Arc<dyn Worker>> = (0..4)
-            .map(|rank| {
-                let w = rank_worker("grpc://dp-fanout:9000", rank, 4);
-                w.set_stall(Some(StallReason::Unreachable));
-                registry.register(Arc::clone(&w)).expect("register rank");
-                w
-            })
-            .collect();
-        let roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&workers)));
-        let sink = Arc::downgrade(&monitor);
-        let sink: Weak<dyn PushedLoadSink> = sink;
-        let sub = WorkerSubscription {
-            worker: &workers[0],
-            worker_url: workers[0].url(),
-            roster,
-            role: Role::<NoopSink>::Loads,
-            model_id: "m",
-            load_sink: Some(&sink),
-            wake: None,
+    #[test]
+    fn roster_routes_mixed_unpinned_and_duplicate_ranks() {
+        let rank0 = rank_worker("grpc://e:9000", 0, 4);
+        let rank1_a = rank_worker("grpc://e:9000", 1, 4);
+        let rank1_b = rank_worker("grpc://e:9000", 1, 4);
+        let rank2 = rank_worker("grpc://e:9000", 2, 4);
+        let sparse_a = rank_worker("grpc://e:9000", 300, 301);
+        let sparse_b = rank_worker("grpc://e:9000", 300, 301);
+        let unpinned_a: Arc<dyn Worker> =
+            Arc::new(BasicWorkerBuilder::new("grpc://e:9000").build());
+        let unpinned_b: Arc<dyn Worker> =
+            Arc::new(BasicWorkerBuilder::new("grpc://e:9000").build());
+
+        let roster = EngineRoster::from_workers(&[
+            Arc::clone(&rank0),
+            Arc::clone(&rank1_a),
+            Arc::clone(&rank1_b),
+            Arc::clone(&rank2),
+            Arc::clone(&sparse_a),
+            Arc::clone(&sparse_b),
+            Arc::clone(&unpinned_a),
+            Arc::clone(&unpinned_b),
+        ]);
+        let ptrs_for = |rank: i32| {
+            let mut seen = Vec::new();
+            roster.for_rank(rank, |w| seen.push(Arc::as_ptr(w).addr()));
+            seen
         };
 
-        for rank in 0..4_i32 {
-            let load = EngineLoad {
-                running_requests: (rank as u32) + 10,
-                load_only: true,
-                ..Default::default()
-            };
-            let batch = KvEventBatch {
-                sequence_number: 1,
-                dp_rank: Some(rank),
-                load: Some(load.clone()),
-                ..Default::default()
-            };
-            Rounds::forward_record(&sub, &batch, &load);
-        }
-
-        monitor.flush_pushed_for_test();
-        let snap = monitor.load_snapshot();
-        for (rank, w) in workers.iter().enumerate() {
-            assert!(
-                w.stall_reason().is_none(),
-                "rank {rank} stall cleared on contact"
-            );
-            let report = snap.get(w.url()).expect("pushed report for rank");
-            assert_eq!(report.version, "pushed");
-            assert!(report
-                .loads
-                .iter()
-                .any(|l| { l.dp_rank == rank as i32 && l.num_running_reqs == (rank as i32) + 10 }));
-        }
+        assert_eq!(
+            ptrs_for(0),
+            [
+                Arc::as_ptr(&rank0).addr(),
+                Arc::as_ptr(&unpinned_a).addr(),
+                Arc::as_ptr(&unpinned_b).addr(),
+            ]
+        );
+        assert_eq!(
+            ptrs_for(1),
+            [
+                Arc::as_ptr(&rank1_a).addr(),
+                Arc::as_ptr(&rank1_b).addr(),
+                Arc::as_ptr(&unpinned_a).addr(),
+                Arc::as_ptr(&unpinned_b).addr(),
+            ]
+        );
+        assert_eq!(
+            ptrs_for(2),
+            [
+                Arc::as_ptr(&rank2).addr(),
+                Arc::as_ptr(&unpinned_a).addr(),
+                Arc::as_ptr(&unpinned_b).addr(),
+            ]
+        );
+        assert_eq!(
+            ptrs_for(300),
+            [
+                Arc::as_ptr(&sparse_a).addr(),
+                Arc::as_ptr(&sparse_b).addr(),
+                Arc::as_ptr(&unpinned_a).addr(),
+                Arc::as_ptr(&unpinned_b).addr(),
+            ]
+        );
+        assert_eq!(
+            ptrs_for(99),
+            [
+                Arc::as_ptr(&unpinned_a).addr(),
+                Arc::as_ptr(&unpinned_b).addr(),
+            ]
+        );
+        assert!(!roster.for_rank(-1, |_| {}));
+        assert_eq!(roster.overflow.get(&1).map(Vec::len), Some(1));
+        assert!(!roster.overflow.contains_key(&2));
+        assert_eq!(roster.overflow.get(&300).map(Vec::len), Some(2));
+        assert_eq!(roster.unpinned.len(), 2);
     }
 }
