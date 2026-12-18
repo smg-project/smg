@@ -260,6 +260,7 @@ impl Credits {
     /// ([`DispatchCredit::ends_from`](crate::tracking::dispatch_credit::DispatchCredit::ends_from)).
     #[cfg(feature = "in-process")]
     pub(crate) fn end_held(&self) {
+        let _notes = self.dropped.lock();
         for (_, row) in self.tally.load().iter() {
             row.end_held();
         }

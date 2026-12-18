@@ -547,7 +547,7 @@ fn leased_pair_reading(
     store.deciding(|world| {
         let decided = decide_pair(store, world, objects, &taken, &mut frames, loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        let filed = issue_pair(store, world, &taken, 1, &decision, booked);
+        let filed = issue_pair(store, world, objects, &taken, 1, &decision, booked);
         let (prefill, decode) = filed.expect("the store's own term").expect("a pick");
         (decision, prefill, decode)
     })
@@ -751,7 +751,7 @@ fn leased_call_reading(
             &own,
         );
         let (decision, booked) = decided.expect("the engine decides");
-        let issued = issue_decode(store, world, &taken, lease, &decision, booked);
+        let issued = issue_decode(store, world, objects, &taken, lease, &decision, booked);
         (decision, issued.expect("the side stands chosen"))
     })
 }
