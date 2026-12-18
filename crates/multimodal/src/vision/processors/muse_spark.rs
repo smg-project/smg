@@ -1517,7 +1517,24 @@ mod tests {
                 for frames in [&[f0.as_slice()][..], &[f0.as_slice(), f1.as_slice()][..]] {
                     let expected = reference_patchify(frames, plan, settings);
                     let mut actual = vec![0xA5u8; expected.len()];
+                    let before = rgb_runs::split_counts();
                     patchify_group(frames, plan, settings, &mut actual);
+                    let after = rgb_runs::split_counts();
+                    let slots = grid_h * grid_w * frames.len().min(temporal);
+                    let want_counts = if (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch)
+                    {
+                        (slots, 0)
+                    } else if patch >= rgb_runs::WHOLE_RUN {
+                        (0, slots)
+                    } else {
+                        (0, 0)
+                    };
+                    assert_eq!(
+                        (after.short - before.short, after.whole - before.whole),
+                        want_counts,
+                        "patch={patch} temporal={temporal} frames={}",
+                        frames.len()
+                    );
                     assert_eq!(
                         actual,
                         expected,
@@ -1822,5 +1839,129 @@ mod tests {
             processor.preprocess_video_rgb(&[], &clip),
             Err(TransformError::EmptyBatch)
         ));
+    }
+    /// Wrapped `width * height * 3` dimensions must refuse with `ShapeError` before kernels.
+    #[test]
+    fn wrapped_rgb_dimensions_refuse_before_building_kernels() {
+        let processor = MuseSparkVisionProcessor::from_preprocessor_config(&video_config());
+        let clip = VideoClipOptions::sampled_at(2.0);
+        // 3070130189 * 2002818875 * 3 wraps mod 2^64 to 509 in release builds.
+        let payload = vec![0u8; 509];
+        let wrapped = [
+            RgbFrameRef {
+                width: 3_070_130_189,
+                height: 2_002_818_875,
+                data: &payload,
+            },
+            RgbFrameRef {
+                width: 3_070_130_189,
+                height: 2_002_818_875,
+                data: &payload,
+            },
+        ];
+        let err = processor
+            .preprocess_video_rgb(&wrapped, &clip)
+            .expect_err("wrapped dimensions must fail");
+        assert!(
+            matches!(err, TransformError::ShapeError(ref msg) if msg.contains("509 bytes")),
+            "expected ShapeError, got {err:?}"
+        );
+    }
+
+    /// With `do_resize: false`, uniform off-grid and ragged clips keep `ShapeError`.
+    #[test]
+    fn resize_disabled_preserves_shape_error_for_uniform_and_ragged_inputs() {
+        let config = PreProcessorConfig::from_json(r#"{"do_resize":false}"#).unwrap();
+        let processor = MuseSparkVisionProcessor::from_preprocessor_config(&config);
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let rgb_640 = pattern_rgb(640, 360, 1);
+        let rgb_320 = pattern_rgb(320, 240, 2);
+        let rgb_27 = pattern_rgb(27, 28, 3);
+        let rgb_28 = pattern_rgb(28, 28, 4);
+        let img_640 =
+            DynamicImage::ImageRgb8(RgbImage::from_raw(640, 360, rgb_640.clone()).unwrap());
+        let img_320 =
+            DynamicImage::ImageRgb8(RgbImage::from_raw(320, 240, rgb_320.clone()).unwrap());
+        let img_27 = DynamicImage::ImageRgb8(RgbImage::from_raw(27, 28, rgb_27.clone()).unwrap());
+        let img_28 = DynamicImage::ImageRgb8(RgbImage::from_raw(28, 28, rgb_28.clone()).unwrap());
+
+        let check_shape = |label: &str, res: Result<PreprocessedEncoderInputs, TransformError>| {
+            let err = res.expect_err(label);
+            assert!(
+                matches!(err, TransformError::ShapeError(ref m) if m.contains("with resizing off")),
+                "{label}: expected resize-off ShapeError, got {err:?}"
+            );
+        };
+
+        check_shape(
+            "image batch uniform off-grid",
+            processor.preprocess(&[&img_640, &img_640]),
+        );
+        check_shape(
+            "video dynamic uniform off-grid",
+            processor.preprocess_video(&[img_640.clone(), img_640.clone()], &clip),
+        );
+        check_shape(
+            "video rgb uniform off-grid",
+            processor.preprocess_video_rgb(
+                &[
+                    RgbFrameRef {
+                        width: 640,
+                        height: 360,
+                        data: &rgb_640,
+                    },
+                    RgbFrameRef {
+                        width: 640,
+                        height: 360,
+                        data: &rgb_640,
+                    },
+                ],
+                &clip,
+            ),
+        );
+        check_shape(
+            "video dynamic ragged 640x360 + 320x240",
+            processor.preprocess_video(&[img_640, img_320], &clip),
+        );
+        check_shape(
+            "video rgb ragged 640x360 + 320x240",
+            processor.preprocess_video_rgb(
+                &[
+                    RgbFrameRef {
+                        width: 640,
+                        height: 360,
+                        data: &rgb_640,
+                    },
+                    RgbFrameRef {
+                        width: 320,
+                        height: 240,
+                        data: &rgb_320,
+                    },
+                ],
+                &clip,
+            ),
+        );
+        check_shape(
+            "video dynamic ragged 27x28 + 28x28",
+            processor.preprocess_video(&[img_27, img_28], &clip),
+        );
+        check_shape(
+            "video rgb ragged 27x28 + 28x28",
+            processor.preprocess_video_rgb(
+                &[
+                    RgbFrameRef {
+                        width: 27,
+                        height: 28,
+                        data: &rgb_27,
+                    },
+                    RgbFrameRef {
+                        width: 28,
+                        height: 28,
+                        data: &rgb_28,
+                    },
+                ],
+                &clip,
+            ),
+        );
     }
 }
