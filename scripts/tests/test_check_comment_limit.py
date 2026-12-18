@@ -264,6 +264,8 @@ SIX = [f"// b {i}\n" for i in range(6)]
 NEW_SIX = [f"// n {i}\n" for i in range(6)]
 TWELVE = [f"// t {i}\n" for i in range(12)]
 STARRED = [f" * line {i}\n" for i in range(14)]
+PROSE = block("///", 25).splitlines(keepends=True)
+FENCED = "/// ```\n/// let x = 1;\n/// ```\n"
 
 
 def joined(*parts: list[str] | str) -> str:
@@ -330,6 +332,11 @@ BLOCK_RULE = {
         {"src/a.rs": joined("/// ```\n", EXAMPLE, "/// ```\n", FN)},
         {"src/a.rs": joined(EXAMPLE, FN)},
         [("src/a.rs", 1, 21, 0)],
+    ),
+    "a fenced example moved to the head of another block, which grows by a line": (
+        {"src/a.rs": joined(PROSE[:13], FENCED, FN, PROSE[13:], "fn b() {}\n")},
+        {"src/a.rs": joined(PROSE[:13], FN, FENCED, PROSE[13:], ADDED, "fn b() {}\n")},
+        [("src/a.rs", 15, 13, 12)],
     ),
     "its fences unmade by a change of whitespace alone": (
         {"src/a.rs": joined("/// ~~~\n", block("/// x", 19), "/// ~~~\n", FN)},
@@ -410,6 +417,34 @@ def test_a_file_is_read_with_or_without_a_final_newline(tree, before, after, cou
     assert [
         (f.comments_added, f.comments_removed, f.code_added, f.code_removed) for f in files
     ] == (counts)
+
+
+# Each row: the repository's git config and the environment, either of which could put
+# unchanged lines in the hunks despite -U0.
+CONTEXT_SETTINGS = {
+    "diff.context": ({"diff.context": "8"}, {}),
+    "diff.interHunkContext": ({"diff.interHunkContext": "8"}, {}),
+    "GIT_DIFF_OPTS": ({}, {"GIT_DIFF_OPTS": "-u8"}),
+    "GIT_DIFF_OPTS, a blank line printed empty": (
+        {"diff.suppressBlankEmpty": "true"},
+        {"GIT_DIFF_OPTS": "-u8"},
+    ),
+}
+
+
+@pytest.mark.parametrize("config,env", CONTEXT_SETTINGS.values(), ids=CONTEXT_SETTINGS.keys())
+def test_no_git_setting_counts_an_unchanged_line_as_changed(tree, monkeypatch, config, env) -> None:
+    tree.write({"src/a.rs": joined("fn a() {}\n", SIX, "\n", "fn z() {}\n")})
+    tree.base = tree.commit("before")
+    for key, value in config.items():
+        tree.git("config", key, value)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    result = tree.measure({"src/a.rs": joined("fn b() {}\n", SIX, "\n", "fn y() {}\n")})
+    assert [
+        (f.comments_added, f.comments_removed, f.code_added, f.code_removed) for f in result.files
+    ] == [(0, 0, 2, 2)]
+    assert result.blocks == []
 
 
 def test_a_moved_file_counts_only_what_changed_in_it(tree) -> None:

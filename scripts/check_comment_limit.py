@@ -10,12 +10,13 @@ are told apart by the lexer of ci_comments_only.py.
 A block is a run of comment lines of one kind (`//!` or `/*!`, `///` or `/**`, `//` or `/*`);
 blank lines inside it do not end it. A block is reported when it is over its cap and longer than
 the old block it keeps lines of: the old block of its kind that git's diff of the file maps its
-unchanged lines to, the longest one when they lie in several. A line whose whitespace alone
-changed is kept. So a block the change leaves alone, shortens or splits is never reported, and
-one that was over its cap before is reported only when it grows, with both lengths. A block that
-keeps no line of an old block of its kind (new, rewritten whole or moved) is compared with 0:
-over its cap, it is shortened or the pull request takes the `comments-ok` label. Cases such as a
-split block that grows again later are not chased; the amount rule bounds the total.
+unchanged lines to, the longest one when they lie in several. Only a line that counts towards a
+length on both sides links two blocks. A line whose whitespace alone changed is kept. So a block
+the change leaves alone, shortens or splits is never reported, and one that was over its cap
+before is reported only when it grows, with both lengths. A block that keeps no line of an old
+block of its kind (new, rewritten whole or moved) is compared with 0: over its cap, it is
+shortened or the pull request takes the `comments-ok` label. Cases such as a split block that
+grows again later are not chased; the amount rule bounds the total.
 
 The lines of a fenced code block inside a doc comment are tests and count for neither rule. A
 `// SAFETY:` comment, to the end of its block, and the `# Safety`, `# Errors` and `# Panics`
@@ -304,29 +305,35 @@ def parsed_diff(repository: Path, base: str, head: str, *options: str) -> list[F
     )
     files: list[FileDiff] = []
     header = False
+    old = new = 0  # by index from 0, the next line of each side in the hunk read
+    changed: Hunk | None = None
     for raw in out.split(b"\n"):
         if raw.startswith(b"diff --git "):
             files.append(FileDiff())
             header = True
         elif files and (hunk := HUNK.match(raw)):
-            header = False
-            old, old_count, new, new_count = hunk.groups()
-            old_count = 1 if old_count is None else int(old_count)
-            new_count = 1 if new_count is None else int(new_count)
-            files[-1].hunks.append(
-                Hunk(
-                    int(old) - (1 if old_count else 0),
-                    old_count,
-                    int(new) - (1 if new_count else 0),
-                    new_count,
-                )
-            )
-        elif header and raw.startswith(b"index "):
-            files[-1].old_blob, files[-1].new_blob = raw.split()[1].decode().split("..")
-        elif header and raw.startswith((b"--- ", b"+++ ")) and raw[4:] != b"/dev/null":
-            # the new path wins over the old one, which names a removed file
-            if raw.startswith(b"+") or not files[-1].path:
-                files[-1].path = unquote(raw[4:])[2:]
+            header, changed = False, None
+            old_line, old_count, new_line, new_count = hunk.groups()
+            old = int(old_line) - (old_count != b"0")
+            new = int(new_line) - (new_count != b"0")
+        elif header:
+            if raw.startswith(b"index "):
+                files[-1].old_blob, files[-1].new_blob = raw.split()[1].decode().split("..")
+            elif raw.startswith((b"--- ", b"+++ ")) and raw[4:] != b"/dev/null":
+                # the new path wins over the old one, which names a removed file
+                if raw.startswith(b"+") or not files[-1].path:
+                    files[-1].path = unquote(raw[4:])[2:]
+        elif raw.startswith((b"-", b"+")):
+            if changed is None:
+                changed = Hunk(old, 0, new, 0)
+                files[-1].hunks.append(changed)
+            if raw.startswith(b"-"):
+                changed.old_count, old = changed.old_count + 1, old + 1
+            else:
+                changed.new_count, new = changed.new_count + 1, new + 1
+        elif not raw.startswith(b"\\"):
+            # a kept line, which diff.interHunkContext or GIT_DIFF_OPTS shows despite -U0
+            changed, old, new = None, old + 1, new + 1
     return files
 
 
@@ -394,13 +401,14 @@ class Side:
 
     def grown_blocks(self) -> list[Block]:
         """The new blocks over their cap that are longer than the longest old block of their kind
-        they keep a line of; 0 when they keep none."""
-        owner = {at: b for b in blocks(self.old) for at in b.lines}
+        they keep a line of; 0 when they keep none. Only a line counted on both sides links two
+        blocks, so a moved fenced example carries no length."""
+        owner = {at: b for b in blocks(self.old) for at in b.lines if self.old.counted[at]}
         found = []
         for b in blocks(self.new):
             if b.counted <= BLOCK_CAPS[b.style]:
                 continue
-            kept = (owner.get(self.kept[n]) for n in b.lines)
+            kept = (owner.get(self.kept[n]) for n in b.lines if self.new.counted[n])
             was = max((o.counted for o in kept if o is not None and o.style == b.style), default=0)
             if b.counted > was:
                 found.append(Block(self.path, b.lines[0] + 1, b.style, b.counted, was))
