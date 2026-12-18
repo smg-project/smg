@@ -452,6 +452,60 @@ fn accumulate_tile_row<const VECS: usize>(
     }
 }
 
+/// Proves strand bounds once at entry and returns the maximum shift reached by `taps_len`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn assert_strand_bounds(
+    (strands, strand_len, orig_freq): (&[f32], usize, usize),
+    taps_len: usize,
+    (strand, shift): (usize, usize),
+    width: usize,
+) -> usize {
+    let max_shift = shift + (strand + taps_len - 1) / orig_freq;
+    assert!(
+        orig_freq > 0
+            && strand < orig_freq
+            && max_shift + width <= strand_len
+            && strands.len() == orig_freq * strand_len,
+        "convolve strand bounds"
+    );
+    max_shift
+}
+
+/// Walks `(coefficient, &strand_row[shift..shift + width])` across `orig_freq == 1` or
+/// constant-`shift` strand epochs under a single entry bounds proof.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn for_each_strand_row(
+    grid: (&[f32], usize, usize),
+    mut taps: &[f32],
+    (mut strand, mut shift): (usize, usize),
+    width: usize,
+    mut on_row: impl FnMut(f32, &[f32]),
+) {
+    let (strands, strand_len, orig_freq) = grid;
+    let max_shift = assert_strand_bounds(grid, taps.len(), (strand, shift), width);
+    if orig_freq == 1 {
+        let span = &strands[shift..max_shift + width];
+        for (&c, row) in taps.iter().zip(span.windows(width)) {
+            on_row(c, row);
+        }
+        return;
+    }
+    while !taps.is_empty() {
+        let take = (orig_freq - strand).min(taps.len());
+        let (epoch_taps, rest) = taps.split_at(take);
+        assert!(shift + width <= strand_len);
+        let epoch = &strands[strand * strand_len..(strand + take) * strand_len];
+        for (&c, row) in epoch_taps.iter().zip(epoch.chunks_exact(strand_len)) {
+            on_row(c, &row[shift..shift + width]);
+        }
+        taps = rest;
+        strand = 0;
+        shift += 1;
+    }
+}
+
 /// Convolves `VECS * 8` consecutive output blocks for one phase in registers,
 /// applying the exact per-lane `mul_add` tap chain of [`convolve_blocks`].
 #[cfg(target_arch = "x86_64")]
@@ -469,23 +523,9 @@ fn convolve_tile<const VECS: usize>(
     if taps.is_empty() {
         return acc;
     }
-    // One entry proof covers every epoch so the inner tap loops carry no bounds checks or wraps.
-    let max_shift = shift + (strand + taps.len() - 1) / orig_freq;
-    assert!(
-        orig_freq > 0
-            && strand < orig_freq
-            && max_shift + tile_width <= strand_len
-            && strands.len() == orig_freq * strand_len,
-        "convolve_tile strand bounds"
-    );
-    if orig_freq == 1 {
-        let span = &strands[shift..max_shift + tile_width];
-        for (&coefficient, row) in taps.iter().zip(span.windows(tile_width)) {
-            accumulate_tile_row(&mut acc, row, coefficient);
-        }
-        return acc;
-    }
+    let grid = (strands, strand_len, orig_freq);
     if orig_freq == 3 && VECS >= 4 {
+        let _ = assert_strand_bounds(grid, taps.len(), (strand, shift), tile_width);
         let (s0, rest_s) = strands.split_at(strand_len);
         let (s1, s2) = rest_s.split_at(strand_len);
         let mut rest = taps;
@@ -520,23 +560,9 @@ fn convolve_tile<const VECS: usize>(
         }
         return acc;
     }
-    let mut rest = taps;
-    while !rest.is_empty() {
-        let take = (orig_freq - strand).min(rest.len());
-        let (epoch_taps, next_rest) = rest.split_at(take);
-        let col_end = shift + tile_width;
-        assert!(col_end <= strand_len);
-        let epoch_strands = &strands[strand * strand_len..(strand + take) * strand_len];
-        for (&coefficient, strand_row) in epoch_taps
-            .iter()
-            .zip(epoch_strands.chunks_exact(strand_len))
-        {
-            accumulate_tile_row(&mut acc, &strand_row[shift..col_end], coefficient);
-        }
-        rest = next_rest;
-        strand = 0;
-        shift += 1;
-    }
+    for_each_strand_row(grid, taps, (strand, shift), tile_width, |c, row| {
+        accumulate_tile_row(&mut acc, row, c);
+    });
     acc
 }
 
@@ -547,51 +573,21 @@ fn convolve_tail_8(
     strands: &[f32],
     strand_len: usize,
     orig_freq: usize,
-    mut strand: usize,
-    mut shift: usize,
+    strand: usize,
+    shift: usize,
     len: usize,
 ) -> [f32; 8] {
     let mut acc = [0.0_f32; 8];
     if taps.is_empty() || len == 0 {
         return acc;
     }
-    let max_shift = shift + (strand + taps.len() - 1) / orig_freq;
-    assert!(
-        orig_freq > 0
-            && strand < orig_freq
-            && max_shift + len <= strand_len
-            && strands.len() == orig_freq * strand_len,
-        "convolve_tail_8 strand bounds"
-    );
     let out = &mut acc[..len];
-    if orig_freq == 1 {
-        let span = &strands[shift..max_shift + len];
-        for (&coefficient, row) in taps.iter().zip(span.windows(len)) {
-            for (a, &s) in out.iter_mut().zip(row) {
-                *a = s.mul_add(coefficient, *a);
-            }
+    let grid = (strands, strand_len, orig_freq);
+    for_each_strand_row(grid, taps, (strand, shift), len, |c, row| {
+        for (a, &s) in out.iter_mut().zip(row) {
+            *a = s.mul_add(c, *a);
         }
-        return acc;
-    }
-    let mut rest = taps;
-    while !rest.is_empty() {
-        let take = (orig_freq - strand).min(rest.len());
-        let (epoch_taps, next_rest) = rest.split_at(take);
-        let col_end = shift + len;
-        assert!(col_end <= strand_len);
-        let epoch_strands = &strands[strand * strand_len..(strand + take) * strand_len];
-        for (&coefficient, strand_row) in epoch_taps
-            .iter()
-            .zip(epoch_strands.chunks_exact(strand_len))
-        {
-            for (a, &s) in out.iter_mut().zip(&strand_row[shift..col_end]) {
-                *a = s.mul_add(coefficient, *a);
-            }
-        }
-        rest = next_rest;
-        strand = 0;
-        shift += 1;
-    }
+    });
     acc
 }
 
