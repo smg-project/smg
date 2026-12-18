@@ -1,6 +1,6 @@
-//! The host's own ticket under an admission whose scheduler holds one band
-//! in a queue of its own: the wait that queue states, in its frame and on
-//! its ticket, and the queue's size beside the scheduler's cap.
+//! The host's own ticket under an admission whose scheduler gives one band a queue of its own:
+//! the wait that queue states, in its frame and on its ticket, and its size beside the
+//! scheduler's cap.
 
 use super::{kept_asks::budget_of, *};
 use crate::engine::AdmissionResult;
@@ -10,10 +10,9 @@ const BAND: i32 = 5;
 /// The longest wait that queue states.
 const OWN_WAIT: Duration = Duration::from_millis(250);
 
-/// An engine whose host holds requests, under the document of
-/// [`admitting`] with three queues: the band [`BAND`] holds two tickets,
-/// each for [`OWN_WAIT`]. Every other band up to [`TOP`] waits a second
-/// in a queue of eight, and the scheduler's cap is eight.
+/// An engine whose host holds requests, under the document of [`admitting`] with three queues:
+/// [`BAND`] holds two tickets of [`OWN_WAIT`] each; every other band up to [`TOP`] waits a second
+/// in a queue of eight; the scheduler's cap is eight.
 fn banded() -> InProcess {
     let mut document = admitting("enforce");
     let queues = json!([
@@ -28,7 +27,6 @@ fn banded() -> InProcess {
     holds(document)
 }
 
-/// A request of the own queue's band, as the host states it.
 fn of_the_band(host: &Host) -> PlaceRequest<'_> {
     PlaceRequest {
         priority: BAND,
@@ -36,9 +34,8 @@ fn of_the_band(host: &Host) -> PlaceRequest<'_> {
     }
 }
 
-/// A first ask of the own queue's band waits on the host's own ticket
-/// for that queue's longest wait, and ends there with the scheduler's
-/// retry hint. A band of another queue waits that queue's.
+/// A first ask of the own queue's band waits that queue's longest wait on the host's own ticket
+/// and ends there with the scheduler's retry hint; a band of another queue waits that queue's.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_ticket_waits_its_bands_own_longest_wait() {
     let mut peer = Peer::speaking(8, 3);
@@ -67,9 +64,8 @@ async fn the_hosts_own_ticket_waits_its_bands_own_longest_wait() {
     assert!(silent(&mut peer), "no word of the host's own tickets");
 }
 
-/// The first frame of such a band states the queue's longest wait as its
-/// budget, where that is longer than its host's wait. The ticket that
-/// keeps the ask waits no longer than that, from the frame.
+/// The first frame of such a band states the queue's longest wait as its budget, where that is
+/// longer than its host's wait; the ticket keeping the ask waits no longer, from the frame.
 #[tokio::test(start_paused = true)]
 async fn a_first_frame_states_its_bands_own_longest_wait() {
     let mut peer = Peer::speaking(8, 3);
@@ -86,10 +82,8 @@ async fn a_first_frame_states_its_bands_own_longest_wait() {
     assert!(left <= OWN_WAIT, "one wait from the frame: {left:?}");
 }
 
-/// What the host's own engine counted for the admission `batch` under
-/// `result`: in the own queue's band, which the counts tell with every band
-/// that is none of the contract's four, then in the band 0 of the cases'
-/// other requests.
+/// What the host's engine counted for the admission `batch` under `result`: `.0` in the own queue's
+/// band (rows of no contract band), `.1` in band 0, where the cases' other requests fall.
 fn counted_as(host: &Host, result: AdmissionResult) -> (u64, u64) {
     let mut counts = (0, 0);
     host.engine.admission_counts(|row| {
@@ -104,12 +98,8 @@ fn counted_as(host: &Host, result: AdmissionResult) -> (u64, u64) {
     counts
 }
 
-/// A queue's size bounds the host's own tickets of its bands, beside the
-/// scheduler's cap over every queue. A request of the queue's band over
-/// its size is shed under the admission's name, while a band of another
-/// queue still takes a ticket. A ticket given up frees its band's place.
-/// The queue's refusal is counted `band-full` while the scheduler's cap
-/// has room, and `full` where both caps stand reached.
+/// A queue's size bounds the host's own tickets of its bands beside the scheduler's cap: over it a
+/// request is shed under the admission's name, while a band of another queue still takes a ticket.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_tickets_keep_a_bands_own_cap() {
     // A window for each ask of the case: an ask with no credit sends none.
@@ -127,6 +117,7 @@ async fn the_hosts_own_tickets_keep_a_bands_own_cap() {
     };
     let refused = unanswered(&host, &mut peer, &request).await;
     assert_eq!(refused.err(), Some(full()), "the queue's two tickets");
+    // Counted `band-full`: the scheduler's cap still has room.
     assert_eq!(counted_as(&host, AdmissionResult::BandFull), (1, 0));
     assert_eq!(counted_as(&host, AdmissionResult::Full), (0, 0));
 
@@ -143,7 +134,7 @@ async fn the_hosts_own_tickets_keep_a_bands_own_cap() {
     own_ticket(&host, &mut peer, &request).await;
     let refused = unanswered(&host, &mut peer, &request).await;
     assert_eq!(refused.err(), Some(full()), "its place was taken again");
-    // Both caps stand reached there: the refusal is the admission's.
+    // Both caps stand reached there: counted `full`, the admission's refusal, not `band-full`.
     assert_eq!(counted_as(&host, AdmissionResult::Full), (1, 1));
     assert_eq!(counted_as(&host, AdmissionResult::BandFull), (1, 0));
 }
