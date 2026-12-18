@@ -5,6 +5,7 @@ use std::{collections::TryReserveError, fmt::Display};
 use crate::error::TransformError;
 
 pub(crate) mod decode;
+mod finite;
 pub(crate) mod processor;
 pub(crate) mod processors;
 pub(crate) mod transforms;
