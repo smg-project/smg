@@ -1198,9 +1198,8 @@ Behind the pass, the queue's earliest tickets take their turns by arrival, each 
 The first one that does not fit ends the turn.
 The lower queues wait, and the ticket is tried again at the next turn.
 
-An order of one ticket has nothing to choose among: where it is woken, `first-fit`, `best-fit` and `smallest-first` run no pass over it.
+An order of one ticket has nothing to choose among: where it is woken, `first-fit`, `best-fit`, `smallest-first` and `tenant-fair` run no pass over it.
 Its ticket is tried by arrival, and takes the turn that a pass would give it.
-`tenant-fair` keeps its pass there, since a turn by arrival tells its ring nothing.
 
 **`first-fit`, as built.**
 
