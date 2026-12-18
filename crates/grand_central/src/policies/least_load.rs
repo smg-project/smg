@@ -66,6 +66,10 @@ const LISTED: usize = 32;
 /// decoding rather than awaiting full prompt prefill.
 const DECODE_RUNNING_SHARE: f32 = 0.25;
 
+/// Flat cap on active KV share (~32.3x weight, 4.85 s at default 0.15) so owed
+/// work orders saturated workers instead of the pole near 1.0.
+const KV_PRESSURE_CLAMP: f32 = 0.97;
+
 /// What the stage's walk says of the rows it was handed. The walk writes
 /// it in place: handed back by value, the list was copied out of the walk
 /// of each of the count's two passes.
@@ -251,9 +255,7 @@ impl LeastLoad {
     /// the cache (a full but reclaimable prefix cache is no pressure).
     #[inline(always)]
     fn wait_of(&self, r: &LoadRow, owed: f32, drain: f32) -> f32 {
-        // Flat cap at 0.97 (~32.3x weight, 4.85 s at default 0.15) so owed work
-        // orders saturated workers instead of the pole near 1.0.
-        let k = r.active_kv().clamp(0.0, 0.97);
+        let k = r.active_kv().clamp(0.0, KV_PRESSURE_CLAMP);
         owed / drain + self.kv_pressure_weight * k / (1.0 - k)
     }
 
@@ -261,10 +263,11 @@ impl LeastLoad {
     /// `effective_running` below `r.running`.
     #[inline(always)]
     fn wait_of_effective(&self, r: &LoadRow, effective_running: u32, owed: f32, drain: f32) -> f32 {
-        let mut k = r.active_kv().clamp(0.0, 0.999);
+        let mut k = r.active_kv();
         if effective_running < r.running {
-            k *= effective_running as f32 / r.running as f32;
+            k = k.clamp(0.0, 1.0) * (effective_running as f32 / r.running as f32);
         }
+        let k = k.clamp(0.0, KV_PRESSURE_CLAMP);
         owed / drain + self.kv_pressure_weight * k / (1.0 - k)
     }
 

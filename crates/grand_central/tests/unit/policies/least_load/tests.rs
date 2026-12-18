@@ -1818,6 +1818,32 @@ fn effective_running_deducts_local_drops_and_scales_stale_active_kv() {
     assert_eq!(LeastLoad::effective_running(&stale, 1, 1, 1), 0);
     // Unreconciled baseline (0) never lowers reported running.
     assert_eq!(LeastLoad::effective_running(&multi, 0, 0, 0), 11);
+
+    // Saturated stale report scales physical KV before the 0.97 barrier clamp,
+    // matching an equivalent fresh report (50->49 at 100% KV == fresh 49 at 98% KV).
+    let mut sat_stale = candidate(0, 49);
+    sat_stale.load = Some(LoadRow {
+        running: 50,
+        active_kv_permille: 1000,
+        ..report(50, 0)
+    });
+    sat_stale.load_sampled_at_micros = 1_000;
+    sat_stale.load_local_at_sample = 50;
+    let mut sat_fresh = candidate(1, 49);
+    sat_fresh.load = Some(LoadRow {
+        running: 49,
+        active_kv_permille: 980,
+        ..report(49, 0)
+    });
+    sat_fresh.load_sampled_at_micros = 1_000;
+    sat_fresh.load_local_at_sample = 49;
+    let mut sat_scores = [0.0f32; 2];
+    ll.score(&facts, &[sat_stale, sat_fresh], &kept(2), &mut sat_scores);
+    assert_eq!(
+        sat_scores,
+        [1.0, 1.0],
+        "scaled saturated active KV must clamp at 0.97 after scaling to match a fresh report"
+    );
 }
 
 /// Bounded KV pressure keeps a much deeper queue at 0.935 KV from beating a shallower queue at 0.997-1.0 KV.
@@ -1848,14 +1874,22 @@ fn near_full_kv_pressure_does_not_outweigh_a_deeper_queue() {
     };
 
     let facts = RequestFacts::default();
-    for (deep_q, shallow_q, high_kv) in [(650, 580, 997), (680, 580, 1000)] {
-        let pool = [make_row(0, deep_q, 935), make_row(1, shallow_q, high_kv)];
-        let mut scores = [0.0f32; 2];
-        ll.score(&facts, &pool, &kept(2), &mut scores);
-        assert!(
-            scores[1] > scores[0],
-            "shallow queue ({shallow_q} at {high_kv} permille) must beat deeper queue ({deep_q} at 935 permille): {scores:?}"
-        );
+    for with_baseline in [false, true] {
+        for (deep_q, shallow_q, high_kv) in [(650, 580, 997), (680, 580, 1000)] {
+            let mut deep = make_row(0, deep_q, 935);
+            let mut shallow = make_row(1, shallow_q, high_kv);
+            if with_baseline {
+                deep.load_local_at_sample = 48 + deep_q;
+                shallow.load_local_at_sample = 48 + shallow_q;
+            }
+            let pool = [deep, shallow];
+            let mut scores = [0.0f32; 2];
+            ll.score(&facts, &pool, &kept(2), &mut scores);
+            assert!(
+                scores[1] > scores[0],
+                "with_baseline={with_baseline}: shallow queue ({shallow_q} at {high_kv} permille) must beat deeper queue ({deep_q} at 935 permille): {scores:?}"
+            );
+        }
     }
 
     let engine = PolicySpec::preset("power_of_two")
