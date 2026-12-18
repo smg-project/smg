@@ -111,13 +111,11 @@ pub(crate) fn pick_drawn_ruled(
 }
 
 impl PoolRecords {
-    /// [`decide`]'s plain draw over the list's fixed rows ([`Engine::decide_drawn`]): a worker's
-    /// record is written when the draw asks about the worker, and the draw's look-ups are paid
-    /// toward converting the list's reports ([`super::LookUps`]). [`decide`] asks it of no request
-    /// held to places. `rows` grows to the list's length where it is shorter. `AGAIN` is
-    /// [`decide_or_again`]'s flag, handed on to the engine.
-    // In line at its one caller: a plain draw's decision pays no call for
-    // it.
+    /// Plain draw over the list's fixed rows ([`Engine::decide_drawn`]), used by [`decide`] and
+    /// [`decide_by_canary`]: a worker's record is written when the draw asks about the worker, and
+    /// the draw's look-ups are paid toward converting the list's reports ([`super::LookUps`]).
+    /// Callers ask it of no request held to places. `rows` grows to the list's length where it is
+    /// shorter. `AGAIN` is [`decide_or_again`]'s flag, handed on to the engine.
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,

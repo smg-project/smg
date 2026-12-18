@@ -2102,3 +2102,106 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         32,
     );
 }
+
+/// Round-robin retries (`attempt != 0` or nonempty `tried`) must not enter the canary or shadow
+/// draw-first path: `RoundRobin::draw_first` declines retries, which would otherwise fall back
+/// without `PoolRecords::say_whole`.
+#[test]
+fn round_robin_retries_skip_canary_and_shadow_draws() {
+    use crate::engine::explain::shadow::Shadow;
+
+    let rr_doc = PolicySpec::preset("round_robin").expect("preset");
+    let rr_profile = rr_doc.profiles.get("round_robin").expect("profile").clone();
+    let p2_doc = PolicySpec::preset("power_of_two").expect("preset");
+
+    let canary_spec = applied_of(with_second(rr_doc.clone(), rr_profile.clone(), Some(100)));
+    let shadow_twin_spec = applied_of(with_second(rr_doc, rr_profile.clone(), None));
+    let shadow_rr_only_spec = applied_of(with_second(p2_doc, rr_profile, None));
+
+    let workers = fleet(32);
+    let clock = DecisionClock::new();
+    let cx = Constraints::default();
+    let departed = [WorkerId(999)];
+
+    let canary_pool = PoolRecords::new(&workers, &canary_spec, &clock);
+    let live = Live::at(canary_spec.engine(), &clock, Instant::now(), None, None);
+    let unsaid = canary_pool.facts(&live, false);
+    assert!(
+        canary_spec
+            .engine()
+            .drawn_for_canary(&single(), &unsaid, workers.len())
+            .is_some(),
+        "first attempt on round_robin canary should draw"
+    );
+
+    let retry_attempt = RequestFacts {
+        attempt: 1,
+        ..single()
+    };
+    let retry_tried = RequestFacts {
+        tried: &departed,
+        ..single()
+    };
+    for (label, retry) in [("attempt=1", retry_attempt), ("tried=[999]", retry_tried)] {
+        assert!(
+            canary_spec
+                .engine()
+                .drawn_for_canary(&retry, &unsaid, workers.len())
+                .is_none(),
+            "canary round_robin retry ({label}) must skip draw-first"
+        );
+        let mut facts = retry;
+        let decision = decide_by_canary(
+            canary_spec.engine(),
+            &canary_pool,
+            &workers,
+            &live,
+            &mut facts,
+            &cx,
+        );
+        assert!(decision.pick().is_some(), "canary retry ({label}) picks");
+    }
+
+    for (name, spec) in [
+        ("twin-rr", &shadow_twin_spec),
+        ("p2-live-rr-shadow", &shadow_rr_only_spec),
+    ] {
+        let pool = PoolRecords::new(&workers, spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        let unsaid = pool.facts(&live, false);
+        let (binding, rows) = spec
+            .engine()
+            .shadow_for(MODEL, Phase::Single)
+            .expect("shadow");
+        let lends: with_shadow::Lends<'_> = &|_| None;
+        assert!(
+            spec.engine()
+                .drawn_for_shadow(binding, false, &single(), &unsaid, workers.len())
+                .is_some(),
+            "{name}: first attempt should draw"
+        );
+        for (label, retry) in [("attempt=1", retry_attempt), ("tried=[999]", retry_tried)] {
+            assert!(
+                spec.engine()
+                    .drawn_for_shadow(binding, false, &retry, &unsaid, workers.len())
+                    .is_none(),
+                "{name}: round_robin retry ({label}) must skip draw-first"
+            );
+            let mut facts = retry;
+            let (decided, outcome) = with_shadow::decide(
+                spec.engine(),
+                &pool,
+                &workers,
+                &live,
+                &mut facts,
+                &cx,
+                (binding, rows, lends),
+            );
+            assert!(decided.pick().is_some(), "{name} retry ({label}) picks");
+            assert!(
+                matches!(outcome, Shadow::Said(_)),
+                "{name} retry ({label}) shadow ran"
+            );
+        }
+    }
+}

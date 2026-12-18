@@ -6487,6 +6487,7 @@ impl Drawn {
     }
 }
 
+/// Live and shadow draw descriptors found by [`Engine::drawn_for_shadow`].
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ShadowDrawn {
@@ -6535,6 +6536,9 @@ fn unwritten(fixed: &Candidate) -> Candidate {
 
 #[cfg(all(debug_assertions, feature = "in-process"))]
 thread_local! {
+    /// Set by [`Engine::shadow_drawn`] right before its [`run_drawn_written`] call and consumed by
+    /// that call: the shadow runs over the rows live just wrote and skips rows already stamped for
+    /// the decision, so resetting unasked rows to [`unwritten`] would wipe live's rows.
     static KEEP_DRAWN_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -6556,7 +6560,8 @@ thread_local! {
 /// whole: the same draws of the seed's stream, the same test of each row
 /// drawn, the same scores of the rows kept. A row the draw did not ask
 /// about holds whatever an earlier decision of the thread left in `rows`;
-/// a debug build overwrites it first ([`unwritten`]).
+/// a debug build overwrites it first ([`unwritten`]), except when
+/// [`Engine::shadow_drawn`] keeps live's rows ([`KEEP_DRAWN_ROWS`]).
 ///
 /// The host hands it no request held to places ([`Engine::decide_drawn`]):
 /// the whole pass opens its set with them, so no draw answers such a
@@ -6623,6 +6628,8 @@ fn run_drawn_written<const AGAIN: bool>(
     // before this word. The order is counted: with the seed's stream
     // opened ahead of the reserve, a draw paid 2 instructions more for
     // each row named, counted with Callgrind.
+    #[cfg(debug_assertions)]
+    let keep_drawn_rows = KEEP_DRAWN_ROWS.with(|keep| keep.replace(false));
     let left = if AGAIN {
         buf.draw_left(profile, facts, fixed)
     } else {
@@ -6630,7 +6637,7 @@ fn run_drawn_written<const AGAIN: bool>(
     };
     if left.is_none() {
         #[cfg(debug_assertions)]
-        if !KEEP_DRAWN_ROWS.with(|keep| keep.replace(false)) {
+        if !keep_drawn_rows {
             for (row, fixed) in rows.iter_mut().zip(fixed) {
                 *row = unwritten(fixed);
             }
@@ -13870,10 +13877,10 @@ impl Engine {
         self.row_tests[usize::from(drawn.index)].is_some()
     }
 
-    /// [`Self::decide`] for a decision that is a draw's ([`Self::drawn_for`]
-    /// said so of these facts and this pool), by a host that keeps the
-    /// fixed half of its rows and writes a row's record when the decision
-    /// asks about the row.
+    /// [`Self::decide`] for a decision that is a draw's ([`Self::drawn_for`],
+    /// [`Self::drawn_for_canary`], or [`Self::drawn_for_shadow`] said so of
+    /// these facts and this pool), by a host that keeps the fixed half of its
+    /// rows and writes a row's record when the decision asks about the row.
     ///
     /// `fixed` are the pool's rows with no live value, in the pool's order,
     /// and `rows` is the host's buffer of as many rows. `write` is handed a
@@ -14164,6 +14171,10 @@ impl Engine {
         Some(decision)
     }
 
+    /// Whether profile `index` draws first over `rows`, mirroring [`Self::drawn_as`] and the draw
+    /// arms of `decide_as` and `shadow_as`. When `unnamed` is true, the request is treated as
+    /// naming no rows (`JOINED` and `EVERY_HOLDER` are excluded). Rotation profiles decline
+    /// retries so they keep the whole-write path and its cached `say_whole` key.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(super) fn profile_draws(
@@ -14181,6 +14192,8 @@ impl Engine {
         let marks = self.marks[at];
         if !marks.asks_nothing_first()
             || (marks.first() & (Marks::ENGINES | Marks::OWNS) != 0 && !pool.engines.is_empty())
+            || ((facts.attempt != 0 || !facts.tried.is_empty())
+                && (marks.turns() || self.set_turns[at]))
         {
             return false;
         }
