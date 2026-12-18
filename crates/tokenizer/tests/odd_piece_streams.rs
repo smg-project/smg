@@ -76,8 +76,54 @@ impl Rng {
     }
 }
 
-/// Deterministic 128-bit digest over `(ids, output, prefix_mismatches)` used to
-/// pin exact parity with `main` (`66a5ed7bd`) without hand-modeling window quirks.
+const CHECKPOINT_BLOCK: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaselineKind {
+    Unseeded,
+    Seeded,
+    Quirk,
+}
+
+impl BaselineKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Unseeded => "unseeded",
+            Self::Seeded => "seeded",
+            Self::Quirk => "quirk",
+        }
+    }
+
+    const fn table_name(self) -> &'static str {
+        match self {
+            Self::Unseeded => "MAIN_PARITY_UNSEEDED_DIGESTS",
+            Self::Seeded => "MAIN_PARITY_SEEDED_DIGESTS",
+            Self::Quirk => "MAIN_QUIRK_SPACE_DIGESTS",
+        }
+    }
+
+    fn table(self) -> &'static [RecordedBaseline] {
+        match self {
+            Self::Unseeded => MAIN_PARITY_UNSEEDED_DIGESTS,
+            Self::Seeded => MAIN_PARITY_SEEDED_DIGESTS,
+            Self::Quirk => MAIN_QUIRK_SPACE_DIGESTS,
+        }
+    }
+}
+
+/// Recorded `main` (`66a5ed7bd`) baseline digest plus per-512-row block
+/// checkpoints for one `(fixture, skip)` stream set.
+struct RecordedBaseline {
+    fixture: &'static str,
+    skip: bool,
+    rows: usize,
+    digest: (u64, u64),
+    blocks: &'static [u64],
+}
+
+/// Deterministic 128-bit digest folding every caller-observable output of a
+/// stream run (seed, ids, per-step text/bool/mismatches, finish, final
+/// mismatches, and whole `decode`) for exact parity with `main` (`66a5ed7bd`).
 struct MainDigest(u64, u64);
 
 impl MainDigest {
@@ -103,26 +149,11 @@ impl MainDigest {
         }
     }
 
-    fn record_unseeded(&mut self, ids: &[u32], out: &str, mm: u32) {
+    fn record_ids(&mut self, ids: &[u32]) {
         self.mix(ids.len() as u64);
         for &id in ids {
             self.mix(u64::from(id));
         }
-        self.record_bytes(out.as_bytes());
-        self.mix(u64::from(mm));
-    }
-
-    fn record_seeded(&mut self, seed: &[u32], tail: &[u32], out: &str, mm: u32) {
-        self.mix(seed.len() as u64);
-        for &id in seed {
-            self.mix(u64::from(id));
-        }
-        self.mix(tail.len() as u64);
-        for &id in tail {
-            self.mix(u64::from(id));
-        }
-        self.record_bytes(out.as_bytes());
-        self.mix(u64::from(mm));
     }
 
     fn finish(self) -> (u64, u64) {
@@ -130,437 +161,484 @@ impl MainDigest {
     }
 }
 
-fn lookup_digest(table: &[(&str, bool, u64, u64)], name: &str, skip: bool) -> (u64, u64) {
-    table
-        .iter()
-        .find(|&&(n, s, _, _)| n == name && s == skip)
-        .map(|&(_, _, h0, h1)| (h0, h1))
-        .expect("missing recorded main digest")
+/// Folds rows into an overall 128-bit digest plus one 64-bit checkpoint per
+/// [`CHECKPOINT_BLOCK`] rows so any drift narrows straight to a small block.
+struct BlockDigestTracker {
+    total: MainDigest,
+    block: MainDigest,
+    in_block: usize,
+    rows: usize,
+    blocks: Vec<u64>,
 }
 
-/// Exact `(stream, prefix_mismatches)` 128-bit digests recorded on `main`
-/// (`66a5ed7bd`) across all 57,682 unseeded lists (identical under `tokenizers-v1`).
-const MAIN_PARITY_UNSEEDED_DIGESTS: &[(&str, bool, u64, u64)] = &[
-    (
-        "byte_level",
-        false,
-        0xc87e_5f93_ef9d_2f66,
-        0xc8d4_b979_5630_10dd,
-    ),
-    (
-        "byte_level",
-        true,
-        0x2814_0bd4_0cae_1807,
-        0x238e_ea2c_4042_507c,
-    ),
-    (
-        "byte_fallback_replace_direct",
-        false,
-        0x6b65_c934_28a8_35a0,
-        0xb804_b6db_a290_13ea,
-    ),
-    (
-        "byte_fallback_replace_direct",
-        true,
-        0x5aa8_f84c_cca2_abf2,
-        0xc8c7_5b46_d07e_919b,
-    ),
-    (
-        "byte_fallback_strip_direct",
-        false,
-        0xbacc_96cc_f61d_286f,
-        0x7790_a497_97dc_91fd,
-    ),
-    (
-        "byte_fallback_strip_direct",
-        true,
-        0x11c7_2a99_ca27_8cba,
-        0x699d_0982_e538_4848,
-    ),
-    (
-        "byte_fallback_replace_dup_byte",
-        false,
-        0x0f0f_bd13_299e_e190,
-        0xd398_2ceb_2761_e63b,
-    ),
-    (
-        "byte_fallback_replace_dup_byte",
-        true,
-        0x6677_9265_5b86_bdb8,
-        0x97df_6b41_a259_3044,
-    ),
-    (
-        "byte_fallback_strip_dup_byte",
-        false,
-        0xc183_f05d_083d_6396,
-        0xf29a_3db5_c626_9610,
-    ),
-    (
-        "byte_fallback_strip_dup_byte",
-        true,
-        0x4e33_c003_860e_d518,
-        0x5a94_04da_9570_1217,
-    ),
-    (
-        "byte_fallback_replace",
-        false,
-        0x8f4e_b681_e501_90c4,
-        0xfd74_6df4_119a_c26c,
-    ),
-    (
-        "byte_fallback_replace",
-        true,
-        0xb79a_592a_db30_f306,
-        0x124a_bbda_4e95_a1e5,
-    ),
-    (
-        "byte_fallback_strip",
-        false,
-        0xdc61_6d88_da13_6c35,
-        0xf283_a03e_7447_3024,
-    ),
-    (
-        "byte_fallback_strip",
-        true,
-        0x1ab5_9dce_d99e_eb44,
-        0xfc34_f9a7_cb75_22b5,
-    ),
-    (
-        "byte_fallback_strip_empty_only",
-        false,
-        0x666c_3231_15df_9681,
-        0x77f9_2a5b_c272_c606,
-    ),
-    (
-        "byte_fallback_strip_empty_only",
-        true,
-        0x788a_2ad5_1a17_10fa,
-        0xd170_20e3_a8b6_3ee0,
-    ),
-    (
-        "byte_fallback_strip_special_byte_only",
-        false,
-        0xb3ac_d482_e4f8_3205,
-        0x058d_ff1e_f57a_646f,
-    ),
-    (
-        "byte_fallback_strip_special_byte_only",
-        true,
-        0x9c40_58f8_f061_7dd7,
-        0x3688_92a2_9f28_8ae0,
-    ),
-    (
-        "metaspace_always",
-        false,
-        0x54cb_27bf_00df_2851,
-        0x2aae_142d_766d_3f47,
-    ),
-    (
-        "metaspace_always",
-        true,
-        0xea5b_1b73_1688_797d,
-        0x3d09_feb5_51c6_77b8,
-    ),
-    (
-        "metaspace_first",
-        false,
-        0xa4bc_cfe1_1785_5ab3,
-        0x1f7a_eb54_d9af_5e79,
-    ),
-    (
-        "metaspace_first",
-        true,
-        0x6dd1_1e8f_1465_b971,
-        0xb1e5_3bcb_bd92_5002,
-    ),
-    (
-        "metaspace_never",
-        false,
-        0x9409_3af6_1dda_4cc0,
-        0xeaaa_b7b3_a226_adaa,
-    ),
-    (
-        "metaspace_never",
-        true,
-        0x6ffb_39e9_cb88_4765,
-        0x843e_447e_cf9b_6ea7,
-    ),
-    (
-        "wordpiece_cleanup",
-        false,
-        0xb8e7_672a_d7e3_d225,
-        0x2f29_29d0_592b_14b6,
-    ),
-    (
-        "wordpiece_cleanup",
-        true,
-        0x534f_dda1_9290_68c9,
-        0x1b86_2934_f2ba_4984,
-    ),
-    (
-        "wordpiece_raw",
-        false,
-        0xfc60_9591_f4e7_3d1d,
-        0x5857_c8ef_1e07_12d7,
-    ),
-    (
-        "wordpiece_raw",
-        true,
-        0xc0d7_e8a2_9a58_ebac,
-        0xe862_d9f4_03e6_9475,
-    ),
-    (
-        "tiktoken",
-        false,
-        0xdb9c_ca30_054d_ab64,
-        0x234c_1c50_fc4d_6da2,
-    ),
-    (
-        "tiktoken",
-        true,
-        0x3f03_9779_5229_9a9a,
-        0xd359_54f6_3ec8_819a,
-    ),
+impl BlockDigestTracker {
+    fn new() -> Self {
+        Self {
+            total: MainDigest::new(),
+            block: MainDigest::new(),
+            in_block: 0,
+            rows: 0,
+            blocks: Vec::new(),
+        }
+    }
+
+    fn begin_row(&mut self, seed: &[u32], ids: &[u32]) {
+        self.total.record_ids(seed);
+        self.total.record_ids(ids);
+        self.block.record_ids(seed);
+        self.block.record_ids(ids);
+    }
+
+    fn record_step(&mut self, text: &str, appended: bool, mm: u32) {
+        self.total.record_bytes(text.as_bytes());
+        self.total.mix(u64::from(appended));
+        self.total.mix(u64::from(mm));
+        self.block.record_bytes(text.as_bytes());
+        self.block.mix(u64::from(appended));
+        self.block.mix(u64::from(mm));
+    }
+
+    fn end_row(&mut self, finish: &str, final_mm: u32, whole: &str) {
+        self.total.record_bytes(finish.as_bytes());
+        self.total.mix(u64::from(final_mm));
+        self.total.record_bytes(whole.as_bytes());
+        self.block.record_bytes(finish.as_bytes());
+        self.block.mix(u64::from(final_mm));
+        self.block.record_bytes(whole.as_bytes());
+        self.rows += 1;
+        self.in_block += 1;
+        if self.in_block == CHECKPOINT_BLOCK {
+            let b = std::mem::replace(&mut self.block, MainDigest::new());
+            self.blocks.push(b.finish().0);
+            self.in_block = 0;
+        }
+    }
+
+    fn finish(mut self) -> (usize, (u64, u64), Vec<u64>) {
+        if self.in_block > 0 {
+            self.blocks.push(self.block.finish().0);
+        }
+        (self.rows, self.total.finish(), self.blocks)
+    }
+}
+
+fn lookup_baseline(
+    kind: BaselineKind,
+    name: &str,
+    skip: bool,
+) -> Option<&'static RecordedBaseline> {
+    kind.table()
+        .iter()
+        .find(|r| r.fixture == name && r.skip == skip)
+}
+
+fn verify_baseline(
+    kind: BaselineKind,
+    f: &VocabFixture,
+    skip: bool,
+    rows: &[(Vec<u32>, Vec<u32>)],
+    tracker: BlockDigestTracker,
+) {
+    let (got_rows, got_digest, got_blocks) = tracker.finish();
+    let rec = lookup_baseline(kind, f.name, skip).expect("missing recorded main baseline");
+    if got_rows == rec.rows && got_digest == rec.digest && got_blocks.as_slice() == rec.blocks {
+        return;
+    }
+    let bad_block = got_blocks
+        .iter()
+        .zip(rec.blocks.iter())
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| got_blocks.len().min(rec.blocks.len()));
+    let start = bad_block * CHECKPOINT_BLOCK;
+    let end = ((bad_block + 1) * CHECKPOINT_BLOCK).min(rows.len());
+    let twin_hint = f.window_twin.as_ref().and_then(|twin| {
+        rows[start..end].iter().enumerate().find_map(|(off, (seed, ids))| {
+            let mut a = BlockDigestTracker::new();
+            let mut b = BlockDigestTracker::new();
+            let (_, sa, ma, wa) = observe_stream(&f.tok, seed, ids, skip, false, Some(&mut a));
+            let (_, sb, mb, wb) = observe_stream(twin, seed, ids, skip, false, Some(&mut b));
+            (a.finish().1 != b.finish().1).then(|| {
+                format!(
+                    " first twin diff at row {} seed={seed:?} ids={ids:?} head=({sa:?},mm={ma},w={wa:?}) twin=({sb:?},mm={mb},w={wb:?});",
+                    start + off
+                )
+            })
+        })
+    });
+    let hint = twin_hint.unwrap_or_default();
+    assert_eq!(
+        (got_rows, got_digest),
+        (rec.rows, rec.digest),
+        "[{} {} skip={skip}] baseline digest drifted from main (66a5ed7bd) at block {bad_block} (rows {start}..{end});{hint} run `ODD_PIECE_DUMP_BLOCK=\"{}:{}:{skip}:{bad_block}\" cargo test -p llm-tokenizer --test odd_piece_streams -- --ignored --nocapture diagnose_main_baseline_digests`",
+        kind.label(),
+        f.name,
+        kind.label(),
+        f.name,
+    );
+    assert_eq!(
+        got_blocks.as_slice(),
+        rec.blocks,
+        "[{} {} skip={skip}] checkpoint block {bad_block} (rows {start}..{end}) drifted; run `ODD_PIECE_DUMP_BLOCK=\"{}:{}:{skip}:{bad_block}\" cargo test -p llm-tokenizer --test odd_piece_streams -- --ignored --nocapture diagnose_main_baseline_digests`",
+        kind.label(),
+        f.name,
+        kind.label(),
+        f.name,
+    );
+}
+
+// BEGIN RECORDED MAIN (66a5ed7bd) TABLES — regenerated by `diagnose_main_baseline_digests`.
+
+/// Recorded `main` (`66a5ed7bd`) baselines across all 57,682 unseeded parity
+/// runs (15 fixtures x 2 skip modes; identical under `tokenizers-v1`).
+#[rustfmt::skip]
+const MAIN_PARITY_UNSEEDED_DIGESTS: &[RecordedBaseline] = &[
+    RecordedBaseline { fixture: "byte_level", skip: false, rows: 2978,
+        digest: (0x7095bcb18f0f3f4b, 0xe5a53698510a1524), blocks: &[
+            0xf496d389821eb6d1, 0xe3f782ab5e199be3, 0xc460212255b7fdf1, 0x195eea39759cbd44,
+            0x2d1f9ccc095146c4, 0x9bbc7375f691a6fb,
+        ] },
+    RecordedBaseline { fixture: "byte_level", skip: true, rows: 2978,
+        digest: (0x6dd78402e0029b73, 0x77cec9867c7acfa3), blocks: &[
+            0x3c079810b88feef1, 0x23f1cefae865e076, 0x6472bcba3bb36997, 0xf784e845885d1520,
+            0x8260dfbcf47fa229, 0xb2abfcd20ccbc0bd,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace_direct", skip: false, rows: 1183,
+        digest: (0xdde6ce59e8b3e7d8, 0xde251230d39ae29b), blocks: &[
+            0x7b72957743f22c92, 0x218e43e72492ca1c, 0xef149f4914ad49a4,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace_direct", skip: true, rows: 1183,
+        digest: (0x5f186addb3b3e228, 0x593ab29aa9b1e37c), blocks: &[
+            0xd427956d790827ac, 0x9fd9e9f8ffd709e9, 0xb4398cca397932a3,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_direct", skip: false, rows: 1183,
+        digest: (0xc77caf1cb23e884f, 0x305bf542c118e9f4), blocks: &[
+            0xa21db7089510e135, 0xb1dc981f178a8429, 0xf58b106b1d37b643,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_direct", skip: true, rows: 1183,
+        digest: (0x7f458cc7873e15b2, 0x7fc7532896d635e0), blocks: &[
+            0x2f4535ce59a4c11d, 0x6b3d9e20186f259c, 0x9710cfa540efae69,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace_dup_byte", skip: false, rows: 1502,
+        digest: (0x528e5f4d0cf62838, 0xf2c7a3479dbe8194), blocks: &[
+            0xc935ab528473cd72, 0x8bc3a35da56d2215, 0x1a13c8bd62d18f23,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace_dup_byte", skip: true, rows: 1502,
+        digest: (0xa1054cb2a8ff1c00, 0x578c31b37954e7c4), blocks: &[
+            0x6ed0c5b49c1f5105, 0xbb89e20d8fc75262, 0x4415bd4e23eeac37,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_dup_byte", skip: false, rows: 1502,
+        digest: (0x0f1b3e39d8ef360a, 0x4ccd60e4c992b974), blocks: &[
+            0x79180f91cc0658a2, 0x25db4e704e4edd5a, 0xf940cb8221a44fa6,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_dup_byte", skip: true, rows: 1502,
+        digest: (0x11313e0cd8c77daa, 0xc5eb0e20feb59319), blocks: &[
+            0x82de08da2e46fd47, 0xa4e9165158855b0e, 0x3caf7d948e17e3f3,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace", skip: false, rows: 3002,
+        digest: (0x9c0a7d16e92c5f31, 0x1b3d73ba9a3b8d63), blocks: &[
+            0x2640a14c072b66ef, 0x1516fadd13e39350, 0xc569de9163b734c0, 0x9e9f612d8cac1f94,
+            0x88c709a031ebc8aa, 0x603120adca5a57c5,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace", skip: true, rows: 3002,
+        digest: (0x1d14a89ce3894aba, 0x9ff9f615d4f3c0c3), blocks: &[
+            0x5a181b2ff9f4ec25, 0x951a05bdde37f62e, 0x9c8d0a6233999209, 0x9ba0bbcf2376ee24,
+            0x7e20241d3f2d27cc, 0x760bf19ed623aba3,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip", skip: false, rows: 3002,
+        digest: (0x207912e07a384bfa, 0x1153e336f4f76e94), blocks: &[
+            0xafa68d93bbf2b24a, 0xc0a2612ef8277169, 0x841be83bc65f2d42, 0xa9bf13b26d79d6c4,
+            0xed483953deaee445, 0x373be97c062ef49f,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip", skip: true, rows: 3002,
+        digest: (0xcd50cd333853c454, 0x48ac34239f12711f), blocks: &[
+            0x82fb1de9fc3402f2, 0xd4f521c3be0658dc, 0xc8b309f3445b1470, 0x69a8bb1e8baa39ad,
+            0x357530c9ffc53d80, 0x9bf32e0a88b7deda,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_empty_only", skip: false, rows: 1284,
+        digest: (0x7fa549555a13c61c, 0x47777dda3beb2d85), blocks: &[
+            0x425a8ca9f4ff31e4, 0x8f38a15dde02d481, 0x69d2ba98b60e486d,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_empty_only", skip: true, rows: 1284,
+        digest: (0xc48dd483966f1942, 0x7047e3038ba8273b), blocks: &[
+            0xab8fb5bcc0920108, 0x3b9bd4fe524248e2, 0x126f942f45534adc,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_special_byte_only", skip: false, rows: 1284,
+        digest: (0xe9a9b0a6c6f0b9a9, 0x0aca805bddeef17b), blocks: &[
+            0x2742c157bb924138, 0x255700e373c6f57a, 0xd0668a9a936a260f,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_special_byte_only", skip: true, rows: 1284,
+        digest: (0x9934fc4f5e6fc135, 0x765a42bb3a6803cc), blocks: &[
+            0x080cccd3cc21ff04, 0x3c6dddca378836c6, 0x3acb17d89c70c0cd,
+        ] },
+    RecordedBaseline { fixture: "metaspace_always", skip: false, rows: 2655,
+        digest: (0xa3db242ef37d87f9, 0xe25c06cef58ee1b6), blocks: &[
+            0x575fa41294852200, 0x188d8b8810ace2de, 0xe72618d4c289bd46, 0x8a0ef7e5b51f6c80,
+            0x5e350a309ebc16e6, 0x298df6bd86fe04ba,
+        ] },
+    RecordedBaseline { fixture: "metaspace_always", skip: true, rows: 2655,
+        digest: (0xadea444e96e40b8a, 0x76aa6cbfb8b27321), blocks: &[
+            0x092d8f957c22fd79, 0xc7956ec29e5b67ae, 0x0490bf43bf88c657, 0x86b88bd9a383f696,
+            0x0414972e0c2fa81f, 0x3a210afa2bef998a,
+        ] },
+    RecordedBaseline { fixture: "metaspace_first", skip: false, rows: 1044,
+        digest: (0x0b4d4615ee7cb413, 0x6e60874b9d0973fc), blocks: &[
+            0x575fa41294852200, 0xb2c6694fab98e047, 0x26ddae76e3385690,
+        ] },
+    RecordedBaseline { fixture: "metaspace_first", skip: true, rows: 1044,
+        digest: (0xac8b77407f600dff, 0xc6721e240a10b4ad), blocks: &[
+            0x092d8f957c22fd79, 0xfba3d245fa127f8e, 0xc6f841efc7800a18,
+        ] },
+    RecordedBaseline { fixture: "metaspace_never", skip: false, rows: 1044,
+        digest: (0xfb4bf6c911f6d1a6, 0x005107c25cbf90f8), blocks: &[
+            0x6082c21f0d288a48, 0x3e6a9db4c46428f7, 0xa041d7ed83ad72c3,
+        ] },
+    RecordedBaseline { fixture: "metaspace_never", skip: true, rows: 1044,
+        digest: (0x21ecabd07c38d64b, 0x4c19e7efc5b21de6), blocks: &[
+            0x1f3dd035a5810f0d, 0x3149f6ec23a3d1a3, 0x6b569107bd8d93bd,
+        ] },
+    RecordedBaseline { fixture: "wordpiece_cleanup", skip: false, rows: 2962,
+        digest: (0x00fc836f720d9849, 0xc2025d8aec0b26bf), blocks: &[
+            0x3dfb85fd9df4e452, 0x21225194a9779cd9, 0x98770c289cb266cd, 0xe05cd873d4f859be,
+            0xb8400b0eb07016ac, 0x62a5d0662ca14f64,
+        ] },
+    RecordedBaseline { fixture: "wordpiece_cleanup", skip: true, rows: 2962,
+        digest: (0x68421be02df1f546, 0xc761c35a785fef9f), blocks: &[
+            0xbdb1a6867064554c, 0xac8b0d7bd6d77e9b, 0x8a055286d3d93bbc, 0xc11712f4c35e17d2,
+            0x626afa38b94fc9e6, 0x5143295f4046a534,
+        ] },
+    RecordedBaseline { fixture: "wordpiece_raw", skip: false, rows: 1351,
+        digest: (0xe867c4a4c295b5cc, 0x8ca9049788c91b71), blocks: &[
+            0xa8b7a61d49f9a9f9, 0x9ced7a9254ecf421, 0xcafad033c3029464,
+        ] },
+    RecordedBaseline { fixture: "wordpiece_raw", skip: true, rows: 1351,
+        digest: (0xe523c6a6631ad4a3, 0x515738c41bb05535), blocks: &[
+            0x3846f4e5dee484f1, 0xc8cd544006f10df8, 0xc592c85ced1bb020,
+        ] },
+    RecordedBaseline { fixture: "tiktoken", skip: false, rows: 2865,
+        digest: (0xfeb8b9682e6211b9, 0xa5dc4cd0b6314a7e), blocks: &[
+            0x6106c41b7ff321d5, 0x102f6d4fc9aaf69c, 0x98b54db00bec685f, 0x2499ba0e967a286d,
+            0x90b695c99b206301, 0xa55eea8f3b0fba1c,
+        ] },
+    RecordedBaseline { fixture: "tiktoken", skip: true, rows: 2865,
+        digest: (0x5d921ffd456d0c55, 0xdbfd6d2e4c573967), blocks: &[
+            0x29aed6090859f1dc, 0x74f34fdda03caebf, 0x9e8dd73e282c1f7c, 0x35c25498ef419c8a,
+            0x3d2714825617dd59, 0x5683bc53501f54a0,
+        ] },
 ];
 
-/// Exact `(out, prefix_mismatches)` 128-bit digests recorded on `main`
-/// (`66a5ed7bd`) across all 6,664 seeded call sequences (identical under `tokenizers-v1`).
-const MAIN_PARITY_SEEDED_DIGESTS: &[(&str, bool, u64, u64)] = &[
-    (
-        "byte_level",
-        false,
-        0xb8d6_9d41_8762_5ecc,
-        0xa4e9_20c9_1a2d_77a1,
-    ),
-    (
-        "byte_level",
-        true,
-        0x1e9c_31a4_621b_ceba,
-        0x7c8e_0ce4_782e_185d,
-    ),
-    (
-        "byte_fallback_replace_direct",
-        false,
-        0x9e80_7aaa_9364_922e,
-        0x5e4f_378e_7581_3669,
-    ),
-    (
-        "byte_fallback_replace_direct",
-        true,
-        0x2398_e903_5aa9_a12f,
-        0xbad7_83e5_31ba_764f,
-    ),
-    (
-        "byte_fallback_strip_direct",
-        false,
-        0xa165_2b6f_b01f_8072,
-        0x06e7_2f5a_7915_5747,
-    ),
-    (
-        "byte_fallback_strip_direct",
-        true,
-        0x6c2e_4725_2c36_dde7,
-        0x671d_4892_a99b_2dcb,
-    ),
-    (
-        "byte_fallback_replace_dup_byte",
-        false,
-        0xad96_adf6_d132_4fb8,
-        0xdb1b_7c03_bd87_d9ed,
-    ),
-    (
-        "byte_fallback_replace_dup_byte",
-        true,
-        0xad96_adf6_d132_4fb8,
-        0xdb1b_7c03_bd87_d9ed,
-    ),
-    (
-        "byte_fallback_strip_dup_byte",
-        false,
-        0x1990_37af_bc9d_7df4,
-        0x7969_14bc_5977_4a60,
-    ),
-    (
-        "byte_fallback_strip_dup_byte",
-        true,
-        0x09cf_53f5_8315_6ab4,
-        0x987d_5525_69c6_e01e,
-    ),
-    (
-        "byte_fallback_replace",
-        false,
-        0x747a_1c6c_d8d3_0b19,
-        0xf1c9_32cc_e3d7_7e34,
-    ),
-    (
-        "byte_fallback_replace",
-        true,
-        0xb0f3_4cc7_ea5b_3db2,
-        0xee4f_f4ca_a124_d6e7,
-    ),
-    (
-        "byte_fallback_strip",
-        false,
-        0x996f_c0c8_f2c7_65cb,
-        0xc6cd_d5d7_0d28_3e68,
-    ),
-    (
-        "byte_fallback_strip",
-        true,
-        0x210c_2e10_90e0_c584,
-        0x9dbf_dce7_6295_1b91,
-    ),
-    (
-        "byte_fallback_strip_empty_only",
-        false,
-        0x8fed_5ec1_2e8c_fadc,
-        0x601d_fcd3_08bc_7232,
-    ),
-    (
-        "byte_fallback_strip_empty_only",
-        true,
-        0xa639_0424_743d_cb7e,
-        0x60d7_0dd2_70e0_b709,
-    ),
-    (
-        "byte_fallback_strip_special_byte_only",
-        false,
-        0xfd78_28d4_c2a1_b5aa,
-        0xe7d5_87e0_06d4_878a,
-    ),
-    (
-        "byte_fallback_strip_special_byte_only",
-        true,
-        0x6f1e_dd5f_bd13_aed8,
-        0xa653_4b2e_f038_1d0c,
-    ),
-    (
-        "metaspace_always",
-        false,
-        0x2923_266e_3f8e_bd36,
-        0xc46b_3f83_4ccc_f9c2,
-    ),
-    (
-        "metaspace_always",
-        true,
-        0x2db0_f21a_7c0a_60c8,
-        0x5eae_69b6_aa48_1a41,
-    ),
-    (
-        "metaspace_first",
-        false,
-        0x2923_266e_3f8e_bd36,
-        0xc46b_3f83_4ccc_f9c2,
-    ),
-    (
-        "metaspace_first",
-        true,
-        0x2db0_f21a_7c0a_60c8,
-        0x5eae_69b6_aa48_1a41,
-    ),
-    (
-        "metaspace_never",
-        false,
-        0xabfa_6539_3783_453c,
-        0x7ac1_6508_d9b2_ebb2,
-    ),
-    (
-        "metaspace_never",
-        true,
-        0x1662_39c4_1b55_15a6,
-        0x0803_2cc3_2fbb_2388,
-    ),
-    (
-        "wordpiece_cleanup",
-        false,
-        0xd561_ee3e_7fc8_08ce,
-        0xb0ee_c0d2_d77b_f5d8,
-    ),
-    (
-        "wordpiece_cleanup",
-        true,
-        0x74c9_dc0f_97a1_2c40,
-        0xa278_6cf0_fd8b_c90f,
-    ),
-    (
-        "wordpiece_raw",
-        false,
-        0x8f2e_365e_7d14_2231,
-        0xcba7_78b9_9fe7_bb90,
-    ),
-    (
-        "wordpiece_raw",
-        true,
-        0x045c_c232_90ac_50f3,
-        0xa2c0_7abf_b80a_3d48,
-    ),
-    (
-        "tiktoken",
-        false,
-        0x605c_82f7_654b_9ab2,
-        0xc505_1981_4722_d3a0,
-    ),
-    (
-        "tiktoken",
-        true,
-        0x0684_9b56_4ab8_c091,
-        0x9b39_e9bc_704f_54de,
-    ),
+/// Recorded `main` (`66a5ed7bd`) baselines across all 3,120 seeded
+/// `seed + [t1, ordinary]` runs (15 fixtures x 2 skip modes; identical under `tokenizers-v1`).
+#[rustfmt::skip]
+const MAIN_PARITY_SEEDED_DIGESTS: &[RecordedBaseline] = &[
+    RecordedBaseline { fixture: "byte_level", skip: false, rows: 112,
+        digest: (0xb6a57524e2bea0ec, 0x006b71c660b8715f), blocks: &[
+            0xb6a57524e2bea0ec,
+        ] },
+    RecordedBaseline { fixture: "byte_level", skip: true, rows: 112,
+        digest: (0x87351bbf4e3850aa, 0x3824b4fa76b467e4), blocks: &[
+            0x87351bbf4e3850aa,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace_direct", skip: false, rows: 104,
+        digest: (0xcf3efe4101baf1ae, 0x490dd3a1e49f038b), blocks: &[
+            0xcf3efe4101baf1ae,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace_direct", skip: true, rows: 104,
+        digest: (0x4a0b1acc77d7b138, 0x05c19ab4528cf096), blocks: &[
+            0x4a0b1acc77d7b138,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_direct", skip: false, rows: 104,
+        digest: (0xc41fd6d01903d551, 0xdf301716881dd50e), blocks: &[
+            0xc41fd6d01903d551,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_direct", skip: true, rows: 104,
+        digest: (0x755b681435c5082f, 0x74d6ad763e19caa9), blocks: &[
+            0x755b681435c5082f,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace_dup_byte", skip: false, rows: 120,
+        digest: (0x5132d266857ac492, 0xf1fae85ff267d82d), blocks: &[
+            0x5132d266857ac492,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace_dup_byte", skip: true, rows: 120,
+        digest: (0x877fedfc769646db, 0x9610eeb2f0f13888), blocks: &[
+            0x877fedfc769646db,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_dup_byte", skip: false, rows: 120,
+        digest: (0x8f746b0bd5a17520, 0x46846e47c2a7a3a6), blocks: &[
+            0x8f746b0bd5a17520,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_dup_byte", skip: true, rows: 120,
+        digest: (0x11f5e51e50350cdf, 0x394d0ae8735180bf), blocks: &[
+            0x11f5e51e50350cdf,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace", skip: false, rows: 112,
+        digest: (0xf0e319e90bb48867, 0x1d5304c176898181), blocks: &[
+            0xf0e319e90bb48867,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace", skip: true, rows: 112,
+        digest: (0xbc3a58fcd0e9c0ea, 0xd6a64811003b5367), blocks: &[
+            0xbc3a58fcd0e9c0ea,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip", skip: false, rows: 112,
+        digest: (0xb651623d55255276, 0x400b1e47d30447fb), blocks: &[
+            0xb651623d55255276,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip", skip: true, rows: 112,
+        digest: (0x7ae9b5d49dcd629b, 0xc6eb84e7c9e8cd0d), blocks: &[
+            0x7ae9b5d49dcd629b,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_empty_only", skip: false, rows: 112,
+        digest: (0x579920f9645cd042, 0x172e576b98234e39), blocks: &[
+            0x579920f9645cd042,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_empty_only", skip: true, rows: 112,
+        digest: (0x876f68efc104c2e4, 0xe4ba69301da0548a), blocks: &[
+            0x876f68efc104c2e4,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_special_byte_only", skip: false, rows: 104,
+        digest: (0x22cbefc635e82fe6, 0x5b32fa4403f25ff0), blocks: &[
+            0x22cbefc635e82fe6,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_special_byte_only", skip: true, rows: 104,
+        digest: (0x932b5ca7c4baff65, 0x03a5e7350123e205), blocks: &[
+            0x932b5ca7c4baff65,
+        ] },
+    RecordedBaseline { fixture: "metaspace_always", skip: false, rows: 88,
+        digest: (0xa4aefb43a7f069ca, 0x425964771c3d64a7), blocks: &[
+            0xa4aefb43a7f069ca,
+        ] },
+    RecordedBaseline { fixture: "metaspace_always", skip: true, rows: 88,
+        digest: (0x7f51b5700eeb456a, 0x2ac26add47e3f0b6), blocks: &[
+            0x7f51b5700eeb456a,
+        ] },
+    RecordedBaseline { fixture: "metaspace_first", skip: false, rows: 88,
+        digest: (0xa4aefb43a7f069ca, 0x425964771c3d64a7), blocks: &[
+            0xa4aefb43a7f069ca,
+        ] },
+    RecordedBaseline { fixture: "metaspace_first", skip: true, rows: 88,
+        digest: (0x7f51b5700eeb456a, 0x2ac26add47e3f0b6), blocks: &[
+            0x7f51b5700eeb456a,
+        ] },
+    RecordedBaseline { fixture: "metaspace_never", skip: false, rows: 88,
+        digest: (0x5d02f410b119bf4b, 0xbc9a0f14f000a316), blocks: &[
+            0x5d02f410b119bf4b,
+        ] },
+    RecordedBaseline { fixture: "metaspace_never", skip: true, rows: 88,
+        digest: (0x9c3886cddcf66c19, 0xb4713469912d5a1b), blocks: &[
+            0x9c3886cddcf66c19,
+        ] },
+    RecordedBaseline { fixture: "wordpiece_cleanup", skip: false, rows: 96,
+        digest: (0x21685e41f926dc93, 0x0301c5445093e73d), blocks: &[
+            0x21685e41f926dc93,
+        ] },
+    RecordedBaseline { fixture: "wordpiece_cleanup", skip: true, rows: 96,
+        digest: (0x1abe7f8e152cd1dd, 0x8b5c7c73b9fce35f), blocks: &[
+            0x1abe7f8e152cd1dd,
+        ] },
+    RecordedBaseline { fixture: "wordpiece_raw", skip: false, rows: 96,
+        digest: (0x2a63824eb11efffb, 0x46e2d32be402e8a0), blocks: &[
+            0x2a63824eb11efffb,
+        ] },
+    RecordedBaseline { fixture: "wordpiece_raw", skip: true, rows: 96,
+        digest: (0x5b47c489fb786e07, 0x480a293cb202dcd2), blocks: &[
+            0x5b47c489fb786e07,
+        ] },
+    RecordedBaseline { fixture: "tiktoken", skip: false, rows: 104,
+        digest: (0xa13ea70c852de66b, 0x8a191371be79f459), blocks: &[
+            0xa13ea70c852de66b,
+        ] },
+    RecordedBaseline { fixture: "tiktoken", skip: true, rows: 104,
+        digest: (0x6843e046ebe78b0e, 0xd13b0a924ba68997), blocks: &[
+            0x6843e046ebe78b0e,
+        ] },
 ];
 
-/// Exact 128-bit digests recorded on `main` (`66a5ed7bd`) over the 99,640-stream
-/// exhaustive ByteFallback quirk space (`{1, 7, 11, 15, 36, sp_bos}` len `1..=5`
-/// plus `[11] + {7, 11, 15, 36, sp_bos}^5`, identical under `tokenizers-v1`).
-const MAIN_QUIRK_SPACE_DIGESTS: &[(&str, bool, u64, u64)] = &[
-    (
-        "byte_fallback_replace_direct",
-        false,
-        0x8e51_c2a8_f096_a40a,
-        0x84ae_78e4_ba88_c555,
-    ),
-    (
-        "byte_fallback_replace_direct",
-        true,
-        0xa1ab_3146_616d_8fb4,
-        0xec24_e7f9_86b4_a8a8,
-    ),
-    (
-        "byte_fallback_strip_direct",
-        false,
-        0xa197_251c_18d5_94b6,
-        0x48c5_cfaf_2e81_1df6,
-    ),
-    (
-        "byte_fallback_strip_direct",
-        true,
-        0x74dc_bd27_dfaf_98fe,
-        0xc1c7_7bef_d892_c3fa,
-    ),
-    (
-        "byte_fallback_replace_dup_byte",
-        false,
-        0x296b_690e_fa77_0dd2,
-        0xa457_c6cd_9667_106e,
-    ),
-    (
-        "byte_fallback_replace_dup_byte",
-        true,
-        0x29ab_3f57_75c0_2803,
-        0xfdb0_fa14_a524_b268,
-    ),
-    (
-        "byte_fallback_strip_dup_byte",
-        false,
-        0xa1d4_ff11_8b4c_e9e3,
-        0xb4a1_3736_09db_31ac,
-    ),
-    (
-        "byte_fallback_strip_dup_byte",
-        true,
-        0x2013_543d_afb3_b992,
-        0xb6ae_a662_dddc_3867,
-    ),
+/// Recorded `main` (`66a5ed7bd`) baselines across all 99,640 exhaustive
+/// ByteFallback quirk-space runs (4 fixtures x 2 skip modes; identical under `tokenizers-v1`).
+#[rustfmt::skip]
+const MAIN_QUIRK_SPACE_DIGESTS: &[RecordedBaseline] = &[
+    RecordedBaseline { fixture: "byte_fallback_replace_direct", skip: false, rows: 12455,
+        digest: (0x0b8e15679aba443a, 0xa47ebbd2fed9decc), blocks: &[
+            0xbbecd518887a80be, 0xc0f9067596b83fc0, 0x462912873b41d259, 0x2359198e8afa9dca,
+            0x71fba530ed2687b2, 0x8cdc7bddd07a0983, 0xe7c6ed3569028d56, 0x38f6065c699ffce2,
+            0x85f7d16139b3ad0a, 0xbe9c38f5caa691f3, 0x086a094ea4d5392b, 0x1c2ce71914b38532,
+            0x8e8a15f91bedc19e, 0xaf6627da0da781a8, 0xb508d92a940146ef, 0xc61579975f7c5724,
+            0xc48ca9b6506cd030, 0x5669e05348009ef0, 0x446bb8c63f19b9f5, 0x54714e6114ef742f,
+            0xac22686f1155807f, 0x3e8b4a1b07437da2, 0x015ed7d6e3bdc51b, 0xd83336d71c52d4e8,
+            0xd19ef2d2fab06561,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace_direct", skip: true, rows: 12455,
+        digest: (0x0746ca03a87ca3ac, 0x43a32a3d23bb6885), blocks: &[
+            0x95631f2459197a84, 0xc957b0531faa2e00, 0x6bd827559e299705, 0x79c0837b2d794ea3,
+            0x860d07fc6971511b, 0x7a7d730739c9d986, 0x9b2b52129b59e29f, 0x33391cf45db7f1a6,
+            0x9a4ed4c6a9eeaa66, 0x2526e12194ac2254, 0xd5ad5ba08afab32c, 0xcfdf3cfdbd56fbcb,
+            0x19da0a9255c8874c, 0xf3ba81bcb6f2f1ad, 0xfbab88c7c7efb8f2, 0x8ad0a1be53202439,
+            0xdd5c8e36b0d89e5e, 0xbe86be9d9860821b, 0xaeacbe916917ce6a, 0x87cfe93717f97e28,
+            0x4879ee05d2b95ff5, 0xcf7e5e0cc56a835b, 0x421457abb34cf0dc, 0x9ce6b706b4a65e1c,
+            0x15ed191bb0437c5c,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_direct", skip: false, rows: 12455,
+        digest: (0x719c64b6b6d61b2f, 0xb8f35c7d982130f9), blocks: &[
+            0xd036a80b49dde2a9, 0x8131e8a73d2657f4, 0xe8df236773c1a167, 0x52662b10b5ba4acc,
+            0x7bc9a5cdbae94d44, 0x5c73bf2a46c672d8, 0xebf13566590124ef, 0x02278c8b7503b61b,
+            0x72a70b84055f7828, 0x75cdf09853e66578, 0x320cf48eab565dc8, 0xdf24856f59b739b4,
+            0x8d105d67305c161e, 0x31c890cd8a46ad1a, 0xd13756333a08726f, 0xc1307829a93840b4,
+            0x4d009f6c54c17312, 0x41571ef3d9fe9326, 0xb51df4c2d67cea08, 0x2e36a210e83638a9,
+            0x2d04150e0d986812, 0xa56fcc360b031e82, 0xc5e3370125cb96b8, 0xf099d69b51478cc5,
+            0x42ae26c3bd4a70c4,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_direct", skip: true, rows: 12455,
+        digest: (0x9d2ce2c9c56f13ad, 0xd3a5c62ee2e61a47), blocks: &[
+            0xf17929f84e0694f0, 0x34dcc62c955a73b8, 0x9f4585aa08bf8d0f, 0x00ca406bfcfaf99c,
+            0x32d0f7344c75c23b, 0x7924e8ef094dfaba, 0x7e4ee8cb9a0a3568, 0x0b371750c8705781,
+            0xb5afad35b259f9f0, 0xc0350a8b2b3bba18, 0x7221252409a918fe, 0xed07f9022d05f29c,
+            0x9989b2cf95280908, 0xe3f3a41f77c86155, 0x3d0ed0edcaf8e2fa, 0xdf1bd5abf5777b00,
+            0x45cdf8801374ec34, 0xaa281770ccdd1313, 0x9a76832188a4da11, 0x253dd58af730ee96,
+            0x54fd372c3f640c34, 0x69879f219afc13a1, 0xa73d2d2178b46b13, 0x1dbab68b1ca26a49,
+            0x908e661db53b6bc0,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace_dup_byte", skip: false, rows: 12455,
+        digest: (0xf92bbb572d95b030, 0xcdb65eed9ecdf20e), blocks: &[
+            0xc9e019d27a16a59a, 0xdc4642b5a6754758, 0x3302664b8d3fc674, 0x9d880c2a5f029191,
+            0x9df80f9be87a344b, 0x0fa902d27c62b4f3, 0x273c808abbd481d2, 0x8b6cbd96f1e746df,
+            0x03f9258658e53e80, 0xb5d8fb0be7218fed, 0x4fe6d13042855c37, 0x78d653b1f1aac19e,
+            0x2590036cdf798559, 0x21b812604e1a6495, 0x0f81d3463eb890f7, 0xa86cf758559593cc,
+            0x1d567b67fca74c4f, 0x19b9a6725822fb09, 0xbf282c45ee128e36, 0xea1e533c6828735f,
+            0x5b3013e2b7e942d0, 0x8dbe812b68da4182, 0x5e30ae73d99f2d5d, 0x4201b75491117cea,
+            0xe058684cf29e9ca3,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_replace_dup_byte", skip: true, rows: 12455,
+        digest: (0x233cc6cd8c85c55d, 0xca1ec7ed7c90a148), blocks: &[
+            0x3b3bbc441420d65e, 0x76820d9b2e0af2cd, 0x643574fade64efe8, 0xc231aad2b2c61e0e,
+            0x3385aa391490b5dd, 0xf5079826a9a8efdc, 0x7668b0c4ba0bb6e2, 0xd343a72d6c071755,
+            0x4073d35bbe72411e, 0x344aeb000108752a, 0x4a83f53dcf7f12e1, 0x8ca9648458843930,
+            0x8647f3362f72ba3c, 0x1f4ba8d4b5eda798, 0x7dbff8a0acbb88b1, 0x0a7308f6974e3d92,
+            0xa43ba5f92cd31406, 0x4e8e6cfe7c65111b, 0x91f89fa5db797ddf, 0xa6f09242258282cb,
+            0x277fc5da4a9f5795, 0x1ba01517fc7cc355, 0xeef499bf52981eac, 0xb46140215067088b,
+            0x94890e87c84d3f38,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_dup_byte", skip: false, rows: 12455,
+        digest: (0x639c6cef4b7341d5, 0x44ee8fe6362a64bc), blocks: &[
+            0xff5e66512aad18ed, 0x11360f35730d1f07, 0xf86627c51b0a615d, 0x254a60e8c5dccf03,
+            0x22e20b599d672baa, 0x2b11adb6f6d5fcff, 0x7c01b8f2cc4fcfee, 0x98f7219349dd6dd0,
+            0x42dd397598d08076, 0xc085d4388ae4b676, 0xe2ad54e5ab4f22d0, 0xef3bdc2230ff71ff,
+            0x022e960f87528659, 0x0d7b04fce7decfb6, 0x87bd140a83bb9f77, 0x3e0048033684544e,
+            0xd6e29bebb477de4a, 0xbd4d8959eed0d538, 0x934ea566891e3410, 0x40a01de1b4cfc4ec,
+            0x1b7ecfd7e61a3c64, 0xb00317baf433f104, 0xa586e848dfb8d24c, 0x163c3ff5c5874236,
+            0xa3c3fe94b5a9bfbd,
+        ] },
+    RecordedBaseline { fixture: "byte_fallback_strip_dup_byte", skip: true, rows: 12455,
+        digest: (0x7216dc918abe6844, 0x1076afb6d1fb06f9), blocks: &[
+            0x6291ea32e8314e27, 0x80e00cf90371bea8, 0x4ef653258e86189f, 0x09e6b7d3df7edb07,
+            0xf9ef0060cde3835f, 0xeca21e612d26a568, 0x28b06c93da0c6a66, 0x26829d77733b34d6,
+            0x118723ee7729c746, 0xddb679a3163fb393, 0xbca7969df3158958, 0x4e2d5e4985a297cf,
+            0xe483d5aa03aa5156, 0x970d8e0211c1488c, 0xfda1c7cfd67d58f5, 0xccb0a621afeaeed5,
+            0xa2b74b88908d12b4, 0x96dee4788f1888c5, 0x75c2784c3a15fe1b, 0xf0e2715961815c57,
+            0x821a83b9ecd63747, 0xb218fed8ee1895b9, 0x4175d5ad28e7110d, 0x162edef87a1e5885,
+            0x81a5425e936dc0f9,
+        ] },
 ];
+
+// END RECORDED MAIN (66a5ed7bd) TABLES.
 
 /// Exhaustive ByteFallback quirk sequences: length `1..=5` over
 /// `{1, 7, 11, 15, 36, sp_bos}` (`9,330`) plus `[11] + {7, 11, 15, 36, sp_bos}^5` (`3,125`).
@@ -589,14 +667,78 @@ fn quirk_space_lists(sp_bos: u32) -> Vec<Vec<u32>> {
     lists
 }
 
-fn stream_fast_into(tok: &Arc<dyn TokenizerTrait>, ids: &[u32], skip: bool) -> (String, u32) {
-    let mut seq = Sequence::new_with_options(Arc::clone(tok), skip);
+/// Runs one `(seed, ids)` stream, asserting `append_token_into`'s returned
+/// bool matches buffer growth on every step (and `append_token` parity when
+/// `check_own_vs_into`), computing whole `decode`, and folding every observable
+/// output into `tracker`.
+fn observe_stream(
+    tok: &Arc<dyn TokenizerTrait>,
+    seed: &[u32],
+    ids: &[u32],
+    skip: bool,
+    check_own_vs_into: bool,
+    mut tracker: Option<&mut BlockDigestTracker>,
+) -> (Sequence, String, u32, String) {
+    let mut seq_into = if seed.is_empty() {
+        Sequence::new_with_options(Arc::clone(tok), skip)
+    } else {
+        Sequence::with_tokens_and_options(Arc::clone(tok), seed.to_vec(), skip)
+    };
+    let mut seq_own = check_own_vs_into.then(|| {
+        if seed.is_empty() {
+            Sequence::new_with_options(Arc::clone(tok), skip)
+        } else {
+            Sequence::with_tokens_and_options(Arc::clone(tok), seed.to_vec(), skip)
+        }
+    });
+    if let Some(t) = tracker.as_deref_mut() {
+        t.begin_row(seed, ids);
+    }
+    let mut step_buf = String::new();
     let mut out = String::new();
     for &id in ids {
-        let _ = seq.append_token_into(id, &mut out).expect("step");
+        step_buf.clear();
+        let appended = seq_into
+            .append_token_into(id, &mut step_buf)
+            .expect("append_token_into");
+        assert_eq!(
+            appended,
+            !step_buf.is_empty(),
+            "append_token_into bool drift on seed={seed:?} ids={ids:?} id={id} buf={step_buf:?}"
+        );
+        let mm = seq_into.prefix_mismatches();
+        if let Some(ref mut own) = seq_own {
+            let own_step = own.append_token(id).expect("append_token");
+            assert_eq!(
+                own_step, step_buf,
+                "append_token vs append_token_into drift"
+            );
+            assert_eq!(own.prefix_mismatches(), mm);
+        }
+        if let Some(t) = tracker.as_deref_mut() {
+            t.record_step(&step_buf, appended, mm);
+        }
+        out.push_str(&step_buf);
     }
-    out.push_str(&seq.finish().expect("finish"));
-    (out, seq.prefix_mismatches())
+    let fin = seq_into.finish().expect("finish");
+    let final_mm = seq_into.prefix_mismatches();
+    if let Some(ref mut own) = seq_own {
+        assert_eq!(own.finish().expect("own finish"), fin);
+        assert_eq!(own.prefix_mismatches(), final_mm);
+    }
+    out.push_str(&fin);
+    let whole = if seed.is_empty() {
+        tok.decode(ids, skip).expect("whole decode")
+    } else {
+        let mut combined = Vec::with_capacity(seed.len() + ids.len());
+        combined.extend_from_slice(seed);
+        combined.extend_from_slice(ids);
+        tok.decode(&combined, skip).expect("whole decode")
+    };
+    if let Some(t) = tracker {
+        t.end_row(&fin, final_mm, &whole);
+    }
+    (seq_into, out, final_mm, whole)
 }
 
 /// GPT-2 `bytes_to_unicode` mapping so a `ByteLevel` vocabulary can hold any
@@ -644,47 +786,15 @@ fn trailing_incomplete_utf8_start(bytes: &[u8]) -> usize {
 }
 
 /// Stream `ids` through both `Sequence::append_token` and
-/// `Sequence::append_token_into`, asserting identical per-step output and
-/// `prefix_mismatches`.
+/// `Sequence::append_token_into`, returning `(stream_text, prefix_mismatches)`.
 fn run_unseeded(
     tok: &Arc<dyn TokenizerTrait>,
     ids: &[u32],
     skip: bool,
-    rejects_unknown: bool,
+    _rejects_unknown: bool,
 ) -> (String, u32) {
-    let mut seq = Sequence::new_with_options(Arc::clone(tok), skip);
-    let mut seq_into = Sequence::new_with_options(Arc::clone(tok), skip);
-    let mut out = String::new();
-    let mut into_total = String::new();
-    for &id in ids {
-        let mut step_buf = String::new();
-        match (
-            seq.append_token(id),
-            seq_into.append_token_into(id, &mut step_buf),
-        ) {
-            (Ok(step), Ok(appended)) => {
-                assert_eq!(appended, !step.is_empty(), "append_token_into bool drift");
-                assert_eq!(step, step_buf, "append_token vs append_token_into drift");
-                out.push_str(&step);
-                into_total.push_str(&step_buf);
-            }
-            (Err(_), Err(_)) if rejects_unknown => {}
-            (a, b) => {
-                assert!(
-                    a.is_ok() && b.is_ok(),
-                    "unexpected step result on id={id}: own={a:?} into={b:?}"
-                );
-            }
-        }
-    }
-    let fin = seq.finish().expect("finish");
-    let fin_into = seq_into.finish().expect("finish_into");
-    assert_eq!(fin, fin_into, "finish drift between own and into");
-    out.push_str(&fin);
-    into_total.push_str(&fin_into);
-    assert_eq!(out, into_total);
-    assert_eq!(seq.prefix_mismatches(), seq_into.prefix_mismatches());
-    (out, seq.prefix_mismatches())
+    let (_, out, mm, _) = observe_stream(tok, &[], ids, skip, true, None);
+    (out, mm)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -704,6 +814,9 @@ struct VocabFixture {
     /// Optional twin with an unused `""` piece forcing `Sequence`'s generic
     /// window road on identical tested ids `0..max_id`.
     window_twin: Option<Arc<dyn TokenizerTrait>>,
+    /// For ByteFallback fixtures, whether the head takes `ByteFallbackStream`
+    /// directly (`Some(true)`) or falls back to `Sequence`'s window (`Some(false)`).
+    expect_direct_bf: Option<bool>,
     _dir: Option<TempDir>,
     ordinary: u32,
     /// Representative odd pieces for exhaustive pairs (`|pair_odd|^2`).
@@ -773,53 +886,57 @@ impl VocabFixture {
         run.len() - trailing_incomplete_utf8_start(&run)
     }
 
-    /// Compares step-by-step text, `prefix_mismatches()`, and `finish()`
-    /// against `window_twin` whenever present.
-    fn assert_window_twin(&self, ids: &[u32], skip: bool) {
+    /// Verifies that the head selects the expected direct vs window road on a
+    /// byte step (called by head tests, never during fixture construction so
+    /// `diagnose_main_baseline_digests` runs unchanged on `main` `66a5ed7bd`).
+    fn assert_expected_road(&self) {
+        let Some(expect_direct) = self.expect_direct_bf else {
+            return;
+        };
+        let mut probe = Sequence::new_with_options(Arc::clone(&self.tok), false);
+        assert_eq!(probe.append_token(12).expect("byte probe"), "A");
+        assert_eq!(
+            probe.token_ids().is_empty(),
+            expect_direct,
+            "[{}] unexpected ByteFallback road on byte step",
+            self.name
+        );
         if let Some(ref twin) = self.window_twin {
-            let mut s_main = Sequence::new_with_options(Arc::clone(&self.tok), skip);
-            let mut s_twin = Sequence::new_with_options(Arc::clone(twin), skip);
-            for &id in ids {
-                assert_eq!(
-                    s_main.append_token(id).expect("step"),
-                    s_twin.append_token(id).expect("twin step"),
-                    "[{} skip={skip}] step drift vs window twin: ids={ids:?} id={id}",
-                    self.name
-                );
-                assert_eq!(
-                    s_main.prefix_mismatches(),
-                    s_twin.prefix_mismatches(),
-                    "[{} skip={skip}] mismatch count drift vs window twin: ids={ids:?} id={id}",
-                    self.name
-                );
-            }
-            assert_eq!(
-                s_main.finish().expect("finish"),
-                s_twin.finish().expect("twin finish"),
-                "[{} skip={skip}] finish drift vs window twin: ids={ids:?}",
+            let mut twin_probe = Sequence::new_with_options(Arc::clone(twin), false);
+            assert_eq!(twin_probe.append_token(12).expect("twin byte probe"), "A");
+            assert!(
+                !twin_probe.token_ids().is_empty(),
+                "[{}] window twin must take generic window road",
                 self.name
             );
+        }
+    }
+
+    /// Compares full step-by-step trace against `window_twin` whenever present.
+    fn assert_window_twin(&self, ids: &[u32], skip: bool) {
+        if let Some(ref twin) = self.window_twin {
+            let mut a = BlockDigestTracker::new();
+            let mut b = BlockDigestTracker::new();
+            let (_, sa, ma, wa) = observe_stream(&self.tok, &[], ids, skip, false, Some(&mut a));
+            let (_, sb, mb, wb) = observe_stream(twin, &[], ids, skip, false, Some(&mut b));
             assert_eq!(
-                s_main.prefix_mismatches(),
-                s_twin.prefix_mismatches(),
-                "[{} skip={skip}] final mismatch count drift vs window twin: ids={ids:?}",
+                (a.finish().1, sa, ma, wa),
+                (b.finish().1, sb, mb, wb),
+                "[{} skip={skip}] trace drift vs window twin: ids={ids:?}",
                 self.name
             );
         }
     }
 
     /// Asserts unseeded stream parity against whole `decode` (plus exact Class 1
-    /// EOF cut and `window_twin`), folding every `(ids, stream, mm)` into `digest`
-    /// so ByteFallback window-road quirks pin exact `main` (`66a5ed7bd`) output.
-    fn assert_unseeded(&self, ids: &[u32], skip: bool, digest: Option<&mut MainDigest>) {
+    /// EOF cut and `window_twin`), folding every caller-observable output
+    /// (per-step text/bool/mismatches, finish, final mismatches, and whole
+    /// decode) into `tracker`.
+    fn assert_unseeded(&self, ids: &[u32], skip: bool, tracker: Option<&mut BlockDigestTracker>) {
         self.assert_window_twin(ids, skip);
 
-        let whole = self.tok.decode(ids, skip).expect("whole decode");
-        let (stream, mm) = run_unseeded(&self.tok, ids, skip, self.rejects_unknown);
-        let has_digest = digest.is_some();
-        if let Some(d) = digest {
-            d.record_unseeded(ids, &stream, mm);
-        }
+        let has_tracker = tracker.is_some();
+        let (_, stream, mm, whole) = observe_stream(&self.tok, &[], ids, skip, true, tracker);
         if stream == whole {
             return;
         }
@@ -832,8 +949,6 @@ impl VocabFixture {
                 );
             }
             Kind::ByteLevel | Kind::Tiktoken => {
-                // Baseline Class 1: `Sequence::finish` drops a trailing
-                // incomplete UTF-8 character while whole `decode` renders U+FFFD.
                 let expected = self.expected_byte_stream_whole(ids, skip);
                 assert_eq!(
                     stream, expected,
@@ -847,7 +962,6 @@ impl VocabFixture {
                 );
             }
             Kind::ByteFallbackReplace | Kind::ByteFallbackStrip => {
-                // Class 1: exact registered trailing incomplete UTF-8 cut at finish().
                 let cut_bytes = self.bf_trailing_incomplete_cut_len(ids, skip);
                 let cut_suffix = "\u{FFFD}".repeat(cut_bytes);
                 if cut_bytes > 0 {
@@ -862,10 +976,8 @@ impl VocabFixture {
                         }
                     }
                 }
-                // Quirk classes (collapsed runs, Strip space loss, lost runs) are
-                // pinned verbatim to `main` (`66a5ed7bd`) via `MAIN_PARITY_UNSEEDED_DIGESTS`.
                 assert!(
-                    has_digest,
+                    has_tracker,
                     "[{} skip={skip}] unexpected ByteFallback mismatch outside digest pin: ids={ids:?} stream={stream:?} whole={whole:?} mm={mm}",
                     self.name
                 );
@@ -995,6 +1107,7 @@ fn build_byte_level() -> VocabFixture {
         kind: Kind::ByteLevel,
         tok,
         window_twin: None,
+        expect_direct_bf: None,
         _dir: None,
         ordinary: 1,
         pair_odd,
@@ -1148,30 +1261,6 @@ fn build_byte_fallback_with_options(
         Some(Arc::new(build_hf(true)))
     };
 
-    // Pin whether the direct `ByteFallbackStream` or generic window road is
-    // taken on an unseeded byte step (ids remain unchanged on the twin).
-    let mut probe = Sequence::new_with_options(Arc::clone(&tok), false);
-    assert_eq!(probe.append_token(12).expect("byte probe"), "A");
-    if expect_direct {
-        assert!(
-            probe.token_ids().is_empty(),
-            "[{name}] expected direct ByteFallbackStream on byte step"
-        );
-    } else {
-        assert!(
-            !probe.token_ids().is_empty(),
-            "[{name}] expected generic window road on byte step"
-        );
-    }
-    if let Some(ref twin) = window_twin {
-        let mut twin_probe = Sequence::new_with_options(Arc::clone(twin), false);
-        assert_eq!(twin_probe.append_token(12).expect("twin byte probe"), "A");
-        assert!(
-            !twin_probe.token_ids().is_empty(),
-            "[{name}] window twin must take generic window road"
-        );
-    }
-
     assert_eq!(tok.id_to_token(1), tok.id_to_token(9), "dup piece x");
     assert_eq!(tok.id_to_token(6), tok.id_to_token(10), "dup piece marker");
     if let Some((dup_c2, dup_e6)) = dup_byte_ids {
@@ -1297,6 +1386,7 @@ fn build_byte_fallback_with_options(
         },
         tok,
         window_twin,
+        expect_direct_bf: Some(expect_direct),
         _dir: None,
         ordinary: 1,
         pair_odd,
@@ -1391,6 +1481,7 @@ fn build_metaspace(name: &'static str, scheme: PrependScheme) -> VocabFixture {
         kind: Kind::Metaspace,
         tok,
         window_twin: None,
+        expect_direct_bf: None,
         _dir: None,
         ordinary: 1,
         pair_odd,
@@ -1493,6 +1584,7 @@ fn build_wordpiece(name: &'static str, cleanup: bool) -> VocabFixture {
         kind: Kind::WordPiece,
         tok,
         window_twin: None,
+        expect_direct_bf: None,
         _dir: None,
         ordinary: 1,
         pair_odd,
@@ -1602,6 +1694,7 @@ fn build_tiktoken() -> VocabFixture {
         kind: Kind::Tiktoken,
         tok,
         window_twin: None,
+        expect_direct_bf: None,
         _dir: Some(dir),
         ordinary: 0,
         pair_odd,
@@ -1643,66 +1736,114 @@ fn all_fixtures() -> Vec<VocabFixture> {
     ]
 }
 
-/// Builds the deterministic unseeded id list sequence for one fixture and `skip` mode.
-fn unseeded_lists_for_fixture(f: &VocabFixture, full_triples: bool, skip: bool) -> Vec<Vec<u32>> {
-    let triple_slice = if full_triples {
-        &f.triple_odd[..]
-    } else {
-        &f.triple_odd[..f.triple_odd.len().min(5)]
-    };
-    let mut lists = Vec::new();
-    for &a in &f.all_ids {
-        lists.push(vec![a]);
-        lists.push(vec![f.ordinary, a, f.ordinary]);
-    }
-    for &a in &f.pair_odd {
-        for &b in &f.pair_odd {
-            lists.push(vec![a, b]);
-            lists.push(vec![f.ordinary, a, b, f.ordinary]);
-            lists.push(vec![a, f.ordinary, b]);
-        }
-    }
-    for &a in triple_slice {
-        for &b in triple_slice {
-            for &c in triple_slice {
-                lists.push(vec![a, b, c]);
-                if full_triples {
-                    lists.push(vec![f.ordinary, a, b, c, f.ordinary]);
-                    lists.push(vec![a, f.ordinary, b, f.ordinary, c]);
+fn quirk_fixtures() -> Vec<VocabFixture> {
+    vec![
+        build_byte_fallback("byte_fallback_replace_direct", false, false, false),
+        build_byte_fallback("byte_fallback_strip_direct", true, false, false),
+        build_byte_fallback_with_options(
+            "byte_fallback_replace_dup_byte",
+            false,
+            false,
+            false,
+            true,
+        ),
+        build_byte_fallback_with_options("byte_fallback_strip_dup_byte", true, false, false, true),
+    ]
+}
+
+fn fixture_uses_full_triples(name: &str) -> bool {
+    matches!(
+        name,
+        "byte_level"
+            | "byte_fallback_replace"
+            | "byte_fallback_strip"
+            | "metaspace_always"
+            | "wordpiece_cleanup"
+            | "tiktoken"
+    )
+}
+
+/// Single shared enumeration of `(seed, ids)` rows used by BOTH the live parity
+/// tests and `diagnose_main_baseline_digests` so the two can never drift.
+fn baseline_rows(f: &VocabFixture, kind: BaselineKind, skip: bool) -> Vec<(Vec<u32>, Vec<u32>)> {
+    match kind {
+        BaselineKind::Unseeded => {
+            let full_triples = fixture_uses_full_triples(f.name);
+            let triple_slice = if full_triples {
+                &f.triple_odd[..]
+            } else {
+                &f.triple_odd[..f.triple_odd.len().min(5)]
+            };
+            let mut rows = Vec::new();
+            for &a in &f.all_ids {
+                rows.push((Vec::new(), vec![a]));
+                rows.push((Vec::new(), vec![f.ordinary, a, f.ordinary]));
+            }
+            for &a in &f.pair_odd {
+                for &b in &f.pair_odd {
+                    rows.push((Vec::new(), vec![a, b]));
+                    rows.push((Vec::new(), vec![f.ordinary, a, b, f.ordinary]));
+                    rows.push((Vec::new(), vec![a, f.ordinary, b]));
                 }
             }
+            for &a in triple_slice {
+                for &b in triple_slice {
+                    for &c in triple_slice {
+                        rows.push((Vec::new(), vec![a, b, c]));
+                        if full_triples {
+                            rows.push((Vec::new(), vec![f.ordinary, a, b, c, f.ordinary]));
+                            rows.push((Vec::new(), vec![a, f.ordinary, b, f.ordinary, c]));
+                        }
+                    }
+                }
+            }
+            let walk_len = if full_triples { 400 } else { 200 };
+            let mut rng = Rng::new(WALK_SEED ^ (f.name.len() as u64) ^ u64::from(skip));
+            for _ in 0..walk_len {
+                let len = 1 + rng.index(20);
+                rows.push((
+                    Vec::new(),
+                    (0..len)
+                        .map(|_| f.all_ids[rng.index(f.all_ids.len())])
+                        .collect(),
+                ));
+            }
+            rows
+        }
+        BaselineKind::Seeded => {
+            let mut all_seeds: Vec<Vec<u32>> = vec![Vec::new()];
+            all_seeds.extend(f.seeds_1.iter().cloned());
+            all_seeds.extend(f.seeds_8.iter().cloned());
+            let mut rows = Vec::with_capacity(all_seeds.len() * f.triple_odd.len());
+            for seed in all_seeds {
+                for &t1 in &f.triple_odd {
+                    rows.push((seed.clone(), vec![t1, f.ordinary]));
+                }
+            }
+            rows
+        }
+        BaselineKind::Quirk => {
+            let sp_bos = f.tok.token_to_id("<s>").expect("bos");
+            quirk_space_lists(sp_bos)
+                .into_iter()
+                .map(|ids| (Vec::new(), ids))
+                .collect()
         }
     }
-    let walk_len = if full_triples { 400 } else { 200 };
-    let mut rng = Rng::new(WALK_SEED ^ (f.name.len() as u64) ^ u64::from(skip));
-    for _ in 0..walk_len {
-        let len = 1 + rng.index(20);
-        lists.push(
-            (0..len)
-                .map(|_| f.all_ids[rng.index(f.all_ids.len())])
-                .collect(),
-        );
-    }
-    lists
 }
 
 /// Runs exhaustive singles, pairs, triples, and a fixed-seed walk on one fixture,
 /// verifying whole-decode / Class-1 parity and exact `main` (`66a5ed7bd`) digest.
-fn exercise_unseeded_fixture(f: &VocabFixture, full_triples: bool) -> usize {
+fn exercise_unseeded_fixture(f: &VocabFixture) -> usize {
     let mut total = 0usize;
     for skip in [false, true] {
-        let mut digest = MainDigest::new();
-        let lists = unseeded_lists_for_fixture(f, full_triples, skip);
-        for ids in &lists {
-            f.assert_unseeded(ids, skip, Some(&mut digest));
+        let mut tracker = BlockDigestTracker::new();
+        let rows = baseline_rows(f, BaselineKind::Unseeded, skip);
+        for (_, ids) in &rows {
+            f.assert_unseeded(ids, skip, Some(&mut tracker));
         }
-        assert_eq!(
-            digest.finish(),
-            lookup_digest(MAIN_PARITY_UNSEEDED_DIGESTS, f.name, skip),
-            "[{} skip={skip}] unseeded stream digest drifted from main (66a5ed7bd); run `--ignored diagnose_main_baseline_digests`",
-            f.name
-        );
-        total += lists.len();
+        verify_baseline(BaselineKind::Unseeded, f, skip, &rows, tracker);
+        total += rows.len();
     }
     total
 }
@@ -1710,98 +1851,62 @@ fn exercise_unseeded_fixture(f: &VocabFixture, full_triples: bool) -> usize {
 /// Runs stateful call sequences on one `Sequence` instance: seeds of `0`, `1`,
 /// and `8` ids, immediate `finish` after a seed, steps, rejected/unknown ids
 /// mid-stream followed by more steps, `finish`, `clear` (`reset`), and reuse.
-fn exercise_call_sequences(f: &VocabFixture) -> usize {
+/// Returns `(total_seq_checks, folded_seeded_runs)`.
+fn exercise_call_sequences(f: &VocabFixture) -> (usize, usize) {
     let mut seq_checks = 0usize;
+    let mut folded_runs = 0usize;
     for skip in [false, true] {
-        // 1. Seeded sequences (0, 1, 8 ids): immediate finish releases nothing
-        //    on non-empty seeds; stepping then finishing matches the whole
-        //    oracle (or pins the documented baseline seeded classes).
-        let mut all_seeds: Vec<Vec<u32>> = vec![Vec::new()];
-        all_seeds.extend(f.seeds_1.iter().cloned());
-        all_seeds.extend(f.seeds_8.iter().cloned());
-        let mut seeded_digest = MainDigest::new();
-
-        for seed in &all_seeds {
-            // Immediate finish on a non-empty seed must emit nothing.
-            if !seed.is_empty() {
-                let mut idle =
-                    Sequence::with_tokens_and_options(Arc::clone(&f.tok), seed.clone(), skip);
-                assert_eq!(
-                    idle.finish().expect("idle seed finish"),
-                    "",
-                    "[{} skip={skip}] immediate finish after seed={seed:?} must be empty",
-                    f.name
-                );
-                seq_checks += 1;
-            }
-
-            for &t1 in &f.triple_odd {
-                let tail = [t1, f.ordinary];
-                let mut seq = if seed.is_empty() {
-                    Sequence::new_with_options(Arc::clone(&f.tok), skip)
-                } else {
-                    Sequence::with_tokens_and_options(Arc::clone(&f.tok), seed.clone(), skip)
-                };
-                let mut twin_seq = f.window_twin.as_ref().map(|twin| {
-                    if seed.is_empty() {
-                        Sequence::new_with_options(Arc::clone(twin), skip)
-                    } else {
-                        Sequence::with_tokens_and_options(Arc::clone(twin), seed.clone(), skip)
-                    }
-                });
-                let mut out = String::new();
-                for &id in &tail {
-                    let s = seq.append_token(id).expect("seeded step");
-                    if let Some(ref mut ts) = twin_seq {
-                        assert_eq!(
-                            s,
-                            ts.append_token(id).expect("twin seeded step"),
-                            "[{} skip={skip}] seeded step drift vs window twin: seed={seed:?} tail={tail:?} id={id}",
-                            f.name
-                        );
-                        assert_eq!(seq.prefix_mismatches(), ts.prefix_mismatches());
-                    }
-                    out.push_str(&s);
-                }
-                let fin = seq.finish().expect("seeded finish");
-                if let Some(ref mut ts) = twin_seq {
-                    assert_eq!(
-                        fin,
-                        ts.finish().expect("twin seeded finish"),
-                        "[{} skip={skip}] seeded finish drift vs window twin: seed={seed:?} tail={tail:?}",
-                        f.name
-                    );
-                    assert_eq!(seq.prefix_mismatches(), ts.prefix_mismatches());
-                }
-                out.push_str(&fin);
-                seq_checks += 1;
-                seeded_digest.record_seeded(seed, &tail, &out, seq.prefix_mismatches());
-
-                // Reuse the exact same `Sequence` after `finish()` + `clear()`
-                // (`reset()`): output must equal a fresh unseeded stream and
-                // whole decode with zero state leaked from `seed` or `tail`.
-                seq.clear();
-                let post_reset = [f.ordinary, t1, f.ordinary];
-                let mut reset_out = String::new();
-                for &id in &post_reset {
-                    reset_out.push_str(&seq.append_token(id).expect("post-reset step"));
-                }
-                reset_out.push_str(&seq.finish().expect("post-reset finish"));
-                let (fresh_out, _) = run_unseeded(&f.tok, &post_reset, skip, f.rejects_unknown);
-                assert_eq!(
-                    reset_out, fresh_out,
-                    "[{} skip={skip}] state leaked across finish+clear: seed={seed:?} tail={tail:?}",
-                    f.name
-                );
-                seq_checks += 1;
-            }
+        // Immediate finish on every non-empty seed must emit nothing.
+        for seed in f.seeds_1.iter().chain(f.seeds_8.iter()) {
+            let mut idle =
+                Sequence::with_tokens_and_options(Arc::clone(&f.tok), seed.clone(), skip);
+            assert_eq!(
+                idle.finish().expect("idle seed finish"),
+                "",
+                "[{} skip={skip}] immediate finish after seed={seed:?} must be empty",
+                f.name
+            );
+            seq_checks += 1;
         }
-        assert_eq!(
-            seeded_digest.finish(),
-            lookup_digest(MAIN_PARITY_SEEDED_DIGESTS, f.name, skip),
-            "[{} skip={skip}] seeded call-sequence digest drifted from main (66a5ed7bd); run `--ignored diagnose_main_baseline_digests`",
-            f.name
-        );
+
+        let rows = baseline_rows(f, BaselineKind::Seeded, skip);
+        let mut tracker = BlockDigestTracker::new();
+        for (seed, tail) in &rows {
+            let (mut seq, _, _, _) =
+                observe_stream(&f.tok, seed, tail, skip, true, Some(&mut tracker));
+            if let Some(ref twin) = f.window_twin {
+                let mut a = BlockDigestTracker::new();
+                let mut b = BlockDigestTracker::new();
+                let (_, sa, ma, _) = observe_stream(&f.tok, seed, tail, skip, false, Some(&mut a));
+                let (_, sb, mb, _) = observe_stream(twin, seed, tail, skip, false, Some(&mut b));
+                assert_eq!(
+                    (a.finish().1, sa, ma),
+                    (b.finish().1, sb, mb),
+                    "[{} skip={skip}] seeded drift vs window twin: seed={seed:?} tail={tail:?}",
+                    f.name
+                );
+            }
+            seq_checks += 1;
+            folded_runs += 1;
+
+            // Reuse the exact same `Sequence` after `finish()` + `clear()`
+            // (`reset()`): output must equal a fresh unseeded stream with zero leaked state.
+            seq.clear();
+            let post_reset = [f.ordinary, tail[0], f.ordinary];
+            let mut reset_out = String::new();
+            for &id in &post_reset {
+                reset_out.push_str(&seq.append_token(id).expect("post-reset step"));
+            }
+            reset_out.push_str(&seq.finish().expect("post-reset finish"));
+            let (fresh_out, _) = run_unseeded(&f.tok, &post_reset, skip, f.rejects_unknown);
+            assert_eq!(
+                reset_out, fresh_out,
+                "[{} skip={skip}] state leaked across finish+clear: seed={seed:?} tail={tail:?}",
+                f.name
+            );
+            seq_checks += 1;
+        }
+        verify_baseline(BaselineKind::Seeded, f, skip, &rows, tracker);
 
         // 2. Rejected / unknown id mid-stream (both plain and while a multi-byte
         //    character is withheld), followed by valid steps, finish, clear, and
@@ -1857,7 +1962,7 @@ fn exercise_call_sequences(f: &VocabFixture) -> usize {
             seq_checks += 2;
         }
     }
-    seq_checks
+    (seq_checks, folded_runs)
 }
 
 /// Adversarial `ByteFallback` sequences including the empty-piece-between-
@@ -2022,6 +2127,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
         ("byte_fallback_strip_direct", true),
     ] {
         let f = build_byte_fallback(name, strip, false, false);
+        f.assert_expected_road();
         let twin = f.window_twin.as_ref().expect("window twin");
         for skip in [false, true] {
             let mut s_dir = Sequence::new_with_options(Arc::clone(&f.tok), skip);
@@ -2212,6 +2318,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
         ("byte_fallback_strip_dup_byte", true),
     ] {
         let f = build_byte_fallback_with_options(name, strip, false, false, true);
+        f.assert_expected_road();
         assert_eq!(f.tok.token_to_id("<0xC2>"), Some(41));
         assert_eq!(f.tok.token_to_id("<0xE6>"), Some(42));
         for skip in [false, true] {
@@ -2267,6 +2374,7 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
     assert_eq!(run_unseeded(&tk.tok, &[0, 10], false, true).0, "x");
 
     let bf_rep = build_byte_fallback("byte_fallback_replace_direct", false, false, false);
+    bf_rep.assert_expected_road();
     assert_eq!(
         bf_rep.tok.decode(&[1, 15], false).expect("decode"),
         "x\u{FFFD}"
@@ -2289,6 +2397,7 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
     // assertions pin parity with the generic window road, not that the lost
     // space is correct output.
     let bf_strip = build_byte_fallback("byte_fallback_strip_direct", true, false, false);
+    bf_strip.assert_expected_road();
     let bf_strip_twin = bf_strip.window_twin.as_ref().expect("window twin");
     assert_eq!(
         bf_strip.tok.decode(&[1, 11, 4, 1], false).expect("decode"),
@@ -2508,186 +2617,185 @@ fn odd_piece_stream_parity_suite() {
     let fixtures = all_fixtures();
     let mut total_lists = 0usize;
     let mut total_sequences = 0usize;
+    let mut total_folded_seeded = 0usize;
     for f in &fixtures {
-        let full_triples = matches!(
-            f.name,
-            "byte_level"
-                | "byte_fallback_replace"
-                | "byte_fallback_strip"
-                | "metaspace_always"
-                | "wordpiece_cleanup"
-                | "tiktoken"
-        );
-        total_lists += exercise_unseeded_fixture(f, full_triples);
-        total_sequences += exercise_call_sequences(f);
+        f.assert_expected_road();
+        total_lists += exercise_unseeded_fixture(f);
+        let (seq_checks, folded) = exercise_call_sequences(f);
+        total_sequences += seq_checks;
+        total_folded_seeded += folded;
     }
+    assert_eq!(total_lists, 57_682);
+    assert_eq!(total_folded_seeded, 3_120);
     println!(
-        "RESULT odd_piece_streams fixtures={} unseeded_lists={} call_sequences={} pinned_main_classes=5 status=ok",
+        "RESULT odd_piece_streams fixtures={} unseeded_lists={} seeded_runs={} call_sequences={} pinned_main_classes=5 status=ok",
         fixtures.len(),
         total_lists,
+        total_folded_seeded,
         total_sequences
     );
 }
 
-/// Pins exact `(stream, prefix_mismatches)` parity against `main` (`66a5ed7bd`)
-/// across all 99,640 exhaustive ByteFallback quirk-space streams.
+/// Pins exact full-trace parity against `main` (`66a5ed7bd`) across all 99,640
+/// exhaustive ByteFallback quirk-space streams.
 #[test]
 fn byte_fallback_quirk_space_matches_main_baseline() {
-    let fixtures = [
-        build_byte_fallback("byte_fallback_replace_direct", false, false, false),
-        build_byte_fallback("byte_fallback_strip_direct", true, false, false),
-        build_byte_fallback_with_options(
-            "byte_fallback_replace_dup_byte",
-            false,
-            false,
-            false,
-            true,
-        ),
-        build_byte_fallback_with_options("byte_fallback_strip_dup_byte", true, false, false, true),
-    ];
+    let fixtures = quirk_fixtures();
     let mut total = 0usize;
     for f in &fixtures {
-        let sp_bos = f.tok.token_to_id("<s>").expect("bos");
-        let lists = quirk_space_lists(sp_bos);
+        f.assert_expected_road();
         for skip in [false, true] {
-            let mut digest = MainDigest::new();
-            for ids in &lists {
-                let (out, mm) = stream_fast_into(&f.tok, ids, skip);
-                digest.record_unseeded(ids, &out, mm);
-                total += 1;
+            let rows = baseline_rows(f, BaselineKind::Quirk, skip);
+            let mut tracker = BlockDigestTracker::new();
+            for (seed, ids) in &rows {
+                let _ = observe_stream(&f.tok, seed, ids, skip, false, Some(&mut tracker));
             }
-            assert_eq!(
-                digest.finish(),
-                lookup_digest(MAIN_QUIRK_SPACE_DIGESTS, f.name, skip),
-                "[{} skip={skip}] quirk-space digest drifted from main (66a5ed7bd); run `--ignored diagnose_main_baseline_digests`",
-                f.name
-            );
+            verify_baseline(BaselineKind::Quirk, f, skip, &rows, tracker);
+            total += rows.len();
         }
     }
     assert_eq!(total, 99_640);
 }
 
-/// Prints updated `main` digest tables and the first differing input for any
-/// moved `(fixture, skip)` digest (run manually with `--ignored --nocapture`).
+/// Regenerates all three `main` (`66a5ed7bd`) digest tables unchanged on the
+/// baseline, or dumps one block's full rows when `ODD_PIECE_DUMP_BLOCK` is set.
 #[test]
 #[ignore]
 fn diagnose_main_baseline_digests() {
-    for f in &all_fixtures() {
-        let full_triples = matches!(
-            f.name,
-            "byte_level"
-                | "byte_fallback_replace"
-                | "byte_fallback_strip"
-                | "metaspace_always"
-                | "wordpiece_cleanup"
-                | "tiktoken"
+    let dump_spec = std::env::var("ODD_PIECE_DUMP_BLOCK").ok();
+    let dump_row = |idx: usize,
+                    tok: &Arc<dyn TokenizerTrait>,
+                    seed: &[u32],
+                    ids: &[u32],
+                    skip: bool| {
+        let mut seq = if seed.is_empty() {
+            Sequence::new_with_options(Arc::clone(tok), skip)
+        } else {
+            Sequence::with_tokens_and_options(Arc::clone(tok), seed.to_vec(), skip)
+        };
+        let mut steps = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let mut buf = String::new();
+            let appended = seq.append_token_into(id, &mut buf).expect("step");
+            steps.push((buf, appended, seq.prefix_mismatches()));
+        }
+        let fin = seq.finish().expect("finish");
+        let mm = seq.prefix_mismatches();
+        let whole = if seed.is_empty() {
+            tok.decode(ids, skip).expect("whole")
+        } else {
+            let mut c = seed.to_vec();
+            c.extend_from_slice(ids);
+            tok.decode(&c, skip).expect("whole")
+        };
+        println!(
+            "ROW {idx} seed={seed:?} ids={ids:?} steps={steps:?} fin={fin:?} mm={mm} whole={whole:?}"
         );
-        for skip in [false, true] {
-            let mut d = MainDigest::new();
-            let lists = unseeded_lists_for_fixture(f, full_triples, skip);
-            for ids in &lists {
-                let (out, mm) = stream_fast_into(&f.tok, ids, skip);
-                d.record_unseeded(ids, &out, mm);
-            }
-            let got = d.finish();
-            let want = lookup_digest(MAIN_PARITY_UNSEEDED_DIGESTS, f.name, skip);
-            println!(
-                "UNSEEDED ({:?}, {skip}, 0x{:016x}, 0x{:016x}) match={}",
-                f.name,
-                got.0,
-                got.1,
-                got == want
-            );
-            if got != want {
-                if let Some(ref twin) = f.window_twin {
-                    for ids in &lists {
-                        let a = stream_fast_into(&f.tok, ids, skip);
-                        let b = stream_fast_into(twin, ids, skip);
-                        if a != b {
-                            println!(
-                                "  FIRST_TWIN_DIFF [{} skip={skip}] ids={ids:?} head={a:?} twin={b:?}",
-                                f.name
-                            );
-                            break;
-                        }
-                    }
-                }
-            }
-            let mut all_seeds: Vec<Vec<u32>> = vec![Vec::new()];
-            all_seeds.extend(f.seeds_1.iter().cloned());
-            all_seeds.extend(f.seeds_8.iter().cloned());
-            let mut sd = MainDigest::new();
-            for seed in &all_seeds {
-                for &t1 in &f.triple_odd {
-                    let tail = [t1, f.ordinary];
-                    let mut seq = if seed.is_empty() {
-                        Sequence::new_with_options(Arc::clone(&f.tok), skip)
-                    } else {
-                        Sequence::with_tokens_and_options(Arc::clone(&f.tok), seed.clone(), skip)
-                    };
-                    let mut out = String::new();
-                    for &id in &tail {
-                        out.push_str(&seq.append_token(id).expect("step"));
-                    }
-                    out.push_str(&seq.finish().expect("finish"));
-                    sd.record_seeded(seed, &tail, &out, seq.prefix_mismatches());
-                }
-            }
-            let sgot = sd.finish();
-            let swant = lookup_digest(MAIN_PARITY_SEEDED_DIGESTS, f.name, skip);
-            println!(
-                "SEEDED ({:?}, {skip}, 0x{:016x}, 0x{:016x}) match={}",
-                f.name,
-                sgot.0,
-                sgot.1,
-                sgot == swant
-            );
+    };
+
+    if let Some(ref spec) = dump_spec {
+        let parts: Vec<&str> = spec.split(':').collect();
+        assert_eq!(parts.len(), 4, "expected <kind>:<fixture>:<skip>:<block>");
+        let kind = match parts[0] {
+            "unseeded" => Some(BaselineKind::Unseeded),
+            "seeded" => Some(BaselineKind::Seeded),
+            "quirk" => Some(BaselineKind::Quirk),
+            _ => None,
         }
+        .expect("unknown kind (expected unseeded|seeded|quirk)");
+        let skip: bool = parts[2].parse().expect("bool skip");
+        let block: usize = parts[3].parse().expect("usize block");
+        let pool = if kind == BaselineKind::Quirk {
+            quirk_fixtures()
+        } else {
+            all_fixtures()
+        };
+        let f = pool
+            .iter()
+            .find(|f| f.name == parts[1])
+            .expect("fixture not found");
+        let rows = baseline_rows(f, kind, skip);
+        let start = block * CHECKPOINT_BLOCK;
+        let end = ((block + 1) * CHECKPOINT_BLOCK).min(rows.len());
+        for (idx, (seed, ids)) in rows[start..end].iter().enumerate() {
+            dump_row(start + idx, &f.tok, seed, ids, skip);
+        }
+        return;
     }
-    for f in [
-        build_byte_fallback("byte_fallback_replace_direct", false, false, false),
-        build_byte_fallback("byte_fallback_strip_direct", true, false, false),
-        build_byte_fallback_with_options(
-            "byte_fallback_replace_dup_byte",
-            false,
-            false,
-            false,
-            true,
+
+    let parity_fixtures = all_fixtures();
+    let q_fixtures = quirk_fixtures();
+    let mut moved_notes = Vec::new();
+    println!("// BEGIN RECORDED MAIN (66a5ed7bd) TABLES — regenerated by `diagnose_main_baseline_digests`.");
+    println!();
+    for (kind, doc_a, doc_b, fixtures) in [
+        (
+            BaselineKind::Unseeded,
+            "/// Recorded `main` (`66a5ed7bd`) baselines across all 57,682 unseeded parity",
+            "/// runs (15 fixtures x 2 skip modes; identical under `tokenizers-v1`).",
+            &parity_fixtures[..],
         ),
-        build_byte_fallback_with_options("byte_fallback_strip_dup_byte", true, false, false, true),
+        (
+            BaselineKind::Seeded,
+            "/// Recorded `main` (`66a5ed7bd`) baselines across all 3,120 seeded",
+            "/// `seed + [t1, ordinary]` runs (15 fixtures x 2 skip modes; identical under `tokenizers-v1`).",
+            &parity_fixtures[..],
+        ),
+        (
+            BaselineKind::Quirk,
+            "/// Recorded `main` (`66a5ed7bd`) baselines across all 99,640 exhaustive",
+            "/// ByteFallback quirk-space runs (4 fixtures x 2 skip modes; identical under `tokenizers-v1`).",
+            &q_fixtures[..],
+        ),
     ] {
-        let sp_bos = f.tok.token_to_id("<s>").expect("bos");
-        let lists = quirk_space_lists(sp_bos);
-        for skip in [false, true] {
-            let mut d = MainDigest::new();
-            for ids in &lists {
-                let (out, mm) = stream_fast_into(&f.tok, ids, skip);
-                d.record_unseeded(ids, &out, mm);
-            }
-            let got = d.finish();
-            let want = lookup_digest(MAIN_QUIRK_SPACE_DIGESTS, f.name, skip);
-            println!(
-                "QUIRK ({:?}, {skip}, 0x{:016x}, 0x{:016x}) match={}",
-                f.name,
-                got.0,
-                got.1,
-                got == want
-            );
-            if got != want {
-                if let Some(ref twin) = f.window_twin {
-                    for ids in &lists {
-                        let a = stream_fast_into(&f.tok, ids, skip);
-                        let b = stream_fast_into(twin, ids, skip);
-                        if a != b {
-                            println!(
-                                "  FIRST_QUIRK_TWIN_DIFF [{} skip={skip}] ids={ids:?} head={a:?} twin={b:?}",
-                                f.name
-                            );
-                            break;
-                        }
+        println!("{doc_a}");
+        println!("{doc_b}");
+        println!("#[rustfmt::skip]");
+        println!("const {}: &[RecordedBaseline] = &[", kind.table_name());
+        for f in fixtures {
+            for skip in [false, true] {
+                let rows = baseline_rows(f, kind, skip);
+                let mut tracker = BlockDigestTracker::new();
+                for (seed, ids) in &rows {
+                    let _ = observe_stream(&f.tok, seed, ids, skip, false, Some(&mut tracker));
+                }
+                let (n, (h0, h1), blocks) = tracker.finish();
+                println!(
+                    "    RecordedBaseline {{ fixture: {:?}, skip: {skip}, rows: {n},",
+                    f.name
+                );
+                println!("        digest: (0x{h0:016x}, 0x{h1:016x}), blocks: &[");
+                for chunk in blocks.chunks(4) {
+                    print!("           ");
+                    for b in chunk {
+                        print!(" 0x{b:016x},");
+                    }
+                    println!();
+                }
+                println!("        ] }},");
+                if let Some(rec) = lookup_baseline(kind, f.name, skip) {
+                    if rec.rows != n || rec.digest != (h0, h1) || rec.blocks != blocks.as_slice() {
+                        let bad = blocks
+                            .iter()
+                            .zip(rec.blocks.iter())
+                            .position(|(a, b)| a != b)
+                            .unwrap_or_else(|| blocks.len().min(rec.blocks.len()));
+                        moved_notes.push(format!(
+                            "MOVED [{} {} skip={skip}] first differing block {bad} (rows {}..{})",
+                            kind.label(),
+                            f.name,
+                            bad * CHECKPOINT_BLOCK,
+                            ((bad + 1) * CHECKPOINT_BLOCK).min(n)
+                        ));
                     }
                 }
             }
         }
+        println!("];");
+        println!();
+    }
+    println!("// END RECORDED MAIN (66a5ed7bd) TABLES.");
+    for note in moved_notes {
+        println!("{note}");
     }
 }
