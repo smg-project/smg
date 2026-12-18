@@ -11,7 +11,7 @@ use serde_json::Value;
 use tokio::{select, time::sleep};
 
 use crate::{
-    bed::Bed,
+    bed::{Bed, Worker},
     cell::{Cell, Loaded, Step},
     http,
     metrics::{self, Sample},
@@ -81,15 +81,33 @@ pub struct CreditLimit {
 /// The findings of the rules on a cell's run whose script has ended, its
 /// open requests with it.
 pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Vec<String> {
+    check_with_page(cell, seen, bed, client).await.0
+}
+
+/// Runs the invariants and also returns the settled at-rest metrics pages of every gateway.
+pub(crate) async fn check_with_page(
+    cell: &Loaded,
+    seen: &Seen,
+    bed: &Bed,
+    client: &Client,
+) -> (Vec<String>, Option<Vec<(String, Vec<Sample>)>>) {
     let Some(spec_bytes) = cell.final_spec() else {
-        return vec![
-            "the rules could not read the cell's spec: its final spec file was not loaded"
-                .to_string(),
-        ];
+        return (
+            vec![
+                "the rules could not read the cell's spec: its final spec file was not loaded"
+                    .to_string(),
+            ],
+            None,
+        );
     };
     let spec = match serde_yaml::from_slice::<Value>(spec_bytes) {
         Ok(spec) => spec,
-        Err(error) => return vec![format!("the rules could not read the cell's spec: {error}")],
+        Err(error) => {
+            return (
+                vec![format!("the rules could not read the cell's spec: {error}")],
+                None,
+            )
+        }
     };
     let mut findings = Vec::new();
     let gateway_names = bed.gateway_names();
@@ -119,14 +137,13 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
     let holds: Vec<Series> = holding(&spec).collect();
     let credits = credit_limits(&spec);
     let sent = sent_by_gateway(&cell.cell);
-    findings.extend(
-        settle(
-            sleep(REST_WITHIN),
-            || at_rest(seen, bed, client),
-            |read: &AtRest| rules_at_rest(read, &holds, &credits, &sent),
-        )
-        .await,
-    );
+    let (at_rest_findings, last) = settle(
+        sleep(REST_WITHIN),
+        || at_rest(seen, bed, client),
+        |read: &AtRest| rules_at_rest(read, &holds, &credits, &sent),
+    )
+    .await;
+    findings.extend(at_rest_findings);
     if priority_scheduler_enabled(&cell.cell.gateway.args) {
         findings.extend(
             settle_after(
@@ -138,7 +155,7 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
             .await,
         );
     }
-    findings
+    (findings, last.map(|read| read.gateways))
 }
 
 /// Applies every at-rest rule across the bed's gateways and controller.
@@ -205,22 +222,26 @@ async fn settle<T, F: Future<Output = Result<T>>>(
     deadline: impl Future<Output = ()>,
     mut read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
-) -> Vec<String> {
-    let mut last = None;
+) -> (Vec<String>, Option<T>) {
+    let mut last: Option<(Vec<String>, T)> = None;
     let reads = async {
         loop {
-            let findings = match read().await {
-                Ok(page) => rules(&page),
+            let page = match read().await {
+                Ok(page) => page,
                 Err(error) => {
-                    return vec![format!(
-                        "the rules could not read the bed at rest: {error:#}"
-                    )]
+                    return (
+                        vec![format!(
+                            "the rules could not read the bed at rest: {error:#}"
+                        )],
+                        None,
+                    )
                 }
             };
+            let findings = rules(&page);
             if findings.is_empty() {
-                return findings;
+                return (findings, Some(page));
             }
-            last = Some(findings);
+            last = Some((findings, page));
             sleep(POLL).await;
         }
     };
@@ -230,12 +251,18 @@ async fn settle<T, F: Future<Output = Result<T>>>(
         findings = reads => Some(findings),
     };
     settled.unwrap_or_else(|| {
-        last.unwrap_or_else(|| {
-            vec![format!(
-                "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
-                 count or the metrics page did not answer"
-            )]
-        })
+        last.map_or_else(
+            || {
+                (
+                    vec![format!(
+                        "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
+                         count or the metrics page did not answer"
+                    )],
+                    None,
+                )
+            },
+            |(findings, page)| (findings, Some(page)),
+        )
     })
 }
 
@@ -248,7 +275,7 @@ async fn settle_after<T, F: Future<Output = Result<T>>, D: Future<Output = ()>>(
     rules: impl Fn(&T) -> Vec<String>,
 ) -> Vec<String> {
     ready.await;
-    settle(deadline(), read, rules).await
+    settle(deadline(), read, rules).await.0
 }
 
 fn priority_scheduler_enabled(args: &[String]) -> bool {
@@ -327,7 +354,7 @@ async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<AtRest> {
             .received(client, worker)
             .await
             .with_context(|| format!("worker `{}`'s count", worker.name))?;
-        if placed(seen, &worker.name, count) {
+        if placed_since_registration(seen, worker, count) {
             booked.push(Series {
                 gauge: BOOKED,
                 label: "worker",
@@ -373,10 +400,22 @@ impl Series {
     }
 }
 
-/// Whether the gateway placed a request on `worker`, which counts `counted`
-/// requests at rest: its count passes the script's own requests it counted.
-fn placed(seen: &Seen, worker: &str, counted: u64) -> bool {
-    counted > seen.own.get(worker).copied().unwrap_or(0)
+/// Whether the gateway placed a request on `worker`'s current registration:
+/// removal on `replace` retires the earlier registration's active-request series.
+fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool {
+    let since = counted.saturating_sub(worker.prior_before_registration());
+    let own_before = seen
+        .own_before_replace
+        .get(&worker.name)
+        .copied()
+        .unwrap_or(0);
+    let own_since = seen
+        .own
+        .get(&worker.name)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(own_before);
+    since > own_since
 }
 
 /// The holds the page must show: one for each bound enforcing admission.
