@@ -1497,7 +1497,7 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
     );
     assert_eq!(
         plain_calls, 47,
-        "100 KB single-turn XTML render made {plain_calls} allocs (main: 90)"
+        "100 KB single-turn XTML render made {plain_calls} allocs (main: 87)"
     );
 
     // 20-turn conversation with in-order `name`-only tool runs stays on
@@ -1541,6 +1541,6 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
     );
     assert_eq!(
         d_calls, 426,
-        "20-turn tool XTML render made {d_calls} allocs (main: 1203)"
+        "20-turn tool XTML render made {d_calls} allocs (main: 944)"
     );
 }
