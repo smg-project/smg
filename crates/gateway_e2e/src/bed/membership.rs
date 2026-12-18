@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout_at};
@@ -79,14 +79,23 @@ impl Bed {
     }
 
     /// Ends a worker process and starts it again on the same ports, preserving
-    /// its earlier received count for expectations.
+    /// its earlier received count and receipts for expectations.
     pub async fn restart_worker(&mut self, name: &str) -> Result<()> {
         let client = self.client.clone();
         let worker = self.worker(name)?.clone();
+        let prior_receipts = self.receipts(&client, &worker).await?;
         let total = self.received(&client, &worker).await?;
+        ensure!(
+            u64::try_from(prior_receipts.len()).ok() == Some(total),
+            "worker `{name}` reported {total} received requests before restart, \
+             but {} receipt(s) were available",
+            prior_receipts.len()
+        );
         let program = worker.place.program();
         self.stop_program(&program).await?;
-        self.worker_mut(name)?.prior_received = total;
+        let slot = self.worker_mut(name)?;
+        slot.prior_received = total;
+        slot.prior_receipts = prior_receipts;
         let deadline = Instant::now() + START_TIMEOUT;
         let mut tries = 1;
         loop {
