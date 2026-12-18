@@ -6,7 +6,7 @@ use std::{
             fence, AtomicI64, AtomicU32, AtomicU64,
             Ordering::{Acquire, Relaxed, SeqCst},
         },
-        Arc,
+        Arc, Weak,
     },
     time::Instant,
 };
@@ -516,17 +516,32 @@ impl Since {
     }
 
     pub(super) fn set_refused(&self, entries: RefusedLinks) {
-        let current = self.refused.load();
-        if current.len() == entries.len()
-            && current
-                .iter()
-                .zip(entries.iter())
-                .all(|((a, pa), (b, pb))| pa == pb && a.ptr_eq(b))
-        {
+        if entries.is_empty() && self.refused.load().is_empty() {
             return;
         }
         self.refused.store(Arc::new(entries));
         fence(SeqCst);
+    }
+
+    pub(super) fn add_refused(&self, weak: Weak<ListRefused>, place: u32) {
+        let mut next: Vec<_> = self
+            .refused
+            .load()
+            .iter()
+            .filter(|(w, p)| w.strong_count() != 0 && !(w.ptr_eq(&weak) && *p == place))
+            .cloned()
+            .collect();
+        next.push((weak, place));
+        self.set_refused(next.into_boxed_slice());
+    }
+
+    pub(super) fn prune_refused(&self, dropped: &Weak<ListRefused>) {
+        let current = self.refused.load();
+        let keep = |(w, _): &&(Weak<ListRefused>, u32)| w.strong_count() != 0 && !w.ptr_eq(dropped);
+        if current.iter().all(|e| keep(&e)) {
+            return;
+        }
+        self.set_refused(current.iter().filter(keep).cloned().collect());
     }
 
     #[inline(always)]
@@ -534,15 +549,16 @@ impl Since {
         if self.pool != 0 {
             return;
         }
-        let active = self.memberships.load(SeqCst) != 0;
-        let word = self.load.over.load(SeqCst);
-        let mask = if active {
-            self.refused_level_mask(word)
-        } else {
-            0
-        };
-        if mask == 0 && self.refused_levels.load(SeqCst) == 0 {
-            return;
+        if !force {
+            let active = self.memberships.load(SeqCst) != 0;
+            let mask = if active {
+                self.refused_level_mask(self.load.over.load(SeqCst))
+            } else {
+                0
+            };
+            if mask == 0 && self.refused_levels.load(SeqCst) == 0 {
+                return;
+            }
         }
         self.sync_refused_slow(force);
     }
@@ -552,10 +568,11 @@ impl Since {
     #[cold]
     #[inline(never)]
     fn sync_refused_slow(&self, mut force: bool) {
+        #[cfg(test)]
+        super::tests::refused_step(0, self);
         let mut synced = self.refused_state.lock();
-        let entries = self.refused.load();
-        let levels = self.load_limits.hold.entries.levels();
         loop {
+            let entries = self.refused.load();
             let active = self.memberships.load(SeqCst) != 0;
             let word = self.load.over.load(SeqCst);
             let next_mask = if active {
@@ -564,20 +581,30 @@ impl Since {
                 0
             };
             let prev_mask = *synced;
-            if next_mask != prev_mask || (force && next_mask != 0) {
+            let touch = (next_mask ^ prev_mask) | if force { next_mask } else { 0 };
+            if touch != 0 {
                 for (weak, place) in entries.iter() {
                     if let Some(list) = weak.upgrade() {
-                        for level in 0..levels {
+                        let mut bits = touch;
+                        while bits != 0 {
+                            let level = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
                             list.set(level, *place as usize, (next_mask & (1 << level)) != 0);
                         }
                     }
                 }
-                self.load_limits
-                    .record_refused_delta(next_mask & !prev_mask, prev_mask & !next_mask);
-                *synced = next_mask;
+                if next_mask != prev_mask {
+                    self.load_limits
+                        .record_refused_delta(next_mask & !prev_mask, prev_mask & !next_mask);
+                    *synced = next_mask;
+                }
             }
             force = false;
+            #[cfg(test)]
+            super::tests::refused_step(1, self);
             self.refused_levels.store(next_mask, SeqCst);
+            #[cfg(test)]
+            super::tests::refused_step(2, self);
             if self.load.over.load(SeqCst) == word && (self.memberships.load(SeqCst) != 0) == active
             {
                 return;
@@ -724,7 +751,6 @@ impl Since {
         if newly_set == 0 {
             return 0;
         }
-        self.sync_refused(false);
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
@@ -735,6 +761,7 @@ impl Since {
         if should_close {
             load_limits.close(self.pool);
         }
+        self.sync_refused(false);
         // Full Dekker fence behind `over.fetch_or(SeqCst)` so any subsequent
         // `Acquire` read of `worker.load()` in `Self::stabilize` is totally
         // ordered against a racing `try_decrement_load(SeqCst)` + `over.load(SeqCst)`.
@@ -918,8 +945,8 @@ impl Since {
                 Ok(_) => {
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
-                        self.sync_refused(false);
                         self.load_limits.moved(self.pool, was, next);
+                        self.sync_refused(false);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged();
@@ -943,7 +970,7 @@ impl Since {
         self.load_limits.size_on(self.pool, (id, first), None);
         let was = self.load.over.fetch_or(UNCOUNTED, SeqCst);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
-        if self.pool == 0 && self.refused_levels.load(SeqCst) != 0 {
+        if self.pool == 0 {
             self.sync_refused_slow(false);
         }
         self.set_refused(Box::default());

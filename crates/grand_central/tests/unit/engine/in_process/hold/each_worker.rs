@@ -2,7 +2,10 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
+use smg_worker::{
+    load::state::{one_rank_load_reqs_only, LoadSnapshot},
+    worker::WorkerLoadResponse,
+};
 
 use super::*;
 use crate::engine::in_process::task::tests::{asks, monitor, publish_reports, settle, spawned};
@@ -710,6 +713,22 @@ fn refused_sets_track_load_reports_and_reserved_share_levels() {
     assert_eq!(limits.overloaded_single_count(0), 1);
     assert_eq!(limits.overloaded_single_count(1), 2);
 
+    // A second list joining while levels diverge syncs each level's refusal bits.
+    let joined_members = PublishedList::new(Arc::clone(&list));
+    let req = request(0, 0, None, WorkerLists::Single(joined_members.lent()));
+    drop(engine.place(&req).expect("room on joined list"));
+    assert_refused_matches_verdicts(engine, &joined_members, 0, 0);
+    assert_refused_matches_verdicts(engine, &joined_members, -100, 1);
+
+    // Flip only level 0 on workers 1 and 2 while keeping level 1 refused on both.
+    publish_reports(engine, &stating_queued(&[0, 2, 1, 0]));
+    assert_refused_matches_verdicts(engine, &members, 0, 0);
+    assert_refused_matches_verdicts(engine, &members, -100, 1);
+    assert_refused_matches_verdicts(engine, &joined_members, 0, 0);
+    assert_refused_matches_verdicts(engine, &joined_members, -100, 1);
+    assert_eq!(limits.overloaded_single_count(0), 1);
+    assert_eq!(limits.overloaded_single_count(1), 2);
+
     publish_reports(engine, &stating_queued(&[2, 0, 0, 1]));
     assert_refused_matches_verdicts(engine, &members, 0, 0);
     assert_refused_matches_verdicts(engine, &members, -100, 1);
@@ -721,6 +740,17 @@ fn refused_sets_track_load_reports_and_reserved_share_levels() {
     assert_refused_matches_verdicts(engine, &members, -100, 1);
     assert_eq!(limits.overloaded_single_count(0), 0);
     assert_eq!(limits.overloaded_single_count(1), 0);
+}
+
+fn publish_sourced_reports(engine: &InProcess, workers: &[Arc<dyn Worker>], reports: Reports) {
+    let sourced: Vec<_> = reports
+        .into_iter()
+        .filter(|(url, _)| workers.iter().any(|w| w.url() == url))
+        .collect();
+    let loads = LoadSnapshot::from_loads_with_sources_for_test(sourced, |url| {
+        workers.iter().find(|w| w.url() == url).cloned()
+    });
+    engine.admitted_loads(&loads, Instant::now());
 }
 
 #[test]
@@ -750,7 +780,7 @@ fn refused_sets_track_worker_leaves_and_replacements() {
         .load_limits(0, MODEL)
         .expect("limits");
 
-    publish_reports(engine, &stating_queued(&[1, 1, 1, 0]));
+    publish_sourced_reports(engine, &list, stating_queued(&[1, 1, 1, 0]));
     assert_refused_matches_verdicts(engine, &members, -100, 0);
     assert_eq!(limits.overloaded_single_count(0), 3);
 
@@ -771,7 +801,7 @@ fn refused_sets_track_worker_leaves_and_replacements() {
     assert_eq!(limits.overloaded_single_count(0), 2);
 
     // Replace overloaded worker 1 with a fresh object at the same URL (`stand_as`).
-    // The latest snapshot still marks that URL overloaded until a new report clears it.
+    // Because snapshots match reports by worker identity, the fresh worker starts unreported.
     let replaced_url = shrunk[0].url().to_string();
     let fresh_worker = ready_worker(&replaced_url, MODEL);
     let replaced: Arc<[Arc<dyn Worker>]> = shrunk
@@ -786,14 +816,19 @@ fn refused_sets_track_worker_leaves_and_replacements() {
         .collect();
     drop(next_members);
     drop(shrunk);
-    let replaced_members = PublishedList::new(replaced);
+    let replaced_members = PublishedList::new(Arc::clone(&replaced));
     let req = request(-100, 0, None, WorkerLists::Single(replaced_members.lent()));
     drop(engine.place(&req).expect("room after replacement"));
     engine.admitted_swept(Instant::now());
     assert_refused_matches_verdicts(engine, &replaced_members, -100, 0);
+    assert_eq!(limits.overloaded_single_count(0), 1);
+
+    // Publishing a busy report from the replacement raises the refused count back to two.
+    publish_sourced_reports(engine, &replaced, stating_queued(&[0, 1, 1, 0]));
+    assert_refused_matches_verdicts(engine, &replaced_members, -100, 0);
     assert_eq!(limits.overloaded_single_count(0), 2);
 
-    publish_reports(engine, &stating_queued(&[0, 0, 1, 0]));
+    publish_sourced_reports(engine, &replaced, stating_queued(&[0, 0, 1, 0]));
     assert_refused_matches_verdicts(engine, &replaced_members, -100, 0);
     assert_eq!(limits.overloaded_single_count(0), 1);
 }
