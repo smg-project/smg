@@ -5,7 +5,7 @@
 //! unmatched) to bound metric cardinality. It is the outermost layer with a duty that ends with
 //! the response body, and the one that wraps the body: the `EdgeBody` it builds carries this
 //! layer's in-flight guard and response count with what the inner layers hand it (the request
-//! span, the admission permit, the SSE keep-alive).
+//! span, the admission permit, the SSE keep-alive), so a streamed frame crosses one wrapper.
 //!
 //! `smg_http_responses_total` counts a request once, when its outcome is known:
 //! - the response's status once the response has gone out in full (see `BodyProgress`);

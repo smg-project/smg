@@ -6,7 +6,7 @@
 //! metrics layer (the outermost of the four; it wraps every response), is the one wrapper: the
 //! inner layers hand it their duties through the response's extensions (`BodyDuties`).
 //!
-//! The hand-over across layers that keep the extensions:
+//! The hand-over holds across layers that keep the extensions:
 //! - A layer between a producer and the edge that rebuilds the response from scratch (for example
 //!   with `Response::builder()`) drops the duties handed so far with the old response: the permit
 //!   and keep-alive end there and the span closes with the head (`BodyDuties`' drop).
@@ -358,7 +358,8 @@ impl HttpBody for EdgeBody {
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Pending => {
-                // Preempted while its first frame is awaited: the body ends here.
+                // Preempted while its first frame is awaited: the body ends here, and the end
+                // of its placement hands the room on.
                 let put_out = |placed: &Preemptible| pin!(placed.preempted()).poll(cx).is_ready();
                 if this.placed.as_ref().is_some_and(put_out) {
                     this.inner = Body::empty();
