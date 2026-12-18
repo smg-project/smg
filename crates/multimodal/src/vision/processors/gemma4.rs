@@ -290,6 +290,9 @@ impl Pixels {
 
 trait RgbSource {
     fn dimensions(&self) -> (u32, u32);
+    fn has_valid_rgb(&self) -> bool {
+        true
+    }
     fn rgb(&self) -> Result<Cow<'_, [u8]>, TransformError>;
 }
 
@@ -318,6 +321,13 @@ impl RgbSource for &DynamicImage {
 impl RgbSource for RgbFrameRef<'_> {
     fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    fn has_valid_rgb(&self) -> bool {
+        (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|pixels| pixels.checked_mul(CHANNELS))
+            == Some(self.data.len())
     }
 
     fn rgb(&self) -> Result<Cow<'_, [u8]>, TransformError> {
@@ -668,15 +678,17 @@ fn stack<F: RgbSource>(
     let mut values = scratch::try_take_f32_for_whole_write(elements).map_err(refused)?;
     let mut encoder = BatchEncoder::new(params, pixels);
     let mut layouts = Vec::with_capacity(count);
+    let all_valid = frames.iter().all(RgbSource::has_valid_rgb);
     for (index, (frame, band)) in frames
         .iter()
         .zip(values.chunks_exact_mut(frame_values))
         .enumerate()
     {
         let size = frame.dimensions();
-        let share = frames[index + 1..]
-            .iter()
-            .any(|next| next.dimensions() == size);
+        let share = all_valid
+            && frames[index + 1..]
+                .iter()
+                .any(|next| next.dimensions() == size);
         layouts.push(encoder.encode(frame, share, band)?);
     }
     // Release resize kernels and writer tables before allocating `positions` to keep peak live
