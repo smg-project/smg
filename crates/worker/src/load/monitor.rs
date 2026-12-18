@@ -124,9 +124,7 @@ use crate::{
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
         port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks, PolledReport},
-        state::{
-            partial_covers_rank, LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, Replaced,
-        },
+        state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, Replaced},
     },
     metrics::{
         intern_model_label,
@@ -1006,8 +1004,8 @@ fn ranks_past(report: &WorkerLoadResponse, width: usize) -> impl Iterator<Item =
 /// under each of the worker's models, and its pair series, which carry no
 /// model. `ended` is the report or the row that ends with the worker's
 /// feed, where there is one. A series a live writer writes is left: the
-/// writer asks `live` whether a live writer's report passes the series'
-/// test for this rank, under a model's label or, given none,
+/// writer asks `live` whether a live writer holds an entry of the rank
+/// that passes the series' test, under a model's label or, given none,
 /// under any ([`Metrics::remove_engine_rank_metrics`]). Its callers hold
 /// the lock of the reports, under which every series is written.
 #[cold]
@@ -1986,57 +1984,12 @@ impl<G: Generation> WorkerMonitor<G> {
         true
     }
 
-    /// A successor can displace a row ahead of its eviction, and a same-worker
-    /// publication can drop or withdraw ranks. End departed series while the
-    /// displaced row still names them.
+    /// A successor can displace a row ahead of its eviction. End the old
+    /// series here while the row still names all its ranks, except those
+    /// a live writer writes ([`Self::clear_series`]).
     fn clear_replaced(&self, reports: &FxHashMap<String, PushedFile>, replaced: Vec<Replaced>) {
         for (worker, row) in replaced {
-            if self.load_state.is_current_incarnation(&worker) {
-                self.clear_departed_ranks(&worker, &row);
-            } else {
-                self.clear_series(reports, &worker, Some(&row));
-            }
-        }
-    }
-
-    #[cold]
-    fn clear_departed_ranks(&self, worker: &Arc<dyn Worker>, old: &WorkerLoadResponse) {
-        let current = self.load_state.current_engine_load(worker);
-        let live_ranks: FxHashSet<i32> = current
-            .as_deref()
-            .into_iter()
-            .flat_map(WorkerLoadResponse::current_ranks)
-            .map(|load| load.dp_rank)
-            .collect();
-        let check_surviving = !old.ranks_are_dp_ranks()
-            || current
-                .as_deref()
-                .is_some_and(|live| !live.ranks_are_dp_ranks());
-        let mut seen = FxHashSet::default();
-        let mut models = None;
-        let url = worker.url();
-        let role = registered_engine_role(*worker.worker_type());
-        for load in old.current_ranks() {
-            let rank = load.dp_rank;
-            if !seen.insert(rank) {
-                continue;
-            }
-            let alive = live_ranks.contains(&rank);
-            if alive && !check_surviving {
-                continue;
-            }
-            if !alive
-                && current
-                    .as_deref()
-                    .is_some_and(|live| partial_covers_rank(live, rank))
-            {
-                continue;
-            }
-            let models = models.get_or_insert_with(|| worker_model_ids(worker));
-            Metrics::remove_engine_rank_metrics(url, models, rank, role, |_, test| {
-                alive
-                    && (!test(old, role) || current.as_deref().is_some_and(|live| test(live, role)))
-            });
+            self.clear_series(reports, &worker, Some(&row));
         }
     }
 
@@ -2735,11 +2688,10 @@ impl<G: Generation> WorkerMonitor<G> {
     /// worker's series with the row it publishes. Another worker whose
     /// report stands at the URL with no record held is one for what that
     /// report carries, under its own model. A series is a live writer's
-    /// when its whole report passes the series' test over `current_ranks()`
-    /// (for an annotated rollup's capacity gauge, every current row of the
-    /// rank must be sized).
+    /// where an entry of the rank in its load carries the series' figure,
+    /// and a load can name a rank more than once: every entry is asked.
     /// The pair series carry the engine's role and no model: one is a live
-    /// writer's under the role a current row of the rank reports, whatever its model.
+    /// writer's under the role such an entry reports, whatever its model.
     /// A load series carries its model's label, and two models share one
     /// past the label cap: a writer's model is matched by that label.
     /// A report with a held record is no live writer: its worker was not
@@ -2794,12 +2746,19 @@ impl<G: Generation> WorkerMonitor<G> {
                     other,
                 )
             });
-        write_sentinel(worker, ended, |label, _rank, carries| {
+        write_sentinel(worker, ended, |label, rank, carries| {
+            // An entry is tested with its own writer's registered role,
+            // the one that writer's load series carry.
+            let holds = |loads: &[SchedulerLoadSnapshot], registered: &'static str| {
+                loads
+                    .iter()
+                    .any(|load| load.dp_rank == rank && carries(load, registered))
+            };
             row.as_ref().is_some_and(|(labels, registered, load)| {
                 label.is_none_or(|label| labels.iter().any(|own| **own == *label))
-                    && carries(load, registered)
+                    && holds(&load.loads, registered)
             }) || other.as_ref().is_some_and(|(own, registered, other)| {
-                label.is_none_or(|label| **own == *label) && carries(&other.report, registered)
+                label.is_none_or(|label| **own == *label) && holds(&other.report.loads, registered)
             })
         });
     }
