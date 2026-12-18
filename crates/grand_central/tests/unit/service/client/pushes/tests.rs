@@ -128,14 +128,8 @@ fn refused(generation: u64, error: &str) -> SpecAck {
     }
 }
 
-/// A pushed document runs under the engine's next number, whatever its
-/// bytes write and whatever number the controller pushed it under. The
-/// document the engine runs already is taken and not applied again, in
-/// either form and under any number. A document that differs is put in
-/// force under a number the controller used before. The engine's page
-/// follows: its gauge reads the engine's own number, each document put in
-/// force counts one applied, and the standing document pushed again
-/// counts as neither result.
+/// A pushed document runs under the engine's next number, whatever its bytes write and whatever
+/// number it was pushed under. The document the engine runs already is taken, not applied again.
 #[tokio::test]
 async fn a_pushed_document_runs_under_the_engines_own_number_and_is_answered() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -172,13 +166,8 @@ async fn a_pushed_document_runs_under_the_engines_own_number_and_is_answered() {
     assert_eq!(counted(&engine), (3, 3, 0));
 }
 
-/// A push the document's pass refuses is answered refused in the pass's
-/// own words, and the document before stands: one the stages refuse, one
-/// over the size bound, and one in a form that is neither name. A refusal
-/// of the host's own apply is answered the same way. The engine counts
-/// each push its pass refuses as one document refused. A refusal of the
-/// host's own is the engine's apply as a rule, which counts its own: this
-/// case's host refuses with no apply, so the engine counts nothing for it.
+/// A push the document's pass refuses is answered refused in the pass's own words, and the
+/// document before stands. The engine counts each such push as one document refused.
 #[tokio::test]
 async fn a_refused_push_is_answered_in_the_passs_own_words_and_the_document_stands() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -213,7 +202,8 @@ async fn a_refused_push_is_answered_in_the_passs_own_words_and_the_document_stan
     );
     assert_eq!(counted(&engine), (1, 1, 3), "three refused by the pass");
 
-    // A document the pass takes, which the host's own apply refuses.
+    // A document the pass takes, which the host's own apply refuses: this host refuses with no
+    // engine apply, so the engine counts nothing for it.
     push(&peer, 12, RANDOM.as_bytes(), "yaml");
     let said = refused(
         12,
@@ -328,12 +318,8 @@ async fn a_hello_states_no_digest_until_the_breaker_settings_are_named() {
     assert_eq!(next_hello(&mut peer).await.settings_digest, running(RANDOM));
 }
 
-/// A host's judge on the catalog a push is validated over
-/// ([`StageRegistry::judged_by`](crate::stages::StageRegistry::judged_by))
-/// is asked ahead of the validator. A pushed document the judge refuses
-/// is answered refused in the judge's words: the controller is sent the
-/// host's own reason. Nothing reaches the host's apply, and the document
-/// the engine runs stays. A document the judge takes is put in force.
+/// A host's judge (`StageRegistry::judged_by`) is asked ahead of the validator. A document it
+/// refuses is answered refused in the judge's words, and the engine's document stays.
 #[tokio::test]
 async fn a_push_the_hosts_judge_refuses_is_answered_in_the_judges_words() {
     use crate::{
@@ -376,10 +362,9 @@ async fn a_push_the_hosts_judge_refuses_is_answered_in_the_judges_words() {
     assert_eq!((runs(&engine).0, puts.load(Relaxed)), (2, 1));
 }
 
-/// A reader that starts behind a push reads that push first: a host
-/// spawns its reader behind its link's first session. The host is handed
-/// the document by value, under the engine's number, and the reader's
-/// future crosses threads where the host's own call does.
+/// A reader that starts behind a push reads that push first: a host spawns its reader behind its
+/// link's first session. The host is handed the document by value; the reader's future crosses
+/// threads where the host's own call does.
 #[tokio::test]
 async fn a_reader_that_starts_behind_a_push_reads_it_and_hands_the_document_on() {
     fn crosses_threads<T: Send>(_: &T) {}
@@ -428,16 +413,8 @@ async fn pushed_under(catalog: Arc<StageRegistry>, text: &str) -> (SpecAck, usiz
     (answer, puts.load(Relaxed), runs(&engine).0)
 }
 
-/// A document that states a sessions rule beside a match on a fact of the
-/// request, on one of the two bindings a model's requests can take, as a
-/// controller that takes one pushes it. A host whose catalog does not say
-/// that it keys a request by the request's own binding refuses the push:
-/// by the later binding's rule, in the validator's words, which name the
-/// earlier binding, with one warning, and the
-/// document it ran stands. Such a host may read a key's sources by the
-/// model, and would read none there. A host that says the word puts the
-/// document in force. With the rule on both bindings the two name one key,
-/// and the host that says no word puts that document in force too.
+/// A host whose catalog does not say that it keys a request by the request's own binding refuses a
+/// sessions rule beside a request-fact match on one of two bindings; the document it ran stands.
 #[tokio::test]
 async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
     use crate::{document::spec::SpecError, tests::logs::CapturedLogs};
@@ -460,8 +437,9 @@ async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
             .count()
     };
 
-    // The refusal is the validator's, as not in this build: it names the
-    // later binding's rule, and the place of the earlier binding.
+    // The refusal is the validator's, as not in this build: it names the later binding's rule, and
+    // the place of the earlier binding. Such a host may read a key's sources by the model, and
+    // would read none there.
     let read = Format::Yaml
         .read(RULED.as_bytes())
         .expect("the fixture reads");
@@ -490,9 +468,8 @@ const AUTO: &str = "apiVersion: smg.policy/v1\n\
     - by: admission\n      requests_per_minute: 600\n\
     bindings:\n- profile: default\n  admission: shared\n";
 
-/// One host under `catalog` whose controller pushes `text` under the
-/// number 3 and states no count: whether its engine awaits a count of
-/// hosts behind the push that it took. The controller's welcome tells a
+/// One host under `catalog` whose controller pushes `text` under the number 3 and states no count:
+/// whether its engine awaits a count of hosts behind the push that it took. The welcome tells a
 /// grace period, so the link's wait for a first count outlasts the case.
 async fn awaits_under(catalog: Arc<StageRegistry>, text: &str) -> bool {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -507,11 +484,8 @@ async fn awaits_under(catalog: Arc<StageRegistry>, text: &str) -> bool {
     engine.awaits_hosts()
 }
 
-/// A host whose catalog does not say that it states a count of hosts takes
-/// a pushed [`AUTO`] as one host alone: its engine awaits no count. A host
-/// that says the word takes the push too, and its engine awaits the first
-/// count. A document that leaves `share` out reads the same under each:
-/// `auto` is the value of an admission that writes none.
+/// A host whose catalog does not say that it states a count of hosts takes a pushed [`AUTO`] as one
+/// host alone and awaits no count; a host that says the word awaits the first count.
 #[tokio::test]
 async fn a_host_that_states_no_count_of_hosts_takes_a_pushed_share_of_auto_as_one_host() {
     let unwritten = AUTO.replace("    share: auto\n", "");
@@ -523,23 +497,15 @@ async fn a_host_that_states_no_count_of_hosts_takes_a_pushed_share_of_auto_as_on
     }
 }
 
-/// A host that started under its controller's own document, pushed to it
-/// twice, in three shapes. Under [`AUTO`] the start read `auto` as one host
-/// alone, over stages that state no count of hosts. Under a reader whose
-/// stages state the count, that document's first push is put in force,
-/// under the engine's next number: its `auto` follows the count from
-/// there, and the engine awaits a first one. Under a reader whose stages
-/// state no count the first push is no change: the host is one host alone
-/// still. A document whose admission writes a number has no `auto`, and
-/// its first push is no change under either reader. In every shape the
-/// second push is the document that the engine runs, and nothing is
-/// applied.
+/// A host that started under its controller's own document, pushed to it twice, in three shapes:
+/// the second push is the document that the engine runs, and nothing is applied.
 #[tokio::test]
 async fn a_hosts_own_document_pushed_to_it_follows_the_count_where_its_start_stood_alone() {
     let numbered = AUTO.replace("share: auto", "share: 0.5");
     assert_ne!(numbered, AUTO, "the fixture writes the word");
-    // The document, whether the reader's stages state the count, and
-    // whether the first push is put in force.
+    // The document, whether the reader's stages state the count, and whether the first push is put
+    // in force. Under `AUTO` only a reader whose stages state the count changes it: the start read
+    // `auto` as one host alone. A document whose admission writes a number has no `auto`.
     let shapes = [
         (AUTO, true, true),
         (AUTO, false, false),
@@ -600,12 +566,9 @@ async fn stated(engine: &InProcess, count: u64, mut reading: impl Future<Output 
     timeout(WAIT, shown).await.expect("the count in time");
 }
 
-/// The reader states the controller's count of gateways to the engine as
-/// its count of hosts. At its start it states the count that the link read
-/// ahead of it. Behind that it states each count that a frame tells: in a
-/// frame with no member, and beside a push, whose document is put in force
-/// under it. A frame that states none states nothing to the engine: the
-/// count before stands.
+/// The reader states the controller's count of gateways to the engine as its count of hosts: first
+/// the count the link read ahead of it, then each a frame tells. A frame that states none leaves
+/// the count before as it stands.
 #[tokio::test]
 async fn the_reader_states_the_controllers_count_of_gateways_to_the_engine() {
     use std::cell::Cell;
@@ -647,14 +610,8 @@ async fn the_reader_states_the_controllers_count_of_gateways_to_the_engine() {
     assert_eq!((at_the_put.get(), hosts(&engine)), (5, 5));
 }
 
-/// A gateway that held a count keeps it where a new leader states none.
-/// The gateway comes fresh: it takes a pushed `share: auto` with no count
-/// and awaits one, until the engine's upkeep behind the first. Then the
-/// link's next session stands under a later term, and neither its welcome
-/// nor its push states a count, as a leader's frames state none for one
-/// grace period behind its take. The document that it pushes stands at the
-/// count that the leader before told, from its start: the engine awaits
-/// nothing. The new leader's first count takes the place of that one.
+/// A gateway that held a count keeps it where a new leader states none: its engine awaits nothing.
+/// The new leader's first count takes the place of that one.
 #[tokio::test]
 async fn a_gateway_that_held_a_count_keeps_it_where_a_new_leader_states_none() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -675,7 +632,8 @@ async fn a_gateway_that_held_a_count_keeps_it_where_a_new_leader_states_none() {
     engine.upkeep(Instant::now());
     assert!(!engine.awaits_hosts());
 
-    // A later term: the link's next session stands under it.
+    // A later term: the link's next session stands under it, and a leader's frames state no count
+    // for one grace period behind its take.
     let later = TERM + 1;
     peer.controller(later, None);
     let read = async {
@@ -698,13 +656,9 @@ async fn a_gateway_that_held_a_count_keeps_it_where_a_new_leader_states_none() {
     stated(&engine, 2, &mut reading).await;
 }
 
-/// A gateway under a controller of a build before the field: no frame of
-/// it states a count, its welcome's among them. The link reads one host
-/// off that welcome, and the reader states it at its start. So the engine
-/// takes a pushed [`AUTO`] as one host alone and awaits nothing, from the
-/// document's first request. In the other direction a gateway of a build
-/// before the field reads past it
-/// (`a_frame_states_a_count_of_gateways_and_an_older_peer_reads_past_it`).
+/// Under a controller of a build before the count field the engine takes a pushed [`AUTO`] as one
+/// host alone and awaits nothing. Reverse:
+/// `a_frame_states_a_count_of_gateways_and_an_older_peer_reads_past_it`.
 #[tokio::test]
 async fn a_gateway_under_a_controller_that_states_no_count_is_one_host_from_its_welcome() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -735,11 +689,8 @@ async fn polled(reading: &mut (impl Future<Output = ()> + Unpin)) {
     }
 }
 
-/// A gateway under a controller that holds no count yet: its welcome
-/// states 0, as a leader's does for one grace period behind its take. The
-/// engine takes a pushed [`AUTO`] and awaits the count while that session
-/// stands, however long: no time makes it one host. The count that comes
-/// is stated to the engine, which awaits nothing from its next upkeep.
+/// A controller that holds no count yet states 0 in its welcome: the engine takes a pushed [`AUTO`]
+/// and awaits the count while that session stands, however long: no time makes it one host.
 #[tokio::test(start_paused = true)]
 async fn a_gateway_awaits_the_count_of_a_controller_that_holds_none_yet() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -771,12 +722,8 @@ async fn a_gateway_awaits_the_count_of_a_controller_that_holds_none_yet() {
     assert!(!engine.awaits_hosts());
 }
 
-/// A gateway whose controller left ahead of its first count: the session
-/// ends while the link holds none, and no controller welcomes the next.
-/// The engine awaits the count for one grace period more, the welcome's
-/// own. Then the link holds one host and the reader states it: from its
-/// next upkeep the engine awaits nothing and takes the whole. So no outage
-/// of a controller keeps a request out for good.
+/// A controller that left ahead of its first count: the engine awaits one for a grace period more,
+/// then takes the whole as one host, so no outage of a controller keeps a request out for good.
 #[tokio::test(start_paused = true)]
 async fn a_gateway_whose_controller_left_ahead_of_a_count_is_one_host_a_grace_period_later() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
