@@ -17,17 +17,14 @@
 //!
 //! A value has no cap: it may be as long as the call. The call's text ends where its trailer
 //! begins, which is known only when a closing terminal comes, so the reader keeps the trailer's
-//! search over the bytes after the last parameter; when the region closes, what is still
-//! undecided before the trailer is decided as `finditer` decides it at the end of the text, and the
-//! arguments' object is closed. The stream's stop, where the table says it closes the call, closes
-//! it wherever the trailer stands: the template's reader closes a region at the end of its text
-//! whether or not the closing pattern matched, and `finditer` passes over a trailer the stream
-//! never finished, or a closing terminal given back to the call, as over any text no parameter
-//! takes. When the stream cuts the region, it closes the same way at the end of what arrived, as
-//! the template's reader closes a region at the end of its text: what is undecided is decided,
-//! the bytes the search passed over are dropped as wrapping, the arguments' object is closed over
-//! the parameters that finished, and the bytes of a parameter the cut left open go to the call,
-//! which says the cut once before the call's end.
+//! search over the bytes after the last parameter. When the region closes, what is still
+//! undecided before the trailer is decided as `finditer` decides it at the end of the text, and
+//! the arguments' object is closed. The stream's stop, where the table says it closes the call,
+//! closes it wherever the trailer stands: the template's reader closes a region at the end of its
+//! text whether or not the closing pattern matched, and `finditer` passes over a trailer the
+//! stream never finished, or a closing terminal given back to the call, as over any text no
+//! parameter takes. A region the stream cuts closes the same way at the end of what arrived
+//! ([`Params::finish`]).
 
 use std::collections::HashSet;
 
@@ -67,8 +64,7 @@ pub(crate) struct Params {
     name: String,
     /// The keys written, for a reader that keeps the first of two: a list while they are few.
     keys: Vec<String>,
-    /// The keys written once the list is full: a set, so that a key is found among many in one
-    /// step.
+    /// The keys written once the list is full: a set, so a key is found among many in one step.
     many: HashSet<String>,
     search: Search,
     /// The character before the bytes the search holds, which a `\b` at a tag's start reads.
@@ -136,9 +132,8 @@ impl Params {
         }
     }
 
-    /// Append the next bytes of the call and push the parameters they complete: at most
-    /// [`PIECE`] bytes at a time, as a stream hands them, so that what the search holds behind a
-    /// parameter stays within a piece.
+    /// Append the next bytes of the call and push the parameters they complete, in pieces of at
+    /// most [`PIECE`] bytes.
     pub(crate) fn feed(&mut self, bytes: &str, declared: &Declared, out: &mut Events) {
         let mut rest = bytes;
         loop {
@@ -151,7 +146,6 @@ impl Params {
         }
     }
 
-    /// One piece of the call's bytes: the parameters it completes are pushed.
     fn feed_piece(&mut self, bytes: &str, declared: &Declared, out: &mut Events) {
         if !self.shape.trailer.0.is_empty() {
             let (shape, before) = (self.shape, self.floor_before);
@@ -205,13 +199,12 @@ impl Params {
         trailer.to_string()
     }
 
-    /// The stream cut the region: it closes as the template's reader closes a region at the end
-    /// of its text. What is undecided is decided as at the end of the text, the bytes the search
-    /// passed over are dropped as wrapping, and the arguments' object is closed over the
-    /// parameters that finished, `{}` where none did. Returns the bytes of a parameter the cut
-    /// left open (a tag the text ended inside, or a start of the trigger), neither written nor
-    /// dropped here: the call reports them with the cut. Empty when the cut fell between
-    /// parameters.
+    /// The stream cut the region: it closes as the template's reader does at the end of its text.
+    /// What is undecided is decided as at the end of the text, the bytes the search passed over
+    /// are dropped as wrapping, and the arguments' object is closed over the parameters that
+    /// finished, `{}` where none did. Returns the bytes of a parameter the cut left open (a tag
+    /// the text ended inside, or a start of the trigger), neither written nor dropped here: the
+    /// call reports them with the cut. Empty when the cut fell between parameters.
     pub(crate) fn finish(mut self, declared: &Declared, out: &mut Events) -> String {
         let held = self.take_held();
         let open = self.settle(&held, declared, out).to_owned();
@@ -229,7 +222,6 @@ impl Params {
         });
     }
 
-    /// The bytes the search holds, taken.
     fn take_held(&mut self) -> String {
         match std::mem::replace(&mut self.search, Search::Scanning(String::new())) {
             Search::Scanning(tail) => tail,
@@ -333,7 +325,7 @@ impl Params {
 
     /// Whether `key` was written before in this call; a key that was not is kept as written. The
     /// first [`LISTED`] keys are a list that is walked, and past them every key is found in the
-    /// set in one step. A test counts the steps.
+    /// set in one step.
     fn written_before(&mut self, key: &str) -> bool {
         if self.many.is_empty() {
             let listed = self.keys.iter().any(|written| {
@@ -443,8 +435,7 @@ thread_local! {
     pub(crate) static BEHIND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Splits `held` at `at` and returns what stood behind it: the bytes the search goes on with. A
-/// test counts them.
+/// Splits `held` at `at` and returns what stood behind it: the bytes the search goes on with.
 fn behind(held: &mut String, at: usize) -> String {
     let rest = held.split_off(at);
     #[cfg(test)]
