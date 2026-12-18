@@ -559,12 +559,13 @@ async fn a_policy_reload_that_turns_on_events_opens_kv_streams() {
 
     use crate::workflow::steps::shared::UpdatePoliciesStep;
 
-    let file = spec_file("routing.yaml", ROTATES);
     let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(PolicySpec::preset("round_robin").expect("round_robin preset")),
         disable_load_monitoring: true,
         ..RouterConfig::default()
     };
-    let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+    let start = AppContext::from_config(settings, 60, None, None);
     let app = Box::pin(start).await.expect("the gateway starts");
     let monitor = app
         .kv_event_monitor
@@ -621,12 +622,13 @@ async fn a_policy_reload_reconciles_load_and_event_streams_idempotently() {
     use crate::workflow::steps::shared::UpdatePoliciesStep;
 
     const URL: &str = "grpc://127.0.0.1:2";
-    let file = spec_file("routing.yaml", ROTATES);
     let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(PolicySpec::preset("round_robin").expect("round_robin preset")),
         disable_load_monitoring: true,
         ..RouterConfig::default()
     };
-    let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+    let start = AppContext::from_config(settings, 60, None, None);
     let app = Box::pin(start).await.expect("the gateway starts");
     let monitor = app
         .kv_event_monitor
@@ -730,14 +732,13 @@ async fn a_policy_reload_swapping_events_between_sides_retires_before_opening() 
         doc
     };
 
-    let initial_json = serde_json::to_string(&build_spec("cache_aware", "round_robin", 1))
-        .expect("serializable spec");
-    let file = spec_file("routing.json", &initial_json);
     let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(build_spec("cache_aware", "round_robin", 1)),
         disable_load_monitoring: true,
         ..RouterConfig::default()
     };
-    let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+    let start = AppContext::from_config(settings, 60, None, None);
     let app = Box::pin(start).await.expect("the gateway starts");
     let monitor = app
         .kv_event_monitor
@@ -867,14 +868,13 @@ async fn reconcile_kv_streams_rechecks_policy_generation_after_concurrent_reload
     use crate::workflow::steps::shared::reconcile_kv_streams;
 
     const URL: &str = "grpc://127.0.0.1:23";
-    let initial = PolicySpec::preset("power_of_two").expect("power_of_two preset");
-    let initial_json = serde_json::to_string(&initial).expect("serializable spec");
-    let file = spec_file("routing.json", &initial_json);
     let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(PolicySpec::preset("power_of_two").expect("power_of_two preset")),
         disable_load_monitoring: true,
         ..RouterConfig::default()
     };
-    let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+    let start = AppContext::from_config(settings, 60, None, None);
     let app = Box::pin(start).await.expect("the gateway starts");
     let monitor = app
         .kv_event_monitor
@@ -972,14 +972,13 @@ async fn consecutive_reloads_refresh_registry_snapshot_before_opening_events() {
         doc
     };
 
-    let initial_json = serde_json::to_string(&build_spec("cache_aware", "cache_aware", 1))
-        .expect("serializable spec");
-    let file = spec_file("routing.json", &initial_json);
     let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(build_spec("cache_aware", "cache_aware", 1)),
         disable_load_monitoring: true,
         ..RouterConfig::default()
     };
-    let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+    let start = AppContext::from_config(settings, 60, None, None);
     let app = Box::pin(start).await.expect("the gateway starts");
     let monitor = app
         .kv_event_monitor
@@ -1110,8 +1109,8 @@ async fn consecutive_reloads_refresh_registry_snapshot_before_opening_events() {
 
 /// If a mesh peer replaces a retiring prefill worker in place while
 /// `retire_unheld` is paused on another model's removal, `reconcile_kv_streams`
-/// must restart on the membership change so the superseded prefill's Events
-/// stream is retired before decode workers enroll at the 1,024-worker cap.
+/// must still retire the superseded prefill's Events stream before decode
+/// workers enroll at the 1,024-worker cap.
 #[tokio::test]
 async fn in_place_mesh_replacement_during_sweep_restarts_before_opening_events() {
     use smg_grand_central::document::PolicySpec;
@@ -1133,14 +1132,13 @@ async fn in_place_mesh_replacement_during_sweep_restarts_before_opening_events()
         doc
     };
 
-    let initial_json = serde_json::to_string(&build_spec("cache_aware", "round_robin", 1))
-        .expect("serializable spec");
-    let file = spec_file("routing.json", &initial_json);
     let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(build_spec("cache_aware", "round_robin", 1)),
         disable_load_monitoring: true,
         ..RouterConfig::default()
     };
-    let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+    let start = AppContext::from_config(settings, 60, None, None);
     let app = Box::pin(start).await.expect("the gateway starts");
     let monitor = app
         .kv_event_monitor
@@ -1300,6 +1298,301 @@ async fn in_place_mesh_replacement_during_sweep_restarts_before_opening_events()
         monitor.subscription_kind(PREFILL_URL).await,
         Some(SubscriptionKind::Loads),
         "replaced prefill must downgrade to Loads before decode enrolls"
+    );
+    monitor.stop().await;
+}
+
+/// Unrelated model-card refreshes on another model must not discard the bulk
+/// reconciliation pass and starve stable workers from opening `Events` streams.
+#[tokio::test]
+async fn unrelated_model_refresh_churn_does_not_starve_event_stream_opening() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::kv_events::SubscriptionKind;
+
+    use crate::workflow::steps::shared::reconcile_kv_streams;
+
+    let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(PolicySpec::preset("cache_aware").expect("cache_aware preset")),
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+
+    const TARGET_URL: &str = "grpc://127.0.0.1:40";
+    let target: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(TARGET_URL)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    app.worker_registry
+        .register(Arc::clone(&target))
+        .expect("target registers");
+
+    // Register enough non-streaming workers on an unrelated model so Pass 1
+    // exceeds Tokio's 128-poll cooperative budget and yields to the refresh task.
+    let mut unrelated = None;
+    for i in 0..150u16 {
+        let http: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 5000 + i))
+                .model(ModelCard::new("other-model"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .health_config(no_health_check())
+                .build(),
+        );
+        app.worker_registry
+            .register(Arc::clone(&http))
+            .expect("http worker registers");
+        if unrelated.is_none() {
+            unrelated = Some(http);
+        }
+    }
+    let unrelated = unrelated.expect("unrelated worker registered");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let registry = Arc::clone(&app.worker_registry);
+    let stop_flag = Arc::clone(&stop);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test task joined right after timeout"
+    )]
+    let churn = tokio::spawn(async move {
+        let mut generation = 0u64;
+        while !stop_flag.load(Ordering::Relaxed) {
+            generation += 1;
+            registry.refresh_models(
+                &unrelated,
+                vec![ModelCard::new(format!("other-card-{generation}"))],
+            );
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let completed = tokio::time::timeout(
+        Duration::from_secs(2),
+        reconcile_kv_streams(
+            &app.policy_registry,
+            &app.worker_registry,
+            monitor,
+            app.worker_monitor.as_deref(),
+        ),
+    )
+    .await;
+    stop.store(true, Ordering::Relaxed);
+    let _ = churn.await;
+
+    assert!(
+        completed.is_ok(),
+        "unrelated model-card refreshes must not stall reconcile_kv_streams"
+    );
+    assert_eq!(
+        monitor.subscription_kind(TARGET_URL).await,
+        Some(SubscriptionKind::Events),
+        "stable worker must open its Events stream despite unrelated fleet churn"
+    );
+    monitor.stop().await;
+}
+
+/// A registered worker whose `url_to_id` binding was dropped by a concurrent
+/// `release_reservation` must not trap `reconcile_kv_streams` in an endless retry.
+#[tokio::test]
+async fn worker_without_url_binding_does_not_trap_reconciliation() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Weak,
+    };
+
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{
+            basic::{BasicWorker, WorkerMetadata},
+            error::WorkerResult,
+        },
+        kv_events::SubscriptionKind,
+    };
+
+    use crate::{
+        routers::common::snapshot::WorkerRegistry, workflow::steps::shared::reconcile_kv_streams,
+    };
+
+    #[derive(Debug)]
+    struct OrphanedUrlWorker {
+        inner: BasicWorker,
+        registry: Weak<WorkerRegistry>,
+        released: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for OrphanedUrlWorker {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn models(&self) -> Vec<ModelCard> {
+            // Reproduces the `release_reservation` race between the `url_to_id`
+            // binding check and `workers.insert` inside `register_inner`.
+            if !self.released.swap(true, Ordering::AcqRel) {
+                if let Some(registry) = self.registry.upgrade() {
+                    registry.release_reservation(self.inner.url());
+                }
+            }
+            self.inner.models()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(PolicySpec::preset("cache_aware").expect("cache_aware preset")),
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+
+    const ORPHAN_URL: &str = "http://127.0.0.1:41";
+    const TARGET_URL: &str = "grpc://127.0.0.1:42";
+    let _reserved = app.worker_registry.reserve_id_for_url(ORPHAN_URL);
+    let orphan: Arc<dyn Worker> = Arc::new(OrphanedUrlWorker {
+        inner: BasicWorkerBuilder::new(ORPHAN_URL)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(no_health_check())
+            .build(),
+        registry: Arc::downgrade(&app.worker_registry),
+        released: AtomicBool::new(false),
+    });
+    let orphan_id = app
+        .worker_registry
+        .register(orphan)
+        .expect("orphan registers under reserved id");
+    assert!(
+        app.worker_registry.get(&orphan_id).is_some(),
+        "orphan worker must remain registered by id"
+    );
+    assert!(
+        app.worker_registry.get_by_url(ORPHAN_URL).is_none(),
+        "release_reservation must have dropped the URL binding"
+    );
+
+    let target: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(TARGET_URL)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    app.worker_registry
+        .register(Arc::clone(&target))
+        .expect("target registers");
+
+    let completed = tokio::time::timeout(
+        Duration::from_secs(2),
+        reconcile_kv_streams(
+            &app.policy_registry,
+            &app.worker_registry,
+            monitor,
+            app.worker_monitor.as_deref(),
+        ),
+    )
+    .await;
+    assert!(
+        completed.is_ok(),
+        "missing URL binding must not trap reconcile_kv_streams in an endless retry"
+    );
+    assert_eq!(
+        monitor.subscription_kind(TARGET_URL).await,
+        Some(SubscriptionKind::Events),
+        "target worker must still open its Events stream"
     );
     monitor.stop().await;
 }
