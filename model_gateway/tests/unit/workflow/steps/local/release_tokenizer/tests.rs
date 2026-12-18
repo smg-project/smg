@@ -197,13 +197,18 @@ async fn an_operators_tokenizer_under_a_workers_model_stays() {
     );
 }
 
-/// Release checks only the primary model because registration loads only under that name.
+/// Release checks every advertised model because registration autoloads under each advertised ID;
+/// operator entries for listed models still stay.
 #[tokio::test]
-async fn a_model_a_worker_only_lists_keeps_its_entry() {
+async fn a_multi_model_worker_releases_every_advertised_worker_loaded_entry() {
     let app_context = app_context();
     let endpoint: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://e:8000")
-            .models(vec![ModelCard::new("a"), ModelCard::new("b")])
+            .models(vec![
+                ModelCard::new("a"),
+                ModelCard::new("b"),
+                ModelCard::new("c"),
+            ])
             .label("tokenizer_path", "/tok/shared")
             .connection_mode(ConnectionMode::Grpc)
             .build(),
@@ -211,6 +216,7 @@ async fn a_model_a_worker_only_lists_keeps_its_entry() {
     app_context.worker_registry.register(Arc::clone(&endpoint));
     worker_tokenizer(&app_context, "a", "/tok/shared").await;
     worker_tokenizer(&app_context, "b", "/tok/shared").await;
+    tokenizer(&app_context, "c", "/tok/operator").await;
 
     remove(&app_context, endpoint).await;
     assert!(
@@ -218,8 +224,12 @@ async fn a_model_a_worker_only_lists_keeps_its_entry() {
         "no worker serves the primary any more"
     );
     assert!(
-        app_context.tokenizer_registry.contains("b"),
-        "a listed model's entry is not the endpoint's to release"
+        !app_context.tokenizer_registry.contains("b"),
+        "no worker serves the secondary worker-loaded model any more"
+    );
+    assert!(
+        app_context.tokenizer_registry.contains("c"),
+        "an operator entry for a listed model stays"
     );
 }
 
@@ -634,4 +644,194 @@ async fn a_release_under_a_put_backs_load_of_the_same_entry_takes_nothing() {
         "the put-back's entry is there under its own id"
     );
     assert_eq!(app_context.tokenizer_registry.len(), 1);
+}
+
+/// An HTTP worker whose model list refreshes from `[a]` to `[b]` stays indexed under `a`
+/// (`WorkerRegistry::refresh_models`). Removing it empties `a` from the index, so
+/// `ReleaseTokenizerStep` must release `a`'s worker-loaded tokenizer too.
+#[tokio::test]
+async fn removing_a_refreshed_worker_releases_its_registered_models_tokenizer() {
+    let app_context = app_context();
+    let grpc = worker(&app_context, "grpc://w1:30000", "a", "/tok/a");
+    let http = bare_http_worker(&app_context, "http://w2:8000", "a");
+    worker_tokenizer(&app_context, "a", "/tok/a").await;
+
+    remove(&app_context, grpc).await;
+    assert!(
+        app_context.tokenizer_registry.contains("a"),
+        "the HTTP worker still keeps model a indexed"
+    );
+
+    assert!(app_context
+        .worker_registry
+        .refresh_models(&http, vec![ModelCard::new("b")]));
+    assert!(app_context.worker_registry.contains_model("a"));
+
+    remove(&app_context, http).await;
+    assert!(!app_context.worker_registry.contains_model("a"));
+    assert!(
+        !app_context.tokenizer_registry.contains("a"),
+        "removing the refreshed worker must release its registered model's tokenizer"
+    );
+}
+
+/// Both `WorkerEvent::Removed` and `WorkerEvent::Replaced` must release the worker-loaded
+/// tokenizer of a registered model that a `refresh_models` call dropped from the worker's
+/// live list.
+#[tokio::test]
+async fn worker_events_release_registered_model_tokenizer_after_refresh() {
+    use std::time::Duration;
+
+    use crate::workflow::worker_events::spawn_worker_event_reactions;
+
+    let app_context = app_context();
+    spawn_worker_event_reactions(&app_context);
+    settle().await;
+
+    // Removed path: registered with [a], refreshed to [b], then removed.
+    let removed_worker = bare_http_worker(&app_context, "http://w-rem:8000", "a");
+    worker_tokenizer(&app_context, "a", "/tok/a").await;
+    assert!(app_context
+        .worker_registry
+        .refresh_models(&removed_worker, vec![ModelCard::new("b")]));
+    app_context
+        .worker_registry
+        .remove_by_url(removed_worker.url());
+
+    let released_on_remove = tokio::time::timeout(Duration::from_millis(500), async {
+        while app_context.tokenizer_registry.contains("a") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        released_on_remove.is_ok(),
+        "WorkerEvent::Removed must release refreshed-away model a's tokenizer"
+    );
+
+    // Replaced path: registered with [c], refreshed to [d], then replaced by [e].
+    let old_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w-rep:8000")
+            .model(ModelCard::new("c"))
+            .connection_mode(ConnectionMode::Http)
+            .build(),
+    );
+    let id = app_context
+        .worker_registry
+        .register(Arc::clone(&old_worker))
+        .expect("register old worker");
+    worker_tokenizer(&app_context, "c", "/tok/c").await;
+    assert!(app_context
+        .worker_registry
+        .refresh_models(&old_worker, vec![ModelCard::new("d")]));
+
+    let new_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w-rep:8000")
+            .model(ModelCard::new("e"))
+            .connection_mode(ConnectionMode::Http)
+            .build(),
+    );
+    assert!(app_context.worker_registry.replace(&id, new_worker));
+
+    let released_on_replace = tokio::time::timeout(Duration::from_millis(500), async {
+        while app_context.tokenizer_registry.contains("c") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        released_on_replace.is_ok(),
+        "WorkerEvent::Replaced must release refreshed-away model c's tokenizer"
+    );
+}
+
+/// Replacing a canonical secondary model with an alias of another model must release the
+/// stale canonical tokenizer across both `WorkerEvent::Replaced` and `ReleaseTokenizerStep`.
+#[tokio::test]
+async fn replacing_a_secondary_model_with_an_alias_releases_its_stale_tokenizer() {
+    use std::time::Duration;
+
+    use crate::workflow::worker_events::spawn_worker_event_reactions;
+
+    let app_context = app_context();
+    spawn_worker_event_reactions(&app_context);
+    settle().await;
+
+    // Event-driven replacement: [a, b] replaced by [c] with alias b -> c.
+    let old_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-alias:30000")
+            .models(vec![ModelCard::new("a"), ModelCard::new("b")])
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    let id = app_context
+        .worker_registry
+        .register(Arc::clone(&old_worker))
+        .expect("register multi-model worker");
+    worker_tokenizer(&app_context, "a", "/tok/a").await;
+    worker_tokenizer(&app_context, "b", "/tok/b").await;
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-alias:30000")
+            .model(ModelCard::new("c").with_alias("b"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    assert!(app_context.worker_registry.replace(&id, replacement));
+    assert!(
+        app_context.worker_registry.contains_model("b"),
+        "b now resolves as an alias of c"
+    );
+
+    let released = tokio::time::timeout(Duration::from_millis(500), async {
+        while app_context.tokenizer_registry.contains("b") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        released.is_ok(),
+        "stale worker-loaded tokenizer for secondary model b must be released when b becomes an alias"
+    );
+
+    // Direct local removal path (`ReleaseTokenizerStep::candidates` + `release`):
+    // use a fresh context without event reactions so only the step can release d.
+    let step_context = self::app_context();
+    let aliased_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-alias-e:30000")
+            .model(ModelCard::new("e").with_alias("d"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    let canonical_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-canon-d:30000")
+            .model(ModelCard::new("d"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    step_context
+        .worker_registry
+        .register(Arc::clone(&canonical_worker))
+        .expect("register canonical d");
+    worker_tokenizer(&step_context, "d", "/tok/d").await;
+
+    let mut ctx = remove_from_registries(&step_context, canonical_worker).await;
+    step_context
+        .worker_registry
+        .register(aliased_worker)
+        .expect("register e aliasing d");
+    assert!(step_context.worker_registry.contains_model("d"));
+    assert!(
+        step_context.tokenizer_registry.contains("d"),
+        "only the release step may drop d"
+    );
+
+    ReleaseTokenizerStep
+        .execute(&mut ctx)
+        .await
+        .expect("release step runs");
+    assert!(
+        !step_context.tokenizer_registry.contains("d"),
+        "ReleaseTokenizerStep must release d when only alias d -> e remains"
+    );
 }

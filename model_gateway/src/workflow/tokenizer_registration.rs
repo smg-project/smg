@@ -86,6 +86,8 @@ pub enum TokenizerLoadFailure {
     Removed,
 }
 
+const NO_ELIGIBLE_WORKER_ERR: &str = "No ready or pending gRPC worker available to fetch tokenizer";
+
 impl TokenizerLoadFailure {
     /// Expose only the failure class in responses. Paths and error text belong in the gateway log.
     pub fn reason(&self) -> &'static str {
@@ -96,6 +98,10 @@ impl TokenizerLoadFailure {
             Self::Failed(_) => "the load failed; see the gateway log",
             Self::Removed => "the tokenizer was removed; register one again",
         }
+    }
+
+    pub(crate) fn lacked_eligible_worker(&self) -> bool {
+        matches!(self, Self::Failed(error) if error.contains(NO_ELIGIBLE_WORKER_ERR))
     }
 }
 
@@ -149,6 +155,39 @@ impl TokenizerLoadFailures {
         let newly = state.failure.as_ref() != Some(&failure);
         state.failure = Some(failure);
         newly
+    }
+
+    /// Record [`TokenizerLoadFailure::NoSource`] unless a load is in flight or an
+    /// existing failure is awaiting an eligible worker.
+    pub(crate) fn record_no_source(&self, model: &str) -> bool {
+        let mut state = self.by_model.entry(model.to_string()).or_default();
+        if state.in_flight > 0
+            || state
+                .failure
+                .as_ref()
+                .is_some_and(TokenizerLoadFailure::lacked_eligible_worker)
+        {
+            return false;
+        }
+        let newly = state.failure != Some(TokenizerLoadFailure::NoSource);
+        state.failure = Some(TokenizerLoadFailure::NoSource);
+        newly
+    }
+
+    pub(crate) fn restart_if_failed(
+        &self,
+        model: &str,
+        predicate: impl FnOnce(&TokenizerLoadFailure) -> bool,
+    ) -> bool {
+        let Some(mut state) = self.by_model.get_mut(model) else {
+            return false;
+        };
+        if state.in_flight > 0 || !state.failure.as_ref().is_some_and(predicate) {
+            return false;
+        }
+        state.in_flight += 1;
+        state.failure = None;
+        true
     }
 
     /// Clear the failure after success. Returns whether there was one.
@@ -513,13 +552,32 @@ fn try_load_multimodal_config(tokenizer_dir: &std::path::Path) -> Option<Multimo
     ))
 }
 
+pub(crate) fn status_serves_tokenizer_bundle(status: WorkerStatus) -> bool {
+    match status {
+        WorkerStatus::Ready | WorkerStatus::Pending => true,
+        WorkerStatus::NotReady | WorkerStatus::Failed | WorkerStatus::Draining => false,
+    }
+}
+
+pub(crate) fn serves_tokenizer_bundle(worker: &dyn Worker) -> bool {
+    *worker.connection_mode() == ConnectionMode::Grpc
+        && status_serves_tokenizer_bundle(worker.status())
+}
+
+pub(crate) fn has_eligible_tokenizer_worker(registry: &WorkerRegistry, model_id: &str) -> bool {
+    registry
+        .get_by_model(model_id)
+        .iter()
+        .any(|worker| serves_tokenizer_bundle(worker.as_ref()))
+}
+
 /// Lists the model's ready gRPC workers, then its pending ones. A newly
 /// registered worker can serve its tokenizer before health checks promote it.
 fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker>> {
     let mut ready = Vec::new();
     let mut pending = Vec::new();
     for worker in registry.get_by_model(model_id).iter() {
-        if *worker.connection_mode() != ConnectionMode::Grpc {
+        if !serves_tokenizer_bundle(worker.as_ref()) {
             continue;
         }
         match worker.status() {
@@ -541,9 +599,7 @@ async fn fetch_tokenizer_from_worker(
     let workers = tokenizer_workers(&app_context.worker_registry, model_id);
 
     if workers.is_empty() {
-        return Err(format!(
-            "No ready or pending gRPC worker available to fetch tokenizer for model '{model_id}'"
-        ));
+        return Err(format!("{NO_ELIGIBLE_WORKER_ERR} for model '{model_id}'"));
     }
 
     // A failed job retains its error. Keep just the first failure to bound its size.

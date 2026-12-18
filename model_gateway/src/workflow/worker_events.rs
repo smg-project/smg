@@ -5,15 +5,19 @@
 use std::sync::Arc;
 
 use smg_worker::{
-    identity::basic::Worker,
-    registry::{event::WorkerEvent, WorkerId, WorkerOrigin},
+    identity::basic::{ConnectionMode, Worker},
+    registry::{event::WorkerEvent, worker_model_ids, WorkerId, WorkerOrigin},
 };
 use tokio::sync::broadcast::error::RecvError;
 
-use super::steps::local::{
-    submit_tokenizer_job::submit_tokenizer_job, ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
+use super::{
+    steps::local::{
+        submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
+        ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
+    },
+    tokenizer_registration::{serves_tokenizer_bundle, status_serves_tokenizer_bundle},
 };
-use crate::app_context::AppContext;
+use crate::{app_context::AppContext, routers::common::snapshot::WorkerRegistry};
 
 /// Spawns the task that follows the registry's events. With tokenizer
 /// autoload on it also walks the registry at its start and after a lag, when
@@ -47,7 +51,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                 _ if !manages_tokenizers => {}
                 None => {
                     for (worker_id, worker) in context.worker_registry.get_all_with_ids() {
-                        load_tokenizer_of_import(&context, &worker_id, &worker).await;
+                        load_tokenizer_of_import(&context, &worker_id, &worker, false).await;
                     }
                     // A removal that had no reader left its model's tokenizer.
                     for entry in context.tokenizer_registry.list() {
@@ -55,20 +59,34 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     }
                 }
                 Some(WorkerEvent::Registered { worker_id, worker }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &worker).await;
+                    load_tokenizer_of_import(&context, &worker_id, &worker, false).await;
                 }
                 Some(WorkerEvent::Replaced {
                     worker_id,
                     old,
                     new,
                 }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &new).await;
-                    ReleaseTokenizerStep::release_if_unserved(&context, old.model_id());
+                    load_tokenizer_of_import(&context, &worker_id, &new, false).await;
+                    for model_id in WorkerRegistry::policy_model_ids(&old) {
+                        ReleaseTokenizerStep::release_if_unserved(&context, &model_id);
+                    }
                 }
                 // A peer's tombstone runs no removal workflow, and the origin
                 // went with the worker: every removal asks as that workflow does.
                 Some(WorkerEvent::Removed { worker, .. }) => {
-                    ReleaseTokenizerStep::release_if_unserved(&context, worker.model_id());
+                    for model_id in WorkerRegistry::policy_model_ids(&worker) {
+                        ReleaseTokenizerStep::release_if_unserved(&context, &model_id);
+                    }
+                }
+                Some(WorkerEvent::StatusChanged {
+                    worker_id,
+                    worker,
+                    old_status,
+                    new_status,
+                }) if !status_serves_tokenizer_bundle(old_status)
+                    && status_serves_tokenizer_bundle(new_status) =>
+                {
+                    load_tokenizer_of_import(&context, &worker_id, &worker, true).await;
                 }
                 Some(WorkerEvent::StatusChanged { .. }) => {}
             }
@@ -91,33 +109,88 @@ fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool
 }
 
 /// Submits the tokenizer job a local registration's step would, for a worker
-/// no workflow registered here. Any other worker is left to that step, which
-/// runs right after its event.
+/// no workflow registered here, or for any gRPC worker whose promotion can
+/// retry a model that lacked an eligible worker. Other registrations are left
+/// to that step, which runs right after its event.
 async fn load_tokenizer_of_import(
     context: &AppContext,
     worker_id: &WorkerId,
     worker: &Arc<dyn Worker>,
+    only_missing_worker_failures: bool,
 ) {
-    let model_id = worker.model_id();
-    if !worker.connection_mode().uses_grpc_pipeline()
-        || !registered_by_no_workflow(context, worker_id)
-        || context.tokenizer_registry.contains(model_id)
+    let eligible_mode = if only_missing_worker_failures {
+        *worker.connection_mode() == ConnectionMode::Grpc
+    } else {
+        worker.connection_mode().uses_grpc_pipeline()
+    };
+    if !eligible_mode
+        || (!only_missing_worker_failures && !registered_by_no_workflow(context, worker_id))
     {
         return;
     }
     let Some(job_queue) = context.worker_job_queue.get() else {
         return;
     };
-    let spec = &worker.metadata().spec;
-    // The card's template is a path on the owner's node: it is the model's own
-    // where the file stands here too; where not, this node's template is first.
-    let card = spec
-        .models
-        .primary()
-        .and_then(|card| card.chat_template.clone());
-    let chat_template = match card {
-        Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
-        card => context.router_config.chat_template.clone().or(card),
-    };
-    submit_tokenizer_job(context, job_queue, model_id, &spec.labels, chat_template).await;
+    let router_tok = context.router_config.tokenizer_path.as_deref();
+    let router_model = context.router_config.model_path.as_deref();
+    let worker_has_source =
+        tokenizer_source(&worker.metadata().spec.labels, router_tok, router_model).is_some();
+    for model_id in worker_model_ids(worker) {
+        if context.tokenizer_registry.contains(&model_id) {
+            continue;
+        }
+        let awaiting_worker = context
+            .tokenizer_load_failures
+            .get(&model_id)
+            .is_some_and(|failure| failure.lacked_eligible_worker());
+        if only_missing_worker_failures && !awaiting_worker {
+            continue;
+        }
+        let source_worker = if !worker_has_source && awaiting_worker {
+            let Some(peer) =
+                peer_tokenizer_source_worker(context, worker, &model_id, router_tok, router_model)
+            else {
+                continue;
+            };
+            peer
+        } else {
+            Arc::clone(worker)
+        };
+        let spec = &source_worker.metadata().spec;
+        // The card's template is a path on the owner's node: it is the model's own
+        // where the file stands here too; where not, this node's template is first.
+        let card = spec
+            .models
+            .find(&model_id)
+            .and_then(|card| card.chat_template.clone());
+        let chat_template = match card {
+            Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
+            card => context.router_config.chat_template.clone().or(card),
+        };
+        submit_tokenizer_job(context, job_queue, &model_id, &spec.labels, chat_template).await;
+    }
+}
+
+fn peer_tokenizer_source_worker(
+    context: &AppContext,
+    worker: &Arc<dyn Worker>,
+    model_id: &str,
+    router_tok: Option<&str>,
+    router_model: Option<&str>,
+) -> Option<Arc<dyn Worker>> {
+    if !serves_tokenizer_bundle(worker.as_ref())
+        || !context.worker_registry.model_has_workers(model_id)
+    {
+        return None;
+    }
+    context
+        .worker_registry
+        .get_by_model(model_id)
+        .iter()
+        .find(|peer| {
+            peer.connection_mode().uses_grpc_pipeline()
+                && tokenizer_source(&peer.metadata().spec.labels, router_tok, router_model)
+                    .is_some()
+        })
+        .cloned()
 }

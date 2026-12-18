@@ -1058,42 +1058,30 @@ impl JobHost for AppContext {
                 // The load was counted in flight at submission; its end is
                 // noted for the model (a failure of the model's last load
                 // answers its requests 503 tokenizer_load_failed).
-                let result = async {
-                    let engines = workflow_engines(context)?;
-
-                    let workflow_data =
-                        create_tokenizer_workflow_data(*config.clone(), Arc::clone(context));
-
-                    let instance_id = engines
-                        .tokenizer
-                        .start_workflow(WorkflowId::new("tokenizer_registration"), workflow_data)
-                        .await
-                        .map_err(|e| {
-                            format!("Failed to start tokenizer registration workflow: {e:?}")
-                        })?;
-
-                    debug!(
-                        "Started tokenizer registration workflow for '{}' id={} (instance: {})",
-                        config.name, config.id, instance_id
+                loop {
+                    let result = run_tokenizer_workflow(context, config).await;
+                    note_tokenizer_load_outcome(
+                        &context.tokenizer_load_failures,
+                        &context.tokenizer_registry,
+                        &context.worker_registry,
+                        &config.name,
+                        &result,
                     );
-
-                    // Allow up to 10 minutes for HuggingFace downloads
-                    let timeout_duration = Duration::from_secs(600);
-
-                    engines
-                        .tokenizer
-                        .wait_for_completion(instance_id, &config.id, timeout_duration)
-                        .await
+                    let retry = config.for_worker
+                        && !context.tokenizer_registry.contains(&config.name)
+                        && context.worker_registry.model_has_workers(&config.name)
+                        && super::tokenizer_registration::has_eligible_tokenizer_worker(
+                            &context.worker_registry,
+                            &config.name,
+                        )
+                        && context.tokenizer_load_failures.restart_if_failed(
+                            &config.name,
+                            super::TokenizerLoadFailure::lacked_eligible_worker,
+                        );
+                    if !retry {
+                        return result;
+                    }
                 }
-                .await;
-                note_tokenizer_load_outcome(
-                    &context.tokenizer_load_failures,
-                    &context.tokenizer_registry,
-                    &context.worker_registry,
-                    &config.name,
-                    &result,
-                );
-                result
             }
             Job::RemoveTokenizer { request } => {
                 // Tokenizer removal is synchronous and fast
@@ -1116,6 +1104,27 @@ impl JobHost for AppContext {
             }
         }
     }
+}
+
+async fn run_tokenizer_workflow(
+    context: &Arc<AppContext>,
+    config: &TokenizerConfigRequest,
+) -> Result<String, String> {
+    let engines = workflow_engines(context)?;
+    let workflow_data = create_tokenizer_workflow_data(config.clone(), Arc::clone(context));
+    let instance_id = engines
+        .tokenizer
+        .start_workflow(WorkflowId::new("tokenizer_registration"), workflow_data)
+        .await
+        .map_err(|e| format!("Failed to start tokenizer registration workflow: {e:?}"))?;
+    debug!(
+        "Started tokenizer registration workflow for '{}' id={} (instance: {})",
+        config.name, config.id, instance_id
+    );
+    engines
+        .tokenizer
+        .wait_for_completion(instance_id, &config.id, Duration::from_secs(600))
+        .await
 }
 
 /// Apply the pinned runtime and connection budget to a startup worker.
