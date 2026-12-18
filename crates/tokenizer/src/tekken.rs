@@ -610,15 +610,16 @@ fn vocabulary(file: File<'_>) -> Result<Vocabulary> {
 }
 
 /// The `model_settings_builder` block of a file whose chat prompts the native
-/// v15 renderer writes, checked as `mistral_common`'s models check it. The
-/// renderer writes `[MODEL_SETTINGS]` from it, so a missing block is refused.
-/// Stricter than the reference, which loads such a file and refuses every
-/// chat render: refused at load, the fault shows at startup and not on each
-/// request.
+/// v15 renderer writes, checked as `mistral_common`'s models check it, and in
+/// two ways stricter than the reference, so that a fault shows at startup:
+/// - A missing block is refused, as the renderer writes `[MODEL_SETTINGS]`
+///   from it. The reference loads such a file and refuses every chat render.
+/// - A repeated key is refused. The reference reads the file with
+///   `json.load`, which keeps the key's last value.
 pub(crate) fn model_settings_builder(raw: Option<&RawValue>) -> Result<ModelSettingsBuilder> {
     let raw = raw.context("a v15 file needs a model_settings_builder block")?;
     let builder: ModelSettingsBuilder = serde_json::from_str(raw.get())
-        .context("model_settings_builder is not a builder the reference reads")?;
+        .context("model_settings_builder is malformed or repeats a key")?;
     builder.validate()?;
     Ok(builder)
 }
