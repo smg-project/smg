@@ -349,13 +349,12 @@ pub(crate) fn messages_thinking_kwargs(
     thinking.map(|enabled| HashMap::from([(key.to_string(), Value::Bool(enabled))]))
 }
 
-/// The tools the template renders for a request: `chat_tools` (the custom
-/// tools as chat tools) narrowed by `tool_choice` the way the chat path
-/// narrows them (a forced tool renders alone; `none` renders them all, as
-/// the chat path and the engine's own server render them, the choice
-/// reaching the template as a kwarg); borrowed when the choice does not
-/// narrow. Shared by the preparation stage and count_tokens so both render
-/// the same prompt.
+/// The tools `tool_choice` leaves a request: `chat_tools` (the custom tools as
+/// chat tools) narrowed by the choice (a forced tool alone; `none` keeps them
+/// all, the choice reaching the template as a kwarg, as the engine's own
+/// server hands it); borrowed when the choice does not narrow. The constraint
+/// and the reader read this list; the prompt lists [`listed_tools`] of it, the
+/// same in the preparation stage and count_tokens.
 pub fn template_tools<'a>(
     chat_tools: &'a [ChatTool],
     tool_choice: Option<&messages::ToolChoice>,
@@ -367,6 +366,22 @@ pub fn template_tools<'a>(
         Some(narrowed) => Cow::Owned(narrowed),
         None => Cow::Borrowed(chat_tools),
     }
+}
+
+/// The tools the prompt lists out of [`template_tools`]' list, given the
+/// request's choice as a chat choice: the ones a model whose contract fixes
+/// its prompt's tools lists (`ProviderProfile::prompt_tools`: DeepSeek's API
+/// lists none under `tool_choice: none`), else the whole list. The constraint
+/// and the reader keep [`template_tools`]' list, so a call the model writes
+/// anyway is still read and withheld.
+pub fn listed_tools<'t>(
+    template_tools: &'t [ChatTool],
+    tool_choice: Option<&ChatToolChoice>,
+    provider: ProviderProfile,
+) -> Cow<'t, [ChatTool]> {
+    provider
+        .prompt_tools(template_tools, tool_choice)
+        .map_or(Cow::Borrowed(template_tools), Cow::Owned)
 }
 
 /// Resolve what a Messages request's media needs before the template renders
