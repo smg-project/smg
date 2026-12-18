@@ -41,6 +41,7 @@
 
 use std::{
     collections::HashMap,
+    fmt,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
@@ -732,6 +733,9 @@ async fn readmit(
     mut changed: watch::Receiver<()>,
     mut every: Duration,
 ) {
+    // Whether the warning of an engine that gives no answer is said
+    // ([`says_no_answer`]).
+    let mut said = false;
     loop {
         tokio::select! {
             // With the rules gone no change comes: the interval alone.
@@ -750,14 +754,17 @@ async fn readmit(
         // What the engine answers is not weighed: the worker's health
         // checks are off, and it was in service unasked until the rules
         // refused it.
-        if engine_answers(&worker).await
-            && put_back(&registry, &counted, &worker) == Dialled::PutBack
-        {
-            info!(
-                worker = worker.redacted_url(),
-                "the worker's certificate passes the rules of grpcs:// workers again: \
-                 it is back in service"
-            );
+        match engine_answers(&worker).await {
+            Ok(()) => {
+                if put_back(&registry, &counted, &worker) == Dialled::PutBack {
+                    info!(
+                        worker = worker.redacted_url(),
+                        "the worker's certificate passes the rules of grpcs:// workers again: \
+                         it is back in service"
+                    );
+                }
+            }
+            Err(why) => said = says_no_answer(&worker, &why, every, said),
         }
         // Looked at again, whatever the call left. A wait whose engine
         // answered, or that found its worker its own no more, is over with
@@ -795,8 +802,74 @@ fn asked_next(
     Some(standing)
 }
 
-/// Whether the engine of `worker` answers a call: its health call, asked
-/// on the worker's connection whatever the worker's settings, within the
+/// Why a call to a worker's engine got no answer ([`engine_answers`]).
+#[derive(Debug)]
+enum NoAnswer {
+    /// The worker gave no connection to ask on, with the reason.
+    NoConnection(String),
+    /// The call ended with its connection.
+    Ended(tonic::Status),
+    /// The call ran past the worker's health timeout.
+    TimedOut(Duration),
+}
+
+impl fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoConnection(reason) => write!(f, "no connection to ask on: {reason}"),
+            Self::Ended(status) => write!(
+                f,
+                "the call ended with its connection ({:?}): {}",
+                status.code(),
+                status.message()
+            ),
+            Self::TimedOut(within) => {
+                write!(f, "the call got no answer within {} s", within.as_secs())
+            }
+        }
+    }
+}
+
+/// Says a round of [`readmit`] that got no answer, for the reason `why`.
+/// It answers whether the warning of such rounds is said from here on,
+/// which `said` tells of the rounds before.
+///
+/// While this side refuses the worker's certificate, the warning that took
+/// the worker out said why, and a round says a debug line. Once a handshake
+/// passed, an engine that gives no answer is news. A warning says it once,
+/// with the reason, and the rounds after it say debug lines, until this
+/// side refuses the worker again. So an operator tells an engine that does
+/// not answer the gateway from a certificate that is refused still.
+fn says_no_answer(worker: &Arc<dyn Worker>, why: &NoAnswer, every: Duration, said: bool) -> bool {
+    if let Some(refusal) = worker.peer_refusal() {
+        debug!(
+            worker = worker.redacted_url(),
+            refusal,
+            reason = %why,
+            "the worker's certificate is refused still: it is dialled again"
+        );
+        return false;
+    }
+    if said {
+        debug!(
+            worker = worker.redacted_url(),
+            reason = %why,
+            "the worker's engine is silent still: it is asked again"
+        );
+    } else {
+        warn!(
+            worker = worker.redacted_url(),
+            reason = %why,
+            asked_every_secs = every.as_secs(),
+            "the worker's certificate passes the rules of grpcs:// workers and its engine \
+             gave the gateway no answer: it is asked again until it answers"
+        );
+    }
+    true
+}
+
+/// Asks the engine of `worker` for an answer: its health call, asked on
+/// the worker's connection whatever the worker's settings, within the
 /// worker's health timeout. The call dials where the connection is refused
 /// or gone, and a handshake that passes clears the refusal.
 ///
@@ -812,17 +885,21 @@ fn asked_next(
 /// `UNAVAILABLE` itself reads as gone too, as it does for its polls and
 /// its streams. The status's source tells a failure below gRPC that tonic
 /// gave a code of the engine's own ([`is_transport_failure`]).
-async fn engine_answers(worker: &Arc<dyn Worker>) -> bool {
-    let Ok(Some(engine)) = worker.engine_connection().await else {
-        return false;
+async fn engine_answers(worker: &Arc<dyn Worker>) -> Result<(), NoAnswer> {
+    let engine = match worker.engine_connection().await {
+        Ok(Some(engine)) => engine,
+        Ok(None) => return Err(NoAnswer::NoConnection("the worker has none".to_string())),
+        Err(error) => return Err(NoAnswer::NoConnection(error.to_string())),
     };
     let within = Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
     match timeout(within, engine.health_answer()).await {
-        Ok(Ok(_)) => true,
-        Ok(Err(status)) => {
-            !liveness::is_connection_code(status.code()) && !is_transport_failure(&status)
+        Ok(Err(status))
+            if liveness::is_connection_code(status.code()) || is_transport_failure(&status) =>
+        {
+            Err(NoAnswer::Ended(status))
         }
-        Err(_) => false,
+        Ok(_) => Ok(()),
+        Err(_) => Err(NoAnswer::TimedOut(within)),
     }
 }
 

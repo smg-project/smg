@@ -31,9 +31,11 @@ use smg_worker::{
     test_support::{no_health_check, NoEngine},
 };
 use tokio::sync::{watch, Notify};
+use tracing_test::traced_test;
 
 use super::{
-    demote_if_refused, demote_refused, keep_refused_out, put_back, Dialled, Waits, WorkerPeerRules,
+    demote_if_refused, demote_refused, interval_of, keep_refused_out, put_back, readmit, Dialled,
+    Waits, WorkerPeerRules,
 };
 use crate::{
     config::{PeerRules, RouterConfig, WorkerTlsCaSource, WorkerTlsSourcePaths},
@@ -705,6 +707,64 @@ async fn an_answer_over_a_replaced_workers_connection_ends_no_veto_of_the_one_th
     assert_eq!(updated.stall_reason(), None);
     assert!(updated.is_available());
     assert!(waits.waiting.lock().is_empty());
+}
+
+/// A round that gets no answer says why. While this side refuses the
+/// engine's certificate, the warning that took the worker out said it, and
+/// the rounds warn no more. Once a handshake passes and the engine gives no
+/// answer, one warning says so, with the reason, however many rounds
+/// follow: an operator tells an engine that does not answer the gateway
+/// from a certificate that is refused still.
+#[tokio::test(start_paused = true)]
+#[traced_test]
+async fn an_engine_that_gives_no_answer_is_said_once() {
+    const SAID: &str = "its engine gave the gateway no answer";
+    let warnings = |lines: &[&str]| {
+        lines
+            .iter()
+            .filter(|line| line.contains("WARN") && line.contains(SAID))
+            .count()
+    };
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    registry.transition_status(&id, WorkerStatus::NotReady);
+    let waits = Arc::new(Waits::new());
+    let counted = waits.begins(&id, &worker).expect("the worker's wait");
+    // The wait runs in this task: its lines are this case's own.
+    let wait = readmit(
+        Arc::downgrade(&registry),
+        Arc::downgrade(&worker),
+        counted,
+        waits.changed.subscribe(),
+        interval_of(&worker),
+    );
+    tokio::pin!(wait);
+    let rounds = 3 * every(&worker) + Duration::from_millis(10);
+
+    // Refused still: each round dials, and none warns.
+    assert!(tokio::time::timeout(rounds, &mut wait).await.is_err());
+    assert_eq!(engine.dials(), 3);
+    logs_assert(|lines| match warnings(lines) {
+        0 => Ok(()),
+        said => Err(format!("said {said} times of a certificate refused still")),
+    });
+
+    // The handshake passes, and the engine ends the connection under each
+    // call.
+    engine.admit();
+    engine.refuse_the_gateway(true);
+    assert!(tokio::time::timeout(rounds, &mut wait).await.is_err());
+    assert_eq!(engine.dials(), 6);
+    logs_assert(|lines| match warnings(lines) {
+        1 => Ok(()),
+        said => Err(format!(
+            "said {said} times over three rounds with no answer"
+        )),
+    });
+    assert!(
+        logs_contain("the connection was closed under the call"),
+        "the warning names no reason"
+    );
 }
 
 /// The mesh raises the revision of a worker in place while the wait runs,
