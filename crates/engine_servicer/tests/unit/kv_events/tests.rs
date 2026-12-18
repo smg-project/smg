@@ -3909,6 +3909,39 @@ async fn the_live_copies_of_replayed_batches_are_the_engines_progress_once() {
     );
 }
 
+/// A stale frame of an earlier publisher under a replayed sequence, queued
+/// before the replayed batches' live copies, is a duplicate but not the
+/// engine's progress, and does not take the credit of the copies that
+/// follow it.
+#[tokio::test]
+async fn a_stale_frame_under_a_replayed_sequence_is_not_the_engines_progress() {
+    let loads = StubLoads::new(1, 0);
+    let mut lab = start_lab_unanswered(100, true).await;
+    lab.relay.set_load_source(Arc::<StubLoads>::clone(&loads));
+    let current = |seq: u64| store_payload(10.0 + seq as f64, &[-10 - seq as i64], None);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.publish(1, &store_payload(1.0, &[-1], None)).await;
+    lab.publish(0, &current(0)).await;
+    lab.publish(1, &current(1)).await;
+    lab.send_replay(&request, &[(0, current(0)), (1, current(1))])
+        .await;
+    lab.publish(2, &current(2)).await;
+    wait_relayed(&lab.relay, 3).await;
+    wait_progress(&loads, 3).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            loads.progress(),
+            counts.live_duplicates,
+            counts.publisher_restarts
+        ),
+        (3, 3, 0),
+        "the two copies and the new batch, not the stale frame: {counts:?}"
+    );
+}
+
 /// A start replay whose page after the first fails still settles the
 /// start (the next page may come from a restarted engine, so it is not
 /// asked from where the pages stopped): the next live batch fills the rest

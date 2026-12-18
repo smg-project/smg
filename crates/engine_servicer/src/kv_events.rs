@@ -1114,14 +1114,12 @@ impl ReplayedAhead {
             .is_ok_and(|at| self.digests[at].1 == PayloadDigest::of(payload))
     }
 
-    /// The live copy of the replayed `seq` was read: whether it is the first
-    /// copy past the ones read before (a repeat of a copy is not).
-    fn copy_read(&mut self, seq: u64) -> bool {
-        let replayed = self
-            .digests
-            .binary_search_by_key(&seq, |(sequence, _)| *sequence)
-            .is_ok();
-        if !replayed || self.copied_through.is_some_and(|through| seq <= through) {
+    /// A live batch under the replayed `seq` was read with `payload`: whether
+    /// it is the live copy (the replayed payload) and the first copy past the
+    /// ones read before (a repeat of a copy is not, nor a stale frame of an
+    /// earlier publisher under that sequence).
+    fn copy_read(&mut self, seq: u64, payload: &[u8]) -> bool {
+        if !self.holds(seq, payload) || self.copied_through.is_some_and(|through| seq <= through) {
             return false;
         }
         self.copied_through = Some(seq);
@@ -1261,7 +1259,9 @@ impl RankRecord {
     /// the payload that sequence was replayed with, is the live copy of it,
     /// a duplicate, even where the sequence alone reads as a restart (a
     /// regression, a startup clear, the counter back at 0 or 1). Any other
-    /// payload is a publisher that restarted since.
+    /// payload there is a publisher that restarted since. The cursor's own
+    /// sequence without the startup clear stays a duplicate whatever its
+    /// payload.
     fn admit_live(&self, seq: u64, startup_clear: bool, payload: &[u8]) -> Admission {
         let admission = self.admit(seq, startup_clear);
         let Some(ahead) = self.replayed_ahead.as_ref() else {
@@ -1273,13 +1273,13 @@ impl RankRecord {
         }
     }
 
-    /// A live batch under `seq` was a duplicate: whether it is the live copy
-    /// of a batch a replay relayed, read for the first time, which is the
-    /// engine's progress as a live batch is.
-    fn live_copy_read(&mut self, seq: u64) -> bool {
+    /// A live batch under `seq` with `payload` was a duplicate: whether it
+    /// is the live copy of a batch a replay relayed, read for the first time,
+    /// which is the engine's progress as a live batch is.
+    fn live_copy_read(&mut self, seq: u64, payload: &[u8]) -> bool {
         self.replayed_ahead
             .as_mut()
-            .is_some_and(|ahead| ahead.copy_read(seq))
+            .is_some_and(|ahead| ahead.copy_read(seq, payload))
     }
 }
 
@@ -2566,7 +2566,7 @@ async fn run(
                 let copy = {
                     let mut shared = lock(&shared);
                     shared.counts.live_duplicates += 1;
-                    shared.ranks[index].live_copy_read(sequence)
+                    shared.ranks[index].live_copy_read(sequence, payload)
                 };
                 if copy {
                     relay.note_progress();
