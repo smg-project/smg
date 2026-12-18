@@ -542,19 +542,18 @@ impl VocabFixture {
                 // Class 1: trailing incomplete UTF-8 prefix dropped at finish().
                 let cut_bytes = self.bf_trailing_incomplete_cut_len(ids, skip);
                 let cut_suffix = "\u{FFFD}".repeat(cut_bytes);
-                let whole_for_strip = if cut_bytes > 0 {
+                if cut_bytes > 0 {
                     if let Some(expected_cut) = whole.strip_suffix(cut_suffix.as_str()) {
                         if stream == expected_cut {
+                            assert_eq!(
+                                mm, 0,
+                                "[{} skip={skip}] unexpected Class 1 prefix_mismatches: ids={ids:?}",
+                                self.name
+                            );
                             return;
                         }
-                        // Allow Class 1 + Class 3 when both occur in the same list.
-                        expected_cut
-                    } else {
-                        whole.as_str()
                     }
-                } else {
-                    whole.as_str()
-                };
+                }
                 // Class 2: valid byte-token prefix already emitted before an
                 // invalid/incomplete byte collapses the contiguous run in whole decode.
                 if self.bf_has_collapsed_byte_run(ids, skip) {
@@ -573,7 +572,9 @@ impl VocabFixture {
                     } else {
                         // Long (>= 4-byte) runs trigger `lost_pending_run`; direct
                         // fixtures already matched `window_twin` step-by-step above,
-                        // and all non-replacement text must still match verbatim.
+                        // non-replacement text must match verbatim, and replacement
+                        // count stays in `[expect - 1, expect + 3]` (at most 1
+                        // stripped `<0x20>` or 3-byte lost-run EOF release).
                         let stream_non_fffd: String =
                             stream.chars().filter(|&c| c != '\u{FFFD}').collect();
                         let expect_non_fffd: String =
@@ -583,18 +584,33 @@ impl VocabFixture {
                             "[{} skip={skip}] long collapsed run lost non-replacement text: ids={ids:?} stream={stream:?} expected={expected:?}",
                             self.name
                         );
+                        let stream_fffd = stream.chars().filter(|&c| c == '\u{FFFD}').count();
+                        let expect_fffd = expected.chars().filter(|&c| c == '\u{FFFD}').count();
+                        assert!(
+                            stream_fffd > 0
+                                && stream_fffd + 1 >= expect_fffd
+                                && stream_fffd <= expect_fffd + 3,
+                            "[{} skip={skip}] long collapsed run U+FFFD drift: ids={ids:?} stream_fffd={stream_fffd} expect_fffd={expect_fffd}",
+                            self.name
+                        );
                     }
                     return;
                 }
                 // Class 3 (pre-existing window-road bug): ByteFallback+Strip
-                // drops one space after `<0x20>` followed by a space-starting piece.
-                if self.bf_strip_has_0x20_before_space(ids, skip)
-                    && stream.len() < whole_for_strip.len()
-                    && stream
-                        .chars()
-                        .filter(|&c| c != ' ')
-                        .eq(whole_for_strip.chars().filter(|&c| c != ' '))
-                {
+                // deletes exactly one space at each affected mid-stream `<0x20>`
+                // boundary; never allow dropping additional spaces.
+                if self.bf_strip_has_0x20_before_space(ids, skip) {
+                    let (expected, expected_mm) = self.expected_bf_collapsed_stream(ids, skip);
+                    assert_eq!(
+                        stream, expected,
+                        "[{} skip={skip}] Strip Class 3 output mismatch: ids={ids:?} whole={whole:?} mm={mm}",
+                        self.name
+                    );
+                    assert_eq!(
+                        mm, expected_mm,
+                        "[{} skip={skip}] Strip Class 3 mismatch count drift: ids={ids:?} stream={stream:?}",
+                        self.name
+                    );
                     return;
                 }
                 assert_eq!(
@@ -1511,7 +1527,9 @@ fn exercise_call_sequences(f: &VocabFixture) -> usize {
                         // main (baseline) Class 4: seed ending in U+FFFD or
                         // incomplete UTF-8 withholds the trailing replacement
                         // and releases it when the tail settles.
-                        let seed_held_fffd = seed_whole.ends_with('\u{FFFD}');
+                        let seed_held_fffd = seed_whole.ends_with('\u{FFFD}')
+                            && out.ends_with(expected_suffix)
+                            && comb_whole.ends_with(out.as_str());
                         // main (baseline) Class 3 (seeded): ByteFallback+Strip
                         // seeded with `<0x20>` strips one space from a space-led tail.
                         let bf_strip_0x20_seed = f.kind == Kind::ByteFallbackStrip
@@ -1521,7 +1539,15 @@ fn exercise_call_sequences(f: &VocabFixture) -> usize {
                         // ByteFallback collapse when tail has valid+invalid bytes.
                         let bf_collapse =
                             matches!(f.kind, Kind::ByteFallbackReplace | Kind::ByteFallbackStrip)
-                                && f.bf_has_collapsed_byte_run(&combined, skip);
+                                && f.bf_has_collapsed_byte_run(&combined, skip)
+                                && if seed.as_slice() == [11] {
+                                    out == run_unseeded(&f.tok, &tail, skip, f.rejects_unknown).0
+                                } else {
+                                    f.expected_bf_collapsed_stream(&combined, skip)
+                                        .0
+                                        .strip_prefix(seed_whole.as_str())
+                                        == Some(out.as_str())
+                                };
                         assert!(
                             seed_held_fffd || bf_strip_0x20_seed || bf_collapse,
                             "[{} skip={skip}] unexpected seeded mismatch: seed={seed:?} tail={tail:?} out={out:?} expected={expected_suffix:?}",
@@ -1533,10 +1559,24 @@ fn exercise_call_sequences(f: &VocabFixture) -> usize {
                     // seed ended inside an incomplete UTF-8 character (Class 4)
                     // or a completed ByteFallback byte seed was isolated from
                     // subsequent invalid bytes (Class 5).
-                    let incomplete_seed = seed_whole.ends_with('\u{FFFD}');
+                    let incomplete_seed = seed_whole.ends_with('\u{FFFD}')
+                        && !out.is_empty()
+                        && match f.kind {
+                            Kind::ByteLevel | Kind::Tiktoken => f
+                                .expected_byte_stream_whole(&combined, skip)
+                                .ends_with(out.as_str()),
+                            Kind::ByteFallbackReplace | Kind::ByteFallbackStrip => {
+                                comb_whole.ends_with(out.as_str())
+                                    || f.expected_bf_collapsed_stream(&combined, skip)
+                                        .0
+                                        .ends_with(out.as_str())
+                            }
+                            _ => comb_whole.ends_with(out.as_str()),
+                        };
                     let bf_seed_isolated =
                         matches!(f.kind, Kind::ByteFallbackReplace | Kind::ByteFallbackStrip)
-                            && seed.as_slice() == [11];
+                            && seed.as_slice() == [11]
+                            && out == run_unseeded(&f.tok, &tail, skip, f.rejects_unknown).0;
                     assert!(
                         incomplete_seed || bf_seed_isolated,
                         "[{} skip={skip}] unexpected non-prefix combined decode: seed={seed:?} tail={tail:?} seed_w={seed_whole:?} comb_w={comb_whole:?} out={out:?}",
@@ -1812,6 +1852,19 @@ fn byte_fallback_odd_piece_adversarial_cases() {
             assert_eq!(out, "x \u{FFFD}x", "[{name} skip={skip}]");
             assert_eq!(mm, u32::from(!strip), "[{name} skip={skip}]");
             f.assert_unseeded(&[1, 11, 36, 1], skip);
+
+            // Pin `[11, 7, 15]` on direct Strip (`<0x20>`, `"▁▁"`, registered `<0xE6>`):
+            // leading `<0x20>` stays in the window so both spaces remain (`"  "`).
+            if strip {
+                let (s_tri, mm_tri) = run_unseeded(&f.tok, &[11, 7, 15], skip, false);
+                assert_eq!(s_tri, "  ", "[{name} skip={skip}] [11, 7, 15]");
+                assert_eq!(mm_tri, 0, "[{name} skip={skip}] [11, 7, 15]");
+                f.assert_unseeded(&[11, 7, 15], skip);
+                let (s_mid, mm_mid) = run_unseeded(&f.tok, &[1, 11, 7, 15], skip, false);
+                assert_eq!(s_mid, "x  ", "[{name} skip={skip}] [1, 11, 7, 15]");
+                assert_eq!(mm_mid, 0, "[{name} skip={skip}] [1, 11, 7, 15]");
+                f.assert_unseeded(&[1, 11, 7, 15], skip);
+            }
         }
     }
 
@@ -1933,6 +1986,19 @@ fn byte_fallback_odd_piece_adversarial_cases() {
                 assert_eq!(out, expect, "[{name} skip={skip}] ids={ids:?}");
                 assert_eq!(mm, 0, "[{name} skip={skip}] ids={ids:?}");
                 f.assert_unseeded(ids, skip);
+            }
+            if strip {
+                // Leading `<0x20>` + `"▁▁"` + unregistered `<0xE6>` keeps both spaces
+                // (`"  \u{FFFD}"`), while mid-stream `[1, 11, 7, 15]` deletes one space.
+                for (ids, expect) in [
+                    (&[11u32, 7, 15][..], "  \u{FFFD}"),
+                    (&[1u32, 11, 7, 15][..], "x  \u{FFFD}"),
+                ] {
+                    let (out, mm) = run_unseeded(&f.tok, ids, skip, false);
+                    assert_eq!(out, expect, "[{name} skip={skip}] ids={ids:?}");
+                    assert_eq!(mm, 0, "[{name} skip={skip}] ids={ids:?}");
+                    f.assert_unseeded(ids, skip);
+                }
             }
         }
     }
