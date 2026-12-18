@@ -4019,20 +4019,54 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
         samples: Vec::new(),
         sample_rate: 16_000,
     };
-    let cases: [(&str, Vec<DecodedAudio>, &str); 6] = [
-        ("zero_rate", vec![zero_rate], "no sample rate"),
-        ("empty", vec![empty], "no samples"),
-        ("nan", vec![nan_clip], "non-finite"),
-        ("over_cap", vec![over_cap], "decoded"),
-        ("impractical_161hz", vec![impractical_161], "practical size"),
+    // Exact minimum premature buffer sizes (from transforms.rs formulas) so each case's
+    // byte allowance sits above clean refusal bookkeeping (31..256 B) and below the
+    // smallest kernel, strip, or output buffer that premature work would allocate.
+    const PHASE_SPAN_BYTES: usize = 8;
+    // 1 kHz -> 24 kHz (1:24, width 7): 2,728 B taps + 192 B phases = 2,920 B.
+    const OVER_CAP_KERNEL_BYTES: usize =
+        (24 * (2 * 7) + 5) * size_of::<i64>() + 24 * PHASE_SPAN_BYTES;
+    // 16 kHz -> 24 kHz (2:3, width 7): 376 B taps + 24 B phases = 400 B.
+    const NAN_KERNEL_BYTES: usize = (3 * (2 * 7) + 5) * size_of::<i64>() + 3 * PHASE_SPAN_BYTES;
+    // 161 Hz -> 24 kHz: 1,624-i64 strip = 12,992 B; 23,999 Hz -> 24 kHz: 48,003 f32 = 192,012 B.
+    const IMPRACTICAL_161_STRIP_BYTES: usize = ((10 - 1) * 161 + (2 * 7 + 161)) * size_of::<i64>();
+    const IMPRACTICAL_23999_OUT_BYTES: usize = 48_003 * size_of::<f32>();
+    const REFUSAL_SIMPLE_LIMIT: usize = 512;
+    const REFUSAL_IMPRACTICAL_LIMIT: usize = 1_024;
+    const _: () = assert!(REFUSAL_IMPRACTICAL_LIMIT < IMPRACTICAL_161_STRIP_BYTES);
+    const _: () = assert!(REFUSAL_IMPRACTICAL_LIMIT < IMPRACTICAL_23999_OUT_BYTES);
+    const _: () = assert!(OVER_CAP_KERNEL_BYTES / 2 < OVER_CAP_KERNEL_BYTES);
+
+    let cases: [(&str, Vec<DecodedAudio>, &str, usize); 6] = [
+        (
+            "zero_rate",
+            vec![zero_rate],
+            "no sample rate",
+            REFUSAL_SIMPLE_LIMIT,
+        ),
+        ("empty", vec![empty], "no samples", REFUSAL_SIMPLE_LIMIT),
+        ("nan", vec![nan_clip], "non-finite", NAN_KERNEL_BYTES - 1),
+        (
+            "over_cap",
+            vec![over_cap],
+            "decoded",
+            OVER_CAP_KERNEL_BYTES / 2,
+        ),
+        (
+            "impractical_161hz",
+            vec![impractical_161],
+            "practical size",
+            REFUSAL_IMPRACTICAL_LIMIT,
+        ),
         (
             "impractical_23999hz",
             vec![impractical_23999],
             "practical size",
+            REFUSAL_IMPRACTICAL_LIMIT,
         ),
     ];
 
-    for (label, batch, want_needle) in cases {
+    for (label, batch, want_needle, max_bytes) in cases {
         let (result, count) = std::thread::scope(|scope| {
             scope
                 .spawn(|| counted(|| processor.preprocess_decoded(&batch)))
@@ -4058,8 +4092,8 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
             "{label}: expected 0 large allocations before refusal, got {count:?}"
         );
         assert!(
-            count.bytes <= 4_096,
-            "{label}: expected <= 4 KiB allocated before refusal, got {count:?}"
+            count.bytes <= max_bytes,
+            "{label}: expected <= {max_bytes} B allocated before refusal, got {count:?}"
         );
     }
 
