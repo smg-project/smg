@@ -21,7 +21,7 @@ use crate::{
             context::SharedComponents,
             multimodal::{
                 self, invalid_multimodal_request, MediaPlan, MultimodalComponents,
-                MultimodalModelConfig, PlaceholderTokens,
+                PlaceholderTokens,
             },
             utils::reported,
         },
@@ -46,9 +46,6 @@ pub(crate) struct MediaContext {
     pub(crate) components: Arc<MultimodalComponents>,
     pub(crate) tokenizer_id: String,
     pub(crate) tokenizer_source: String,
-    /// Config resolved with `placeholders`; retained across rendering so a concurrent tokenizer
-    /// supersede evicting `tokenizer_id` cannot fail an in-flight request.
-    pub(crate) model_config: Option<Arc<MultimodalModelConfig>>,
 }
 
 /// Resolve the caller's media plan, placeholders and part order before rendering.
@@ -159,7 +156,7 @@ pub(crate) async fn resolve_media(
 
     // Drop the limits before the order lookup. This future is inlined into the boxed route and
     // stage futures per request, and its largest state already holds the prepared placeholders.
-    let (placeholders, model_config) = {
+    let placeholders = {
         let engine_limits = multimodal::engine_item_limits(&components.worker_registry, model_id);
         multimodal::prepare_placeholder_tokens(
             &plan,
@@ -221,8 +218,17 @@ pub(crate) async fn resolve_media(
             ),
         ));
     }
-    let media_order =
-        multimodal::resolve_media_part_order(model_id, tokenizer, mm_components, &model_config);
+    // Resolve order after placeholder preparation so both use the same cached checkpoint.
+    // Looking up order first could silently fall back to `MediaFirst` on failure and force
+    // preparation to resolve the checkpoint again.
+    let media_order = multimodal::resolve_media_part_order(
+        model_id,
+        tokenizer,
+        mm_components,
+        &entry.id,
+        &entry.source,
+    )
+    .await;
 
     Ok(ResolvedMedia {
         media_order,
@@ -232,7 +238,6 @@ pub(crate) async fn resolve_media(
             components: Arc::clone(mm_components),
             tokenizer_id: entry.id,
             tokenizer_source: entry.source,
-            model_config: Some(model_config),
         }),
     })
 }

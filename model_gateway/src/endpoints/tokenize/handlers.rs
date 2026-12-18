@@ -206,9 +206,8 @@ pub async fn detokenize(context: &Arc<AppContext>, request: DetokenizeRequest) -
 
 /// Handle POST /v1/tokenizers - async version using job queue
 pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerRequest) -> Response {
-    // Reject blank names and sources before queuing. The load job rejects empty strings after
-    // a 202, but accepts whitespace-only names. A whitespace-only source fails local loading
-    // and falls back to fetching from a worker under the requested name.
+    // Reject blank names and sources before queuing. The load job rejects empty strings only
+    // after a 202, and accepts whitespace-only names.
     if request.name.trim().is_empty() {
         return refusal(
             StatusCode::BAD_REQUEST,

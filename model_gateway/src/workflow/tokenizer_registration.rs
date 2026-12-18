@@ -276,7 +276,6 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                 let name = name.clone();
                 let id = id.clone();
                 async move {
-                    let superseding = app_context.tokenizer_registry.contains(&name);
                     let tokenizer = load_tokenizer(
                         &app_context,
                         &id,
@@ -286,7 +285,6 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         cache_cfg,
                         for_worker,
                         inferred_from_model_id,
-                        superseding,
                     )
                     .await?;
                     // Record ownership under the per-name lock before publication so readers
@@ -333,7 +331,8 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     }
 }
 
-/// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
+/// Try a local path or Hugging Face first, then a gRPC worker bundle on failure for worker
+/// loads. Startup and operator loads (`!for_worker`) never fall back to worker bundles.
 /// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
 /// an untrusted registration source.
 #[expect(clippy::too_many_arguments)]
@@ -346,7 +345,6 @@ async fn load_tokenizer(
     cache_cfg: Option<TokenizerCacheConfig>,
     for_worker: bool,
     inferred_from_model_id: bool,
-    superseding: bool,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
     let router_source = config
@@ -368,20 +366,16 @@ async fn load_tokenizer(
             return Err(error.to_string())
         }
         Err(local_err) => {
-            if superseding && !for_worker {
-                return Err(format!(
-                    "Failed to load explicit tokenizer locally ({local_err}); preserving inferred entry"
-                ));
+            if !for_worker {
+                return Err(format!("Failed to load tokenizer locally: {local_err}"));
             }
             debug!(
-                    "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
-                    source, local_err
-                );
+                "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
+                source, local_err
+            );
 
             let from_router_flag = router_source == Some(source);
-            let matching_source = (superseding
-                || (for_worker && !inferred_from_model_id && !from_router_flag))
-                .then_some(source);
+            let matching_source = (!inferred_from_model_id && !from_router_flag).then_some(source);
             fetch_tokenizer_from_worker(
                 app_context,
                 tokenizer_id,

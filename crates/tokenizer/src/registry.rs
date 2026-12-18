@@ -475,10 +475,11 @@ impl TokenizerRegistry {
     /// Remove the tokenizer under `name` when it is the entry with `id`
     ///
     /// For a removal that read the entry under its name and acts later: the name is taken
-    /// first, and only while it maps to `id`, then the entry under `id`. An entry `load` has
-    /// stored and not yet published (no name yet) is left alone, as is one that replaced the
-    /// inspected entry under the name (another ID). A name never outlives the entry it maps to.
-    /// Returns the entry if it was taken.
+    /// first, and only while it maps to `id`, then the entry under `id`. An entry with no
+    /// published name (such as one mid-removal by `remove`) is left alone, as is one that
+    /// replaced the inspected entry under the name (another ID). A racing `load` holds the
+    /// name's shard across both writes, so `remove_if_id` waits for publication. A name never
+    /// outlives the entry it maps to. Returns the entry if it was taken.
     pub fn remove_if_id(&self, name: &str, id: &str) -> Option<TokenizerEntry> {
         self.name_to_id
             .remove_if(name, |_, published| published == id)?;
@@ -842,9 +843,9 @@ mod tests {
         assert!(registry.remove_if_id("model1", &id).is_none());
     }
 
-    /// `load` stores the entry, then publishes its name: a removal that took the stored entry
-    /// between the writes would leave the name mapping to nothing, so the removal by name and ID
-    /// takes nothing until the name is published.
+    /// A removal by name and ID while the name mapping is absent (for example between `remove`'s
+    /// two writes, name first and then entry) leaves the stored entry alone until a name mapping
+    /// is present.
     #[tokio::test]
     async fn test_remove_if_id_leaves_an_entry_not_yet_published() {
         let registry = TokenizerRegistry::new();
@@ -855,13 +856,14 @@ mod tests {
             })
             .await
             .unwrap();
-        // The registry as `load` leaves it between its two writes.
+        // The registry with `name_to_id` cleared before the `tokenizers` entry is removed
+        // (as between `remove`'s two writes).
         let (_, published) = registry.name_to_id.remove("model1").unwrap();
 
         assert!(registry.remove_if_id("model1", &id).is_none());
         assert!(registry.contains_id(&id), "the stored entry is not taken");
 
-        // The publish lands whole.
+        // With the name mapping present again, `remove_if_id` takes the entry.
         registry.name_to_id.insert("model1".to_string(), published);
         assert_eq!(registry.get_by_name("model1").unwrap().id, id);
         assert_eq!(registry.remove_if_id("model1", &id).unwrap().id, id);
@@ -904,8 +906,9 @@ mod tests {
         assert!(registry.is_empty());
     }
 
-    /// A removal by ID between `load`'s two writes takes nothing, so the publish lands whole
-    /// and the next removal takes the entry.
+    /// A removal by ID while the name mapping is absent (for example between `remove`'s two
+    /// writes, name first and then entry) leaves the stored entry alone; once a name mapping is
+    /// present, `remove_by_id` takes the entry.
     #[tokio::test]
     async fn test_remove_by_id_leaves_an_entry_not_yet_published() {
         let registry = TokenizerRegistry::new();
@@ -916,13 +919,14 @@ mod tests {
             })
             .await
             .unwrap();
-        // The registry as `load` leaves it between its two writes.
+        // The registry with `name_to_id` cleared before the `tokenizers` entry is removed
+        // (as between `remove`'s two writes).
         let (_, published) = registry.name_to_id.remove("model1").unwrap();
 
         assert!(registry.remove_by_id(&id).is_none());
         assert!(registry.contains_id(&id), "the stored entry is not taken");
 
-        // The publish lands whole, and the removal takes the entry then.
+        // With the name mapping present again, `remove_by_id` takes the entry.
         registry.name_to_id.insert("model1".to_string(), published);
         assert_eq!(registry.remove_by_id(&id).unwrap().id, id);
         assert!(registry.is_empty());

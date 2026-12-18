@@ -970,8 +970,8 @@ async fn a_names_chat_template_and_cache_stay_its_own() {
         .is_none());
 }
 
-/// A local load that fails on its chat template falls through to the
-/// workers, as every other local failure does, where the gateway runs
+/// A worker load that fails on its chat template locally falls through to the
+/// workers, as every other worker local failure does, where the gateway runs
 /// without remote code.
 #[tokio::test]
 async fn a_template_that_cannot_be_loaded_falls_through_to_the_workers() {
@@ -980,7 +980,13 @@ async fn a_template_that_cannot_be_loaded_falls_through_to_the_workers() {
     let app_context = app_context(WorkerRegistry::new());
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),
-        create_tokenizer_workflow_data(request("unreadable", dir.path()), Arc::clone(&app_context)),
+        create_tokenizer_workflow_data(
+            TokenizerConfigRequest {
+                for_worker: true,
+                ..request("unreadable", dir.path())
+            },
+            Arc::clone(&app_context),
+        ),
     );
 
     let error = LoadTokenizerStep
@@ -1281,4 +1287,73 @@ async fn an_unreadable_explicit_source_does_not_promote_an_inferred_workers_bund
 
     handle_a.abort();
     handle_b.abort();
+}
+
+#[tokio::test]
+async fn an_unreadable_non_worker_source_never_falls_back_to_worker_bundles() {
+    use smg_worker::identity::basic::RuntimeType;
+
+    let (url, handle) = spawn_mlx_tokenizer_server("from-worker").await;
+    let workers = WorkerRegistry::new();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .status(WorkerStatus::Ready)
+            .label("tokenizer_path", "/no/such/operator/source")
+            .build(),
+    );
+    workers.register(worker).unwrap();
+    let app_context = app_context(workers);
+
+    let operator_req = || TokenizerConfigRequest {
+        id: "tok-op".to_string(),
+        name: "m".to_string(),
+        source: "/no/such/operator/source".to_string(),
+        chat_template_path: None,
+        cache_config: None,
+        fail_on_duplicate: true,
+        for_worker: false,
+        inferred_from_model_id: false,
+    };
+
+    // Seed an inferred entry, fail the first attempt, then delete the inferred entry before
+    // retrying (simulating DELETE during the workflow retry delay). Neither attempt may fall back
+    // to the gRPC worker's bundle.
+    let inferred = TokenizerConfigRequest {
+        id: "tok-inferred".to_string(),
+        name: "m".to_string(),
+        source: "/not-on-gateway/inferred".to_string(),
+        chat_template_path: None,
+        cache_config: None,
+        fail_on_duplicate: false,
+        for_worker: true,
+        inferred_from_model_id: true,
+    };
+    registered(&app_context, inferred).await;
+
+    let mut attempt1 = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(operator_req(), Arc::clone(&app_context)),
+    );
+    assert!(
+        LoadTokenizerStep.execute(&mut attempt1).await.is_err(),
+        "operator load must fail while inferred entry exists"
+    );
+
+    assert!(app_context.tokenizer_registry.remove("m").is_some());
+
+    let mut retry_after_delete = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(operator_req(), Arc::clone(&app_context)),
+    );
+    let retry_result = LoadTokenizerStep.execute(&mut retry_after_delete).await;
+    assert!(
+        retry_result.is_err(),
+        "operator/startup load (!for_worker) must never fall back to a worker bundle after DELETE"
+    );
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+
+    handle.abort();
 }

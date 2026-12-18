@@ -1,7 +1,7 @@
 //! Canonical multimodal request planning shared by protocol adapters, rendering,
 //! and preprocessing.
 
-use std::{collections::HashMap, fmt, num::NonZeroU16, sync::Arc};
+use std::{collections::HashMap, fmt, num::NonZeroU16};
 
 use anyhow::Result;
 use llm_multimodal::{
@@ -12,7 +12,7 @@ use llm_tokenizer::{traits::PromptEncoding, TokenizerTrait};
 use openai_protocol::worker::MmProcessingMode;
 
 use super::{
-    config::{MultimodalComponents, MultimodalModelConfig},
+    config::MultimodalComponents,
     item_limits::{check_item_counts, effective_item_limits, limit_numbers, EngineItemLimit},
     RegistryTokenizer,
 };
@@ -439,7 +439,7 @@ pub(crate) async fn prepare_placeholder_tokens(
     tokenizer_source: &str,
     engine_limits: &HashMap<Modality, EngineItemLimit>,
     reads_format: impl Fn(EncoderInputFormat) -> bool,
-) -> Result<(PlaceholderTokens, Arc<MultimodalModelConfig>)> {
+) -> Result<PlaceholderTokens> {
     prepare_placeholder_tokens_with_env(
         plan,
         model_id,
@@ -538,7 +538,7 @@ async fn prepare_placeholder_tokens_with_env(
     engine_limits: &HashMap<Modality, EngineItemLimit>,
     reads_format: impl Fn(EncoderInputFormat) -> bool,
     env_override: impl Fn(Modality) -> Option<usize>,
-) -> Result<(PlaceholderTokens, Arc<MultimodalModelConfig>)> {
+) -> Result<PlaceholderTokens> {
     anyhow::ensure!(!plan.is_empty(), "multimodal media plan is empty");
     let model_config = components
         .config_registry
@@ -563,7 +563,7 @@ async fn prepare_placeholder_tokens_with_env(
                  its media itself under --mm-processing worker"
             ))
         );
-        return Ok((PlaceholderTokens::worker_only(), model_config));
+        return Ok(PlaceholderTokens::worker_only());
     };
     // Reject request overrides before the media connector can resize pixels.
     if spec.name() == "inkling2" {
@@ -637,7 +637,7 @@ async fn prepare_placeholder_tokens_with_env(
         placeholders.set_worker_expandable(modality, spec.worker_expandable(modality));
     }
 
-    Ok((placeholders, model_config))
+    Ok(placeholders)
 }
 
 /// Resolve the media-part ordering for a model from the same registry that owns
@@ -645,12 +645,21 @@ async fn prepare_placeholder_tokens_with_env(
 /// template takes one string per message (a template that takes parts places
 /// them itself, in the request's order). Falls back to the engine's media-first
 /// placement when the model matches no spec.
-pub(crate) fn resolve_media_part_order(
+pub(crate) async fn resolve_media_part_order(
     model_id: &str,
     tokenizer: &dyn TokenizerTrait,
     components: &MultimodalComponents,
-    model_config: &MultimodalModelConfig,
+    tokenizer_id: &str,
+    tokenizer_source: &str,
 ) -> MediaPartOrder {
+    let model_config = match components
+        .config_registry
+        .get_or_load(tokenizer_id, tokenizer_source)
+        .await
+    {
+        Ok(config) => config,
+        Err(_) => return MediaPartOrder::MediaFirst,
+    };
     let registry_tokenizer = RegistryTokenizer(tokenizer);
     let metadata = ModelMetadata {
         model_id,
