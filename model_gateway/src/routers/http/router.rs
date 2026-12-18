@@ -279,6 +279,9 @@ pub struct Router {
     /// Report worker-reported token usage by authenticated tenant on HTTP
     /// workers (`smg_tenant_tokens_total` / `smg_tenant_token_usage_outcomes_total`).
     tenant_token_metrics_enabled: bool,
+    /// Multi-router (IGW) mode: external workers belong to provider routers, so
+    /// a streamed placement on one returns to typed dispatch.
+    enable_igw: bool,
     /// Shared worker HTTP client cache for Gateway API per-pool `BackendTLSPolicy`.
     #[cfg(feature = "gateway-api")]
     worker_client_cache: Arc<WorkerHttpClientCache>,
@@ -351,6 +354,7 @@ impl Router {
             webrtc_stun_server: ctx.webrtc_stun_server.clone(),
             rate_limit_manager: ctx.rate_limit_manager.clone(),
             tenant_token_metrics_enabled: ctx.router_config.tenant_token_metrics_enabled,
+            enable_igw: ctx.router_config.enable_igw,
             #[cfg(feature = "gateway-api")]
             worker_client_cache: ctx.worker_client_cache.clone(),
         })
@@ -3954,7 +3958,7 @@ impl Router {
             }
         };
         let worker = placed.worker();
-        if worker.metadata().spec.runtime_type == RuntimeType::External {
+        if self.enable_igw && worker.metadata().spec.runtime_type == RuntimeType::External {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_MODEL_SELECTION);
             return Err(req);
         }
@@ -5218,6 +5222,7 @@ mod tests {
             webrtc_stun_server: None,
             rate_limit_manager: None,
             tenant_token_metrics_enabled: false,
+            enable_igw: false,
             #[cfg(feature = "gateway-api")]
             worker_client_cache: test_worker_client_cache(),
         }
@@ -5988,6 +5993,7 @@ mod tests {
             webrtc_stun_server: None,
             rate_limit_manager: None,
             tenant_token_metrics_enabled: false,
+            enable_igw: false,
             #[cfg(feature = "gateway-api")]
             worker_client_cache: test_worker_client_cache(),
         }
@@ -6871,6 +6877,7 @@ mod tests {
             webrtc_stun_server: None,
             rate_limit_manager: None,
             tenant_token_metrics_enabled: false,
+            enable_igw: false,
             #[cfg(feature = "gateway-api")]
             worker_client_cache: test_worker_client_cache(),
         }

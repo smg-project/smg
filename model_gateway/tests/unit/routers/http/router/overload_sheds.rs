@@ -1147,7 +1147,8 @@ async fn a_streamed_chat_whose_selected_worker_is_external_returns_to_typed_disp
         .health_config(no_health_check())
         .models(vec![ModelCard::new("m")])
         .build();
-    let router = under_spec(vec![external], false, &health_only()).await;
+    let mut router = under_spec(vec![external], false, &health_only()).await;
+    router.enable_igw = true;
 
     let (streamed, rows) = with_rows(
         "smg_",
@@ -1282,6 +1283,7 @@ async fn a_streamed_igw_request_is_preempted_before_first_byte_for_a_higher_prio
         taken.load(Ordering::SeqCst) == 2
     })
     .await;
+    let_go.notify_waiters();
     let_go.notify_one();
 
     let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
@@ -1289,4 +1291,102 @@ async fn a_streamed_igw_request_is_preempted_before_first_byte_for_a_higher_prio
         .expect("high-priority request must complete after preempting the low one")
         .expect("high task");
     assert_eq!(high_answer.status(), StatusCode::OK);
+}
+
+/// A single-router (non-IGW) HTTP gateway has no separate external provider
+/// router, so a streamed chat placed on an external worker must forward once
+/// instead of handing back and charging admission a second time.
+#[tokio::test]
+async fn a_non_igw_http_gateway_streams_to_an_external_worker_without_double_charging() {
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::{RetryConfig, RoutingMode},
+        routers::gateway::Gateway,
+        server::ServerConfig,
+    };
+
+    let (url, taken, let_go) = holding_worker().await;
+    let_go.notify_one();
+    let mut router_config = RouterConfig::builder()
+        .mode(RoutingMode::Regular {
+            worker_urls: vec![],
+        })
+        .policy(PolicyConfig::RoundRobin)
+        .igw(false)
+        .worker_startup_timeout_secs(1)
+        .build_unchecked();
+    router_config.retry = RetryConfig {
+        max_retries: 1,
+        ..RetryConfig::default()
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    let external = BasicWorkerBuilder::new(&url)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .runtime_type(RuntimeType::External)
+        .health_config(no_health_check())
+        .models(vec![ModelCard::new("m")])
+        .build();
+    registry.register(Arc::new(external)).expect("register");
+    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let document: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "share": 1.0,
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
+    }))
+    .expect("rate-limit spec");
+    ctx.policy_registry
+        .set_engine(engine_under(&registry, &document));
+
+    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
+        .await
+        .expect("single-router gateway");
+    let fallback = Arc::clone(&gateway);
+    let app = axum::Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |req: Request| {
+                let fallback = Arc::clone(&fallback);
+                async move {
+                    let caller = req
+                        .extensions()
+                        .get::<TenantRequestMeta>()
+                        .cloned()
+                        .unwrap_or_else(|| TenantRequestMeta::new(TenantKey::new("test-tenant")));
+                    let ValidatedJson(body) =
+                        ValidatedJson::<ChatCompletionRequest>::from_request(req, &())
+                            .await
+                            .expect("valid chat body");
+                    fallback
+                        .route_chat(None, &caller, Arc::new(body), "m")
+                        .await
+                }
+            }),
+        )
+        .route_layer(StreamBodyState::new(gateway, Arc::clone(&ctx)).layer());
+
+    let mut req = streamed_chat();
+    req.extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
+    let (answer, rows) = with_rows("smg_", async {
+        app.oneshot(req).await.expect("single-router response")
+    })
+    .await;
+    assert_eq!(
+        answer.status(),
+        StatusCode::OK,
+        "single-router gateway must stream without double-charging requests_per_minute"
+    );
+    assert_eq!(taken.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rows_of(&rows, "smg_router_request_body_path_total{"),
+        [r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#]
+    );
 }

@@ -535,3 +535,26 @@ async fn a_stream_whose_first_frame_went_is_not_put_out() {
     drop(body);
     placed_at_its_turn(turning, &registry, &policies).await;
 }
+
+#[tokio::test]
+async fn a_preempted_handback_answers_503_instead_of_returning_err() {
+    let (registry, policies) = with_the_right();
+    let mut turning = None;
+    let work = async {
+        let hold = RequestHold::default();
+        let placed =
+            ask_as(&registry, &policies, ("", UNDER), &hold).expect("the load limit has room");
+        turning = Some(arrival(&registry, &policies));
+        drop(placed);
+        Err::<Response, &'static str>("handed_back")
+    };
+    let answer = watched_result(&policies, work)
+        .await
+        .expect("a ready preemption must answer 503 instead of returning Err");
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        answer.headers().get("x-smg-preempted"),
+        Some(&HeaderValue::from_static("true"))
+    );
+    placed_at_its_turn(turning.expect("arrival queued"), &registry, &policies).await;
+}

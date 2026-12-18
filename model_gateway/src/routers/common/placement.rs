@@ -2364,11 +2364,7 @@ fn watch_result<T>(
     let watch = async move {
         let mut work = std::pin::pin!(work);
         let race = std::future::poll_fn(|cx| {
-            let polled = match work.as_mut().poll(cx) {
-                Poll::Ready(Err(back)) => return Poll::Ready(Err(back)),
-                Poll::Ready(Ok(response)) => Poll::Ready(response),
-                Poll::Pending => Poll::Pending,
-            };
+            let polled = work.as_mut().poll(cx);
             // The wait that a placing call left, read out of its cell.
             let wait = PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten();
             let put_out = match &wait {
@@ -2388,12 +2384,13 @@ fn watch_result<T>(
                     ))
                 }
                 // The answer's head: its body keeps the wait from here on.
-                (Poll::Pending, Poll::Ready(mut response)) => {
+                (Poll::Pending, Poll::Ready(Ok(mut response))) => {
                     if let Some(wait) = wait {
                         BodyDuties::hand(&mut response, |duties| duties.placed = Some(wait));
                     }
                     Poll::Ready(Ok(response))
                 }
+                (Poll::Pending, Poll::Ready(Err(back))) => Poll::Ready(Err(back)),
                 // The wait stays in its cell for the watch's next poll.
                 (Poll::Pending, Poll::Pending) => {
                     PUT_OUT
