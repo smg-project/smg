@@ -7,10 +7,10 @@
 //! - Validation resolves built-in and registered stage names once per [`spec`]
 //!   (`apiVersion: smg.policy/v1`, no `kind`). Read [`document::Needs`] at apply time.
 //!   Without `view.routing_key`, use the binding's sessions headers or no key if it has no rule.
-//! - Scorers and pickers allocate nothing per decision. A decision alone books nothing.
-//!   Issuing a pick files its lease and books the first target. A deferred pair decode sent without
-//!   a decode call is issued at dispatch on the target actually taken.
-//!   With a [`tracking::DecisionGuard`], report the target, dispatch and completion or release.
+//! - Scorers and pickers allocate nothing per decision. A decision alone books nothing; issuing
+//!   a pick files its lease and books the first target. A deferred pair decode sent without a
+//!   decode call is issued at dispatch on the target actually taken. With a
+//!   [`tracking::DecisionGuard`], report the target, dispatch and completion or release.
 //! - The [`store`] takes membership, health and leases. The controller lends the engine
 //!   per-model KV event indexes. [`service::replication`] logs replicated writes in store order.
 //!   Terms only increase. Shards check [`service::elector::Fence`] before sending each decision.
@@ -24,8 +24,8 @@
 //! `plugins::grpc::PluginSpec` for `GrpcPluginSpec`, `service::link_keeper` for `worker_follower`
 //! and `LinkKeeperSettings` for `WorkerFollowerSettings` in that module.
 
-// Mark public enums and structs non-exhaustive. Explain closed types at their declarations
-// and pending exceptions there or at the module head. Check by hand where lints are silent.
+// Mark public enums and structs non-exhaustive. Explain a closed type, or a pending exception,
+// at its declaration or module head. Check by hand where lints are silent.
 #![warn(clippy::exhaustive_enums, clippy::exhaustive_structs)]
 
 use std::{cell::Cell, collections::hash_map::RandomState, hash::BuildHasher, thread};
@@ -51,8 +51,8 @@ pub mod worker_host;
 pub use self::document as spec;
 
 /// SplitMix64 is a stage's only randomness, so the trace seed replays the decision.
-/// Give each new draw site a distinct stream. See [`Draw::new`] for the picker's stream
-/// and [`Draw::for_stage`] for registered filters and scorers.
+/// Give each new draw site a distinct stream: [`Draw::new`] is the picker's,
+/// [`Draw::for_stage`] a registered filter's or scorer's.
 /// - `warmup-slice` has its own mask. When `prefix-affinity` draws among holders under
 ///   temperature, it mixes each worker ID into its masked seed for one draw per holder.
 /// - `count-first` uses the warming-row mask to order alternates with equal counts.
@@ -67,9 +67,9 @@ impl Draw {
     /// a draw of two uses a copy to preserve the stream. Success after a rank miss writes
     /// back the advanced state. An engine pick uses the next value to seed ties in that engine.
     ///
-    /// A pair plan seeds decode with the first value. After either side retries, e.g. on a
-    /// host admission refusal or lost rank, the full pass masks the seed to avoid reusing draws.
-    /// Stages use the derived seeds. The trace keeps the original request seed.
+    /// A pair plan seeds decode with the first value. After either side retries (e.g. on a
+    /// host admission refusal or lost rank), the full pass masks the seed to avoid reusing draws.
+    /// Stages use the derived seeds; the trace keeps the original request seed.
     ///
     /// When naming cuts a list at the profile's sample, holders and warming rows draw separately.
     /// If all holders of a full cap fail, a second read may draw from its own stream. It orders
@@ -113,9 +113,8 @@ impl Draw {
         self.0
     }
 
-    /// Skips `count` draws: the state `count` calls to [`Self::next_u64`] leave,
-    /// without mixing the values they would return. A stream that skips two
-    /// draws next the third value of its seed.
+    /// Skips `count` draws: the state `count` calls to [`Self::next_u64`] leave, without mixing
+    /// their values. A stream that skips two draws next the third value of its seed.
     pub(crate) const fn skip(self, count: u64) -> Self {
         Self(
             self.0
