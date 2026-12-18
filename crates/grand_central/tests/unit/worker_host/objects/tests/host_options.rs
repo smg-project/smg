@@ -784,14 +784,17 @@ fn an_objects_breaker_takes_the_hosts_settings() {
 }
 
 /// A holder that was handed no breaker settings builds each object on the
-/// worker crate's default: five failures in a row open it.
+/// worker crate's default: ten failures in a row open it.
 #[test]
 fn with_no_settings_handed_an_objects_breaker_runs_on_the_worker_crates_default() {
     let replica = Replica::new();
     replica.write(facts(A, 1));
     let object = replica.at(A);
     assert_eq!(breaker_settings(&object), CircuitBreakerConfig::default());
-    assert_eq!(opens_after(&object), 5);
+    assert_eq!(
+        opens_after(&object),
+        CircuitBreakerConfig::DEFAULT.failure_threshold
+    );
 }
 
 /// A row that changes in place is laid again by the holder's one builder,
