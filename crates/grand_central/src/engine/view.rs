@@ -2032,8 +2032,6 @@ pub struct PoolFacts<'a> {
     /// than the ranks leave room for, every row is asked, that row with them,
     /// and the decision is the whole pass's. In-process only.
     pub reported: bool,
-    /// All reporting decode peers have comparable measurements.
-    pub(crate) decode_covered: bool,
     /// The pool's engines, where the host lists them ([`Engines`]): the
     /// candidates are then the rows the list's positions name. Empty by
     /// default, and every decision then reads rows alone.

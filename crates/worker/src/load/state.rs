@@ -185,12 +185,12 @@ impl LoadEntry {
         ptr::addr_eq(self.source.as_ptr(), Arc::as_ptr(worker))
     }
 
-    fn matches_worker(&self, worker: &Arc<dyn Worker>) -> bool {
+    fn matches_worker(&self, worker: &dyn Worker) -> bool {
         #[cfg(any(test, feature = "test-util"))]
         if Weak::ptr_eq(&self.source, &LoadSnapshot::no_source()) {
             return true;
         }
-        self.came_from(worker)
+        ptr::addr_eq(self.source.as_ptr(), worker)
     }
 
     fn update(&self) -> LoadUpdate<'_> {
@@ -344,7 +344,9 @@ impl LoadSnapshot {
         worker: &Arc<dyn Worker>,
     ) -> Option<(&WorkerLoadResponse, Instant, Option<usize>)> {
         let entry = self.entries.get(worker.url())?;
-        let sample = entry.live().filter(|_| entry.matches_worker(worker))?;
+        let sample = entry
+            .live()
+            .filter(|_| entry.matches_worker(worker.as_ref()))?;
         Some((
             sample.load.as_ref(),
             sample.sampled_at,
@@ -372,20 +374,16 @@ impl LoadSnapshot {
 
     /// The scoring report and its decode position. Only the worker that
     /// published a report can use its count, even if its URL was reused.
-    /// A reporting peer without a measurement clears the pool's coverage.
-    /// This also applies when a reader cannot reuse a converted pool.
     pub fn decode_report(
         &self,
         worker: &dyn Worker,
-        covered: &mut bool,
     ) -> Option<(&WorkerLoadResponse, Instant, Option<NonZeroU32>)> {
-        let entry = self.entries.get(worker.url())?;
+        let entry = self
+            .entries
+            .get(worker.url())
+            .filter(|entry| entry.matches_worker(worker))?;
         let sample = entry.sample.as_ref().filter(|s| s.scored())?;
-        let slot = sample
-            .decode_slot
-            .filter(|_| ptr::addr_eq(entry.source.as_ptr(), worker));
-        *covered &= slot.is_some();
-        Some((&sample.load, sample.sampled_at, slot))
+        Some((&sample.load, sample.sampled_at, sample.decode_slot))
     }
 
     /// The live or retained report only if `worker` produced it. The registry
@@ -410,7 +408,7 @@ impl LoadSnapshot {
     pub fn update_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadUpdate<'_>> {
         self.entries
             .get(worker.url())
-            .filter(|entry| entry.matches_worker(worker))
+            .filter(|entry| entry.matches_worker(worker.as_ref()))
             .map(LoadEntry::update)
     }
 
@@ -1453,11 +1451,7 @@ mod tests {
                 LoadOutcome::report(Arc::new(load)),
             )]);
             let snapshot = state.snapshot();
-            let mut covered = true;
-            let (_, _, slot) = snapshot
-                .decode_report(worker.as_ref(), &mut covered)
-                .unwrap();
-            assert!(covered);
+            let (_, _, slot) = snapshot.decode_report(worker.as_ref()).unwrap();
             (snapshot, slot.unwrap())
         };
         let (old, before) = publish(0.75);
@@ -1468,13 +1462,7 @@ mod tests {
         assert_eq!(old.decode_pages()[0][0], 96_000);
         assert_eq!(new.decode_pages()[0][0], 32_000);
         let other = ready_worker(worker.url(), "m");
-        let mut covered = true;
-        assert!(old
-            .decode_report(other.as_ref(), &mut covered)
-            .unwrap()
-            .2
-            .is_none());
-        assert!(!covered);
+        assert!(old.decode_report(other.as_ref()).is_none());
     }
 
     #[test]

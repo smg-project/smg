@@ -155,8 +155,8 @@ fn decode_prices_active_kv_after_credit_release() {
         let mut rows = Vec::new();
         for contended in [true, false] {
             let _claim = contended.then(|| records.hold_conversion());
-            let (pool, coverage) = records.write(&workers, &live, &mut rows);
-            let view = live.decode_kv(coverage.decode_covered);
+            let (pool, _) = records.write(&workers, &live, &mut rows);
+            let view = live.decode_kv(third != Some(0));
             let facts = RequestFacts {
                 decode_kv: Some(&view),
                 ..Default::default()

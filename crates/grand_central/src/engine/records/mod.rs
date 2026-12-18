@@ -500,7 +500,7 @@ impl<'a> Live<'a> {
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
         self.object_as::<REST>(None, worker, row);
-        self.report_and_age(worker, row, &mut true)
+        self.report_and_age(worker, row)
     }
 
     /// [`Self::write`] for a record not at rest whose list stands: with
@@ -514,7 +514,7 @@ impl<'a> Live<'a> {
         row: &mut Candidate,
     ) -> bool {
         self.object_as::<false>(Some(state), worker, row);
-        self.report_and_age(worker, row, &mut true)
+        self.report_and_age(worker, row)
     }
 
     /// The report half of a record written alone, and whether the worker
@@ -524,10 +524,10 @@ impl<'a> Live<'a> {
     /// snapshot only until one decision converts its list's reports, and
     /// the question cost two or three instructions a record.
     #[inline(always)]
-    fn report_and_age(&self, worker: &dyn Worker, row: &mut Candidate, covered: &mut bool) -> bool {
+    fn report_and_age(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
         let reported = self
             .loads
-            .is_some_and(|loads| report_into(worker, loads, self.clock, row, covered));
+            .is_some_and(|loads| report_into(worker, loads, self.clock, row));
         self.stamp(row);
         reported
     }
@@ -720,10 +720,9 @@ fn report_into(
     loads: &LoadSnapshot,
     clock: &DecisionClock,
     row: &mut Candidate,
-    covered: &mut bool,
 ) -> bool {
     let (report, sampled_at) = if row.role == Role::Decode {
-        let Some((report, at, slot)) = loads.decode_report(worker, covered) else {
+        let Some((report, at, slot)) = loads.decode_report(worker) else {
             return false;
         };
         row.decode_slot = slot;
@@ -848,8 +847,6 @@ struct Reported {
     /// snapshot holds one, its report with the sample's instant on the
     /// engine's clock. No report age and no value a worker object says.
     rows: Box<[Candidate]>,
-    /// Coverage of reporting decode peers, independent of report ages.
-    decode_covered: bool,
     /// Whether every worker carries a report ([`PoolFacts::reported`]).
     all: bool,
     /// The list's signal cells from the snapshot's reports
@@ -1677,7 +1674,6 @@ impl PoolRecords {
             zones: &[],
             reach: 0,
             reported,
-            decode_covered: false,
             engines: Engines::new(self.number, &self.engine_rows, &self.engine_ends),
             word: live.word,
             places: self.places.by_id(),
@@ -1831,7 +1827,6 @@ impl PoolRecords {
             keyed: !REST && live.counted_key.is_some(),
             sessions: !REST && live.row.sessions(),
         };
-        let mut decode_covered = true;
         let reported = match live.loads {
             Some(loads) => {
                 let held = self.reported.load();
@@ -1858,7 +1853,6 @@ impl PoolRecords {
                                 workers, live, rows, stands, counted, reported, of,
                             );
                         }
-                        decode_covered = reported.decode_covered;
                         reported.all
                     }
                     // Another decision is converting, or this one holds a
@@ -1874,9 +1868,10 @@ impl PoolRecords {
                             let state = counted
                                 .and_then(|states| states.get(fixed.position as usize))
                                 .map(|state| state.as_ref());
-                            live.object_as::<REST>(state, worker.as_ref(), &mut row);
-                            all &=
-                                live.report_and_age(worker.as_ref(), &mut row, &mut decode_covered);
+                            all &= match state {
+                                Some(state) => live.write_counted(state, worker.as_ref(), &mut row),
+                                None => live.write::<REST>(worker.as_ref(), &mut row),
+                            };
                             row
                         }));
                         all
@@ -1921,9 +1916,7 @@ impl PoolRecords {
                 self.fixed.is_empty()
             }
         };
-        let mut facts = self.facts(live, reported);
-        facts.decode_covered = decode_covered;
-        (rows.as_mut_slice(), facts)
+        (rows.as_mut_slice(), self.facts(live, reported))
     }
 
     /// [`Self::write_over`]'s write from `reported`, the list's rows of the
@@ -2153,20 +2146,13 @@ impl PoolRecords {
             return None;
         }
         let mut all = true;
-        let mut decode_covered = true;
         let rows = self
             .fixed
             .iter()
             .zip(workers)
             .map(|(fixed, worker)| {
                 let mut row = *fixed;
-                all &= report_into(
-                    worker.as_ref(),
-                    loads,
-                    live.clock,
-                    &mut row,
-                    &mut decode_covered,
-                );
+                all &= report_into(worker.as_ref(), loads, live.clock, &mut row);
                 row
             })
             .collect();
@@ -2180,7 +2166,6 @@ impl PoolRecords {
             snapshot: Arc::downgrade(loads),
             since_micros: live.now_micros,
             rows,
-            decode_covered,
             all,
             cells,
             serial: serial(),

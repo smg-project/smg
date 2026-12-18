@@ -565,25 +565,7 @@ impl EncodeLists<'_> {
                 } else {
                     [&live; 2]
                 };
-            let (decodes, decode_pool) =
-                decode_records.write_kept(decode_workers, decode_live, decodes);
-            let view = decode_live.decode_kv(decode_pool.decode_covered);
-            let facts = &RequestFacts {
-                decode_kv: Some(&view),
-                ..*facts
-            };
-            stamp(prefills, decodes, pair.classes, pair.admission);
-            // The host's admission was asked between the word's read and
-            // this write: where a published state moved meanwhile, the
-            // encoders are read whole.
-            let moved;
-            let encode_live = if encode_live.stands_still(asked_under) {
-                encode_live
-            } else {
-                moved = encode_live.read_whole();
-                &moved
-            };
-            let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
+            let (decodes, _) = decode_records.write_kept(decode_workers, decode_live, decodes);
             // An encoder's limit of running requests as its registration states it, read from the
             // worker object only where the pass holds a prepared-input encoder to it.
             let limit = |at: usize| {
@@ -727,6 +709,29 @@ impl EncodeLists<'_> {
                 }
                 None => ([&prefill_cx, &decode_cx, &encode_cx], demanded),
             };
+            let covered = stamp(
+                prefills,
+                decodes,
+                pair.classes,
+                pair.admission,
+                decode_cx.places,
+            );
+            let view = decode_live.decode_kv(covered);
+            let facts = &RequestFacts {
+                decode_kv: Some(&view),
+                ..*facts
+            };
+            // The host's admission was asked between the word's read and
+            // this write: where a published state moved meanwhile, the
+            // encoders are read whole.
+            let moved;
+            let encode_live = if encode_live.stands_still(asked_under) {
+                encode_live
+            } else {
+                moved = encode_live.read_whole();
+                &moved
+            };
+            let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
             // The pass writes the encoders it placed, and the caller's
             // word of an encoder reads them behind the pick: one at a time,
             // so the two hold the list by a cell.

@@ -32,6 +32,15 @@ use crate::{
     },
 };
 
+fn stamp(
+    prefills: &mut [Candidate],
+    decodes: &mut [Candidate],
+    classes: &PartnerClasses,
+    admission: &dyn PairAdmission,
+) {
+    super::stamp(prefills, decodes, classes, admission, None);
+}
+
 mod canary;
 mod drawn;
 mod side_shadows;

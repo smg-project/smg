@@ -292,7 +292,6 @@ pub fn pool_facts() -> &'static [&'static str] {
             zones,
             reach,
             reported,
-            decode_covered,
             engines,
             word,
             places,

@@ -260,7 +260,7 @@ fn a_place_is_asked_once_a_decision_and_its_answer_is_kept() {
     };
     let mut prefills: Vec<Candidate> = (0..4).map(row).collect();
     let mut decodes: Vec<Candidate> = (0..3).map(row).collect();
-    read.stamp(&mut prefills, &mut decodes, &every(4, 3), &counted);
+    read.stamp(&mut prefills, &mut decodes, &every(4, 3), &counted, None);
     assert_eq!(counted.asked(), (4, 3), "two prefills stood asked");
     let has_capacity: Vec<bool> = prefills.iter().map(|row| row.has_capacity).collect();
     let has_room: Vec<bool> = decodes.iter().map(|row| row.has_room).collect();
@@ -1209,6 +1209,34 @@ fn reported(host: &Host) -> Arc<LoadSnapshot> {
     let prefills = (0..host.prefills.len()).map(|at| report("prefill", at));
     let decodes = (0..host.decodes.len()).map(|at| report("decode", at));
     LoadSnapshot::from_loads_for_test(prefills.chain(decodes).collect())
+}
+
+/// A route that omits a decoder must price the same reports as a shorter list.
+#[test]
+fn a_whole_decode_pair_prices_only_the_permitted_reports() {
+    let pick = |n, places: Option<&[u32]>| {
+        let host = Host::under((presets("least_load", "least_load"), Arc::default()), 2, n);
+        let classes = every(2, n as u32);
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(
+            host.decodes
+                .iter()
+                .enumerate()
+                .map(|(i, worker)| {
+                    let mut load = one_rank_load(0, [0.65, 0.03, 0.10, 0.20][i], 0.0);
+                    load.loads[0].num_running_reqs = [3, 8, 10, 12][i];
+                    load.loads[0].max_total_num_tokens = if i == 3 { 0 } else { 128_000 };
+                    (worker.url().to_owned(), load)
+                })
+                .collect(),
+            |url| host.decodes.iter().find(|w| w.url() == url).cloned(),
+        );
+        let mut ask = host.asks_by(&classes, (7, false), Some(loads));
+        ask.1.decode_places = places;
+        host.first(&ask).1
+    };
+    assert_eq!(pick(3, None), 1);
+    assert_eq!(pick(4, None), 0);
+    assert_eq!(pick(4, Some(&[0, 1, 2])), 1);
 }
 
 /// A fresh draw reads only two reports. Once the host has converted the

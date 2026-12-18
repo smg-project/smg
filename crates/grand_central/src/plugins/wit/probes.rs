@@ -237,8 +237,8 @@ pub(crate) fn all() -> Vec<Probe> {
         probe!("zone-capacity", before [], ZoneCapacity { zone, healthy, total } host [], &zone),
         probe!("pool", before [], PoolFacts {
             pool_size, membership_epoch, ring_epoch, regime, generation, zones, reach,
-            reported, decode_covered, engines, word, places,
-        } host [reach, reported, decode_covered, engines, word, places], &pool),
+            reported, engines, word, places,
+        } host [reach, reported, engines, word, places], &pool),
         // The lease's session crosses under the name both contracts still
         // spell, `session-key`. A gateway's client reads it under that name.
         // A change that renames the field renames it in both contracts and
