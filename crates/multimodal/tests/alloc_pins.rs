@@ -3031,6 +3031,68 @@ fn a_glm53_flash_malformed_video_frame_builds_no_resize_kernels() {
     );
 }
 
+/// Refused uniform-size GLM-5.3-Flash clips (all-bad and overflowing dimensions) allocate
+/// exactly what the one-off road allocates before returning their error.
+#[test]
+fn a_glm53_flash_refused_clip_allocates_no_more_than_the_one_off_road() {
+    use llm_multimodal::{types::RgbFrameRef, vision::processor::VideoClipOptions};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    let budget =
+        PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":1568}"#)
+            .unwrap();
+    let processor = spec
+        .vision_processor(&config, &budget, Modality::Video)
+        .expect("the glm53_flash video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let short = vec![17_u8; 64 * 64 * 3 - 3];
+
+    for (label, frame) in [
+        (
+            "all_bad",
+            RgbFrameRef {
+                width: 64,
+                height: 64,
+                data: &short,
+            },
+        ),
+        (
+            "overflow",
+            RgbFrameRef {
+                width: u32::MAX,
+                height: u32::MAX,
+                data: &[],
+            },
+        ),
+    ] {
+        let one = [frame];
+        let two = [frame, frame];
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (r1, c1) = counted(|| processor.preprocess_video_rgb(&one, &clip).map(drop));
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (r2, c2) = counted(|| processor.preprocess_video_rgb(&two, &clip).map(drop));
+        assert!(r1.is_err(), "{label} one-frame must fail: {r1:?}");
+        assert!(r2.is_err(), "{label} two-frame must fail: {r2:?}");
+        assert_eq!(
+            c2, c1,
+            "{label} pre-refusal check must not allocate beyond one-off road: two={c2:?} one={c1:?}"
+        );
+    }
+}
+
 /// LLaVA-NeXT's one-pass wire of a 1080 x 720 image (five samples of 336 by 336) takes
 /// the same large buffers in each float dtype, counted with nothing idle in the pool
 /// ahead of each call, each call on a thread of its own so that no scratch an earlier

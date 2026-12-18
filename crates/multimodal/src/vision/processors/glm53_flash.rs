@@ -3392,4 +3392,54 @@ mod tests {
         assert!(can_share_clip_kernels(&[img_a.clone(), img_a.clone()]));
         assert!(!can_share_clip_kernels(&[img_a, img_b]));
     }
+
+    /// `RgbFrameRef::is_valid_rgb` and `checked_rgb_len` agree with `validate_rgb` on every shape.
+    #[test]
+    fn is_valid_rgb_agrees_with_validate_rgb_across_grid() {
+        let scratch = vec![0u8; 64 * 48 * 3 + 3];
+        for (width, height) in [
+            (0_u32, 0_u32),
+            (0, 64),
+            (64, 0),
+            (1, 1),
+            (7, 5),
+            (64, 48),
+            (200_000, 200_000),
+            (u32::MAX, 1),
+            (u32::MAX, u32::MAX),
+        ] {
+            let (w, h) = (width as usize, height as usize);
+            let expected = checked_rgb_len(w, h);
+            assert_eq!(expected, rgb_len(w, h).ok(), "{width}x{height}");
+            for actual in [
+                0,
+                1,
+                3,
+                expected.map_or(7, |n| n.saturating_sub(1)),
+                expected.unwrap_or(12),
+                expected.map_or(usize::MAX, |n| n.saturating_add(1)),
+            ] {
+                let want = validate_rgb(w, h, actual).is_ok();
+                assert_eq!(
+                    expected == Some(actual),
+                    want,
+                    "{width}x{height} actual={actual}"
+                );
+                if actual <= scratch.len() {
+                    let frame = RgbFrameRef {
+                        width,
+                        height,
+                        data: &scratch[..actual],
+                    };
+                    assert_eq!(
+                        frame.is_valid_rgb(),
+                        want,
+                        "frame {width}x{height} len={actual}"
+                    );
+                }
+            }
+        }
+        assert_eq!(checked_rgb_len(usize::MAX, 1), None);
+        assert!(validate_rgb(usize::MAX, 1, 0).is_err());
+    }
 }
