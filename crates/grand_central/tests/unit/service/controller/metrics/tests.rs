@@ -1896,6 +1896,70 @@ mod worker_loads {
         );
         assert_eq!(of(&rendered), own);
     }
+
+    /// An annotated rollup renders identically across gateway and controller for shared families.
+    #[test]
+    fn annotated_rollup_matches_worker_crate_writes() {
+        let row = |name: &str,
+                   dp_rank: i32,
+                   running: i32,
+                   waiting: i32,
+                   token_usage: f64,
+                   cache_hit_rate: f64,
+                   capacity: i32| SchedulerLoadSnapshot {
+            worker: Some(format!("http://{name}:1")),
+            dp_rank,
+            num_running_reqs: running,
+            num_waiting_reqs: waiting,
+            token_usage,
+            cache_hit_rate,
+            max_total_num_tokens: capacity,
+            ..Default::default()
+        };
+        let full = WorkerLoadResponse {
+            dp_rank_count: 3,
+            loads: vec![
+                row("a", 0, 3, 1, 0.25, 0.5, 1000),
+                row("b", 0, 9, 40, 0.75, 1.0, 3000),
+                row("a", 1, 2, 8, 0.4, 0.25, 2000),
+            ],
+            ..Default::default()
+        };
+        let partial = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                row("a", 0, 3, 1, 0.25, 0.5, 1000),
+                row("b", 0, 9, 40, 0.75, 1.0, 0),
+            ],
+            ..Default::default()
+        };
+        let of = |text: &str| {
+            let mut lines: Vec<String> = text
+                .lines()
+                .filter(|line| {
+                    !line.starts_with('#')
+                        && FAMILIES.iter().any(|name| {
+                            line.starts_with(&format!("{name} "))
+                                || line.starts_with(&format!("{name}{{"))
+                        })
+                })
+                .map(str::to_owned)
+                .collect();
+            lines.sort();
+            lines
+        };
+        for response in [full, partial] {
+            let gw = worker("http://gw:1", WorkerType::Regular, &["m"]);
+            let recorder = PrometheusBuilder::new().build_recorder();
+            metrics::with_local_recorder(&recorder, || {
+                let role = registered_engine_role(*gw.worker_type());
+                WorkerSeries::record_engine_load(gw.as_ref(), "m", role, &response);
+                WorkerSeries::set_workers_overloaded("m", 0);
+            });
+            let controller = page(vec![gw], vec![("http://gw:1".to_owned(), response)]);
+            assert_eq!(of(&controller), of(&recorder.handle().render()));
+        }
+    }
 }
 
 mod worker_kv {
