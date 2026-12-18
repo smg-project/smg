@@ -380,8 +380,8 @@ fn standing_under(
 
 /// Check one stated row by its own rule, over the row its write expects to stand under its URL
 /// ([`standing_under`]). Nothing is written. Stated here: the row's event signal, over the facts
-/// its callback states ([`Turn::asks_events`]), and so are its life and the engine id a standing
-/// row keeps ([`keep_engine_id`]).
+/// its callback states ([`Turn::asks_events`]), its life, and the engine id a standing row keeps
+/// ([`keep_engine_id`]).
 fn ready_row(
     turn: &impl Turn,
     maker: &Registrant,

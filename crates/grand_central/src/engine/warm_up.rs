@@ -71,9 +71,9 @@ impl WarmUpRule {
     /// ([`AffinityRows::warming`]). `sizes` holds each row's index size and `admitted` its
     /// admission, on the clock `now` is read on, in microseconds; `scratch` is the host's, for the
     /// level. The rows go to `out`, emptied first, ascending, each with the instant its naming
-    /// ends: the thin with no end (`u64::MAX`), else the young until their window is over, as
-    /// the stage rules a column of the same sizes and ages. A row is admitted with nothing
-    /// indexed, so its growth since admission is its size.
+    /// ends: the thin whatever the fleet's age, with no end (`u64::MAX`), else the young until
+    /// their window is over, as the stage rules a column of the same sizes and ages. A row is
+    /// admitted with nothing indexed, so its growth since admission is its size.
     ///
     /// The rows hold for every later instant of that clock while the sizes do: a host names the
     /// rows whose end is past the instant, and nobody before [`WarmUpState::from`].

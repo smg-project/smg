@@ -24,8 +24,8 @@
 //! `plugins::grpc::PluginSpec` for `GrpcPluginSpec`, `service::link_keeper` for `worker_follower`
 //! and `LinkKeeperSettings` for `WorkerFollowerSettings` in that module.
 
-// Mark public enums and structs non-exhaustive. Explain a closed type, or a pending exception,
-// at its declaration or module head. Check by hand where lints are silent.
+// Mark public enums and structs non-exhaustive. Explain closed types at their declarations
+// and pending exceptions there or at the module head. Check by hand where lints are silent.
 #![warn(clippy::exhaustive_enums, clippy::exhaustive_structs)]
 
 use std::{cell::Cell, collections::hash_map::RandomState, hash::BuildHasher, thread};
