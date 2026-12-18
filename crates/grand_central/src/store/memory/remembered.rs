@@ -84,8 +84,9 @@ impl Remembered {
     /// at most, then the oldest place where the file holds [`REMEMBERED`]. `true` where the first
     /// place is new: its file's pass is asked for it.
     ///
-    /// A pair a side of which another word released as abandoned is not kept: it leaves the file
-    /// as it did, and a lease filed again is told by that state.
+    /// The deadline's pass keeps no pair a side of which another word released as abandoned
+    /// (`Leases::abandon_due`): it leaves the file as it did, and a lease filed again is told by
+    /// that state.
     pub(super) fn keep(
         &mut self,
         key: Key,
@@ -156,8 +157,8 @@ impl Remembered {
     /// stays behind, empty. A held lease stands in no place.
     ///
     /// A kept lease whose side still reads dispatched, while no lease stands on file, left the file
-    /// whole (a release, a record filed over it, its gateway's end): it files nothing, and leaves
-    /// at the dispatch that names it.
+    /// whole (a release, a record filed over it, its gateway's end): it is never taken, and the
+    /// dispatch that names it forgets it and files nothing (`Leases::filed_again`).
     pub(super) fn take(&mut self, key: &Key) -> Option<Kept> {
         let tables = self.0.as_mut()?;
         let kept = tables.leases.remove(key)?;

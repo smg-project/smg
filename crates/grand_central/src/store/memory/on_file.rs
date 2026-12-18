@@ -193,7 +193,7 @@ impl<'a> Kept<'a> {
 
 impl MemoryStore {
     /// The sides in flight on file, the longest on file first: `most` of them at most, and
-    /// whether one was left out. Sides issued at one instant come in `Place` order. With
+    /// whether one was left out. Sides issued at one instant come in [`Place`] order. With
     /// `workers`, the sides on those workers alone.
     ///
     /// Operator snapshots and the standby's refund check take one turn per file. With `(0, None)`,
