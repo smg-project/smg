@@ -1743,6 +1743,19 @@ impl Unsent {
     }
 }
 
+/// What a pair's decode moved to ([`ByEngine::moved`]): the worker the
+/// call took and the side the first answer held, with what that answer
+/// named and stated.
+struct Moved<'a> {
+    worker: Arc<dyn Worker>,
+    side: Box<PlacementSide>,
+    /// The routing key the call read where the pair's first decision read
+    /// another.
+    key: Option<Box<str>>,
+    named: &'a Named,
+    stated: Stated,
+}
+
 impl ByEngine {
     /// The key a guard of this answer counts under: the routing value the
     /// engine names, and the route's own `key` where it names none.
@@ -1939,7 +1952,7 @@ impl ByEngine {
         &self,
         ahead: WorkerLoadGuard,
         ask: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
-    ) -> (Option<Placed>, WorkerLoadGuard) {
+    ) -> (Option<Moved<'_>>, WorkerLoadGuard) {
         let mut held = self.side.lock();
         let Some(side) = held.as_mut() else {
             return (None, ahead);
@@ -1979,8 +1992,8 @@ impl ByEngine {
         }
     }
 
-    /// Where a decode call took `taken`: the answer the request moves to,
-    /// which takes this answer's side, and `ahead` moved onto that worker.
+    /// Where a decode call took `taken`: what the request moves to, which
+    /// takes this answer's side, and `ahead` moved onto that worker.
     /// The first decode stands, with `ahead` as it came, where the call
     /// took no worker and where it took the one `ahead` counts. `key` is
     /// the routing key the call read where the pair's first decision read
@@ -1993,7 +2006,7 @@ impl ByEngine {
         taken: Option<Arc<dyn Worker>>,
         ahead: WorkerLoadGuard,
         key: Option<Box<str>>,
-    ) -> (Option<Placed>, WorkerLoadGuard) {
+    ) -> (Option<Moved<'_>>, WorkerLoadGuard) {
         let Some(worker) = taken.filter(|worker| !ahead.counts(worker)) else {
             return (None, ahead);
         };
@@ -2002,19 +2015,13 @@ impl ByEngine {
         };
         drop(held);
         let guard = ahead.onto(Arc::clone(&worker));
-        // The decode the request moved to is asked nothing again: the
-        // engine decides a pair's decode again once. Its answer keeps what
-        // the request stated all the same, for a retry that states it
-        // again off the answer of the attempt before ([`Placed::stated`]).
-        let routing_key = key.as_deref().or_else(|| self.named.key());
-        let mut moved = Placed::by_side(worker, side, routing_key, self.stated);
-        // The id the request was issued moves with it: its host hands the
-        // id on from the answer it holds at its response.
-        if let (Some(issued), Some(Kept::Engine(engine))) =
-            (self.named.issued(), moved.engine.as_deref_mut())
-        {
-            engine.named.issue(issued.clone());
-        }
+        let moved = Moved {
+            worker,
+            side,
+            key,
+            named: &self.named,
+            stated: self.stated,
+        };
         (Some(moved), guard)
     }
 
@@ -2041,7 +2048,7 @@ impl ByEngine {
         &self,
         ahead: WorkerLoadGuard,
         place: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
-    ) -> (Option<Placed>, WorkerLoadGuard) {
+    ) -> (Option<Moved<'_>>, WorkerLoadGuard) {
         let mut held = self.side.lock();
         let Some(side) = held.as_mut() else {
             return (None, ahead);
@@ -2095,7 +2102,10 @@ impl Placed {
     ) -> (Option<Self>, WorkerLoadGuard) {
         match self.engine.as_deref().and_then(Kept::engine) {
             None => (None, ahead),
-            Some(first) => first.decode_again(ahead, ask),
+            Some(first) => {
+                let (moved, ahead) = first.decode_again(ahead, ask);
+                (moved.map(Self::moved_to), ahead)
+            }
         }
     }
 
@@ -2164,8 +2174,32 @@ impl Placed {
     ) -> (Option<Self>, WorkerLoadGuard) {
         match self.engine.as_deref().and_then(Kept::engine) {
             None => (None, ahead),
-            Some(first) => first.decode_placed(ahead, place),
+            Some(first) => {
+                let (moved, ahead) = first.decode_placed(ahead, place);
+                (moved.map(Self::moved_to), ahead)
+            }
         }
+    }
+
+    /// The answer a pair's decode moved to ([`ByEngine::moved`]): it keeps
+    /// the side the first answer held, under the routing key the call read
+    /// where it read another, and the first answer's where it did not.
+    #[inline(never)]
+    fn moved_to(moved: Moved<'_>) -> Self {
+        // The decode the request moved to is asked nothing again: the
+        // engine decides a pair's decode again once. Its answer keeps what
+        // the request stated all the same, for a retry that states it
+        // again off the answer of the attempt before ([`Placed::stated`]).
+        let routing_key = moved.key.as_deref().or_else(|| moved.named.key());
+        let mut placed = Self::by_side(moved.worker, moved.side, routing_key, moved.stated);
+        // The id the request was issued moves with it: its host hands the
+        // id on from the answer it holds at its response.
+        if let (Some(issued), Some(Kept::Engine(engine))) =
+            (moved.named.issued(), placed.engine.as_deref_mut())
+        {
+            engine.named.issue(issued.clone());
+        }
+        placed
     }
 
     /// Whether this answer keeps a side of the engine's placement that no
