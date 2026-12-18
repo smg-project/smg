@@ -523,15 +523,19 @@ impl Since {
         fence(SeqCst);
     }
 
-    pub(super) fn add_refused(&self, weak: Weak<ListRefused>, place: u32) {
+    pub(super) fn add_refused(
+        &self,
+        weak: Weak<ListRefused>,
+        places: impl IntoIterator<Item = u32>,
+    ) {
         let mut next: Vec<_> = self
             .refused
             .load()
             .iter()
-            .filter(|(w, p)| w.strong_count() != 0 && !(w.ptr_eq(&weak) && *p == place))
+            .filter(|(w, _)| w.strong_count() != 0 && !w.ptr_eq(&weak))
             .cloned()
             .collect();
-        next.push((weak, place));
+        next.extend(places.into_iter().map(|place| (Weak::clone(&weak), place)));
         self.set_refused(next.into_boxed_slice());
     }
 
@@ -945,12 +949,19 @@ impl Since {
                 Ok(_) => {
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
-                        self.load_limits.moved(self.pool, was, next);
-                        self.sync_refused(false);
-                        if cleared {
-                            // A send may have seen a mark that the restate just cleared.
-                            self.judged();
+                        let mut pending = PendingFree::new(&self.load_limits, self.pool);
+                        if pending.apply_closing(was, next) {
+                            self.load_limits.close(self.pool);
                         }
+                        let recrossed = cleared
+                            && (self.load.on.past(&self.load.near)
+                                || self.load.in_flight_past_near())
+                            && self.crossed_with_pending(Some(&mut pending)) != 0;
+                        pending.flush();
+                        if recrossed && self.load.live_worker.is_some() {
+                            let _ = self.stabilize(false);
+                        }
+                        self.sync_refused(false);
                     }
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.
@@ -970,6 +981,7 @@ impl Since {
         self.load_limits.size_on(self.pool, (id, first), None);
         let was = self.load.over.fetch_or(UNCOUNTED, SeqCst);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        self.load_limits.close(self.pool);
         if self.pool == 0 {
             self.sync_refused_slow(false);
         }

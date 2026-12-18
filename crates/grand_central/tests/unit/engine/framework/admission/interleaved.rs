@@ -3,12 +3,19 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{atomic::Ordering::SeqCst, mpsc, Arc},
+    sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        mpsc, Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::{one_rank_load_reqs_only, LoadSnapshot},
+    test_support::ready_worker,
+};
 
 use super::{
     between, list, load_limit, look, room, worker_id, Admitted, DispatchCredit, Hold, Key,
@@ -433,20 +440,39 @@ fn retired_member_cannot_clear_its_replacements_refusal() {
             start,
         );
         clear_refused_sync();
-        assert!(room_g.pick(99, 0, Part::default()));
         let _ = g_tx.send(true);
         list_new.expect("replacement list refused")
     });
 
-    let _returned_early = g_rx.recv().expect("gone either skipped or reached lock");
+    let returned_early = g_rx.recv().expect("gone either skipped or reached lock");
     resume_t1_tx.send(()).expect("resume old writer");
     thread_t1.join().expect("old writer finishes");
-    let _list_new = thread_g.join().expect("replacement finishes");
+    let list_new = thread_g.join().expect("replacement finishes");
 
+    assert!(
+        !returned_early,
+        "gone() must wait on old member's refused_state lock before returning"
+    );
+    assert_eq!(
+        list_old.level_set(0).expect("level 0").refused_count(),
+        0,
+        "gone() must drain and clear old member's stale refusal on surviving list before replacement is booked"
+    );
+    assert_eq!(
+        list_new.level_set(0).expect("level 0").refused_count(),
+        0,
+        "unbooked replacement list must start open"
+    );
+    assert!(room.pick(99, 0, Part::default()));
     assert_eq!(
         list_old.level_set(0).expect("level 0").refused_count(),
         1,
-        "retired member must not clear its replacement's refusal on surviving list"
+        "booking replacement must refuse surviving list"
+    );
+    assert_eq!(
+        list_new.level_set(0).expect("level 0").refused_count(),
+        1,
+        "booking replacement must refuse new list"
     );
 }
 
@@ -557,4 +583,295 @@ fn joining_a_list_does_not_sync_unrelated_models_refused_sets() {
         Ok(true),
         "joining a list for model-a must not block on model-b's refused_state"
     );
+}
+
+#[test]
+fn restate_does_not_expose_provisional_capacity_while_waiting_on_refused_sync() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sent = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let reported = load_limit(&[(QUEUED, 1.0)], 12.0, None);
+    let room = Arc::new(room(vec![sent, reported], 1));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    room.send(&tally, 0, 0, start);
+    assert!(!room.load_limits.open());
+    room.end(&tally, 0, 0, start);
+
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool-0 member");
+    let guard = member.refused_state.lock();
+
+    let (at_lock_tx, at_lock_rx) = mpsc::channel();
+    let room_s = Arc::clone(&room);
+    let room_send = Arc::clone(&room);
+    let tally_send = Arc::clone(&tally);
+    let thread_s = thread::spawn(move || {
+        let mut steps = 0;
+        between(move || {
+            steps += 1;
+            if steps == 2 {
+                room_send.send(&tally_send, 0, 0, start + Duration::from_secs(1));
+            }
+        });
+        let mut fired = false;
+        on_refused_sync(move |point, _| {
+            if point == RefusedSyncPoint::BeforeLock && !fired {
+                fired = true;
+                let _ = at_lock_tx.send(());
+            }
+        });
+        room_s
+            .admitted
+            .swept(&room_s.clock, start + Duration::from_secs(1));
+        clear_refused_sync();
+        drop(BETWEEN.with(RefCell::take));
+    });
+
+    at_lock_rx
+        .recv()
+        .expect("restate reached refused_state lock");
+    let saw_provisional_capacity = room.load_limits.candidate(Part::default());
+    drop(guard);
+    thread_s.join().expect("restate finishes");
+
+    assert!(
+        !saw_provisional_capacity,
+        "restate must not expose provisional capacity before rechecking a racing send"
+    );
+    assert!(
+        !room.load_limits.open(),
+        "the racing send still fills the worker"
+    );
+}
+
+#[test]
+fn joining_list_publishes_unrelated_model_latch_closure_before_forced_refused_sync() {
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rules = vec![load_limit(
+        &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+        10.0,
+        Some(&tally),
+    )];
+    let mut admitted = Admitted::new(1, max_age);
+    admitted.admit("batch", (i32::MIN, -1), rules, Hold::NONE, [0]);
+    let admitted = Arc::new(admitted);
+    let limits_a = admitted.load_limits(0, "model-a").expect("model-a limits");
+    let limits_b = admitted.load_limits(0, "model-b").expect("model-b limits");
+    let limits_c = admitted.load_limits(0, "model-c").expect("model-c limits");
+    let workers_a = list(0, 1);
+    let workers_b = list(1, 1);
+    let workers_c = list(2, 1);
+    let ids_a: Box<[_]> = workers_a.iter().map(|w| worker_id(&**w)).collect();
+    let ids_b: Box<[_]> = workers_b.iter().map(|w| worker_id(&**w)).collect();
+    let ids_c: Box<[_]> = workers_c.iter().map(|w| worker_id(&**w)).collect();
+    let clock = Arc::new(DecisionClock::new());
+    let now = Instant::now();
+
+    let report_of = |w: &Arc<dyn Worker>, queued: i32, at: Instant| {
+        let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        (w.url().to_owned(), report)
+    };
+    let open_loads = LoadSnapshot::from_loads_for_test(
+        [
+            report_of(&workers_a[0], 0, now),
+            report_of(&workers_b[0], 0, now),
+            report_of(&workers_c[0], 0, now),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let _ = admitted.staffed_with_refused(
+        &limits_a,
+        0,
+        (&workers_a, &*ids_a, None),
+        Some(&open_loads),
+        &clock,
+        now,
+    );
+    let _ = admitted.staffed_with_refused(
+        &limits_b,
+        0,
+        (&workers_b, &*ids_b, None),
+        Some(&open_loads),
+        &clock,
+        now,
+    );
+    let _ = admitted.staffed_with_refused(
+        &limits_c,
+        0,
+        (&workers_c, &*ids_c, None),
+        Some(&open_loads),
+        &clock,
+        now,
+    );
+    assert!(limits_b.open());
+    assert!(limits_c.open());
+
+    // Drop model-c's list and overload model-b via report; hold idle model-a member's bitmap lock.
+    drop(workers_c);
+    let later = now + Duration::from_secs(1);
+    let busy_b = LoadSnapshot::from_loads_for_test(
+        [
+            report_of(&workers_a[0], 0, later),
+            report_of(&workers_b[0], 20, later),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let member_a = admitted
+        .member_of(&limits_a, 0, (ids_a[0], 0))
+        .expect("model-a idle member");
+    let member_a_ptr = Arc::as_ptr(&member_a) as usize;
+    let guard_a = member_a.refused_state.lock();
+
+    let workers_a2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&workers_a[0])]);
+    let (at_lock_tx, at_lock_rx) = mpsc::channel();
+    let admitted_t = Arc::clone(&admitted);
+    let limits_a_t = Arc::clone(&limits_a);
+    let ids_a_t = ids_a.clone();
+    let clock_t = Arc::clone(&clock);
+    let thread_a = thread::spawn(move || {
+        let mut fired = false;
+        on_refused_sync(move |point, member| {
+            if point == RefusedSyncPoint::BeforeLock && member == member_a_ptr && !fired {
+                fired = true;
+                let _ = at_lock_tx.send(());
+            }
+        });
+        let _ = admitted_t.staffed_with_refused(
+            &limits_a_t,
+            0,
+            (&workers_a2, &*ids_a_t, None),
+            Some(&busy_b),
+            &clock_t,
+            later,
+        );
+        clear_refused_sync();
+    });
+
+    at_lock_rx
+        .recv()
+        .expect("forced sync reached idle model-a member's refused_state lock");
+    let b_closed = !limits_b.open();
+    let c_closed = !limits_c.open();
+    drop(guard_a);
+    thread_a.join().expect("model-a join finishes");
+
+    assert!(!limits_b.open(), "model-b report must overload model-b");
+    assert!(!limits_c.open(), "dropping model-c list must close model-c");
+    assert!(
+        b_closed,
+        "unrelated model-b latch closure must publish before forced refused sync waits"
+    );
+    assert!(
+        c_closed,
+        "unrelated model-c dropped-list closure must publish before forced refused sync waits"
+    );
+}
+
+#[test]
+fn duplicate_worker_positions_attach_and_sync_refused_once() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let room = room(vec![rule], 1);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 0)], start);
+
+    let workers_dup: Arc<[Arc<dyn Worker>]> = Arc::from([
+        Arc::clone(&room.workers[0]),
+        Arc::clone(&room.workers[0]),
+        Arc::clone(&room.workers[0]),
+        Arc::clone(&room.workers[0]),
+    ]);
+    let ids_dup = [room.ids[0]; 4];
+
+    let sync_locks = Arc::new(AtomicUsize::new(0));
+    let sync_locks_hook = Arc::clone(&sync_locks);
+    on_refused_sync(move |point, _| {
+        if point == RefusedSyncPoint::BeforeLock {
+            sync_locks_hook.fetch_add(1, SeqCst);
+        }
+    });
+    let (_, list_dup) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&workers_dup, &ids_dup, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    clear_refused_sync();
+    let list_dup = list_dup.expect("duplicate-position list refused");
+
+    assert_eq!(
+        sync_locks.load(SeqCst),
+        1,
+        "a worker appearing at four positions must run forced refused sync once"
+    );
+    assert!(room.pick(1, 0, Part::default()));
+    assert_eq!(
+        list_dup.level_set(0).expect("level 0").refused_count(),
+        4,
+        "all four duplicate positions must be marked refused"
+    );
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert_eq!(
+        list_dup.level_set(0).expect("level 0").refused_count(),
+        0,
+        "all four duplicate positions must reopen on unbook"
+    );
+}
+
+#[test]
+fn bulk_replacement_rebuilds_refused_links_across_surviving_and_new_lists() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let room = room(vec![rule], 4);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 0), (1, 0), (2, 0), (3, 0)], start);
+
+    let (_, list_old) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&room.workers, &*room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    let list_old = list_old.expect("initial list refused");
+
+    let replacements: Arc<[Arc<dyn Worker>]> = Arc::from(
+        room.workers
+            .iter()
+            .map(|w| ready_worker(w.url(), MODEL))
+            .collect::<Vec<_>>(),
+    );
+    let (_, list_new) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&replacements, &*room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    let list_new = list_new.expect("replacement list refused");
+
+    for i in 0..4 {
+        assert!(room.pick(10 + i as u64, i, Part::default()));
+    }
+    assert_eq!(
+        list_old.level_set(0).expect("level 0").refused_count(),
+        4,
+        "all replaced workers must update surviving list"
+    );
+    assert_eq!(
+        list_new.level_set(0).expect("level 0").refused_count(),
+        4,
+        "all replaced workers must update new list"
+    );
+    assert_eq!(room.load_limits.overloaded_single_count(0), 4);
 }

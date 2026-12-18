@@ -1999,7 +1999,7 @@ struct Kept {
 }
 
 enum Update<'a> {
-    Join(Option<&'a LoadSnapshot>, Vec<Key>, Vec<Arc<Since>>),
+    Join(Option<&'a LoadSnapshot>, FxHashSet<Key>, Vec<Arc<Since>>),
     Publication,
     /// A report or a named value aged out: restate those workers alone.
     Refresh,
@@ -2552,7 +2552,7 @@ impl Admitted {
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
-        let mut replaced = Vec::new();
+        let mut replaced = FxHashSet::default();
         for ((_, key), worker) in members {
             let held = held.entry(key).or_insert_with(|| Held::of(worker));
             if !held.holds(worker) {
@@ -2560,9 +2560,7 @@ impl Admitted {
                 // does not count. After its list drops, a whole pass can restore the current
                 // object. A sweep reads no report, so a later snapshot must supply it.
                 held.stand_as(worker, key, wake);
-                if !replaced.contains(&key) {
-                    replaced.push(key);
-                }
+                replaced.insert(key);
             }
             held.join(load_limits, pool, key, wake);
         }
@@ -2581,9 +2579,18 @@ impl Admitted {
             });
         let mut to_sync = Vec::new();
         if let Some(refused) = &list_refused {
-            for &(place, key) in keys.iter().filter(|(_, k)| !replaced.contains(k)) {
-                if let Some(since) = held.get(&key).and_then(|h| h.single_member(load_limits)) {
-                    since.add_refused(Arc::downgrade(refused), place);
+            let mut by_key: Vec<_> = keys
+                .iter()
+                .copied()
+                .filter(|(_, k)| !replaced.contains(k))
+                .collect();
+            by_key.sort_unstable_by_key(|&(place, key)| (key, place));
+            for chunk in by_key.chunk_by(|a, b| a.1 == b.1) {
+                if let Some(since) = held
+                    .get(&chunk[0].1)
+                    .and_then(|h| h.single_member(load_limits))
+                {
+                    since.add_refused(Arc::downgrade(refused), chunk.iter().map(|&(p, _)| p));
                     to_sync.push(Arc::clone(since));
                 }
             }
@@ -2767,9 +2774,9 @@ impl Admitted {
         let latest = kept.latest.as_deref();
         let (whole, given, published, mut replaced, mut to_sync) = match update {
             Update::Join(loads, replaced, to_sync) => (true, loads, latest, replaced, to_sync),
-            Update::Publication => (false, None, latest, Vec::new(), Vec::new()),
-            Update::Refresh => (false, None, None, Vec::new(), Vec::new()),
-            Update::Sweep => (true, None, None, Vec::new(), Vec::new()),
+            Update::Publication => (false, None, latest, FxHashSet::default(), Vec::new()),
+            Update::Refresh => (false, None, None, FxHashSet::default(), Vec::new()),
+            Update::Sweep => (true, None, None, FxHashSet::default(), Vec::new()),
         };
         if whole {
             let mut standing = FxHashSet::default();
@@ -2829,9 +2836,7 @@ impl Admitted {
                     });
                     if let Some(stands) = stands {
                         held.stand_as(stands, *key, self.in_flight_wake.get());
-                        if !replaced.contains(key) {
-                            replaced.push(*key);
-                        }
+                        replaced.insert(*key);
                     }
                 }
                 for member in leave {
@@ -2840,7 +2845,8 @@ impl Admitted {
             }
             workers.retain(|_, held| held.in_a_pool());
             for (load_limits, weak, keys) in dropped_refused {
-                for &(_, key) in &keys {
+                let mut seen = FxHashSet::default();
+                for &(_, key) in keys.iter().filter(|&&(_, k)| seen.insert(k)) {
                     if let Some(since) = workers
                         .get(&key)
                         .and_then(|h| h.single_member(&load_limits))
@@ -2849,27 +2855,35 @@ impl Admitted {
                     }
                 }
             }
-            for key in replaced {
-                let Some(held) = workers.get(&key) else {
-                    continue;
-                };
-                for member in held.of.iter().filter(|m| m.pool == 0) {
-                    let entries = known
-                        .iter()
-                        .find(|k| Arc::ptr_eq(&k.load_limits, &member.load_limits))
+            if !replaced.is_empty() {
+                let mut links: FxHashMap<(usize, Key), Vec<_>> = FxHashMap::default();
+                for k in known.iter() {
+                    let limits = Arc::as_ptr(&k.load_limits).addr();
+                    for (_, keys, refused) in &k.lists[0] {
+                        let Some(w) = refused.as_ref().filter(|w| w.strong_count() != 0) else {
+                            continue;
+                        };
+                        for &(place, key) in keys.iter().filter(|(_, key)| replaced.contains(key)) {
+                            links
+                                .entry((limits, key))
+                                .or_default()
+                                .push((Weak::clone(w), place));
+                        }
+                    }
+                }
+                for key in replaced {
+                    for member in workers
+                        .get(&key)
                         .into_iter()
-                        .flat_map(|k| &k.lists[0])
-                        .filter_map(|(_, keys, r)| {
-                            Some((r.as_ref().filter(|w| w.strong_count() != 0)?, keys))
-                        })
-                        .flat_map(|(w, keys)| {
-                            keys.iter()
-                                .filter(move |&&(_, k)| k == key)
-                                .map(move |&(place, _)| (Weak::clone(w), place))
-                        })
-                        .collect();
-                    member.since.set_refused(entries);
-                    to_sync.push(Arc::clone(&member.since));
+                        .flat_map(|h| &h.of)
+                        .filter(|m| m.pool == 0)
+                    {
+                        let entries = links
+                            .remove(&(Arc::as_ptr(&member.load_limits).addr(), key))
+                            .unwrap_or_default();
+                        member.since.set_refused(entries.into_boxed_slice());
+                        to_sync.push(Arc::clone(&member.since));
+                    }
                 }
             }
             let mut senders = Senders::default();
@@ -2912,15 +2926,15 @@ impl Admitted {
             through = through.min(until);
             reopened |= woke;
         }
-        for since in to_sync {
-            since.sync_refused(true);
-        }
         for (known, stale_gen) in known.iter().zip(stale_gens) {
             if stale_gen != 0 && known.load_limits.clear_unobservable_stale(stale_gen) {
                 reopened = true;
             }
         }
         self.latched(known);
+        for since in to_sync {
+            since.sync_refused(true);
+        }
         self.valid_through.store(through, Release);
         reopened | self.takes_owed()
     }
