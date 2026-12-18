@@ -816,6 +816,7 @@ impl EngineConnector for ScriptedConnector {
 struct WrappedWorker {
     inner: Arc<dyn Worker>,
     hide_runtime_state: bool,
+    url_reads: Option<Arc<AtomicUsize>>,
     reads: Option<Arc<AtomicUsize>>,
 }
 
@@ -825,6 +826,18 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
     Arc::new(WrappedWorker {
         inner: worker,
         hide_runtime_state: true,
+        url_reads: None,
+        reads: None,
+    })
+}
+
+/// Wraps `worker` in a [`Worker`] implementation that increments `reads` on
+/// every [`Worker::url`] call.
+pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
+    Arc::new(WrappedWorker {
+        inner: worker,
+        hide_runtime_state: false,
+        url_reads: Some(reads),
         reads: None,
     })
 }
@@ -835,6 +848,7 @@ pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
     Arc::new(WrappedWorker {
         inner: worker,
         hide_runtime_state: false,
+        url_reads: None,
         reads: Some(reads),
     })
 }
@@ -846,6 +860,9 @@ impl Worker for WrappedWorker {
     }
 
     fn url(&self) -> &str {
+        if let Some(reads) = &self.url_reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.url()
     }
 

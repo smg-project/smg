@@ -1268,27 +1268,19 @@ fn trailing_lead_len(bytes: &[u8]) -> usize {
     }
 }
 
-/// Appends a completed deferred character (`prefix` + `ch` + optional settled `rest`)
-/// to `out`; returns `false` when `rest` cannot settle directly.
-#[inline(always)]
-fn emit_deferred(
+/// Validates non-empty settled `rest` and appends `prefix` + `encoded` + `suffix`
+/// to `out` with one exact reservation. Kept out of line so the common `rest.is_empty()`
+/// deferred splits carry no `from_utf8` calls or spills.
+#[cold]
+#[inline(never)]
+fn emit_deferred_with_rest(
     incomplete_text: &str,
     deferred_start: usize,
     prefix_len: usize,
-    ch: char,
+    encoded: &str,
     rest: &[u8],
     out: &mut String,
 ) -> bool {
-    let mut encoded_buf = [0u8; 4];
-    let encoded = ch.encode_utf8(&mut encoded_buf);
-    if rest.is_empty() {
-        if prefix_len != 0 {
-            out.reserve(prefix_len + encoded.len());
-            out.push_str(&incomplete_text[deferred_start..deferred_start + prefix_len]);
-        }
-        out.push_str(encoded);
-        return true;
-    }
     if rest[rest.len() - 1] >= 0xC0 {
         return false;
     }
@@ -1307,6 +1299,46 @@ fn emit_deferred(
     out.push_str(encoded);
     out.push_str(suffix);
     true
+}
+
+/// Appends a completed `N`-byte (`2..=4`) deferred UTF-8 character (`encoded`)
+/// plus optional `prefix` and `rest` to `out`. Const `N` lets `rest.is_empty()`
+/// emit inline `N`-byte stores (and a 1-byte ASCII prefix store) without `memcpy`.
+#[inline(always)]
+fn emit_deferred_fixed<const N: usize>(
+    incomplete_text: &str,
+    first_token: &[u8],
+    deferred_start: usize,
+    prefix_len: usize,
+    encoded: &str,
+    rest: &[u8],
+    out: &mut String,
+) -> bool {
+    debug_assert_eq!(encoded.len(), N);
+    if rest.is_empty() {
+        if prefix_len == 0 {
+            out.push_str(encoded);
+            return true;
+        }
+        if prefix_len == 1 && first_token[0].is_ascii() {
+            out.reserve(1 + N);
+            out.push(first_token[0] as char);
+            out.push_str(encoded);
+            return true;
+        }
+        out.reserve(prefix_len + N);
+        out.push_str(&incomplete_text[deferred_start..deferred_start + prefix_len]);
+        out.push_str(encoded);
+        return true;
+    }
+    emit_deferred_with_rest(
+        incomplete_text,
+        deferred_start,
+        prefix_len,
+        encoded,
+        rest,
+        out,
+    )
 }
 
 impl ByteLevelIncremental {
@@ -1494,14 +1526,31 @@ impl ByteLevelIncremental {
         };
         if codepoint != 0xFFFD {
             if let Some(ch) = char::from_u32(codepoint) {
-                if emit_deferred(
-                    &self.table.incomplete_text,
-                    deferred_start,
-                    deferred_len - tail_len,
-                    ch,
-                    &token_bytes[missing..],
-                    out,
-                ) {
+                let mut encoded_buf = [0u8; 4];
+                let encoded = ch.encode_utf8(&mut encoded_buf);
+                let prefix_len = deferred_len - tail_len;
+                let rest = &token_bytes[missing..];
+                let emitted = if rest.is_empty() {
+                    if prefix_len != 0 {
+                        out.reserve(prefix_len + encoded.len());
+                        out.push_str(
+                            &self.table.incomplete_text
+                                [deferred_start..deferred_start + prefix_len],
+                        );
+                    }
+                    out.push_str(encoded);
+                    true
+                } else {
+                    emit_deferred_with_rest(
+                        &self.table.incomplete_text,
+                        deferred_start,
+                        prefix_len,
+                        encoded,
+                        rest,
+                        out,
+                    )
+                };
+                if emitted {
                     self.clear_deferred();
                     return true;
                 }
@@ -1510,20 +1559,114 @@ impl ByteLevelIncremental {
         self.step_withheld_fallback(entry, out)
     }
 
-    /// Handles byte pieces, tokens arriving while bytes are withheld, and every
-    /// `OVERFLOW_*` entry, withheld or not (none passes the `fast_limit`
-    /// compare). Absent ids and skipped special tokens are filtered in the
-    /// caller so this road receives only active entries and stays hot for
-    /// multi-token UTF-8 streams.
+    /// Completes a deferred two-token UTF-8 split in registers or dispatches to
+    /// multi-token / fallback handling. Kept out of line so [`Self::step_withheld`]
+    /// stays a zero-spill leaf on the first token of every deferred pair.
+    #[inline(never)]
+    fn step_deferred_second(&mut self, entry: Entry, out: &mut String) -> bool {
+        let deferred_len = usize::from(self.deferred_len);
+        if deferred_len != 0 && entry.flag() == BYTES {
+            if self.deferred_extra_len != 0 {
+                return self.step_deferred_multi(entry, out);
+            }
+            let deferred_start = self.pending.checked;
+            let first_token = &self.table.bytes[deferred_start..deferred_start + deferred_len];
+            let last = first_token[deferred_len - 1];
+            if last >= 0xE0
+                || (last < 0xC0 && deferred_len >= 2 && first_token[deferred_len - 2] >= 0xF0)
+            {
+                return self.step_deferred_multi(entry, out);
+            }
+            let token_bytes = &self.table.bytes[entry.span()];
+            if let Some(&first_cont) = token_bytes.first() {
+                if (first_cont & 0xC0) == 0x80 {
+                    let rest = &token_bytes[1..];
+                    if last < 0xC0 && deferred_len >= 2 && first_token[deferred_len - 2] >= 0xC0 {
+                        let lead = first_token[deferred_len - 2];
+                        let codepoint = (u32::from(lead & 0x0F) << 12)
+                            | (u32::from(last & 0x3F) << 6)
+                            | u32::from(first_cont & 0x3F);
+                        if let Some(ch) = char::from_u32(codepoint) {
+                            if ch >= '\u{0800}' && ch != char::REPLACEMENT_CHARACTER {
+                                let mut buf = [0u8; 3];
+                                let encoded = ch.encode_utf8(&mut buf);
+                                if emit_deferred_fixed::<3>(
+                                    &self.table.incomplete_text,
+                                    first_token,
+                                    deferred_start,
+                                    deferred_len - 2,
+                                    encoded,
+                                    rest,
+                                    out,
+                                ) {
+                                    self.clear_deferred();
+                                    return true;
+                                }
+                            }
+                        }
+                    } else if last >= 0xC0 {
+                        let codepoint =
+                            (u32::from(last & 0x1F) << 6) | u32::from(first_cont & 0x3F);
+                        if let Some(ch) = char::from_u32(codepoint) {
+                            if ch >= '\u{0080}' {
+                                let mut buf = [0u8; 2];
+                                let encoded = ch.encode_utf8(&mut buf);
+                                if emit_deferred_fixed::<2>(
+                                    &self.table.incomplete_text,
+                                    first_token,
+                                    deferred_start,
+                                    deferred_len - 1,
+                                    encoded,
+                                    rest,
+                                    out,
+                                ) {
+                                    self.clear_deferred();
+                                    return true;
+                                }
+                            }
+                        }
+                    } else if deferred_len >= 3 {
+                        let lead = first_token[deferred_len - 3];
+                        let codepoint = (u32::from(lead & 0x07) << 18)
+                            | (u32::from(first_token[deferred_len - 2] & 0x3F) << 12)
+                            | (u32::from(last & 0x3F) << 6)
+                            | u32::from(first_cont & 0x3F);
+                        if let Some(ch) = char::from_u32(codepoint) {
+                            if ch >= '\u{10000}' {
+                                let mut buf = [0u8; 4];
+                                let encoded = ch.encode_utf8(&mut buf);
+                                if emit_deferred_fixed::<4>(
+                                    &self.table.incomplete_text,
+                                    first_token,
+                                    deferred_start,
+                                    deferred_len - 3,
+                                    encoded,
+                                    rest,
+                                    out,
+                                ) {
+                                    self.clear_deferred();
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.step_withheld_fallback(entry, out)
+    }
+
+    /// Leaf dispatcher for withheld tokens: records the first token of a
+    /// deferred pair with zero stack spills and tail-calls into completion or
+    /// cold handling for every other active entry.
     #[inline(never)]
     fn step_withheld(&mut self, entry: Entry, out: &mut String) -> bool {
         debug_assert!(
             !entry.is_absent() && !(entry.is_special() && self.skip_special_tokens),
             "step_withheld expects an active token entry"
         );
-        let flag = entry.flag();
         if self.fast_limit != 0 {
-            if flag == BYTES {
+            if entry.flag() == BYTES {
                 let start = entry.start();
                 if start < self.table.incomplete_end {
                     let len = entry.len();
@@ -1541,66 +1684,7 @@ impl ByteLevelIncremental {
             }
             return self.step_first_other(entry, out);
         }
-        let deferred_len = usize::from(self.deferred_len);
-        if deferred_len != 0 && flag == BYTES {
-            if self.deferred_extra_len != 0 {
-                return self.step_deferred_multi(entry, out);
-            }
-            let deferred_start = self.pending.checked;
-            let first_token = &self.table.bytes[deferred_start..deferred_start + deferred_len];
-            let last = first_token[deferred_len - 1];
-            if last >= 0xE0
-                || (last < 0xC0 && deferred_len >= 2 && first_token[deferred_len - 2] >= 0xF0)
-            {
-                return self.step_deferred_multi(entry, out);
-            }
-            let token_bytes = &self.table.bytes[entry.span()];
-            if let Some(&first_cont) = token_bytes.first() {
-                if (first_cont & 0xC0) == 0x80 {
-                    let (tail_len, codepoint) = if last >= 0xC0 {
-                        (
-                            1usize,
-                            (u32::from(last & 0x1F) << 6) | u32::from(first_cont & 0x3F),
-                        )
-                    } else if deferred_len >= 2 && first_token[deferred_len - 2] >= 0xC0 {
-                        let lead = first_token[deferred_len - 2];
-                        (
-                            2usize,
-                            (u32::from(lead & 0x0F) << 12)
-                                | (u32::from(last & 0x3F) << 6)
-                                | u32::from(first_cont & 0x3F),
-                        )
-                    } else if deferred_len >= 3 {
-                        let lead = first_token[deferred_len - 3];
-                        (
-                            3usize,
-                            (u32::from(lead & 0x07) << 18)
-                                | (u32::from(first_token[deferred_len - 2] & 0x3F) << 12)
-                                | (u32::from(last & 0x3F) << 6)
-                                | u32::from(first_cont & 0x3F),
-                        )
-                    } else {
-                        (0usize, 0u32)
-                    };
-                    if tail_len != 0 && codepoint != 0xFFFD {
-                        if let Some(ch) = char::from_u32(codepoint) {
-                            if emit_deferred(
-                                &self.table.incomplete_text,
-                                deferred_start,
-                                deferred_len - tail_len,
-                                ch,
-                                &token_bytes[1..],
-                                out,
-                            ) {
-                                self.clear_deferred();
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.step_withheld_fallback(entry, out)
+        self.step_deferred_second(entry, out)
     }
 
     #[inline(never)]
@@ -4993,6 +5077,338 @@ pub(crate) mod tests {
             assert_eq!(dec.deferred_len, 0);
             assert_eq!(dec.fast_limit, active_limit(true));
             assert_eq!(validated_bytes() - before, 0);
+        }
+    }
+
+    /// Asserts leaf start and direct character write are taken (zero pending
+    /// allocation, zero extra validation) across cuts, prefixes, duplicates, and reuse.
+    #[test]
+    fn leaf_start_and_direct_char_emit_take_fast_paths_and_preserve_capacity() {
+        let mut b = ByteLevelTableBuilder::with_capacity(64);
+        let mut add = |bytes: &[u8], special: bool| -> u32 {
+            let id = b.entries.len() as u32;
+            b.push(bytes, special);
+            id
+        };
+        // 2-, 3-, and 4-byte splits: bare, 1-byte ASCII prefix, multi-byte prefix, and rest.
+        let lead2 = add(&[0xC3], false); // U+00E9 first half
+        let cont2 = add(&[0xA9], false);
+        let lead3 = add(&[0xE4, 0xB8], false); // '中' (E4 B8 AD)
+        let cont3 = add(&[0xAD], false);
+        let lead3_dup = add(&[0xE4, 0xB8], false); // duplicate token text at a second id
+        let cont3_dup = add(&[0xAD], false);
+        let lead4 = add(&[0xF0, 0x9F, 0x98], false); // U+1F600 (F0 9F 98 80)
+        let cont4 = add(&[0x80], false);
+        let p1_lead3 = add(&[b' ', 0xE4, 0xB8], false); // 1-byte ASCII prefix
+        let p1_lead4 = add(&[b' ', 0xF0, 0x9F, 0x98], false); // 1-byte ASCII prefix + 4-byte lead
+        let p_utf8_lead3 = add(&[0xE4, 0xB8, 0xAD, 0xE6, 0x96], false); // "中" + lead of '文' (E6 96 87)
+        let cont_wen = add(&[0x87], false);
+        let p8_lead2 = add(b"12345678\xC3", false); // 8-byte prefix crossing 8 B min alloc
+        let p8_lead3 = add(b"12345678\xE4\xB8", false);
+        let p8_lead4 = add(b"12345678\xF0\x9F\x98", false);
+        // `step_deferred_multi` splits (`[1,2]`, `[1,3]`, `[2,2]`) crossing 8 B min alloc.
+        let p8_lead3_1 = add(b"12345678\xE4", false);
+        let cont3_2 = add(&[0xB8, 0xAD], false);
+        let cont3_2_with_rest = add(&[0xB8, 0xAD, b'!', b'x'], false);
+        let p8_lead4_1 = add(b"12345678\xF0", false);
+        let cont4_3 = add(&[0x9F, 0x98, 0x80], false);
+        let p8_lead4_2 = add(b"12345678\xF0\x9F", false);
+        let cont4_2 = add(&[0x98, 0x80], false);
+        let cont2_with_rest = add(&[0xA9, b'!', b'x'], false);
+        let cont3_with_rest = add(&[0xAD, b'!', b'x'], false);
+        let sp_skip = add(b"<sp>", true);
+        let table = b.finish();
+
+        for skip in [false, true] {
+            for &(t1, t2, want, rest_len) in &[
+                (lead2, cont2, "\u{00E9}", 0usize),
+                (lead3, cont3, "\u{4E2D}", 0),
+                (lead3_dup, cont3_dup, "\u{4E2D}", 0),
+                (lead4, cont4, "\u{1F600}", 0),
+                (p1_lead3, cont3, " \u{4E2D}", 0),
+                (p_utf8_lead3, cont_wen, "\u{4E2D}\u{6587}", 0),
+                (p8_lead2, cont2, "12345678\u{00E9}", 0),
+                (p8_lead3, cont3, "12345678\u{4E2D}", 0),
+                (p8_lead4, cont4, "12345678\u{1F600}", 0),
+                (p8_lead3_1, cont3_2, "12345678\u{4E2D}", 0),
+                (p8_lead4_1, cont4_3, "12345678\u{1F600}", 0),
+                (p8_lead4_2, cont4_2, "12345678\u{1F600}", 0),
+                (lead3, cont3_with_rest, "\u{4E2D}!x", 2),
+                (p1_lead3, cont3_with_rest, " \u{4E2D}!x", 2),
+                (p8_lead2, cont2_with_rest, "12345678\u{00E9}!x", 2),
+                (p8_lead3, cont3_with_rest, "12345678\u{4E2D}!x", 2),
+                (p8_lead3_1, cont3_2_with_rest, "12345678\u{4E2D}!x", 2),
+            ] {
+                let mut dec = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
+                let mut out1 = String::new();
+                let v0 = validated_bytes();
+                assert!(!dec.step_into(t1, &mut out1).expect("t1"));
+                // Fast-path assertion 1: Token 1 took the leaf start (no pending alloc/validation).
+                assert_ne!(dec.deferred_len, 0, "leaf start must defer t1={t1}");
+                assert_eq!(dec.fast_limit, 0);
+                assert_eq!(dec.pending.bytes.capacity(), 0);
+                assert_eq!(validated_bytes() - v0, 0);
+                assert!(out1.is_empty());
+
+                // Skipped special between the two halves preserves leaf deferred state.
+                if skip {
+                    assert!(!dec.step_into(sp_skip, &mut out1).expect("sp"));
+                    assert_ne!(dec.deferred_len, 0);
+                    assert_eq!(dec.pending.bytes.capacity(), 0);
+                }
+
+                // Fresh output buffer on Token 2 (SSE chunk shape).
+                let mut out2 = String::new();
+                let v1 = validated_bytes();
+                assert!(dec.step_into(t2, &mut out2).expect("t2"));
+                // Fast-path assertion 2: Token 2 took direct write (no pending materialization).
+                assert_eq!(out2, want);
+                assert_eq!(dec.deferred_len, 0);
+                assert_eq!(dec.fast_limit, active_limit(skip));
+                assert_eq!(dec.pending.bytes.capacity(), 0);
+                assert_eq!(validated_bytes() - v1, rest_len as u64);
+                let expected_cap = {
+                    let mut ref_buf = String::new();
+                    ref_buf.reserve(want.len());
+                    ref_buf.capacity()
+                };
+                assert_eq!(
+                    out2.capacity(),
+                    expected_cap,
+                    "fresh buffer cap for {want:?}"
+                );
+            }
+
+            // Pin `out.reserve(1 + N)` on the 1-byte ASCII prefix road: a full 4 B buffer
+            // grows once `4 -> 9` with `reserve(5)`, vs `4 -> 8 -> 16` without it (or 10 if +1).
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
+            let mut out = String::with_capacity(4);
+            out.push_str("abcd");
+            assert_eq!(out.capacity(), 4);
+            let v0 = validated_bytes();
+            assert!(!dec.step_into(p1_lead4, &mut out).expect("p1 t1"));
+            assert_ne!(dec.deferred_len, 0);
+            assert_eq!(dec.pending.bytes.capacity(), 0);
+            assert!(dec.step_into(cont4, &mut out).expect("p1 t2"));
+            assert_eq!(out, "abcd \u{1F600}");
+            assert_eq!(dec.pending.bytes.capacity(), 0);
+            assert_eq!(validated_bytes() - v0, 0);
+            let expected_p1_cap = {
+                let mut ref_buf = String::with_capacity(4);
+                ref_buf.push_str("abcd");
+                ref_buf.reserve(5);
+                ref_buf.capacity()
+            };
+            assert_eq!(expected_p1_cap, 9);
+            assert_eq!(out.capacity(), expected_p1_cap, "p1_lead4 reserve(1 + 4)");
+        }
+
+        // Pair interrupted by finish, then stream reused: subsequent pair still takes fast path.
+        let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+        let mut out = String::new();
+        assert!(!dec.step_into(p1_lead3, &mut out).expect("defer"));
+        assert_ne!(dec.deferred_len, 0);
+        assert!(dec.finish_into(&mut out).expect("finish"));
+        assert_eq!(out, " ");
+        assert_eq!(dec.pending.bytes.capacity(), 0);
+        out.clear();
+        let v0 = validated_bytes();
+        assert!(!dec.step_into(lead3, &mut out).expect("reuse t1"));
+        assert_ne!(dec.deferred_len, 0);
+        assert_eq!(dec.pending.bytes.capacity(), 0);
+        assert!(dec.step_into(cont3, &mut out).expect("reuse t2"));
+        assert_eq!(out, "\u{4E2D}");
+        assert_eq!(dec.pending.bytes.capacity(), 0);
+        assert_eq!(validated_bytes() - v0, 0);
+    }
+
+    /// Odd format-allowed vocabularies (lone leads/continuations, every split cut,
+    /// overlong/surrogate/>U+10FFFF, 0xF5..=0xFF, U+FFFD, empty, specials) match oracle.
+    #[test]
+    fn deferred_odd_vocabularies_match_lossy_oracle_on_every_edge_shape() {
+        let mut b = ByteLevelTableBuilder::with_capacity(256);
+        let mut pieces: Vec<(Vec<u8>, bool)> = Vec::new();
+        let mut add = |bytes: &[u8], special: bool| -> u32 {
+            let id = pieces.len() as u32;
+            b.push(bytes, special);
+            pieces.push((bytes.to_vec(), special));
+            id
+        };
+
+        let empty_id = add(b"", false);
+        let ascii_a = add(b"a", false);
+        let sp_plain = add(b"<S>", true);
+        let sp_cont = add(&[0xAD], true);
+
+        // Lone continuations & lone leads.
+        let cont80 = add(&[0x80], false);
+        let cont_a0 = add(&[0xA0], false);
+        let cont_bf = add(&[0xBF], false);
+        let lead_c0 = add(&[0xC0], false);
+        let lead_c1 = add(&[0xC1], false);
+        let lead_e0 = add(&[0xE0], false);
+        let lead_ed = add(&[0xED], false);
+        let lead_ef = add(&[0xEF], false);
+        let lead_f0 = add(&[0xF0], false);
+        let lead_f4 = add(&[0xF4], false);
+
+        // Overlong, surrogate, >U+10FFFF, and U+FFFD halves.
+        let ov_e0_80 = add(&[0xE0, 0x80], false);
+        let ov_80_af = add(&[0x80, 0xAF], false);
+        let sur_ed_a0 = add(&[0xED, 0xA0], false);
+        let sur_a0_80 = add(&[0xA0, 0x80], false);
+        let sur_ed_bf = add(&[0xED, 0xBF], false);
+        let ov_f0_80 = add(&[0xF0, 0x80], false);
+        let hi_f4_90 = add(&[0xF4, 0x90], false);
+        let hi_90_80_80 = add(&[0x90, 0x80, 0x80], false);
+        let fffd_p1 = add(&[0xEF, 0xBF], false);
+        let fffd_p2 = add(&[0xBD], false);
+        let fffd_c2 = add(&[0xBF, 0xBD], false);
+        let af_byte = add(&[0xAF], false);
+        let f5_ff: Vec<u32> = (0xF5u8..=0xFF).map(|byte| add(&[byte], false)).collect();
+
+        // Every 2-, 3-, and 4-byte boundary character split at every possible cut.
+        let mut all_cut_streams: Vec<Vec<u32>> = Vec::new();
+        for ch in [
+            '\u{0080}',
+            '\u{00E9}',
+            '\u{07FF}',
+            '\u{0800}',
+            '\u{4E2D}',
+            '\u{D7FF}',
+            '\u{E000}',
+            '\u{FFFC}',
+            '\u{FFFE}',
+            '\u{FFFF}',
+            '\u{10000}',
+            '\u{1F600}',
+            '\u{10FFFF}',
+        ] {
+            let mut buf = [0u8; 4];
+            let bytes = ch.encode_utf8(&mut buf).as_bytes();
+            let len = bytes.len();
+            // Two-token splits at every cut (and prefixed + rest variants).
+            for cut in 1..len {
+                let id1 = add(&bytes[..cut], false);
+                let id2 = add(&bytes[cut..], false);
+                all_cut_streams.push(vec![id1, id2]);
+                all_cut_streams.push(vec![id1, sp_plain, id2]);
+                all_cut_streams.push(vec![id1, empty_id, id2]);
+                let mut p1 = vec![b' '];
+                p1.extend_from_slice(&bytes[..cut]);
+                let mut p2 = bytes[cut..].to_vec();
+                p2.extend_from_slice(b"ok");
+                let pid1 = add(&p1, false);
+                let pid2 = add(&p2, false);
+                all_cut_streams.push(vec![pid1, pid2]);
+            }
+            // Three-token (`[1,1,1]`, `[1,1,2]`, `[1,2,1]`, `[2,1,1]`) and four-token splits.
+            if len == 3 {
+                let (a, b1, c) = (
+                    add(&bytes[..1], false),
+                    add(&bytes[1..2], false),
+                    add(&bytes[2..], false),
+                );
+                all_cut_streams.push(vec![a, b1, c]);
+            } else if len == 4 {
+                let (b0, b1, b2, b3) = (
+                    add(&bytes[..1], false),
+                    add(&bytes[1..2], false),
+                    add(&bytes[2..3], false),
+                    add(&bytes[3..], false),
+                );
+                let b12 = add(&bytes[1..3], false);
+                let b01 = add(&bytes[..2], false);
+                let b23 = add(&bytes[2..], false);
+                all_cut_streams.push(vec![b0, b1, b23]);
+                all_cut_streams.push(vec![b0, b12, b3]);
+                all_cut_streams.push(vec![b01, b2, b3]);
+                all_cut_streams.push(vec![b0, b1, b2, b3]);
+            }
+        }
+
+        // Duplicate token ids for the same bytes, plus end-char-and-start-another.
+        let dup_lead = add(&[0xE4, 0xB8], false);
+        let dup_lead2 = add(&[0xE4, 0xB8], false);
+        let dup_cont = add(&[0xAD], false);
+        let end_and_start = add(&[0xE4, 0xB8, 0xAD, 0xE6, 0x96], false);
+        let cont_87 = add(&[0x87], false);
+
+        // Adversarial sequences: overlongs, surrogates, >U+10FFFF, 0xF5..=0xFF, U+FFFD, specials.
+        let mut streams = all_cut_streams;
+        streams.extend([
+            vec![cont80, ascii_a],
+            vec![cont_a0, cont_bf, ascii_a],
+            vec![lead_c0, af_byte, ascii_a],
+            vec![lead_c1, cont_bf, ascii_a],
+            vec![lead_e0, ov_80_af, ascii_a],
+            vec![ov_e0_80, af_byte, ascii_a],
+            vec![lead_ed, sur_a0_80, ascii_a],
+            vec![sur_ed_a0, cont80, ascii_a],
+            vec![sur_ed_bf, cont_bf, ascii_a],
+            vec![lead_f0, ov_80_af, cont80, ascii_a],
+            vec![ov_f0_80, cont80, af_byte, ascii_a],
+            vec![lead_f4, hi_90_80_80, ascii_a],
+            vec![hi_f4_90, cont80, cont80, ascii_a],
+            vec![fffd_p1, fffd_p2],
+            vec![fffd_p1, fffd_p2, ascii_a],
+            vec![lead_ef, fffd_c2, ascii_a],
+            vec![lead_ef, cont_bf, fffd_p2, ascii_a],
+            vec![dup_lead, dup_cont, dup_lead2, dup_cont],
+            vec![end_and_start, cont_87],
+            vec![end_and_start],
+            vec![dup_lead, sp_cont, dup_cont],
+            vec![empty_id, dup_lead, empty_id, dup_cont, empty_id],
+        ]);
+        for &bad_id in &f5_ff {
+            streams.push(vec![bad_id, ascii_a]);
+            streams.push(vec![bad_id, cont80, cont80, ascii_a]);
+        }
+
+        let table = b.finish();
+        // Reference lossy-window oracle matching `ByteLevelIncremental` step-for-step.
+        let oracle = |ids: &[u32], skip: bool| -> (Vec<(bool, String)>, (bool, String)) {
+            let mut win: Vec<u8> = Vec::new();
+            let mut steps = Vec::with_capacity(ids.len());
+            for &id in ids {
+                let (bytes, special) = &pieces[id as usize];
+                if skip && *special {
+                    steps.push((false, String::new()));
+                    continue;
+                }
+                win.extend_from_slice(bytes);
+                let s = String::from_utf8_lossy(&win);
+                if !s.is_empty() && !s.ends_with(char::REPLACEMENT_CHARACTER) {
+                    steps.push((true, s.into_owned()));
+                    win.clear();
+                } else {
+                    steps.push((false, String::new()));
+                }
+            }
+            let end = cut_start(&win);
+            let tail = String::from_utf8_lossy(&win[..end]).into_owned();
+            (steps, (end != 0, tail))
+        };
+
+        for skip in [false, true] {
+            let mut reused = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
+            for ids in &streams {
+                let (want_steps, want_fin) = oracle(ids, skip);
+                let mut got_steps = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    let mut out = String::new();
+                    let em = reused.step_into(id, &mut out).expect("step");
+                    got_steps.push((em, out));
+                }
+                let mut fin_out = String::new();
+                let fin_em = reused.finish_into(&mut fin_out).expect("finish");
+                assert_eq!(got_steps, want_steps, "skip={skip} ids={ids:?}");
+                assert_eq!(
+                    (fin_em, fin_out),
+                    want_fin,
+                    "finish skip={skip} ids={ids:?}"
+                );
+            }
         }
     }
 }

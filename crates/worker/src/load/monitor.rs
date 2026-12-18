@@ -127,7 +127,10 @@ use crate::{
         state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState},
     },
     metrics::writers::Metrics,
-    registry::{event::WorkerEvent, worker_model_ids, Generation, WorkerRegistry},
+    registry::{
+        event::WorkerEvent, worker_model_ids, Generation, MonitorEvent, WorkerGroupSummary,
+        WorkerRegistry,
+    },
     runtime::WorkerRuntime,
     value_bounds,
     worker::{
@@ -2229,7 +2232,7 @@ impl<G: Generation> WorkerMonitor<G> {
     pub fn start_event_loop(self: &Arc<Self>) {
         // Capture the receiver before reconciling so events that fire
         // during reconcile are buffered, not lost.
-        let events_rx = self.worker_registry.subscribe_events();
+        let events_rx = self.worker_registry.subscribe_monitor_events();
 
         // Synchronous bootstrap: build initial group set from the
         // registry snapshot and start polling loops.
@@ -2449,13 +2452,12 @@ impl<G: Generation> WorkerMonitor<G> {
     /// seeds new registrations, then starts fresh loops for each group.
     fn reconcile_from_registry(self: &Arc<Self>) {
         let mut workers = self.worker_registry.get_all();
-        let groups: FxHashSet<_> = workers.iter().flat_map(group_keys_for_worker).collect();
         workers.retain(|worker| {
             worker.status() == WorkerStatus::Ready
                 && self.loads_wanted(std::slice::from_ref(worker))
         });
         self.reset_groups(Some(workers));
-        for key in groups {
+        for key in self.worker_registry.load_group_keys() {
             self.reconcile_group(&key);
         }
     }
@@ -2470,20 +2472,14 @@ impl<G: Generation> WorkerMonitor<G> {
     ///   restart so the new interval takes effect.
     /// - Non-empty group, loop exists with the correct interval: no-op.
     fn reconcile_group(self: &Arc<Self>, key: &WorkerGroupKey) {
-        let workers = self.worker_registry.get_workers_filtered(
-            Some(&key.model_id),
-            Some(key.worker_type),
-            Some(key.connection_mode),
-            None,
-            false,
-        );
+        let summary = self.worker_registry.load_group_summary(key);
 
-        if workers.is_empty() {
+        if summary.member_count == 0 {
             self.stop_group(key);
             return;
         }
 
-        let desired_interval = group_interval(&workers, self.default_interval);
+        let desired_interval = group_interval(summary, self.default_interval);
 
         let needs_start = {
             let mut handles = self.group_handles.lock();
@@ -2645,18 +2641,47 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
+    /// Groups an event about `worker` may have changed, deduplicated across
+    /// three non-redundant sources: `extra_models` (pre-unlink canonical IDs
+    /// carried on `Removed`/`Replaced`), live index entries (`indexed_group_keys`),
+    /// and current cards (`group_keys_for_worker`), since `refresh_models` can
+    /// leave the cards naming none of the groups the index held.
+    fn collect_worker_group_keys(
+        &self,
+        worker: &Arc<dyn Worker>,
+        extra_models: &[String],
+    ) -> Vec<WorkerGroupKey> {
+        let worker_type = *worker.worker_type();
+        let connection_mode = *worker.connection_mode();
+        let extra_keys = extra_models.iter().map(|model_id| WorkerGroupKey {
+            model_id: model_id.clone(),
+            worker_type,
+            connection_mode,
+        });
+        let mut seen = FxHashSet::default();
+        extra_keys
+            .chain(self.worker_registry.indexed_group_keys(worker))
+            .chain(group_keys_for_worker(worker))
+            .filter(|key| seen.insert(key.clone()))
+            .collect()
+    }
+
     /// A registration, replacement or turn from `Pending` can come between
     /// ticks. Publish its queued push or start before waking existing loops.
     /// A new loop asks its workers at its first tick.
     fn ask_joined(&self, worker: &Arc<dyn Worker>) {
-        if worker.status() != WorkerStatus::Ready {
+        if !self.load_state.is_current_incarnation(worker) {
             return;
         }
         if self.loads_wanted(std::slice::from_ref(worker)) {
             self.publish_ready([Arc::clone(worker)], false);
         }
+        let mut keys = self.worker_registry.indexed_group_keys(worker);
+        if keys.is_empty() {
+            keys = group_keys_for_worker(worker);
+        }
         let handles = self.group_handles.lock();
-        for key in group_keys_for_worker(worker) {
+        for key in keys {
             if let Some(state) = handles.get(&key) {
                 state
                     .joins
@@ -2671,10 +2696,10 @@ impl<G: Generation> WorkerMonitor<G> {
     /// Take `worker` out of what the loops of its groups have yet to ask:
     /// it left them, by its removal or for its successor. A successor that
     /// joined at its URL since stays.
-    fn forget_joined(&self, worker: &Arc<dyn Worker>) {
+    fn forget_joined(&self, worker: &Arc<dyn Worker>, keys: &[WorkerGroupKey]) {
         let handles = self.group_handles.lock();
-        for key in group_keys_for_worker(worker) {
-            if let Some(state) = handles.get(&key) {
+        for key in keys {
+            if let Some(state) = handles.get(key) {
                 let mut joined = state.joins.workers.lock();
                 if joined
                     .get(worker.url())
@@ -3529,13 +3554,9 @@ pub const LEAST_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// seconds, raised to one. Falls back to `default_interval` when no worker
 /// sets an override. Always floored to [`LEAST_POLL_INTERVAL`] to prevent
 /// tight-loop DoS.
-fn group_interval(workers: &[Arc<dyn Worker>], default_interval: Duration) -> Duration {
-    let override_secs = workers
-        .iter()
-        .filter_map(|w| w.metadata().spec.load_monitor_interval_secs)
-        .min();
-
-    let interval = override_secs
+fn group_interval(summary: WorkerGroupSummary, default_interval: Duration) -> Duration {
+    let interval = summary
+        .min_load_monitor_interval_secs
         .map(|s| Duration::from_secs(s.max(1)))
         .unwrap_or(default_interval);
     interval.max(LEAST_POLL_INTERVAL)
@@ -3551,7 +3572,7 @@ fn group_interval(workers: &[Arc<dyn Worker>], default_interval: Duration) -> Du
 /// fire as soon as its owner, the gateway's `AppContext`, goes away.
 async fn run_event_loop<G: Generation>(
     monitor: Weak<WorkerMonitor<G>>,
-    mut events_rx: broadcast::Receiver<WorkerEvent>,
+    mut events_rx: broadcast::Receiver<MonitorEvent>,
 ) {
     loop {
         let event = events_rx.recv().await;
@@ -3560,28 +3581,31 @@ async fn run_event_loop<G: Generation>(
             return;
         };
         match event {
-            Ok(WorkerEvent::Registered { worker, .. }) => {
+            Ok((WorkerEvent::Registered { worker, .. }, _)) => {
                 // A loop that stands is told of the worker ahead of the
                 // reconcile: a loop the reconcile starts asks the worker
                 // at its own first beat.
+                let keys = monitor.collect_worker_group_keys(&worker, &[]);
                 monitor.ask_joined(&worker);
-                for key in group_keys_for_worker(&worker) {
-                    monitor.reconcile_group(&key);
+                for key in &keys {
+                    monitor.reconcile_group(key);
                 }
             }
-            Ok(WorkerEvent::Removed { worker, .. }) => {
+            Ok((WorkerEvent::Removed { worker, .. }, indexed_models)) => {
                 // Evict the worker from both caches BEFORE reconciling
                 // the group. If this was the last worker in its group,
                 // `reconcile_group` will stop the polling loop, and a
                 // stopped loop cannot prune the stale entry on a later
                 // tick — it would persist forever otherwise.
+                let extra = indexed_models.as_deref().unwrap_or(&[]);
+                let keys = monitor.collect_worker_group_keys(&worker, extra);
                 monitor.evict_worker_loads(&worker);
-                monitor.forget_joined(&worker);
-                for key in group_keys_for_worker(&worker) {
-                    monitor.reconcile_group(&key);
+                monitor.forget_joined(&worker, &keys);
+                for key in &keys {
+                    monitor.reconcile_group(key);
                 }
             }
-            Ok(WorkerEvent::Replaced { old, new, .. }) => {
+            Ok((WorkerEvent::Replaced { old, new, .. }, old_indexed_models)) => {
                 // Registry guarantees `old.url() == new.url()` (replace
                 // rejects URL changes), but the model list may have
                 // shrunk so some old groups disappear. Evict the URL
@@ -3589,28 +3613,28 @@ async fn run_event_loop<G: Generation>(
                 // groups do not leak the entry. A surviving group asks the
                 // successor at once and repopulates it, a new group at
                 // its first beat.
+                let extra = old_indexed_models.as_deref().unwrap_or(&[]);
+                let old_keys = monitor.collect_worker_group_keys(&old, extra);
+                let new_keys = monitor.collect_worker_group_keys(&new, &[]);
                 monitor.evict_worker_loads(&old);
-                monitor.forget_joined(&old);
+                monitor.forget_joined(&old, &old_keys);
                 monitor.ask_joined(&new);
-                let mut keys = group_keys_for_worker(&old);
-                keys.extend(group_keys_for_worker(&new));
-                keys.sort_by(|a, b| {
-                    a.model_id
-                        .cmp(&b.model_id)
-                        .then_with(|| (a.worker_type as u8).cmp(&(b.worker_type as u8)))
-                        .then_with(|| (a.connection_mode as u8).cmp(&(b.connection_mode as u8)))
-                });
-                keys.dedup();
-                for key in keys {
-                    monitor.reconcile_group(&key);
+                let mut seen = FxHashSet::default();
+                for key in old_keys.into_iter().chain(new_keys) {
+                    if seen.insert(key.clone()) {
+                        monitor.reconcile_group(&key);
+                    }
                 }
             }
-            Ok(WorkerEvent::StatusChanged {
-                worker,
-                old_status,
-                new_status,
-                ..
-            }) => {
+            Ok((
+                WorkerEvent::StatusChanged {
+                    worker,
+                    old_status,
+                    new_status,
+                    ..
+                },
+                _,
+            )) => {
                 // The event can be handled behind the worker's return. A
                 // worker that is the registry's `Ready` worker again keeps
                 // its loads: its feed has carried on since.
@@ -4022,9 +4046,10 @@ async fn poll_group<G: Generation>(
     ends: Option<tokio::time::Instant>,
     joined: Option<&[Arc<dyn Worker>]>,
 ) {
-    // Only poll Ready workers — Pending/NotReady/Failed do not
-    // serve traffic and should not contribute load samples. A worker its
-    // host asks for no load is no member of the tick.
+    // Only poll current, Ready workers — Pending/NotReady/Failed do not
+    // serve traffic, and a retired handle still in `model_index` mid-replace
+    // shares its runtime with its successor. A worker its host asks for no
+    // load is no member of the tick.
     let listed = || -> Vec<Arc<dyn Worker>> {
         monitor
             .worker_registry
@@ -4036,7 +4061,9 @@ async fn poll_group<G: Generation>(
                 false,
             )
             .into_iter()
-            .filter(|w| w.status() == WorkerStatus::Ready && monitor.sink.polls(w.as_ref()))
+            .filter(|w| {
+                monitor.load_state.is_current_incarnation(w) && monitor.sink.polls(w.as_ref())
+            })
             .collect()
     };
     let mut workers = listed();
