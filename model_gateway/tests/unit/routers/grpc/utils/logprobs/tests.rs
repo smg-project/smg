@@ -78,12 +78,12 @@ fn prompt_logprobs_require_one_complete_aligned_and_finite_reply() {
     let complete = |reply| ProtoGenerateComplete::Vllm(Box::new(reply));
     let convert = |replies: &[_]| convert_generate_input_token_ids_logprobs(replies, &spec);
     let good = complete(valid.clone());
-    assert!(convert(std::slice::from_ref(&good)).is_some());
-    assert!(convert(&[good.clone(), good]).is_none());
+    assert!(convert(std::slice::from_ref(&good)).is_ok());
+    assert!(convert(&[good.clone(), good]).is_err());
     let invalid = |change: fn(&mut vllm::GenerateComplete)| {
         let mut reply = valid.clone();
         change(&mut reply);
-        assert!(convert(&[complete(reply)]).is_none());
+        assert!(convert(&[complete(reply)]).is_err());
     };
     invalid(|reply| reply.index = 1);
     invalid(|reply| reply.finish_reason = "abort".into());
@@ -95,7 +95,7 @@ fn prompt_logprobs_require_one_complete_aligned_and_finite_reply() {
     let invalid_prompt = |change: fn(&mut vllm::InputLogProbs)| {
         let mut reply = valid.clone();
         change(reply.input_logprobs.as_mut().unwrap());
-        assert!(convert(&[complete(reply)]).is_none());
+        assert!(convert(&[complete(reply)]).is_err());
     };
     invalid_prompt(|p| p.token_ids.push(13));
     invalid_prompt(|p| p.token_ids[1] = 2);

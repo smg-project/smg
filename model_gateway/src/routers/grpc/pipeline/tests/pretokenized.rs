@@ -312,6 +312,7 @@ async fn ids_reach_the_worker_as_sent_without_an_encode() {
 }
 
 #[tokio::test]
+#[tracing_test::traced_test]
 async fn prompt_logprobs_replay_on_unavailability_but_a_short_row_is_final() {
     use engine_zmq_client::{
         codec::{decode_msgpack, encode_msgpack},
@@ -397,6 +398,7 @@ async fn prompt_logprobs_replay_on_unavailability_but_a_short_row_is_final() {
     let short = json!([null, [-1.25], null, [-2.0]]);
     let (status, body) = run(request.clone(), scalars, short, 1).await;
     assert_eq!(status, http::StatusCode::BAD_GATEWAY, "{body}");
+    assert!(logs_contain("prompt row width mismatch"));
     assert_eq!(body["error"]["code"], "invalid_generate_response");
     assert_eq!(
         body["error"]["message"],

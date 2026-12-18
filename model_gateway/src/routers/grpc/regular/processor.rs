@@ -399,7 +399,12 @@ impl ResponseProcessor {
             if let Some(spec) = spec.filter(|spec| spec.token_ids_logprob_rows.is_some()) {
                 Some(
                     utils::convert_generate_input_token_ids_logprobs(&all_responses, spec)
-                        .ok_or_else(|| {
+                        .map_err(|reason| {
+                            warn!(
+                                request_id = %dispatch.request_id,
+                                reason,
+                                "Invalid selected prompt logprobs from worker"
+                            );
                             let mut response = error::bad_gateway(
                                 "invalid_generate_response",
                                 "Invalid selected prompt logprobs from worker.",
