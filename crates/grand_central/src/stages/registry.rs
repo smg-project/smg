@@ -143,7 +143,8 @@ impl<'a> StageBuild<'a> {
     /// factory did: `signal_cells` set exactly where it resolved a signal
     /// ([`Self::signal_column`]). A stage that kept a column and does not say so would be handed
     /// no cells and read no value, in silence; one that says so and kept none would have a host
-    /// hand cells nothing reads. The one maker of a context: every factory-built stage comes here.
+    /// hand cells nothing reads. The one maker of a context: a stage of any kind built under one
+    /// comes here.
     pub(crate) fn built<S: ?Sized>(
         written: &'a Map<String, Value>,
         sent_settings: SentSettings,
