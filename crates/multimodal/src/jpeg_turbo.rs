@@ -903,13 +903,18 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
     //   end, and the pointer stays inside the buffer. Before the call the
     //   last row of levels, the `w` bytes at `3*w*h - w` (inside the levels'
     //   third, as `w <= w*h`), is filled with the levels' sentinel, bytes
-    //   drawn from a value chosen once a process. What happens next is `after_levels`, the rule
-    //   of the RGB call below asked of the row of levels. The levels are read only on `Keep`: a
-    //   return of 0, or -1 with the warning reading, the end served and the row overwritten. A
-    //   row still holding the sentinel after a warning is a write a fatal error stopped short or
-    //   a written row that equals it; that frame takes the `TJPF_RGB` call, sentinel first. Any
-    //   other return is refused, as that call refuses it: the return and the warning reading are
-    //   the same for either pixel format, as the entropy decode is.
+    //   drawn from a value chosen once a process. What happens next is
+    //   `after_levels` of the call's return, the library's warning reading,
+    //   whether the file's end is served and whether that row still holds
+    //   the sentinel: the rule of the RGB call below, asked of the row of
+    //   levels. The levels are read only on `Keep`: a return of 0, or -1
+    //   with the warning reading, the end served and the row overwritten.
+    //   A row still holding the sentinel after a warning is a write that a
+    //   fatal error stopped short, or a written row that equals it; that
+    //   frame takes the `TJPF_RGB` call, sentinel first, which decides as
+    //   for every other frame. Any other return is refused, as that call
+    //   refuses it: the return and the warning reading are the same for
+    //   either pixel format, as the entropy decode is.
     unsafe {
         let handle = (tj.init)();
         if handle.is_null() {
