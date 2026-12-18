@@ -1,36 +1,28 @@
 //! The gateway's cost per request, base against head, on the CPU mock bed.
 //!
-//! One release gateway in front of mock gRPC engines that answer from a script (the
-//! answer is served by the wire, so no engine time enters the numbers), an open-loop
-//! client at a fixed rate for a fixed number of requests, and the gateway process's own
-//! counters over the window, read from outside the process:
+//! One release gateway in front of mock gRPC engines that answer from a script (the wire serves
+//! the answer, so no engine time enters the numbers), an open-loop client at a fixed rate for a
+//! fixed number of requests, and the gateway's own counters over the window, read from outside:
 //!
-//! - `cpu`: instructions per request (user, and user+kernel) and cycles from `perf stat`
-//!   on the gateway pid when hardware counters are available; CPU time per request
-//!   (utime+stime from /proc) always.
+//! - `cpu`: instructions per request (user, and user+kernel) and cycles from `perf stat` on
+//!   the gateway pid when `perf` can count them; CPU time per request (/proc utime+stime) always.
 //! - `alloc`: allocation calls and KiB requested per request, exact, from jemalloc's exit
-//!   statistics (`_RJEM_MALLOC_CONF=stats_print:true`; the gateway prints them at a clean
-//!   shutdown; no special build).
+//!   statistics (`_RJEM_MALLOC_CONF=stats_print:true`, printed at a clean shutdown; no special
+//!   build).
 //! - `mem`: RSS after each of several windows on one gateway, the growth per 10,000
 //!   requests, the peak (VmHWM) over a burst window, the allocator's live bytes.
-//! - `live`: an open-loop ramp of offered rates, a fresh gateway per step, with the
-//!   capacity rule: the highest offered step at which the SLO holds, and the strict
-//!   reading (the last holding step before the first failing one) beside it.
+//! - `live`: an open-loop ramp, a fresh gateway per step; capacity: the highest offered step
+//!   where the SLO holds (strict reading: the last holding step before the first failing).
 //!
-//! Every cell runs on a FRESH gateway. An idle cell per binary (no requests) gives the
-//! per-second idle rates, which the per-request numbers subtract. Base and head cells are
-//! interleaved (base, head, head, base, ...) so a drift of the host lands on both sides,
-//! and the numbers of each (path, metric) are the medians over the repeats with the
-//! spread (max - min) / median beside them. `results.json` has the shape
-//! `scripts/bench_gate.py compare` reads, and the [`gate`] module applies the same
+//! Every cell runs on a FRESH gateway. An idle cell per binary (no requests) gives the idle
+//! rates per second, which per-request numbers subtract. Base and head cells are interleaved
+//! (base, head, head, base, ...) so host drift lands on both sides; each (path, metric) is
+//! the median over the repeats, the spread (max - min) / median beside it. `results.json`
+//! has the shape `scripts/bench_gate.py compare` reads, and [`gate`] applies the same
 //! noise-aware rule: a gated id regresses only when its change is worse than the threshold
 //! AND every head repeat is worse than every base repeat. Exit codes: 0; 1 when a gated id
 //! regressed; 2 when the run failed or a cell carries a warning (failed requests, script
 //! misses, missing allocator statistics): a job reads 2 as "no measurement".
-//!
-//! The crate drives what the repository already has and re-implements none of it: the bed
-//! is `scripts/bench/grpc_stress/bed.sh`, the engines are `mock-worker` with their admin
-//! API, the client is `stress_load` (both binaries of `crates/mock_worker`).
 
 #![expect(
     clippy::print_stdout,
