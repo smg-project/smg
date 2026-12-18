@@ -380,7 +380,7 @@ pub(super) fn word() -> &'static str {
             .or_else(pair::word)
             .unwrap_or(" entry=place")
     } else {
-        " entry=decide_at"
+        pair::word().unwrap_or(" entry=decide_at")
     }
 }
 

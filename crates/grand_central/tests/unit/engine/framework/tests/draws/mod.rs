@@ -1380,3 +1380,223 @@ fn a_sample_under_eight_draws_from_sixteen_rows_on() {
         assert_eq!(got.trace().drew_first(), drew, "{rows} rows");
     }
 }
+
+fn best_doc(profile: &str) -> Engine {
+    let json = format!(
+        r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{profile}}},"bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+    );
+    serde_json::from_str::<PolicySpec>(&json)
+        .expect("valid policy json")
+        .validate()
+        .expect("policy validates")
+}
+
+#[test]
+fn unfiltered_scorerless_best_draws_first_and_matches_whole_pass() {
+    let engine = best_doc(r#"{"pick":"best"}"#);
+    for rows in [8u32, 15, 16, 64] {
+        let pool = pool_of(rows, |_| false);
+        for seed in 0..64u64 {
+            let facts = request(seed ^ u64::from(rows) << 32);
+            let got = drawn(&engine, &facts, &pool);
+            let pass = whole_pass(&engine, &facts, &pool);
+            assert_eq!(
+                got.trace().drew_first(),
+                pool.len() >= DRAW_FROM,
+                "{rows} rows, seed {seed}"
+            );
+            assert_eq!(
+                positions(&got),
+                positions(&pass),
+                "{rows} rows, seed {seed}"
+            );
+            #[cfg(feature = "in-process")]
+            if pool.len() >= DRAW_FROM {
+                let d = engine
+                    .drawn_for(&facts, &PoolFacts::default(), pool.len())
+                    .expect("unfiltered scorerless best draws over unwritten rows");
+                let mut buf = vec![Candidate::default(); pool.len()];
+                let mut writes = 0usize;
+                let decided = engine.decide_drawn::<false>(
+                    d,
+                    &facts,
+                    &PoolFacts::default(),
+                    &pool,
+                    &mut buf,
+                    &mut |fixed, dst| {
+                        writes += 1;
+                        *dst = *fixed;
+                    },
+                    &Constraints::default(),
+                    &mut Scratch::new(),
+                );
+                assert_eq!(writes, MAX_TARGETS, "{rows} rows, seed {seed}");
+                assert_eq!(
+                    positions(&decided),
+                    positions(&pass),
+                    "{rows} rows, seed {seed}"
+                );
+            }
+        }
+    }
+    for profile in [
+        r#"{"filter":["healthy"],"pick":"best"}"#,
+        r#"{"filter":["not-overloaded"],"pick":"best"}"#,
+        r#"{"filter":["healthy","not-overloaded"],"pick":"best"}"#,
+        r#"{"score":["least-load"],"pick":"best"}"#,
+    ] {
+        let engine = best_doc(profile);
+        let pool = pool_of(64, |_| false);
+        let facts = request(7);
+        assert!(
+            !drawn(&engine, &facts, &pool).trace().drew_first(),
+            "{profile} must not draw first"
+        );
+        #[cfg(feature = "in-process")]
+        assert!(
+            engine
+                .drawn_for(&facts, &PoolFacts::default(), pool.len())
+                .is_none(),
+            "{profile} must not draw over unwritten rows"
+        );
+    }
+}
+
+#[test]
+fn scorerless_best_matches_push_alike_with_shadows_canaries_and_filters() {
+    let profiles = [
+        (r#"{"pick":"best"}"#, false, false),
+        (r#"{"filter":["healthy"],"pick":"best"}"#, true, false),
+        (
+            r#"{"filter":["not-overloaded"],"pick":"best"}"#,
+            false,
+            true,
+        ),
+        (
+            r#"{"filter":["healthy","not-overloaded"],"pick":"best"}"#,
+            true,
+            true,
+        ),
+    ];
+    let pools = |rows: u32| -> Vec<(&'static str, Vec<Candidate>)> {
+        let overloaded = |pred: fn(u32) -> bool| -> Vec<Candidate> {
+            (0..rows)
+                .map(|i| Candidate {
+                    health: Health {
+                        healthy: !pred(i),
+                        overloaded: i % 5 == 1,
+                        ..Health::default()
+                    },
+                    ..candidate(i, i % 5)
+                })
+                .collect()
+        };
+        vec![
+            ("all-open", pool_of(rows, |_| false)),
+            ("some-unhealthy", pool_of(rows, |i| i % 7 == 2)),
+            ("mixed-vetoes", overloaded(|i| i % 11 == 3)),
+        ]
+    };
+    for (profile_json, checks_health, checks_overload) in profiles {
+        let doc = format!(
+            r#"{{
+                "apiVersion":"smg.policy/v1",
+                "profiles":{{"live":{{"pick":"random"}},"target":{profile_json}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"live","shadow":"target"}}]
+            }}"#
+        );
+        let shadowed: Engine = serde_json::from_str::<PolicySpec>(&doc)
+            .expect("valid shadow json")
+            .validate()
+            .expect("shadow policy validates");
+        let canary_doc = format!(
+            r#"{{
+                "apiVersion":"smg.policy/v1",
+                "profiles":{{"live":{{"pick":"random"}},"target":{profile_json}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"live","canary":{{"profile":"target","percent":50}}}}]
+            }}"#
+        );
+        let canaried: Engine = serde_json::from_str::<PolicySpec>(&canary_doc)
+            .expect("valid canary json")
+            .validate()
+            .expect("canary policy validates");
+        let solo = best_doc(profile_json);
+
+        for rows in [8u32, 16, 64] {
+            for (fleet, pool) in pools(rows) {
+                let kept: Vec<u32> = pool
+                    .iter()
+                    .filter(|c| {
+                        (!checks_health || c.health.healthy)
+                            && (!checks_overload || !c.health.overloaded)
+                    })
+                    .map(|c| c.position)
+                    .collect();
+                let scores = vec![0.0f32; kept.len()];
+                for seed in 0..32u64 {
+                    let facts = request(seed ^ u64::from(rows) << 32);
+                    let mut expected = Targets::new();
+                    Best.pick(
+                        &facts,
+                        &pool,
+                        &kept,
+                        &scores,
+                        TieBand::NORMALIZED,
+                        &mut expected,
+                    );
+                    let expected_pos: Vec<u32> = expected.iter().map(|t| t.position).collect();
+
+                    let solo_dec = drawn(&solo, &facts, &pool);
+                    assert_eq!(
+                        positions(&solo_dec),
+                        expected_pos,
+                        "decide {profile_json} {rows} {fleet} seed {seed}"
+                    );
+
+                    let mut scratch = Scratch::new();
+                    let live = shadowed.decide_keeping(
+                        &facts,
+                        &PoolFacts::default(),
+                        &pool,
+                        &Constraints::default(),
+                        &mut scratch,
+                    );
+                    let shadow = shadowed
+                        .shadow(
+                            &facts,
+                            &PoolFacts::default(),
+                            &pool,
+                            &Constraints::default(),
+                            &mut scratch,
+                        )
+                        .expect("shadow runs");
+                    assert_eq!(
+                        positions(&shadow),
+                        expected_pos,
+                        "shadow {profile_json} {rows} {fleet} seed {seed}"
+                    );
+                    let pass_shadow = whole_pass(&solo, &facts, &pool);
+                    assert_eq!(
+                        decision::ShadowKind::of(&live, &shadow),
+                        decision::ShadowKind::of(&live, &pass_shadow),
+                        "shadow kind {profile_json} {rows} {fleet} seed {seed}"
+                    );
+
+                    let mut cscratch = Scratch::new();
+                    let by_canary = canaried.decide_as::<false, TAKEN>(
+                        &facts,
+                        &PoolFacts::default(),
+                        &pool,
+                        &Constraints::default(),
+                        &mut cscratch,
+                    );
+                    assert_eq!(
+                        positions(&by_canary),
+                        expected_pos,
+                        "canary {profile_json} {rows} {fleet} seed {seed}"
+                    );
+                }
+            }
+        }
+    }
+}
