@@ -902,7 +902,8 @@ def test_main_closes_runner_issues_only_on_a_ten_pool_snapshot(
     blind = _issue(mod, 98, "runner_monitor_blind", first, first, nodes=["runner-status"])
     disk = _issue(mod, 97, "disk_full", first, first, nodes=["10.0.98.28"])
     stale = _issue(mod, 96, "stale_queued_runs", first, first)
-    monkeypatch.setattr(mod, "Prom", lambda *a, **k: FakeProm({}))
+    prom = FakeProm({mod.H100_NODES_QUERY: [_sample({"node": "10.0.98.28"}, 8)]})
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: prom)
     monkeypatch.setattr(
         mod,
         "GitHub",
@@ -918,11 +919,10 @@ def test_main_closes_runner_issues_only_on_a_ten_pool_snapshot(
     assert mod.main(["--dry-run", "--repo", "x/y"]) == code
     planned = [(op.kind, op.number) for op in ops]
     # A refused snapshot updates the open blind issue, a missing one touches neither issue,
-    # and only a ten-pool snapshot closes them.
-    assert [op for op in planned if op[1] in (99, 98)] == expected
-    # The runner checks join the checks that ran: the disk issue (a Prometheus check) and the
-    # queue issue (always evaluated) close in every case.
-    assert sorted(op for op in planned if op[1] in (97, 96)) == [("close", 96), ("close", 97)]
+    # and only a ten-pool snapshot closes them. The runner checks join the checks that ran:
+    # the disk issue (a Prometheus check that found 10.0.98.28 clear) and the queue issue
+    # (always evaluated) close in every case, and nothing else is planned.
+    assert planned == [*expected, ("close", 97), ("close", 96)]
 
 
 @pytest.mark.parametrize("github_summary", [False, True])
