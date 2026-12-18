@@ -33,10 +33,10 @@ const MEDIA_FETCH_FAILED_TRANSIENT: &str =
 
 pub(crate) trait TonicStatusExt {
     /// For [`Self::media_fault`], 400 signals a request fault such as a bad reference and 502
-    /// signals origin trouble that may pass (fetch timeout, 5xx or broken transfer).
-    /// The worker's own media failures carry no media fault and keep their 5xx.
-    /// Transport failures and worker cancellations count as gateway failures (502).
-    /// A response over the receive bound maps to 502 where ordinary `OUT_OF_RANGE` maps to 400.
+    /// signals origin trouble that may pass (fetch timeout, 5xx or broken transfer). The
+    /// worker's own media failures carry no media fault and keep their 5xx. Transport failures
+    /// and worker cancellations are gateway failures (502), as is a response over the receive
+    /// bound, where ordinary `OUT_OF_RANGE` maps to 400.
     fn http_status(&self) -> StatusCode;
 
     /// Carries [`Self::error_reason`] for the router's `error_reason_for_response` metric lookup.
@@ -66,9 +66,9 @@ pub(crate) trait TonicStatusExt {
     fn media_code(&self) -> MediaErrorCode;
 
     /// Use the gateway's message for the given fault only when `smg-media-code` says
-    /// `media_fetch_failed` or, without a code, [`names_a_fetch_failure`] matches.
-    /// The worker's fetch details stay in the log. Preserve its message for all other
-    /// failures, including unknown codes even when [`Self::media_code`] defaults to a fetch.
+    /// `media_fetch_failed` or, without a code, [`names_a_fetch_failure`] matches; the worker's
+    /// fetch details stay in the log. Every other failure keeps the worker's message, unknown
+    /// codes too, even when [`Self::media_code`] defaults to a fetch.
     fn media_message(&self, fault: WorkerMediaFault) -> String;
 
     /// Return `None` for local policy refusals, failed or refused constraints, media faults
@@ -76,15 +76,14 @@ pub(crate) trait TonicStatusExt {
     /// about worker health. The circuit breaker samples the HTTP status otherwise.
     fn breaker_status(&self) -> Option<u16>;
 
-    /// Grand Central's `RequestEnd::report_with` reads the [sample](Self::breaker_status)
-    /// and whether the worker answered. Without a sample there is no report.
+    /// The [sample](Self::breaker_status) and whether the worker answered. Without a sample there
+    /// is no report.
     fn end_status(&self) -> Option<(u16, bool)>;
 
     /// For the `smg-constraint-failed: engine` trailer, return a terminal 422 under
     /// [`CONSTRAINT_FAILED_CODE`] with the worker's message. Other statuses return `None`.
-    /// The engine admitted a well-formed request but could not continue under its constraint.
-    /// Replaying the same tokens on this or another worker of the same kind costs another
-    /// prefill and fails the same way.
+    /// Terminal because a replay on this or another worker of the kind costs another prefill and
+    /// fails the same way.
     fn constraint_failure_response(&self) -> Option<Response>;
 
     /// For the `smg-constraint-refused: worker` trailer, return a terminal 400 under
@@ -95,8 +94,8 @@ pub(crate) trait TonicStatusExt {
     fn constraint_refusal_response(&self) -> Option<Response>;
 }
 
-/// The connector's wording identifies connection failures and fetch timeouts when
-/// older workers omit the fault or code trailer.
+/// The connector's wording marks connection failures and fetch timeouts from older workers
+/// that omit the fault or code trailer.
 fn names_a_fetch_failure(message: &str) -> bool {
     message.contains("HTTP error while fetching media")
         || (message.contains("media fetch") && message.contains("timed out after"))
@@ -161,9 +160,9 @@ impl TonicStatusExt for tonic::Status {
                 WorkerMediaFault::Transient => StatusCode::BAD_GATEWAY,
             };
         }
-        // As `is_transport_failure` explains, tonic can map HTTP/2 faults to apparent rate
-        // limits or worker errors and socket failures to UNKNOWN. Check before the code match
-        // so the breaker samples a 502 and the retry layer can try another worker.
+        // Before the code match: tonic can map HTTP/2 faults to apparent rate limits or worker
+        // errors and socket failures to UNKNOWN (see `is_transport_failure`); the breaker must
+        // sample a 502 so the retry layer can try another worker.
         if is_transport_failure(self) {
             return StatusCode::BAD_GATEWAY;
         }
