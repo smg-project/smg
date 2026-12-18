@@ -720,11 +720,11 @@ fn growth_gate_fails_a_flat_cell_that_grows_past_1_02_from_64_to_512() {
                 &[195_000.0, 195_000.0],
             ),
             (
-                "canary-half/64/valgrind_instructions_per_decision",
+                "pair/64/valgrind_instructions_per_decision",
                 &[3_890.0, 3_890.0],
             ),
             (
-                "canary-half/512/valgrind_instructions_per_decision",
+                "pair/512/valgrind_instructions_per_decision",
                 &[5_915.0, 5_915.0],
             ),
         ],
@@ -746,18 +746,18 @@ fn growth_gate_fails_a_flat_cell_that_grows_past_1_02_from_64_to_512() {
                 &[195_000.0, 195_000.0],
             ),
             (
-                "canary-half/64/valgrind_instructions_per_decision",
+                "pair/64/valgrind_instructions_per_decision",
                 &[3_890.0, 3_890.0],
             ),
             (
-                "canary-half/512/valgrind_instructions_per_decision",
+                "pair/512/valgrind_instructions_per_decision",
                 &[5_915.0, 5_915.0],
             ),
         ],
     );
     let out = pages(
         &same_sides,
-        &["plain", "all-overloaded", "canary-half"],
+        &["plain", "all-overloaded", "pair"],
         &[],
         None,
         None,
@@ -792,7 +792,7 @@ fn growth_gate_fails_a_flat_cell_that_grows_past_1_02_from_64_to_512() {
         "{}",
         out.scaling
     );
-    assert!(out.scaling.contains("allowed (#11831)"), "{}", out.scaling);
+    assert!(out.scaling.contains("allowed (#11332)"), "{}", out.scaling);
 
     // An empty `--growth` file disables the growth gate, matching `--bars`.
     let disabled = pages(

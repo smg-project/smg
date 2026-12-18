@@ -110,9 +110,8 @@ fn placed_guard(placement: Placement<'_>) -> WorkerLoadGuard {
     Placed::by_engine(worker, Some(side), None).guard(None)
 }
 
-/// `sent.in_flight` holds capacity across load reports reporting zero load,
-/// works with a `random` picker that allocates no `DispatchCredit`, and
-/// reopens and wakes waiting tickets once the `WorkerLoadGuard` drops.
+/// `sent.in_flight` holds capacity across zero-load reports, with a `random` picker (no
+/// `DispatchCredit`), and reopens and wakes waiting tickets once the `WorkerLoadGuard` drops.
 #[tokio::test]
 async fn sent_in_flight_survives_load_reports_and_reopens_on_guard_drop() {
     let load_limits = json!({
@@ -130,18 +129,16 @@ async fn sent_in_flight_survives_load_reports_and_reopens_on_guard_drop() {
         ))
     };
 
-    // First request passes, books on the worker, and acquires a WorkerLoadGuard.
     let guard = placed_guard(place(None).expect("first request passes"));
     assert_eq!(list[0].load(), 1);
     assert_eq!(stood(engine).0, [[1.0]]);
 
-    // A backend load snapshot reporting running=0, waiting=0 does NOT clear
-    // `sent.in_flight`: the guard is still live, so the worker stays full.
+    // A zero-load snapshot (running=0, waiting=0) does NOT clear `sent.in_flight`: the guard is
+    // live.
     let t1 = Instant::now();
     engine.reported(&zero_load_snapshot(&list), t1);
     assert_eq!(stood(engine).0, [[1.0]]);
 
-    // Second request is held on a ticket.
     let ticket = match place(None) {
         Err(Unplaced::Held(ticket)) => ticket,
         other => panic!("expected Held, got {other:?}"),
@@ -152,8 +149,7 @@ async fn sent_in_flight_survives_load_reports_and_reopens_on_guard_drop() {
     assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
     assert!(!woke.0.load(Ordering::SeqCst));
 
-    // Dropping the guard releases the worker's in-flight load; the next
-    // restate (via report or upkeep sweep) reopens the worker and wakes the ticket.
+    // Dropping the guard frees its load; the next restate (report or sweep) wakes the ticket.
     drop(guard);
     assert_eq!(list[0].load(), 0);
     let t2 = Instant::now();
@@ -173,9 +169,8 @@ async fn sent_in_flight_survives_load_reports_and_reopens_on_guard_drop() {
     assert_eq!(list[0].load(), 1);
 }
 
-/// A classic `WorkerLoadGuard` (with no Grand Central placement) and an engine
-/// `Placed::guard` sharing the same worker are summed in `worker.load()`, so
-/// neither is undercounted.
+/// A classic `WorkerLoadGuard` (no Grand Central placement) and an engine `Placed::guard` on the
+/// same worker are both summed in `worker.load()`.
 #[tokio::test]
 async fn sent_in_flight_counts_mixed_classic_and_engine_guards_on_same_worker() {
     let load_limits = json!({
@@ -193,11 +188,10 @@ async fn sent_in_flight_counts_mixed_classic_and_engine_guards_on_same_worker() 
         ))
     };
 
-    // One classic request holding a WorkerLoadGuard directly on the worker.
     let classic_guard = WorkerLoadGuard::with_key(Arc::clone(&list[0]), None);
     assert_eq!(list[0].load(), 1);
 
-    // One engine-placed request on the same worker fills capacity (1 + 1 = 2).
+    // An engine-placed request on the same worker fills capacity (1 + 1 = 2).
     let engine_guard = placed_guard(place(None).expect("engine request passes"));
     assert_eq!(list[0].load(), 2);
 
@@ -205,7 +199,6 @@ async fn sent_in_flight_counts_mixed_classic_and_engine_guards_on_same_worker() 
     engine.reported(&zero_load_snapshot(&list), now);
     assert_eq!(stood(engine).0, [[2.0]]);
 
-    // Third request is held because both in-flight requests are counted.
     let Err(Unplaced::Held(ticket)) = place(None) else {
         panic!("expected third request to be held");
     };
@@ -219,9 +212,8 @@ async fn sent_in_flight_counts_mixed_classic_and_engine_guards_on_same_worker() 
     drop(engine_guard);
 }
 
-/// Because `sent.in_flight` reads `worker.load()` on the worker object itself,
-/// in-flight counts persist seamlessly across policy reloads and across
-/// multiple admissions sharing a worker pool without drift.
+/// `sent.in_flight` reads `worker.load()` on the worker itself, so in-flight counts persist across
+/// policy reloads and across admissions sharing a worker pool, without drift.
 #[tokio::test]
 async fn sent_in_flight_persists_across_policy_reload_and_shared_pools() {
     let doc_for = |generation: u64, limit: u32| -> PolicySpec {
@@ -275,19 +267,17 @@ async fn sent_in_flight_persists_across_policy_reload_and_shared_pools() {
             .map(Placement::kept)
     };
 
-    // Place and dispatch one request under gen 1 on model-a.
     let guard1 =
         placed_guard(ask_model("model-a", &members_a, None).expect("gen 1 request passes"));
     assert_eq!(list[0].load(), 1);
 
-    // Join the worker into model-b's admission pool too: it immediately sees
-    // the existing in-flight request and holds new arrivals.
+    // The worker joins model-b's pool and immediately sees the in-flight request.
     let Err(Unplaced::Held(ticket_b_gen1)) = ask_model("model-b", &members_b, None) else {
         panic!("model-b should hold while guard1 is live");
     };
 
-    // Reload to gen 2 (still limit: 1): gen 2 immediately sees guard1's load
-    // and keeps the gen 1 model-b ticket waiting rather than discarding it.
+    // Reload to gen 2 (still limit: 1): gen 2 sees guard1's load at once and keeps the gen 1
+    // model-b ticket waiting rather than discarding it.
     engine
         .apply(counting_validated(&doc_for(2, 1)))
         .expect("reload applies");
@@ -306,8 +296,7 @@ async fn sent_in_flight_persists_across_policy_reload_and_shared_pools() {
         panic!("model-b should hold on gen 2 while guard1 is live");
     };
 
-    // Drop guard1 and restate: both pools return cleanly to 0 with no drift,
-    // and the first waiting ticket in each pool wakes and places.
+    // Both pools return to 0 with no drift; the first waiting ticket in each pool wakes and places.
     drop(guard1);
     let now = Instant::now();
     engine.reported(&zero_load_snapshot(&list), now);
@@ -365,12 +354,8 @@ async fn sent_in_flight_works_with_load_max_running() {
     drop(g2);
 }
 
-/// Preemption (`can_preempt` / `preemptible: before_first_byte`) works under
-/// `sent.in_flight`:
-/// 1. Alone, even when the profile sets `sent_ttl_ms` (dropping the guard frees
-///    the slot immediately without waiting for TTL expiry).
-/// 2. Combined with `sent.requests` after a load report (4-unit `Restated`
-///    credits each term accurately without double-counting).
+/// Preemption works under `sent.in_flight` alone with `sent_ttl_ms` (guard drop frees the slot
+/// without waiting for TTL) and combined with `sent.requests` after a load report.
 #[tokio::test]
 async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_requests() {
     // Case 1: `sent.in_flight` alone on a profile with `sent_ttl_ms`.
@@ -412,7 +397,6 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
     let t1 = Instant::now();
     engine.reported(&zero_load_snapshot(&list), t1);
 
-    // High-priority arrival takes a ticket and evicts the victim despite sent_ttl_ms.
     let ticket = match place(-5, None) {
         Err(Unplaced::Held(ticket)) => ticket,
         other => panic!("expected Held, got {other:?}"),
@@ -464,8 +448,8 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
     let (v1, p1) = engine2.preemptible(|| place2(-100).map(Placement::kept));
     let g1 = placed_guard(v1.expect("first victim places"));
     let p1 = p1.expect("first victim listed");
-    // Report clears `sent.requests` to 0, leaving `sent.in_flight = 1`, so a
-    // second request can place and fill capacity.
+    // The report clears `sent.requests` to 0, leaving `sent.in_flight = 1`, so a second request
+    // places.
     let t2 = Instant::now();
     engine2.reported(&zero_load_snapshot(&list2), t2);
     let (v2, p2) = engine2.preemptible(|| place2(-100).map(Placement::kept));
@@ -475,7 +459,7 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
     engine2.reported(&zero_load_snapshot(&list2), t3);
     assert_eq!(stood(engine2).0, [[2.0]]);
 
-    // High-priority arrival evicts one victim (dropping from 2 -> 1 < 2).
+    // High-priority arrival evicts one victim (2 -> 1 < 2).
     let ticket2 = match place2(-5) {
         Err(Unplaced::Held(ticket)) => ticket,
         other => panic!("expected Held, got {other:?}"),
@@ -499,10 +483,8 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
     );
 }
 
-/// Acquiring multiple `WorkerLoadGuard`s from the same `Placed` (mirroring
-/// `LoadGuards::scaled(&selection, key, 2)` for a two-item gRPC batch) must
-/// immediately account for every guard in `sent.in_flight` before any restate,
-/// without transferring the booking twice or over-counting `sent.requests`.
+/// Each guard of a multi-guard `Placed` (`LoadGuards::scaled(&selection, key, 2)`) counts in
+/// `sent.in_flight` before any restate, never over-counting `sent.requests`.
 #[tokio::test]
 async fn sent_in_flight_counts_extra_guards_on_same_placed_immediately() {
     // Case 1: limit 2 fills immediately from a 2-guard batch without restate.
@@ -610,9 +592,8 @@ async fn sent_in_flight_counts_extra_guards_on_same_placed_immediately() {
     );
 }
 
-/// After a report clears `sent.requests` to 0 on a rule with `reported == 0.0`,
-/// eviction lookahead must cap dispatch-credit overflow at `reported` so it
-/// cannot evict a victim when remaining `sent.in_flight` stays above `reopen`.
+/// After a report clears `sent.requests` (`reported == 0.0`), lookahead caps credit overflow at
+/// `reported`: no eviction while the remaining `sent.in_flight` stays above `reopen`.
 #[tokio::test]
 async fn sent_in_flight_preemption_caps_cleared_send_credit_at_reported() {
     let spec = holding(
@@ -642,16 +623,16 @@ async fn sent_in_flight_preemption_caps_cleared_send_credit_at_reported() {
         ))
     };
 
-    // Place 1st victim (load 1 + 2 = 3 < 4), then report clears `sent.requests`
-    // (load = 2.0, reported = 0.0).
+    // 1st victim: load 1 + 2 = 3 < 4; the report then clears `sent.requests` (load = 2.0, reported
+    // = 0.0).
     let (v1, p1) = engine.preemptible(|| place(-100).map(Placement::kept));
     let _g1 = placed_guard(v1.expect("first victim places"));
     let p1 = p1.expect("first victim listed");
     engine.reported(&zero_load_snapshot(&list), Instant::now());
     assert_eq!(stood(engine).0, [[2.0]]);
 
-    // Place 2nd victim (reaches 5 >= 4), then report clears `sent.requests`
-    // (load = 4.0 from 2 * sent.in_flight, reported = 0.0, reopen mark = 1.0).
+    // 2nd victim reaches 5 >= 4; the report clears `sent.requests` (load = 4.0 from 2 *
+    // sent.in_flight, reported = 0.0, reopen mark = 1.0).
     let (v2, p2) = engine.preemptible(|| place(-100).map(Placement::kept));
     let _g2 = placed_guard(v2.expect("second victim places"));
     let p2 = p2.expect("second victim listed");
@@ -672,10 +653,8 @@ async fn sent_in_flight_preemption_caps_cleared_send_credit_at_reported() {
     );
 }
 
-/// Under a finite `sent_ttl_ms` on a mixed `sent.requests + sent.in_flight`
-/// rule, eviction retains the TTL-backed `sent.requests` credit while freeing
-/// `sent.in_flight`: it evicts when the retained TTL credit fits `reopen`, and
-/// refuses eviction when the retained TTL credit alone stays above `reopen`.
+/// With a finite `sent_ttl_ms` on a mixed `sent.requests + sent.in_flight` rule, eviction keeps the
+/// TTL-backed `sent.requests` credit: it evicts only when that credit fits `reopen`.
 #[tokio::test]
 async fn sent_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
     let build = |reopen: u8| {
@@ -820,10 +799,8 @@ async fn sent_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
     );
 }
 
-/// Preemption accounts for every live guard held by a listed multi-item batch:
-/// on a `limit: 2`, `reopen: 25%` (`0.5`) worker, a 2-guard batch is preempted
-/// both before and after restate, and dropping `(g1, g2)` in `LoadGuards::Batch`
-/// order immediately reopens the worker and wakes the waiting ticket.
+/// On a `limit: 2`, `reopen: 25%` (`0.5`) worker a 2-guard batch is preempted before and after
+/// restate; dropping `(g1, g2)` in `LoadGuards::Batch` order wakes the ticket immediately.
 #[tokio::test]
 async fn sent_in_flight_preemption_evicts_two_item_batch_under_tight_reopen() {
     let build = || {
@@ -909,9 +886,8 @@ async fn sent_in_flight_preemption_evicts_two_item_batch_under_tight_reopen() {
     }
 }
 
-/// Under a fractional `share`, report credit for cleared `sent.requests` is
-/// weighted by the report's share contribution so eviction cannot happen when
-/// the remaining live guard alone exceeds the share-weighted reopen mark.
+/// Under a fractional `share`, report credit for cleared `sent.requests` is share-weighted, so no
+/// eviction happens when the remaining live guard alone exceeds the share-weighted reopen mark.
 #[tokio::test]
 async fn sent_in_flight_preemption_caps_report_credit_by_fractional_share() {
     let build = |reopen: u8| {
@@ -1025,10 +1001,8 @@ async fn sent_in_flight_preemption_caps_report_credit_by_fractional_share() {
     );
 }
 
-/// Before a placement has dispatched, no TTL-backed `DispatchCredit` has been
-/// recorded: cancelling that unsent booking removes the full booking from
-/// `load.on`, leaving zero load even under finite `sent_ttl_ms` and tight
-/// `reopen_at_percent`.
+/// Cancelling an unsent booking (no `DispatchCredit` yet) removes it fully from `load.on`, leaving
+/// zero load even under finite `sent_ttl_ms` and tight `reopen_at_percent`.
 #[tokio::test]
 async fn sent_in_flight_preemption_evicts_unsent_booking_under_finite_sent_ttl() {
     let doc: PolicySpec = serde_json::from_value(json!({
@@ -1072,15 +1046,13 @@ async fn sent_in_flight_preemption_evicts_unsent_booking_under_finite_sent_ttl()
         ))
     };
 
-    // Place a low-priority victim WITHOUT dispatching it yet (unsent booking).
     let (victim, preempted) = engine.preemptible(|| place(-100).map(Placement::kept));
     let victim = victim.expect("unsent victim places");
     let preempted = preempted.expect("unsent victim is listed");
     assert_eq!(list[0].load(), 0);
 
-    // High-priority arrival must preempt the unsent victim despite finite
-    // `sent_ttl_ms` and `reopen_at_percent: 25` (cancelling removes the entire
-    // booking, leaving 0.0 <= 0.5).
+    // High-priority arrival must preempt the unsent victim despite finite `sent_ttl_ms` and
+    // `reopen_at_percent: 25`: cancelling removes the whole booking (0.0 <= 0.5).
     let Err(Unplaced::Held(ticket)) = place(-5) else {
         panic!("expected high-priority arrival to take a ticket");
     };
@@ -1099,9 +1071,8 @@ async fn sent_in_flight_preemption_evicts_unsent_booking_under_finite_sent_ttl()
     );
 }
 
-/// Preemption tracks every guard's real lifetime independently of a retained
-/// `RequestEnd`: once the primary guard drops, lookahead does not still credit
-/// it against `sent.in_flight` even though the listing remains alive.
+/// Preemption tracks each guard's real lifetime independently of a retained `RequestEnd`: once the
+/// primary guard drops, lookahead no longer credits it against `sent.in_flight`.
 #[tokio::test]
 async fn sent_in_flight_preemption_tracks_primary_guard_when_request_end_retained() {
     let mut cx = Context::from_waker(Waker::noop());
@@ -1145,7 +1116,6 @@ async fn sent_in_flight_preemption_tracks_primary_guard_when_request_end_retaine
     let preempted = preempted.expect("batch victim is listed");
     assert!(!_end.is_empty(), "RequestEnd must keep the placement alive");
 
-    // Primary guard drops early, then an unrelated guard fills capacity to 2.
     drop(g1);
     let _other = WorkerLoadGuard::with_key(Arc::clone(&list[0]), None);
     assert_eq!(list[0].load(), 2);
@@ -1196,10 +1166,8 @@ async fn sent_in_flight_preemption_tracks_primary_guard_when_request_end_retaine
     );
 }
 
-/// One evicted multi-guard batch shares a single handoff state across its
-/// guards and retained `RequestEnd`: once the final guard wakes a waiting
-/// ticket, dropping the retained `RequestEnd` later grants no second turn and
-/// leaves no turn owed.
+/// An evicted multi-guard batch shares one handoff state across its guards and `RequestEnd`: once
+/// the final guard wakes a ticket, dropping `RequestEnd` grants no second turn and owes none.
 #[tokio::test]
 async fn sent_in_flight_evicted_batch_with_retained_request_end_hands_room_once() {
     let spec = random_spec(
@@ -1257,7 +1225,7 @@ async fn sent_in_flight_evicted_batch_with_retained_request_end_hands_room_once(
     assert!(turn1.as_mut().poll(&mut cx1).is_pending());
     assert!(turn2.as_mut().poll(&mut cx2).is_pending());
 
-    // Drop g1, then g2 while `end` is still held: g2 wakes ticket1 once.
+    // g2 (dropped while `end` is still held) wakes ticket1 once.
     drop(g1);
     assert!(!woke1.0.load(Ordering::SeqCst));
     drop(g2);
@@ -1289,11 +1257,9 @@ async fn sent_in_flight_evicted_batch_with_retained_request_end_hands_room_once(
     );
 }
 
-/// Under `share: auto` with `n = 2` gateways, reported load is unscaled in
-/// `sides`, so report credit for a cleared `sent.requests` unit is weighted by
-/// `1.0` rather than `n`. With `limit: 4`, `reopen: 50%` (2.0), and
-/// `reported = 4.0`, eviction is refused (`4.0 > 2.0 + 1.0`), whereas at
-/// `reported = 3.0` (still over via hysteresis) eviction succeeds.
+/// Under `share: auto` with `n = 2` gateways, reported load is unscaled in `sides`, so a cleared
+/// `sent.requests` unit weighs `1.0` rather than `n`:
+/// eviction is refused at `reported = 4.0`, succeeds at 3.0.
 #[tokio::test]
 async fn auto_share_preemption_weights_reported_credit_by_one() {
     let mut spec = holding(
@@ -1384,9 +1350,8 @@ async fn auto_share_preemption_weights_reported_credit_by_one() {
     );
 }
 
-/// If a policy reload replaces the admission room while an evicted multi-guard
-/// batch still holds its last guard, dropping that guard resolves the in-force
-/// room and wakes the waiting ticket immediately without waiting for upkeep.
+/// If a reload replaces the admission room while an evicted multi-guard batch still holds its last
+/// guard, dropping it resolves the in-force room and wakes the waiting ticket without upkeep.
 #[tokio::test]
 async fn sent_in_flight_evicted_batch_wakes_new_generation_ticket_after_reload() {
     let spec_for = |generation: u64, limit: u32, reopen: u8| {
@@ -1450,7 +1415,6 @@ async fn sent_in_flight_evicted_batch_wakes_new_generation_ticket_after_reload()
     assert!(turn_gen2.as_mut().poll(&mut cx).is_pending());
     assert!(!woke.0.load(Ordering::SeqCst));
 
-    // Dropping g2 restates gen 2 and wakes the gen 2 ticket immediately.
     drop(g2);
     assert!(
         woke.0.load(Ordering::SeqCst),
@@ -1459,10 +1423,8 @@ async fn sent_in_flight_evicted_batch_wakes_new_generation_ticket_after_reload()
     assert_eq!(turn_gen2.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
 }
 
-/// When the primary guard of a listed 2-guard batch drops cleanly while
-/// `RequestEnd` stays retained, `GuardHold::drop` refreshes the worker's
-/// restated in-flight load immediately so a high-priority arrival before the
-/// next report still sees load 1 (and preempts the remaining guard cleanly).
+/// A listed 2-guard batch whose primary guard drops with `RequestEnd` retained has
+/// `GuardHold::drop` refresh restated load at once, so a later high-priority arrival preempts.
 #[tokio::test]
 async fn sent_in_flight_preemption_refreshes_load_on_partial_batch_guard_drop() {
     let spec = random_spec(
@@ -1530,13 +1492,9 @@ async fn sent_in_flight_preemption_refreshes_load_on_partial_batch_guard_drop() 
     assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
 }
 
-/// Hosts that hold a standalone `WorkerLoadGuard` beside `Placement` and
-/// acquire it via `Placement::guard` (or `Placement::guard_ahead` + `sent`)
-/// tie the listing's `sent.in_flight` credit to the guard's real lifetime:
-/// 1. While the guard is live, the request is preempted at `limit: 1` and
-///    dropping the guard wakes the waiting arrival immediately.
-/// 2. If the standalone guard drops before `Placement` ends and a report counts
-///    an unrelated guard, the listing credits 0 slots and is not evicted.
+/// A standalone guard from `Placement::guard` ties `sent.in_flight` credit to its real lifetime:
+/// live -> preempted; dropped before `Placement` ends and a report counts an unrelated guard ->
+/// credits 0, not evicted.
 #[tokio::test]
 async fn sent_in_flight_preemption_works_via_direct_placement_sent_and_external_guard() {
     let build = || {
@@ -1589,7 +1547,6 @@ async fn sent_in_flight_preemption_works_via_direct_placement_sent_and_external_
     assert!(turn.as_mut().poll(&mut cx).is_pending());
     assert!(!woke.0.load(Ordering::SeqCst));
 
-    // Dropping the standalone guard alone wakes the waiting ticket immediately.
     drop(guard);
     assert!(
         woke.0.load(Ordering::SeqCst),
@@ -1629,10 +1586,8 @@ async fn sent_in_flight_preemption_works_via_direct_placement_sent_and_external_
     drop(victim2);
 }
 
-/// When a listed `sent.in_flight` request's guard drops normally while
-/// `RequestEnd` stays retained, the guard-drop restate reopens the worker and
-/// wakes an equal-priority waiting ticket immediately without waiting for the
-/// next load report or upkeep sweep.
+/// When a listed `sent.in_flight` request's guard drops with `RequestEnd` retained, the guard-drop
+/// restate wakes an equal-priority ticket immediately, without a load report or upkeep sweep.
 #[tokio::test]
 async fn sent_in_flight_normal_guard_drop_wakes_equal_priority_ticket_without_report() {
     let spec = random_spec(
@@ -1674,8 +1629,7 @@ async fn sent_in_flight_normal_guard_drop_wakes_equal_priority_ticket_without_re
     assert!(turn.as_mut().poll(&mut cx).is_pending());
     assert!(!woke.0.load(Ordering::SeqCst));
 
-    // Normal guard drop (with `_end` still alive and NO report/sweep) reopens
-    // capacity and wakes the equal-priority ticket immediately.
+    // Guard drop with `_end` alive and NO report/sweep wakes the equal-priority ticket.
     drop(g1);
     assert_eq!(list[0].load(), 0);
     assert_eq!(stood(engine).0, [[0.0]]);
@@ -1735,15 +1689,8 @@ async fn sent_in_flight_normal_guard_drop_wakes_equal_priority_ticket_without_re
     drop(_end_unlisted);
 }
 
-/// Covers guard-payload composition and `Placement::guard_ahead`:
-/// 1. Acquiring a standalone guard via `Placement::guard_ahead` and then
-///    calling `Placement::sent(Side::Single)` credits exactly 1 live guard on
-///    `Listed::live_guards` and never double-counts against an unrelated guard.
-/// 2. Calling `WorkerLoadGuard::keeping` after `Placement::guard` preserves
-///    the attached `GuardHold` release hook so preemption and wakeup still fire.
-/// 3. Sending a `Placed::ahead` guard that already carries a host `keeping`
-///    payload (or adding another `keeping` payload afterwards) keeps
-///    `RequestEnd::of` working across the payload chain.
+/// `guard_ahead` + `sent(Side::Single)` credits exactly 1 live guard; `keeping` after
+/// `Placement::guard` preserves `GuardHold`; `RequestEnd::of` survives a `keeping` chain.
 #[tokio::test]
 async fn sent_in_flight_guard_composition_and_placement_guard_ahead() {
     let mut noop_cx = Context::from_waker(Waker::noop());
@@ -1889,12 +1836,8 @@ async fn sent_in_flight_guard_composition_and_placement_guard_ahead() {
     );
 }
 
-/// Calling `Placement::guard` repeatedly on the same placement (such as a
-/// multi-guard batch) registers every guard for `sent.in_flight` preemption
-/// and immediate admission accounting without duplicating dispatch, wakes
-/// unlisted waiters in either teardown order, and preserves host `keeping()`
-/// payloads on non-`sent.in_flight` placements while retaining reload-safe
-/// release notification.
+/// Repeated `Placement::guard` calls register every guard for `sent.in_flight` preemption and
+/// accounting without duplicating dispatch, and keep teardown wakeups and `keeping()` payloads.
 #[tokio::test]
 async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
     let mut noop_cx = Context::from_waker(Waker::noop());
@@ -2135,23 +2078,8 @@ async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
     drop((g_other, p_other));
 }
 
-/// Covers `Placement::guard` / `Placement::guard_ahead` atomic booking
-/// transfer, policy reloads, host `keeping` payloads, and combined
-/// `sent.uncached_tokens` + `sent.in_flight` `first-fit` wakeups:
-/// 1. Acquiring a standalone primary guard via `Placement::guard_ahead` while
-///    a batch refreshes `sent.in_flight` never counts both the standalone guard
-///    and its unsent booking on `limit: 4, reopen_at_percent: 25`, and a 2-guard
-///    batch stays open at 2/3 under `limit: 3, reopen_at_percent: 25`.
-/// 2. Policy reload enabling `sent.in_flight` (`limit: 1`) while a
-///    `Placement::guard` or `Placed::guard` (with retained `RequestEnd`) from a
-///    non-`sent.in_flight` policy still lives wakes a waiting ticket
-///    immediately on guard drop even after placement-first teardown.
-/// 3. Host `keeping(ctx)` on a listed `Placement::guard` stays visible via
-///    `guard.kept()` without breaking preemption.
-/// 4. On a `first-fit` sized pool combining `sent.uncached_tokens` and
-///    `sent.in_flight` in one rule, a stale `last_in_flight` from an earlier
-///    idle restate never hides completed token credits when an extra guard
-///    triggers `restated_of_added`.
+/// `Placement::guard` / `guard_ahead` transfer the booking atomically across reloads, host
+/// `keeping`, and `first-fit` `sent.uncached_tokens` + `sent.in_flight` wakeups (see inline cases).
 #[tokio::test]
 async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_first_fit() {
     let mut noop_cx = Context::from_waker(Waker::noop());
@@ -2206,12 +2134,10 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
     assert!(matches!(place1(), Err(Unplaced::Held(_))));
     drop((r3_g, r3, r2_g, r2, b1_g2, b1_g1, b1));
 
-    // Case 2: Policy reload enables `sent.in_flight` (`limit: 1`) while a
-    // standalone `Placement::guard` (and a `Placed::guard` with a retained
-    // `RequestEnd`) taken under a non-`sent.in_flight` policy is still live.
-    // Ending the placement first leaves load at 1; dropping the guard
-    // afterward must still wake a waiting ticket immediately without waiting
-    // for upkeep or another report.
+    // Case 2: reload enables `sent.in_flight` (`limit: 1`) while a standalone `Placement::guard`
+    // (and a `Placed::guard` with retained `RequestEnd`) from a non-`sent.in_flight` policy lives.
+    // Ending the placement first leaves load at 1; dropping the guard must still wake a waiting
+    // ticket without upkeep or another report.
     let gen1 = random_spec(
         1,
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] }),
@@ -2240,8 +2166,7 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
     engine2
         .apply(counting_validated(&gen2))
         .expect("gen2 applies");
-    // Under gen2 (`sent.in_flight` limit 1), live load is already 1/1 so the
-    // very first arrival waits.
+    // Under gen2 (`sent.in_flight` limit 1) live load is already 1/1, so the first arrival waits.
     let Err(Unplaced::Held(t2)) = place2(None) else {
         panic!("expected gen2 arrival to wait at 1/1 behind gen1 guard");
     };
@@ -2316,8 +2241,7 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
     assert!(place2b(Some(t2b)).is_ok());
     drop(_end2b);
 
-    // Case 3: Host `keeping(ctx)` on a listed `Placement::guard` stays visible
-    // via `guard.kept()` without breaking preemption.
+    // Case 3: host `keeping(ctx)` on a listed `Placement::guard` stays visible via `guard.kept()`.
     let spec3 = random_spec(
         1,
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
@@ -2360,17 +2284,14 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
     assert_eq!(turn3.as_mut().poll(&mut cx3), Poll::Ready(Turn::Now));
     drop(v3);
 
-    // Case 4: Combined `sent.uncached_tokens` (multiplier 1) + `sent.in_flight`
-    // (multiplier 25) rule on a `first-fit` sized pool (`limit: 100`).
-    // Initial idle restate records `last_in_flight = 0`. Request 1 (40 tokens,
-    // 1 guard -> 65/100) and a transient unsent request (40 tokens -> 130/100)
-    // trip overload so a 20-token ticket (cost 20 + 25 = 45) queues. Dropping
-    // the transient unsent request clears overload back to 65/100 (remaining
-    // room 35 < 45) without restating (`last_in_flight` stays 0). Request 1's
-    // 40-token send completes, then adding a 2nd guard (`restated_of_added`,
-    // load = 0 + 2*25 = 50, remaining = 50 >= 45) must recognize the freed 40
-    // tokens (`prev_total` uses `last_in_flight.max(live) = 2` -> 90 > 50, NOT
-    // stale 0 -> 40 < 50) and wake the waiting 20-token ticket immediately.
+    // Case 4: `sent.uncached_tokens` (multiplier 1) + `sent.in_flight` (multiplier 25) on a
+    // `first-fit` sized pool (`limit: 100`). Idle restate records `last_in_flight = 0`. Request 1
+    // (40 tokens, 1 guard: 65/100) plus a transient unsent 40 tokens (130/100) overload it, so a
+    // 20-token ticket (cost 20 + 25 = 45) queues. Dropping the transient request leaves 65/100
+    // (room 35 < 45), `last_in_flight` still 0. After request 1's send completes, a 2nd guard
+    // (`restated_of_added`: load 2*25 = 50, room 50 >= 45) must see the freed 40 tokens
+    // (`prev_total` uses `last_in_flight.max(live) = 2`: 90 > 50, not stale 0: 40 < 50) and wake
+    // the ticket immediately.
     let spec4: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -2419,7 +2340,6 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
             })
             .map(Placement::kept)
     };
-    // Warm up and record `last_in_flight = 0` via an idle restate.
     drop(place4(&tokens1, None).expect("warm up"));
     engine4.reported(&zero_load_snapshot(&list4), Instant::now());
     assert_eq!(stood(engine4).0, [[0.0]]);
@@ -2427,8 +2347,7 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
     let mut p4 = place4(&tokens40, None).expect("40-token request fits at 0/100");
     let g4_1 = p4.guard(None);
     assert_eq!(list4[0].load(), 1);
-    // Transient unsent 40-token booking crosses 100/100 (80 + 50 = 130) so `t4`
-    // queues under `first-fit`.
+    // Transient unsent 40-token booking crosses 100/100 (80 + 50 = 130), so `t4` queues.
     let rx4 = place4(&tokens40, None).expect("transient 40-token booking crosses 100/100");
     let Err(Unplaced::Held(t4)) = place4(&tokens20, None) else {
         panic!("20-token ticket (cost 45) must queue at 130/100");
@@ -2438,9 +2357,8 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
     let mut cx4 = Context::from_waker(&waker4);
     assert!(turn4.as_mut().poll(&mut cx4).is_pending());
 
-    // Dropping the transient booking lowers live load 130 -> 65 (35 room < 45
-    // cost) without calling `restate`, so `last_in_flight` stays 0 and `t4`
-    // remains pending while the worker is no longer overloaded.
+    // Dropping it lowers live load 130 -> 65 (room 35 < 45) without a restate, so `last_in_flight`
+    // stays 0 and `t4` stays pending.
     drop(rx4);
     woke4.0.store(false, Ordering::SeqCst);
     assert!(
@@ -2448,8 +2366,7 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
         "20-token ticket (cost 45) must stay pending with 35 remaining room at 65/100"
     );
 
-    // Complete request 1's 40-token send while `g4_1` still lives (`last_in_flight`
-    // is still 0, no restate yet).
+    // Complete request 1's 40-token send while `g4_1` lives (`last_in_flight` still 0, no restate).
     p4.ended(
         Side::Single,
         Outcome {
@@ -2487,16 +2404,8 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
     ));
 }
 
-/// Covers `Placed::ahead`, `Placement::guard_ahead`, and sized-admission edge cases:
-/// 1. Acquiring a second request's primary guard via `Placed::ahead` before
-///    dispatch does not get double-counted when a batch registers its second
-///    guard on a `limit: 4, reopen_at_percent: 25` worker (and dropping either
-///    `ahead` or `Placed` first preserves exact counts).
-/// 2. Listed `Placement::guard_ahead` + `sent(Side::Single)` across two
-///    placements credits each victim with 1 live guard.
-/// 3. Adding an extra guard on a sized admission (`sent.in_flight` +
-///    `sent.uncached_tokens`) does not spuriously wake waiting tickets when no
-///    overload bit cleared.
+/// `Placed::ahead` / `guard_ahead` are never double-counted, each listed victim credits 1 live
+/// guard, and an extra guard on a sized admission wakes no ticket if no overload bit cleared.
 #[tokio::test]
 async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_placement_reuse() {
     let mut noop_cx = Context::from_waker(Waker::noop());
@@ -2537,7 +2446,6 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
     let r2_ahead = placed_r2.ahead(None);
     assert_eq!(list1[0].load(), 2);
 
-    // Batch 1 registers its 2nd guard while request 2 holds `r2_ahead` unsent.
     let b1_g2 = placed_b1.guard(None);
     assert_eq!(list1[0].load(), 3);
     assert_eq!(
@@ -2546,7 +2454,7 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
         "ahead primary guard must not be counted both in worker.load() and its unsent booking"
     );
 
-    // Request 2 now dispatches; report keeps load at 3.0 and worker open.
+    // Request 2 dispatches; the report keeps load at 3.0 and the worker open.
     let r2_g = placed_r2.sent(r2_ahead);
     engine1.reported(&zero_load_snapshot(&list1), Instant::now());
     assert_eq!(stood(engine1).0, [[3.0]]);
@@ -2605,13 +2513,11 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
     engine2.reported(&zero_load_snapshot(&list2), Instant::now());
     assert_eq!(stood(engine2).0, [[0.0]]);
 
-    // Case 3: Listed `Placement::guard_ahead` followed by `sent(Side::Single)`
-    // across two placements A and B credits each placement with exactly 1 live
-    // guard (not 2, not 0). Under `limit: 2, reopen_at_percent: 25` (back = 0.5),
-    // neither single-guard victim alone can drop load from 2 to <= 0.5, so
-    // neither is evicted. Under `limit: 2, reopen_at_percent: 50` (back = 1.0),
-    // evicting the newer 1-guard victim B drops 2 -> 1 <= 1.0, and dropping B's
-    // ahead guard hands the room to the waiting arrival.
+    // Case 3: Listed `Placement::guard_ahead` + `sent(Side::Single)` on placements A and B credits
+    // each with exactly 1 live guard. At `limit: 2, reopen_at_percent: 25` (back = 0.5) neither
+    // victim alone can drop load 2 to <= 0.5, so neither is evicted. At `reopen_at_percent: 50`
+    // (back = 1.0) evicting B drops 2 -> 1 <= 1.0, and dropping B's ahead guard hands the room to
+    // the waiting arrival.
     let spec3 = random_spec(
         1,
         json!({
@@ -2762,19 +2668,8 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
     drop((g1_extra, g2, g1));
 }
 
-/// Covers deadlock-freedom, completion-sink sweeps, and sized `first-fit` wakeups:
-/// 1. Dropping a preempted, unsent `Placed` after `Placed::ahead` completes
-///    without deadlocking in both teardown orders (`ahead` first and `Placed`
-///    first).
-/// 2. Dropping an unsent `Placed::ahead` guard whose `RequestCompletionSink`
-///    runs `engine.sweep()` sees `worker.load()` and the booking's unsent unit
-///    move back together and never erases an unrelated live guard.
-/// 3. Dropping `Placed` before its unsent `Placed::ahead` guard leaves the
-///    guard counted, so a `limit: 1` worker stays closed while it lives, and
-///    the guard's drop restates and wakes at once.
-/// 4. Registering an extra guard on a sized admission (`sent.in_flight` +
-///    `sent.uncached_tokens`) wakes a waiting `first-fit` ticket when the
-///    restate drains completed dispatch credits and increases usable room.
+/// `Placed::ahead` teardown is deadlock-free in both orders, a completion-sink sweep never erases
+/// an unrelated live guard, and a sized `first-fit` restate wakes a ticket if room frees.
 #[tokio::test]
 async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_sized_wake() {
     let mut noop_cx = Context::from_waker(Waker::noop());
@@ -2831,9 +2726,8 @@ async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_size
             drop(placed);
             assert_eq!(stood(engine).0, [[1.0]]);
             assert!(turn.as_mut().poll(&mut noop_cx).is_pending());
-            // Dropping the orphaned live `ahead` guard must immediately
-            // restate the worker and wake the waiting ticket without waiting
-            // for another load report.
+            // Dropping the orphaned live `ahead` restates the worker and wakes the ticket without a
+            // report.
             drop(ahead);
             assert_eq!(stood(engine).0, [[0.0]]);
             assert_eq!(turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
@@ -2931,12 +2825,10 @@ async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_size
     assert_eq!(turn3.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
     assert!(place3(Some(ticket3)).is_ok());
 
-    // Case 4: On a sized `first-fit` admission (`sent.in_flight` paired with
-    // `sent.tokens` or `sent.uncached_tokens`), adding an extra guard without
-    // freeing room must not spuriously wake a waiting ticket, while adding an
-    // extra guard whose restate drains completed dispatch credits and frees
-    // usable token room MUST wake an eligible waiting ticket even though no
-    // overload bit cleared.
+    // Case 4: On a sized `first-fit` admission (`sent.in_flight` + `sent.tokens` or
+    // `sent.uncached_tokens`), an extra guard that frees no room must not wake a waiting ticket,
+    // but one whose restate drains completed dispatch credits and frees token room MUST wake an
+    // eligible ticket though no overload bit cleared.
     for token_metric in ["sent.tokens", "sent.uncached_tokens"] {
         let spec4 = queued(
             random_spec(
@@ -3027,22 +2919,8 @@ async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_size
     }
 }
 
-/// Covers ahead-guard cancellation, shared-admission reconciliation, and reload eviction:
-/// 1. Cancelling an unsent `Placed` while its `Placed::ahead` guard lives
-///    releases `sent.requests` immediately without leaving a phantom request
-///    charge, while transferring only the `sent.in_flight` unit (and resetting
-///    `near.requests` so a subsequent request still crosses `sent.in_flight`).
-/// 2. Across two admissions sharing a worker (both booked A + B and unbooked A
-///    + B), a sweep between acquiring A's primary guard and dispatching it
-///    never double-counts the guard in B (`limit: 2, reopen_at_percent: 25`
-///    stays open at 1 live guard), and cancelling an unsent `Placed` on A while
-///    its `ahead` guard lives immediately closes a `limit: 1` sibling B before
-///    any report.
-/// 3. Dropping an evicted unsent `Placed` *after* a policy reload and *before*
-///    its `Placed::ahead` guard preserves eviction handoff (both under tight
-///    hysteresis and on unlisted reload teardown) so dropping the orphaned
-///    guard wakes the new generation's waiting ticket immediately with no
-///    additional report or sweep.
+/// Cancelling an unsent `Placed` while its `Placed::ahead` guard lives releases `sent.requests` but
+/// keeps the `sent.in_flight` unit, across shared admissions and reloads.
 #[tokio::test]
 async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_reload_eviction() {
     let mut noop_cx = Context::from_waker(Waker::noop());
@@ -3172,7 +3050,6 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
             })
             .map(Placement::kept)
     };
-    // Warm up B's membership on the shared worker first.
     drop(ask_2a("model-b", &members2a_b).expect("B warms up"));
     engine2a.sweep(Instant::now());
 
@@ -3470,14 +3347,8 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
     assert!(place3b(Some(t3b)).is_ok());
 }
 
-/// Covers live-snapshot reads and sibling-admission release rechecks:
-/// 1. Cancelling an unsent placement while its `Placed::ahead` guard lives
-///    moves nothing: the guard counts once, through sweeps before and after
-///    the cancel, so a `limit: 2, reopen_at_percent: 25` worker stays open at
-///    one live guard.
-/// 2. Dropping an evicted unsent `Placed::ahead` guard wakes a waiting ticket
-///    of a sibling admission on the same worker even where the eviction's own
-///    waiter left, with no report or sweep.
+/// Cancelling an unsent placement while its `Placed::ahead` guard lives moves nothing; dropping an
+/// evicted ahead guard wakes a sibling admission's ticket with no report or sweep.
 #[tokio::test]
 async fn sent_in_flight_live_count_survives_cancel_and_wakes_sibling_after_eviction() {
     let mut noop_cx = Context::from_waker(Waker::noop());
@@ -3679,19 +3550,8 @@ fn two_in_flight_admissions(
     }
 }
 
-/// Covers concurrent ahead-guard races, unleased guards, and deferred restate wakeups:
-/// 1. A read of a member's live count is one snapshot: a guard that ends and
-///    a booking that is picked between its read of the guards and its read
-///    of the unsent count are never counted together, and a move between the
-///    two inside the read is counted once.
-/// 2. Two outstanding `Placed::ahead` guards of one booking share its unit:
-///    the first drop leaves the guard that lives on carrying it, and only the
-///    last drop moves it back to the booking.
-/// 3. Dropping a booked `ahead()` guard ahead of its placement, an unbooked
-///    synchronous guard, or an unbooked `ahead()` guard wakes a sibling
-///    admission's ticket at once (the sibling never counted the booking).
-/// 4. After an eviction's one turn was handed, the evicted request's later
-///    guard drops still restate the worker and wake a sibling admission.
+/// Concurrent ahead-guard races: a live-count read is one snapshot, `ahead` guards of one booking
+/// share its unit, and guard drops wake sibling admissions at once.
 #[tokio::test]
 async fn sent_in_flight_live_read_is_one_snapshot_and_every_release_rechecks_siblings() {
     let mut noop_cx = Context::from_waker(Waker::noop());
@@ -3940,25 +3800,14 @@ async fn sent_in_flight_live_read_is_one_snapshot_and_every_release_rechecks_sib
     drop(placed_v);
 }
 
-/// Covers the remaining `sent.in_flight` concurrency and release-wakeup cases:
-/// 1. A second `Placed::ahead` guard covers `AheadState::join` and guard
-///    acquisition in one in-flight transaction so dropping the first guard in
-///    between never exposes zero load on a `limit: 1` worker.
-/// 2. A synchronous `Placed::guard` racing cancellation of an earlier
-///    `Placed::ahead` guard atomically transfers the pairing without briefly
-///    counting both the guard and the restored booking unit on `limit: 2,
-///    reopen_at_percent: 25`.
-/// 3. An unleased `SingleFirst::Owing` synchronous guard (standard `random`
-///    filters, `placement.lease().is_none()`) wakes a sibling `sent.in_flight`
-///    admission on drop — via `Placed::guard`, extra guards on the same
-///    `Placed`, and standalone `Placement::guard`.
-/// 4. A guard-release recheck deferred onto an in-progress listed-guard
-///    restate wakes waiting tickets on an unsized queue once the restate ends.
+/// Covers `sent.in_flight` concurrency and release-wakeup cases: `ahead()` join/drop races,
+/// guard/booking pairing transfer, unleased `Owing` guard wakeups, and a deferred release recheck.
 #[tokio::test]
 async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
-    // Case 1: second `ahead()` racing drop of first `ahead()` inside `join()`.
+    // Case 1: second `ahead()` racing drop of first `ahead()` inside `join()`; load must never
+    // read zero on a `limit: 1` worker.
     let spec1 = random_spec(
         1,
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
@@ -4020,8 +3869,8 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
     assert_eq!(turn1.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
     assert!(place1(Some(t1)).is_ok());
 
-    // Case 2: synchronous `guard()` racing release of an earlier `ahead()`
-    // guard under `limit: 2, reopen_at_percent: 25` (back mark 0.5).
+    // Case 2: synchronous `guard()` racing release of an earlier `ahead()` guard under
+    // `limit: 2, reopen_at_percent: 25` (back mark 0.5); never count guard and booking unit both.
     let spec2 = random_spec(
         1,
         json!({
@@ -4276,13 +4125,11 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
     let mut cx4 = Context::from_waker(&waker4);
     assert!(turn4.as_mut().poll(&mut cx4).is_pending());
 
-    // Retaining `_end_listed` prevents `GuardedSide`'s side drop from running
-    // the lease-end recheck ahead of `GuardHold::drop`. When `g_listed` drops
-    // (2 -> 1), `listed_guard_dropped` enters `Held::restate` (`restating` is
-    // odd) and samples `worker.load() == 1` (above the 25% reopen mark of 0.5).
-    // Dropping `g_unlisted` inside `at_the_in_flight_read` defers its recheck
-    // onto the restate (so `woke4` stays false until `Held::restate` runs the
-    // deferred recheck and `listed_guard_dropped` notifies waiters).
+    // `_end_listed` stays alive so `GuardedSide`'s side drop does not run the lease-end recheck
+    // ahead of `GuardHold::drop`. Dropping `g_listed` (2 -> 1) enters `Held::restate` (`restating`
+    // odd) and samples `worker.load() == 1` (above the 25% reopen mark of 0.5). Dropping
+    // `g_unlisted` inside `at_the_in_flight_read` defers its recheck onto the restate, so `woke4`
+    // stays false until `Held::restate` runs it and `listed_guard_dropped` notifies waiters.
     let hook_ran = Arc::new(AtomicBool::new(false));
     let hook_ran_c = Arc::clone(&hook_ran);
     let woke4_c = Arc::clone(&woke4);
@@ -4309,21 +4156,8 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
     drop(_end_listed);
 }
 
-/// Covers unleased sibling-admission notification and unsent multi-`guard_ahead`
-/// preemption lookahead:
-/// 1. Under a document that reads `sent.in_flight`, an unleased single
-///    placement taken before any `sent.in_flight` admission has listed the
-///    worker still keeps its engine notification target, so when a sibling
-///    admission joins the worker before the placement acquires its guard
-///    (`Placement::guard`, `Placement::guard_ahead`, or `Placed::guard`),
-///    acquiring the guard immediately closes the sibling's `limit: 1` latch
-///    and dropping the guard after placement-first teardown wakes a waiter.
-/// 2. Preempting an unsent listed placement that already holds two live
-///    `guard_ahead()` guards on `limit: 2, reopen_at_percent: 25` credits both
-///    live guards (not just the single booking unit), evicting the victim and
-///    waking the higher-priority arrival in both teardown orders (placement
-///    first or guards first), while still rejecting eviction when two separate
-///    unsent placements each hold only one `guard_ahead()` guard.
+/// Covers unleased sibling-admission notification (guard acquisition closes the sibling's latch,
+/// teardown wakes a waiter) and preempting an unsent placement holding two `guard_ahead()` guards.
 #[tokio::test]
 async fn sent_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
     let noop_waker = Waker::noop();
@@ -4379,8 +4213,6 @@ async fn sent_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
             engine.place(&req)
         };
 
-        // 1a. Place unleased request on "plain" while "gated" has NEVER listed
-        // worker 0 yet.
         let mut p_plain = place_model("plain", None)
             .map(Placement::kept)
             .expect("plain places unleased before sibling lists worker");
@@ -4389,8 +4221,7 @@ async fn sent_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
             "{mode:?}: plain binding must stay unleased (SingleFirst::Owing)"
         );
 
-        // 1b. Sibling "gated" now joins/staffs worker 0 while load is still 0,
-        // leaving its limit-1 latch open.
+        // 1b. Sibling "gated" joins worker 0 at load 0, leaving its limit-1 latch open.
         let probe = place_model("gated", None).expect("gated joins worker at 0/1");
         drop(probe);
         assert_eq!(list[0].load(), 0);
@@ -4549,18 +4380,8 @@ async fn sent_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
     drop((gb, ga, vb, va));
 }
 
-/// Covers unleased `Placement::alone` placements created before a policy reload
-/// enables `sent.in_flight` (both `SingleFirst::Place` with no admission and
-/// `sends_serve_load_limits` over an unlisted worker):
-/// 1. Acquiring a bare guard (`Placement::guard`, `Placement::guard_ahead`, or
-///    `Placed::from(worker).guard`) on a pre-reload `Placement::alone` after
-///    `gen2` (`sent.in_flight`, `limit: 1`) has staffed the worker at `0/1`
-///    immediately closes `gen2`'s admission latch via `WorkerRuntime`'s load
-///    observer so the next `gen2` arrival cannot bypass `limit: 1`.
-/// 2. Dropping a bare guard (`guard.kept().is_none()`) created before a reload
-///    from a no-admission `SingleFirst::Place` policy to `gen2` (`sent.in_flight`,
-///    `limit: 1`) immediately wakes a waiting `gen2` ticket without waiting for
-///    the 1 s upkeep pass or another load report.
+/// Covers pre-reload unleased `Placement::alone` placements: acquiring a bare guard closes `gen2`'s
+/// latch, and dropping one wakes a waiting `gen2` ticket without upkeep or another load report.
 #[tokio::test]
 async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiters() {
     let gen1_no_admission: PolicySpec = serde_json::from_value(json!({
@@ -4636,10 +4457,9 @@ async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiter
         PlacedFromWorker,
     }
 
-    // Case 1: Pre-reload `Placement::alone` placed under `gen1`, then `gen2`
-    // reloads and staffs worker 0 at `0/1` (latch open), then the pre-reload
-    // placement acquires its bare guard -> must immediately close `gen2`'s
-    // limit-1 latch and wake a waiting `gen2` ticket when the bare guard drops.
+    // Case 1: pre-reload `Placement::alone` placed under `gen1`; `gen2` reloads and staffs worker 0
+    // at `0/1` (latch open). The pre-reload placement's bare guard must close `gen2`'s limit-1
+    // latch and its drop must wake a waiting `gen2` ticket.
     for (label, gen1) in [
         ("no_admission", &gen1_no_admission),
         ("unlisted_sibling", &gen1_unlisted_sibling),
@@ -4669,13 +4489,10 @@ async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiter
             engine
                 .apply(counting_validated(&gen2_in_flight))
                 .expect("gen2 applies");
-            // Staff worker 0 under gen2 at 0/1 so gen2's limit-1 latch is open.
             let probe = place_model("gated", None).expect("gen2 probe staffs worker at 0/1");
             drop(probe);
             assert_eq!(list[0].load(), 0);
 
-            // Acquiring a bare guard on the pre-reload `Placement::alone` must
-            // close gen2's limit-1 latch immediately.
             let g_pre = match mode {
                 BareGuardMode::PlacementGuard => p_pre.guard(None),
                 BareGuardMode::PlacementGuardAhead => {
@@ -4773,30 +4590,8 @@ async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiter
     }
 }
 
-/// Covers concurrency, race, and custom-worker invariants for `WorkerRuntime`
-/// load observers under `sent.in_flight`:
-/// 1. Dropping an `ahead()` guard on admission A while admission B shares the
-///    worker defers B's observer callback until A's `InFlightTx` closes, so no
-///    lock (`tickets.file` / `Admitted::kept`) is acquired inside `InFlightTx`
-///    and concurrent `Held::restate` (`sweep`) never deadlocks.
-/// 2. Concurrent `pair_primary_guard` calls on sibling admissions A and B
-///    sharing one worker defer observer reads until both `InFlightTx` and the
-///    booking shard lock drop, preventing AB-BA spin deadlocks.
-/// 3. Single-thread drop of an unlisted `ahead()` guard on a sized `first-fit`
-///    admission A while sibling B has a waiting ticket never self-deadlocks
-///    when B's wake inspects A's `first-fit` sizing, and wakes B at once.
-/// 4. A classic guard release racing `Since::crossed()`'s `over.fetch_or`
-///    under `limit: 2, reopen_at_percent: 50` revalidates the newly published
-///    mark, clears the stale overload bit, and wakes any waiter that observed
-///    the stale latch before revalidation finished.
-/// 5. A bare guard release deferred during another pool's `Admitted::staffed`
-///    (`Update::Join` -> `Held::restate`) propagates the reopening out of
-///    `Held::refresh_until` / `Admitted::restated` / `Admitted::staffed` and
-///    wakes waiting tickets immediately once `kept` unlocks.
-/// 6. A custom `Worker` whose `runtime_state()` returns `None` (no
-///    `WorkerRuntime` observer) still enforces `sent.in_flight` limits against
-///    classic guards via `LoadLimits::has_unobservable_in_flight()` rechecks
-///    ahead of `hold.rs`'s open-latch fast path.
+/// Covers `WorkerRuntime` load-observer deadlock, race, and wakeup invariants under
+/// `sent.in_flight` (Cases 1-6), including a custom `Worker` with `runtime_state() == None`.
 #[tokio::test]
 async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers() {
     let two_model_spec = |limit_a: u64, limit_b: u64| -> PolicySpec {
@@ -4855,7 +4650,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             engine.place(&req)
         };
 
-        // Staff both admissions on worker 0.
         drop(place_a(None).expect("ma staffs"));
         drop(place_b(None).expect("mb staffs"));
 
@@ -5082,7 +4876,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 engine.place(&req)
             };
 
-            // Staff both admissions.
             drop(place_b(None).expect("mb staffs"));
             let pa1 = place_a(&tokens60, None).expect("pa1 (60 tok) places");
             let ahead1 = pa1.guard_ahead(None);
@@ -5177,10 +4970,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
         let g1_slot = RefCell::new(Some(g1));
         at_the_in_flight_read(move || {
             at_the_in_flight_read(move || {
-                // Drop `g1` mid-`Since::crossed()` before `over.fetch_or`.
                 drop(g1_slot.borrow_mut().take());
                 at_the_in_flight_read(move || {
-                    // Queue a waiter while the stale overload bit is set.
                     if let Err(Unplaced::Held(ticket)) = engine.place(&request(
                         -100,
                         0,
@@ -5481,7 +5272,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                         let g3d = WorkerLoadGuard::with_key(Arc::clone(&worker_a), None);
                         *g3d_hook.lock() = Some(g3d);
                         at_the_in_flight_read(move || {
-                            // Skip `in_flight_past_near` before re-cross; arm inside `crossed_with_pending`.
+                            // Skip `in_flight_past_near` before re-cross; arm inside
+                            // `crossed_with_pending`.
                             at_the_in_flight_read(move || {
                                 // Inside `crossed_with_pending`: arm Step 4 inside the
                                 // post-recross `rejudged_step` iteration (before `flush`).
@@ -5549,7 +5341,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             engine.place(&req)
         };
 
-        // Staff `adm_a` on worker 0, hold a bare guard at 1/1, and queue `ta`.
         drop(place_a(None).expect("ma staffs worker 0"));
         let bare = WorkerLoadGuard::with_key(Arc::clone(&list[0]), None);
         assert_eq!(list[0].load(), 1);
@@ -5608,7 +5399,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             ))
         };
 
-        // Staff custom worker at 0/1 so latch starts open.
         drop(place(None).expect("staffs unobservable worker at 0/1"));
         assert_eq!(custom.load(), 0);
 
@@ -5617,7 +5407,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
         assert!(classic.kept().is_none());
         assert_eq!(custom.load(), 1);
 
-        // Next arrival must be held (not bypass limit 1 at the open-latch fast path).
         let Err(Unplaced::Held(ticket)) = place(None) else {
             panic!("unobservable worker with live classic guard must enforce limit 1");
         };
@@ -5742,10 +5531,10 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             drop(place(Some(t_sync)).expect("t_sync places after classic guard drops"));
         }
 
-        // Case 6c: Ticket cancellation handoff (`Leaving::drop` -> `give_up` ->
-        // `File::left`) on an unobservable worker must refresh live load before
-        // granting the next FIFO ticket a booked turn so acquiring a classic
-        // guard ahead of giving up ticket 1 cannot over-admit ticket 2.
+        // Case 6c: ticket cancellation handoff (`Leaving::drop` -> `give_up` -> `File::left`) on
+        // an unobservable worker must refresh live load before granting the next FIFO ticket a
+        // booked turn, so a classic guard acquired ahead of giving up ticket 1 cannot over-admit
+        // ticket 2.
         {
             let g_hold = Placed::from(Arc::clone(&custom)).guard(None);
             assert_eq!(custom.load(), 1);
@@ -5762,19 +5551,15 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             assert!(turn_first.as_mut().poll(&mut noop_cx).is_pending());
             assert!(turn_second.as_mut().poll(&mut cx_second).is_pending());
 
-            // Release `g_hold` and sweep so `t_first` receives the one booked turn
-            // while `t_second` stays waiting.
             drop(g_hold);
             engine.sweep(Instant::now());
             assert!(turn_second.as_mut().poll(&mut cx_second).is_pending());
 
-            // Acquire a new classic guard BEFORE giving up `t_first`'s turn.
             let g_block = Placed::from(Arc::clone(&custom)).guard(None);
             assert_eq!(custom.load(), 1);
 
-            // Dropping `turn_first` unpolled invokes `Leaving::drop -> give_up ->
-            // File::left -> room.unbook -> wake`. Must refresh `custom` first
-            // and NOT grant `t_second` a booked turn while `g_block` holds 1/1.
+            // Must refresh `custom` first and NOT grant `t_second` a booked turn while `g_block`
+            // holds 1/1.
             drop(turn_first);
             assert!(
                 !woke_second.0.load(Ordering::SeqCst),
@@ -5786,7 +5571,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 "re-asking with t_second must still be held at 1/1"
             );
 
-            // Releasing `g_block` + sweep must then wake `t_second` and allow it to place.
             drop(g_block);
             engine.sweep(Instant::now());
             assert!(woke_second.0.load(Ordering::SeqCst));
@@ -5797,10 +5581,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             drop(place(Some(t_second)).expect("t_second places once blocking classic guard drops"));
         }
 
-        // Case 6c-ii: Canceling the only booked turn (with no other waiters)
-        // on an unobservable worker while a classic guard holds 1/1 must refresh
-        // BEFORE `room.unbook` so the latch NEVER opens (which would let a
-        // concurrent arrival paused after `Loaded::worker_limits` bypass limit 1).
+        // Case 6c-ii: canceling the only booked turn (no other waiters) on an unobservable worker
+        // while a classic guard holds 1/1 must refresh BEFORE `room.unbook`, so the latch NEVER
+        // opens (a concurrent arrival paused after `Loaded::worker_limits` would bypass limit 1).
         {
             let g_hold = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_only)) = place(None) else {
@@ -5810,8 +5593,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             assert!(turn_only.as_mut().poll(&mut noop_cx).is_pending());
             assert_eq!(stood(engine).1, 0, "no turn is booked before sweep");
 
-            // Release `g_hold` and sweep so `t_only` holds the single booked turn
-            // with zero other waiters (`turns_out == 1`).
             drop(g_hold);
             engine.sweep(Instant::now());
             assert_eq!(
@@ -5826,7 +5607,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 "latch must stay closed while t_only holds the booked turn"
             );
 
-            // Acquire a classic guard BEFORE canceling `t_only`.
             let g_block = Placed::from(Arc::clone(&custom)).guard(None);
             assert_eq!(custom.load(), 1);
 
@@ -5840,7 +5620,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 open_hook.store(room_hook.open(), Ordering::SeqCst);
             });
 
-            // Dropping `turn_only` runs `File::left` for the sole booked turn.
             drop(turn_only);
             assert_eq!(
                 stood(engine).1,
@@ -5871,10 +5650,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             drop(place(Some(t_after)).expect("t_after places once classic guard drops"));
         }
 
-        // Case 6c-iii: Acquiring a classic guard AFTER `File::left`'s pre-unbook
-        // refresh samples zero guards and BEFORE `room.unbook` releases the turn
-        // must still be caught by the post-unbook refresh before `File::wake`
-        // grants the next FIFO waiter a turn at 1/1.
+        // Case 6c-iii: a classic guard acquired AFTER `File::left`'s pre-unbook refresh samples
+        // zero guards and BEFORE `room.unbook` releases the turn must still be caught by the
+        // post-unbook refresh before `File::wake` grants the next FIFO waiter a turn at 1/1.
         {
             let g_hold = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_first)) = place(None) else {
@@ -5895,9 +5673,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             assert_eq!(stood(engine).1, 1, "t_first must hold the one booked turn");
             assert!(turn_second.as_mut().poll(&mut cx_second).is_pending());
 
-            // Pre-unbook `recheck_unobservable` reads `in_flight()` once inside
-            // `stabilize(false)` and once for `after`. Acquire `g_mid` right
-            // inside `after` (after `stabilize` sampled 0 and before `room.unbook`).
+            // `recheck_unobservable` reads `in_flight()` twice (inside `stabilize(false)`, then
+            // for `after`); acquire `g_mid` inside `after`: after `stabilize` sampled 0, before
+            // `room.unbook`.
             let g_mid_kept: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
                 Arc::new(parking_lot::Mutex::new(None));
             let g_mid_hook = Arc::clone(&g_mid_kept);
@@ -5932,11 +5710,10 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             drop(place(Some(t_second)).expect("t_second places once g_mid drops"));
         }
 
-        // Case 6c-iv: A panic during either `File::left`'s pre-unbook or
-        // post-unbook refresh (e.g. from a custom `Worker::load()`) must still
-        // release the ticket's booked turn AND keep admission fail-closed
-        // (marking capacity stale) until a later successful recheck runs, so a
-        // live or late classic guard can never be bypassed with stale counts.
+        // Case 6c-iv: a panic in either `File::left` refresh (pre- or post-unbook, e.g. from a
+        // custom `Worker::load()`) must still release the ticket's booked turn AND keep admission
+        // fail-closed (capacity marked stale) until a later successful recheck, so a live or late
+        // classic guard is never bypassed with stale counts.
         {
             // 1) Pre-unbook refresh panic while a classic guard holds 1/1.
             let g_hold = Placed::from(Arc::clone(&custom)).guard(None);
@@ -5984,10 +5761,10 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             );
             drop(place(Some(t_after_p1)).expect("t_after_p1 places once g_pre drops"));
 
-            // 2) Post-unbook refresh panic with a late classic guard acquired
-            //    after the pre-unbook sample (combined 6c-iv + 6c-v): cleanup
-            //    must mark capacity stale before releasing `unbooking` so the
-            //    latch stays closed at 1/1 instead of reopening with stale free=1.
+            // 2) Post-unbook refresh panic with a late classic guard acquired after the pre-unbook
+            // sample (6c-iv + 6c-v): cleanup must mark capacity stale before releasing
+            // `unbooking`, so the latch stays closed at 1/1 instead of reopening with stale
+            // free=1.
             let g_hold2 = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_panic2)) = place(None) else {
                 panic!("t_panic2 must queue at 1/1");
@@ -6071,13 +5848,10 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 "successful recheck on idle worker must reopen the latch"
             );
 
-            // 4) Pre-unbook refresh panic (`tickets.rs` first refresh before
-            //    `room.unbook`) must keep the latch held across `room.unbook`
-            //    and mark unobservable capacity stale AFTER decrementing
-            //    `turns_out` and BEFORE releasing the unbook hold, so a
-            //    concurrent recheck that sampled 0 while `turns_out == 1`
-            //    cannot clear the stale flag and let a subsequent classic guard
-            //    reopen admission at 1/1.
+            // 4) Pre-unbook refresh panic must keep the latch held across `room.unbook` and mark
+            // unobservable capacity stale AFTER decrementing `turns_out` and BEFORE releasing the
+            // unbook hold, so a concurrent recheck that sampled 0 while `turns_out == 1` cannot
+            // clear the stale flag and let a later classic guard reopen admission at 1/1.
             let g_hold4 = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_panic4)) = place(None) else {
                 panic!("t_panic4 must queue at 1/1");
@@ -6104,11 +5878,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 panic!("simulated pre-unbook refresh panic with late classic guard");
             });
             at_the_left_cleanup_unbook(move || {
-                // Runs at entry to `LeftCleanup::drop`'s `room.unbook` while
-                // `turns_out == 1` and worker load is still 0. With the old
-                // ordering (marking stale before `room.unbook` without holding
-                // `unbooking`), this concurrent recheck would clear the stale
-                // flag and `room.unbook` would then reopen admission at 1/1.
+                // Runs at entry to `LeftCleanup::drop`'s `room.unbook` while `turns_out == 1` and
+                // load is still 0: this concurrent recheck must not clear the stale flag
+                // (`unbooking` is held), or `room.unbook` would reopen admission at 1/1.
                 cleanup_hook_ran_cb.store(true, Ordering::SeqCst);
                 closed_before_recheck_cb.store(
                     !room_p4_hook.open() && room_p4_hook.unbooking_closed(),
@@ -6157,11 +5929,10 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             drop(place(Some(t_after_p4)).expect("t_after_p4 places once g_late_p4 drops"));
         }
 
-        // Case 6c-v: Canceling the sole booked turn when a classic guard is
-        // acquired AFTER the pre-unbook sample and BEFORE `room.unbook` must
-        // keep the latch CLOSED between `room.unbook` and the second refresh
-        // (preventing an arrival past `Loaded::worker_limits` from bypassing
-        // limit 1 via the open-latch fast path).
+        // Case 6c-v: canceling the sole booked turn when a classic guard is acquired AFTER the
+        // pre-unbook sample and BEFORE `room.unbook` must keep the latch CLOSED until the second
+        // refresh, so an arrival past `Loaded::worker_limits` cannot bypass limit 1 via the
+        // open-latch fast path.
         {
             let g_hold = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_sole)) = place(None) else {
@@ -6191,13 +5962,12 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
 
             at_the_in_flight_read(move || {
                 at_the_in_flight_read(move || {
-                    // Acquired AFTER pre-unbook `stabilize(false)` sampled 0
-                    // and BEFORE `room.unbook` releases `t_sole`.
+                    // Acquired after pre-unbook `stabilize(false)` sampled 0, before `room.unbook`
+                    // releases `t_sole`.
                     let g = Placed::from(Arc::clone(&custom_hook)).guard(None);
                     *g_late_hook.lock() = Some(g);
-                    // Observe latch and `turns_out` at the start of the second
-                    // (post-unbook) refresh, AFTER `room.unbook` has run and
-                    // BEFORE the second refresh reads `g_late`.
+                    // Observe latch and `turns_out` at the start of the post-unbook refresh: after
+                    // `room.unbook`, before the refresh reads `g_late`.
                     at_the_unobservable_recheck(move |_| {
                         second_refresh_hook.store(true, Ordering::SeqCst);
                         open_hook.store(room_hook.open(), Ordering::SeqCst);
@@ -6237,14 +6007,12 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             drop(place(Some(t_after)).expect("t_after places once late classic guard drops"));
         }
 
-        // Case 6c-vi: `Booking::end` path coverage (mirror of 6c-v + panic
-        // rollback of newly recorded bookings in `Booking::keep` and
-        // `Booking::keep_charged`).
+        // Case 6c-vi: `Booking::end` path (mirror of 6c-v), plus panic rollback of bookings newly
+        // recorded in `Booking::keep` and `Booking::keep_charged`.
         {
-            // 1) Mirror of 6c-v on `Booking::keep -> Booking::end` with limit 2:
-            //    acquiring a classic guard after `Booking::end`'s pre-unbook
-            //    sample and before `drop(self)` must keep the latch closed
-            //    until the post-unbook refresh completes.
+            // 1) Mirror of 6c-v via `Booking::keep -> Booking::end` at limit 2: a classic guard
+            // acquired after `Booking::end`'s pre-unbook sample and before `drop(self)` must keep
+            // the latch closed until the post-unbook refresh completes.
             let raw_end = pool(1);
             let custom_end =
                 smg_worker::test_support::without_runtime_state(Arc::clone(&raw_end[0]));
@@ -6291,11 +6059,10 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             let end_turns_between = Arc::new(AtomicU32::new(u32::MAX));
             let end_turns_hook = Arc::clone(&end_turns_between);
 
-            // Hook 1: `Loaded::holding_limits` -> Hook 2: `Loaded::worker_verdicts`
-            // -> Hook 3: `Booking::end` pre-unbook refresh (after `Booking::keep`
-            // recorded 1 unsent booking, total 1/2): take `g_late_end` on the
-            // `after` read (`stabilize` sampled 1/2), then observe the latch at
-            // Hook 4 (`Booking::end` post-unbook refresh, after `drop(self)`).
+            // Hooks: 1 `Loaded::holding_limits`, 2 `Loaded::worker_verdicts`, 3 `Booking::end`
+            // pre-unbook refresh (after `Booking::keep` recorded 1 unsent booking, total 1/2), 4
+            // `Booking::end` post-unbook refresh (after `drop(self)`). Take `g_late_end` on hook
+            // 3's `after` read (`stabilize` sampled 1/2); observe the latch at hook 4.
             at_the_unobservable_recheck(move |_| {
                 at_the_unobservable_recheck(move |_| {
                     at_the_unobservable_recheck(move |_| {
@@ -6341,9 +6108,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             drop(p_turn);
             drop(g_late_end.lock().take());
 
-            // 2) Panic during `Booking::end` post-unbook refresh must roll back
-            //    the newly recorded unsent booking in `Booking::keep` so the
-            //    slot is not permanently leaked once `InProcess::caught` catches it.
+            // 2) Panic in `Booking::end`'s post-unbook refresh must roll back the unsent booking
+            // recorded by `Booking::keep`, so the slot is not leaked once `InProcess::caught`
+            // catches it.
             let g_hold_keep = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_keep_panic)) = place(None) else {
                 panic!("t_keep_panic must queue at 1/1");
@@ -6384,11 +6151,10 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             ));
             assert!(room_kp.open());
 
-            // 2b) Pre-unbook refresh panic in `Booking::end` (after `Booking::keep`
-            //     recorded a booking and before `Booking::release_turn`) must also
-            //     roll back the booking, hold `unbooking` across `unbook`, mark
-            //     stale after `turns_out` decrements, and stay closed behind a
-            //     late classic guard.
+            // 2b) Pre-unbook refresh panic in `Booking::end` (after `Booking::keep` recorded a
+            // booking, before `Booking::release_turn`) must also roll back the booking, hold
+            // `unbooking` across `unbook`, mark stale after `turns_out` decrements, and stay
+            // closed behind a late classic guard.
             let g_hold_pre = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_pre_panic)) = place(None) else {
                 panic!("t_pre_panic must queue at 1/1");
@@ -6429,10 +6195,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             );
             drop(place(Some(t_after_pre)).expect("t_after_pre places once g_late_pre drops"));
 
-            // 2c) Panic inside `Admitted::record -> Since::picked -> judged()`
-            //     reading custom `Worker::load()` (before `Booking::keep` arms
-            //     `RollbackBooking` or inserts into `kept.booked`) must undo
-            //     `on` and `unsent_in_flight` so the 1/1 slot does not leak.
+            // 2c) Panic inside `Admitted::record -> Since::picked -> judged()` reading custom
+            // `Worker::load()` (before `Booking::keep` arms `RollbackBooking` or inserts into
+            // `kept.booked`) must undo `on` and `unsent_in_flight`, so the 1/1 slot does not leak.
             let doc_rec = engine.in_force();
             let room_rec = Rooms::room(&*doc_rec, "batch", MODEL, FIRST).expect("room_rec exists");
             assert!(room_rec.open());
@@ -6465,14 +6230,12 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             ));
             assert!(room_rec.open());
 
-            // 3) `Booking::keep_charged` rollback on a warm `cache_aware` ticket
-            //    with both uncached and cached token budgets and nonzero
-            //    `body_tokens`: both a panic in `Booking::end` (after storing
-            //    the charge) and a panic in `Admitted::record_charged ->
-            //    Since::picked` (before storing the charge) must apply
-            //    `untrued`, restoring the cached budget and charging the
-            //    estimated tokens to the uncached budget, without leaking
-            //    either the charge entry or the 1/1 `sent.in_flight` slot.
+            // 3) `Booking::keep_charged` rollback on a warm `cache_aware` ticket with uncached and
+            // cached token budgets and nonzero `body_tokens`: a panic in `Booking::end` (after
+            // storing the charge) or in `Admitted::record_charged -> Since::picked` (before
+            // storing it) must apply `untrued`, restoring the cached budget and charging the
+            // estimated tokens to the uncached one, leaking neither the charge entry nor the 1/1
+            // `sent.in_flight` slot.
             {
                 const BODY_TOKENS: u32 = 4_096;
                 const BUDGET_SLACK: f64 = 1_000.0;
@@ -6602,9 +6365,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     "after Booking::end rollback (untrued moves cached estimate to uncached)",
                 );
 
-                // (b) Panic in `Admitted::record_charged -> Since::picked` before
-                //     `kept.charged` is inserted: must ALSO apply `untrued` and
-                //     release the 1/1 slot cleanly.
+                // (b) Panic in `Admitted::record_charged -> Since::picked` before `kept.charged`
+                // is inserted must also apply `untrued` and release the 1/1 slot.
                 let g_hold_w2 = Placed::from(Arc::clone(&custom_warm)).guard(None);
                 let Err(Unplaced::Held(t_w2)) = place_warm(-100, None) else {
                     panic!("warm ticket t_w2 must queue at 1/1");
@@ -6640,7 +6402,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     0.0,
                     "after record_charged -> Since::picked rollback (untrued moves cached estimate to uncached)",
                 );
-                // Slot is NOT leaked: next arrival recovers and places cleanly.
                 let p_after_warm = engine_warm
                     .place(&request(
                         -100,
@@ -6654,13 +6415,11 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 assert!(room_w.open());
             }
 
-            // 3c) `single_sized` (`sent.uncached_tokens` + `sent.in_flight` on
-            //     a dual-budget token rate limit): a custom worker panic in
-            //     `worker_verdicts` before `admit` consumes the granted ticket
-            //     must clear `ticket.charged_cached` on file before running
-            //     `untrued`, so resubmitting the same granted ticket (whether
-            //     it panics again or succeeds) never moves the same cached
-            //     estimate into the uncached budget twice.
+            // 3c) `single_sized` (`sent.uncached_tokens` + `sent.in_flight` on a dual-budget token
+            // rate limit): a custom worker panic in `worker_verdicts` before `admit` consumes the
+            // granted ticket must clear `ticket.charged_cached` on file before running `untrued`,
+            // so resubmitting the same granted ticket (panicking again or succeeding) never moves
+            // the same cached estimate into the uncached budget twice.
             {
                 const BODY_TOKENS: u32 = 4_096;
                 const BUDGET_SLACK: f64 = 1_000.0;
@@ -6748,8 +6507,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 let whole = f64::from(BODY_TOKENS);
                 assert_budgets(whole, 0.0, "sized after warm");
 
-                // Hold at 1/1, queue warm ticket `t_sized` (estimated cached = BODY_TOKENS),
-                // then release and sweep so `t_sized` is granted its turn.
+                // Hold at 1/1, queue warm `t_sized` (estimated cached = BODY_TOKENS), release and
+                // sweep so it is granted its turn.
                 let g_hold_s = Placed::from(Arc::clone(&custom_sized)).guard(None);
                 let Err(Unplaced::Held(t_sized)) = place_sized(-100, None) else {
                     panic!("warm ticket t_sized must queue at 1/1");
@@ -6826,13 +6585,11 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 );
             }
 
-            // 4) Mixed pool (observable worker A + unobservable worker B at
-            //    limit 1): when a turn fills observable A and B's `load()`
-            //    panics during `Booking::end`, rolling back A's pick leaves
-            //    A's overload mark set until the next recheck. With B full
-            //    behind a classic guard, the very next arrival's recheck must
-            //    rejudge observable A before clearing stale capacity and place
-            //    immediately on idle A without waiting for a sweep.
+            // 4) Mixed pool (observable A + unobservable B at limit 1): when A is filled and B's
+            // `load()` panics during `Booking::end`, rolling back A's pick leaves A's overload
+            // mark set until the next recheck. With B full behind a classic guard, the next
+            // arrival's recheck must rejudge A before clearing stale capacity and place on idle A
+            // without a sweep.
             {
                 let raw_mix = pool(2);
                 let w_obs = Arc::clone(&raw_mix[0]);
@@ -6873,7 +6630,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 let mut turn_mix = pin!(engine_mix.turn(t_mix));
                 assert!(turn_mix.as_mut().poll(&mut noop_cx).is_pending());
 
-                // Free observable A while unobservable B stays full at 1/1.
                 drop(g_obs);
                 assert_eq!(stood(engine_mix).1, 1);
                 assert_eq!(turn_mix.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
@@ -6898,8 +6654,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 assert_eq!(stood(engine_mix).1, 0);
                 assert!(!room_mix.open());
 
-                // Without any `sweep()`, the next arrival must rejudge idle
-                // observable A before clearing stale capacity and place on A!
                 let placed_on_obs = place_mix(None).expect(
                     "next arrival must rejudge rolled-back observable A and place without sweep",
                 );
@@ -6911,11 +6665,10 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             }
         }
 
-        // Case 6c-vii: A temporary unbook hold (`unbooking != 0`) must defer
-        // preemption instead of reporting the pool full or evicting a
-        // lower-band victim while another worker still has room. Uses
-        // `not-overloaded` so W0 (at 2/2) is excluded before booking and W1 is
-        // deterministically booked to 1/2 (`[2.0, 1.0]`).
+        // Case 6c-vii: a temporary unbook hold (`unbooking != 0`) must defer preemption instead of
+        // reporting the pool full or evicting a lower-band victim while another worker still has
+        // room. `not-overloaded` excludes W0 (2/2) before booking, so W1 is deterministically
+        // booked to 1/2 (`[2.0, 1.0]`).
         {
             let raw_p = pool(2);
             let w0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw_p[0]));
@@ -6947,9 +6700,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             };
             drop(place_p(-100, None).expect("staffs 2-worker preemption pool"));
 
-            // Put W0 at 1/2 (`g0`) and W1 at 2/2 (`g1a`, `g1b`), then place a
-            // preemptible low-band victim deterministically on W0 (`not-overloaded`
-            // excludes W1, taking W0 to 2/2).
+            // W0 at 1/2 (`g0`), W1 at 2/2 (`g1a`, `g1b`); the preemptible low-band victim lands on
+            // W0 (`not-overloaded` excludes W1), taking it to 2/2.
             let g0 = Placed::from(Arc::clone(&w0)).guard(None);
             let g1a = Placed::from(Arc::clone(&w1)).guard(None);
             let g1b = Placed::from(Arc::clone(&w1)).guard(None);
@@ -6964,9 +6716,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             let mut victim_wait = pin!(victim_preempted.preempted());
             assert!(victim_wait.as_mut().poll(&mut noop_cx).is_pending());
 
-            // Both W0 and W1 are now at 2/2. Queue a low-band ticket `t_turn`,
-            // then release W1's guards (`W1` at 0/2) and sweep so `t_turn` gets
-            // the booked turn (`turns_out == 1`, `free == 1`).
+            // Both at 2/2. Queue `t_turn`, free W1 (0/2) and sweep so it gets the booked turn
+            // (`turns_out == 1`, `free == 1`).
             let Err(Unplaced::Held(t_turn)) = place_p(-100, None) else {
                 panic!("t_turn must queue when both workers are at 2/2");
             };
@@ -6977,10 +6728,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             assert_eq!(stood(engine_p).1, 1);
             assert_eq!(turn_p.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
 
-            // Place `t_turn` onto W1 (`not-overloaded` excludes overloaded W0
-            // before booking, taking W1 to 1/2 -> still has room `free == 1`!).
-            // Inside `Booking::end`'s post-unbook refresh (where `unbooking == 1`
-            // and `turns_out == 0`), send a `can_preempt` high-band arrival `-5`.
+            // `t_turn` places on W1 (`not-overloaded` excludes overloaded W0), taking it to 1/2 so
+            // `free == 1`. Inside `Booking::end`'s post-unbook refresh (`unbooking == 1`,
+            // `turns_out == 0`), send a `can_preempt` high-band arrival `-5`.
             let doc_p = engine_p.in_force();
             let room_p = Rooms::room(&*doc_p, "batch", MODEL, FIRST).expect("room_p exists");
             let members_p_hook = Arc::clone(&members_p);
@@ -7049,15 +6799,13 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             drop((p_high, p_w1, victim_guard, g0));
         }
 
-        // Case 6c-viii: Deferred preemption recovery when an unobservable
-        // unbook hold overlaps a `can_preempt` arrival and a classic guard
-        // fills the unobservable worker before the post-unbook refresh.
+        // Case 6c-viii: deferred preemption recovers when an unobservable unbook hold overlaps a
+        // `can_preempt` arrival and a classic guard fills the unobservable worker before the
+        // post-unbook refresh.
         {
-            // (a) `File::left` turn cancel + classic guard on unobservable B
-            //     between `serves` and `holds` (`at_the_put_out_look`): `holds`
-            //     defers instead of rejecting victim A on stale `free=1`, and
-            //     retries once the post-unbook refresh completes (`free=0`),
-            //     evicting victim A.
+            // (a) `File::left` turn cancel + classic guard on unobservable B between `serves` and
+            // `holds` (`at_the_put_out_look`): `holds` defers instead of rejecting victim A on
+            // stale `free=1`, then retries after the post-unbook refresh (`free=0`) and evicts A.
             {
                 let raw_d = pool(2);
                 let w_a = Arc::clone(&raw_d[0]);
@@ -7090,9 +6838,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 };
                 drop(place_d(-100, None).expect("staffs deferred preemption pool"));
 
-                // Hold B at 1/1 (`g_b`), place low-band victim on A (`1/1`),
-                // queue low-band `t_b`, drop `g_b` and sweep so B backs the
-                // granted turn (`turns_out == 1`, stale `free == 1`).
+                // Hold B at 1/1 (`g_b`), place low-band victim on A (1/1), queue low-band `t_b`,
+                // drop `g_b` and sweep so B backs the granted turn (`turns_out == 1`, stale `free
+                // == 1`).
                 let g_b = Placed::from(Arc::clone(&w_b)).guard(None);
                 let (vic_res, vic_preempted) = engine_d.preemptible(|| place_d(-100, None));
                 let vic_p = vic_res.expect("victim places on A at 0/1 -> 1/1");
@@ -7111,10 +6859,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 engine_d.sweep(Instant::now());
                 assert_eq!(stood(engine_d).1, 1);
 
-                // Spawn a thread that waits to cancel `turn_b`, acquires a
-                // classic guard on B between `File::left`'s pre-unbook refresh
-                // and `room.unbook`, and signals while holding `unbooking == 1`
-                // before the post-unbook refresh runs.
+                // Helper thread cancels `turn_b`, takes a classic guard on B between
+                // `File::left`'s pre-unbook refresh and `room.unbook`, and signals while
+                // `unbooking == 1`, before the post-unbook refresh.
                 let (tx_cancel, rx_cancel) = mpsc::channel::<()>();
                 let (tx_in_hold, rx_in_hold) = mpsc::channel::<()>();
                 let (tx_deferred, rx_deferred) = mpsc::channel::<()>();
@@ -7143,10 +6890,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                                     Ordering::SeqCst,
                                 );
                                 tx_in_hold.send(()).expect("signal in unbook hold");
-                                // Wait for a deterministic acknowledgment from the
-                                // arrival's `PutOut::Deferred` branch (before it
-                                // blocks on `file.lock()`) so we prove deferred
-                                // preemption actually ran during the unbook hold.
+                                // Wait for the arrival's `PutOut::Deferred` ack (before it blocks
+                                // on `file.lock()`) to prove deferred preemption ran during the
+                                // unbook hold.
                                 rx_deferred
                                     .recv_timeout(Duration::from_secs(5))
                                     .expect("arrival must hit PutOut::Deferred during unbook hold");
@@ -7185,13 +6931,11 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 engine_d.give_up(t_high_d, ReleaseReason::ClientGone);
             }
 
-            // (b) `Booking::end` unbook hold + classic guard on unobservable B
-            //     while a high-band arrival queues inside `Booking::end`'s
-            //     post-unbook refresh hook: the arrival defers (`Seek::Deferred`)
-            //     and returns without evicting during the hold, and once
-            //     `Booking::end` finishes its post-unbook refresh (`free == 0`)
-            //     and runs `wake_owed`, `Tickets::reported` rechecks the
-            //     eligible deferred head and evicts victim A.
+            // (b) `Booking::end` unbook hold + classic guard on unobservable B while a high-band
+            // arrival queues in `Booking::end`'s post-unbook hook: the arrival defers
+            // (`Seek::Deferred`) without evicting during the hold; once the post-unbook refresh
+            // (`free == 0`) and `wake_owed` run, `Tickets::reported` rechecks the deferred head
+            // and evicts victim A.
             {
                 let raw_b = pool(2);
                 let w_a = Arc::clone(&raw_b[0]);
@@ -7224,7 +6968,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 };
                 drop(place_b(-100, None).expect("staffs deferred Booking::end pool"));
 
-                // Put A at 1/2 (`g_a0`) + low-band victim (`2/2`), B at 2/2 (`g_b1`, `g_b2`).
                 let g_a0 = Placed::from(Arc::clone(&w_a)).guard(None);
                 let g_b1 = Placed::from(Arc::clone(&w_b)).guard(None);
                 let g_b2 = Placed::from(Arc::clone(&w_b)).guard(None);
@@ -7238,7 +6981,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 let mut vic_cx = Context::from_waker(&vic_waker);
                 assert!(vic_wait.as_mut().poll(&mut vic_cx).is_pending());
 
-                // Queue `t_b2`, free B (`0/2`), sweep so `t_b2` takes the booked turn.
                 let Err(Unplaced::Held(t_b2)) = place_b(-100, None) else {
                     panic!("t_b2 must queue at [2/2, 2/2]");
                 };
@@ -7249,13 +6991,11 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 assert_eq!(stood(engine_b).1, 1);
                 assert_eq!(turn_b2.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
 
-                // `t_b2` places onto B (unsent booking 1/2); inside `Booking::end`'s
-                // post-unbook hook (while `unbooking == 1`, `turns_out == 0`, stale
-                // `free == 1`), acquire a classic guard on B (making B 2/2!) and
-                // send a high-band arrival `-5`. The arrival defers during the hold
-                // without evicting, then `Booking::end`'s post-unbook refresh sees
-                // B at 2/2 (`free == 0`) and `wake_owed` triggers the deferred
-                // eviction of victim A!
+                // `t_b2` places on B (unsent booking 1/2). In `Booking::end`'s post-unbook hook
+                // (`unbooking == 1`, `turns_out == 0`, stale `free == 1`), take a classic guard on
+                // B (2/2) and send a high-band arrival `-5`: it defers during the hold, then the
+                // post-unbook refresh sees `free == 0` and `wake_owed` triggers the deferred
+                // eviction of victim A.
                 let g_b_fill: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
                     Arc::new(parking_lot::Mutex::new(None));
                 let g_b_fill_hook = Arc::clone(&g_b_fill);
@@ -7307,13 +7047,11 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 engine_b.give_up(t_high_b, ReleaseReason::ClientGone);
             }
 
-            // (c) Dropping one guard of a 2-guard evicted batch while a
-            //     `Seek::Deferred` high-band head waits on the still-full pool:
-            //     `Tickets::handed` must return the deferred seek to
-            //     `hand_evicted_room` so it runs AFTER releasing the batch's
-            //     handoff mutex; otherwise another victim's synchronous waker
-            //     dropping the batch's second guard would self-deadlock on the
-            //     handoff mutex.
+            // (c) Dropping one guard of a 2-guard evicted batch while a `Seek::Deferred` high-band
+            // head waits on the full pool: `Tickets::handed` must return the deferred seek to
+            // `hand_evicted_room` so it runs AFTER the batch's handoff mutex is released;
+            // otherwise another victim's synchronous waker dropping the batch's second guard would
+            // self-deadlock on it.
             {
                 struct DropGuardOnWake {
                     guard: parking_lot::Mutex<Option<WorkerLoadGuard>>,
@@ -7365,8 +7103,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 };
                 drop(place_c(-100, None).expect("staffs deferred handed pool"));
 
-                // Hold `w_b` at 2/2 with classic guards so the 2-guard batch
-                // lands on `w_a` (2/2, pool 4/4) and is the sole listed victim.
+                // Hold `w_b` at 2/2 so the 2-guard batch lands on `w_a` (2/2, pool 4/4) as the
+                // sole listed victim.
                 let g_tmp_b1 = Placed::from(Arc::clone(&w_b)).guard(None);
                 let g_tmp_b2 = Placed::from(Arc::clone(&w_b)).guard(None);
                 let (batch_res, batch_preempted) = engine_c.preemptible(|| place_c(-100, None));
@@ -7375,12 +7113,10 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 let batch_side = Box::new(batch_p.kept().sides().0);
                 let batch_placed = Placed::by_engine(Arc::clone(&w_a), Some(batch_side), None);
                 let batch_g1 = batch_placed.guard(None);
-                // Retain the placement's `RequestEnd` across `drop(batch_g1)` so
-                // dropping `batch_g1` cannot end the lease or drain an owed wake
-                // through `told_own` ahead of `GuardHold::drop -> hand_evicted_room`.
-                // Move it into the helper thread so a timeout unwind on the test
-                // thread never drops the last `RequestEnd` against a deadlocked
-                // handoff mutex.
+                // Retain the placement's `RequestEnd` across `drop(batch_g1)` so the drop cannot
+                // end the lease or drain an owed wake through `told_own` ahead of `GuardHold::drop
+                // -> hand_evicted_room`. Moved into the helper thread so a timeout unwind never
+                // drops the last `RequestEnd` against a deadlocked handoff mutex.
                 let end_batch = RequestEnd::of(&batch_g1);
                 assert!(
                     !end_batch.is_empty(),
@@ -7392,8 +7128,6 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 let mut batch_wait = pin!(batch_preempted.preempted());
                 assert!(batch_wait.as_mut().poll(&mut noop_cx).is_pending());
 
-                // Evict the 2-guard batch first, then cancel both the evicting
-                // ticket and the batch's put-back ticket so the queue is empty.
                 let Err(Unplaced::Held(t_evict_batch)) = place_c(-5, None) else {
                     panic!("high-band arrival must queue when both workers are at 2/2");
                 };
@@ -7405,11 +7139,10 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 engine_c.give_up(t_evict_batch, ReleaseReason::ClientGone);
                 engine_c.give_up(t_put_back, ReleaseReason::ClientGone);
 
-                // Free one slot on `w_b` (pool 3/4) and place the second listed
-                // victim on `w_b` (pool 4/4), then add a classic guard on `w_a`
-                // (`w_a = 3/2`, pool 5/4) so dropping `batch_g1` leaves the pool
-                // full at 4/4 while `batch_g2` is still held by `vic_p`'s
-                // synchronous eviction waker.
+                // Free one `w_b` slot (pool 3/4), place the second listed victim on `w_b` (4/4),
+                // add a classic guard on `w_a` (3/2, pool 5/4) so dropping `batch_g1` leaves the
+                // pool full at 4/4 while `batch_g2` is held by `vic_p`'s synchronous eviction
+                // waker.
                 drop(g_tmp_b2);
                 let (vic_res, vic_preempted) = engine_c.preemptible(|| place_c(-100, None));
                 let vic_p = vic_res.expect("second victim places on w_b at 1/2 -> 2/2");
@@ -7427,9 +7160,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 let mut drop_cx = Context::from_waker(&drop_waker);
                 assert!(vic_wait.as_mut().poll(&mut drop_cx).is_pending());
 
-                // Queue a high-band arrival while `unbooking` hold is active so
-                // it becomes `Seek::Deferred` at the head of the order, then
-                // end the hold without sweeping.
+                // Queue a high-band arrival during the `unbooking` hold so it becomes
+                // `Seek::Deferred` at the head, then end the hold without sweeping.
                 let doc_c = engine_c.in_force();
                 let room_c = Rooms::room(&*doc_c, "batch", MODEL, FIRST).expect("room_c exists");
                 assert!(room_c.begin_unbook_hold());
@@ -7437,9 +7169,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     panic!("t_def must queue while both workers are full");
                 };
                 room_c.end_unbook_hold();
-                // Drain the owed wake published by `end_unbook_hold()` so only
-                // `GuardHold::drop -> hand_evicted_room -> Tickets::handed` can
-                // drive `t_def`'s deferred eviction.
+                // Drain the owed wake from `end_unbook_hold()` so only `GuardHold::drop ->
+                // hand_evicted_room -> Tickets::handed` can drive `t_def`'s deferred eviction.
                 let _ = doc_c
                     .spec
                     .engine()
@@ -7449,14 +7180,12 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 let mut turn_def = pin!(engine_c.turn(t_def));
                 assert!(turn_def.as_mut().poll(&mut noop_cx).is_pending());
 
-                // Drop the evicted batch's FIRST guard (`batch_g1`) on a helper
-                // thread with a bounded wait so a handoff-mutex deadlock fails
-                // with a named assertion instead of hanging CI: pool drops from
-                // 5/4 -> 4/4 (still full), `hand_evicted_room` calls
-                // `Tickets::handed`, releases the handoff mutex, then runs
-                // `seek_deferred`, which evicts `vic_p` whose synchronous waker
-                // drops `batch_g2` (re-entering `hand_evicted_room` without
-                // deadlocking) and frees the slot (`3/4`) for `t_def`!
+                // Drop `batch_g1` on a helper thread with a bounded wait, so a handoff-mutex
+                // deadlock fails with a named assertion instead of hanging CI. Pool 5/4 -> 4/4
+                // (still full); `hand_evicted_room` calls `Tickets::handed`, releases the handoff
+                // mutex, then `seek_deferred` evicts `vic_p`, whose synchronous waker drops
+                // `batch_g2` (re-entering `hand_evicted_room` without deadlock) and frees a slot
+                // (3/4) for `t_def`.
                 let (tx_drop_done, rx_drop_done) = mpsc::channel::<RequestEnd>();
                 let drop_thread = thread::spawn(move || {
                     drop(batch_g1);
@@ -7487,12 +7216,11 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             }
         }
 
-        // Case 6d: Sizing-only reopening on an unobservable worker under
-        // `first-fit` (`sent.tokens + sent.in_flight` limit 4): queue a 1-token
-        // ticket behind 4 classic guards, drop to 3 and sweep (clearing `over`
-        // while 1-token ticket still needs 2 > 1 room), then drop another guard
-        // (`load == 2`, room == 2). A 2-token newcomer (needs 3 > 2) must still
-        // deliver the sizing-only wake for the waiting 1-token ticket.
+        // Case 6d: sizing-only reopening on an unobservable worker under `first-fit` (`sent.tokens
+        // + sent.in_flight` limit 4): a 1-token ticket waits behind 4 classic guards; dropping to
+        // 3 and sweeping clears `over` while it still needs 2 > 1 room; after another drop (load
+        // 2, room 2), a 2-token newcomer (needs 3 > 2) must still deliver the sizing-only wake for
+        // the waiting ticket.
         {
             let spec6d = queued(
                 random_spec(
@@ -7546,7 +7274,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             let mut cx_small = Context::from_waker(&waker_small);
             assert!(turn_small.as_mut().poll(&mut cx_small).is_pending());
 
-            // Drop to 3 and sweep: clears `over`, but 1-token + 1 in_flight = 2 > 1 room.
+            // Clears `over`, but 1-token + 1 in_flight = 2 > 1 room.
             drop(g4);
             engine6d.sweep(Instant::now());
             woke_small.0.store(false, Ordering::SeqCst);
@@ -7565,9 +7293,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 "unchanged load on sized unobservable pool must not leave an owed wake pass"
             );
 
-            // Drop another guard -> load == 2 (room == 2, so `t_small` fits).
-            // A 2-token newcomer (needs 3 > 2) must still wake `t_small`, and
-            // drain the owed flag without re-setting it during `wake_all`.
+            // Load 2 (room 2) so `t_small` fits; a 2-token newcomer (needs 3 > 2) must still wake
+            // it and drain the owed flag without re-setting it during `wake_all`.
             drop(g3);
             let Err(Unplaced::Held(t_big)) = place6d(&tok2, None) else {
                 panic!("2-token arrival needs 3 > 2 room and must queue");
@@ -7599,9 +7326,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             drop(place6d(&tok2, Some(t_big)).expect("t_big places at 0/4"));
         }
 
-        // Case 6e: Non-granting `Rooms::room` lookups (such as `Tickets::waited`'s
-        // retry-hint lookup) must NOT run unobservable rechecks or silently
-        // consume an unobservable worker's reopening without waking the waiter.
+        // Case 6e: non-granting `Rooms::room` lookups (such as `Tickets::waited`'s retry-hint
+        // lookup) must NOT run unobservable rechecks or silently consume an unobservable worker's
+        // reopening without waking the waiter.
         {
             let g_last = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_wait)) = place(None) else {
@@ -7612,8 +7339,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             let mut cx_wait = Context::from_waker(&waker_wait);
             assert!(turn_wait.as_mut().poll(&mut cx_wait).is_pending());
 
-            // Drop the last classic guard, then run a read-only `Rooms::room`
-            // lookup (mirroring `Tickets::waited`'s retry-hint lookup).
+            // Read-only `Rooms::room` lookup after the last classic guard drops (mirrors
+            // `Tickets::waited`'s retry-hint lookup).
             drop(g_last);
             assert_eq!(custom.load(), 0);
             let rechecked = Arc::new(AtomicBool::new(false));
@@ -7637,8 +7364,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 "read-only Rooms::room lookup must not trigger wake side effects"
             );
 
-            // Subsequent arrival MUST invoke `recheck_unobservable_in_flight`
-            // for the first time and immediately wake `t_wait`.
+            // The next arrival MUST invoke `recheck_unobservable_in_flight` for the first time and
+            // immediately wake `t_wait`.
             let Err(Unplaced::Held(t_next)) = place(None) else {
                 panic!("new arrival must queue behind already-waiting t_wait");
             };

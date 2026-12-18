@@ -499,10 +499,9 @@ The scheduler uses only those that count sends.
   Under `enforce` the worker can then take as many requests past its ceiling, and a held band's request can pass by them.
 
 - **It reads low until the request ends**, or until a report sampled at or after the send states it.
-  `sent_ttl_ms` has no part: such a spec can write none.
 
-- **Against a load limit that counted the send**, it lasts as long where the host tells the request's end.
-  Where an end takes nothing, it lasts until that report, a stale report or [the worker's own change](policy-spec.md#the-tally-of-sends).
+- **Against a load limit that counted the send**, it lasts as long where the host tells the request's end and no `sent_ttl_ms` is set.
+  Where an end takes nothing, it lasts until `sent_ttl_ms`, that report, a stale report or [the worker's own change](policy-spec.md#the-tally-of-sends).
 
 - **A stage that a later spec brings reads its tally without them too.**
   It moves picks until each such worker's next report, and takes no worker past a load limit.

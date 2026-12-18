@@ -1,13 +1,12 @@
-//! The standby's applier: what it applies of its leader's log, what the
-//! replica then holds and decides over, the place it asks from, how a
-//! snapshot's parts are staged, and what a restore from them leaves. One
-//! ignored case measures an apply and a restore.
+//! The standby's applier: what it applies of its leader's log, what the replica then
+//! holds and decides over, the place it asks from, how a snapshot's parts are staged,
+//! and what a restore from them leaves. One ignored case measures an apply and a restore.
 
 use super::*;
 use crate::{service::controller::Config, store::Registrant, worker_host::DISCOVERY};
 
-/// A standby's applier over a replica's store and log, with the holder
-/// of its worker objects as a controller keeps one.
+/// A standby's applier over a replica's store and log, with the holder of its worker
+/// objects as a controller keeps one.
 fn applier((store, log): &Replica) -> Follower {
     let objects = WorkerObjects::new(Arc::clone(store)).holder();
     Follower::new(Arc::clone(store), Arc::clone(log), objects)
@@ -47,8 +46,7 @@ fn told(log: &Log) -> Vec<(Position, String)> {
         .collect()
 }
 
-/// Writes under the first term: registrations, a status change, a
-/// relabel and a resize.
+/// Writes under the first term: registrations, a status change, a relabel and a resize.
 fn first(leader: &MemoryStore) {
     let revision = |id| leader.row(id).expect("the row").revision;
     let a = leader.upsert(facts("http://a:8000", 1)).id();
@@ -64,8 +62,8 @@ fn first(leader: &MemoryStore) {
     leader.upsert(wide);
 }
 
-/// What follows: a new life of a ready worker (its status comes over),
-/// a removal, the next term's start and a registration under it.
+/// What follows: a new life of a ready worker (its status comes over), a removal, the
+/// next term's start and a registration under it.
 fn rest(leader: &MemoryStore) {
     leader.upsert(facts("http://a:8000", 2));
     let b = leader.by_key("http://b:8000").expect("the row");
@@ -77,23 +75,23 @@ fn rest(leader: &MemoryStore) {
 #[test]
 fn a_standby_fed_the_leaders_log_holds_its_tables_and_its_log() {
     let ((leader, led), follower, (_, followed)) = pair();
-    // It applied nothing: it names no place of any run, and its log
-    // stands where its own run drew.
+    // It applied nothing: it names no place of any run, and its log stands where
+    // its own run drew.
     assert_eq!(follower.place(), Position::default());
     assert_eq!(start(&followed), followed.head());
     let at = Instant::now();
     first(&leader);
     follow(&follower, &led, at);
-    // The join told the store its leader's term: under the first term
-    // the standby holds what its leader holds, the term with it.
+    // The join told the store its leader's term, so under the first term the standby
+    // holds what its leader holds, the term with it.
     assert_eq!(
         format!("{:?}", held_by(&follower)),
         format!("{:?}", held(&leader))
     );
     rest(&leader);
     follow(&follower, &led, at);
-    // Its log starts where its leader's does: it serves a standby that
-    // applied nothing from there when it leads.
+    // Its log starts where its leader's does, so it serves a standby that applied
+    // nothing from there when it leads.
     assert_eq!(start(&followed), start(&led));
     assert_eq!(
         format!("{:?}", held_by(&follower)),
@@ -104,11 +102,10 @@ fn a_standby_fed_the_leaders_log_holds_its_tables_and_its_log() {
     assert!(told(&led).len() > 8, "{:?}", told(&led));
 }
 
-/// The holder of `follower`'s worker objects has the object of every
-/// row its leader's `store` holds and of no other, each stating its
-/// row. The standby's store keeps no row to read: the leader's is
-/// written through its own entries, which keep each. A row crosses
-/// with its age, so the instant is left out.
+/// The holder of `follower`'s worker objects has the object of every row its leader's
+/// `store` holds and of no other, each stating its row. The standby's store keeps no
+/// row to read: the leader's is written through its own entries. A row crosses with
+/// its age, so the instant is left out.
 fn each_row_has_its_object(follower: &Follower, store: &MemoryStore) {
     let (_, rows) = store.all_rows();
     assert!(!rows.is_empty());
@@ -122,9 +119,8 @@ fn each_row_has_its_object(follower: &Follower, store: &MemoryStore) {
     assert_eq!(follower.objects.len(), rows.len(), "an object a row");
 }
 
-/// The applier lays what it applies. Behind each batch the holder of
-/// the standby's worker objects has the object of every row its
-/// leader holds and of no other, each stating its row, with no follow.
+/// Behind each batch the standby's holder has the object of every row its leader
+/// holds and of no other, each stating its row, with no follow.
 #[test]
 fn a_standby_fed_the_leaders_log_holds_each_rows_object() {
     let ((leader, led), follower, _) = pair();
@@ -137,8 +133,7 @@ fn a_standby_fed_the_leaders_log_holds_each_rows_object() {
     each_row_has_its_object(&follower, &leader);
 }
 
-/// A restore lays what it restores: the cut's rows have their objects
-/// when it returns, with no follow.
+/// The cut's rows have their objects when a restore returns, with no follow.
 #[test]
 fn a_standby_restored_from_the_snapshot_holds_each_rows_object() {
     let ((leader, _), follower, _) = pair();
@@ -150,8 +145,8 @@ fn a_standby_restored_from_the_snapshot_holds_each_rows_object() {
     each_row_has_its_object(&follower, &leader);
 }
 
-/// The pair classes `objects` derives of the model's two lists under
-/// `mode`, each list's by place.
+/// The pair classes `objects` derives of the model's two lists under `mode`, each
+/// list's by place.
 fn pair_classes(objects: &Objects<Members>, mode: Pairing) -> [Vec<u32>; 2] {
     let generation = objects.registry().model_generation("m");
     let generation = generation.expect("the model's generation");
@@ -159,12 +154,8 @@ fn pair_classes(objects: &Objects<Members>, mode: Pairing) -> [Vec<u32>; 2] {
     [classes.prefills().to_vec(), classes.decodes().to_vec()]
 }
 
-/// A standby pairs as its leader does. A row that states no pairing
-/// descriptor pairs by what its worker object offers, and each replica
-/// builds a row's object of the row alone. So behind the leader's log
-/// the standby's holder derives the classes a holder over the leader's
-/// own table derives, under each mode, and neither pairs two workers
-/// whose labels name two pairing protocols.
+/// A standby pairs as its leader does: a row with no pairing descriptor pairs by what
+/// its worker object offers, and each replica builds an object of the row alone.
 #[test]
 fn a_standby_derives_its_leaders_pair_classes_of_the_rows_it_followed() {
     let ((leader, led), follower, _) = pair();
@@ -179,6 +170,8 @@ fn a_standby_derives_its_leaders_pair_classes_of_the_rows_it_followed() {
     follow(&follower, &led, Instant::now());
     let leading = WorkerObjects::new(Arc::clone(&leader)).holder();
     lay_standing(&leading, &leader);
+    // The two holders derive the same classes under each mode, and neither pairs two workers whose
+    // labels name two pairing protocols.
     for mode in [Pairing::Lenient, Pairing::Strict] {
         let behind = pair_classes(&follower.objects, mode);
         assert_eq!(behind, pair_classes(&leading, mode), "{mode:?}");
@@ -189,11 +182,8 @@ fn a_standby_derives_its_leaders_pair_classes_of_the_rows_it_followed() {
     assert_eq!([lenient.pairs(0, 0), lenient.pairs(1, 0)], [false, true]);
 }
 
-/// A standby started with the worker key builds the object of a row its
-/// leader's discovery made with that key, at the apply: the replica that
-/// takes the lead behind it calls the worker with the key, and learns
-/// none. A control call's row takes none. A standby started with no key
-/// builds the found row's object with none.
+/// A standby started with the worker key builds a leader-found row's object with that key at the
+/// apply, so a replica that takes the lead calls the worker with it; a control call's row, none.
 #[test]
 fn a_standby_started_with_the_worker_key_builds_its_leaders_found_row_with_it() {
     const KEY: &str = "found-key";
@@ -229,10 +219,8 @@ fn a_standby_started_with_the_worker_key_builds_its_leaders_found_row_with_it() 
     }
 }
 
-/// What the applier's way through the holder is for: a replica that
-/// takes the lead right behind an applied event decides over that
-/// event's worker. A decision over the holder's lists names the worker
-/// its leader registered and made ready, with no follow run.
+/// A replica that takes the lead right behind an applied event decides over that event's worker,
+/// named by the holder's lists with no follow run.
 #[test]
 fn a_replica_that_takes_the_lead_decides_over_its_last_applied_event() {
     let ((leader, led), follower, (standby, _)) = pair();
@@ -247,8 +235,7 @@ fn a_replica_that_takes_the_lead_decides_over_its_last_applied_event() {
     assert_eq!(named, Some(id));
 }
 
-/// The cut a standby stages from the `parts` of a snapshot, read at
-/// `at`.
+/// The cut a standby stages from the `parts` of a snapshot, read at `at`.
 fn staged(parts: &[proto::ReplicationBatch], at: Instant) -> StoreCheckpoint {
     let mut staged = Staged::default();
     let mut cut = None;
@@ -259,8 +246,7 @@ fn staged(parts: &[proto::ReplicationBatch], at: Instant) -> StoreCheckpoint {
     cut.expect("the last part").0
 }
 
-/// A load row as an older leader's stream told it: a leader of this
-/// build sends none.
+/// A load row as an older leader's stream told it: a leader of this build sends none.
 fn told_load(id: WorkerId) -> proto::ReplicationEvent {
     proto::ReplicationEvent {
         event: Some(Sent::Load(proto::LoadSample {
@@ -284,8 +270,8 @@ fn a_load_row_an_older_leader_tells_takes_its_place_and_writes_nothing() {
     let [term, first, second] = &sent[..] else {
         panic!("the term's start and two registrations, not {sent:?}");
     };
-    // An older leader's history: a load row of the first worker stands
-    // between the two registrations, at a place of its own.
+    // An older leader's history: a load row of the first worker between the two
+    // registrations, at a place of its own.
     let event = |entry: &Entry| worker_wire::replication(entry);
     let older = proto::ReplicationBatch {
         first_seq: term.at.seq,
@@ -299,11 +285,10 @@ fn a_load_row_an_older_leader_tells_takes_its_place_and_writes_nothing() {
         acquired_term: 0,
     };
     assert_eq!(follower.apply(&older, at), Ok(()));
-    // The standby went on with the next watched event: it holds both
-    // rows.
+    // The standby went on with the next watched event: it holds both rows.
     assert_eq!(standby.members().len(), 2);
-    // The load row's place is journaled alone, so the next event
-    // followed it and the standby stands at the batch's last place.
+    // The load row's place is journaled alone, so the next event followed it and
+    // the standby stands at the batch's last place.
     let last = Position {
         seq: term.at.seq + 3,
         term: term.at.term,
@@ -319,8 +304,8 @@ fn a_restores_load_part_is_read_past() {
     let (leader, _follower, (standby, _followed)) = pair();
     let at = Instant::now();
     let a = leader.0.upsert(facts("http://a:8000", 1)).id();
-    // An older leader's snapshot: its last part carries a load row, and
-    // one this build could not read were it read.
+    // An older leader's snapshot: its last part carries a load row this build could
+    // not read were it read.
     let mut parts = snapshot(&leader, at);
     let last = parts.last_mut().and_then(|batch| batch.snapshot.as_mut());
     let last = last.expect("the snapshot's one part");
@@ -353,8 +338,8 @@ fn a_standby_restored_from_the_snapshot_continues_from_its_place() {
     rest(&leader.0);
     follow(&follower, &leader.1, at);
     assert_eq!(held_by(&follower), held(&leader.0));
-    // A snapshot of the term it followed before is a history it left:
-    // refused, the store as it was.
+    // A snapshot of the term it followed before is a history it left: refused, the
+    // store as it was.
     let place = follower.place();
     assert_eq!(
         follower.restore(staged(&first, at), None, Default::default()),
@@ -396,9 +381,8 @@ fn a_batch_that_is_not_its_snapshots_next_part_is_refused_by_its_path() {
     assert_eq!(refused(carried), ("batch.events", why));
     let why = "a part out of its snapshot's order";
     assert_eq!(refused(parts[0].clone()), ("batch.snapshot.part", why));
-    // A part out of its order that states a generation is refused for its
-    // order: its number is read as a first part's or a later one's only
-    // behind that test.
+    // A part out of its order that states a generation is refused for its order: its
+    // number is read as a first part's or a later one's only behind that test.
     let ahead = proto::ReplicationBatch {
         snapshot: Some(proto::ReplicationSnapshot {
             part: part.part + 1,
@@ -441,9 +425,8 @@ fn a_batch_that_is_not_its_snapshots_next_part_is_refused_by_its_path() {
     );
 }
 
-/// A part the leader did not announce is no heartbeat and no batch of
-/// events: the applier refuses it by its path with nothing applied,
-/// the place and the tables as they were.
+/// A part the leader did not announce is no heartbeat and no batch of events: it is
+/// refused by its path with nothing applied, the place and the tables as they were.
 #[test]
 fn a_part_the_leader_did_not_announce_is_refused_by_its_path() {
     let (leader, follower, _) = pair();
@@ -463,8 +446,8 @@ fn a_part_the_leader_did_not_announce_is_refused_by_its_path() {
 
 #[test]
 fn a_standby_that_asks_names_its_heads_number_past_zero_under_no_term() {
-    // A log whose places start at the start: its head is zero under no
-    // term, the place of a standby that applied nothing and no ask.
+    // A log whose places start at the start: its head is zero under no term, the
+    // place of a standby that applied nothing and no ask.
     let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
     let follower = applier(&(store, log));
     assert_eq!(follower.place(), Position::default());
@@ -488,8 +471,8 @@ fn an_event_that_does_not_land_halts_the_batch_where_it_stands() {
     let [term, registered, readied] = &sent[..] else {
         panic!("the term's start, a registration and a status change, not {sent:?}");
     };
-    // A history starts with its term's start: the registration before
-    // it is no place a standby that applied nothing joins at.
+    // A history starts with its term's start: the registration before it is no
+    // place a standby that applied nothing joins at.
     let lost = Err(Halt::Lost(registered.at));
     assert_eq!(follower.apply(&batch(registered), at), lost);
     assert_eq!(follower.place(), Position::default());
@@ -531,8 +514,8 @@ fn an_event_that_does_not_land_halts_the_batch_where_it_stands() {
     ));
     // None of them was applied: the standby stands at the term's start.
     assert_eq!((follower.place(), standby.epoch()), (term.at, 0));
-    // The first event of a batch lands and the second does not fit:
-    // the first stands at its place.
+    // The first event of a batch lands and the second does not fit: the first
+    // stands at its place.
     let twice = proto::ReplicationBatch {
         events: vec![worker_wire::replication(registered); 2],
         ..batch(registered)
@@ -541,11 +524,8 @@ fn an_event_that_does_not_land_halts_the_batch_where_it_stands() {
     assert_eq!((follower.place(), standby.epoch()), (registered.at, 1));
 }
 
-/// A measurement, run by name with `--ignored --nocapture` in the
-/// release profile: what the applier costs a status change in batches
-/// of 256 as the leader sends them, and what a restore from the
-/// snapshot's parts costs at 512 and 4,096 workers. The wire's own
-/// decode is the transport's and is not in it.
+/// A measurement, run by name with `--ignored --nocapture` in the release profile: the applier's
+/// cost per event in batches of 256, a restore's at 512 and 4,096 workers, not the wire's decode.
 #[test]
 #[ignore = "a measurement: run by name"]
 fn the_standbys_numbers() {
@@ -581,8 +561,7 @@ fn the_standbys_numbers() {
         if workers != 512 {
             continue;
         }
-        // The tail after the snapshot: 3,000 status changes, in
-        // batches of 256.
+        // The tail after the snapshot: 3,000 status changes, in batches of 256.
         let place = follower.place();
         let id = ids[0];
         for turn in 1..=3_000 {
@@ -630,8 +609,8 @@ fn through((store, log): &Replica, door: &Arc<Generations>) -> Follower {
     applier(&(Arc::clone(store), Arc::clone(log))).through(Arc::clone(door))
 }
 
-/// One entry as a leader's stream sends it: a generation with the
-/// document `documents` holds for it at the send.
+/// One entry as a leader's stream sends it: a generation with the document
+/// `documents` holds for it at the send.
 fn sent(documents: &Generations, entry: &Entry) -> proto::ReplicationBatch {
     let mut batch = batch(entry);
     if let Event::Generation { generation } = entry.event {
@@ -658,8 +637,8 @@ fn a_standby_applies_its_leaders_generations_through_its_own_door() {
     apply(RANDOM).expect("a valid document");
     leader.0.upsert(facts("http://a:8000", 1));
     apply(LEAST_LOAD).expect("a changed document");
-    // An event a batch, each generation with the document the leader's
-    // door holds at the send: the first stands no longer.
+    // An event a batch, each generation with the document the leader's door holds
+    // at the send: the first stands no longer.
     let led = entries(&leader.1, start(&leader.1));
     for entry in &led {
         let batch = sent(&leading, entry);
@@ -673,8 +652,8 @@ fn a_standby_applies_its_leaders_generations_through_its_own_door() {
     );
     assert_eq!(following.apply_counts().applied, 1, "the one that stood");
 
-    // An applier with no door does not apply a generation: its standby
-    // leaves the synced state at that place, the term's start applied.
+    // An applier with no door does not apply a generation: its standby leaves the
+    // synced state at that place, the term's start applied.
     let other = replica();
     let bare = applier(&other);
     assert_eq!(bare.apply(&batch(&led[0]), at), Ok(()));
@@ -701,8 +680,7 @@ fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
     let told = leading.standing_sent();
-    // The first of two parts states the generation, and the last hands it
-    // on with the cut.
+    // The first of two parts states the generation; the last hands it on with the cut.
     let mut parts = snapshot(&leader, at);
     assert_eq!(parts.len(), 2, "two parts of rows");
     parts[0].snapshot.as_mut().expect("a part").generation = told.clone().map(Box::new);
@@ -740,9 +718,8 @@ fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
     );
 }
 
-/// A snapshot of one part is whole at that part: the part that states
-/// its leader's standing generation is the first and the last, and hands
-/// it on with the cut.
+/// A snapshot of one part is whole at that part: the part that states its leader's
+/// standing generation is the first and the last, and hands it on with the cut.
 #[test]
 fn a_snapshot_of_one_part_hands_on_the_generation_its_part_states() {
     use crate::service::controller::policy::generations::{tests::LEAST_LOAD, Format};
@@ -765,8 +742,8 @@ fn a_snapshot_of_one_part_hands_on_the_generation_its_part_states() {
     assert_eq!(stated, Some(told));
 }
 
-/// A snapshot whose parts state no generation, as a leader that holds no
-/// document sends it, hands on none with the cut.
+/// A snapshot whose parts state no generation, as a leader that holds no document
+/// sends it, hands on none with the cut.
 #[test]
 fn a_snapshot_that_states_no_generation_hands_on_none() {
     let (leader, _, _) = pair();
@@ -791,8 +768,8 @@ fn stating(
     part
 }
 
-/// The refusal of `last` where the parts of `staged` are staged ahead of
-/// it, each in its order: its path and its reason.
+/// The refusal of `last` where the parts of `staged` are staged ahead of it, each in
+/// its order: its path and its reason.
 fn refused_behind(
     staged: &[proto::ReplicationBatch],
     last: &proto::ReplicationBatch,
@@ -815,10 +792,8 @@ const PAST_THE_FIRST: (&str, &str) = (
     "a generation past its snapshot's first part",
 );
 
-/// Two parts of one snapshot that each state a generation: the second is
-/// refused by its path, whether it states another generation or the first
-/// part's own again. A leader of this build states its generation on the
-/// first part alone.
+/// Two parts of one snapshot that each state a generation: the second is refused by its path,
+/// whichever generation it states. A leader of this build states it on the first part alone.
 #[test]
 fn a_generation_stated_again_past_the_first_part_is_refused_by_its_path() {
     use crate::service::controller::policy::generations::{tests::LEAST_LOAD, Format};
@@ -845,10 +820,8 @@ fn a_generation_stated_again_past_the_first_part_is_refused_by_its_path() {
     }
 }
 
-/// A snapshot whose first part states no generation and whose second
-/// states one: the second is refused by its path. So is a third part that
-/// states one behind two that state none. A part behind the first states
-/// none, whether the first stated one or not, and whatever its number.
+/// A snapshot whose first part states no generation and whose second states one: the second is
+/// refused by its path, as is a third that states one behind two that state none.
 #[test]
 fn a_generation_first_stated_past_the_first_part_is_refused_by_its_path() {
     use crate::service::controller::policy::generations::{tests::LEAST_LOAD, Format};
@@ -866,8 +839,7 @@ fn a_generation_first_stated_past_the_first_part_is_refused_by_its_path() {
     assert_eq!(parts.len(), 2, "two parts of rows");
     let second = stating(&parts[1], &told);
     assert_eq!(refused_behind(&parts[..1], &second, at), PAST_THE_FIRST);
-    // The second part again as a third in its order, behind a second that
-    // is not the last.
+    // The second part again as a third, behind a second that is not the last.
     let mut between = parts[1].clone();
     between.snapshot.as_mut().expect("a part").last = false;
     let mut third = second;
@@ -876,13 +848,8 @@ fn a_generation_first_stated_past_the_first_part_is_refused_by_its_path() {
     assert_eq!(refused_behind(&two, &third, at), PAST_THE_FIRST);
 }
 
-/// A restore lands the snapshot's generation behind the cut's rows: the
-/// rows are built under the word that stood, and the replica's door
-/// then states the generation's overload switch on the holder. Under a
-/// document that switches the default off, the restore returns with
-/// every row that takes a default under the document's word: the row
-/// that stood, laid again with its id, its status and its count in
-/// flight, and the row the cut brought.
+/// A restore lands the snapshot's generation behind the cut's rows, built under the word that
+/// stood; the door then states its overload switch, so each row that takes a default ends under it.
 #[test]
 fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     use smg_worker::{
@@ -903,8 +870,8 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     let none = OverloadThresholds::default();
     let (leader, _, standby) = pair();
     let leading = door(&leader);
-    // The standby's holder states a start's thresholds, and its door
-    // states each generation's word on it.
+    // The standby's holder states a start's thresholds; its door states each
+    // generation's word on it.
     let objects = Objects::new(Arc::new(WorkerRegistry::new())).with_overload_thresholds(start);
     let objects = Arc::new(objects);
     let catalog = Arc::new(registry::StageRegistry::builtin());
@@ -934,8 +901,8 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     let id = objects.registry().get_id_by_url(a);
     object(a).increment_load();
 
-    // The leader runs a document that switches the default off, and
-    // takes a second row: the next restore brings both.
+    // The leader runs a document that switches the default off and takes a
+    // second row: the next restore brings both.
     leading
         .apply(switched(Some(false), Some(false)).into(), Format::Yaml)
         .expect("every binding off");

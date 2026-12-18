@@ -34,7 +34,7 @@ use crate::{
     engine::{
         decision::{Decision, Target, Targets},
         framework::{DecisionScope, Filter, Picker, Scorer, TieBand},
-        view::{Candidate, Constraints, RequestFacts, WorkerId},
+        view::{Candidate, Constraints, Phase, RequestFacts, WorkerId},
     },
     stages::{
         lifecycle::Lifecycle,
@@ -447,6 +447,18 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
 
     fn scope(&self) -> Option<&dyn DecisionScope> {
         Some(self.bound.as_ref())
+    }
+
+    fn orders_by_its_rows(&self) -> bool {
+        self.fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.orders_by_its_rows())
+    }
+
+    fn orders_by_its_rows_at(&self, phase: Phase) -> bool {
+        self.fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.orders_by_its_rows_at(phase))
     }
 }
 

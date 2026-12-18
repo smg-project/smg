@@ -1,17 +1,14 @@
-//! The lifecycle of a stage: the calls that tell a stateful stage what became
-//! of a decision, of the membership and of a worker's signals. Every call has
-//! a default, so a stateless stage writes none.
-//!
-//! What a call carries (the lease, the outcome, the membership change, the
-//! signal) is in `tracking`.
+//! The lifecycle of a stage: the calls that tell a stateful stage what became of a decision,
+//! of the membership and of a worker's signals. What a call carries (the lease, outcome,
+//! membership change, signal) is in `tracking`.
 
 use crate::{
     engine::decision::{Decision, Target},
     tracking::lease::{EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
 };
 
-/// The lifecycle a stateful stage implements. Every hook defaults to a
-/// no-op, so a stateless stage implements nothing.
+/// The lifecycle a stateful stage implements. Every hook defaults to a no-op, so a stateless
+/// stage writes none.
 ///
 /// A stage may hear a lease's dispatch and end with no issue ahead of them (in process, after a
 /// panic at the issue), or its end alone (in either host, under the untold rule below). It
@@ -83,17 +80,14 @@ pub trait Lifecycle: Send + Sync {
     /// where it stands on the worker it claimed, none if dispatched to another.
     fn on_released(&self, _lease: &Lease, _reason: ReleaseReason) {}
 
-    /// The host's membership changed. A host may call this under its own
-    /// membership lock, as the policy store does: a stage that calls from
-    /// here a door of the host that takes that lock waits on itself. A read
-    /// that takes no lock does not.
+    /// The host's membership changed. A host may call this under its own membership lock, as
+    /// the policy store does: a stage that calls from here a host door that takes that lock
+    /// waits on itself. A read that takes no lock does not.
     fn on_membership(&self, _change: &Membership<'_>) {}
 
-    /// A signal about one worker: a load row, a health change or a
-    /// gateway's veto. A load row lends its report's named values for
-    /// this call alone ([`Signal::Load`]): a stage copies out what it
-    /// keeps, and a cell is `Copy`. The values it was lent end with the
-    /// call.
+    /// A signal about one worker: a load row, a health change or a gateway's veto. A load row
+    /// lends its report's named values for this call alone ([`Signal::Load`]): a stage copies
+    /// out what it keeps (a cell is `Copy`).
     fn on_signal(&self, _signal: &Signal<'_>) {}
 
     /// Whether the stage keeps a number of each rank's report, which a host tells it
@@ -106,8 +100,8 @@ pub trait Lifecycle: Send + Sync {
     ///   ask again.
     /// - The engine over a host's worker lists tells a new report before it keeps the report's
     ///   snapshot for its decisions.
-    /// - A host may tell such a stage under its own locks: a stage that calls from that call a
-    ///   host door taking one of them waits on itself.
+    /// - A host may tell such a stage under its own locks: calling from there a host door that
+    ///   takes one of them waits on itself.
     fn keeps_loads(&self) -> bool {
         false
     }

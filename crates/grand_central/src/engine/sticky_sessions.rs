@@ -679,7 +679,8 @@ fn empty_shards(count: usize) -> Box<[Shard]> {
 /// The most keys a table holds; a new key's request then gets no pin until keys leave.
 const KEYS: usize = 4_194_304;
 
-/// Key count and give-back instant, on their own cache lines: a held key's decision reads neither.
+/// Key count, give-back instant and full-table refusals, on their own cache lines: a held key's
+/// decision reads none of them.
 #[derive(Debug, Default)]
 #[repr(align(128))]
 struct Room {
@@ -688,6 +689,8 @@ struct Room {
     /// under way: the newest read dated on a key a walk removed, or one a full table refused. A
     /// call at or before it frees no room of a life a read began ([`SessionTable::gives_back`]).
     instant: AtomicU64,
+    /// Keyed decisions a full table turned away at [`SessionTable::lookup`].
+    turned_away: AtomicU64,
 }
 
 /// How long a worker that left keeps its pins where no rule sets a TTL: a rule's default TTL.
@@ -846,22 +849,48 @@ impl SessionTable {
         }
     }
 
+    /// Records a keyed decision turned away by a full table at `now_micros`.
+    /// Increments [`Room::turned_away`] when `count` is true. Cold: rare.
+    #[cold]
+    #[inline(never)]
+    fn note_full(&self, now_micros: u64, count: bool) {
+        if count {
+            self.room.turned_away.fetch_add(1, Ordering::Relaxed);
+        }
+        // No row records this read: a life begun later at this instant is another's.
+        if self.room.instant.load(Ordering::Relaxed) < now_micros {
+            self.room.instant.fetch_max(now_micros, Ordering::Relaxed);
+        }
+    }
+
     /// `key`'s pins for a decision at `now_micros`, renewing the key unless the decision is older
     /// than its newest reader. A new or expired key (restarted here; the sweep only reclaims) and
     /// one a full table refuses have none. Without a host pass, first sweeps if due and `absent` is
     /// free. Always inlined: a second caller would push it out of line.
     #[inline(always)]
     pub(crate) fn lookup(&self, key: Session, now_micros: u64, rule: &SessionRule) -> SessionPins {
+        let mut counted = false;
+        self.lookup_once(key, now_micros, rule, &mut counted)
+    }
+
+    /// [`Self::lookup`], counting a full-table refusal in [`Room::turned_away`] only while
+    /// `*counted` is `false`, then marking it `true`. Always updates [`Room::instant`].
+    #[inline(always)]
+    pub(crate) fn lookup_once(
+        &self,
+        key: Session,
+        now_micros: u64,
+        rule: &SessionRule,
+        counted: &mut bool,
+    ) -> SessionPins {
         let key = key.get();
         if !self.swept_by_pass.load(Ordering::Relaxed) {
             self.sweep_if_due(now_micros);
         }
         let mut shard = self.shard(key).lock();
         let Some(entry) = self.slot(&mut shard, key) else {
-            // No row records this read: a life begun later at this instant is another's.
-            if self.room.instant.load(Ordering::Relaxed) < now_micros {
-                self.room.instant.fetch_max(now_micros, Ordering::Relaxed);
-            }
+            let count = !std::mem::replace(counted, true);
+            self.note_full(now_micros, count);
             return [WorkerId(0); 2];
         };
         if entry.expires_at_micros <= now_micros {
@@ -1480,6 +1509,11 @@ impl SessionTable {
     /// By the count: no shard is locked.
     pub fn len(&self) -> usize {
         self.room.keys.load(Ordering::Relaxed)
+    }
+
+    /// Keyed decisions a full table turned away at lookup. No shard is locked.
+    pub fn turned_away(&self) -> u64 {
+        self.room.turned_away.load(Ordering::Relaxed)
     }
 
     pub fn is_empty(&self) -> bool {
