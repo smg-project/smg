@@ -1573,3 +1573,233 @@ fn header_matched_session_first_decision_keeps_full_budget() {
         .expect("lifts overload veto");
     assert_eq!(miss_alone.load(atomic::Ordering::Relaxed), 1);
 }
+
+/// A view-listed client header carrying non-UTF-8 bytes must still end the client key search
+/// on both `states_key_at` (`RingKey` short path) and `keys_shown` (whole decision).
+#[test]
+fn view_listed_invalid_utf8_client_header_stops_client_key_search() {
+    let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier","x-client"],
+          "routing_key":{"sources":[
+            {"header":"x-smg-routing-key"},
+            {"header":"x-client","client":true},
+            {"header":"x-proxy","client":true}]}},
+        "profiles":{
+          "gold":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"},
+          "base":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold"},
+          {"match":{"model":"*"},"profile":"base"}]}"#;
+    let doc: PolicySpec = serde_json::from_str(spec_json).expect("valid spec");
+    let engine = hosted(engine_of(&doc));
+    let members = PublishedList::new(pool(4));
+
+    let mut invalid_first = HeaderMap::new();
+    invalid_first.insert(
+        HeaderName::from_static("x-client"),
+        HeaderValue::from_bytes(&[0xFF, 0xFE]).expect("header bytes"),
+    );
+    invalid_first.insert(
+        HeaderName::from_static("x-proxy"),
+        HeaderValue::from_static("10.0.0.9"),
+    );
+
+    let req = PlaceRequest {
+        headers: &invalid_first,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let call = Call::default();
+    let made = Made::asked(engine.loaded(), &req, &call);
+    let mut whole = None;
+    let (pick, _) = decide(engine.loaded(), &made, made.plain(), &mut whole).expect("decided");
+    assert!(
+        pick.is_some() && whole.is_none(),
+        "invalid UTF-8 first client source must yield no client key and stay on short path"
+    );
+
+    // Whole-decision path with `made.headers` already snapshotted (`keys_shown`).
+    let made_whole = Made::asked(engine.loaded(), &req, &call);
+    let _ = made_whole.shown_unkeyed(engine.standing_spec());
+    assert_eq!(
+        made_whole.make(engine.standing_spec()).facts.client_key,
+        0,
+        "keys_shown must stop at invalid UTF-8 first client source"
+    );
+
+    // Control: when `x-client` is absent, `x-proxy` supplies the client key.
+    let mut absent_first = HeaderMap::new();
+    absent_first.insert(
+        HeaderName::from_static("x-proxy"),
+        HeaderValue::from_static("10.0.0.9"),
+    );
+    let req_proxy = PlaceRequest {
+        headers: &absent_first,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let made_proxy = Made::asked(engine.loaded(), &req_proxy, &call);
+    let _ = made_proxy.shown_unkeyed(engine.standing_spec());
+    assert_ne!(
+        made_proxy.make(engine.standing_spec()).facts.client_key,
+        0,
+        "absent first client source falls through to later client source"
+    );
+}
+
+/// `pick_ahead_bounded` keeps `Turns`, `Draws`, and custom pickers O(1) without scanning the pool,
+/// hands back any consumed rotation turn, and defers misses to the whole decision.
+#[test]
+fn pick_ahead_bounded_bounds_turns_draws_and_custom_pickers_without_scanning_pool() {
+    #[derive(Debug)]
+    struct FirstOnly;
+    impl Lifecycle for FirstOnly {}
+    impl Picker for FirstOnly {
+        fn name(&self) -> &'static str {
+            "first-only"
+        }
+        fn refuses_by_reports(&self) -> bool {
+            false
+        }
+        fn picks_alone(&self) -> bool {
+            true
+        }
+        fn pick_alone(
+            &self,
+            pool: &PoolWord<'_>,
+            keep: &mut dyn FnMut(usize) -> bool,
+        ) -> Option<usize> {
+            (pool.rows > 0 && keep(0)).then_some(0)
+        }
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            _: &[f32],
+            _: TieBand,
+            out: &mut Targets,
+        ) {
+            push_drawn(candidates, kept, out);
+        }
+    }
+
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .picker("first-only", || Box::new(FirstOnly))
+        .expect("free picker name");
+    let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "turns":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
+          "draws":{"filter":["healthy","not-overloaded","not-tried"],"pick":"random"},
+          "custom":{"filter":["healthy","not-overloaded","not-tried"],"pick":"first-only"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["turns"]}},"profile":"turns"},
+          {"match":{"model":"*","header":{"name":"x-tier","values":["draws"]}},"profile":"draws"},
+          {"match":{"model":"*"},"profile":"custom"}]}"#;
+    let doc: PolicySpec = serde_json::from_str(spec_json).expect("valid spec");
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates");
+    let engine = hosted(InProcess::new(applied));
+    let loaded = engine.loaded();
+
+    let profile_of = |tier: Option<&str>| {
+        let carried = tier.map(|v| [("x-tier", v)]);
+        let headers = match &carried {
+            Some(pair) => shown(&loaded.document.spec, pair, |_| None),
+            None => shown(&loaded.document.spec, &(), |_| None),
+        };
+        let facts = RequestFacts {
+            model: MODEL,
+            phase: Phase::Single,
+            headers: headers.as_slice(),
+            ..RequestFacts::default()
+        };
+        loaded
+            .document
+            .spec
+            .engine()
+            .drawn_profile_of(&facts)
+            .0
+            .expect("profile resolves")
+    };
+    let turns_profile = profile_of(Some("turns"));
+    let draws_profile = profile_of(Some("draws"));
+    let custom_profile = profile_of(None);
+
+    let workers = pool(64);
+    let published = PublishedList::new(Arc::clone(&workers));
+    let pool_members = loaded.members_of(published.lent());
+    assert!(
+        pool_members.records.get().is_some(),
+        "published list has records so an unbounded pass_listed would scan all 64 workers"
+    );
+
+    // 1. Round-robin (`OwnPicker::Turns`): refused turn probes 1 worker, hands turn back, no scan.
+    workers[0].set_overloaded(true);
+    pool_members.rotation.0.store(0, atomic::Ordering::Relaxed);
+    let probes = Cell::new(0_usize);
+    let picked = loaded.pick_ahead_bounded(turns_profile, pool_members, |state| {
+        probes.set(probes.get() + 1);
+        state.eligible()
+    });
+    assert_eq!(
+        (picked, probes.get()),
+        (None, 1),
+        "refused round-robin turn must probe once and defer to whole decision"
+    );
+    assert_eq!(
+        pool_members.rotation.0.load(atomic::Ordering::Relaxed),
+        0,
+        "refused round-robin turn must hand its turn back"
+    );
+
+    // End-to-end fallback places on a ready worker and advances the rotation word by exactly one.
+    let turns_hdr = [("x-tier", "turns")];
+    let placed = engine
+        .place(&PlaceRequest {
+            headers: &turns_hdr,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(published.lent()))
+        })
+        .expect("whole-decision fallback picks a ready worker");
+    assert_eq!(placed.profile, "turns");
+    assert!(!Arc::ptr_eq(&placed.worker, &workers[0]));
+    assert_eq!(
+        pool_members.rotation.0.load(atomic::Ordering::Relaxed),
+        1,
+        "fallback decision advances rotation word once"
+    );
+
+    // 2. Custom picker (`pick_other` -> `pick_by`): miss probes 1 worker, no full-pool scan.
+    probes.set(0);
+    let picked = loaded.pick_ahead_bounded(custom_profile, pool_members, |state| {
+        probes.set(probes.get() + 1);
+        state.eligible()
+    });
+    assert_eq!(
+        (picked, probes.get()),
+        (None, 1),
+        "custom picker miss under pick_ahead_bounded must not run full-pool pass"
+    );
+
+    // 3. Random (`OwnPicker::Draws`) and all-overloaded `Turns`: bounded to DRAW_BOUND / 1 probes.
+    for w in workers.iter() {
+        w.set_overloaded(true);
+    }
+    probes.set(0);
+    let picked = loaded.pick_ahead_bounded(draws_profile, pool_members, |state| {
+        probes.set(probes.get() + 1);
+        state.eligible()
+    });
+    assert_eq!(
+        (picked, probes.get()),
+        (None, DRAW_BOUND as usize),
+        "exhausted random draws must probe at most DRAW_BOUND workers"
+    );
+    pool_members.rotation.0.store(0, atomic::Ordering::Relaxed);
+    probes.set(0);
+    let picked = loaded.pick_ahead_bounded(turns_profile, pool_members, |state| {
+        probes.set(probes.get() + 1);
+        state.eligible()
+    });
+    assert_eq!((picked, probes.get()), (None, 1));
+    assert_eq!(pool_members.rotation.0.load(atomic::Ordering::Relaxed), 0);
+}

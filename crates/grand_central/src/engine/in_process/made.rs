@@ -320,7 +320,7 @@ impl<'r, 'a> Made<'r, 'a> {
         if session.is_some() || !by_client {
             return session.is_some();
         }
-        let client = sources.client(&read);
+        let client = sources.client(&read.2);
         self.said_client.set(Some(client));
         client.is_some()
     }
@@ -795,35 +795,30 @@ impl<'r, 'a> Made<'r, 'a> {
         let Some(sources) = sources.filter(|_| !unkeyed()) else {
             return DerivedKeys::default();
         };
-        if let Some(shown) = self.headers.get() {
-            return match self.keys_shown(spec, sources, shown.as_slice(), said.is_none()) {
-                (Some((key, text)), _) => DerivedKeys::keyed(key, place(text, Some(key.source))),
-                (None, client) => DerivedKeys::of_client(client, place),
-            };
-        }
         let headers = ByKeptName::of(request);
         let session = match said {
             Some(_) => None,
-            None => sources.session(&headers, request.request_id),
+            None => match self.headers.get() {
+                Some(shown) => self.session_shown(spec, sources, shown.as_slice(), headers),
+                None => sources.session(&headers, request.request_id),
+            },
         };
         sources.derive_keys_from(session, headers, place)
     }
 
     #[cold]
     #[inline(never)]
-    fn keys_shown(
+    fn session_shown(
         &self,
         spec: &AppliedSpec,
         sources: &KeySources,
         shown: &[Header<'a>],
-        said_none: bool,
-    ) -> (Option<(DerivedKey<'a>, &'a str)>, Option<&'a str>) {
-        let read = ShownRead(spec, Some(shown), ByKeptName::of(self.request));
-        let session = said_none
-            .then(|| sources.session(&read, self.request.request_id))
-            .flatten();
-        let client = session.is_none().then(|| sources.client(&read)).flatten();
-        (session, client)
+        headers: ByKeptName<'a>,
+    ) -> Option<(DerivedKey<'a>, &'a str)> {
+        sources.session(
+            &ShownRead(spec, Some(shown), headers),
+            self.request.request_id,
+        )
     }
 
     /// The profile the request is placed by on a lent ring where no one binding answers for its

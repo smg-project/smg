@@ -1574,9 +1574,8 @@ impl Loaded<'_, '_> {
         self.pick_for::<true, false>(profile, members, admits)
     }
 
-    /// Like [`Self::pick_ahead`], for a request-matched binding: [`OwnPicker::InOrder`] probes up
-    /// to [`super::framework::DRAW_BOUND`] workers so a routine worker-0 miss stays off the whole
-    /// decision while all-miss probes remain O(1).
+    /// Like [`Self::pick_ahead`], for a request-matched binding: probes stay O(1) and misses defer
+    /// to the whole decision without a full-pool pass.
     #[inline]
     pub(super) fn pick_ahead_bounded(
         self,
@@ -1588,10 +1587,9 @@ impl Loaded<'_, '_> {
     }
 
     /// Catalog-built pickers run inline to avoid double dynamic dispatch; others fall back to [`pick_by`].
-    /// Under `BOUNDED_IN_ORDER`, [`OwnPicker::InOrder`] probes at most
-    /// [`super::framework::DRAW_BOUND`] workers.
+    /// Under `BOUNDED`, probes stay O(1) and misses defer to the whole decision without a full-pool pass.
     #[inline(always)]
-    fn pick_for<const AHEAD: bool, const BOUNDED_IN_ORDER: bool>(
+    fn pick_for<const AHEAD: bool, const BOUNDED: bool>(
         self,
         profile: AloneProfile,
         members: &PoolMembers,
@@ -1605,7 +1603,7 @@ impl Loaded<'_, '_> {
                 .is_some_and(|worker| admits(worker.routing_state()))
         };
         match engine.own_picker(profile.0) {
-            Some(OwnPicker::InOrder) if BOUNDED_IN_ORDER => {
+            Some(OwnPicker::InOrder) if BOUNDED => {
                 let rows = workers.len().min(super::framework::DRAW_BOUND as usize);
                 pick_in_order_by(rows, admit)
             }
@@ -1616,11 +1614,11 @@ impl Loaded<'_, '_> {
                     word: &members.rotation.0,
                 };
                 turn_alone_by(&pool, admit)
-                    .or_else(|| self.pick_missed::<AHEAD>(profile, members, admits))
+                    .or_else(|| self.pick_missed::<AHEAD, BOUNDED>(profile, members, admits))
             }
             Some(OwnPicker::Draws) => draw_alone_by(workers.len(), admit)
-                .or_else(|| self.pick_missed::<AHEAD>(profile, members, admits)),
-            None => self.pick_other::<AHEAD>(profile, members, admits),
+                .or_else(|| self.pick_missed::<AHEAD, BOUNDED>(profile, members, admits)),
+            None => self.pick_other::<AHEAD, BOUNDED>(profile, members, admits),
         }
     }
 
@@ -1630,14 +1628,16 @@ impl Loaded<'_, '_> {
     /// the turn back ([`hand_turn_back`]).
     #[cold]
     #[inline(never)]
-    fn pick_missed<const AHEAD: bool>(
+    fn pick_missed<const AHEAD: bool, const BOUNDED: bool>(
         self,
         profile: AloneProfile,
         members: &PoolMembers,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
-        let picked = among_recorded::<AHEAD>(picker, members, admits);
+        let picked = (!BOUNDED)
+            .then(|| among_recorded::<AHEAD>(picker, members, admits))
+            .flatten();
         if AHEAD && picked.is_none() {
             let pool = PoolWord {
                 rows: members.workers.len(),
@@ -1650,7 +1650,7 @@ impl Loaded<'_, '_> {
 
     /// Out of line for pickers outside [`OwnPicker`] so [`Self::pick_for`]'s hot frame stays small.
     #[inline(never)]
-    fn pick_other<const AHEAD: bool>(
+    fn pick_other<const AHEAD: bool, const BOUNDED: bool>(
         self,
         profile: AloneProfile,
         members: &PoolMembers,
@@ -1658,7 +1658,7 @@ impl Loaded<'_, '_> {
     ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
         let engine = self.document.spec.engine();
-        pick_by::<AHEAD>(picker, members, admits, |pool| {
+        pick_by::<AHEAD, BOUNDED>(picker, members, admits, |pool| {
             if AHEAD {
                 hand_turn_back(engine, profile, pool);
             }
@@ -3057,7 +3057,7 @@ fn pick_alone_by(
 /// `kept_nobody` receives the original pool only after a miss including any fallback.
 /// `AHEAD` permits skipping that pass under [`Loaded::pick_ahead`]'s contract.
 #[inline(always)]
-fn pick_by<const AHEAD: bool>(
+fn pick_by<const AHEAD: bool, const BOUNDED: bool>(
     picker: &dyn Picker,
     members: &PoolMembers,
     admits: impl Fn(RoutingState) -> bool + Copy,
@@ -3073,7 +3073,7 @@ fn pick_by<const AHEAD: bool>(
         return picked;
     }
     // An exhaustive miss already rules out the whole pool.
-    let picked = if picker.asks_every_worker() {
+    let picked = if BOUNDED || picker.asks_every_worker() {
         None
     } else {
         among_recorded::<AHEAD>(picker, members, admits)
