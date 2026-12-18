@@ -39,7 +39,9 @@ use crate::{
     config::{PeerRules, RouterConfig, WorkerTlsCaSource, WorkerTlsSourcePaths},
     routers::{
         common::{
-            placement::{miss_failure, PlacementFailure, SingleMiss, NO_TRUSTED_WORKERS_CODE},
+            placement::{
+                miss_failure, PlacementFailure, SingleMiss, Unnamed, NO_TRUSTED_WORKERS_CODE,
+            },
             snapshot::WorkerRegistry,
         },
         error,
@@ -1144,8 +1146,11 @@ fn a_pool_refused_whole_answers_no_trusted_workers_under_any_miss() {
         }
         _ => None,
     };
+    let classic = |said: Unnamed| SingleMiss::Unnamed(Some(Box::new(said)));
     for miss in [
         SingleMiss::UNSAID,
+        classic(Unnamed::ClassicOverloaded),
+        classic(Unnamed::ClassicDeclined),
         SingleMiss::Shed("healthy"),
         SingleMiss::Shed("not-overloaded"),
     ] {
