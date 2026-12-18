@@ -505,6 +505,151 @@ async fn an_answer_ends_the_veto_of_a_worker_another_put_in_service() {
     );
 }
 
+/// A handshake passes this side's rules, and the engine gives no answer:
+/// it refuses the gateway. The mesh then states the worker ready at its
+/// next pass, as its owner calls it healthy. Nothing refuses the worker,
+/// and the veto of the refused dials stands: this engine sends nothing
+/// unasked, so nothing else ends it. The wait asks on, and writes no
+/// status. The first call the engine answers ends the veto, and the wait.
+#[tokio::test(start_paused = true)]
+async fn a_worker_another_puts_in_service_before_its_engine_answers_is_asked_on() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
+    assert!(!is_put_back(&worker, 2 * every(&worker)).await);
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+
+    // The handshake passes, and the call gets no answer.
+    engine.admit();
+    engine.refuse_the_gateway(true);
+    waits.rules_changed();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(worker.peer_refusal(), None, "this side's handshake passed");
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+
+    // The mesh's pass.
+    registry.transition_status(&id, WorkerStatus::Ready);
+    let dials = engine.dials();
+    tokio::time::sleep(3 * every(&worker)).await;
+    assert!(
+        engine.dials() - dials >= 3,
+        "the wait ended on a worker whose engine has not answered: {} calls",
+        engine.dials() - dials
+    );
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert!(!worker.is_available(), "ready, and vetoed still");
+
+    // The engine's rules are corrected: the next round finds the answer.
+    engine.refuse_the_gateway(false);
+    tokio::time::sleep(every(&worker) + Duration::from_millis(10)).await;
+    assert_eq!(
+        worker.stall_reason(),
+        None,
+        "the engine answered, and its worker is vetoed as unreachable still"
+    );
+    assert!(worker.is_available());
+    assert_eq!(worker.status(), WorkerStatus::Ready);
+    assert!(
+        waits.waiting.lock().is_empty(),
+        "the wait goes on past its engine's answer"
+    );
+}
+
+/// As above, and the mesh takes the worker out for its health before the
+/// engine answers. The status is the mesh's word by then: the answer ends
+/// the veto and the wait, and puts no worker back.
+#[tokio::test(start_paused = true)]
+async fn a_worker_the_mesh_takes_out_before_its_engine_answers_is_not_put_back() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    let waits = Arc::new(Waits::new());
+    demote_refused(&registry, &waits);
+    assert!(!is_put_back(&worker, 2 * every(&worker)).await);
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+
+    engine.admit();
+    engine.refuse_the_gateway(true);
+    waits.rules_changed();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(worker.peer_refusal(), None, "this side's handshake passed");
+
+    // The mesh's pass, and a round of the wait, which finds the worker in
+    // service by another's word.
+    registry.transition_status(&id, WorkerStatus::Ready);
+    tokio::time::sleep(every(&worker) + Duration::from_millis(10)).await;
+    // The owner calls the worker unhealthy.
+    registry.transition_status(&id, WorkerStatus::NotReady);
+
+    engine.refuse_the_gateway(false);
+    tokio::time::sleep(every(&worker) + Duration::from_millis(10)).await;
+    assert_eq!(
+        worker.stall_reason(),
+        None,
+        "the engine answered, and its worker is vetoed as unreachable still"
+    );
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "the engine's answer undid the mesh's word"
+    );
+    assert!(waits.waiting.lock().is_empty());
+}
+
+/// A handshake passes and the engine gives no answer. An update then lays
+/// another worker in the place of the one that waits, over the same
+/// connection, and states it ready: its health checks are off. That worker
+/// takes on the runtime of the one it replaces, and with it the veto of the
+/// refused dials. The wait passes to it: its engine is asked on, and the
+/// answer ends the veto.
+#[tokio::test(start_paused = true)]
+async fn a_worker_laid_in_the_place_of_one_that_waits_is_asked_in_its_stead() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    let (waits, _watch) = watched(&registry);
+    demote_refused(&registry, &waits);
+    assert!(!is_put_back(&worker, 2 * every(&worker)).await);
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+
+    engine.admit();
+    engine.refuse_the_gateway(true);
+    waits.rules_changed();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(worker.peer_refusal(), None, "this side's handshake passed");
+
+    // The update.
+    let updated = unchecked_worker_stated(&engine, WorkerStatus::Ready);
+    assert!(registry.replace(&id, Arc::clone(&updated)));
+    registry.transition_status(&id, WorkerStatus::Ready);
+    drop(worker);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(updated.status(), WorkerStatus::Ready, "nothing refuses it");
+    assert_eq!(
+        updated.stall_reason(),
+        Some(StallReason::Unreachable),
+        "the two share their runtime"
+    );
+
+    let dials = engine.dials();
+    tokio::time::sleep(2 * every(&updated)).await;
+    assert!(
+        engine.dials() > dials,
+        "no wait asks the worker laid in the place of the one that waited"
+    );
+    assert_eq!(updated.stall_reason(), Some(StallReason::Unreachable));
+
+    engine.refuse_the_gateway(false);
+    tokio::time::sleep(every(&updated) + Duration::from_millis(10)).await;
+    assert_eq!(
+        updated.stall_reason(),
+        None,
+        "the engine answered, and its worker is vetoed as unreachable still"
+    );
+    assert!(updated.is_available());
+    assert_eq!(updated.status(), WorkerStatus::Ready);
+    assert!(waits.waiting.lock().is_empty());
+}
+
 /// The mesh raises the revision of a worker in place while the wait runs,
 /// and the worker goes on as it is: the wait follows the worker, and puts
 /// it back.
@@ -525,8 +670,10 @@ async fn a_worker_whose_revision_is_raised_in_place_is_still_put_back() {
     );
 }
 
-/// Another worker laid in the place of the one that waits ends the wait:
-/// its connection is its own, and was not judged here.
+/// Another worker laid in the place of the one that waits is put back by
+/// no wait: its connection is its own, and whoever laid it there stated its
+/// status. Its engine is asked in the other's stead until it answers, and
+/// the answer writes no status.
 #[tokio::test(start_paused = true)]
 async fn a_worker_laid_in_the_place_of_the_one_that_waits_is_left_alone() {
     let engine = Engine::refused();
@@ -535,12 +682,19 @@ async fn a_worker_laid_in_the_place_of_the_one_that_waits_is_left_alone() {
     demote_refused(&registry, &waits);
     assert!(!is_put_back(&worker, 2 * every(&worker)).await);
 
-    let other = unchecked_worker(&Engine::default());
+    let its_engine = Engine::default();
+    let other = unchecked_worker(&its_engine);
     assert!(registry.replace(&id, Arc::clone(&other)));
     registry.transition_status(&id, WorkerStatus::NotReady);
     engine.admit();
+    its_engine.admit();
     waits.rules_changed();
     assert!(!is_put_back(&other, 5 * every(&other)).await);
+    assert_eq!(
+        its_engine.dials(),
+        1,
+        "asked until its engine answered, and no more"
+    );
     assert_eq!(worker.status(), WorkerStatus::NotReady);
 }
 
@@ -902,9 +1056,12 @@ fn a_worker_has_one_wait_until_that_wait_is_over() {
     assert!(!first.is_over(&registry, &worker));
     assert!(waits.begins(&id, &worker).is_none());
 
-    // Ready with a certificate that passes: the wait is over, and the next
-    // refusal starts one.
+    // Ready with a certificate that passes: the status is another's word,
+    // and the wait goes on until its engine answers. The answer ends it,
+    // and the next refusal starts one.
     engine.stand(None);
+    assert!(!first.is_over(&registry, &worker));
+    assert_eq!(put_back(&registry, &first, &worker), Dialled::Moved);
     assert!(first.is_over(&registry, &worker));
     let second = waits
         .begins(&id, &worker)
