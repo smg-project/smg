@@ -822,13 +822,10 @@ fn is_residency_agent(ownership: Option<&str>) -> bool {
     ownership.is_some_and(|owner| owner.eq_ignore_ascii_case("kvcr"))
 }
 
-/// Whether `event` is an engine-owned `AllBlocksCleared`, excluding
-/// residency-agent clears dropped by [`Normalizer::normalize`].
-pub(crate) fn is_engine_clear(event: &WireEvent) -> bool {
-    matches!(
-        event,
-        WireEvent::AllBlocksCleared { ownership } if !is_residency_agent(ownership.as_deref())
-    )
+/// Whether `event` is an unowned `AllBlocksCleared`, matching the restart-clear
+/// gate in `smg_worker::kv_events::subscription::batch_facts`.
+pub(crate) fn is_unowned_clear(event: &WireEvent) -> bool {
+    matches!(event, WireEvent::AllBlocksCleared { ownership: None })
 }
 
 pub(crate) fn is_residency_agent_event(event: &WireEvent) -> bool {

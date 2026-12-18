@@ -177,7 +177,7 @@ use crate::{
     kv_history::{EncodedBatch, History, Window},
     kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy},
     kv_wire::{
-        is_engine_clear, is_residency_agent_event, low64_big_endian, Counts as WireCounts,
+        is_residency_agent_event, is_unowned_clear, low64_big_endian, Counts as WireCounts,
         Normalizer, WireBatch,
     },
     servicer::{KvRelayState, Shared as ServicerShared},
@@ -1062,7 +1062,8 @@ pub struct RelayCounts {
     pub primed_batches: u64,
     /// Publisher incarnations after the first.
     pub publisher_restarts: u64,
-    /// Subscribers that fell behind the live channel and were refilled.
+    /// Subscribers that fell behind the live channel, whether refilled or ended
+    /// with `DATA_LOSS`.
     pub subscribers_lagged: u64,
     /// Batches read live under a sequence already relayed (a replay got it
     /// first, or the publisher repeated it), dropped.
@@ -1239,7 +1240,8 @@ impl RankRecord {
     }
 
     /// Classify `seq` against the cursor; `startup_clear` says the batch
-    /// begins with the engine's `AllBlocksCleared`.
+    /// begins with an unowned `AllBlocksCleared` (after any residency-agent
+    /// events).
     fn admit(&self, seq: u64, startup_clear: bool) -> Admission {
         let Some(last) = self.cursor else {
             return Admission::Accept;
@@ -2570,7 +2572,7 @@ async fn run(
                     .events
                     .iter()
                     .find(|event| !is_residency_agent_event(event))
-                    .is_some_and(is_engine_clear)
+                    .is_some_and(is_unowned_clear)
         );
         let (first, mut admission) = {
             let shared = lock(&shared);

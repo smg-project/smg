@@ -1274,14 +1274,15 @@ fn a_map_key_that_is_no_text_is_refused_as_a_string_is() {
 }
 
 #[test]
-fn only_engine_owned_clears_are_engine_clears() {
+fn only_unowned_clears_are_unowned_clears() {
     let clear = |ownership: Option<&str>| WireEvent::AllBlocksCleared {
         ownership: ownership.map(str::to_string),
     };
-    assert!(is_engine_clear(&clear(None)));
-    assert!(!is_engine_clear(&clear(Some("kvcr"))));
-    assert!(!is_engine_clear(&clear(Some("KVCR"))));
-    assert!(!is_engine_clear(&WireEvent::Unknown));
+    assert!(is_unowned_clear(&clear(None)));
+    assert!(!is_unowned_clear(&clear(Some("engine"))));
+    assert!(!is_unowned_clear(&clear(Some("kvcr"))));
+    assert!(!is_unowned_clear(&clear(Some("KVCR"))));
+    assert!(!is_unowned_clear(&WireEvent::Unknown));
 }
 
 #[test]

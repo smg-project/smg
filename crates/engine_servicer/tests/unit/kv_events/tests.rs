@@ -4881,3 +4881,67 @@ async fn stale_restart_broadcast_does_not_end_newer_subscriber() {
     let _ = lab.relay.live.send(Live::Restart { generation: 2 });
     assert_eq!(read_error(&mut stream).await.code(), tonic::Code::DataLoss);
 }
+
+/// An owned `AllBlocksCleared` (even after a leading residency-agent event)
+/// at the cursor's sequence must be treated as a duplicate, not a publisher
+/// restart, matching the gateway cursor's unowned-clear rule.
+#[tokio::test]
+async fn owned_clear_after_kvcr_event_at_cursor_is_duplicate_not_restart() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+
+    let mut live = lab.subscribe(0).expect("window");
+    let primed = read(&mut live).await;
+    assert_eq!(primed.sequence_number, 0);
+    let duplicates_before = lab.relay.counts().live_duplicates;
+
+    let after_kvcr = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {
+            "type": "BlockRemoved",
+            "block_hashes": [99],
+            "medium": "GPU",
+            "ownership": "kvcr",
+        },
+        {"type": "AllBlocksCleared", "ownership": "engine"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    let leading_owned = rmp_serde::to_vec_named(&serde_json::json!([2.5, [
+        {"type": "AllBlocksCleared", "ownership": "engine"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(0, &after_kvcr).await;
+    lab.publish(0, &leading_owned).await;
+    lab.publish(1, &store_payload(3.0, &[31], None)).await;
+
+    let next = read(&mut live).await;
+    assert_eq!(next.sequence_number, 1);
+    assert_eq!(stored_hashes(&next), vec![(None, vec![31])]);
+    assert_eq!(lab.relay.counts().publisher_restarts, 0);
+    assert!(lab.relay.counts().live_duplicates >= duplicates_before + 2);
+
+    let mut fresh = lab.subscribe(0).expect("original window");
+    let first = read(&mut fresh).await;
+    assert_eq!(first.sequence_number, 0);
+    assert_eq!(first.events, primed.events);
+    let second = read(&mut fresh).await;
+    assert_eq!(second.sequence_number, 1);
+    assert_eq!(stored_hashes(&second), vec![(None, vec![31])]);
+}
