@@ -3528,41 +3528,67 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     assert_eq!(converted.0, "ny");
 }
 
-/// An entry of a message that owns its JSON converts at its first read, by a
-/// key or by a walk of the pairs, to the value the serializer makes of it,
-/// whatever its kind: the same value, kind, safe flag and text.
+/// An entry of a message that owns its JSON converts at its first read, by key
+/// or pair walk, as the serializer does across inline (<= 2) and boxed (>= 3) storage.
 #[test]
 fn an_entry_of_a_message_that_owns_its_json_converts_as_the_serializer_does() {
-    let message = serde_json::json!({
-        "short": "Be brief.",
-        "empty": "",
-        "long": "lorem ipsum ".repeat(40),
-        "wide": "\u{4f60}\u{597d} \u{1f600}",
-        "negative": -3,
-        "positive": 7,
-        "float": 1.5,
-        "flag": true,
-        "none": null,
-        "list": ["a", 1],
-        "map": {"key": "value"},
-    });
-    let fields = message.as_object().unwrap();
-    let read = OwnedMessage::value(message.clone());
-    let walked: Vec<(Value, Value)> = OwnedMessage::value(message.clone())
-        .as_object()
-        .unwrap()
-        .try_iter_pairs()
-        .unwrap()
+    let entries = [
+        ("short", serde_json::json!("Be brief.")),
+        ("empty", serde_json::json!("")),
+        ("long", serde_json::json!("lorem ipsum ".repeat(40))),
+        ("wide", serde_json::json!("\u{4f60}\u{597d} \u{1f600}")),
+        ("negative", serde_json::json!(-3)),
+        ("positive", serde_json::json!(7)),
+        ("float", serde_json::json!(1.5)),
+        ("flag", serde_json::json!(true)),
+        ("none", serde_json::json!(null)),
+        ("list", serde_json::json!(["a", 1])),
+        ("map", serde_json::json!({"key": "value"})),
+    ];
+    let boxed: serde_json::Map<String, JsonValue> = entries
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
         .collect();
-    assert_eq!(walked.len(), fields.len());
-    for ((key, json), (walked_key, walked_value)) in fields.iter().zip(walked) {
-        assert_eq!(walked_key.as_str(), Some(key.as_str()));
-        let expected = Value::from_serialize(json);
-        for value in [read.get_attr(key).unwrap(), walked_value] {
-            assert_eq!(value, expected, "{key}");
-            assert_eq!(value.kind(), expected.kind(), "{key}");
-            assert_eq!(value.is_safe(), expected.is_safe(), "{key}");
-            assert_eq!(value.to_string(), expected.to_string(), "{key}");
+    let mut table: Vec<(bool, JsonValue)> = vec![(false, JsonValue::Object(boxed))];
+    for pair in entries.chunks(OWNED_MESSAGE_INLINE_MAX) {
+        let map: serde_json::Map<String, JsonValue> = pair
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        table.push((true, JsonValue::Object(map)));
+    }
+    for (expect_inline, message) in table {
+        let fields = message.as_object().unwrap();
+        let read = OwnedMessage::value(message.clone());
+        assert_eq!(
+            read.downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+                .is_some(),
+            expect_inline,
+            "field count {}",
+            fields.len()
+        );
+        assert_eq!(
+            read.downcast_object_ref::<OwnedMessage>().is_some(),
+            !expect_inline,
+            "field count {}",
+            fields.len()
+        );
+        let walked: Vec<(Value, Value)> = OwnedMessage::value(message.clone())
+            .as_object()
+            .unwrap()
+            .try_iter_pairs()
+            .unwrap()
+            .collect();
+        assert_eq!(walked.len(), fields.len());
+        for ((key, json), (walked_key, walked_value)) in fields.iter().zip(walked) {
+            assert_eq!(walked_key.as_str(), Some(key.as_str()));
+            let expected = Value::from_serialize(json);
+            for value in [read.get_attr(key).unwrap(), walked_value] {
+                assert_eq!(value, expected, "{key}");
+                assert_eq!(value.kind(), expected.kind(), "{key}");
+                assert_eq!(value.is_safe(), expected.is_safe(), "{key}");
+                assert_eq!(value.to_string(), expected.to_string(), "{key}");
+            }
         }
     }
 }

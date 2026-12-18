@@ -4284,85 +4284,25 @@ fn json_to_value(json: &JsonValue) -> Value {
     }
 }
 
-/// Maximum field count whose lazy value slots live inline inside [`OwnedMessage`].
+/// Maximum field count of a message whose lazy value slots live inline in
+/// [`OwnedMessage`] (`[OnceLock<Value>; 2]`) rather than in its boxed slice.
 const OWNED_MESSAGE_INLINE_MAX: usize = 2;
-
-/// Owned JSON message with lazy per-field conversion stored inline for up to two fields.
-struct OwnedMessageInline {
-    fields: serde_json::Map<String, JsonValue>,
-    values: [OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX],
-}
-
-impl OwnedMessageInline {
-    fn field(&self, key: &str) -> Option<Value> {
-        let (index, (_, json)) = self
-            .fields
-            .iter()
-            .enumerate()
-            .find(|(_, (name, _))| name.as_str() == key)?;
-        Some(
-            self.values[index]
-                .get_or_init(|| json_to_value(json))
-                .clone(),
-        )
-    }
-}
-
-impl std::fmt::Debug for OwnedMessageInline {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&Value::from_serialize(&self.fields), f)
-    }
-}
-
-impl Object for OwnedMessageInline {
-    fn repr(self: &Arc<Self>) -> ObjectRepr {
-        ObjectRepr::Map
-    }
-
-    fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<Value> {
-        self.field(key)
-    }
-
-    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
-        self.field(key.as_str()?)
-    }
-
-    fn enumerate(self: &Arc<Self>) -> Enumerator {
-        self.mapped_rev_key_value_enumerator(|this| {
-            Box::new(
-                this.fields
-                    .iter()
-                    .zip(this.values.iter())
-                    .map(|((name, json), cell)| {
-                        (
-                            Value::from(name.as_str()),
-                            cell.get_or_init(|| json_to_value(json)).clone(),
-                        )
-                    }),
-            )
-        })
-    }
-
-    fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
-        Some(self.fields.len())
-    }
-}
 
 /// One chat message handed to the template as a map that owns its JSON and
 /// converts a field at its first read, so a message the caller hands over
 /// is not copied into a map of the template engine: a template reads two or
 /// three fields of a message and the rest is never converted. It reads as
 /// the converted map does: the same keys in the same order, the same values.
-struct OwnedMessage {
+struct OwnedMessage<S = Box<[OnceLock<Value>]>> {
     fields: serde_json::Map<String, JsonValue>,
-    values: Box<[OnceLock<Value>]>,
+    values: S,
 }
 
 impl OwnedMessage {
     fn value(message: JsonValue) -> Value {
         match message {
             JsonValue::Object(fields) if fields.len() <= OWNED_MESSAGE_INLINE_MAX => {
-                Value::from_object(OwnedMessageInline {
+                Value::from_object(OwnedMessage {
                     fields,
                     values: [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
                 })
@@ -4380,7 +4320,9 @@ impl OwnedMessage {
     fn convert(json: &JsonValue) -> Value {
         json_to_value(json)
     }
+}
 
+impl<S: AsRef<[OnceLock<Value>]>> OwnedMessage<S> {
     fn field(&self, key: &str) -> Option<Value> {
         let (index, (_, json)) = self
             .fields
@@ -4388,20 +4330,20 @@ impl OwnedMessage {
             .enumerate()
             .find(|(_, (name, _))| name.as_str() == key)?;
         Some(
-            self.values[index]
-                .get_or_init(|| Self::convert(json))
+            self.values.as_ref()[index]
+                .get_or_init(|| OwnedMessage::convert(json))
                 .clone(),
         )
     }
 }
 
-impl std::fmt::Debug for OwnedMessage {
+impl<S> std::fmt::Debug for OwnedMessage<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(&Value::from_serialize(&self.fields), f)
     }
 }
 
-impl Object for OwnedMessage {
+impl<S: AsRef<[OnceLock<Value>]> + Send + Sync + 'static> Object for OwnedMessage<S> {
     fn repr(self: &Arc<Self>) -> ObjectRepr {
         ObjectRepr::Map
     }
@@ -4420,17 +4362,14 @@ impl Object for OwnedMessage {
     /// looks no key up.
     fn enumerate(self: &Arc<Self>) -> Enumerator {
         self.mapped_rev_key_value_enumerator(|this| {
-            Box::new(
-                this.fields
-                    .iter()
-                    .zip(this.values.iter())
-                    .map(|((name, json), cell)| {
-                        (
-                            Value::from(name.as_str()),
-                            cell.get_or_init(|| Self::convert(json)).clone(),
-                        )
-                    }),
-            )
+            Box::new(this.fields.iter().zip(this.values.as_ref().iter()).map(
+                |((name, json), cell)| {
+                    (
+                        Value::from(name.as_str()),
+                        cell.get_or_init(|| OwnedMessage::convert(json)).clone(),
+                    )
+                },
+            ))
         })
     }
 

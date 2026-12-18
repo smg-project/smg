@@ -481,7 +481,8 @@ fn owned_message_inline_preserves_order_unread_fields_and_parity() {
 
     let tpl = "{% for m in messages %}\
                R={{ m.get('role', '-') }}|M={{ m.get('missing', 'none') }}|\
-               K={% for k, v in m|items %}{{ k }}={{ v }},{% endfor %}|D={{ m }}\n\
+               K={% for k, v in m|items %}{{ k }}={{ v }},{% endfor %}|\
+               REV={{ m|reverse|list }}|D={{ m }}\n\
                {% endfor %}";
     let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
     let messages = vec![
@@ -527,8 +528,8 @@ fn owned_message_inline_converts_fields_lazily() {
             "unused": { "a": [1, 2, 3] },
         }));
         let inline = msg
-            .downcast_object_ref::<OwnedMessageInline>()
-            .expect("two-field message uses OwnedMessageInline");
+            .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+            .expect("two-field message uses inline OwnedMessage");
         let (out, _) = render_values(
             env,
             vec![msg.clone()],
