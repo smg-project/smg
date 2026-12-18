@@ -4,11 +4,11 @@ In every package, each `.rs` file under `tests` is loaded by a target of the
 package: the library, a binary, a test program, a bench or an example, as the
 manifest names it or as cargo finds it by itself where the manifest leaves that
 on (see `targets_of`). A file that no target loads is built by nobody, and its
-cases run nowhere. A `mod` line or an `include!` that stands under a never-true cfg (such as
-`cfg(any())` or `cfg(false)`), and a test file that opens with one, is a fault.
-Any other cfg loads its file, and a `mod` line each file that a `cfg_attr`
-names under a cfg that can hold, so a test file under a cfg that no CI job
-builds stays out of this check's reach. No macro
+cases run nowhere. A never-true cfg (such as `cfg(any())` or `cfg(false)`) that
+keeps a test file out of every target — on a `mod` line, an `include!`, or at
+the test file's head — is a fault. Any other cfg loads its file, and a `mod`
+line each file that a `cfg_attr` names under a cfg that can hold, so a test
+file under a cfg that no CI job builds stays out of this check's reach. No macro
 is expanded: a line that only an expansion writes is not read, and a line in a
 macro's input is, unless `macro_rules!` or `stringify!` quotes it. A file under
 `tests/unit` of a package that the unit rule binds is that rule's alone. The
@@ -265,24 +265,25 @@ def gates_to_tests(attribute):
     return predicate.endswith(")]") and only_in_tests(predicate[:-2])
 
 
-def cfg_value(predicate):
-    """The truth value of a cfg predicate that holds or fails in every build,
-    or None where a build decides it."""
+def cfg_value(predicate, in_test=False):
+    """The truth value of a cfg predicate that holds or fails in every build
+    (or in every `cfg(test)` build where `in_test` is true), or None where a
+    build decides it."""
     if predicate == "false":
         return False
-    if predicate == "true":
+    if predicate == "true" or (in_test and predicate == "test"):
         return True
     if predicate.startswith("not(") and predicate.endswith(")"):
         spans = members(predicate, 4, len(predicate) - 1)
         if len(spans) != 1:
             return None
         start, end = spans[0]
-        inner = cfg_value(predicate[start:end])
+        inner = cfg_value(predicate[start:end], in_test)
         return None if inner is None else not inner
     for name in ("all", "any"):
         if predicate.startswith(name + "(") and predicate.endswith(")"):
             spans = members(predicate, len(name) + 1, len(predicate) - 1)
-            values = [cfg_value(predicate[start:end]) for start, end in spans]
+            values = [cfg_value(predicate[start:end], in_test) for start, end in spans]
             if name == "all":
                 if any(value is False for value in values):
                     return False
@@ -293,15 +294,19 @@ def cfg_value(predicate):
     return None
 
 
-def never_holds_code(code):
+def never_holds_code(code, in_test=False):
     """Whether an attribute's blanked content carries a cfg that can never hold."""
     head = CFG_ITEM.match(code)
     if head:
         end = closing(code, head.end() - 1)
         if code[end:].strip():
             return False
-        predicate = "".join(code[head.end() : end - 1].split())
-        return cfg_value(predicate) is False
+        items = members(code, head.end(), end - 1)
+        if len(items) != 1:
+            return False
+        start, stop = items[0]
+        predicate = "".join(code[start:stop].split())
+        return cfg_value(predicate, in_test) is False
     head = CFG_ATTR.match(code)
     if not head:
         return False
@@ -312,21 +317,27 @@ def never_holds_code(code):
     if len(items) < 2:
         return False
     start, stop = items[0]
-    if cfg_value("".join(code[start:stop].split())) is not True:
+    if cfg_value("".join(code[start:stop].split()), in_test) is not True:
         return False
-    return any(never_holds_code(code[begin:finish]) for begin, finish in items[1:])
+    return any(never_holds_code(code[begin:finish], in_test) for begin, finish in items[1:])
 
 
-def never_holds(attribute):
+def never_holds(attribute, in_test=False):
     """Whether an attribute (`#[...]` or `#![...]`) holds a cfg that can never hold."""
     code = blanked(attribute)
-    return never_holds_code(code[code.index("[") + 1 : -1])
+    return never_holds_code(code[code.index("[") + 1 : -1], in_test)
 
 
 def item_head(code, at):
     """Where a path-qualified macro call beginning at `at` starts (before any
-    leading `path::` segments)."""
+    leading `r#` or `path::` segments)."""
     head = at
+    if (
+        head >= 2
+        and code[head - 2 : head] == "r#"
+        and (head == 2 or not (code[head - 3].isalnum() or code[head - 3] == "_"))
+    ):
+        head -= 2
     while True:
         prev = head
         while prev > 0 and code[prev - 1].isspace():
@@ -363,8 +374,9 @@ def attribute_paths(text, code):
     """Each path that an attribute's content (`text`, and `code`, the same
     blanked) gives its module, with whether it gives it under every cfg. A
     `path` attribute gives its own. A `cfg_attr` gives, under its predicate,
-    those of the attributes behind the predicate where the predicate can hold.
-    No predicate and no other attribute gives one."""
+    those of the attributes behind the predicate where the predicate can hold
+    and no sibling disables the item. No predicate and no other attribute gives
+    one."""
     head = PATH_ITEM.match(code)
     if head:
         path = string_at(text, head.end())
@@ -376,12 +388,15 @@ def attribute_paths(text, code):
     if len(items) < 2:
         return []
     start, stop = items[0]
-    if cfg_value("".join(code[start:stop].split())) is False:
+    value = cfg_value("".join(code[start:stop].split()))
+    if value is False:
+        return []
+    if value is None and any(never_holds_code(code[begin:end]) for begin, end in items[1:]):
         return []
     return [
-        (path, False)
+        (path, value is True and always)
         for begin, end in items[1:]
-        for path, _ in attribute_paths(text[begin:end], code[begin:end])
+        for path, always in attribute_paths(text[begin:end], code[begin:end])
     ]
 
 
@@ -571,17 +586,17 @@ class Source:
             None,
         )
 
-    def disabled_gate(self, at):
+    def disabled_gate(self, at, in_test=False):
         """The outermost never-true cfg covering the item at `at` (on an
         enclosing inline module or on the item itself), as (place, text), or None."""
         for head, start, end, _ in self.inline:
             if not start < at < end:
                 continue
             for place, text in self.attribute_spans(head) + self.inner_attributes(start + 1):
-                if never_holds(text):
+                if never_holds(text, in_test):
                     return place, text
         for place, text in self.attribute_spans(at):
-            if never_holds(text):
+            if never_holds(text, in_test):
                 return place, text
         return None
 
@@ -929,7 +944,7 @@ def check_package(package, label, sources, moving=False):
                         f"the cases of {target} run nowhere"
                     )
                 else:
-                    dead = source.disabled_gate(at)
+                    dead = source.disabled_gate(at, in_test=True)
                     if dead is not None:
                         faults.append(
                             f"{label}/{rel}:{source.line(dead[0])}: a never-true cfg switches off "
@@ -969,7 +984,7 @@ def check_package(package, label, sources, moving=False):
             package, disabled_pointers, sources, includes=False, switched_off=switched_off
         )
     masked = set().union(*switched_off.values()) if switched_off else set()
-    faults += disabled_faults(label, switched_off, unit_files)
+    faults += disabled_faults(label, switched_off, unit_files - named)
     for rel in sorted(unit_files):
         if rel == f"{UNIT}/main.rs":
             faults.append(f"{label}/{rel}: cargo reads this file as a test program of its own")
@@ -1007,7 +1022,7 @@ def check_test_files(package, label, sources, bound):
         switched_off=switched_off,
     )
     masked = set().union(*switched_off.values()) if switched_off else set()
-    faults = disabled_faults(label, switched_off, test_files)
+    faults = disabled_faults(label, switched_off, test_files - built)
     for rel in sorted(test_files):
         if rel in built or rel in masked:
             continue
