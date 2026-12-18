@@ -3603,4 +3603,55 @@ mod tests {
             assert_eq!(got, &want[1..], "patch {patch} bytes");
         }
     }
+
+    /// Pure kernel-share gate requires at least two uniform, valid-length frames.
+    #[test]
+    fn can_share_clip_kernels_requires_multiple_uniform_valid_frames() {
+        let good = vec![7u8; 64 * 48 * 3];
+        let short = vec![7u8; 64 * 48 * 3 - 3];
+        let long = vec![7u8; 64 * 48 * 3 + 3];
+        let other = vec![7u8; 32 * 48 * 3];
+        let f_good = RgbFrameRef {
+            width: 64,
+            height: 48,
+            data: &good,
+        };
+        let f_empty = RgbFrameRef {
+            width: 64,
+            height: 48,
+            data: &[],
+        };
+        let f_short = RgbFrameRef {
+            width: 64,
+            height: 48,
+            data: &short,
+        };
+        let f_long = RgbFrameRef {
+            width: 64,
+            height: 48,
+            data: &long,
+        };
+        let f_ragged = RgbFrameRef {
+            width: 32,
+            height: 48,
+            data: &other,
+        };
+
+        assert!(!can_share_clip_kernels::<RgbFrameRef<'_>>(&[]));
+        assert!(!can_share_clip_kernels(&[f_good]));
+        assert!(can_share_clip_kernels(&[f_good, f_good]));
+        assert!(can_share_clip_kernels(&[f_good, f_good, f_good]));
+        assert!(!can_share_clip_kernels(&[f_good, f_empty]));
+        assert!(!can_share_clip_kernels(&[f_good, f_short]));
+        assert!(!can_share_clip_kernels(&[f_good, f_long]));
+        assert!(!can_share_clip_kernels(&[f_good, f_good, f_empty]));
+        assert!(!can_share_clip_kernels(&[f_good, f_good, f_good, f_short]));
+        assert!(!can_share_clip_kernels(&[f_good, f_ragged]));
+
+        let img_a = crate::test_support::lcg_rgb_image(64, 48, 1);
+        let img_b = crate::test_support::lcg_rgb_image(32, 48, 2);
+        assert!(!can_share_clip_kernels(std::slice::from_ref(&img_a)));
+        assert!(can_share_clip_kernels(&[img_a.clone(), img_a.clone()]));
+        assert!(!can_share_clip_kernels(&[img_a, img_b]));
+    }
 }

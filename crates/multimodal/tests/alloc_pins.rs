@@ -2648,6 +2648,41 @@ fn a_glm53_flash_malformed_video_frame_builds_no_resize_kernels() {
         assert!(res.is_err(), "{label}");
         assert_eq!(cnt.large, 0, "{label}: {cnt:?}");
     }
+
+    // A good-frame-0 / empty-frame-1 resized clip must stay on the one-off road
+    // (never admitting a kernel set into KEPT_KERNELS on the first refusal):
+    // a second refusal therefore still builds the kernel (plus Arc on Found::Again),
+    // whereas premature ClipResize admission would cache-hit and allocate far less.
+    let budget_video = PreProcessorConfig::from_json(
+        r#"{"do_resize":true,"video_processor_type":"glm","max_image_tokens":200}"#,
+    )
+    .unwrap();
+    let vproc = spec
+        .vision_processor(&config, &budget_video, Modality::Video)
+        .expect("resized glm53_flash video processor");
+    let valid_frame = vec![19_u8; 647 * 473 * 3];
+    let good0_bad1 = [
+        RgbFrameRef {
+            width: 647,
+            height: 473,
+            data: &valid_frame,
+        },
+        RgbFrameRef {
+            width: 647,
+            height: 473,
+            data: &[],
+        },
+    ];
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (r1, c1) = counted(|| vproc.preprocess_video_rgb(&good0_bad1, &clip).map(drop));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (r2, c2) = counted(|| vproc.preprocess_video_rgb(&good0_bad1, &clip).map(drop));
+    assert!(matches!(r1, Err(TransformError::InvalidShape { .. })));
+    assert!(matches!(r2, Err(TransformError::InvalidShape { .. })));
+    assert!(
+        c2.bytes >= c1.bytes,
+        "good0_bad1 first refusal must not admit into KEPT_KERNELS: first={c1:?} second={c2:?}"
+    );
 }
 
 /// LLaVA-NeXT's one-pass wire of a 1080 x 720 image (five samples of 336 by 336) takes
