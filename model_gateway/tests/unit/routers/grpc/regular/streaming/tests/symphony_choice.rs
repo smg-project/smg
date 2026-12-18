@@ -417,6 +417,22 @@ async fn a_required_choice_returns_no_call_to_a_function_the_request_did_not_dec
     }
 }
 
+#[tokio::test]
+async fn single_tool_call_stops_only_after_the_first_allowed_call() {
+    for family in &FAMILIES {
+        let spec = chat_spec_of(
+            family,
+            &["save_note", "delete_file"],
+            Some(allowed("required", &["save_note"])),
+            false,
+        );
+        let mut frames = by_character(&(family.write)(&[DELETE_FILE, SAVE_NOTE]));
+        *frames.last_mut().unwrap() = complete(0, "length");
+        let said = streamed(&spec, frames).await;
+        assert_said(&said, &[SAVE_NOTE], "tool_calls", &table_of(family));
+    }
+}
+
 /// With parallel calls off, the one call returned is the first the choice allows.
 #[tokio::test]
 async fn one_call_only_keeps_the_first_call_the_choice_allows() {
