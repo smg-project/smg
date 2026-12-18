@@ -110,6 +110,7 @@ pub(crate) fn unlike_the_default(seed: u64, now_micros: u64) -> RequestFacts<'st
         decode_ring_positions: Some(&[22]),
         session_key_from_rid: true,
         held_blocks: 2,
+        decode_kv: None,
     }
 }
 

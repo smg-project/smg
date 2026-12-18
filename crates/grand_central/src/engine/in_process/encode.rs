@@ -565,7 +565,13 @@ impl EncodeLists<'_> {
                 } else {
                     [&live; 2]
                 };
-            let (decodes, _) = decode_records.write_kept(decode_workers, decode_live, decodes);
+            let (decodes, decode_pool) =
+                decode_records.write_kept(decode_workers, decode_live, decodes);
+            let view = decode_live.decode_kv(decode_pool.decode_covered);
+            let facts = &RequestFacts {
+                decode_kv: Some(&view),
+                ..*facts
+            };
             stamp(prefills, decodes, pair.classes, pair.admission);
             // The host's admission was asked between the word's read and
             // this write: where a published state moved meanwhile, the

@@ -826,9 +826,13 @@ impl<'a> PairLists<'a> {
                     let asks = || admission.has_room(at);
                     row.has_room = GatesRead::once(asked_decodes, row.position, asks);
                 };
+                let drawn = decode_live.decode_kv(false);
                 let Err(fallback) = PoolRecords::decide_pair_drawn(
                     spec.engine(),
-                    facts,
+                    &RequestFacts {
+                        decode_kv: Some(&drawn),
+                        ..*facts
+                    },
                     cx,
                     [
                         (prefill_records, (workers, &live, &mut prefill_stamp)),
@@ -894,6 +898,11 @@ impl<'a> PairLists<'a> {
                     }
                     written
                 }
+            };
+            let view = decode_live.decode_kv(decode_facts.decode_covered);
+            let facts = &RequestFacts {
+                decode_kv: Some(&view),
+                ..*facts
             };
             // Exclude the request from the original decode's in-flight count
             // if counted there. Its worker may have moved within the list.

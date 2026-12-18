@@ -3,6 +3,7 @@ use crate::{
     engine::{
         decision::{Pair, Targets},
         framework::Picker,
+        view::DecodeKv,
     },
     stages::{
         pickers::{target_of, Best},
@@ -126,7 +127,11 @@ fn decode_prices_active_kv_after_credit_release() {
     let workers = ["http://a:1", "http://b:2", "http://c:3"]
         .map(|url| worker_with_model_aliases(url, "model", &[], WorkerType::Decode));
     let at = Instant::now() + Duration::from_millis(2);
-    for (third, expected) in [(None, [0.0, 1.0]), (Some(0), [1.0, 0.0])] {
+    for (third, expected) in [
+        (None, [0.0, 1.0]),
+        (Some(0), [1.0, 0.0]),
+        (Some(128_000), [0.0, 1.0]),
+    ] {
         let records = PoolRecords::new(&workers, &spec, &clock);
         let reports = [
             (3, 0.65, Some(128_000)),
@@ -150,8 +155,13 @@ fn decode_prices_active_kv_after_credit_release() {
         );
         let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
         let mut rows = Vec::new();
-        let (pool, _) = records.write(&workers, &live, &mut rows);
-        let facts = RequestFacts::default();
+        let claim = records.hold_conversion();
+        let (pool, coverage) = records.write(&workers, &live, &mut rows);
+        let view = live.decode_kv(coverage.decode_covered);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..Default::default()
+        };
         send_to(&ll, &pool[0], 1_000, 84_000);
         assert_eq!(ll.held(pool[0].id), 1);
         let mut scores = [0.0; 2];
@@ -171,6 +181,24 @@ fn decode_prices_active_kv_after_credit_release() {
                 "a missing peer takes the best baseline"
             );
         }
+        if third == Some(128_000) {
+            let mut all = [0.0; 3];
+            ll.score(&facts, pool, &kept(3), &mut all);
+            assert_eq!(
+                (all[0], all[1]),
+                (0.0, 1.0),
+                "all three report under contention"
+            );
+        }
+        drop(claim);
+        let (pool, coverage) = records.write(&workers, &live, &mut rows);
+        let view = live.decode_kv(coverage.decode_covered);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..Default::default()
+        };
+        ll.score_front(&facts, pool, &kept(3), &kept(2), &mut scores);
+        assert_eq!(scores, expected, "conversion leaves the front unchanged");
         for role in [Role::Single, Role::Prefill] {
             pool[0].role = role;
             pool[1].role = role;
@@ -1665,6 +1693,21 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
         }
 
         // Drawn reported pairs over all roles, KV barriers, excess in-flight, and sized/unsized sends.
+        #[derive(Debug)]
+        struct Measured;
+        impl DecodeKv for Measured {
+            fn tokens(&self, slot: std::num::NonZeroU32, pair: bool) -> u32 {
+                if pair && slot.get() == 2 {
+                    80_000
+                } else {
+                    0
+                }
+            }
+        }
+        let req_facts = RequestFacts {
+            decode_kv: Some(&Measured),
+            ..req_facts
+        };
         let mut state = 0x517c_c1b7_2722_0a95_u64 ^ u64::from(limited);
         let mut draw = move |below: u64| {
             state = state
@@ -1698,8 +1741,7 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
             let mut pool = [make_row(0), make_row(1)];
             for row in &mut pool {
                 if row.role == Role::Decode {
-                    row.decode_kv_tokens =
-                        [None, Some((0, false)), Some((80_000, false))][draw(3) as usize];
+                    row.decode_slot = std::num::NonZeroU32::new(draw(3) as u32);
                 }
             }
             for row in &pool {

@@ -93,7 +93,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "position",
                 "load_sampled_at_micros",
                 "engine",
-                "decode_kv_tokens",
+                "decode_slot",
             ],
             wire_only: affinity_record(),
             wire: &[
@@ -145,6 +145,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "ring",
                 "decode_ring_positions",
                 "held_blocks",
+                "decode_kv",
             ],
             wire_only: &["prompt_text"],
             wire: &[
@@ -200,7 +201,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "PoolFacts",
             record: pool_record(),
-            host_only: &["reach", "reported", "engines", "word"],
+            host_only: &["reach", "reported", "decode_covered", "engines", "word"],
             wire_only: &[],
             wire: &[
                 ("pool_size", Type::Uint32),

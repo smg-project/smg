@@ -860,7 +860,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 115 bytes, and the row is
+/// what every decision reads. Its fields take 111 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -934,9 +934,8 @@ pub struct Candidate {
     /// dispatch a row has folded leaves with the newest of its fold.
     /// In-process only; the wire carries the row's age.
     pub load_sampled_at_micros: u64,
-    /// Active KV tokens and pool coverage on a transient decode row. A
-    /// two-row comparison can establish its own coverage on a fresh draw.
-    pub(crate) decode_kv_tokens: Option<(u32, bool)>,
+    /// Position in the worker snapshot borrowed by this decision.
+    pub(crate) decode_slot: Option<std::num::NonZeroU32>,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,
@@ -1011,6 +1010,11 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// A reporting decode worker needs a verified KV measurement.
+    pub(crate) fn decode_comparable(&self) -> bool {
+        self.role != Role::Decode || self.decode_slot.is_some()
+    }
+
     /// A record of a worker that can be sent to, for a caller that makes
     /// records by hand: its status is ready and no other health bit is set,
     /// both admission bits are open, and it is an engine of its own
@@ -1245,6 +1249,12 @@ impl SessionCountedUnder {
             self.name(&side(Phase::Decode), decode),
         ]
     }
+}
+
+/// Snapshot-backed decode work. Only the in-process host lends this view.
+pub(crate) trait DecodeKv: std::fmt::Debug + Send + Sync {
+    /// The count for a comparable pair or a fully covered pool, else zero.
+    fn tokens(&self, slot: std::num::NonZeroU32, pair: bool) -> u32;
 }
 
 /// One request as a decision sees it. Borrowed from the host for the
@@ -1510,6 +1520,8 @@ pub struct RequestFacts<'a> {
     /// prompt. A count of blocks, since it fills the two bytes the facts
     /// had spare: a count of tokens would grow them. No frame carries it.
     pub(crate) held_blocks: u16,
+    /// Worker-owned measurements for the decode side of this decision.
+    pub(crate) decode_kv: Option<&'a dyn DecodeKv>,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.
@@ -2013,6 +2025,8 @@ pub struct PoolFacts<'a> {
     /// than the ranks leave room for, every row is asked, that row with them,
     /// and the decision is the whole pass's. In-process only.
     pub reported: bool,
+    /// All reporting decode peers have comparable measurements.
+    pub(crate) decode_covered: bool,
     /// The pool's engines, where the host lists them ([`Engines`]): the
     /// candidates are then the rows the list's positions name. Empty by
     /// default, and every decision then reads rows alone.

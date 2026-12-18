@@ -307,13 +307,6 @@ impl LeastLoad {
         }
     }
 
-    /// A draw compares only the two workers it selected. Its answer is the
-    /// same before and after the host converts the whole pool.
-    #[inline]
-    fn comparable(c: &Candidate) -> bool {
-        c.role != Role::Decode || c.decode_kv_tokens.is_some()
-    }
-
     /// The token-work a reporting row owes: its report's queued and running
     /// work plus the credit of the sends since that report.
     #[inline(always)]
@@ -329,10 +322,8 @@ impl LeastLoad {
         let tokens =
             sent.tokens + u64::from(sent.unsized_requests) * u64::from(self.mean_prefill_tokens);
         let work = self.credit_work(r, facts.in_flight(c), tokens, u64::from(sent.requests));
-        let floor = match c.decode_kv_tokens {
-            Some((tokens, covered)) if c.role == Role::Decode && (covered || pair_covered) => {
-                tokens
-            }
+        let floor = match (c.role, c.decode_slot, facts.decode_kv) {
+            (Role::Decode, Some(slot), Some(view)) => view.tokens(slot, pair_covered),
             _ => 0,
         };
         self.owed_work(r, work, floor)
@@ -444,7 +435,7 @@ impl LeastLoad {
                 self.default_throughput
             }
         };
-        let covered = Self::comparable(c0) && Self::comparable(c1);
+        let covered = c0.decode_comparable() && c1.decode_comparable();
         let owed = |c, r| self.owed_of(facts, c, r, sends, covered);
         Self::normalize_pair(
             self.wait_of(r0, owed(c0, r0), drain(c0, s0, s1)),
@@ -473,11 +464,7 @@ impl LeastLoad {
         // waits on it. No allocation. Rows that wait for the mean rate or the
         // peer baseline are costed after the walk, once that is known.
         let mut walked = Walked::default();
-        let comparable = |i: u32| {
-            let row = &candidates[i as usize];
-            Self::comparable(row) || load(row).is_none()
-        };
-        let pair_covered = matches!(*kept, [a,b] if comparable(a) && comparable(b));
+        let pair_covered = matches!(*kept, [a,b] if candidates[a as usize].decode_comparable() && candidates[b as usize].decode_comparable());
         if self.sent.limited() {
             let pass = self.sent.pass(facts);
             let sends = pass.rows();

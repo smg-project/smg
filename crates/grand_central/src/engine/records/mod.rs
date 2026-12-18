@@ -50,7 +50,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
-    load::state::{DecodeKv, LoadSnapshot},
+    load::state::LoadSnapshot,
     runtime::{published_word, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
@@ -259,7 +259,33 @@ thread_local! {
     pub(crate) static RECORDS_WRITTEN: Cell<u32> = const { Cell::new(0) };
 }
 
+/// Borrow the exact snapshot a decision used to write the rows. A draw
+/// knows only its selected workers. Wider decisions use the pool's coverage.
+#[derive(Debug)]
+pub(crate) struct DecodeView<'a> {
+    loads: Option<&'a LoadSnapshot>,
+    covered: bool,
+}
+
+impl super::view::DecodeKv for DecodeView<'_> {
+    fn tokens(&self, slot: std::num::NonZeroU32, pair: bool) -> u32 {
+        if self.covered || pair {
+            self.loads.map_or(0, |loads| loads.decode_tokens(slot))
+        } else {
+            0
+        }
+    }
+}
+
 impl<'a> Live<'a> {
+    /// A decision's measurements, borrowed through scoring only.
+    pub(crate) fn decode_kv(&self, covered: bool) -> DecodeView<'a> {
+        DecodeView {
+            loads: self.loads.map(Arc::as_ref),
+            covered,
+        }
+    }
+
     /// These reads with each row's overload bit taken from `verdicts` for
     /// the workers of `role` they judge.
     #[must_use]
@@ -492,7 +518,7 @@ impl<'a> Live<'a> {
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
         self.object_as::<REST>(None, worker, row);
-        self.report_and_age(worker, row)
+        self.report_and_age(worker, row, &mut true)
     }
 
     /// [`Self::write`] for a record not at rest whose list stands: with
@@ -506,7 +532,7 @@ impl<'a> Live<'a> {
         row: &mut Candidate,
     ) -> bool {
         self.object_as::<false>(Some(state), worker, row);
-        self.report_and_age(worker, row)
+        self.report_and_age(worker, row, &mut true)
     }
 
     /// The report half of a record written alone, and whether the worker
@@ -516,10 +542,10 @@ impl<'a> Live<'a> {
     /// snapshot only until one decision converts its list's reports, and
     /// the question cost two or three instructions a record.
     #[inline(always)]
-    fn report_and_age(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
+    fn report_and_age(&self, worker: &dyn Worker, row: &mut Candidate, covered: &mut bool) -> bool {
         let reported = self
             .loads
-            .is_some_and(|loads| report_into(worker, loads, self.clock, row, None));
+            .is_some_and(|loads| report_into(worker, loads, self.clock, row, covered));
         self.stamp(row);
         reported
     }
@@ -712,18 +738,13 @@ fn report_into(
     loads: &LoadSnapshot,
     clock: &DecisionClock,
     row: &mut Candidate,
-    index: Option<(&mut DecodeKv, usize)>,
+    covered: &mut bool,
 ) -> bool {
     let (report, sampled_at) = if row.role == Role::Decode {
-        let Some((report, at, tokens)) = loads.decode_report(worker) else {
+        let Some((report, at, slot)) = loads.decode_report(worker, covered) else {
             return false;
         };
-        if let Some((index, size)) = index {
-            index.record(size, row.position as usize, tokens);
-        } else {
-            // A draw can compare two reports before a whole pool is converted.
-            row.decode_kv_tokens = tokens.map(|tokens| (tokens, false));
-        }
+        row.decode_slot = slot;
         (report, at)
     } else if let Some(report) = loads.report_or_kept(worker.url()) {
         report
@@ -845,7 +866,8 @@ struct Reported {
     /// snapshot holds one, its report with the sample's instant on the
     /// engine's clock. No report age and no value a worker object says.
     rows: Box<[Candidate]>,
-    decode_kv: DecodeKv,
+    /// Coverage of reporting decode peers, independent of report ages.
+    decode_covered: bool,
     /// Whether every worker carries a report ([`PoolFacts::reported`]).
     all: bool,
     /// The list's signal cells from the snapshot's reports
@@ -859,16 +881,6 @@ struct Reported {
 }
 
 impl Reported {
-    /// Attach the worker column only to a decision's transient row. The
-    /// cached candidate holds no measurement and the pool owns no worker.
-    #[inline]
-    fn for_decision(&self, mut row: Candidate) -> Candidate {
-        if row.role == Role::Decode {
-            row.decode_kv_tokens = self.decode_kv.at(row.position as usize);
-        }
-        row
-    }
-
     /// Whether the rows are those of `loads`.
     #[inline]
     fn is_of(&self, loads: &Arc<LoadSnapshot>) -> bool {
@@ -1658,6 +1670,12 @@ impl PoolRecords {
         self.conversions.load(Ordering::Relaxed)
     }
 
+    /// Hold the conversion claim while another decision writes the pool.
+    #[cfg(all(test, feature = "in-process"))]
+    pub(crate) fn hold_conversion(&self) -> impl Drop + '_ {
+        self.converting.lock()
+    }
+
     /// The pool's facts beside its records: `reported` is whether every
     /// record written carries a report. They lend the list's own word where
     /// `live` holds it ([`Live::turning`]), written here, where the facts
@@ -1672,6 +1690,7 @@ impl PoolRecords {
             zones: &[],
             reach: 0,
             reported,
+            decode_covered: false,
             engines: Engines::new(self.number, &self.engine_rows, &self.engine_ends),
             word: live.word,
         }
@@ -1824,6 +1843,7 @@ impl PoolRecords {
             keyed: !REST && live.counted_key.is_some(),
             sessions: !REST && live.row.sessions(),
         };
+        let mut decode_covered = true;
         let reported = match live.loads {
             Some(loads) => {
                 let held = self.reported.load();
@@ -1850,6 +1870,7 @@ impl PoolRecords {
                                 workers, live, rows, stands, counted, reported, of,
                             );
                         }
+                        decode_covered = reported.decode_covered;
                         reported.all
                     }
                     // Another decision is converting, or this one holds a
@@ -1865,10 +1886,9 @@ impl PoolRecords {
                             let state = counted
                                 .and_then(|states| states.get(fixed.position as usize))
                                 .map(|state| state.as_ref());
-                            all &= match state {
-                                Some(state) => live.write_counted(state, worker.as_ref(), &mut row),
-                                None => live.write::<REST>(worker.as_ref(), &mut row),
-                            };
+                            live.object_as::<REST>(state, worker.as_ref(), &mut row);
+                            all &=
+                                live.report_and_age(worker.as_ref(), &mut row, &mut decode_covered);
                             row
                         }));
                         all
@@ -1913,7 +1933,9 @@ impl PoolRecords {
                 self.fixed.is_empty()
             }
         };
-        (rows.as_mut_slice(), self.facts(live, reported))
+        let mut facts = self.facts(live, reported);
+        facts.decode_covered = decode_covered;
+        (rows.as_mut_slice(), facts)
     }
 
     /// [`Self::write_over`]'s write from `reported`, the list's rows of the
@@ -1952,8 +1974,8 @@ impl PoolRecords {
             rows.clear();
             if let Some(states) = counted {
                 rows.extend(reported.rows.iter().zip(workers).zip(states).map(
-                    |((record, worker), state)| {
-                        let mut row = reported.for_decision(*record);
+                    |((reported, worker), state)| {
+                        let mut row = *reported;
                         live.object_as::<REST>(Some(state.as_ref()), worker.as_ref(), &mut row);
                         if AGED {
                             live.stamp(&mut row);
@@ -1962,8 +1984,8 @@ impl PoolRecords {
                     },
                 ));
             } else {
-                rows.extend(reported.rows.iter().zip(workers).map(|(record, worker)| {
-                    let mut row = reported.for_decision(*record);
+                rows.extend(reported.rows.iter().zip(workers).map(|(reported, worker)| {
+                    let mut row = *reported;
                     live.object_as::<REST>(None, worker.as_ref(), &mut row);
                     if AGED {
                         live.stamp(&mut row);
@@ -2106,8 +2128,11 @@ impl PoolRecords {
     ///   ([`Reported::outlasts`]) converts nothing and counts nothing: for
     ///   the rows read as `held` and for those found under the claim.
     ///
-    /// One lookup per address, once per snapshot and list. The rows and
-    /// optional decode column each allocate once and publish together.
+    /// The conversion is one look-up of each worker's address, one
+    /// conversion of each report and one allocation of the rows, left in the
+    /// slot by one atomic store of the whole value: the one allocation of a
+    /// decision over records once its thread's buffer has grown, at most
+    /// once a published snapshot a list, by one decision.
     #[inline(never)]
     fn convert(
         &self,
@@ -2140,7 +2165,7 @@ impl PoolRecords {
             return None;
         }
         let mut all = true;
-        let mut decode_kv = DecodeKv::default();
+        let mut decode_covered = true;
         let rows = self
             .fixed
             .iter()
@@ -2152,7 +2177,7 @@ impl PoolRecords {
                     loads,
                     live.clock,
                     &mut row,
-                    Some((&mut decode_kv, workers.len())),
+                    &mut decode_covered,
                 );
                 row
             })
@@ -2167,7 +2192,7 @@ impl PoolRecords {
             snapshot: Arc::downgrade(loads),
             since_micros: live.now_micros,
             rows,
-            decode_kv,
+            decode_covered,
             all,
             cells,
             serial: serial(),
@@ -2540,11 +2565,11 @@ impl<'a> Singly<'a> {
             .held
             .as_deref()
             .and_then(|held| held.as_deref())
-            .and_then(|reported| reported.rows.get(at).map(|row| reported.for_decision(*row)));
+            .and_then(|reported| reported.rows.get(at));
         let state = if REST { None } else { self.state_at(at) };
         match reported {
             Some(reported) => {
-                *row = reported;
+                *row = *reported;
                 self.live.object_as::<REST>(state, worker.as_ref(), row);
                 self.live.age(row);
             }

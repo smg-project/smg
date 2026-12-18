@@ -37,6 +37,7 @@
 #[cfg(any(test, feature = "test-util"))]
 use std::collections::HashMap;
 use std::{
+    num::NonZeroU32,
     ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -115,7 +116,7 @@ pub(super) struct Reading {
     local_at_sample: Option<usize>,
     state: SampleState,
     busy: bool,
-    decode_kv: Option<u32>,
+    decode_slot: Option<NonZeroU32>,
 }
 
 impl Reading {
@@ -131,13 +132,17 @@ impl Reading {
             local_at_sample: None,
             state,
             busy,
-            decode_kv: None,
+            decode_slot: None,
         }
     }
 
-    fn measure_decode(&mut self, worker: &dyn Worker) {
+    /// Assign a slot only to a comparable decode measurement.
+    fn measure_decode(&mut self, worker: &dyn Worker, counts: &mut DecodeCounts) {
         if worker.worker_type() == &WorkerType::Decode {
-            self.decode_kv = self.load.decode_active_kv_tokens(&worker.metadata().spec);
+            self.decode_slot = self
+                .load
+                .decode_active_kv_tokens(&worker.metadata().spec)
+                .and_then(|tokens| counts.insert(tokens));
         }
     }
 
@@ -265,34 +270,48 @@ pub struct LoadSample<'a> {
     pub starting: bool,
 }
 
-/// A snapshot's decode measurements in pool order. A draw compares only
-/// its two reports. A wider decision needs coverage of every reporting peer
-/// so it can price a restricted front without looking at the rest.
-#[derive(Debug, Default)]
-pub struct DecodeKv {
-    rows: Vec<Option<u32>>,
-    incomplete: bool,
+/// One-based positions in this snapshot let scorers read just the rows
+/// they price, even on a draw before the pool has converted its reports.
+/// Pages are shared with older snapshots until written. Vacant positions
+/// link to the next vacant position (zero ends the list), so storage follows
+/// peak concurrent measurements rather than the number of publications.
+#[derive(Clone, Default)]
+struct DecodeCounts {
+    pages: Arc<Vec<Arc<[u32; 256]>>>,
+    used: u32,
+    free: Option<NonZeroU32>,
 }
 
-impl DecodeKv {
-    /// Record a reporting row during conversion. Reserve the full column
-    /// on the first measurement, leaving pools without measurements empty.
-    pub fn record(&mut self, size: usize, position: usize, tokens: Option<u32>) {
-        if tokens.is_none() {
-            self.incomplete = true;
-            return;
+impl DecodeCounts {
+    /// Copy at most the directory and the touched page on a shared write.
+    fn cell(&mut self, slot: NonZeroU32) -> &mut u32 {
+        let i = (slot.get() - 1) as usize;
+        let pages = Arc::make_mut(&mut self.pages);
+        if i / 256 == pages.len() {
+            pages.push(Arc::new([0; 256]));
         }
-        if self.rows.is_empty() {
-            self.rows.resize(size, None);
-        }
-        self.rows[position] = tokens;
+        &mut Arc::make_mut(&mut pages[i / 256])[i % 256]
     }
 
-    /// This row's count and whether every reporting peer is comparable.
-    pub fn at(&self, position: usize) -> Option<(u32, bool)> {
-        self.rows
-            .get(position)?
-            .map(|tokens| (tokens, !self.incomplete))
+    /// Reuse a withdrawn position before growing the column.
+    fn insert(&mut self, tokens: u32) -> Option<NonZeroU32> {
+        let slot = if let Some(slot) = self.free {
+            self.free = NonZeroU32::new(*self.cell(slot));
+            slot
+        } else {
+            self.used = self.used.checked_add(1)?;
+            NonZeroU32::new(self.used)?
+        };
+        *self.cell(slot) = tokens;
+        Some(slot)
+    }
+
+    /// Every replacement and eviction retires the old sample's position.
+    fn remove(&mut self, entry: &LoadEntry) {
+        if let Some(slot) = entry.sample.as_ref().and_then(|s| s.decode_slot) {
+            *self.cell(slot) = self.free.map_or(0, NonZeroU32::get);
+            self.free = Some(slot);
+        }
     }
 }
 
@@ -300,6 +319,7 @@ impl DecodeKv {
 #[derive(Clone, Default)]
 pub struct LoadSnapshot {
     entries: PersistentMap<LoadEntry>,
+    counts: DecodeCounts,
 }
 
 impl std::fmt::Debug for LoadSnapshot {
@@ -357,18 +377,33 @@ impl LoadSnapshot {
             .then_some((sample.load.as_ref(), sample.sampled_at))
     }
 
-    /// The scoring report and its decode measurement. Only the worker that
+    /// Active KV tokens at a position returned by [`Self::decode_report`]
+    /// on this same snapshot.
+    #[inline]
+    pub fn decode_tokens(&self, slot: NonZeroU32) -> u32 {
+        let i = (slot.get() - 1) as usize;
+        self.counts
+            .pages
+            .get(i / 256)
+            .map_or(0, |page| page[i % 256])
+    }
+
+    /// The scoring report and its decode position. Only the worker that
     /// published a report can use its count, even if its URL was reused.
+    /// A reporting peer without a measurement clears the pool's coverage.
+    /// This also applies when a reader cannot reuse a converted pool.
     pub fn decode_report(
         &self,
         worker: &dyn Worker,
-    ) -> Option<(&WorkerLoadResponse, Instant, Option<u32>)> {
+        covered: &mut bool,
+    ) -> Option<(&WorkerLoadResponse, Instant, Option<NonZeroU32>)> {
         let entry = self.entries.get(worker.url())?;
         let sample = entry.sample.as_ref().filter(|s| s.scored())?;
-        let tokens = sample
-            .decode_kv
+        let slot = sample
+            .decode_slot
             .filter(|_| ptr::addr_eq(entry.source.as_ptr(), worker));
-        Some((&sample.load, sample.sampled_at, tokens))
+        *covered &= slot.is_some();
+        Some((&sample.load, sample.sampled_at, slot))
     }
 
     /// The live or retained report only if `worker` produced it. The registry
@@ -433,6 +468,7 @@ impl LoadSnapshot {
     ) -> Arc<Self> {
         let published_at = Instant::now();
         let publication = next_publication();
+        let mut counts = DecodeCounts::default();
         let entries = loads
             .into_iter()
             .map(|(url, load)| {
@@ -443,7 +479,7 @@ impl LoadSnapshot {
                 let at = load.sampled_at.unwrap_or(published_at);
                 let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
                 if let Some(worker) = source.upgrade() {
-                    sample.measure_decode(worker.as_ref());
+                    sample.measure_decode(worker.as_ref(), &mut counts);
                 }
                 let entry = LoadEntry {
                     source,
@@ -453,7 +489,7 @@ impl LoadSnapshot {
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
-        Arc::new(Self { entries })
+        Arc::new(Self { entries, counts })
     }
 }
 
@@ -526,7 +562,10 @@ impl TestFeed {
                 (Arc::<str>::from(url), entry)
             })
             .collect();
-        self.0.send_replace(Arc::new(LoadSnapshot { entries }));
+        self.0.send_replace(Arc::new(LoadSnapshot {
+            entries,
+            ..Default::default()
+        }));
     }
 
     /// Publish `loads` while reconciling each worker's `local_at_sample`
@@ -560,7 +599,10 @@ impl TestFeed {
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
-        self.0.send_replace(Arc::new(LoadSnapshot { entries }));
+        self.0.send_replace(Arc::new(LoadSnapshot {
+            entries,
+            ..Default::default()
+        }));
     }
 }
 
@@ -678,7 +720,6 @@ impl<G: Generation> LoadState<G> {
     fn read_baselines(outcomes: &mut [(Arc<dyn Worker>, LoadOutcome)]) {
         for (worker, outcome) in outcomes {
             if let LoadOutcome::Report(report) = outcome {
-                report.measure_decode(worker.as_ref());
                 worker.enable_load_timeline();
                 report.local_at_sample =
                     reconcile_local_at_sample(worker, &report.load, report.sampled_at);
@@ -709,6 +750,7 @@ impl<G: Generation> LoadState<G> {
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
                 LoadOutcome::Report(mut report) => {
+                    report.measure_decode(worker.as_ref(), &mut snapshot.counts);
                     worker.record_running_window(&report.load);
                     let earlier = snapshot
                         .entries
@@ -744,6 +786,7 @@ impl<G: Generation> LoadState<G> {
                         }
                     } else {
                         replaced.extend(old.engine_row());
+                        snapshot.counts.remove(old);
                         snapshot.entries.remove(url);
                         changed = true;
                     }
@@ -757,6 +800,7 @@ impl<G: Generation> LoadState<G> {
                 sample,
             };
             snapshot.entries.upsert(url, entry, |old| {
+                snapshot.counts.remove(old);
                 if withdrawn || !old.came_from(&worker) {
                     replaced.extend(old.engine_row());
                 }
@@ -837,6 +881,7 @@ impl<G: Generation> LoadState<G> {
                 if let Some(load) = entry.engine_load() {
                     ended.push((Arc::clone(worker), Some(Arc::clone(load))));
                 }
+                snapshot.counts.remove(entry);
                 snapshot.entries.remove(url);
                 changed = true;
             }
@@ -861,6 +906,7 @@ impl<G: Generation> LoadState<G> {
                 if current {
                     changed |= entry.sample.as_mut().is_some_and(|s| s.retain(None));
                 } else {
+                    snapshot.counts.remove(entry);
                     replaced.extend(entry.engine_row());
                     changed = true;
                 }
@@ -1360,6 +1406,47 @@ mod tests {
             assert_eq!(listed, ranks, "{pinned:?} of {width}");
             assert!(starts_idle(&start), "{pinned:?} of {width}");
         }
+    }
+
+    #[test]
+    fn decode_slots_survive_reuse_in_a_newer_snapshot() {
+        let (registry, state) = setup();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://decode:1")
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let publish = |usage| {
+            let mut load = one_rank_load(0, usage, 0.0);
+            load.loads[0].max_total_num_tokens = 128_000;
+            let _ = state.publish(vec![(
+                Arc::clone(&worker),
+                LoadOutcome::report(Arc::new(load)),
+            )]);
+            let snapshot = state.snapshot();
+            let mut covered = true;
+            let (_, _, slot) = snapshot
+                .decode_report(worker.as_ref(), &mut covered)
+                .unwrap();
+            assert!(covered);
+            (snapshot, slot.unwrap())
+        };
+        let (old, before) = publish(0.75);
+        let _ = state.publish(vec![(Arc::clone(&worker), Empty)]);
+        let (new, after) = publish(0.25);
+        assert_eq!(before, after);
+        assert_eq!(old.decode_tokens(before), 96_000);
+        assert_eq!(new.decode_tokens(after), 32_000);
+        let other = ready_worker(worker.url(), "m");
+        let mut covered = true;
+        assert!(old
+            .decode_report(other.as_ref(), &mut covered)
+            .unwrap()
+            .2
+            .is_none());
+        assert!(!covered);
     }
 
     #[test]
