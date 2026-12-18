@@ -546,3 +546,123 @@ def test_resident_token_change_during_backoff_emits_immediately():
     grown = recorder.heartbeats()
     assert len(grown) == 1
     assert grown[0].load.num_resident_tokens == 256
+
+
+def test_snapshot_load_source_reads_once_per_tick_and_per_rank_on_stamp():
+    clock = Clock()
+    single_reads: list[int | None] = []
+    snapshot_reads = 0
+    loads = {rank: _record(running_requests=rank + 1, token_usage=0.25) for rank in range(4)}
+
+    def read_one(rank):
+        single_reads.append(rank)
+        return loads.get(rank)
+
+    def read_snapshot():
+        nonlocal snapshot_reads
+        snapshot_reads += 1
+        snap = dict(loads)
+        return snap.get
+
+    source = load_record.SnapshotLoadSource(read_one, read_snapshot)
+    recorder = load_record.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=False,
+        ranks=(0, 1, 2, 3),
+        clock=clock,
+    )
+    # No tracked rank is eligible before the first batch: snapshot() must not be called.
+    assert recorder.heartbeats() == []
+    assert snapshot_reads == 0
+
+    # stamp() uses single-rank reads outside sweeps.
+    for rank in range(4):
+        stamped = recorder.stamp(_batch(10 + rank, rank=rank))
+        assert stamped.load.running_requests == rank + 1
+    assert single_reads == [0, 1, 2, 3]
+    assert snapshot_reads == 0
+
+    # Idle tick and due heartbeat tick each take exactly one snapshot across all 4 ranks.
+    clock.now += 0.1
+    assert recorder.heartbeats() == []
+    assert snapshot_reads == 1
+    clock.now += 0.9
+    beats = recorder.heartbeats()
+    assert [(b.dp_rank, b.load.running_requests) for b in beats] == [(0, 1), (1, 2), (2, 3), (3, 4)]
+    assert snapshot_reads == 2
+    assert single_reads == [0, 1, 2, 3]
+
+
+def test_snapshot_load_source_outage_is_read_once_per_tick_and_recovers(caplog):
+    clock = Clock()
+    failing = True
+    snapshot_calls = 0
+    loads = {0: _record(running_requests=1), 1: _record(running_requests=2)}
+
+    def read_snapshot():
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        if failing:
+            raise RuntimeError("snapshot broken")
+        return loads.get
+
+    source = load_record.SnapshotLoadSource(lambda rank: loads.get(rank), read_snapshot)
+    recorder = load_record.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=(0, 1),
+        clock=clock,
+    )
+    with caplog.at_level(logging.DEBUG, logger=load_record.logger.name):
+        assert recorder.heartbeats() == []
+        clock.now += 0.1
+        assert recorder.heartbeats() == []
+        failing = False
+        clock.now += 0.1
+        recovered = recorder.heartbeats()
+
+    assert snapshot_calls == 3
+    assert [(b.dp_rank, b.load.running_requests) for b in recovered] == [(0, 1), (1, 2)]
+    assert len(_messages(caplog, logging.WARNING)) == 2
+    assert _messages(caplog, logging.DEBUG) == [
+        "load record unavailable for rank 0 (2 in a row)",
+        "load record unavailable for rank 1 (2 in a row)",
+    ]
+    assert _messages(caplog, logging.INFO) == [
+        "load record for rank 0 available again after 2 failed read(s)",
+        "load record for rank 1 available again after 2 failed read(s)",
+    ]
+
+
+def test_snapshot_lookup_failure_for_one_rank_does_not_drop_sibling_ranks(caplog):
+    clock = Clock()
+
+    def read_snapshot():
+        def lookup(rank):
+            if rank == 1:
+                raise ValueError("corrupt rank 1")
+            return _record(running_requests=rank + 1)
+
+        return lookup
+
+    source = load_record.SnapshotLoadSource(lambda rank: None, read_snapshot)
+    recorder = load_record.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=(0, 1, 2),
+        clock=clock,
+    )
+    with caplog.at_level(logging.WARNING, logger=load_record.logger.name):
+        beats = recorder.heartbeats()
+    assert [(b.dp_rank, b.load.running_requests) for b in beats] == [(0, 1), (2, 3)]
+    assert len(_messages(caplog, logging.WARNING)) == 1
+    assert "rank 1" in _messages(caplog, logging.WARNING)[0]

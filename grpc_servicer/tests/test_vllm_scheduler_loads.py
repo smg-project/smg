@@ -354,3 +354,39 @@ def test_supports_load_records_distinguishes_disabled_from_empty_snapshots(dp4):
     no_ranks = engine([NS(last_scheduler_stats_dict={0: stats()})])
     del no_ranks.logger_manager.engine_indexes
     assert loads.supports_load_records(no_ranks) is False
+
+
+@pytest.mark.parametrize("shape", ["aggregated_logger", "per_engine_loggers"])
+def test_single_rank_get_loads_reads_only_the_requested_rank(shape):
+    """Filtering GetLoads to one dp_rank must do an O(1) lookup, not collect every rank."""
+    from collections.abc import Mapping
+
+    class CountingMapping(Mapping):
+        def __init__(self, data):
+            self._data = dict(data)
+            self.lookups = 0
+
+        def __getitem__(self, key):
+            self.lookups += 1
+            return self._data[key]
+
+        def __iter__(self):
+            return iter(self._data)
+
+        def __len__(self):
+            return len(self._data)
+
+    ranks = tuple(range(8))
+    raw = {rank: stats(rank + 1, rank, (rank + 1) / 10.0) for rank in ranks}
+    if shape == "aggregated_logger":
+        counted = CountingMapping(raw)
+        logger = NS(last_scheduler_stats_dict=counted)
+    else:
+        counted = CountingMapping(
+            {rank: NS(last_scheduler_stats=value) for rank, value in raw.items()}
+        )
+        logger = NS(per_engine_stat_loggers=counted)
+
+    result = loads.build_loads_response(engine([logger], ranks), pb.GetLoadsRequest(dp_rank=3))
+    assert [(item.dp_rank, item.num_running_reqs) for item in result.loads] == [(3, 4)]
+    assert counted.lookups == 1

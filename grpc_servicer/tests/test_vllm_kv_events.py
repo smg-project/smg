@@ -331,7 +331,9 @@ async def test_servicer_hands_its_load_record_to_the_relay():
     def load_record(dp_rank):
         return None
 
-    servicer = SimpleNamespace(_kv_events_config=config, engine=object(), _load_record=load_record)
+    servicer = SimpleNamespace(
+        _kv_events_config=config, engine=object(), _load_source=lambda: load_record
+    )
     context = SimpleNamespace()
     request = common_pb2.SubscribeKvEventsRequest(
         start_sequence_number=0, load_records_before_first_batch=True
@@ -397,7 +399,9 @@ async def test_servicer_serves_loads_only_without_kv_events(has_kv_config):
             engine_indexes=[4, 5],
         )
     )
-    servicer = SimpleNamespace(_kv_events_config=config, engine=engine, _load_record=load_record)
+    servicer = SimpleNamespace(
+        _kv_events_config=config, engine=engine, _load_source=lambda: load_record
+    )
     request = common_pb2.SubscribeKvEventsRequest(loads_only=True)
     batches = []
     async for batch in method(servicer, request, Context()):
@@ -449,7 +453,9 @@ async def test_servicer_rejects_loads_only_when_scheduler_stats_disabled():
         vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1)),
     )
     servicer = SimpleNamespace(
-        _kv_events_config=None, engine=disabled_engine, _load_record=lambda dp_rank: None
+        _kv_events_config=None,
+        engine=disabled_engine,
+        _load_source=lambda: lambda dp_rank: None,
     )
     with pytest.raises(asyncio.CancelledError):
         async for _ in method(
@@ -508,7 +514,7 @@ async def test_servicer_retries_loads_only_when_snapshot_temporarily_unavailable
         return common_pb2.EngineLoad(running_requests=3, token_usage=0.25)
 
     servicer = SimpleNamespace(
-        _kv_events_config=None, engine=empty_engine, _load_record=load_record
+        _kv_events_config=None, engine=empty_engine, _load_source=lambda: load_record
     )
     batches = []
     async for batch in method(
@@ -706,3 +712,146 @@ def test_a_request_is_credited_to_the_rank_the_engine_routed_it_to():
     assert request_rank(one_engine, "r", None) == 0
     # A pin cannot name another rank on a client with one engine.
     assert request_rank(SimpleNamespace(), "r", 3) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["aggregated_logger", "per_engine_loggers"])
+async def test_load_tick_collects_vllm_stats_once_across_all_ranks(shape):
+    """One LoadRecorder tick across N managed DP ranks must read each rank's
+    scheduler stats once (O(N)), not once per rank per call (O(N^2))."""
+    import ast
+    from collections.abc import AsyncIterator, Mapping
+    from types import MethodType, SimpleNamespace
+
+    import grpc
+    from smg_grpc_proto import vllm_engine_pb2
+    from smg_grpc_proto.generated import common_pb2
+    from smg_grpc_servicer import load_record as load_record_mod
+    from smg_grpc_servicer.vllm import scheduler_loads
+    from smg_grpc_servicer.vllm.loads import LoadTracker
+
+    class CountingMapping(Mapping):
+        def __init__(self, data):
+            self._data = dict(data)
+            self.lookups = 0
+
+        def __getitem__(self, key):
+            self.lookups += 1
+            return self._data[key]
+
+        def __iter__(self):
+            return iter(self._data)
+
+        def __len__(self):
+            return len(self._data)
+
+    source_path = Path(__file__).parents[1] / "smg_grpc_servicer" / "vllm" / "servicer.py"
+    tree = ast.parse(source_path.read_text())
+    wanted = {"SubscribeKvEvents", "_load_record", "_load_snapshot", "_load_source"}
+    defs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in wanted
+    ]
+    namespace = {
+        "AsyncIterator": AsyncIterator,
+        "common_pb2": common_pb2,
+        "vllm_engine_pb2": vllm_engine_pb2,
+        "grpc": grpc,
+        "engine_load_from": load_record_mod.engine_load_from,
+        "build_loads_response": scheduler_loads.build_loads_response,
+        "managed_ranks": scheduler_loads.managed_ranks,
+        "supports_load_records": scheduler_loads.supports_load_records,
+        "stream_load_records": load_record_mod.stream_load_records,
+        "LoadSource": load_record_mod.LoadSource,
+        "SnapshotLoadSource": getattr(load_record_mod, "SnapshotLoadSource", None),
+    }
+    exec(compile(ast.Module(body=defs, type_ignores=[]), str(source_path), "exec"), namespace)
+
+    managed = tuple(range(8))
+    raw_stats = {rank: _stats(rank + 1, rank, (rank + 1) / 10.0) for rank in managed}
+    raw_stats[4].num_skipped_waiting_reqs = 2
+    raw_stats[6] = _stats(1, 0, float("nan"))  # invalid stats must still be omitted
+    valid_ranks = [r for r in managed if r != 6]
+
+    if shape == "aggregated_logger":
+        counted = CountingMapping(raw_stats)
+        stat_logger = SimpleNamespace(last_scheduler_stats_dict=counted)
+    else:
+        counted = CountingMapping(
+            {rank: SimpleNamespace(last_scheduler_stats=val) for rank, val in raw_stats.items()}
+        )
+        stat_logger = SimpleNamespace(per_engine_stat_loggers=counted)
+
+    engine = SimpleNamespace(
+        logger_manager=SimpleNamespace(stat_loggers=[stat_logger], engine_indexes=list(managed)),
+        vllm_config=SimpleNamespace(
+            cache_config=SimpleNamespace(kv_cache_size_tokens=8000),
+            scheduler_config=SimpleNamespace(max_num_seqs=32),
+        ),
+    )
+    tracker = LoadTracker()
+    tracker.submitted("req-4", 250, rank=4)
+    servicer = SimpleNamespace(_kv_events_config=None, engine=engine, _loads=tracker)
+    for name in ("_load_record", "_load_snapshot", "_load_source"):
+        if name in namespace:
+            setattr(servicer, name, MethodType(namespace[name], servicer))
+
+    source = servicer._load_source() if hasattr(servicer, "_load_source") else servicer._load_record
+    now = 100.0
+    recorder = load_record_mod.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=lambda: scheduler_loads.managed_ranks(engine),
+        clock=lambda: now,
+    )
+
+    first_tick = recorder.heartbeats()
+    tick1_lookups = counted.lookups
+    now += 0.1
+    idle_tick = recorder.heartbeats()
+    tick2_lookups = counted.lookups - tick1_lookups
+
+    assert [b.dp_rank for b in first_tick] == valid_ranks
+    assert idle_tick == []
+    # At most O(N) lookups per tick (per_engine_stat_loggers inspects once to validate + once to read).
+    max_linear_lookups = len(managed) if shape == "aggregated_logger" else 2 * len(managed)
+    assert tick1_lookups <= max_linear_lookups
+    assert tick2_lookups <= max_linear_lookups
+
+    # Record equivalence against single-rank _load_record() outside the sweep.
+    for batch in first_tick:
+        expected = servicer._load_record(batch.dp_rank)
+        got = common_pb2.EngineLoad()
+        got.CopyFrom(batch.load)
+        got.ClearField("sample")
+        got.ClearField("load_only")
+        assert got == expected
+    assert servicer._load_record(6) is None
+    assert servicer._load_record(None) is None
+    assert servicer._load_record(99) is None
+
+    # Verify SubscribeKvEvents(loads_only=True) wires the one-read-per-tick source.
+    delivered = 0
+
+    class Context:
+        def cancelled(self):
+            return delivered >= len(valid_ranks)
+
+        async def send_initial_metadata(self, metadata):
+            counted.lookups = 0
+
+        async def abort(self, code, message):
+            raise AssertionError(f"unexpected abort: {code} {message}")
+
+    streamed = []
+    async for batch in namespace["SubscribeKvEvents"](
+        servicer, common_pb2.SubscribeKvEventsRequest(loads_only=True), Context()
+    ):
+        delivered += 1
+        streamed.append(batch)
+    assert [b.dp_rank for b in streamed] == valid_ranks
+    assert counted.lookups <= max_linear_lookups

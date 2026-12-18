@@ -69,6 +69,36 @@ def supports_load_records(engine) -> bool:
     )
 
 
+def _scheduler_stats_for_rank(engine, ranks, rank):
+    """Collect one managed rank's scheduler snapshot without scanning peers."""
+    manager = getattr(engine, "logger_manager", None)
+    for logger in getattr(manager, "stat_loggers", None) or []:
+        per_rank = getattr(logger, "last_scheduler_stats_dict", None)
+        if isinstance(per_rank, Mapping):
+            stats = per_rank.get(rank)
+            if stats is not None:
+                return {rank: stats}
+            continue
+        per_engine = getattr(logger, "per_engine_stat_loggers", None)
+        if isinstance(per_engine, Mapping):
+            nested = per_engine.get(rank)
+            if nested is not None and hasattr(nested, "last_scheduler_stats"):
+                stats = getattr(nested, "last_scheduler_stats", None)
+                if stats is not None:
+                    return {rank: stats}
+                continue
+        if (
+            len(ranks) == 1
+            and not getattr(logger, "aggregated", False)
+            and getattr(logger, "engine_index", ranks[0]) == ranks[0]
+            and hasattr(logger, "last_scheduler_stats")
+        ):
+            stats = getattr(logger, "last_scheduler_stats", None)
+            if stats is not None:
+                return {rank: stats}
+    return {}
+
+
 def _scheduler_stats_by_rank(engine, ranks):
     """Collect only rank-addressable snapshots from compatible logger shapes."""
     manager = getattr(engine, "logger_manager", None)
@@ -97,11 +127,10 @@ def build_loads_response(engine, request, version="", *, trackers=None):
     if requested_rank is not None and requested_rank not in ranks:
         raise ValueError(f"DP rank {requested_rank} is not managed by this engine: {ranks}")
 
-    snapshots = _scheduler_stats_by_rank(engine, ranks)
     if requested_rank is not None:
-        snapshots = (
-            {requested_rank: snapshots[requested_rank]} if requested_rank in snapshots else {}
-        )
+        snapshots = _scheduler_stats_for_rank(engine, ranks, requested_rank)
+    else:
+        snapshots = _scheduler_stats_by_rank(engine, ranks)
 
     config = getattr(engine, "vllm_config", None)
     cache = getattr(config, "cache_config", None)
