@@ -2592,3 +2592,215 @@ async fn a_health_flip_mid_restate_leaves_no_membership_stale_across_a_sweep() {
         "second membership must observe NotReady after sweep"
     );
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
+    use std::sync::atomic::AtomicUsize;
+
+    const EXISTING: usize = 16;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(EXISTING);
+    let mut reads: Vec<Arc<AtomicUsize>> = Vec::with_capacity(EXISTING);
+    for at in 0..EXISTING {
+        let count = Arc::new(AtomicUsize::new(0));
+        let w = counting_url_reads(
+            ready_worker(&format!("http://depart-{at}:8000"), MODEL),
+            Arc::clone(&count),
+        );
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        workers.push(w);
+        reads.push(count);
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit(
+        "batch-a",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "batch-b",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [1],
+    );
+    let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
+    let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+
+    for count in &reads {
+        count.store(0, Relaxed);
+    }
+    drop(list_a);
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    let empty_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
+    assert_eq!(
+        empty_reads, 0,
+        "joining an empty list after a pool drops must not read departing workers' URLs"
+    );
+
+    // Rejoin worker 0 with a later deadline before the sweep; sweep must prune departed entries
+    // and the old deadline while keeping worker 0's current binding and deadline.
+    let t1 = t0 + Duration::from_secs(1);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t1);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    let list_rejoin: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&workers[0])]);
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&list_rejoin, &ids_a[..1], None),
+        Some(&s1),
+        &clock,
+        t1,
+    );
+
+    let t2 = t1 + Duration::from_secs(1);
+    admitted.swept(&clock, t2);
+    {
+        let kept = admitted.kept.lock();
+        assert_eq!(kept.by_url.len(), 1, "sweep must prune departed URLs");
+        assert_eq!(
+            kept.expiries.len(),
+            1,
+            "sweep must prune departed and superseded deadlines"
+        );
+    }
+
+    let restates_0 = admitted
+        .member_of(&lim_a, 0, (ids_a[0], 0))
+        .expect("rejoined member")
+        .load
+        .restating
+        .load(Relaxed);
+    admitted.refresh(&clock, t0 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(false),
+        "pruned old deadline must not expire rejoined worker"
+    );
+    assert_eq!(
+        admitted
+            .member_of(&lim_a, 0, (ids_a[0], 0))
+            .expect("rejoined member")
+            .load
+            .restating
+            .load(Relaxed),
+        restates_0
+    );
+
+    admitted.refresh(&clock, t1 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(true),
+        "rejoined worker's new deadline must survive sweep"
+    );
+
+    let t3 = t1 + MAX_AGE + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t3);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t3);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(false)
+    );
+
+    let t4 = t3 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(6), t4);
+    monitor.apply_pushed_load(&workers[1], 0, &QueuedSample(6), t4);
+    monitor.flush_pushed_for_test();
+    for count in &reads[1..] {
+        count.store(0, Relaxed);
+    }
+    admitted.reported(&monitor.load_snapshot(), &clock, t4);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(true),
+        "rejoined worker must remain indexed in by_url after sweep"
+    );
+    let departed_reads: usize = reads[1..].iter().map(|c| c.load(Relaxed)).sum();
+    assert_eq!(departed_reads, 0);
+
+    // A stale expiry from an earlier departure that fires before a sweep must skip the rejoined worker.
+    let t5 = t4 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t5);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t5);
+    drop(list_rejoin);
+    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t5);
+
+    let t6 = t5 + Duration::from_secs(1);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t6);
+    monitor.flush_pushed_for_test();
+    let s6 = monitor.load_snapshot();
+    let list_rejoin2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&workers[0])]);
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&list_rejoin2, &ids_a[..1], None),
+        Some(&s6),
+        &clock,
+        t6,
+    );
+    let restates_before = admitted
+        .member_of(&lim_a, 0, (ids_a[0], 0))
+        .expect("rejoined member")
+        .load
+        .restating
+        .load(Relaxed);
+    admitted.refresh(&clock, t5 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(false)
+    );
+    assert_eq!(
+        admitted
+            .member_of(&lim_a, 0, (ids_a[0], 0))
+            .expect("rejoined member")
+            .load
+            .restating
+            .load(Relaxed),
+        restates_before,
+        "stale expiry from before rejoin must not restate rejoined worker"
+    );
+    admitted.refresh(&clock, t6 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(true)
+    );
+}

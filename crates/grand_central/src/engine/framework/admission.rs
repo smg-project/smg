@@ -2829,14 +2829,15 @@ impl Admitted {
                     member.since.gone();
                 }
             }
-            workers.retain(|&key, held| {
-                if held.in_a_pool() {
-                    return true;
-                }
-                unindex_url(by_url, held.worker.url(), key);
-                update_expiry(expiries, key, held.valid_through, u64::MAX);
-                false
-            });
+            workers.retain(|_, held| held.in_a_pool());
+            if is_sweep {
+                by_url.retain(|url, keys| {
+                    keys.retain(|key| workers.get(key).is_some_and(|h| h.worker.url() == &**url));
+                    !keys.is_empty()
+                });
+                expiries
+                    .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));
+            }
             let mut senders = Senders::default();
             for (key, held) in workers.iter() {
                 senders.extend(held.senders(*key));
@@ -2950,6 +2951,9 @@ impl Admitted {
             }
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
+                if held.valid_through != at {
+                    continue;
+                }
                 let (until, woke) =
                     held.refresh_until(key, now_micros, self.max_age_micros, &self.columns, false);
                 if until == 0 {
