@@ -4108,10 +4108,9 @@ pub(crate) fn continue_final_message(
 }
 
 /// Render the chat, and say whether the prompt continues the final message
-/// (see [`render_continuing_final_message`]). A vector the caller handed
-/// over, or one a rewrite of the messages built, goes to the template as
-/// objects that own their JSON ([`OwnedMessage`]); a borrowed slice is
-/// converted whole.
+/// (see [`render_continuing_final_message`]). An owned vector goes as
+/// [`OwnedMessage`] objects (or hashed maps above [`OWNED_MAP_LINEAR_MAX`]
+/// under [`WideOwnedMessage::Hashed`]); a borrowed slice is converted whole.
 fn render_chat_template(
     env: &Environment<'_>,
     messages: Cow<'_, [serde_json::Value]>,
@@ -4209,15 +4208,24 @@ fn render_messages<'a>(
     )
 }
 
-/// Maximum key count stored linearly in [`OwnedMap`] and hashed-wide [`OwnedMessage`] values.
+/// Maximum key count an [`OwnedMap`] keeps in a scanned slice. Wider maps,
+/// and wider owned messages under [`WideOwnedMessage::Hashed`], fall back to
+/// `Value::from_serialize` for hashed key lookup.
 const OWNED_MAP_LINEAR_MAX: usize = 16;
 
-/// How owned messages wider than [`OWNED_MAP_LINEAR_MAX`] are handed to Jinja.
+/// How owned messages wider than [`OWNED_MAP_LINEAR_MAX`] reach the template.
+/// [`OwnedMessage`] converts only fields the template reads but scans keys
+/// linearly (quadratic under keyed iteration); `Value::from_serialize`
+/// converts every field up front for hashed lookup. Pass `Lazy` for entries
+/// that prioritize unread-field skipping (`HuggingFaceTokenizer`), or `Hashed`
+/// for entries that match the borrowed path's hashed lookup (`TiktokenTokenizer`).
+/// Any message rewrite (`TemplateInputs` or `render_with_continuation`) switches
+/// the whole request to `Lazy`.
 #[derive(Clone, Copy)]
 pub(crate) enum WideOwnedMessage {
-    /// Wrap lazily in [`OwnedMessage`] with linear key lookup.
+    /// Wrap the message lazily in [`OwnedMessage`].
     Lazy,
-    /// Convert via `Value::from_serialize` for hashed key lookup unless rewritten.
+    /// Convert the message with `Value::from_serialize` unless rewritten.
     Hashed,
 }
 
@@ -5301,10 +5309,10 @@ impl ChatTemplateState {
         self.apply_messages(Cow::Borrowed(messages), params, WideOwnedMessage::Lazy)
     }
 
-    /// [`Self::apply_with_continuation`] on messages the caller may hand
-    /// over: a vector it owns is shaped where it stands and goes to the
-    /// template as objects that own their JSON, so no message is copied; a
-    /// borrowed slice renders as [`Self::apply_with_continuation`] does.
+    /// [`Self::apply_with_continuation`] on messages the caller may hand over: an
+    /// owned vector is shaped in place and wrapped per [`WideOwnedMessage`]
+    /// (`Lazy` avoids copying unread fields; `Hashed` converts wide messages
+    /// whole); a borrowed slice renders as [`Self::apply_with_continuation`] does.
     pub(crate) fn apply_messages(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
