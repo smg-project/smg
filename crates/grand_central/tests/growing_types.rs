@@ -929,6 +929,7 @@ mod lent {
             encoders_held,
             facts,
             prefill_classes: read,
+            prepared_input,
             ..
         } = EncodeLists::of(pair, encoders.lent(), &of_encoders, &prefill_classes);
         assert!(std::ptr::eq(read_pair.classes, &classes));
@@ -936,6 +937,7 @@ mod lent {
         assert!(encoders_places.is_none());
         assert!(encoders_stalled.is_empty() && encoders_held.is_empty());
         assert_eq!((facts.len(), read), (1, &prefill_classes[..]));
+        assert!(prepared_input);
     }
 
     #[test]

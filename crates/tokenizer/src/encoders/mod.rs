@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod deepseek_common;
+pub(crate) use deepseek_common::PromptScratchHold;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;

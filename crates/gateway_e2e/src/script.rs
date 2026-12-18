@@ -2,11 +2,16 @@
 //! the run saw: every answer, each worker's own count of the requests the
 //! gateway sent it, and the gateway's metrics page once the script has ended.
 
-use std::{collections::BTreeMap, future::Future, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use anyhow::{bail, Context, Result};
 use reqwest::Client;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use tokio::{select, task::JoinSet, time::sleep};
 
@@ -19,7 +24,7 @@ use crate::{
 
 mod membership;
 mod open;
-mod send;
+pub(crate) mod send;
 mod spec_change;
 mod state_load;
 mod until;
@@ -30,6 +35,35 @@ pub(crate) use self::send::{MODEL, ROUTED_WORKER};
 pub(crate) const CHAT: &str = "/v1/chat/completions";
 /// The pause between two looks at a condition the script waits for.
 const POLL: Duration = Duration::from_millis(50);
+
+/// When each request of each open send ended, from the script's start.
+pub(super) type OpenEnded = Arc<Mutex<BTreeMap<String, Vec<Option<Duration>>>>>;
+
+fn ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn duration_ms<S: Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(ms(*duration))
+}
+
+fn marks_ms<S: Serializer>(
+    marks: &BTreeMap<String, Duration>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(marks.iter().map(|(name, at)| (name, ms(*at))))
+}
+
+fn open_ended_ms<S: Serializer>(
+    open_ended: &BTreeMap<String, Vec<Option<Duration>>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let entries: BTreeMap<&str, Vec<Option<u64>>> = open_ended
+        .iter()
+        .map(|(name, ends)| (name.as_str(), ends.iter().map(|end| end.map(ms)).collect()))
+        .collect();
+    entries.serialize(serializer)
+}
 
 /// One answer to a request of the harness.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -45,6 +79,12 @@ pub struct Answer {
     pub worker: Option<String>,
     /// From the request's start to the end of the answer's body.
     pub took_ms: u64,
+    /// Monotonic offset from the script's start when the request left.
+    #[serde(skip)]
+    pub sent_at: Duration,
+    /// From the script's start to the end of the answer's body.
+    #[serde(rename = "ended_ms", serialize_with = "duration_ms")]
+    pub ended_at: Duration,
 }
 
 impl Answer {
@@ -84,6 +124,21 @@ pub(crate) fn error_code(body: &str) -> Option<String> {
     body["error"]["code"].as_str().map(str::to_string)
 }
 
+/// Gateway metrics snapshots captured around an accepted `spec` step.
+#[derive(Debug, Clone)]
+pub struct SpecEdit {
+    /// Index of the accepted `Step::Spec` in `cell.script`.
+    pub step_index: usize,
+    /// Gateway metrics scraped just before replacing the spec file.
+    pub before_page: Vec<Sample>,
+    /// Monotonic offset from the script's start after `before_page` was scraped.
+    pub before_at: Duration,
+    /// Gateway metrics scraped once the new spec took effect.
+    pub after_page: Vec<Sample>,
+    /// Monotonic offset from the script's start before `after_page` was scraped.
+    pub after_at: Duration,
+}
+
 /// What a cell's run saw.
 #[derive(Debug, Default, Serialize)]
 pub struct Seen {
@@ -106,6 +161,27 @@ pub struct Seen {
     /// The gateways' names, in the cell's order.
     #[serde(skip)]
     pub gateways: Vec<String>,
+    /// When each `mark` step ran, from the script's start.
+    #[serde(
+        rename = "marks_ms",
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "marks_ms"
+    )]
+    pub marks: BTreeMap<String, Duration>,
+    /// When each request of each open send ended, from the script's start, or
+    /// `None` where it stood open until the script ended.
+    #[serde(
+        rename = "open_ended_ms",
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "open_ended_ms"
+    )]
+    pub open_ended: BTreeMap<String, Vec<Option<Duration>>>,
+    /// Elapsed monotonic time from the script's start through the metrics scrapes.
+    #[serde(skip)]
+    pub duration: Duration,
+    /// Snapshots captured around each accepted `spec` step, in script order.
+    #[serde(skip)]
+    pub spec_edits: Vec<SpecEdit>,
 }
 
 impl Seen {
@@ -123,7 +199,9 @@ impl Seen {
 pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     // The requests that stay open, and how many requests the script sent
     // each worker itself, each of them counted by that worker.
+    let started = Instant::now();
     let mut open = JoinSet::new();
+    let open_ended: OpenEnded = Arc::new(Mutex::new(BTreeMap::new()));
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
     let mut seen = Seen::default();
     // The count of requests held before a held send, and the requests the
@@ -133,15 +211,33 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         let at = || format!("step {} of the script", index + 1);
         match step {
             Step::Send(send) => {
-                send::run(send, bed, client, &mut open, &mut own, &mut held, &mut seen)
-                    .await
-                    .with_context(at)?;
+                send::run(
+                    send,
+                    bed,
+                    client,
+                    started,
+                    &mut open,
+                    &open_ended,
+                    &mut own,
+                    &mut held,
+                    &mut seen,
+                )
+                .await
+                .with_context(at)?;
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
+            Step::Mark(name) => {
+                seen.marks.insert(name.clone(), started.elapsed());
+            }
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
-            Step::Spec(spec) => spec_change::run(spec, bed, client, &mut open)
-                .await
-                .with_context(at)?,
+            Step::Spec(spec) => {
+                if let Some(edit) = spec_change::run(spec, index, started, bed, client, &mut open)
+                    .await
+                    .with_context(at)?
+                {
+                    seen.spec_edits.push(edit);
+                }
+            }
             Step::Until(until) => {
                 until::run(until, &mut held, bed, client, &mut open)
                     .await
@@ -184,7 +280,13 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         let page = page_beside(&mut open, client, bed, Some(&controller)).await?;
         seen.metrics_of.insert(controller, page);
     }
+    seen.duration = started.elapsed();
     open::end_open(&mut open).await?;
+    seen.open_ended = std::mem::take(
+        &mut *open_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     Ok(seen)
 }
 

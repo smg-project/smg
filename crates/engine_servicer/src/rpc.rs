@@ -39,27 +39,25 @@ pub(crate) async fn get_tokenizer<S: WireState>(
         .map(Response::new)
 }
 
-/// `SubscribeKvEvents`: the relay's event stream, `UNAVAILABLE` while a
-/// `tcp://` servicer awaits the engine handshake (or with the engine's
-/// connection failure if the handshake failed), or `UNIMPLEMENTED` with
-/// `disabled`, the wire's reason, when the engine's publisher was not
-/// configured. The load records alone (`loads_only`) are the servicer's own
-/// figures, served with or without a relay: an engine whose events are off
-/// streams its load all the same.
+/// `SubscribeKvEvents`: refused with `UNAVAILABLE` until the engine is
+/// connected, alive, and serving (neither warming up nor draining), then
+/// either the load records alone (`loads_only`) or the KV-event relay
+/// (`UNIMPLEMENTED` with `disabled` when no publisher was configured).
 pub(crate) fn subscribe_kv_events<S: WireState + RankLoads>(
     state: &Arc<S>,
     request: Request<common::SubscribeKvEventsRequest>,
     disabled: &str,
 ) -> Result<Response<BoxStream<common::KvEventBatch>>, Status> {
+    state.shared().serving_engine()?;
     let request = request.into_inner();
     if request.loads_only {
         return Ok(Response::new(load_stream::load_records_of(state)));
     }
     match state.shared().kv_relay_state() {
         KvRelayState::Ready(relay) => relay.subscribe(request).map(Response::new),
-        KvRelayState::Pending => Err(state.shared().engine().err().unwrap_or_else(|| {
-            Status::unavailable("engine is still connecting; KV-event publishers are not yet known")
-        })),
+        KvRelayState::Pending => Err(Status::unavailable(
+            "engine is still connecting; KV-event publishers are not yet known",
+        )),
         KvRelayState::Disabled => Err(Status::unimplemented(disabled)),
     }
 }
