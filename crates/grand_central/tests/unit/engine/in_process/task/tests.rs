@@ -4,9 +4,10 @@ use std::{
     collections::HashMap,
     future::Future,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -642,4 +643,30 @@ async fn newest_if_returns_none_before_first_publication_and_when_unread() {
     assert!(engine.loads.newest_if(false).is_none());
     assert!(engine.loads.newest_if(true).is_some());
     task.abort();
+}
+
+#[test]
+fn newest_if_sees_first_publication_once_newest_does() {
+    let (_feed, mut channel) = monitor(&reports(2, 0));
+    let slots: Vec<super::Loads> = (0..50_000).map(|_| super::Loads::default()).collect();
+    let current = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                let loads = &slots[current.load(Ordering::Acquire)];
+                if loads.newest().is_some() {
+                    assert!(
+                        loads.newest_if(true).is_some_and(|guard| guard.is_some()),
+                        "newest() exposed the first snapshot while newest_if(true) still returned None"
+                    );
+                }
+            }
+        });
+        for (i, loads) in slots.iter().enumerate() {
+            current.store(i, Ordering::Release);
+            loads.keep(Some(&mut channel), |_| {});
+        }
+        done.store(true, Ordering::Release);
+    });
 }

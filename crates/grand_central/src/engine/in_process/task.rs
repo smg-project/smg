@@ -88,8 +88,8 @@ impl Loads {
         if let Some(feed) = feed {
             let newest = Arc::clone(&feed.borrow_and_update());
             tell(&newest);
-            self.newest.store(Some(newest));
             self.has_loads.store(true, Ordering::Release);
+            self.newest.store(Some(newest));
         }
     }
 }

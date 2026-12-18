@@ -2377,10 +2377,12 @@ impl LookUps {
 /// read of one worker.
 ///
 /// It holds the list's rows for the decision where they are of the
-/// decision's snapshot ([`Reported`]), read once. Where the list holds
-/// none, each record is written by a look-up of its worker's report, and
-/// the list's records pay those toward the list's conversion at a draw's
-/// end ([`PoolRecords::paid`]).
+/// decision's snapshot ([`Reported`]), read once. Under a snapshot where
+/// the list holds none, each record is written by a look-up of its
+/// worker's report, and the list's records pay those toward the list's
+/// conversion at a draw's end ([`PoolRecords::paid`]); under no snapshot
+/// (`live.loads` is `None`), each record is written from its fixed half
+/// and what the object says, with no look-up and nothing paid.
 struct Singly<'a> {
     workers: &'a [Arc<dyn Worker>],
     live: &'a Live<'a>,
@@ -2389,7 +2391,8 @@ struct Singly<'a> {
     states: Option<&'a [Arc<WorkerRuntime>]>,
     /// The list's rows, where they are of the decision's snapshot.
     held: Option<Held>,
-    /// The records this decision wrote without the list's rows.
+    /// The records this decision wrote without the list's rows under the
+    /// decision's snapshot.
     looked_up: Cell<u32>,
 }
 
@@ -2456,20 +2459,22 @@ impl<'a> Singly<'a> {
         }
     }
 
-    /// How many records the decision wrote without the list's rows: what
-    /// the list's records pay toward the conversion of its reports
-    /// ([`LookUps`]).
+    /// How many records the decision wrote without the list's rows under
+    /// the decision's snapshot: what the list's records pay toward the
+    /// conversion of its reports ([`LookUps`]).
     fn looked_up(&self) -> u32 {
         self.looked_up.get()
     }
 
     /// Writes into `row` the record of the worker `fixed` is the fixed half
     /// of: from the list's rows of the decision's snapshot where it holds
-    /// them, else by a look-up of the worker's own report. What the object
-    /// says is read here either way, or written ready by a decision whose
-    /// records rest ([`Live::object_as`]) or whose list stands, which reads
-    /// the count from the worker's own state. Rest is asked here, once a
-    /// record; a caller that holds the answer uses [`Self::write_as`].
+    /// them, else by a look-up of the worker's own report under a snapshot,
+    /// or from `fixed` and what the object says under no snapshot
+    /// (`live.loads` is `None`), with no look-up and nothing paid. What the
+    /// object says is read here either way, or written ready by a decision
+    /// whose records rest ([`Live::object_as`]) or whose list stands, which
+    /// reads the count from the worker's own state. Rest is asked here,
+    /// once a record; a caller that holds the answer uses [`Self::write_as`].
     #[inline]
     fn write(&self, fixed: &Candidate, row: &mut Candidate) {
         if self.live.rest {
