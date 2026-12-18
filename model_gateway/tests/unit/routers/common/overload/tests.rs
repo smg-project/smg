@@ -370,7 +370,7 @@ fn dispatch_recheck_sheds_only_for_a_flagged_worker() {
 }
 
 #[test]
-fn evaluate_veto_miss_returns_all_outcomes_and_respects_available_pick() {
+fn evaluate_veto_miss_returns_all_outcomes() {
     use smg_worker::identity::basic::StallReason;
 
     assert!(matches!(
@@ -383,73 +383,10 @@ fn evaluate_veto_miss_returns_all_outcomes_and_respects_available_pick() {
     a.increment_load();
     let pool = vec![Arc::clone(&a), Arc::clone(&b)];
 
-    // Unvetoed candidate -> AvailableNow with First, LeastLoaded, Target, and Prefer picks.
-    match evaluate_veto_miss(&pool, "m", STAGE_SELECTION, true) {
-        VetoOutcome::AvailableNow(w) => assert!(Arc::ptr_eq(&w, &a)),
-        other => panic!("expected AvailableNow(a), got {other:?}"),
-    }
-    match evaluate_veto_miss_with(
-        &pool,
-        "m",
-        STAGE_SELECTION,
-        true,
-        AvailablePick::LeastLoaded,
-    ) {
-        VetoOutcome::AvailableNow(w) => assert!(Arc::ptr_eq(&w, &b)),
-        other => panic!("expected AvailableNow(b) for LeastLoaded, got {other:?}"),
-    }
-    match evaluate_veto_miss_with(
-        &pool,
-        "m",
-        STAGE_SELECTION,
-        true,
-        AvailablePick::Target(Some(1)),
-    ) {
-        VetoOutcome::AvailableNow(w) => assert!(Arc::ptr_eq(&w, &b)),
-        other => panic!("expected AvailableNow(b) for target 1, got {other:?}"),
-    }
     assert!(matches!(
-        evaluate_veto_miss_with(
-            &pool,
-            "m",
-            STAGE_SELECTION,
-            true,
-            AvailablePick::Target(Some(2)),
-        ),
-        VetoOutcome::TargetMissed
+        evaluate_veto_miss(&pool, "m", STAGE_SELECTION, true),
+        VetoOutcome::AvailableNow
     ));
-    assert!(matches!(
-        evaluate_veto_miss_with(
-            &pool,
-            "m",
-            STAGE_SELECTION,
-            true,
-            AvailablePick::Target(None)
-        ),
-        VetoOutcome::TargetMissed
-    ));
-    let prefer_b = |w: &dyn Worker| w.url() == b.url();
-    match evaluate_veto_miss_with(
-        &pool,
-        "m",
-        STAGE_SELECTION,
-        true,
-        AvailablePick::Prefer(&prefer_b),
-    ) {
-        VetoOutcome::AvailableNow(w) => assert!(Arc::ptr_eq(&w, &b)),
-        other => panic!("expected AvailableNow(b) for prefer_b, got {other:?}"),
-    }
-    let prefer_none = |_: &dyn Worker| false;
-    match evaluate_veto_miss_with(
-        &pool,
-        "m",
-        STAGE_SELECTION,
-        true,
-        AvailablePick::Prefer(&prefer_none),
-    ) {
-        VetoOutcome::AvailableNow(w) => assert!(Arc::ptr_eq(&w, &a)),
-        other => panic!("expected AvailableNow(a) fallback when none preferred, got {other:?}"),
-    }
 
     // All overloaded -> AllOverloaded under shedding, Steered(least-loaded) without shedding.
     a.set_overloaded(true);

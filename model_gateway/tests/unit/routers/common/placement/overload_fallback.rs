@@ -152,18 +152,18 @@ fn a_pair_the_prefill_admission_refuses_counts_no_overload_fallback() {
 /// A ready worker whose overload veto follows a scripted per-read sequence,
 /// holding its last value once the sequence ends.
 #[derive(Debug)]
-pub(crate) struct ScriptedOverload {
+struct ScriptedOverload {
     worker: BasicWorker,
     reads: Mutex<VecDeque<bool>>,
     reads_taken: Arc<AtomicUsize>,
 }
 
 impl ScriptedOverload {
-    pub(crate) fn with_sequence(url: &str, sequence: &[bool]) -> Arc<dyn Worker> {
+    fn with_sequence(url: &str, sequence: &[bool]) -> Arc<dyn Worker> {
         Self::with_counter(url, MODEL, sequence).0
     }
 
-    pub(crate) fn with_counter(
+    fn with_counter(
         url: &str,
         model: &str,
         sequence: &[bool],
@@ -364,38 +364,39 @@ fn classic_overload_shed_keeps_shed_verdict_when_veto_clears_before_classificati
     }
 }
 
-/// Classic overload shedding must never leak `no_available_workers` when a
-/// worker's overload latch oscillates across both passes: a second-pass
-/// `AvailableNow` selects directly, and a second-pass `AllOverloaded` keeps the
-/// shed verdict even if the latch clears before failure classification.
+/// Classic overload shedding retries once when pass 1 observes a worker clear
+/// its veto during miss evaluation (without an extra inter-pass scan), and keeps
+/// the shed verdict when pass 2 sees an all-overloaded pool even if the latch
+/// clears before failure classification.
 #[test]
-fn classic_overload_shed_never_leaks_unavailable_when_veto_oscillates_mid_selection() {
-    // Each policy's eligibility reads per pass on a 1-worker overloaded pool:
-    // - cache_aware: 1 (routing_state)
-    // - power_of_two (default Requests): 16 draw_eligible + 1 get_healthy_worker_indices = 17
-    // - round_robin: 1 named-list fast path + 1 get_healthy_worker_indices = 2
-    // - consistent_hashing: 1 pre-filter is_available
-    for (config, reads_per_pass) in [
-        (cache_aware_policy(), 1usize),
+fn classic_overload_shed_retries_on_pass_1_recovery_and_keeps_pass_2_shed() {
+    // Each policy's eligibility reads per pass on a 1-worker overloaded pool,
+    // followed by reads on a healthy 1-worker pass:
+    // - cache_aware: 1 / 1 (routing_state)
+    // - power_of_two (default Requests): 16 draw_eligible + 1 get_healthy = 17 / 2
+    // - round_robin: 1 named-list fast path + 1 get_healthy = 2 / 1
+    // - consistent_hashing: 1 pre-filter is_available / 1 pre-filter + 2 is_healthy_and_eligible = 3
+    for (config, overloaded_reads, healthy_reads) in [
+        (cache_aware_policy(), 1usize, 1usize),
         (
             PolicyConfig::PowerOfTwo {
                 load_metric: Default::default(),
             },
             17,
+            2,
         ),
-        (PolicyConfig::RoundRobin, 2),
-        (PolicyConfig::ConsistentHashing, 1),
+        (PolicyConfig::RoundRobin, 2, 1),
+        (PolicyConfig::ConsistentHashing, 1, 3),
     ] {
-        // Case 1: overloaded on both selection passes, clear on both veto
-        // evaluations -> pass 2 takes the worker directly.
-        let mut direct_seq = Vec::with_capacity(2 * reads_per_pass + 2);
-        direct_seq.extend(std::iter::repeat_n(true, reads_per_pass));
-        direct_seq.push(false);
-        direct_seq.extend(std::iter::repeat_n(true, reads_per_pass));
-        direct_seq.push(false);
+        // Case 1: overloaded on pass 1 selection, clear on pass 1 veto
+        // evaluation -> pass 2 retries through the policy and selects cleanly
+        // with no extra `came_free` scan between passes.
+        let mut recover_seq = Vec::with_capacity(overloaded_reads + 1);
+        recover_seq.extend(std::iter::repeat_n(true, overloaded_reads));
+        recover_seq.push(false);
         let registry = WorkerRegistry::new();
         registry.set_overload_shed(true);
-        let (worker, reads) = ScriptedOverload::with_counter("grpc://osc:1", MODEL, &direct_seq);
+        let (worker, reads) = ScriptedOverload::with_counter("grpc://osc:1", MODEL, &recover_seq);
         registry.register(worker).unwrap();
         let policies = PolicyRegistry::new(config.clone());
         let policy_name = policies.get_policy_or_default(MODEL).name();
@@ -408,21 +409,21 @@ fn classic_overload_shed_never_leaks_unavailable_when_veto_oscillates_mid_select
             PlacementInputs::default(),
             Stated::nothing,
         )
-        .unwrap_or_else(|miss| panic!("{policy_name}: expected direct take, got {miss:?}"));
+        .unwrap_or_else(|miss| panic!("{policy_name}: expected pass-2 recovery, got {miss:?}"));
         assert_eq!(placed.url(), "grpc://osc:1", "{policy_name}");
         assert_eq!(
             reads.load(Ordering::Relaxed),
-            direct_seq.len(),
-            "{policy_name}: must traverse both passes before direct take"
+            overloaded_reads + 1 + healthy_reads,
+            "{policy_name}: must retry directly on AvailableNow with no extra inter-pass scan"
         );
 
-        // Case 2: pass 1 clears on veto evaluation (triggering retry), pass 2
+        // Case 2: pass 1 clears on veto evaluation (triggering pass 2), pass 2
         // stays overloaded on both selection and veto evaluation, then clears
-        // before classification -> must classify as AllOverloaded.
-        let mut shed_seq = Vec::with_capacity(2 * reads_per_pass + 3);
-        shed_seq.extend(std::iter::repeat_n(true, reads_per_pass));
+        // before classification -> must still classify as AllOverloaded.
+        let mut shed_seq = Vec::with_capacity(2 * overloaded_reads + 3);
+        shed_seq.extend(std::iter::repeat_n(true, overloaded_reads));
         shed_seq.push(false);
-        shed_seq.extend(std::iter::repeat_n(true, reads_per_pass));
+        shed_seq.extend(std::iter::repeat_n(true, overloaded_reads));
         shed_seq.push(true);
         shed_seq.push(false);
         let registry = WorkerRegistry::new();
@@ -442,8 +443,8 @@ fn classic_overload_shed_never_leaks_unavailable_when_veto_oscillates_mid_select
         .expect_err("pass 2 all-overloaded must shed");
         assert_eq!(
             reads.load(Ordering::Relaxed),
-            2 * reads_per_pass + 2,
-            "{policy_name}: must exhaust both passes before shedding"
+            2 * overloaded_reads + 2,
+            "{policy_name}: must traverse both passes with one veto read per pass"
         );
         let failure = single_failure(
             &registry,
@@ -465,13 +466,15 @@ fn classic_overload_shed_never_leaks_unavailable_when_veto_oscillates_mid_select
                     "{policy_name}"
                 );
             }
-            other => panic!("{policy_name}: leaked {other:?} under oscillating overload veto"),
+            other => panic!(
+                "{policy_name}: leaked {other:?} when pass-2 shed cleared before classification"
+            ),
         }
     }
 }
 
 #[test]
-fn classic_overload_shed_oscillation_respects_strict_target_worker() {
+fn classic_overload_shed_retry_preserves_strict_target_worker() {
     let registry = WorkerRegistry::new();
     registry.set_overload_shed(true);
     let worker = ScriptedOverload::with_sequence("grpc://target:1", &[true, false, true, false]);
@@ -503,56 +506,6 @@ fn classic_overload_shed_oscillation_respects_strict_target_worker() {
     assert!(
         matches!(failure, PlacementFailure::Unavailable),
         "strict target miss must classify as Unavailable, got {failure:?}"
-    );
-
-    let registry2 = WorkerRegistry::new();
-    registry2.set_overload_shed(true);
-    let w0 = ScriptedOverload::with_sequence("grpc://target:10", &[true, false, true, false]);
-    let w1 = ScriptedOverload::with_sequence("grpc://target:11", &[true, true, false]);
-    registry2.register(w0).unwrap();
-    registry2.register(w1).unwrap();
-    let picked = select_single(
-        &registry2,
-        &policies,
-        MODEL,
-        RoutingPool::GrpcPipelineRegular,
-        None,
-        inputs,
-        Stated::nothing,
-    )
-    .expect("strict target 1 must resolve against recovered eligible set");
-    assert_eq!(picked.url(), "grpc://target:11");
-}
-
-#[test]
-fn classic_overload_shed_oscillation_prefers_untried_worker_on_retry() {
-    let registry = WorkerRegistry::new();
-    registry.set_overload_shed(true);
-    let tried_worker = ScriptedOverload::with_sequence("grpc://retry:1", &[false]);
-    let untried_worker =
-        ScriptedOverload::with_sequence("grpc://retry:2", &[false, true, false, true, false]);
-    registry.register(tried_worker).unwrap();
-    registry.register(untried_worker).unwrap();
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    let tried = vec!["grpc://retry:1".to_string()];
-    let inputs = PlacementInputs {
-        tried: &tried,
-        ..Default::default()
-    };
-    let picked = select_single(
-        &registry,
-        &policies,
-        MODEL,
-        RoutingPool::GrpcPipelineRegular,
-        None,
-        inputs,
-        Stated::nothing,
-    )
-    .expect("untried worker recovered on second fallback");
-    assert_eq!(
-        picked.url(),
-        "grpc://retry:2",
-        "must prefer untried recovered worker over already-tried worker"
     );
 }
 
@@ -588,22 +541,26 @@ fn classic_all_overloaded_miss_becomes_unavailable_without_grand_central_reason_
 }
 
 #[test]
-fn classic_overload_shed_strict_target_miss_does_not_shed_when_worker_re_overloads() {
-    let policies = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
-    let mut headers = HeaderMap::new();
-    headers.insert("x-smg-target-worker", "1".parse().unwrap());
-    let inputs = PlacementInputs {
-        headers: Some(&headers),
-        ..Default::default()
-    };
-
-    // Pass 2 TargetMissed followed by overload before classification: must stay Unavailable
-    // without resampling the fifth overload flag.
+fn classic_prefix_hash_eligibility_miss_preserves_shed_verdict() {
     let registry = WorkerRegistry::new();
     registry.set_overload_shed(true);
+    // Simulates BasicWorker::set_overloaded's write-before-publish window:
+    // read 1 (prefilter is_available) and read 3 (veto routing_state) observe stale
+    // published availability (false), while read 2 (PrefixHash is_healthy_and_eligible)
+    // and read 4 (classify_miss is_overloaded) observe the live overload flag (true).
     let (worker, reads) =
-        ScriptedOverload::with_counter("grpc://target:5", MODEL, &[true, false, true, false, true]);
+        ScriptedOverload::with_counter("grpc://ph:1", MODEL, &[false, true, false, true]);
     registry.register(worker).unwrap();
+    let policies = PolicyRegistry::new(PolicyConfig::PrefixHash {
+        prefix_token_count: 256,
+        load_factor: 1.25,
+        balance_abs_threshold: 10,
+        cache_boundaries: Vec::new(),
+    });
+    let inputs = PlacementInputs {
+        text: Some("hello"),
+        ..Default::default()
+    };
     let miss = select_single(
         &registry,
         &policies,
@@ -613,7 +570,7 @@ fn classic_overload_shed_strict_target_miss_does_not_shed_when_worker_re_overloa
         inputs,
         Stated::nothing,
     )
-    .expect_err("nonexistent strict target 1 must decline");
+    .expect_err("overloaded worker must miss prefix_hash selection");
     let failure = single_failure(
         &registry,
         MODEL,
@@ -621,46 +578,17 @@ fn classic_overload_shed_strict_target_miss_does_not_shed_when_worker_re_overloa
         None,
         miss,
     );
-    assert!(
-        matches!(failure, PlacementFailure::Unavailable),
-        "strict target miss must stay Unavailable when worker re-overloads before classification, got {failure:?}"
-    );
-    assert_eq!(
-        reads.load(Ordering::Relaxed),
-        4,
-        "classification must not resample overload after strict target miss"
-    );
-
-    // Pass 1 strict-target miss followed by overload before classification: same invariant.
-    let registry1 = WorkerRegistry::new();
-    registry1.set_overload_shed(true);
-    let (worker1, reads1) =
-        ScriptedOverload::with_counter("grpc://target:6", MODEL, &[false, false, true]);
-    registry1.register(worker1).unwrap();
-    let miss1 = select_single(
-        &registry1,
-        &policies,
-        MODEL,
-        RoutingPool::GrpcPipelineRegular,
-        None,
-        inputs,
-        Stated::nothing,
-    )
-    .expect_err("nonexistent strict target 1 must decline on pass 1");
-    let failure1 = single_failure(
-        &registry1,
-        MODEL,
-        RoutingPool::GrpcPipelineRegular,
-        None,
-        miss1,
-    );
-    assert!(
-        matches!(failure1, PlacementFailure::Unavailable),
-        "pass-1 strict target miss must stay Unavailable when worker overloads before classification, got {failure1:?}"
-    );
-    assert_eq!(
-        reads1.load(Ordering::Relaxed),
-        2,
-        "classification must not resample overload after pass-1 strict target miss"
-    );
+    match failure {
+        PlacementFailure::AllOverloaded(response) => {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error::extract_error_code_from_response(&response),
+                overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+            );
+        }
+        other => {
+            panic!("prefix_hash live overload miss must preserve AllOverloaded shed, got {other:?}")
+        }
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 4);
 }

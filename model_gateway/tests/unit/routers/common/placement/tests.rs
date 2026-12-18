@@ -37,7 +37,7 @@ use smg_worker::{
 };
 use tracing_subscriber::Layer;
 
-pub(crate) mod overload_fallback;
+mod overload_fallback;
 
 use super::*;
 use crate::{
@@ -2010,18 +2010,17 @@ fn a_veto_that_lifts_between_the_two_reads_is_no_refusal() {
         // lift before the pass's own read, the test would pass without
         // the gap between that read and the fallback's.
         let alone = [VetoLiftsAfterARead::vetoed("http://w:1")];
-        assert!(
-            matches!(
-                select_pass(
-                    &registry,
-                    &policies,
-                    MODEL,
-                    &alone,
-                    None,
-                    PlacementInputs::default()
-                ),
-                Err(Miss::AvailableNow(_))
-            ),
+        assert_eq!(
+            select_pass(
+                &registry,
+                &policies,
+                MODEL,
+                &alone,
+                None,
+                PlacementInputs::default()
+            )
+            .err(),
+            Some(Miss::AvailableNow),
             "one pass alone, under {}",
             policies.get_policy_or_default(MODEL).name()
         );
@@ -2613,11 +2612,9 @@ fn an_explicit_target_indexes_the_available_workers() {
             list,
             positions: None,
         });
-        assert!(
-            matches!(
-                select_pass(&registry, &policies, MODEL, drawn, whole, inputs),
-                Err(Miss::Declined)
-            ),
+        assert_eq!(
+            select_pass(&registry, &policies, MODEL, drawn, whole, inputs).err(),
+            Some(Miss::Declined),
             "{veto}: one pass declines a target past the available workers"
         );
         let one_pass = asked.swap(0, Ordering::Relaxed);
