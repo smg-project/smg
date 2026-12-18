@@ -100,10 +100,7 @@ impl FirstAsk {
             };
             let expected = target_of(first);
             debug_assert!(expected.is_some(), "target spec must name a target header");
-            for at in 0_u32.. {
-                if spec.key_sources_at(at).is_none() {
-                    break;
-                }
+            for at in (0_u32..).take_while(|&at| engine.binding_at(at).is_some()) {
                 debug_assert_eq!(
                     target_of(at),
                     expected,

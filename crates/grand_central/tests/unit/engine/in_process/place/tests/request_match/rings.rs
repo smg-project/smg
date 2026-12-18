@@ -9,7 +9,7 @@ use super::{
     sessions::{keyed_by_binding, Host},
     *,
 };
-use crate::engine::LiftedVeto;
+use crate::engine::{in_process::request::shown, LiftedVeto};
 
 /// A lent ring whose one owner is `owner`, with a count of its walks.
 pub(super) fn owned_by(owner: &Arc<dyn Worker>) -> Walked {
@@ -583,7 +583,8 @@ fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
     assert_eq!(flip_base_req.lifted_veto(), LiftedVeto::Overload);
     assert_eq!(none_then_gold.reads.get(), 1);
 
-    // `every_single_target` is set on consistent_hashing and unset when a binding omits targets.
+    // `every_single_target` is set on consistent_hashing and unset when a single binding's profile
+    // ignores the target (`turns` reads no ring, so `NumberHolds::No`).
     let mut ring_doc = PolicySpec::preset("consistent_hashing").expect("preset");
     ring_doc.generation = 1;
     let ring_engine = hosted(engine_of(&ring_doc));
@@ -608,4 +609,95 @@ fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
         .first_ask
         .every_single_target
         .is_none());
+}
+
+/// Header-matched passthrough probes only worker `0` in `picked_by_request` before falling back.
+#[test]
+fn header_matched_passthrough_probes_only_first_worker_before_fallback() {
+    let pick_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
+          "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold",
+           "overload":{"shed_when_all_vetoed":true}},
+          {"match":{"model":"*"},"profile":"base"}]}"#;
+    let pick_doc: PolicySpec = serde_json::from_str(pick_spec).expect("valid spec");
+    let pick_engine = hosted(engine_of(&pick_doc));
+    assert_eq!(pick_engine.in_force().single_first, SingleFirst::Place);
+    assert!(pick_engine.in_force().first_ask.picked_by_request);
+
+    struct CountGold<'a>(&'a Cell<u32>);
+    impl HeaderRead for CountGold<'_> {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            self.0.set(self.0.get() + 1);
+            (name == "x-tier").then_some(b"gold".as_slice())
+        }
+    }
+
+    let list = pool(16);
+    let members = PublishedList::new(Arc::clone(&list));
+    let reads = Cell::new(0_u32);
+    let gold = CountGold(&reads);
+
+    let first = pick_engine
+        .place(&PlaceRequest {
+            headers: &gold,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("worker 0 eligible");
+    assert_eq!(first.profile, "gold");
+    assert!(Arc::ptr_eq(&first.worker, &list[0]));
+    assert_eq!(reads.get(), 1);
+
+    list[0].set_overloaded(true);
+    reads.set(0);
+    let second = pick_engine
+        .place(&PlaceRequest {
+            headers: &gold,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("worker 1 eligible via fallback");
+    assert_eq!(second.profile, "gold");
+    assert!(Arc::ptr_eq(&second.worker, &list[1]));
+    assert_eq!(
+        reads.get(),
+        2,
+        "missed worker 0 must fall back to behind_pick instead of scanning the pool"
+    );
+
+    // Direct probe-count check on `pick_ahead_bounded`: O(1) across 64-worker pools and empty pool.
+    let loaded = pick_engine.loaded();
+    let gold_headers = shown(&loaded.document.spec, &[("x-tier", "gold")], |_| None);
+    let gold_facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Single,
+        headers: gold_headers.as_slice(),
+        ..RequestFacts::default()
+    };
+    let (Some(gold_profile), _) = loaded.document.spec.engine().drawn_profile_of(&gold_facts)
+    else {
+        panic!("gold binding must resolve to a draw/pick profile");
+    };
+    let probe_count = |workers: &Arc<[Arc<dyn Worker>]>| {
+        let published = PublishedList::new(Arc::clone(workers));
+        let pool_members = loaded.members_of(published.lent());
+        let probes = Cell::new(0_usize);
+        let picked = loaded.pick_ahead_bounded(gold_profile, pool_members, |state| {
+            probes.set(probes.get() + 1);
+            state.eligible()
+        });
+        (picked, probes.get())
+    };
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    assert_eq!(probe_count(&empty), (None, 0));
+    let all_ready = pool(64);
+    assert_eq!(probe_count(&all_ready), (Some(0), 1));
+    all_ready[0].set_overloaded(true);
+    assert_eq!(probe_count(&all_ready), (None, 1));
+    for w in all_ready.iter() {
+        w.set_overloaded(true);
+    }
+    assert_eq!(probe_count(&all_ready), (None, 1));
 }

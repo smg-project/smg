@@ -311,9 +311,10 @@ fn owing_pick<'a>(
 
 /// The pick of a plain request whose list's word named none ([`place_ahead`]), under
 /// [`FirstAsk::picked_by_request`](super::super::first_ask::FirstAsk::picked_by_request): its own
-/// facts find its binding with no request made ([`matched_of`]), and one pick of that profile,
-/// under the engine's catch, is its whole answer. Else (a word that stands, no binding, a pick
-/// that keeps nobody) [`behind_pick`] decides from `began`, lent what a lookup answered.
+/// facts find its binding with no request made ([`matched_of`]), and one pick of that profile
+/// ([`Loaded::pick_ahead_bounded`]), under the engine's catch, is its whole answer. Else (a word
+/// that stands, no binding, a pick that keeps nobody — including an in-order picker whose first
+/// worker is ineligible) [`behind_pick`] decides from `began`, lent what a lookup answered.
 #[inline(never)]
 fn picked_by_request<'a>(
     engine: Loaded<'static, '_>,
@@ -334,7 +335,7 @@ fn picked_by_request<'a>(
             return Ok(ByRequest::Fell(lent));
         };
         let eligible = |state: RoutingState| state.eligible();
-        let position = engine.pick_ahead(profile, members, eligible);
+        let position = engine.pick_ahead_bounded(profile, members, eligible);
         let place = position.and_then(|position| u32::try_from(position).ok());
         Ok(place.map_or(ByRequest::Fell(lent), |place| {
             ByRequest::Picked(AlonePick {

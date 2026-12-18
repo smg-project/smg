@@ -1540,7 +1540,7 @@ impl Loaded<'_, '_> {
         members: &PoolMembers,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
-        self.pick_for::<false>(profile, members, admits)
+        self.pick_for::<false, false>(profile, members, admits)
     }
 
     /// Every miss must lead to a whole decision under the same rule. [`among_recorded`] may skip a
@@ -1555,12 +1555,25 @@ impl Loaded<'_, '_> {
         members: &PoolMembers,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
-        self.pick_for::<true>(profile, members, admits)
+        self.pick_for::<true, false>(profile, members, admits)
+    }
+
+    /// Like [`Self::pick_ahead`], for a request-matched binding: [`OwnPicker::InOrder`] probes
+    /// only worker `0` so a miss falls straight back to the whole decision without scanning.
+    #[inline]
+    pub(super) fn pick_ahead_bounded(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
+        self.pick_for::<true, true>(profile, members, admits)
     }
 
     /// Catalog-built pickers run inline to avoid double dynamic dispatch; others fall back to [`pick_by`].
+    /// Under `FIRST_IN_ORDER`, [`OwnPicker::InOrder`] probes only worker `0`.
     #[inline(always)]
-    fn pick_for<const AHEAD: bool>(
+    fn pick_for<const AHEAD: bool, const FIRST_IN_ORDER: bool>(
         self,
         profile: AloneProfile,
         members: &PoolMembers,
@@ -1574,6 +1587,7 @@ impl Loaded<'_, '_> {
                 .is_some_and(|worker| admits(worker.routing_state()))
         };
         match engine.own_picker(profile.0) {
+            Some(OwnPicker::InOrder) if FIRST_IN_ORDER => admit(0).then_some(0),
             Some(OwnPicker::InOrder) => pick_in_order_by(workers.len(), admit),
             Some(OwnPicker::Turns) => {
                 let pool = PoolWord {
