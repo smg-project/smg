@@ -7,12 +7,10 @@
 //!
 //! - **Readers** clone one `Arc` and look up a worker by URL and identity.
 //!   The lookup holds no channel lock and copies no map per request.
-//! - **Publishers** rebuild by copy-on-write. The copy is shallow — `Arc`
-//!   pointer bumps for keys and values, never a deep `WorkerLoadResponse` or
-//!   `String` clone — so a full-fleet rebuild is O(fleet) pointer work at
-//!   polling cadence (seconds). That is why one global map is used instead of
-//!   per-group shards: the per-publish cost that sharding would save is
-//!   pointer-width, and a flat map keeps every reader trivial.
+//! - **Publishers** update a structurally sharing persistent map. A publish
+//!   copies only the trie path of each changed worker while sharing unchanged
+//!   subtrees with readers holding older snapshots, and edits unshared nodes
+//!   in place.
 //! - **Provenance fences staleness.** Every entry records the exact worker
 //!   incarnation that produced it, and a publish admits a report only while
 //!   the registry still holds that incarnation as Ready. A poll that raced a
@@ -36,8 +34,9 @@
 //!   it only for running or waiting work, until the worker answers or
 //!   leaves, a rebuild resets scoring or a tick finds it 30 seconds old.
 
+#[cfg(any(test, feature = "test-util"))]
+use std::collections::HashMap;
 use std::{
-    collections::HashMap,
     ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -51,6 +50,7 @@ use tokio::sync::{watch, Notify};
 
 use super::{
     gauges::{EngineGauges, GaugeUpdate},
+    map::PersistentMap,
     monitor::KEPT_REPORT_LIFE,
 };
 #[cfg(any(test, feature = "test-util"))]
@@ -131,11 +131,9 @@ impl Reading {
         matches!(self.state, SampleState::Live | SampleState::KeptForScoring)
     }
 
-    // Rebuilds stop scoring every report. A failed poll keeps recent busy
-    // reports eligible, but cannot bring back a report already set aside.
-    fn retain(&mut self, failed_at: Option<Instant>) -> bool {
+    fn retained_state(&self, failed_at: Option<Instant>) -> Option<SampleState> {
         if !self.scored() {
-            return false;
+            return None;
         }
         let recent = failed_at
             .is_some_and(|now| now.saturating_duration_since(self.sampled_at) < KEPT_REPORT_LIFE);
@@ -144,7 +142,17 @@ impl Reading {
         } else {
             SampleState::AdmissionOnly
         };
-        std::mem::replace(&mut self.state, next) != next
+        (next != self.state).then_some(next)
+    }
+
+    // Rebuilds stop scoring every report. A failed poll keeps recent busy
+    // reports eligible, but cannot bring back a report already set aside.
+    fn retain(&mut self, failed_at: Option<Instant>) -> bool {
+        let Some(next) = self.retained_state(failed_at) else {
+            return false;
+        };
+        self.state = next;
+        true
     }
 }
 
@@ -235,9 +243,9 @@ pub struct LoadSample<'a> {
 }
 
 /// An immutable point-in-time view of every published worker load.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LoadSnapshot {
-    entries: HashMap<Arc<str>, LoadEntry>,
+    entries: PersistentMap<LoadEntry>,
 }
 
 impl std::fmt::Debug for LoadSnapshot {
@@ -655,34 +663,47 @@ impl<G: Generation> LoadState<G> {
                     None
                 }
                 LoadOutcome::Failed => {
-                    let Some(old) = snapshot.entries.get_mut(url) else {
+                    let Some(old) = snapshot.entries.get(url) else {
                         continue;
                     };
                     if old.came_from(&worker) {
-                        let was_scored = old.is_scored();
-                        changed |= old.sample.as_mut().is_some_and(|s| s.retain(Some(now)));
-                        if was_scored && !old.is_scored() {
-                            touched.push(Arc::from(url));
+                        if old
+                            .sample
+                            .as_ref()
+                            .is_some_and(|s| s.retained_state(Some(now)).is_some())
+                        {
+                            let was_scored = old.is_scored();
+                            if let Some(slot) = snapshot.entries.get_mut(url) {
+                                changed |=
+                                    slot.sample.as_mut().is_some_and(|s| s.retain(Some(now)));
+                                if was_scored && !slot.is_scored() {
+                                    touched.push(Arc::from(url));
+                                }
+                            }
                         }
-                    } else if let Some((key, removed)) = snapshot.entries.remove_entry(url) {
-                        if removed.is_scored() {
-                            touched.push(key);
+                    } else {
+                        let was_scored = old.is_scored();
+                        snapshot.entries.remove(url);
+                        if was_scored {
+                            touched.push(Arc::from(url));
                         }
                         changed = true;
                     }
                     continue;
                 }
             };
-            let key: Arc<str> = Arc::from(url);
             let now_scored = sample.as_ref().is_some_and(Reading::scored);
             let entry = LoadEntry {
                 source: Arc::downgrade(&worker),
                 publication,
                 sample,
             };
-            let old = snapshot.entries.insert(Arc::clone(&key), entry);
-            if now_scored || old.is_some_and(|old| old.is_scored()) {
-                touched.push(key);
+            let mut was_scored = false;
+            snapshot.entries.upsert(url, entry, |old| {
+                was_scored = old.is_scored();
+            });
+            if now_scored || was_scored {
+                touched.push(Arc::from(url));
             }
             changed = true;
         }
@@ -734,9 +755,10 @@ impl<G: Generation> LoadState<G> {
                 if !entry.came_from(worker) && entry.source.strong_count() != 0 {
                     continue;
                 }
-                if let Some((key, removed)) = snapshot.entries.remove_entry(url) {
-                    if removed.is_scored() {
-                        cleared.push(key);
+                let was_scored = entry.is_scored();
+                if snapshot.entries.remove(url) {
+                    if was_scored {
+                        cleared.push(Arc::from(url));
                     }
                     changed = true;
                 }
@@ -765,11 +787,11 @@ impl<G: Generation> LoadState<G> {
                     let was_scored = entry.is_scored();
                     changed |= entry.sample.as_mut().is_some_and(|s| s.retain(None));
                     if was_scored && !entry.is_scored() {
-                        touched.push(Arc::clone(url));
+                        touched.push(Arc::from(url));
                     }
                 } else {
                     if entry.is_scored() {
-                        touched.push(Arc::clone(url));
+                        touched.push(Arc::from(url));
                     }
                     changed = true;
                 }
@@ -821,17 +843,15 @@ impl<G: Generation> LoadState<G> {
 
     /// Let `mutate` edit the entries and publish only when something
     /// changed. A snapshot no reader holds is edited in place; one a reader
-    /// holds is copied (pointer bumps) and a fresh `Arc` is published, so
-    /// the reader's `Arc` reads as it did. Publishers serialize on the watch
-    /// channel's internal lock.
+    /// holds clones only the root handle and copies the paths of changed
+    /// entries, so the reader's `Arc` reads as it did. Publishers serialize on
+    /// the watch channel's internal lock.
     fn rebuild(&self, mutate: impl FnOnce(&mut LoadSnapshot) -> bool) {
         self.tx.send_if_modified(|snapshot| {
             let changed = if let Some(alone) = Arc::get_mut(snapshot) {
                 mutate(alone)
             } else {
-                let mut next = LoadSnapshot {
-                    entries: snapshot.entries.clone(),
-                };
+                let mut next = (**snapshot).clone();
                 let changed = mutate(&mut next);
                 if changed {
                     *snapshot = Arc::new(next);

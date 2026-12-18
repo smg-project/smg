@@ -64,21 +64,16 @@ use crate::{
     },
 };
 
-/// The message a sequential decode side's silence verdict starts with (see
-/// [`decode_side_silent`]); it tells the verdict from an engine's own
-/// `DEADLINE_EXCEEDED`.
+/// Prefix of a sequential decode side's silence verdict ([`decode_side_silent`]); it tells the
+/// verdict from an engine's own `DEADLINE_EXCEEDED`.
 const DECODE_SIDE_SILENCE_MESSAGE: &str = "decode side produced nothing within";
 
-/// Give the decode side the media identity the prefill side produced, so it
-/// is served without pixels or references. Only on a side that will pull its
-/// prompt KV from prefill: it must hold a KV handoff (`handed_off`) and be
-/// a single-sample request (`relay_kv_params`); with n>1 decode recomputes
-/// the prompt and needs the references itself, even where legacy Mooncake
-/// still injects its host and port, and a pixel-less side without KV is
-/// refused by the servicer. A prefill that was asked for an identity
-/// (`solicited`: its request carried KV params) but returned none is an
-/// older servicer; the side is left as it is, and decode reprocesses the
-/// media.
+/// Give the decode side the prefill's media identity, so it is served without pixels or references.
+/// Only when the side pulls its prompt KV from prefill (`handed_off` and `relay_kv_params`): with
+/// n>1 decode recomputes the prompt and needs the references (even where legacy Mooncake injects
+/// host and port), and a pixel-less side without KV is refused by the servicer. A `solicited`
+/// prefill (its request carried KV params) that returned none is an older servicer: decode
+/// reprocesses the media.
 fn apply_prefill_media_identity(
     decode_request: &mut ProtoGenerateRequest,
     handed_off: bool,
@@ -108,10 +103,9 @@ fn apply_prefill_media_identity(
     }
 }
 
-/// Whether `identity` can stand in for a stripped references side's whole
-/// multimodal payload: expanded prompt ids, and per-item content hashes on
-/// every batch, which key the decode prefix cache so two requests' media
-/// never share a block.
+/// Whether `identity` can stand in for a stripped references side's whole multimodal payload:
+/// expanded prompt ids, and per-item content hashes on every batch (they key the decode prefix
+/// cache, so two requests' media never share a block).
 fn identity_serves_a_stripped_side(identity: &vllm::MediaIdentity) -> bool {
     let mut batches = identity
         .mm_inputs
@@ -123,15 +117,12 @@ fn identity_serves_a_stripped_side(identity: &vllm::MediaIdentity) -> bool {
         && batches.all(|batch| !batch.mm_hashes.is_empty())
 }
 
-/// Give a stripped references side its whole multimodal payload: the prefill
-/// side's media identity (the expanded prompt ids and the per-item content
-/// hashes) replacing the references, then stripped to the hashes alone
-/// (pixels, placeholders and grid tensors never leave the prefill side). The
-/// identity is applied before the strip: it is what the side is stripped
-/// down to. A prefill that returned no identity that can stand in for the
-/// payload ([`identity_serves_a_stripped_side`]) fails the request:
-/// references never reach a language-model-only decode worker, and a side
-/// is never sent with media its prefix cache cannot tell apart.
+/// Give a stripped references side its whole multimodal payload: the prefill's media identity
+/// replaces the references, then the side is stripped to the hashes alone (pixels, placeholders and
+/// grid tensors never leave the prefill side). Fails the request when the identity cannot stand in
+/// for the payload ([`identity_serves_a_stripped_side`]): references never reach a
+/// language-model-only decode worker, and a side is never sent with media its cache cannot tell
+/// apart.
 fn apply_refs_media_identity(
     decode_request: &mut ProtoGenerateRequest,
     prefill_media_identity: Option<vllm::MediaIdentity>,
@@ -182,16 +173,12 @@ impl DecodeBound {
     }
 }
 
-/// The worker whose prefill of the prompt stands before a sequential decode
-/// side's first token, which sizes the side's bound: the prefill worker when
-/// the decode side pulls its prompt KV from it, which takes both a handoff
-/// and a request the KV parameters were relayed for (`handed_off` alone does
-/// not say so: the legacy Mooncake arm hands off a fan-out in name only and
-/// the decode engine recomputes the prompt); else the decode worker, which
-/// recomputes the prompt itself (a fan-out, or a prefill that returned no
-/// transfer parameters). The decode worker's prefill rate is never measured
-/// under PD (its decode sides book no prefill), so that bound follows the
-/// cold rate with an empty backlog, the conservative side.
+/// The worker whose prefill of the prompt precedes a sequential decode side's first token; it sizes
+/// the bound. The prefill worker when decode pulls its prompt KV from it (`handed_off` and
+/// `relay_kv_params`; `handed_off` alone is not enough: legacy Mooncake hands off a fan-out in name
+/// only), else the decode worker, which recomputes the prompt. The decode worker's prefill rate is
+/// never measured under PD (decode sides book no prefill), so that bound follows the cold rate
+/// with an empty backlog, the conservative side.
 fn worker_prefilling_before_decode(
     workers: &WorkerSelection,
     handed_off: bool,
@@ -204,18 +191,13 @@ fn worker_prefilling_before_decode(
     }
 }
 
-/// The verdict on a sequential decode side that produced nothing within its
-/// first-token bound, in `phase` (`dispatch`: the call returned no stream;
-/// `first_response`: the stream yielded nothing): one WARN naming the
-/// worker and the request, the worker-error counter under the timeout
-/// class, and the status the side's failure is reported with. The prefill
-/// side has answered by then, so its silence bound no longer covers the
-/// request, and nothing else bounds this wait below the request's own
-/// timeout: the engines' health probes keep passing while the KV handoff
-/// waits on a prefill engine that stalled right after answering, and the
-/// admission gate only gated the dispatch. The attempt fails here; the
-/// retry layer takes the request to another decode worker when one is
-/// available (see [`decode_silence_response`]).
+/// The verdict on a decode side that produced nothing within its first-token bound, in `phase`
+/// (`dispatch`: no stream returned; `first_response`: the stream yielded nothing): one WARN, a
+/// worker-error count of class timeout, and the failure's status. The prefill side has answered,
+/// so its silence bound no longer covers the request, and nothing else bounds the wait below the
+/// request's timeout: health probes keep passing while the handoff waits on a prefill engine that
+/// stalled right after answering, and the admission gate only gated the dispatch. The retry layer
+/// may take the request to another decode worker.
 fn decode_side_silent(
     worker: &Arc<dyn Worker>,
     connection: &'static str,
@@ -243,24 +225,20 @@ fn decode_side_silent(
     ))
 }
 
-/// Whether `status` is a sequential decode side's silence verdict. Its
-/// client answer is the one a stalled decode partner gets on the parallel
-/// shape ([`decode_silence_response`]): a 504 `decode_worker_silent`,
-/// replayable on another decode worker, this one excluded.
+/// Whether `status` is a sequential decode side's silence verdict. Its client answer is the one a
+/// stalled decode partner gets on the parallel shape ([`decode_silence_response`]): a 504
+/// `decode_worker_silent`, replayable on another decode worker, this one excluded.
 fn is_decode_side_silence(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::DeadlineExceeded
         && status.message().starts_with(DECODE_SIDE_SILENCE_MESSAGE)
 }
 
-/// Await a sequential decode side's dispatch within its bound. Past the
-/// deadline the still-pending call is retired off the request path (its
-/// room is aborted once the handoff it may be in the middle of has produced
-/// a first item, or the deferral's cap passes) and the silence verdict takes
-/// its place. Without a bound or a worker to charge, the call is awaited as
-/// it is. A round whose timer was polled late is void (see [`void_round`]).
-/// No reprieve: unlike a prefill side queued on a busy worker, a
-/// decode side was admitted to a room before its dispatch, so nothing of the
-/// worker's other sides stands between it and its first token.
+/// Await a sequential decode side's dispatch within its bound. Past the deadline the pending call
+/// is retired off the request path (its room is aborted once the handoff it may be in the middle of
+/// has produced a first item, or the deferral's cap passes) and the silence verdict takes its
+/// place. Without a bound or a worker to charge, it is awaited as is. A round whose timer was
+/// polled late is void ([`void_round`]). No reprieve: it was admitted to a room first, so no other
+/// side of the worker stands before it.
 async fn dispatch_decode_within(
     bound: Option<DecodeBound>,
     mut dispatch: SideDispatch,
@@ -301,12 +279,11 @@ async fn dispatch_decode_within(
     ))
 }
 
-/// Wait for a sequential decode side's first item within what is left of its
-/// bound, and say what it was. The item stays on the stream for its reader;
-/// past the bound, the silence verdict (the caller drops the side, whose
-/// abort is deferred past the handoff). A round whose timer was polled late
-/// is void (see [`void_round`]). Without a bound nothing is pulled ahead
-/// and the side counts as answered, as its dispatch did.
+/// Wait for a sequential decode side's first item within what is left of its bound. The item stays
+/// on the stream for its reader; past the bound, the silence verdict (the caller drops the side,
+/// whose abort is deferred past the handoff). A round whose timer was polled late is void (see
+/// [`void_round`]). Without a bound nothing is pulled ahead and the side counts as answered, as its
+/// dispatch did.
 async fn first_decode_response_within(
     stream: &mut ProtoStream,
     bound: Option<DecodeBound>,
@@ -379,9 +356,9 @@ fn sequential_decode_answer(
     )
 }
 
-/// The attempt's answer for a prefill side that failed to start or fell
-/// silent on the sequential path: the breaker sample, the worker-error
-/// counter (the silence verdict counted itself) and the client response.
+/// The attempt's answer for a prefill side that failed to start or fell silent on the sequential
+/// path: the breaker sample, the worker-error counter (the silence verdict counted itself) and the
+/// client response.
 fn sequential_prefill_failure(
     e: &tonic::Status,
     workers: &WorkerSelection,
@@ -415,36 +392,25 @@ enum SequentialPdDecodeForm {
     /// Pixels dropped, per-image identity and M-RoPE grid tensors kept:
     /// decode computes grid-aware positions against the KV handoff.
     IdentityOnly,
-    /// Language-model-only decode worker: everything multimodal goes except
-    /// the per-image content hashes (folded into cache_salt servicer-side),
-    /// so the engine sees a pure-text TokensPrompt and never touches its
-    /// zero-budget encoder cache.
+    /// Language-model-only decode worker: only the per-image content hashes stay (folded into
+    /// cache_salt servicer-side), so the engine sees pure text and never uses its zero-budget
+    /// encoder cache.
     TextPlusHashes,
-    /// Language-model-only decode worker, media references forwarded: the
-    /// references ride the decode side only until the prefill side answers,
-    /// then its media identity replaces them (the expanded prompt ids, the
-    /// per-item content hashes) and the side is stripped to text and hashes
-    /// before dispatch. A prefill that returns no usable identity fails the
-    /// request: references never reach a worker that cannot expand them.
+    /// Language-model-only decode worker, media references forwarded: the references go to the
+    /// prefill side alone; once it answers, its identity fills the decode side, stripped to text
+    /// and hashes. No usable identity fails the request.
     RefsThenIdentity,
 }
 
-/// Pick the decode-side form, failing fast when the selected decode worker is
-/// language-model-only and the request is one that pairing cannot serve.
-/// Worker selection keeps such a request off such workers while the model
-/// pairs a decode worker with the vision encoder (`decode_needs_vision`), so
-/// a refusal here means none is paired. `language_model_reads_grids` is the
-/// model's answer to whether its language model reads the grid tensors the
-/// request carries (`RoutingSnapshot::language_model_reads_grids`): when it
-/// does not, the grids feed only the vision tower, which runs on the side
-/// that encodes the media (the prefill side, or the encode workers in
-/// encode/prefill/decode mode), and the stripped side serves the request.
-/// For media references that also needs the prefill side to be asked for
-/// its media identity (`identity_solicited`, asked only of such a request):
-/// the identity is what the stripped side is made of.
-// Always in line: the plan's decision ran this built in, on every sequential
-// request's path, before the check of its refusals called it too. With two
-// callers it stood alone, and a request read 32 instructions more.
+/// Pick the decode-side form; refuse a request a language-model-only decode worker cannot serve
+/// (selection keeps such requests off such workers while the model pairs a vision-capable decode
+/// worker (`decode_needs_vision`), so a refusal means none is paired). Grid tensors the model's
+/// language model does not read (`language_model_reads_grids` false) feed only the vision tower, on
+/// the side that encodes the media, so the stripped side serves the request. Media references also
+/// need `identity_solicited` (asked only of such a request): the identity is what the side is made
+/// of.
+// Always inlined: it is on every sequential request's path, and out of line a request read 32 more
+// instructions.
 #[inline(always)]
 fn sequential_pd_decode_form(
     request: &ProtoGenerateRequest,
@@ -477,13 +443,11 @@ fn sequential_pd_decode_form(
         return Err(response);
     }
     if request.has_vllm_media_refs() {
-        // Media references reach each side as unexpanded anchors the side
-        // expands itself; a language-model-only decode worker cannot. The
-        // pairing still serves the request when the decode side needs no
-        // expansion of its own: a single sample relays the KV handoff, the
-        // prefill side is asked for its media identity (the expanded prompt
-        // ids and the per-item content hashes), and the model's language
-        // model reads no grid tensors.
+        // Media references reach each side as unexpanded anchors the side expands itself; a
+        // language-model-only decode worker cannot. The pairing still serves the request when
+        // decode needs no expansion: a single sample relays the KV handoff, the prefill side is
+        // asked for its media identity (expanded prompt ids and per-item content hashes), and the
+        // model's language model reads no grid tensors.
         let unserved = if !relay_kv_params {
             Some("the request asks for more than one sample")
         } else if language_model_reads_grids {
@@ -530,10 +494,9 @@ fn sequential_pd_decode_form(
     Ok(SequentialPdDecodeForm::TextPlusHashes)
 }
 
-/// Whether the prefill request of a pair on the connector `mode` carries KV
-/// params, so its servicer is asked for the media identity: a minted
-/// Mooncake handoff, or a relayed NIXL one, of a single sample alone. The
-/// plan's decision, its refusal check and the plan itself read it here.
+/// Whether the prefill request of a pair on the connector `mode` carries KV params, so its servicer
+/// is asked for the media identity: a minted Mooncake handoff, or a relayed NIXL one, of a single
+/// sample alone.
 fn solicits_identity(mode: &KvConnectorMode, relay_kv_params: bool) -> bool {
     relay_kv_params
         && matches!(
@@ -546,8 +509,7 @@ fn solicits_identity(mode: &KvConnectorMode, relay_kv_params: bool) -> bool {
         )
 }
 
-/// What refuses a pair on the MoRI-IO connector, for the plan's decision and
-/// for the check of its refusals alike.
+/// The refusal of a pair on the MoRI-IO connector.
 fn moriio_unsupported() -> Response {
     error::not_implemented(
         "moriio_grpc_pd_unsupported",
@@ -560,32 +522,28 @@ fn moriio_unsupported() -> Response {
 /// the transfer id the router mints for Mooncake, and the decode side's form.
 pub(crate) struct SequentialPlan {
     mode: KvConnectorMode,
-    /// The KV handoff is single-consumer: with n>1 each fan-out child on decode
-    /// would pull, and the first completion frees the prefill blocks under its
-    /// siblings (same hazard for NIXL and Mooncake)
+    /// The KV handoff is single-consumer: with n>1 each fan-out child on decode would pull, and the
+    /// first completion frees the prefill blocks under its siblings (NIXL and Mooncake alike).
     relay_kv_params: bool,
     /// Mooncake is push-based: the engine returns nothing, so the router mints
     /// the transfer correlation id and synthesizes decode params from metadata
     mooncake_transfer_id: Option<String>,
     decode_form: SequentialPdDecodeForm,
-    /// A stripped multimodal side has no local-recompute fallback: the image
-    /// KV exists only on the prefill worker. Text requests strip to a no-op
-    /// and keep the fallback, so only mm requests need the handoff checked.
+    /// A stripped multimodal side has no local-recompute fallback: its image KV exists only on the
+    /// prefill worker. Text requests strip to a no-op and keep it: only mm requests check handoff.
     stripped_mm_decode: bool,
     /// The request streams: its decode side owes a first token within a bound.
     streaming: bool,
 }
 
 impl SequentialPlan {
-    /// Decide the plan from the pair and the request; a pairing this pipeline
-    /// cannot serve (a MoRI-IO decode or prefill, a language-model-only
-    /// decode the request's multimodal payload needs more of) is refused
-    /// here, before either side is sent. The dispatch decides it ahead of
-    /// [`execute_sequential_pd`], so a refused request's prefill was never
-    /// said to be sent. [`Self::refuses`] makes the same refusals without
-    /// the plan: a refusal added here is added there.
-    /// `language_model_reads_grids` is the model's answer the routing
-    /// snapshot keeps (see [`sequential_pd_decode_form`]).
+    /// Decide the plan from the pair and the request; a pairing this pipeline cannot serve (a
+    /// MoRI-IO decode or prefill, a language-model-only decode the request's multimodal payload
+    /// needs more of) is refused here, before either side is sent. The dispatch decides it ahead of
+    /// [`execute_sequential_pd`], so a refused request's prefill send is never said.
+    /// [`Self::refuses`] makes the same refusals without the plan: a refusal added here is added
+    /// there. `language_model_reads_grids` is the model's answer the routing snapshot keeps (see
+    /// [`sequential_pd_decode_form`]).
     pub(crate) fn decide(
         proto_request: &ProtoGenerateRequest,
         workers: &WorkerSelection,
@@ -644,13 +602,11 @@ impl SequentialPlan {
             _ => None,
         };
 
-        // A decode worker started with `--language-model-only` (the production
-        // vLLM P/D shape) has no vision encoder and
-        // an encoder-cache budget of 0, so even the identity payload fails to
-        // schedule there. Its model info reports supports_vision=false; for such
-        // a worker the decode side is stripped down to what such an engine takes: the
-        // prefill-expanded input_ids, the KV handoff, and the per-image content
-        // hashes that the servicer folds into cache_salt so different images
+        // A decode worker started with `--language-model-only` (the production vLLM P/D shape) has
+        // no vision encoder and an encoder-cache budget of 0, so even the identity payload fails to
+        // schedule there. Its model info reports supports_vision=false; the decode side is then
+        // stripped to what such an engine takes: the prefill-expanded input_ids, the KV handoff,
+        // and the per-image content hashes the servicer folds into cache_salt so different images
         // cannot alias in the decode prefix cache.
         let decode_language_model_only = proto_request.is_vllm()
             && workers
@@ -678,16 +634,12 @@ impl SequentialPlan {
         })
     }
 
-    /// What [`Self::decide`] refuses of the pair and the request, asked
-    /// without the plan: of each side's connector it asks one thing,
-    /// whether it is MoRI-IO, and it mints no transfer id. It reads the
-    /// prefill's connector mode only where the decode form asks for it (media
-    /// references a language-model-only decode could take stripped), and
-    /// logs no line but that reader's own warning of an invalid `dp_size`
-    /// label. For a caller that asks ahead of the dispatch that decides the
-    /// plan.
-    /// `decide` makes the same two refusals in its own lines, which every
-    /// sequential request runs.
+    /// What [`Self::decide`] refuses, asked without the plan: of each side's connector it asks only
+    /// whether it is MoRI-IO, and it mints no transfer id. It reads the prefill's connector mode
+    /// only where the decode form asks for it (media references a language-model-only decode could
+    /// take stripped), and logs no line but that reader's own warning of an invalid `dp_size`
+    /// label. `decide` repeats the same two refusals in its own lines: every sequential request
+    /// runs it.
     pub(crate) fn refuses(
         proto_request: &ProtoGenerateRequest,
         workers: &WorkerSelection,
@@ -739,27 +691,20 @@ impl SequentialPlan {
         mut proto_request: ProtoGenerateRequest,
         workers: &WorkerSelection,
     ) -> (ProtoGenerateRequest, ProtoGenerateRequest) {
-        // Decode normally reuses the request minus pixels: it receives KV via
-        // the P/D transfer, and prefill reads and unlinks any /dev/shm
-        // segments, so a reused ShmHandle would be unreadable. Same request_id
-        // on both sides is load-bearing for NIXL P/D correlation on vLLM <
-        // 0.13. The pixel-free side is the clone, so pixel tensors are never
-        // duplicated and die with the prefill send; the per-image mm identity
-        // and grid tensors survive for decode-side hashing and positions.
-        // Media references are resolved by the prefill side and relayed to
-        // decode as that same identity once prefill completes.
-        // Without a KV handoff (n>1) decode recomputes the prompt locally and
-        // must run the vision encoder, so that side keeps the full multimodal
-        // payload (SHM-backed tensors cannot serve both sides and fail loudly
-        // on the decode read).
+        // Decode normally reuses the request minus pixels: it receives KV via the P/D transfer, and
+        // prefill reads and unlinks any /dev/shm segments, so a reused ShmHandle would be
+        // unreadable. Same request_id on both sides is load-bearing for NIXL P/D correlation on
+        // vLLM < 0.13. The pixel-free side is the clone, so pixel tensors are never duplicated and
+        // die with the prefill send; the per-image mm identity and grid tensors survive for
+        // decode-side hashing and positions. Without a KV handoff (n>1) decode must run the vision
+        // encoder, so that side keeps the full multimodal payload (SHM-backed tensors cannot serve
+        // both sides and fail loudly on the decode read).
         let mut decode_request = match self.decode_form {
             SequentialPdDecodeForm::Full => proto_request.clone(),
             SequentialPdDecodeForm::TextPlusHashes => proto_request.clone_without_mm(),
-            // The stripped side never sends its references: the prefill
-            // side's media identity replaces them before the side goes out
-            // (`relay_to_decode`), or the request fails, so the clone leaves
-            // them out instead of copying them (an inline `data:` URL's bytes
-            // included).
+            // The stripped side never sends its references (`relay_to_decode` replaces them with
+            // the prefill side's identity, or the request fails), so the clone leaves them out
+            // instead of copying them, an inline `data:` URL's bytes included.
             SequentialPdDecodeForm::RefsThenIdentity => {
                 proto_request.clone_without_mm_pixels_or_media_refs()
             }
@@ -812,22 +757,15 @@ pub(crate) struct PrefillHarvest {
     done: Instant,
 }
 
-/// What the sequential dispatch of one request holds for its decode, which
-/// goes out behind its prefill. The decode's load guard was made ahead of
-/// its send ([`LoadGuards::behind_prefill`]), so the dispatch owes it two
-/// things once the prefill has answered: the decode asked again, which may
-/// move the request to another decode, and the send said on the decode the
-/// request goes to. The decode of a pair, the pair stage's or the encode
-/// stage's, is asked of the gateway's controller where the gateway stands
-/// under one ([`decode_asked_again`]), and else of the gateway's own engine
-/// ([`WorkerSelectionStage::decode_again`]): the stage says which
-/// ([`WorkerSelectionStage::decode_decider`]). A decode the classic policies
-/// picked is owed neither, and its dispatch holds nothing for it.
-///
-/// A batch's dispatch is handed the same for its decode guards, which were
-/// made ahead of their send too: it asks no decode again, and says the send
-/// once, behind what refuses a sub-request. A dispatch that refuses its
-/// request drops this as it is, and the guards are dropped unsent.
+/// What one request's dispatch holds for its decode, which goes out behind its prefill. The
+/// decode's load guard was made before its send ([`LoadGuards::behind_prefill`]), so after the
+/// prefill answers the dispatch owes two things: ask the decode again (it may move to another
+/// decode) and say the send on the decode the request goes to. The stage says who is asked
+/// ([`WorkerSelectionStage::decode_decider`]): the controller where the gateway stands under one
+/// ([`decode_asked_again`]), else its own engine ([`WorkerSelectionStage::decode_again`]). A decode
+/// the classic policies picked is owed neither. A batch's dispatch holds the same for its decode
+/// guards: no decode asked again, the send said once, behind what refuses a sub-request. A refused
+/// request drops this and the guards unsent.
 pub(crate) struct DecodeBehindPrefill<'a> {
     /// The selection stage, which states the request again.
     pub stage: &'a WorkerSelectionStage,
@@ -842,30 +780,21 @@ pub(crate) struct DecodeBehindPrefill<'a> {
     pub tried: &'a [String],
     /// The attempt's guards, the decode's among them.
     pub guards: &'a mut LoadGuards,
-    /// Where the dispatch leaves the selection that names the decode it
-    /// sent, where the decode moved: the response's stages and a retry
-    /// read it in the first selection's place.
+    /// Where the dispatch leaves the selection that names the decode it sent, where the decode
+    /// moved; the response's stages and a retry read it instead of the first selection.
     pub moved: &'a mut Option<WorkerSelection>,
 }
 
-/// Execute vLLM PD: send to prefill with max_tokens=1 first, wait for completion,
-/// then send original request to decode.
+/// Execute vLLM PD: send to prefill with max_tokens=1 first, wait for completion, then send the
+/// original request to decode. Mooncake: injects bootstrap_host/port from the prefill worker's
+/// metadata into the decode request. NIXL: tags the prefill request with do_remote_decode, then
+/// relays the kv_transfer_params the prefill engine returned to decode.
 ///
-/// For Mooncake: injects bootstrap_host/port from prefill worker metadata into
-/// the decode request. For NIXL: tags the prefill request with do_remote_decode,
-/// then relays the kv_transfer_params returned by the prefill engine to decode.
-///
-/// `plan` is the pair's plan as the dispatch decided it
-/// ([`SequentialPlan::decide`]), and `prefill_guard` the prefill's load with
-/// its send said: the dispatch says it behind the plan's refusals. `count`
-/// is made at the prefill's call.
-///
-/// `behind` is what one request's dispatch holds for its decode
-/// ([`DecodeBehindPrefill`]): once the prefill has answered the decode is
-/// asked again, and its send is said where it goes out. `None` for a
-/// dispatch that owes its decode neither: a batch's sub-request, whose
-/// decode's send the batch or the guard's making said, and a pair the
-/// classic policies picked.
+/// `plan` is the pair's plan from [`SequentialPlan::decide`]; `prefill_guard` the prefill's load,
+/// its send said behind the plan's refusals; `count` is made at the prefill's call. `behind` is
+/// [`DecodeBehindPrefill`], `None` for a dispatch that owes its decode neither: a batch's
+/// sub-request (the batch or the guard's making said its decode's send) and a pair the classic
+/// policies picked.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn execute_sequential_pd(
     plan: SequentialPlan,
@@ -906,9 +835,8 @@ pub(crate) async fn execute_sequential_pd(
 
     debug!("vLLM PD: prefill completed, sending decode request");
 
-    // The prefill has answered: the decode is asked again, and the request
-    // goes to the decode the answer names, with that decode's client and
-    // its gate's claim.
+    // The prefill has answered: ask the decode again; the request goes to the decode the answer
+    // names, with that decode's client and its gate's claim.
     let mut decode_client = decode_client.clone();
     let mut workers = workers;
     let mut guards = None;
@@ -941,10 +869,8 @@ pub(crate) async fn execute_sequential_pd(
             // that moves.
             let kept_client = clients.disaggregated_mut().map(|(_, decode)| decode);
             let moved = match stage.decode_decider() {
-                // The gateway's controller is asked, and its answer placed
-                // where it arrives: nothing else is awaited between the
-                // call's two halves. The wait stands in a box of its own,
-                // which holds the decode's request across it.
+                // The gateway's controller is asked and its answer placed where it arrives (see
+                // `decode_asked_again`, which owns the boxed wait).
                 placement::Decider::Controller(asking) => {
                     let asked =
                         decode_asked_again(stage, asking, again, first, held, decode_request);
@@ -1038,13 +964,11 @@ pub(crate) async fn execute_sequential_pd(
     // transfer the decode side counts as cached.
     let decode_stream = decode_stream.decode_side(prefill_cached_tokens);
 
-    // Surface the PD shape (not `Single`) so the streaming layer anchors TTFT
-    // at prefill dispatch. Without this, the decode stream is established only
-    // after prefill completes, and — because the servicer flushes response
-    // headers lazily with the first message — the first decode chunk is
-    // already buffered when the stream task starts, so a task-local timer
-    // measures ~0. The prefill stream is fully drained and its load guard
-    // already released, so the prefill side carries no live guard.
+    // Surface the PD shape (not `Single`) so the streaming layer anchors TTFT at prefill dispatch:
+    // the decode stream exists only after prefill completes, and the servicer flushes response
+    // headers lazily with the first message, so the first decode chunk is already buffered when the
+    // stream task starts and a task-local timer would measure ~0. The prefill stream is fully
+    // drained and its load guard already released, so the prefill side carries no live guard.
     Ok(ExecutionResult::PrefillDecode {
         prefill: prefill_stream,
         decode: Box::new(decode_stream),
@@ -1058,20 +982,13 @@ pub(crate) async fn execute_sequential_pd(
     })
 }
 
-/// After prefill, the gateway gives the controller a fresh
-/// `--grand-central-answer-wait-ms` to pick the decode. Nothing else is
-/// awaited between `ask_decode` and `decode_placed`. The token ids come
-/// from `decode_request` and the rest of the request from `again`.
-///
-/// Answers `decode_request` as it came, and the decode the request moved to
-/// where it moved, as the engine's own call answers it
-/// ([`WorkerSelectionStage::decode_again`]). A decode that is owed no call
-/// asks nothing, and the first decode stands.
-///
-/// The dispatch awaits this in a box, and the box holds the decode's
-/// request across the wait. So the dispatch's own future, which every
-/// pair's request builds, keeps no room for that request at the wait: a
-/// pair that asks no controller pays nothing for it.
+/// After prefill, the gateway gives the controller a fresh `--grand-central-answer-wait-ms` to pick
+/// the decode; nothing else is awaited between `ask_decode` and `decode_placed`. The token ids come
+/// from `decode_request`, the rest of the request from `again`. Answers `decode_request` as it
+/// came, and the decode the request moved to where it moved, as the engine's own call does
+/// ([`WorkerSelectionStage::decode_again`]); a decode owed no call asks nothing and the first
+/// decode stands. Awaited in a box, so the dispatch's future (built for every pair) keeps no room
+/// for the request at the wait.
 async fn decode_asked_again(
     stage: &WorkerSelectionStage,
     asking: placement::Asking,
@@ -1112,12 +1029,10 @@ pub(crate) async fn sequential_prefill_side(
         "vLLM PD: sending prefill request (max_tokens=1)"
     );
 
-    // Send to prefill, wait for completion. The side's silence is bounded
-    // from its dispatch (see `prefill_side_silent`): a call that returns no
-    // stream (a servicer that holds its headers until the first message in
-    // front of a frozen engine), or a stream with nothing on it, within the
-    // bound fails the attempt here, where the retry layer can still take
-    // the request to another prefill worker.
+    // Send to prefill, wait for completion. The side's silence is bounded from its dispatch (see
+    // `prefill_side_silent`): a call that returns no stream (a servicer that holds its headers
+    // until the first message in front of a frozen engine), or a stream with nothing on it, within
+    // the bound fails the attempt here.
     let prefill_worker = workers.prefill_worker();
     let prefill_start = Instant::now();
     let bound = prefill_worker
@@ -1362,9 +1277,8 @@ fn relay_to_decode(
         ),
     }
 
-    // A stripped multimodal side cannot fall back to a local recompute: the
-    // image KV exists only on the prefill worker, so without a handoff the
-    // decode engine would recompute the prompt as pure text and answer
+    // A stripped multimodal side has no local-recompute fallback (see `stripped_mm_decode`):
+    // without a handoff the decode engine would recompute the prompt as pure text and answer
     // image-blind. Fail instead of dispatching.
     if plan.stripped_mm_decode && !decode_request.has_kv_transfer_params() {
         error!(
@@ -1400,28 +1314,20 @@ async fn sequential_decode_side(
     batch_dispatched_at: Option<Instant>,
 ) -> Result<(ProtoStream, Instant), Response> {
     let workers = sides.workers;
-    // Send request to decode
     if let Some(decode) = workers.decode_worker() {
         WorkerMetrics::record_worker_request(decode.as_ref());
     }
-    // The relay phase ends at the decode dispatch. Everything after this
-    // instant, including the engines' KV transfer and the decode scheduling,
-    // is the decode side's time to first token; the instant is taken before the
-    // call so a worker that holds its response headers until the first token
-    // still lands in the decode phase.
+    // The relay phase ends at the decode dispatch: everything after this instant, including the
+    // engines' KV transfer and the decode scheduling, is the decode side's time to first token. The
+    // instant is taken before the call so a worker that holds its response headers until the first
+    // token still lands in the decode phase.
     let decode_sent = Instant::now();
-    // The decode side owes its first token within a bound counted from here
-    // (see `liveness::decode_side_bound`): the KV handoff from the prefill
-    // side and the decode engine's first step. The prefill side has answered,
-    // so its silence bound no longer covers the request, and nothing else
-    // bounds this wait below the request's own timeout while the engines'
-    // health probes keep passing (a prefill engine that stalls right after
-    // answering leaves the handoff waiting on it).
-    // The bound covers a streaming request only: a non-streaming side's first
-    // item is its whole generation (the servicers send nothing of a
-    // non-streaming request before it finishes), no first-token signal. Its
-    // size follows the worker whose prefill of the prompt stands before the
-    // first token (see `worker_prefilling_before_decode`).
+    // The decode side owes its first token within a bound counted from here (see
+    // `liveness::decode_side_bound`): the KV handoff and the decode engine's first step; the reason
+    // is on `decode_side_silent`. The bound covers a streaming request only: a non-streaming side's
+    // first item is its whole generation (the servicers send nothing of a non-streaming request
+    // before it finishes), no first-token signal. Its size follows the worker whose prefill of the
+    // prompt precedes the first token (see `worker_prefilling_before_decode`).
     let decode_bound = if plan.streaming {
         worker_prefilling_before_decode(workers, handed_off, plan.relay_kv_params)
             .and_then(|worker| DecodeBound::at(worker, sides.prompt_tokens, decode_sent))
@@ -1440,24 +1346,19 @@ async fn sequential_decode_side(
     .await
     .map_err(|e| sequential_decode_failure(&e, workers, sides.ledger, sides.decode_label))?;
 
-    // Prefill has completed and its KV blocks are held pending decode's
-    // transfer; aborting decode mid-transfer on a client disconnect can
-    // crash or leak on the engine side. Defer the abort until the first
-    // decode response proves the handoff finished (see the parallel PD
-    // path for the same invariant). A non-streaming request's first decode
-    // response is its whole answer, so a client that left would hold the
-    // decode engine for the answer's length (the house cap at most); its
-    // wait is bounded instead by the pair's decode bound
-    // (`liveness::decode_side_bound`, the bound a streaming side's first
-    // token is judged by), taken as the estimate of the handoff's length
-    // and counted from the drop: a shorter protection window than the cap,
-    // by design. A plain side has no silence verdict of its own, and a
-    // streaming side keeps the cap. The side is tracked on its worker here,
-    // before its first item is waited for: its responses are the worker's
-    // progress, it joins no pile (its silence is bounded per request), and
-    // the worker's breaker success is sampled at the side's first response
-    // (`ProtoStream::tracked_decode_side`), never at the dispatch; the
-    // attribution stage leaves a side tracked here as it is.
+    // Prefill has completed and its KV blocks are held pending decode's transfer; aborting decode
+    // mid-transfer on a client disconnect can crash or leak on the engine side. Defer the abort
+    // until the first decode response proves the handoff finished (see the parallel PD path for the
+    // same invariant). A non-streaming request's first decode response is its whole answer, so a
+    // client that left would hold the decode engine for the answer's length (the house cap at
+    // most); its wait is bounded instead by the pair's decode bound
+    // (`liveness::decode_side_bound`), taken as the estimate of the handoff's length and counted
+    // from the drop: a shorter protection window than the cap, by design. A plain side has no
+    // silence verdict of its own, and a streaming side keeps the cap. The side is tracked on its
+    // worker here, before its first item is waited for: its responses are the worker's progress, it
+    // joins no pile (its silence is bounded per request), and the worker's breaker success is
+    // sampled at the side's first response (`ProtoStream::tracked_decode_side`), never at the
+    // dispatch; the attribution stage leaves a side tracked here as it is.
     let plain_decode_bound = if plan.streaming {
         None
     } else {
@@ -1474,9 +1375,9 @@ async fn sequential_decode_side(
             .tracked_decode_side(Arc::clone(worker), plan.streaming.then_some(ttft_from)),
         None => decode_stream,
     };
-    // Without a bound nothing is pulled ahead and the side counts as answered,
-    // as before; a first item that is a failure, or an end with nothing on
-    // the stream, is met by the reader and earns no success either way.
+    // Without a bound nothing is pulled ahead and the side counts as answered; a first item that is
+    // a failure, or an end with nothing on the stream, is met by the reader and earns no success
+    // either way.
     if let Err(e) = first_decode_response_within(
         &mut decode_stream,
         decode_bound,
@@ -1530,11 +1431,8 @@ mod tests {
         }
     }
 
-    /// A sequential decode call that has returned no stream by its bound is
-    /// given up on at the bound, not at the request's timeout: the verdict
-    /// names the silence, and the attempt answers a 504 under its own code
-    /// that the retry layer may take to another decode worker, this one
-    /// excluded.
+    /// No stream by its bound: given up on at the bound, not the request's timeout; a 504 under its
+    /// own code the retry layer may take to another decode worker, this one excluded.
     #[tokio::test(start_paused = true)]
     async fn a_sequential_decode_dispatch_past_its_bound_is_given_up_on_at_the_bound() {
         let workers = tokenspeed_pair();
@@ -1580,9 +1478,8 @@ mod tests {
         );
     }
 
-    /// A decode call that answers, or fails on its own, within its bound
-    /// passes through as it is; an engine's own deadline is not the verdict;
-    /// without a bound the call is awaited as before.
+    /// A call that answers or fails on its own within its bound passes through as it is, and an
+    /// engine's own deadline is not the verdict; without a bound the call is awaited.
     #[tokio::test(start_paused = true)]
     async fn a_decode_that_answers_within_its_bound_passes_through() {
         let workers = tokenspeed_pair();
@@ -1639,11 +1536,8 @@ mod tests {
         assert!(stream.next().await.is_none(), "the end is replayed");
     }
 
-    /// The decode side's first-token bound is sized from the prefill worker
-    /// only when the decode side pulls its prompt KV from it: a handoff on a
-    /// request the KV parameters were relayed for. A fan-out the legacy
-    /// Mooncake arm hands off in name only, and any side without a handoff,
-    /// recompute the prompt on the decode worker, whose rate sizes the bound.
+    /// The bound is sized from the prefill worker only when decode pulls its prompt KV from it (a
+    /// handoff on a relayed request); else from the decode worker, which recomputes the prompt.
     #[test]
     fn the_decode_bound_follows_the_worker_that_prefills_the_prompt() {
         let prefill: Arc<dyn Worker> = Arc::new(
@@ -1762,10 +1656,8 @@ mod tests {
         }
     }
 
-    /// Without a KV handoff decode recomputes the prompt locally, so it needs
-    /// the media itself and the identity must not replace its references:
-    /// n>1 never relays, and a NIXL prefill that returned no params does not
-    /// hand off either, even when it did return an identity.
+    /// Without a KV handoff decode recomputes the prompt and keeps its references: n>1 never
+    /// relays, and a NIXL prefill that returned no params does not hand off, identity or not.
     #[test]
     fn n_greater_than_one_keeps_media_refs_on_decode() {
         let mut decode = media_refs_request("n2", 2).clone_without_mm_pixels();
@@ -1777,10 +1669,9 @@ mod tests {
         assert!(request.mm_inputs.is_none());
     }
 
-    /// Legacy Mooncake injects its host and port into every decode side, n>1
-    /// included, so `handed_off` alone does not say that decode will pull
-    /// its prompt KV from prefill: an n>1 side recomputes locally and keeps
-    /// its references whatever the prefill returned.
+    /// Legacy Mooncake injects host and port into every decode side (n>1 too), so `handed_off`
+    /// alone does not say decode pulls its prompt KV from prefill: an n>1 side recomputes, keeping
+    /// its references.
     #[test]
     fn n_greater_than_one_keeps_media_refs_despite_a_legacy_mooncake_handoff() {
         let mut decode = media_refs_request("n2-mooncake", 2).clone_without_mm_pixels();
@@ -1857,9 +1748,8 @@ mod tests {
         );
     }
 
-    /// An identity the side cannot take, empty ids or a side that is not
-    /// tokenized, leaves the references in place: better a reprocessed
-    /// decode than an empty prompt.
+    /// An identity the side cannot take (empty ids, or a side that is not tokenized) leaves the
+    /// references in place: better a reprocessed decode than an empty prompt.
     #[test]
     fn an_unusable_identity_leaves_the_decode_side_untouched() {
         let mut empty = identity();
@@ -1890,9 +1780,8 @@ mod tests {
         ));
     }
 
-    /// An older servicer returns no identity: the decode side keeps its
-    /// references and reprocesses, as before; the same when no identity was
-    /// asked for (a prefill request without KV params).
+    /// An older servicer returns no identity: the decode side keeps its references and reprocesses,
+    /// and so when no identity was asked for (a prefill request without KV params).
     #[test]
     fn missing_identity_leaves_the_decode_side_untouched() {
         for solicited in [true, false] {
@@ -1906,7 +1795,7 @@ mod tests {
     fn sequential_pd_decode_form_picks_the_side_for_the_worker() {
         let mm_request = vllm_pd_mm_request();
 
-        // Full-vision decode worker: today's forms, untouched.
+        // Full-vision decode worker: forms unchanged.
         assert_eq!(
             sequential_pd_decode_form(&mm_request, false, true, || true, true)
                 .expect("vision decode"),
@@ -1946,10 +1835,8 @@ mod tests {
         );
     }
 
-    /// Grid tensors the model's language model does not read (MiniMax M3's
-    /// feed its vision tower alone) leave a language-model-only decode
-    /// worker the stripped side, as a request without grids does; a
-    /// full-vision decode worker keeps its forms.
+    /// Grid tensors the model's language model does not read (MiniMax M3's grids) leave a
+    /// language-model-only decode worker the stripped side; a full-vision worker keeps its forms.
     #[test]
     fn grids_the_language_model_does_not_read_take_the_stripped_side() {
         let mut gridded = vllm_pd_mm_request();
@@ -1983,12 +1870,8 @@ mod tests {
         );
     }
 
-    /// A single-sample media-references request of a model whose language
-    /// model reads no grids, with the KV handoff relayed and the prefill side
-    /// asked for its media identity, is served by a language-model-only
-    /// decode worker: the references go to the prefill side alone, the
-    /// decode side takes the identity. Without the identity asked for, or
-    /// with grids the model reads, it is refused as before.
+    /// A single-sample references request is served by a language-model-only decode worker when the
+    /// model reads no grids and the identity is asked for; otherwise it is refused.
     #[test]
     fn sequential_pd_decode_form_serves_refs_on_a_language_model_only_decode() {
         let refs_only = media_refs_request("refs", 1);
@@ -2053,14 +1936,9 @@ mod tests {
         }
     }
 
-    /// The plan asks the form with what the pair's connector gives: a NIXL
-    /// handoff of a single sample, or a minted Mooncake one, asks the prefill
-    /// for its media identity, so such a references request on a
-    /// language-model-only decode worker is planned as the stripped
-    /// references side, with no local recompute to fall back on. The same
-    /// request keeps its refusal when the model's language model reads the
-    /// grids, when it asks for several samples, and on a connector that asks
-    /// for no identity. The check of the plan's refusals answers alike.
+    /// A references request on a language-model-only decode plans stripped when the connector asks
+    /// for the identity (single-sample NIXL, minted Mooncake) and the model reads no grids; else
+    /// refused; `refuses` agrees.
     #[tokio::test]
     async fn the_plan_serves_refs_on_a_language_model_only_decode_only_with_a_solicited_identity() {
         let nixl = language_model_only_decode_pair(NIXL_CONNECTOR, None);
@@ -2117,9 +1995,8 @@ mod tests {
         }
     }
 
-    /// The plan of a references request served stripped on a
-    /// language-model-only decode worker: NIXL, single sample, the identity
-    /// asked for.
+    /// A references request served stripped on a language-model-only decode: NIXL, single sample,
+    /// identity asked for.
     fn refs_then_identity_plan() -> SequentialPlan {
         SequentialPlan {
             mode: KvConnectorMode::Nixl,
@@ -2131,12 +2008,8 @@ mod tests {
         }
     }
 
-    /// A language-model-only decode worker, references forwarded, n=1, the
-    /// KV handoff relayed. The prefill side gets the references; when it
-    /// answers, its media identity gives the decode side the expanded prompt
-    /// ids, and the side is stripped to the per-item content hashes: no
-    /// references, no pixels, no grids, and no per-request salt while the
-    /// hashes key the cache.
+    /// Language-model-only decode, references, n=1, handoff relayed: decode gets the identity's
+    /// ids, stripped to per-item hashes: no references, pixels, grids or per-request salt.
     #[test]
     fn refs_then_identity_serves_decode_the_prefill_identity() {
         let plan = refs_then_identity_plan();
@@ -2190,11 +2063,8 @@ mod tests {
         assert!(mm.model_specific_tensors.is_empty());
     }
 
-    /// A prefill that answers without a usable identity (none, or one
-    /// without expanded ids) fails the request with a 502 the retry layer
-    /// does not replay; the decode side is left as it was built, with its own
-    /// prompt ids and without the references, which never reach a
-    /// language-model-only decode worker.
+    /// A prefill answering with no usable identity (none, or no expanded ids) fails the request
+    /// with a 502 the retry layer does not replay; decode keeps its own ids, never the references.
     #[test]
     fn a_refs_side_without_an_identity_fails_before_the_refs_could_be_sent() {
         let plan = refs_then_identity_plan();
@@ -2237,11 +2107,9 @@ mod tests {
         assert_eq!(prompt_ids(&decode), vec![7, 8, 9]);
     }
 
-    /// The stripped references side has no local recompute to fall back on:
-    /// an identity that lands without a KV handoff (a prefill that returned
-    /// no transfer parameters) fails the request with a 502 the retry layer
-    /// does not replay, after the references are gone from the side, which
-    /// is never sent.
+    /// A stripped references side has no recompute fallback: an identity without a KV handoff fails
+    /// the request with a 502 the retry layer does not replay, the references gone, the side
+    /// unsent.
     #[test]
     fn a_stripped_refs_side_without_a_kv_handoff_is_not_sent() {
         let plan = refs_then_identity_plan();
@@ -2269,11 +2137,8 @@ mod tests {
         );
     }
 
-    /// An identity whose batches do not all carry content hashes cannot key
-    /// the decode prefix cache by what the media was: the request fails with
-    /// the missing-identity 502 the retry layer does not replay, whether no
-    /// batch carries hashes or one of two does not, and the identity is not
-    /// applied to the side.
+    /// An identity without content hashes on every batch cannot key the decode prefix cache: the
+    /// request fails with the missing-identity 502 (not replayed) and it is not applied.
     #[test]
     fn an_identity_without_hashes_for_every_batch_fails_before_the_side_could_be_sent() {
         let without_hashes = || {
@@ -2319,9 +2184,8 @@ mod tests {
         }
     }
 
-    /// The refusals of a pool with no vision-capable decode worker (worker
-    /// selection pairs one when the model has it): each names its code and
-    /// says that none is paired.
+    /// The refusals of a pool with no vision-capable decode worker (selection pairs one when the
+    /// model has it): each names its code and says none is paired.
     #[tokio::test]
     async fn sequential_pd_decode_form_rejects_incompatible_pairings() {
         async fn refusal(response: Response) -> String {
@@ -2441,11 +2305,8 @@ mod tests {
         }
     }
 
-    /// Selection's reading of whether a prefill returns the media identity
-    /// (`multimodal::prefill_returns_media_identity`) is the dispatch's
-    /// own, connector by connector: NIXL, Mooncake with an engine id, and
-    /// not a Mooncake prefill whose engine id cannot be minted (none, or a
-    /// `dp_size` label that does not parse), nor one on no connector or on
+    /// Selection's `multimodal::prefill_returns_media_identity` agrees with the dispatch: yes for
+    /// NIXL and Mooncake with a mintable engine id, no for Mooncake without one, no connector and
     /// MoRI-IO.
     #[test]
     fn selection_reads_a_prefills_identity_as_the_dispatch_asks_for_it() {
@@ -2510,9 +2371,8 @@ mod tests {
         }
     }
 
-    /// The check of a plan's refusals answers as the plan's own decision
-    /// does: the same refusal, by its code, for every pairing and request
-    /// the decision refuses, and none where the decision makes a plan.
+    /// The check of a plan's refusals answers as the plan's decision does: the same refusal code
+    /// for every pairing and request the decision refuses, and none where it makes a plan.
     #[test]
     fn the_check_of_a_plans_refusals_answers_as_the_plan_does() {
         use smg_worker::{identity::basic::MORIIO_CONNECTOR, labels::SUPPORTS_VISION_LABEL};
@@ -2728,9 +2588,8 @@ mod tests {
     const N2_PREFILL: &str = "0a1663686174636d706c2d7265636f726465642d70616972121d0a147468652070616972206f6e20746865207769726512050b0c0d0e0f22130d3333333f156666663f400170017801c00107";
     const N2_DECODE: &str = "0a1663686174636d706c2d7265636f726465642d70616972121d0a147468652070616972206f6e20746865207769726512050b0c0d0e0f22110d3333333f156666663f40307802c001072801";
 
-    /// Each connector form's pair goes on the wire byte for byte as the
-    /// dispatch stage sent it before this module (the constants above were
-    /// recorded there, from these inputs).
+    /// Each connector form's pair goes on the wire byte for byte as the constants above recorded,
+    /// from these inputs.
     #[test]
     fn a_nixl_pair_is_sent_as_recorded() {
         let workers = connector_pair(NIXL_CONNECTOR, None);

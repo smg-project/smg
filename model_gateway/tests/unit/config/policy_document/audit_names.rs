@@ -1,7 +1,6 @@
-//! The cases of a profile under the prefix an audit keeps. A spec file that
-//! writes one does not start this gateway: the start refuses it by the
-//! profile's name, in the words a controller's door refuses the same file
-//! by. A spec that a controller pushes may write one, and a gateway under
+//! A profile under the prefix `audit/`, which an audit keeps. A spec file that writes one does not
+//! start this gateway: the start refuses it by the profile's name, in the words a controller's door
+//! refuses the same file by. A spec that a controller pushes may write one, and a gateway under
 //! that controller takes it.
 
 use smg_grand_central::document::operator::{dry_run_against, Format};
@@ -9,18 +8,17 @@ use tempfile::tempdir;
 
 use super::*;
 
-/// A spec file as an audit's composed document reads, written by hand: one
-/// binding of the profile `default`, and the profile `shadow` beside it as
-/// that binding's shadow.
+/// A spec file as an audit's composed document reads: one binding of the profile `default`, and the
+/// profile `shadow` beside it as that binding's shadow.
 fn shadowed_by(shadow: &str) -> String {
     format!(
         "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n  {shadow}:\n    filter: [healthy]\n    pick: random\nbindings:\n  - match: {{ model: \"*\" }}\n    profile: default\n    shadow: {shadow}\n"
     )
 }
 
-/// What this gateway's start answers the spec file `text`. The builder
-/// reads the file as it reads the one `--policy-spec` names, and the check
-/// is the start's own, of the document in force over the gateway's table.
+/// What this gateway's start answers the spec file `text`: the builder reads the file as it reads
+/// the one `--policy-spec` names, and the check is the start's own, of the document in force over
+/// the gateway's table.
 fn started(text: &str) -> Result<(), SpecError> {
     let dir = tempdir().expect("a temporary directory");
     let path = dir.path().join("routing.yaml");
@@ -37,9 +35,8 @@ fn started(text: &str) -> Result<(), SpecError> {
     config.hosted_policy(&document, &stages).map(|_| ())
 }
 
-/// The words a controller's door refuses the spec file `text` in: the
-/// crate's own pass of a document an operator hands over, run dry against
-/// a stock spec that stands.
+/// The words a controller's door refuses the spec file `text` in: the crate's own pass of a
+/// document an operator hands over, run dry against a stock spec that stands.
 fn refused_at_the_door(text: &str) -> String {
     let config = RouterConfig::default();
     let stages = config.stage_table(None);
@@ -52,12 +49,8 @@ fn refused_at_the_door(text: &str) -> String {
     refused.expect_err("the door refuses the file").to_string()
 }
 
-/// A spec file that writes a profile under `audit/` does not start a
-/// gateway: the start names the profile and says why, as a controller's
-/// door does of the same file. So one file reads alike in a gateway's own
-/// process and under a controller. Beside a fault of the document's own
-/// check, both name the profile first. The same file under another name
-/// starts.
+/// A spec file with a profile under `audit/` does not start a gateway: the start names the profile,
+/// as a controller's door does, even beside a fault of the document's own check.
 #[test]
 fn a_start_refuses_a_spec_file_that_writes_a_profile_under_the_audits_prefix() {
     assert_eq!(started(&shadowed_by("late")), Ok(()));
@@ -87,17 +80,8 @@ fn as_operator<T>(message: T) -> tonic::Request<T> {
     call
 }
 
-/// A spec that a controller pushes may write a profile under `audit/`: an
-/// audit's composed spec does, and a gateway under that controller takes
-/// it. The controller is the stock one over a spec file. An apply in audit
-/// mode has it run the file's spec with the audited profile beside it as a
-/// shadow, named under the prefix, and it pushes that spec. The gateway's
-/// own engine comes to run the spec of the controller's digest, and the
-/// controller holds the gateway's answer to that generation: taken. A start
-/// is asked what a push is not: the same text as a start's own file is
-/// refused by the profile's name.
-///
-/// The case stands on the two targets that build a controller.
+/// A spec that a controller pushes may write a profile under `audit/`, and a gateway under that
+/// controller takes it, though a start refuses the same text.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn a_gateway_under_a_controller_takes_a_pushed_spec_that_writes_a_profile_under_the_audits_prefix(
