@@ -624,10 +624,15 @@ fn with_mel_scratch<R>(
     let mut scratch = match kept {
         Some(mut s) => {
             if s.frames.len() < frames_len {
+                s.frames.reserve_exact(frames_len - s.frames.len());
                 s.frames.resize(frames_len, Complex32::new(0.0, 0.0));
             }
             if s.fft_scratch.len() < fft_len {
+                s.fft_scratch.reserve_exact(fft_len - s.fft_scratch.len());
                 s.fft_scratch.resize(fft_len, Complex32::new(0.0, 0.0));
+            }
+            if s.power_cols.len() < fft_bins {
+                s.power_cols.reserve_exact(fft_bins - s.power_cols.len());
             }
             s.power_cols
                 .resize(fft_bins, ChunkFrames([0.0; FRAMES_PER_CHUNK]));

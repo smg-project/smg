@@ -402,9 +402,14 @@ fn with_log_mel_scratch<R>(
     let mut scratch = match kept {
         Some(mut s) => {
             if s.fft_scratch.len() < fft_len {
+                s.fft_scratch.reserve_exact(fft_len - s.fft_scratch.len());
                 s.fft_scratch.resize(fft_len, Complex32::new(0.0, 0.0));
             }
             if s.sums.len() != n_mels {
+                if s.sums.len() < n_mels {
+                    s.sums.reserve_exact(n_mels - s.sums.len());
+                    s.vars.reserve_exact(n_mels - s.vars.len());
+                }
                 s.sums.resize(n_mels, -0.0);
                 s.vars.resize(n_mels, -0.0);
             }
@@ -414,6 +419,7 @@ fn with_log_mel_scratch<R>(
     };
     let out = f(&mut scratch);
     if scratch.sums.capacity() <= MAX_KEPT_MELS
+        && scratch.vars.capacity() <= MAX_KEPT_MELS
         && scratch.fft_scratch.capacity() <= MAX_KEPT_FFT_SCRATCH
     {
         let _ = LOG_MEL_SCRATCH.try_with(|slot| {
