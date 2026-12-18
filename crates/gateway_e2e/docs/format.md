@@ -21,7 +21,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
 | `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. No gateway or controller replica is named `each`. |
-| `not_under` | Cases the cell is not run in: each names values of `mode`, `wire` and `gateways`, and a `why`. Not supported yet. |
+| `not_under` | Neighbouring spec files in the cell's folder under which the cell's expectations must fail: each names `file` (a plain file name other than `cell.yaml` and `spec.yaml`, differing from `spec.yaml`) and an optional `why`. Refused alongside `spec` steps. Entries with axis keys (`mode`, `wire`, `gateways`) are not supported yet. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
 
@@ -38,7 +38,7 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ## The steps of `script`
 
-Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `join`, `leave`, `restart` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
+Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, `restart` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
 
 **`send`** sends requests.
 
@@ -128,7 +128,7 @@ The worker's process keeps running so its received count stays readable.
 A worker leaves once, and no later `until.report_read` may name it.
 Refused under `controller` and over gRPC.
 
-**`restart`** ends a running worker process and starts it again on the same ports, preserving its earlier received count: `restart: a`.
+**`restart`** ends a running worker process and starts it again on the same ports, preserving its earlier received count and receipts: `restart: a`.
 If the worker is listed, the step waits until every gateway lists it as healthy.
 Restarting a gateway or controller, or restarting under `controller` or over gRPC, is not supported yet.
 
@@ -141,11 +141,14 @@ An open request that fails while the step waits fails the step.
 The step fails too where the gateway has neither taken nor refused the file within ten seconds.
 `spec` under `controller` or with more than one gateway is not supported yet.
 
+**`mark`** names a point of the script, recorded when the step runs: `mark: start`.
+A mark's name is small letters, digits and dashes, and no two marks share a name.
+A header's `less_seconds_since` reads elapsed time from a mark that stands before its send.
+
 **These steps are not supported yet.**
 
 | Step | What it is |
 |---|---|
-| `mark` | A name: a point of the script that the expected answers read from or to. |
 | `pause`, `resume` | A process, by name, stopped and let go on. |
 | `kill` | A process, by name, or `{ process, at }` with `at` `after-renewal` or `before-renewal` for a controller replica. |
 | `health` | `{ worker, serving }`: the worker's health route answers as stated. |
@@ -171,14 +174,15 @@ Nor are `under`, the cases that read the entry, and `why`, written beside the ke
 | `headers` | A header of every answer: its value in quotes, or a map of `present`, `min` and `max`. |
 | `worker` | How many of the answers each worker served, by the worker's name. |
 | `one_worker` | `true`: one worker served every answer. |
-| `in_turn` | `true`: the workers served the answers in the order sent, each once a round, the round repeated. Refused for a send `at_once`. |
+| `in_turn` | `true`: the workers served the answers in the order sent, each once a round, the round repeated. `false`: every answer names a worker and the answers break that order. Refused for a send `at_once` or as `null`; `false` is also refused where no answer order can break the turns (fewer than three requests, a send `to` a worker, `one_worker: true`, or one worker). |
 | `took_ms` | How long each answer took, in milliseconds. |
+| `attempts` | How many mock-worker receipts each request left, matched by its `x-request-id` (or `body.rid` on gRPC workers): 0 for a refusal, 1 for a single send, 2 for a retry or a pair. Refused when checked request IDs (or gRPC `body.rid` values) repeat, overlap derived gRPC wire suffixes, cannot be verified unique above 4,096 requests, or carry an empty gRPC `body.rid`. Fails where a request's ID turns out ambiguous in the run: an echoed ID that another request shares, or a receipt that matches more than one request. |
 | `only` | A status: the entry reads the answers of that status alone, and its `status` names that one. So one send's refusals can carry a code and headers its other answers do not. Such an entry fails where no answer carries the status, and it does not count as the send's entry. |
 | `stream` | `{ events, done, error }`: what the client read of each streamed answer. Not supported yet. |
-| `ended_before`, `ended_after` | A send, or `{ of, status }`: every answer ended before the first, or after the last, answer of that send. Not supported yet. |
+| `ended_before`, `ended_after` | A send, or `{ of, status }`: every answer ended before the first, or after the last, answer of that send. For an open send, a request still open at the script's end counts as ending after every answer recorded during the script. |
 | `still_open` | How many requests of an open send stand open at the script's end. Not supported yet. |
 
-A header's map may also hold `less_seconds_since`, a mark that lowers `min` by the seconds since it; that is not supported yet.
+A header's map may also hold `less_seconds_since`, a mark before the send that lowers `min` by the whole seconds (rounded up) elapsed from the mark to each answer's end. Requires `min`.
 
 Every send whose answers are read has an entry, and every entry states `status`.
 So no other rule passes answers whose status the cell did not name.
@@ -210,7 +214,7 @@ A label's value may also be `{ not: x }`, any value but `x`; that is not support
 
 A count is one number, or a map of `min` and `max`: `20`, `{ min: 18 }`, `{ min: 1, max: 3 }`.
 A map names one of the two at least, and so does a header's map of `present`, `min` and `max`: an expectation that holds of every answer is refused.
-So is a count from none up, `{ min: 0 }`, of `worker`, of `received` and of `took_ms`.
+So is a count from none up, `{ min: 0 }`, of `worker`, of `received`, of `took_ms` and of `attempts`.
 Among the statuses of a send it says that the status may be carried, and in `until` that a report was read.
 
 A text may hold a placeholder:

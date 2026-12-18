@@ -990,6 +990,19 @@ impl PrefillBook {
     }
 }
 
+/// Outcome of trying to claim PD admission rooms immediately or join the queue.
+#[derive(Debug)]
+#[must_use = "a queued place goes back through `pd_dequeue`"]
+pub enum PdTry {
+    /// Rooms were claimed without entering the queue.
+    Claimed,
+    /// Rooms were not claimed immediately; the caller owns `place` until `pd_dequeue`.
+    Queued {
+        place: u64,
+        wake: Option<Arc<Notify>>,
+    },
+}
+
 /// The PD admission gate's queue on one worker (see [`Worker::pd_enqueue`]):
 /// the places outstanding, oldest first, each with the rooms it needs and
 /// the notifier its wait sleeps on, and the next place number to hand out. A
@@ -999,6 +1012,9 @@ impl PrefillBook {
 struct PdQueue {
     next: u64,
     waiting: VecDeque<PdPlace>,
+    /// The fewest rooms any place in `waiting` needs, `None` only while
+    /// `waiting` is empty. Maintained by [`Self::push`] and [`Self::remove`].
+    min_rooms: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -1009,6 +1025,41 @@ struct PdPlace {
 }
 
 impl PdQueue {
+    fn push(&mut self, rooms: usize) -> (u64, Arc<Notify>) {
+        let place = self.next;
+        self.next += 1;
+        let wake = Arc::new(Notify::new());
+        self.waiting.push_back(PdPlace {
+            place,
+            rooms,
+            wake: Arc::clone(&wake),
+        });
+        self.min_rooms = Some(self.min_rooms.map_or(rooms, |min| min.min(rooms)));
+        (place, wake)
+    }
+
+    fn remove(&mut self, place: u64) -> Option<(usize, Vec<Arc<Notify>>)> {
+        let mut fewest_ahead: Option<usize> = None;
+        let mut found = None;
+        for (idx, waiting) in self.waiting.iter().enumerate() {
+            if waiting.place == place {
+                let could_claim = fewest_ahead.is_none_or(|fewest| waiting.rooms < fewest);
+                found = Some((idx, could_claim));
+                break;
+            }
+            fewest_ahead = Some(fewest_ahead.map_or(waiting.rooms, |min| min.min(waiting.rooms)));
+        }
+        let (at, could_claim) = found?;
+        let rooms = self.waiting.remove(at).map_or(0, |gone| gone.rooms);
+        if could_claim {
+            let (wakes, min_rooms) = self.claimable_wakes_and_min();
+            self.min_rooms = min_rooms;
+            Some((rooms, wakes))
+        } else {
+            Some((rooms, Vec::new()))
+        }
+    }
+
     /// Whether `place` may claim: no older place needs as few rooms as it
     /// does, or fewer. Requests of a size are served in arrival order, and a
     /// request that needs more rooms than the ones behind it never idles the
@@ -1016,30 +1067,35 @@ impl PdQueue {
     /// claims when its rooms are free together, as it did before the queue
     /// existed. A place that is not queued may not claim.
     fn may_claim(&self, place: u64) -> bool {
-        let mut fewest_ahead = usize::MAX;
+        let mut fewest_ahead: Option<usize> = None;
         for waiting in &self.waiting {
             if waiting.place == place {
-                return waiting.rooms < fewest_ahead;
+                return fewest_ahead.is_none_or(|fewest| waiting.rooms < fewest);
             }
-            fewest_ahead = fewest_ahead.min(waiting.rooms);
+            fewest_ahead = Some(fewest_ahead.map_or(waiting.rooms, |min| min.min(waiting.rooms)));
         }
         false
+    }
+
+    fn may_claim_newcomer(&self, rooms: usize) -> bool {
+        self.min_rooms.is_none_or(|min| rooms < min)
     }
 
     /// The notifiers of the places that may claim now (see
     /// [`Self::may_claim`]): the front, and behind it each place that needs
     /// fewer rooms than every place ahead of it. Woken when rooms are
     /// released and when one of them leaves; the others have nothing to try.
-    fn claimable_wakes(&self) -> Vec<Arc<Notify>> {
-        let mut fewest_ahead = usize::MAX;
+    /// Also returns the minimum `rooms` across the queue (`None` when empty).
+    fn claimable_wakes_and_min(&self) -> (Vec<Arc<Notify>>, Option<usize>) {
+        let mut fewest_ahead: Option<usize> = None;
         let mut wakes = Vec::new();
         for waiting in &self.waiting {
-            if waiting.rooms < fewest_ahead {
+            if fewest_ahead.is_none_or(|fewest| waiting.rooms < fewest) {
                 wakes.push(Arc::clone(&waiting.wake));
-                fewest_ahead = waiting.rooms;
+                fewest_ahead = Some(waiting.rooms);
             }
         }
-        wakes
+        (wakes, fewest_ahead)
     }
 }
 
@@ -1809,25 +1865,45 @@ impl WorkerRuntime {
     /// do. One wakeup per such place, not one per waiter: `notify_one` keeps
     /// a permit for a wait that is between tries, so none is lost.
     fn wake_claimable(&self) {
-        let wakes = self.pd_queue.lock().claimable_wakes();
+        let wakes = self.pd_queue.lock().claimable_wakes_and_min().0;
         for wake in wakes {
             wake.notify_one();
+        }
+    }
+
+    fn enqueue_locked(&self, queue: &mut PdQueue, rooms: usize) -> (u64, Arc<Notify>) {
+        let queued = queue.push(rooms);
+        self.pd_waiting_rooms.fetch_add(rooms, Ordering::Relaxed);
+        queued
+    }
+
+    /// Claim `rooms` without queueing when no older waiter needs as few rooms.
+    #[must_use]
+    pub fn pd_try_claim_immediate(&self, rooms: usize, window: usize) -> bool {
+        let queue = self.pd_queue.lock();
+        queue.may_claim_newcomer(rooms) && self.try_admit_pd(rooms, window)
+    }
+
+    /// Claim `rooms` immediately if unblocked, or enqueue under the same lock.
+    ///
+    /// A returned [`PdTry::Queued`] place must go back through [`Self::pd_dequeue`].
+    pub fn pd_try_admit_or_enqueue(&self, rooms: usize, window: usize) -> PdTry {
+        let mut queue = self.pd_queue.lock();
+        if queue.may_claim_newcomer(rooms) && self.try_admit_pd(rooms, window) {
+            PdTry::Claimed
+        } else {
+            let (place, wake) = self.enqueue_locked(&mut queue, rooms);
+            PdTry::Queued {
+                place,
+                wake: Some(wake),
+            }
         }
     }
 
     /// Join the admission queue at the back, needing `rooms`; the place comes
     /// back through [`Self::pd_dequeue`] on every way out of the wait.
     pub fn pd_enqueue(&self, rooms: usize) -> u64 {
-        let mut queue = self.pd_queue.lock();
-        let place = queue.next;
-        queue.next += 1;
-        queue.waiting.push_back(PdPlace {
-            place,
-            rooms,
-            wake: Arc::new(Notify::new()),
-        });
-        self.pd_waiting_rooms.fetch_add(rooms, Ordering::Relaxed);
-        place
+        self.enqueue_locked(&mut self.pd_queue.lock(), rooms).0
     }
 
     /// Whether `place` may claim: no older place still waiting needs as few
@@ -1845,25 +1921,15 @@ impl WorkerRuntime {
     pub fn pd_dequeue(&self, place: u64) {
         let wakes = {
             let mut queue = self.pd_queue.lock();
-            let Some(at) = queue
-                .waiting
-                .iter()
-                .position(|waiting| waiting.place == place)
-            else {
+            let Some((rooms, wakes)) = queue.remove(place) else {
                 return;
             };
-            let could_claim = queue.may_claim(place);
-            let rooms = queue.waiting.remove(at).map_or(0, |gone| gone.rooms);
             let _ =
                 self.pd_waiting_rooms
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |waiting| {
                         Some(waiting.saturating_sub(rooms))
                     });
-            if could_claim {
-                queue.claimable_wakes()
-            } else {
-                Vec::new()
-            }
+            wakes
         };
         for wake in wakes {
             wake.notify_one();
@@ -2874,5 +2940,76 @@ mod tests {
         assert!(runtime.try_decrement_load());
         assert_eq!(spy.inc.load(Ordering::SeqCst), 2);
         assert_eq!(spy.dec.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn pd_queue_tracks_min_rooms_across_enqueue_and_dequeue() {
+        let runtime = WorkerRuntime::new("grpc://w:30001", WorkerStatus::Ready);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(usize::MAX));
+
+        let four = runtime.pd_enqueue(4);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(4));
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(3));
+        assert!(!runtime.pd_queue.lock().may_claim_newcomer(4));
+
+        let two_a = runtime.pd_enqueue(2);
+        let three = runtime.pd_enqueue(3);
+        let two_b = runtime.pd_enqueue(2);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(1));
+        assert!(!runtime.pd_queue.lock().may_claim_newcomer(2));
+
+        // Removing a non-minimum keeps the cached minimum untouched.
+        runtime.pd_dequeue(three);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+
+        // Removing one of two equal minimums keeps 2.
+        runtime.pd_dequeue(two_a);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+        assert!(!runtime.pd_queue.lock().may_claim_newcomer(2));
+
+        // Removing the last 2 raises the minimum to 4.
+        runtime.pd_dequeue(two_b);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(4));
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(3));
+        assert!(!runtime.pd_queue.lock().may_claim_newcomer(4));
+
+        // Emptying the queue clears the cached minimum.
+        runtime.pd_dequeue(four);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(usize::MAX));
+    }
+
+    #[test]
+    fn pd_dequeue_of_blocked_minimum_waiter_keeps_cached_min_rooms_without_rescanning() {
+        let runtime = WorkerRuntime::new("grpc://w:30001", WorkerStatus::Ready);
+        let p0 = runtime.pd_enqueue(2);
+        let p1 = runtime.pd_enqueue(2);
+        let p2 = runtime.pd_enqueue(3);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+
+        // Lower a trailing entry without updating min_rooms so a full-queue
+        // rescan on a blocked departure would overwrite min_rooms with Some(1).
+        runtime.pd_queue.lock().waiting[2].rooms = 1;
+
+        runtime.pd_dequeue(p1);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+
+        runtime.pd_dequeue(p0);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(1));
+
+        runtime.pd_dequeue(p2);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+    }
+
+    #[test]
+    fn pd_queue_handles_usize_max_rooms_as_claimable() {
+        let runtime = WorkerRuntime::new("grpc://w:30001", WorkerStatus::Ready);
+        let p = runtime.pd_enqueue(usize::MAX);
+        assert!(runtime.pd_may_claim(p));
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(usize::MAX));
+        runtime.pd_dequeue(p);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, None);
     }
 }

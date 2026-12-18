@@ -333,7 +333,7 @@ fn a_pairs_side_on_no_member_meets_the_stores_word_on_its_term_first() {
                     decide_pair(&store, world, &objects, &taken, &mut frames, &loads, &own);
                 let (decision, booked) = decided.expect("the engine decides");
                 assert_eq!(pairs_of(&decision), [(p, d)], "its one pair");
-                issue_pair(&store, world, &taken, term, &decision, booked).err()
+                issue_pair(&store, world, &objects, &taken, term, &decision, booked).err()
             })
         };
         let by_term = || [refused(1, false), refused(3, false)];
@@ -381,7 +381,7 @@ fn a_pair_under_a_world_that_lists_its_sides_is_filed_behind_a_rows_leave() {
             assert!(!store.lists(gone), "the store lists it");
             assert!(world.lists(p) && world.lists(d), "the decision's world");
             assert_eq!([p, d].map(|id| load_of(&objects, id)), [0, 0]);
-            issue_pair(&store, world, &taken, 1, &decision, booked)
+            issue_pair(&store, world, &objects, &taken, 1, &decision, booked)
         });
         let (prefill, decode) = filed.expect("the store files it").expect("a pick");
         let decode = decode.expect("issued with its prefill");
@@ -1005,7 +1005,7 @@ fn filed_pair(
     store.deciding(|world| {
         let decided = decide_pair(store, world, objects, &taken, &mut frames, &unread, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        let filed = issue_pair(store, world, &taken, term, &decision, booked);
+        let filed = issue_pair(store, world, objects, &taken, term, &decision, booked);
         (decision, filed)
     })
 }
