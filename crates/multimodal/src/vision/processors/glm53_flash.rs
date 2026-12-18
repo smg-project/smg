@@ -790,15 +790,15 @@ fn write_image_wire_f16(
     rgb: &[u8],
     geometry: Geometry,
     params: Params,
-    formula: &F16Formula,
+    formula: F16Formula,
     band: &mut [u8],
 ) -> Result<(), TransformError> {
     let (grid_h, grid_w) = params.patch_grid(geometry);
     let tasks = execution::task_count(band.len(), grid_h * grid_w, 32);
     if splits_short_rows(params.patch) {
-        write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, formula, band, tasks)
+        write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, &formula, band, tasks)
     } else {
-        write_image_wire_in_bands_of::<false, _>(rgb, geometry, params, formula, band, tasks)
+        write_image_wire_in_bands_of::<false, _>(rgb, geometry, params, &formula, band, tasks)
     }
 }
 
@@ -1264,27 +1264,15 @@ impl Glm53FlashProcessor {
         canvas_elements(params, geometry)
     }
 
-    /// [`VisionPreProcessor::preprocess`] written once through `writer`, in
+    /// [`VisionPreProcessor::preprocess`] written once through `write_band`, in
     /// `dtype`: every image's patches straight into the wire, in the order
     /// and with the values `preprocess` and the write in `dtype` give them,
     /// and no byte tensor between.
+    #[inline(never)]
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
-        writer: &WireWriter,
-    ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        self.preprocess_into_wire_with(images, dtype, writer.element_size(), |rgb, g, p, band| {
-            write_image_wire(rgb, g, p, writer, band)
-        })
-    }
-
-    #[inline(never)]
-    fn preprocess_into_wire_with(
-        &self,
-        images: &[&DynamicImage],
-        dtype: EncoderDtype,
-        element_size: usize,
         write_band: impl Fn(&[u8], Geometry, Params, &mut [u8]) -> Result<(), TransformError>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
@@ -1297,7 +1285,7 @@ impl Glm53FlashProcessor {
             .iter()
             .map(|&geometry| canvas_elements(params, geometry))
             .collect::<Result<Vec<_>, _>>()?;
-        let len = wire_len(&elements, element_size)?;
+        let len = wire_len(&elements, dtype.element_size())?;
         // A pooled buffer: its bytes are a previous request's until every
         // image's band is written, and the bands cover it.
         let mut wire = buffer_pool::try_take(len).map_err(|error| {
@@ -1309,7 +1297,7 @@ impl Glm53FlashProcessor {
             let mut rest = wire.as_mut_slice();
             for ((image, &geometry), elements) in images.iter().zip(&geometries).zip(elements) {
                 // A part of `len`, whose sum and product are checked.
-                let (band, tail) = rest.split_at_mut(elements * element_size);
+                let (band, tail) = rest.split_at_mut(elements * dtype.element_size());
                 rest = tail;
                 let rgb = prepare(*image, geometry, self.pixels.filter, self.pixels.do_resize)?;
                 write_band(&rgb, geometry, params, band)?;
@@ -1435,12 +1423,11 @@ impl VisionPreProcessor for Glm53FlashProcessor {
             return None;
         }
         if dtype == EncoderDtype::Float16 {
-            if let Some(formula) = self.f16_formula.formula(&self.pixels.norm) {
-                return Some(self.preprocess_into_wire_with(
+            if let Some(formula) = self.f16_formula.formula() {
+                return Some(self.preprocess_into_wire(
                     images,
                     EncoderDtype::Float16,
-                    formula.element_size(),
-                    |rgb, g, p, band| write_image_wire_f16(rgb, g, p, &formula, band),
+                    |rgb, g, p, band| write_image_wire_f16(rgb, g, p, formula, band),
                 ));
             }
         }
@@ -1450,7 +1437,9 @@ impl VisionPreProcessor for Glm53FlashProcessor {
         // Its tables, 256 values a channel, are small beside one image's
         // wire.
         let writer = WireWriter::new(&self.pixels.norm, dtype)?;
-        Some(self.preprocess_into_wire(images, dtype, &writer))
+        Some(self.preprocess_into_wire(images, dtype, |rgb, g, p, band| {
+            write_image_wire(rgb, g, p, &writer, band)
+        }))
     }
 
     fn preprocess_video(

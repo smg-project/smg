@@ -1880,7 +1880,7 @@ impl QwenVLProcessorBase {
             Err(error) => return Some(Err(error)),
         };
         if dtype == EncoderDtype::Float16 {
-            if let Some(formula) = self.transforms.f16_formula.formula(&batch.norm) {
+            if let Some(formula) = self.transforms.f16_formula.formula() {
                 return Some(self.preprocess_batch_into_wire(
                     images,
                     batch,

@@ -565,27 +565,25 @@ impl StripWriter for F16Formula {
 
     #[inline(always)]
     fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
-        F16Formula::write_run(self, dst, src, channel);
+        F16Formula::write_run(*self, dst, src, channel);
     }
 }
 
-/// Plain `Copy` 1-byte verdict decided once when a processor resolves its `PixelNorm`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct F16FormulaVerdict(bool);
+/// Plain `Copy` validated `float16` formula decided once when a processor resolves its `PixelNorm`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct F16FormulaVerdict(Option<F16Formula>);
 
 impl F16FormulaVerdict {
     /// Validates `norm` once at processor construction.
     #[inline]
     pub(crate) fn for_norm(norm: &PixelNorm) -> Self {
-        #[cfg(test)]
-        tests::f16_formula_probe::record_for_norm();
-        Self(F16Formula::for_norm(norm).is_some())
+        Self(F16Formula::for_norm(norm))
     }
 
-    /// Returns the `float16` formula for `norm` when validated at construction.
+    /// Returns the validated `float16` formula decided at construction, if any.
     #[inline]
-    pub(crate) fn formula(self, norm: &PixelNorm) -> Option<F16Formula> {
-        self.0.then(|| F16Formula::from_validated(norm)).flatten()
+    pub(crate) fn formula(self) -> Option<F16Formula> {
+        self.0
     }
 }
 
@@ -594,7 +592,7 @@ impl F16FormulaVerdict {
     target_arch = "x86_64",
     not(all(target_feature = "avx2", target_feature = "f16c"))
 )))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum F16Formula {}
 
 #[cfg(not(all(
@@ -604,15 +602,14 @@ pub(crate) enum F16Formula {}
 impl F16Formula {
     #[inline]
     pub(crate) fn for_norm(_: &PixelNorm) -> Option<Self> {
+        #[cfg(test)]
+        tests::f16_formula_probe::record_for_norm();
         None
     }
-    #[inline]
-    fn from_validated(_: &PixelNorm) -> Option<Self> {
-        None
-    }
+
     #[inline(always)]
-    pub(crate) fn write_run(&self, _: &mut [u8], _: &[u8], _: usize) {
-        match *self {}
+    pub(crate) fn write_run(self, _: &mut [u8], _: &[u8], _: usize) {
+        match self {}
     }
 }
 
@@ -1329,7 +1326,7 @@ mod formula {
         target_arch = "x86_64",
         not(all(target_feature = "avx2", target_feature = "f16c"))
     ))]
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, Copy)]
     pub(crate) struct F16Formula {
         slope: [f32; 3],
         intercept: [f32; 3],
@@ -1344,40 +1341,37 @@ mod formula {
         /// supports AVX2+F16C and the formula reproduces all 768 table words.
         #[inline(never)]
         pub(crate) fn for_norm(norm: &PixelNorm) -> Option<Self> {
+            #[cfg(test)]
+            super::tests::f16_formula_probe::record_for_norm();
             vector::detected_f16c().then(|| {
-                let t = norm.table_f32().map(|ch| ch.map(super::f32_to_f16_bits));
-                Self::check(norm, &t, true)
+                let tables = norm.table_f32().map(|ch| ch.map(super::f32_to_f16_bits));
+                Self::check(norm, &tables, true)
             })?
         }
 
-        /// Reconstructs affine parameters for a `norm` validated by [`Self::for_norm`].
-        #[inline]
-        #[expect(clippy::unnecessary_wraps, reason = "stub returns None")]
-        pub(super) fn from_validated(norm: &PixelNorm) -> Option<Self> {
-            let r = norm.divisor.map(|d| 1.0 / d);
-            Some(Self {
-                slope: r.map(|v| norm.scale * v),
-                intercept: std::array::from_fn(|c| -norm.offset[c] * r[c]),
-            })
-        }
-
-        pub(super) fn check(n: &PixelNorm, t: &[[u16; 256]; 3], ok: bool) -> Option<Self> {
-            let f = ok.then(|| Self::from_validated(n)).flatten()?;
-            if !f.slope.iter().chain(&f.intercept).all(|v| v.is_finite()) {
+        pub(super) fn check(
+            norm: &PixelNorm,
+            tables: &[[u16; 256]; 3],
+            has_f16c: bool,
+        ) -> Option<Self> {
+            let inv_divisor = has_f16c.then(|| norm.divisor.map(|d| 1.0 / d))?;
+            let slope = inv_divisor.map(|v| norm.scale * v);
+            let intercept = std::array::from_fn(|c| -norm.offset[c] * inv_divisor[c]);
+            if !slope.iter().chain(&intercept).all(|v| v.is_finite()) {
                 return None;
             }
             let (input, mut output) = (every_byte(), [0u8; 512]);
             (0..3)
                 .all(|c| {
-                    vector::write_f16_affine(&mut output, &input, f.slope[c], f.intercept[c]);
-                    matches_u16_table(&output, &t[c])
+                    vector::write_f16_affine(&mut output, &input, slope[c], intercept[c]);
+                    matches_u16_table(&output, &tables[c])
                 })
-                .then_some(f)
+                .then_some(Self { slope, intercept })
         }
 
         /// Writes `src` pixel bytes of `channel` as IEEE-754 `float16` words into `dst`.
         #[inline(always)]
-        pub(crate) fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        pub(crate) fn write_run(self, dst: &mut [u8], src: &[u8], channel: usize) {
             debug_assert_eq!(dst.len(), src.len() * 2);
             #[cfg(test)]
             super::tests::f16_formula_probe::record();
@@ -1617,10 +1611,9 @@ mod avx2 {
     }
 
     /// Whether the runtime AVX2+F16C `float16` strip kernel is enabled here.
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     pub(super) fn detected_f16c() -> bool {
-        !cfg!(all(target_feature = "avx2", target_feature = "f16c"))
-            && std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("f16c")
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
     }
 
     /// Dispatches an affine entry point to AVX2+FMA, AVX2 multiply-add, or

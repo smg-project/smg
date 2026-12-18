@@ -753,7 +753,7 @@ impl VisionPreProcessor for Gemma4Processor {
             return None;
         }
         if dtype == EncoderDtype::Float16 {
-            if let Some(formula) = self.f16_formula.formula(&self.pixels.norm) {
+            if let Some(formula) = self.f16_formula.formula() {
                 return Some(self.preprocess_into_wire(images, EncoderDtype::Float16, &formula));
             }
         }
