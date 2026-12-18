@@ -675,7 +675,7 @@ pub(crate) enum SingleMiss {
 pub(crate) enum Unnamed {
     /// Classic selection saw every routable candidate overloaded under `--worker-overload-shed`.
     ClassicOverloaded,
-    /// Classic selection rejected an unparseable or out-of-range strict target.
+    /// Classic selection rejected an unparsable or out-of-range strict target.
     ClassicDeclined,
     /// The policy spec in force binds no single-request plan for the model
     /// ([`Declined::Unbound`]).
@@ -1802,7 +1802,7 @@ enum Miss {
     AvailableNow,
     /// Every routable candidate was overloaded under `--worker-overload-shed`.
     AllOverloaded,
-    /// An unparseable or out-of-range strict target missed the available set.
+    /// An unparsable or out-of-range strict target missed the available set.
     TargetDeclined,
     /// The policy declined or no candidate was routable.
     Declined,
@@ -1976,10 +1976,9 @@ fn select_pass(
         if target_declined(keeps_target, inputs.headers, available.len()) {
             return Err(Miss::TargetDeclined);
         }
-        // A policy that filters availability itself misses on an
-        // all-overloaded pool the same way the pre-filter empties. Any other
-        // policy was handed available candidates and declined.
-        let mode = if policy_filters_unavailable_workers(policy.as_ref()) {
+        // Self-filtering and overload-lifted session-keyed policies miss only
+        // on eligibility; other prefiltered policies declined available workers.
+        let mode = if policy_filters_unavailable_workers(policy.as_ref()) || info.overload_lifted {
             mode
         } else {
             FallbackMode::Declined

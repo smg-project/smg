@@ -172,8 +172,12 @@ impl ScriptedOverload {
         Self::build(url, model, sequence, false, false)
     }
 
-    fn with_stall_sequence(url: &str, sequence: &[bool], overloaded: bool) -> Arc<dyn Worker> {
-        Self::build(url, MODEL, sequence, true, overloaded).0
+    fn with_stall_counter(
+        url: &str,
+        sequence: &[bool],
+        overloaded: bool,
+    ) -> (Arc<dyn Worker>, Arc<AtomicUsize>) {
+        Self::build(url, MODEL, sequence, true, overloaded)
     }
 
     fn build(
@@ -652,9 +656,9 @@ fn classic_overload_shed_strict_target_miss_does_not_shed_when_worker_re_overloa
             &[true, false, true, false, true],
             4,
         ),
-        ("pass-1 unparseable", "invalid", &[false, false, true], 1),
+        ("pass-1 unparsable", "invalid", &[false, false, true], 1),
         (
-            "pass-2 veto-read unparseable",
+            "pass-2 veto-read unparsable",
             "invalid",
             &[true, false, true, false, true],
             4,
@@ -947,23 +951,15 @@ fn classic_keyed_retry_prefers_untried_overloaded_worker_under_overload_lift() {
         "overload-lifted keyed retry must not revisit tried A when untried B is only overloaded"
     );
 
-    // Oscillating liveness stall forces pass-2 veto recovery while untried B stays
-    // overloaded; recovery must still apply info.admits(state) and prefer untried B.
+    // Oscillating liveness stall empties both prefilters while untried B stays
+    // overloaded; pass-2 Resolve recovery must honor overload_lifted and pick B.
     let registry = WorkerRegistry::new();
-    registry
-        .register(ScriptedOverload::with_stall_sequence(
-            "grpc://tried:1",
-            &[true, false, true, false],
-            false,
-        ))
-        .unwrap();
-    registry
-        .register(ScriptedOverload::with_stall_sequence(
-            "grpc://untried:2",
-            &[true, false, true, false],
-            true,
-        ))
-        .unwrap();
+    let (worker_a, reads_a) =
+        ScriptedOverload::with_stall_counter("grpc://tried:1", &[true, false, true, false], false);
+    let (worker_b, reads_b) =
+        ScriptedOverload::with_stall_counter("grpc://untried:2", &[true, true, false], true);
+    registry.register(worker_a).unwrap();
+    registry.register(worker_b).unwrap();
     let placed = select_single(
         &registry,
         &policies,
@@ -979,6 +975,85 @@ fn classic_keyed_retry_prefers_untried_overloaded_worker_under_overload_lift() {
         "grpc://untried:2",
         "pass-2 recovery under overload lift must prefer untried overloaded B over tried A"
     );
+    assert_eq!(
+        reads_a.load(Ordering::Relaxed),
+        4,
+        "A must be read in pass-1 prefilter, pass-1 fallback, pass-2 prefilter, and pass-2 Resolve"
+    );
+    assert_eq!(
+        reads_b.load(Ordering::Relaxed),
+        3,
+        "B must miss both prefilters and recover on its 3rd read inside pass-2 Resolve"
+    );
+}
+
+#[test]
+fn classic_keyed_retry_recovers_overloaded_tried_worker_when_untried_stalls_in_policy() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-smg-routing-key", "sess-lift-miss".parse().unwrap());
+    let tried_urls = ["grpc://tried:1".to_string()];
+    let inputs = PlacementInputs {
+        headers: Some(&headers),
+        tried: &tried_urls,
+        ..Default::default()
+    };
+    let policies = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+
+    let cases: &[(&str, &[bool], &str, usize, u64)] = &[
+        (
+            "pass-2 policy retry",
+            &[false, false, true],
+            "grpc://tried:1",
+            6,
+            1,
+        ),
+        (
+            "pass-2 Resolve selects tried A when B stays stalled",
+            &[false, false, true, true, false, false, true],
+            "grpc://tried:1",
+            9,
+            1,
+        ),
+        (
+            "pass-2 Resolve selects untried B when B clears",
+            &[false, false, true, true, false, false, true, true, false],
+            "grpc://untried:2",
+            9,
+            0,
+        ),
+    ];
+    for &(label, b_stalls, expected_url, expected_b_reads, expected_fallbacks) in cases {
+        let registry = WorkerRegistry::new();
+        let (worker_a, _) = ScriptedOverload::with_stall_counter("grpc://tried:1", &[false], true);
+        let (worker_b, reads_b) =
+            ScriptedOverload::with_stall_counter("grpc://untried:2", b_stalls, false);
+        registry.register(worker_a).unwrap();
+        registry.register(worker_b).unwrap();
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let placed = metrics::with_local_recorder(&recorder, || {
+            select_single(
+                &registry,
+                &policies,
+                MODEL,
+                RoutingPool::GrpcPipelineRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            )
+        })
+        .unwrap_or_else(|miss| {
+            panic!("{label}: overload-lifted hash eligibility miss leaked {miss:?} instead of selecting {expected_url}")
+        });
+        assert_eq!(placed.url(), expected_url, "{label}");
+        assert_eq!(reads_b.load(Ordering::Relaxed), expected_b_reads, "{label}");
+        assert_eq!(
+            overload_fallbacks(&handle.render()),
+            expected_fallbacks,
+            "{label}"
+        );
+    }
 }
 
 #[test]
