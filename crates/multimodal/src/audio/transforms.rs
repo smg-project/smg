@@ -1460,6 +1460,113 @@ mod tests {
         }
     }
 
+    /// Pins epoch-split `convolve_rows` across hostile wrap rates, large kernels,
+    /// non-coprime inputs, short/empty clips, and >32-bit length products.
+    #[test]
+    fn convolve_rows_epoch_split_handles_hostile_rates_and_lengths() {
+        // Non-coprime, N:1, 1:M, and common rate pairs across empty, 1-sample, sub-kernel,
+        // tile-boundary (63/64/65/128/129 blocks), and multi-row lengths.
+        let pairs = [
+            (48_000_usize, 16_000_usize),
+            (44_100, 16_000),
+            (22_050, 16_000),
+            (8_000, 16_000),
+            (32_000, 16_000),
+            (96_000, 16_000),
+            (96_000, 32_000),
+            (44_100, 22_050),
+            (12_000, 24_000),
+            (24_000, 16_000),
+            (40_000, 16_000),
+        ];
+        for (src, dst) in pairs {
+            assert!(bandlimited_resample(&[], src, dst).unwrap().is_empty());
+            for len in [1_usize, 2, 3, 5, 19, 63, 64, 65, 192, 390, 900] {
+                let signal: Vec<f32> = (0..len)
+                    .map(|i| {
+                        let sign = if i % 3 == 0 { -1.0_f32 } else { 1.0_f32 };
+                        sign * (((i * 53 + 11) % 127) as f32 / 127.0)
+                    })
+                    .collect();
+                let out = bandlimited_resample(&signal, src, dst).unwrap();
+                let want_len = super::resampled_len(len, src, dst).unwrap();
+                assert_eq!(out.len(), want_len, "{src}->{dst} len={len}");
+                assert_eq!(out.capacity(), want_len, "{src}->{dst} len={len}");
+                assert!(out.iter().all(|v| v.is_finite()), "{src}->{dst} len={len}");
+            }
+        }
+        // Lengths whose `samples * dst_rate` overflows `u32` (and exceeds the byte cap).
+        let over_u32 = (1_usize << 31) + 7;
+        assert_eq!(
+            super::resampled_len(over_u32, 16_000, 48_000).unwrap(),
+            over_u32 * 3
+        );
+        assert!(matches!(
+            super::ensure_resampled_within_cap(over_u32, 16_000, 48_000),
+            Err(TransformError::DecodedTooLarge { .. })
+        ));
+
+        // Direct bit-exact parity of `convolve_rows` against `convolve_blocks` on hostile
+        // wrapping ratios (`orig_freq` = 1, 2, 3, 5, 6), partial final multi-phase blocks,
+        // 3:1 interior rows (`>= 300` blocks), and a near-maximum-length kernel (`4,096` taps).
+        #[cfg(target_arch = "x86_64")]
+        {
+            use super::{build_polyphase_kernel, convolve_blocks, convolve_rows};
+            let make_sig = |n: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|i| {
+                        let s = if i % 5 == 0 { -1.0_f32 } else { 1.0_f32 };
+                        s * (((i * 29 + 7) % 101) as f32 + 1.0) * 10.0_f32.powi((i % 4) as i32 - 2)
+                    })
+                    .collect()
+            };
+            for (orig_freq, new_freq, width, lens) in [
+                (1_usize, 3_usize, 13_usize, &[1_usize, 7, 64, 65, 130][..]),
+                (2, 1, 15, &[1, 3, 127, 128, 129, 260][..]),
+                (3, 1, 19, &[1, 2, 190, 192, 193, 384, 960, 1_100][..]),
+                (3, 2, 19, &[1, 2, 7, 191, 194, 420][..]),
+                (5, 3, 23, &[1, 4, 320, 326, 650][..]),
+                (6, 1, 37, &[1, 5, 384, 775][..]),
+                // Largest practical kernel length (`MAX_RESAMPLE_KERNEL_LEN = 4,096`).
+                (3, 1, 2046, &[1, 10, 200][..]),
+                (1, 2, 2047, &[1, 8, 70][..]),
+            ] {
+                let kernel_len = (2 * width + orig_freq).min(4_096);
+                let kernel = build_polyphase_kernel(
+                    (orig_freq, new_freq),
+                    width,
+                    kernel_len,
+                    0.0_f32,
+                    |p, k| {
+                        let v = (((p * 131 + k * 43 + 19) % 257) as f32) / 257.0 - 0.5;
+                        v * 10.0_f32.powi((k % 3) as i32 - 1)
+                    },
+                )
+                .unwrap();
+                for &len in lens {
+                    let samples = make_sig(len);
+                    let target_len = (len * new_freq).div_ceil(orig_freq);
+                    let mut got = Vec::new();
+                    got.try_reserve_exact(target_len).unwrap();
+                    if !convolve_rows(&mut got, &samples, &kernel, orig_freq, width, target_len)
+                        .unwrap()
+                    {
+                        return;
+                    }
+                    let mut want = Vec::new();
+                    convolve_blocks(&mut want, &samples, &kernel, orig_freq, width, target_len)
+                        .unwrap();
+                    assert!(
+                        got.iter()
+                            .map(|v| v.to_bits())
+                            .eq(want.iter().map(|v| v.to_bits())),
+                        "hostile {orig_freq}:{new_freq} klen={kernel_len} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn compacted_resample_matches_full_block_rows_bit_for_bit() {
         use super::{
