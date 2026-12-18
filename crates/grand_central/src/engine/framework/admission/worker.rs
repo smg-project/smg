@@ -657,7 +657,9 @@ impl Since {
         self.stabilize(true)
     }
 
-    /// Rechecks marks on unwind; if that check panics, closes send-reading rules on this pool.
+    /// Rechecks marks on unwind; if that check panics, marks send-reading rules
+    /// on this pool uncounted so admission stays closed until a clean restate
+    /// without recording spurious overload crossings.
     #[cold]
     #[inline(never)]
     pub(super) fn recheck_unwind(&self, notify_resized: bool) {
@@ -665,14 +667,13 @@ impl Since {
             let _ = self.stabilize(notify_resized);
         })) {
             release(payload);
-            let every = self.load_limits.hold.entries.every_level();
             let marks = self
                 .load_limits
                 .rules
                 .iter()
                 .enumerate()
                 .filter(|(_, rule)| rule.pool == self.pool && rule.reads_sends())
-                .fold(0, |bits, (at, _)| bits | (every * over_bit(at, 0)));
+                .fold(0, |bits, (at, _)| bits | uncounted_bit(at));
             if marks != 0 {
                 let was = self.load.over.fetch_or(marks, SeqCst);
                 self.load_limits.moved(self.pool, was, was | marks);

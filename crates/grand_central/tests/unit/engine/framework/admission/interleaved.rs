@@ -4,7 +4,10 @@ use std::{
     cell::{Cell, RefCell},
     panic::{catch_unwind, AssertUnwindSafe},
     rc::Rc,
-    sync::{atomic::Ordering::SeqCst, Arc},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -19,7 +22,7 @@ use crate::{
     engine::{
         decision::Target,
         framework::admission::{
-            at_the_in_flight_read, over_bit, put_out::Carried, CROSSED, UNCOUNTED,
+            at_the_in_flight_read, over_bit, put_out::Carried, uncounted_bit, CROSSED, UNCOUNTED,
         },
     },
     stages::cost_terms::CostTerm,
@@ -50,6 +53,19 @@ pub(crate) fn run_the_runtime_state_step() {
 
 fn at_the_runtime_state(step: impl FnOnce() + 'static) {
     AT_THE_RUNTIME_STATE.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+fn assert_injected_panic(result: std::thread::Result<()>, expected: &str) {
+    let payload = result.expect_err("injected hook must unwind");
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    assert_eq!(
+        message,
+        Some(expected),
+        "catch_unwind must catch the injected panic rather than a setup assertion"
+    );
 }
 
 /// One worker under `rules`, its list asked, leaked for a step that reads it.
@@ -970,17 +986,16 @@ fn restate_rollback_rejudges_racing_pick_and_closes_when_recheck_panics() {
 
     let t2 = start_a + Duration::from_secs(2);
     let member_a_in = Arc::clone(&member_a);
+    let picked_a = Arc::new(AtomicBool::new(false));
+    let rejudge_before_a = Arc::new(AtomicBool::new(true));
+    let over_before_a = Arc::new(AtomicU64::new(u64::MAX));
+    let picked_a_in = Arc::clone(&picked_a);
+    let rejudge_before_a_in = Arc::clone(&rejudge_before_a);
+    let over_before_a_in = Arc::clone(&over_before_a);
     at_the_in_flight_read(move || {
-        assert!(room_a.pick(1, 0, Part::default()));
-        assert!(
-            !member_a_in.load.rejudge.load(SeqCst),
-            "racing pick against raised near must not set rejudge"
-        );
-        assert_eq!(
-            member_a_in.load.over.load(SeqCst) & over_bit(0, 0),
-            0,
-            "racing pick against raised near must not set overload mark"
-        );
+        picked_a_in.store(room_a.pick(1, 0, Part::default()), SeqCst);
+        rejudge_before_a_in.store(member_a_in.load.rejudge.load(SeqCst), SeqCst);
+        over_before_a_in.store(member_a_in.load.over.load(SeqCst), SeqCst);
         panic!("simulated Worker::load panic after racing pick");
     });
     let unwound = catch_unwind(AssertUnwindSafe(|| {
@@ -988,7 +1003,17 @@ fn restate_rollback_rejudges_racing_pick_and_closes_when_recheck_panics() {
             .admitted
             .reported(&room_a.loads(&[(0, 0)], t2), &room_a.clock, t2);
     }));
-    assert!(unwound.is_err());
+    assert_injected_panic(unwound, "simulated Worker::load panic after racing pick");
+    assert!(picked_a.load(SeqCst), "racing pick must succeed");
+    assert!(
+        !rejudge_before_a.load(SeqCst),
+        "racing pick against raised near must not set rejudge"
+    );
+    assert_eq!(
+        over_before_a.load(SeqCst) & over_bit(0, 0),
+        0,
+        "racing pick against raised near must not set overload mark"
+    );
     assert_eq!(member_a.load.restating.load(SeqCst) & 1, 0);
     assert_ne!(
         member_a.load.over.load(SeqCst) & over_bit(0, 0),
@@ -1018,19 +1043,25 @@ fn restate_rollback_rejudges_racing_pick_and_closes_when_recheck_panics() {
 
     let tally_b_in = Arc::clone(&tally_b);
     let member_b_in = Arc::clone(&member_b);
+    let over_before_b = Arc::new(AtomicU64::new(u64::MAX));
+    let over_before_b_in = Arc::clone(&over_before_b);
     look::on_the_look_step(move || {
         room_b.send(&tally_b_in, 0, 5, at_b);
-        assert_eq!(
-            member_b_in.load.over.load(SeqCst) & over_bit(0, 0),
-            0,
-            "send against drained tally must not set overload mark"
-        );
+        over_before_b_in.store(member_b_in.load.over.load(SeqCst), SeqCst);
         panic!("simulated panic between send drain and stated publication");
     });
     let unwound = catch_unwind(AssertUnwindSafe(|| {
         room_b.admitted.swept(&room_b.clock, at_b);
     }));
-    assert!(unwound.is_err());
+    assert_injected_panic(
+        unwound,
+        "simulated panic between send drain and stated publication",
+    );
+    assert_eq!(
+        over_before_b.load(SeqCst) & over_bit(0, 0),
+        0,
+        "send against drained tally must not set overload mark"
+    );
     assert_eq!(member_b.load.restating.load(SeqCst) & 1, 0);
     assert_ne!(
         member_b.load.over.load(SeqCst) & over_bit(0, 0),
@@ -1065,8 +1096,10 @@ fn restate_rollback_rejudges_racing_pick_and_closes_when_recheck_panics() {
     assert!(room_c.load_limits.open());
 
     let c2 = start_c + Duration::from_secs(2);
+    let picked_c = Arc::new(AtomicBool::new(false));
+    let picked_c_in = Arc::clone(&picked_c);
     at_the_in_flight_read(move || {
-        assert!(room_c.pick(1, 0, Part::default()));
+        picked_c_in.store(room_c.pick(1, 0, Part::default()), SeqCst);
         at_the_in_flight_read(|| panic!("persistent Worker::load panic during rollback recheck"));
         panic!("simulated Worker::load panic in loop 2");
     });
@@ -1075,7 +1108,8 @@ fn restate_rollback_rejudges_racing_pick_and_closes_when_recheck_panics() {
             .admitted
             .reported(&room_c.loads(&[(0, 0)], c2), &room_c.clock, c2);
     }));
-    assert!(unwound.is_err());
+    assert_injected_panic(unwound, "simulated Worker::load panic in loop 2");
+    assert!(picked_c.load(SeqCst), "racing pick must succeed");
     assert_eq!(member_c.load.restating.load(SeqCst) & 1, 0);
     assert_eq!(
         room_c.load_limits.pools[0].free[0].load(SeqCst),
@@ -1095,6 +1129,108 @@ fn restate_rollback_rejudges_racing_pick_and_closes_when_recheck_panics() {
         .swept(&room_c.clock, start_c + Duration::from_secs(3));
     assert!(room_c.load_limits.open());
     assert!(!room_c.overloaded(0));
+}
+
+#[test]
+fn failed_rollback_recheck_reopens_at_unchanged_load_and_preserves_genuine_overload() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally));
+    let in_flight = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let (room, start) = leaked(vec![tokens, in_flight]);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool-0 member");
+    let at = start + Duration::from_secs(1);
+
+    // Steady at 6/10 tokens (above the 50% reopen mark of 5, below the ceiling of 10).
+    room.send(&tally, 0, 6, at);
+    room.admitted.swept(&room.clock, at);
+    assert_eq!(room.first().0, 6.0);
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
+    assert!(!room.overloaded(0));
+
+    // Both restate and its rollback recheck panic on Worker::load.
+    at_the_in_flight_read(|| {
+        at_the_in_flight_read(|| panic!("persistent Worker::load panic during rollback recheck"));
+        panic!("simulated Worker::load panic in loop 2");
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room.admitted.swept(&room.clock, at);
+    }));
+    assert_injected_panic(unwound, "simulated Worker::load panic in loop 2");
+    let over_after_panic = member.load.over.load(SeqCst);
+    assert_eq!(member.load.restating.load(SeqCst) & 1, 0);
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 0);
+    assert!(!room.load_limits.open());
+    assert!(room.overloaded(0));
+
+    // Once Worker::load recovers, a clean restate at unchanged 6/10 load must reopen.
+    room.admitted.swept(&room.clock, at);
+    assert_eq!(room.first().0, 6.0);
+    assert!(
+        room.load_limits.open(),
+        "clean restate at unchanged 6/10 load must reopen a rule that never crossed"
+    );
+    assert!(!room.overloaded(0));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert_eq!(
+        over_after_panic & (over_bit(0, 0) | over_bit(1, 0)),
+        0,
+        "failed rollback recheck must not record genuine overload bits"
+    );
+    assert_eq!(
+        over_after_panic & (uncounted_bit(0) | uncounted_bit(1)),
+        uncounted_bit(0) | uncounted_bit(1),
+        "failed rollback recheck must mark send-reading rules uncounted"
+    );
+
+    // A genuine prior overload crossing must stay closed by hysteresis at 6/10 across a double panic.
+    let four = Part {
+        tokens: 4,
+        uncached: 0,
+    };
+    assert!(room.pick(1, 0, four));
+    assert!(!room.load_limits.open());
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert!(!room.load_limits.open());
+
+    at_the_in_flight_read(|| {
+        at_the_in_flight_read(|| panic!("persistent Worker::load panic during rollback recheck"));
+        panic!("simulated Worker::load panic in loop 2");
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room.admitted.swept(&room.clock, at);
+    }));
+    assert_injected_panic(unwound, "simulated Worker::load panic in loop 2");
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert_ne!(member.load.over.load(SeqCst) & uncounted_bit(0), 0);
+    assert!(!room.load_limits.open());
+
+    room.admitted.swept(&room.clock, at);
+    assert_eq!(
+        member.load.over.load(SeqCst) & (uncounted_bit(0) | uncounted_bit(1)),
+        0
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "genuine overload hysteresis must survive a failed rollback recheck"
+    );
+    assert!(!room.load_limits.open());
+    assert!(room.overloaded(0));
+
+    // Dropping below the reopen mark clears the genuine overload.
+    room.end(&tally, 0, 6, at);
+    room.admitted.swept(&room.clock, at);
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
+    assert!(!room.overloaded(0));
 }
 
 #[test]
