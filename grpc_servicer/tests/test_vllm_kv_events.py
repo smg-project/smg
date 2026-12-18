@@ -760,6 +760,7 @@ async def test_load_tick_collects_vllm_stats_once_across_all_ranks(shape):
         "grpc": grpc,
         "engine_load_from": load_record_mod.engine_load_from,
         "build_loads_response": scheduler_loads.build_loads_response,
+        "load_record_lookup": scheduler_loads.load_record_lookup,
         "managed_ranks": scheduler_loads.managed_ranks,
         "supports_load_records": scheduler_loads.supports_load_records,
         "stream_load_records": load_record_mod.stream_load_records,
@@ -817,10 +818,8 @@ async def test_load_tick_collects_vllm_stats_once_across_all_ranks(shape):
 
     assert [b.dp_rank for b in first_tick] == valid_ranks
     assert idle_tick == []
-    # At most O(N) lookups per tick (per_engine_stat_loggers inspects once to validate + once to read).
-    max_linear_lookups = len(managed) if shape == "aggregated_logger" else 2 * len(managed)
-    assert tick1_lookups <= max_linear_lookups
-    assert tick2_lookups <= max_linear_lookups
+    assert tick1_lookups <= len(managed)
+    assert tick2_lookups <= len(managed)
 
     # Record equivalence against single-rank _load_record() outside the sweep.
     for batch in first_tick:
@@ -854,4 +853,90 @@ async def test_load_tick_collects_vllm_stats_once_across_all_ranks(shape):
         delivered += 1
         streamed.append(batch)
     assert [b.dp_rank for b in streamed] == valid_ranks
-    assert counted.lookups <= max_linear_lookups
+    assert counted.lookups <= len(managed)
+
+
+def test_vllm_snapshot_conversion_failure_on_one_rank_preserves_siblings_and_avoids_flapping(
+    caplog,
+):
+    """One vLLM rank failing protobuf conversion during a tick must not drop
+    healthy sibling ranks or make stamped relay ranks flap warning/recovery logs."""
+    import ast
+    import logging
+    from types import MethodType, SimpleNamespace
+
+    from smg_grpc_proto import vllm_engine_pb2
+    from smg_grpc_proto.generated import common_pb2
+    from smg_grpc_servicer import load_record as load_record_mod
+    from smg_grpc_servicer.vllm import scheduler_loads
+    from smg_grpc_servicer.vllm.loads import LoadTracker
+
+    source_path = Path(__file__).parents[1] / "smg_grpc_servicer" / "vllm" / "servicer.py"
+    tree = ast.parse(source_path.read_text())
+    wanted = {"_load_record", "_load_snapshot", "_load_source"}
+    defs = [
+        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    namespace = {
+        "common_pb2": common_pb2,
+        "vllm_engine_pb2": vllm_engine_pb2,
+        "engine_load_from": load_record_mod.engine_load_from,
+        "build_loads_response": scheduler_loads.build_loads_response,
+        "load_record_lookup": getattr(scheduler_loads, "load_record_lookup", None),
+        "managed_ranks": scheduler_loads.managed_ranks,
+        "LoadSource": load_record_mod.LoadSource,
+        "SnapshotLoadSource": load_record_mod.SnapshotLoadSource,
+    }
+    exec(compile(ast.Module(body=defs, type_ignores=[]), str(source_path), "exec"), namespace)
+
+    managed = (0, 1, 2)
+    raw_stats = {
+        0: _stats(2, 0, 0.2),
+        1: _stats(1, 1, 0.5),
+        2: _stats(3, 0, 0.3),
+    }
+    engine = SimpleNamespace(
+        logger_manager=SimpleNamespace(
+            stat_loggers=[SimpleNamespace(last_scheduler_stats_dict=raw_stats)],
+            engine_indexes=list(managed),
+        ),
+        vllm_config=SimpleNamespace(
+            cache_config=SimpleNamespace(kv_cache_size_tokens=8000),
+            scheduler_config=SimpleNamespace(max_num_seqs=32),
+        ),
+    )
+    tracker = LoadTracker()
+    # Rank 1's queued prompt tokens overflow the int32 field in pb.SchedulerLoad.
+    tracker.submitted("huge-req", 2**31 + 100, rank=1)
+
+    servicer = SimpleNamespace(engine=engine, _loads=tracker)
+    for name in wanted:
+        setattr(servicer, name, MethodType(namespace[name], servicer))
+
+    now = 100.0
+    recorder = load_record_mod.LoadRecorder(
+        servicer._load_source(),
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=lambda: scheduler_loads.managed_ranks(engine),
+        clock=lambda: now,
+    )
+
+    with caplog.at_level(logging.INFO, logger=load_record_mod.logger.name):
+        first_tick = recorder.heartbeats()
+        stamped = recorder.stamp(common_pb2.KvEventBatch(sequence_number=1, dp_rank=0))
+        now += 1.0
+        second_tick = recorder.heartbeats()
+
+    assert [b.dp_rank for b in first_tick] == [0, 2]
+    assert [b.dp_rank for b in second_tick] == [0, 2]
+    assert stamped.HasField("load")
+    assert stamped.load.running_requests == 2
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert len(warnings) == 1
+    assert "rank 1" in warnings[0]
+    assert infos == []

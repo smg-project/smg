@@ -427,10 +427,9 @@ class LoadRecorder:
             return
         now = self._clock()
         reader: LoadSource = self._source
-        take_snapshot = getattr(self._source, "snapshot", None)
-        if callable(take_snapshot):
+        if isinstance(self._source, SnapshotLoadSource):
             try:
-                reader = take_snapshot()
+                reader = self._source.snapshot()
             except Exception:  # noqa: BLE001 - a snapshot that cannot be read leaves the tick without records
                 for rank, _ in pending:
                     self._log_read_failure(rank)

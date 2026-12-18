@@ -368,8 +368,11 @@ async def test_load_tick_reads_sglang_snapshots_once_across_all_ranks():
     assert tick1_items == len(published_ranks)
     assert tick2_items == len(published_ranks)
 
-    # Record equivalence against single-rank _load_record() outside the sweep.
+    # Record equivalence against single-rank _load_record() outside the sweep,
+    # plus fixed-value assertions independent of both paths.
     for batch in first_tick:
+        if "dp_rank_count" in batch.load.DESCRIPTOR.fields_by_name:
+            assert batch.load.dp_rank_count == num_ranks
         expected = servicer._load_record(batch.dp_rank)
         got = common_pb2.EngineLoad()
         got.CopyFrom(batch.load)
@@ -378,6 +381,28 @@ async def test_load_tick_reads_sglang_snapshots_once_across_all_ranks():
         assert got == expected
     assert servicer._load_record(5) is None
     assert servicer._load_record(None) == servicer._load_record(0)
+
+    # Single-rank _load_record(0) must stop at the first matching snapshot, not index every rank.
+    inspected_ranks: list[int] = []
+
+    class CountedSnapshot:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def dp_rank(self):
+            inspected_ranks.append(self._inner.dp_rank)
+            return self._inner.dp_rank
+
+        def __getattr__(self, attr):
+            return getattr(self._inner, attr)
+
+    counted_snaps = [CountedSnapshot(s) for s in raw_snapshots]
+    servicer.request_manager.load_snapshot_reader.read_all = lambda: counted_snaps
+    single = servicer._load_record(0)
+    assert single is not None and single.running_requests == 1
+    assert set(inspected_ranks) == {0}
+    servicer.request_manager.load_snapshot_reader.read_all = read_all
 
     # Verify SubscribeKvEvents(loads_only=True) wires the one-read-per-tick source.
     read_all_calls = 0

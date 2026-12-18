@@ -56,6 +56,7 @@ from smg_grpc_servicer.tokenspeed.kv_events import (
 from smg_grpc_servicer.tokenspeed.loads import (
     convert_load_to_protobuf,
     convert_snapshot_to_protobuf,
+    load_record,
     load_record_lookup,
     running_window,
 )
@@ -923,7 +924,10 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
         )
 
     def _load_snapshot(self) -> LoadSource:
-        """Read fresh snapshots once and index by ``dp_rank`` for one tick."""
+        """Read fresh snapshots once and index by ``dp_rank`` for one heartbeat
+        tick. An encode worker has no scheduler load, and an older engine
+        without the replica would need a scheduler round trip per record: both
+        push none and stay polled."""
         if self._config.server_args.disaggregation_mode == "encode":
             return lambda _dp_rank: None
         store = getattr(self.async_llm, "load_snapshot_store", None)
@@ -940,13 +944,24 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
         )
 
     def _load_record(self, dp_rank: int | None) -> common_pb2.EngineLoad | None:
-        """The load record the KV-event stream carries for ``dp_rank``: the
-        scheduler's fresh snapshot from the engine's replica, converted as
-        ``GetLoads`` converts it, read for every batch and heartbeat. An
-        encode worker has no scheduler load, and an older engine without the
-        replica would need a scheduler round trip per record: both push none
-        and stay polled. A read that raises is the recorder's to report."""
-        return self._load_snapshot()(dp_rank)
+        """The load record the KV-event stream carries for ``dp_rank`` on
+        stamped batches and single-rank callers (heartbeat sweeps use
+        :meth:`_load_snapshot`). A read that raises is the recorder's to
+        report."""
+        if self._config.server_args.disaggregation_mode == "encode":
+            return None
+        store = getattr(self.async_llm, "load_snapshot_store", None)
+        if store is None:
+            return None
+        record = load_record(
+            store.fresh_snapshots(),
+            dp_rank,
+            max_total_num_tokens=self._max_total_num_tokens(),
+            max_running_requests=running_window(self.async_llm.server_args),
+        )
+        if record is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
+            record.dp_rank_count = max(1, int(self._config.server_args.attention_dp_size or 1))
+        return record
 
     def _load_source(self) -> LoadSource:
         return SnapshotLoadSource(self._load_record, self._load_snapshot)

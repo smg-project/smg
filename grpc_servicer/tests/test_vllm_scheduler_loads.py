@@ -390,3 +390,71 @@ def test_single_rank_get_loads_reads_only_the_requested_rank(shape):
     result = loads.build_loads_response(engine([logger], ranks), pb.GetLoadsRequest(dp_rank=3))
     assert [(item.dp_rank, item.num_running_reqs) for item in result.loads] == [(3, 4)]
     assert counted.lookups == 1
+
+
+@pytest.mark.parametrize(
+    "loggers,ranks,expected_by_rank",
+    [
+        pytest.param(
+            [NS(last_scheduler_stats_dict={0: stats(1, 0, 0.1), 1: stats(2, 1, 0.2)})],
+            (0, 1),
+            {0: 1, 1: 2},
+            id="dict",
+        ),
+        pytest.param(
+            [
+                NS(
+                    per_engine_stat_loggers={
+                        0: NS(last_scheduler_stats=stats(3, 0, 0.1)),
+                        1: NS(last_scheduler_stats=None),
+                    }
+                )
+            ],
+            (0, 1),
+            {0: 3},
+            id="per_engine",
+        ),
+        pytest.param(
+            [
+                NS(last_scheduler_stats_dict={0: stats(4, 0, 0.1)}),
+                NS(
+                    per_engine_stat_loggers={
+                        0: NS(last_scheduler_stats=stats(99, 0, 0.9)),
+                        1: NS(last_scheduler_stats=stats(5, 0, 0.2)),
+                    }
+                ),
+            ],
+            (0, 1),
+            {0: 4, 1: 5},
+            id="two_loggers_fallback",
+        ),
+        pytest.param(
+            [NS(last_scheduler_stats=stats(6, 0, 0.3), aggregated=False, engine_index=5)],
+            (5,),
+            {5: 6},
+            id="scalar_single_rank",
+        ),
+        pytest.param(
+            [NS(last_scheduler_stats=stats(7, 0, 0.3), aggregated=True, engine_index=5)],
+            (5,),
+            {},
+            id="scalar_aggregated_rejected",
+        ),
+        pytest.param(
+            [NS(last_scheduler_stats=stats(8, 0, 0.3), aggregated=False, engine_index=0)],
+            (5,),
+            {},
+            id="scalar_mismatched_engine_index_rejected",
+        ),
+    ],
+)
+def test_single_rank_and_all_rank_get_loads_agree_across_logger_shapes(
+    loggers, ranks, expected_by_rank
+):
+    eng = engine(loggers, ranks)
+    all_resp = loads.build_loads_response(eng, pb.GetLoadsRequest())
+    assert {item.dp_rank: item.num_running_reqs for item in all_resp.loads} == expected_by_rank
+    for rank in ranks:
+        single_resp = loads.build_loads_response(eng, pb.GetLoadsRequest(dp_rank=rank))
+        expected = [item for item in all_resp.loads if item.dp_rank == rank]
+        assert list(single_resp.loads) == expected

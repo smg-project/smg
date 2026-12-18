@@ -666,3 +666,26 @@ def test_snapshot_lookup_failure_for_one_rank_does_not_drop_sibling_ranks(caplog
     assert [(b.dp_rank, b.load.running_requests) for b in beats] == [(0, 1), (2, 3)]
     assert len(_messages(caplog, logging.WARNING)) == 1
     assert "rank 1" in _messages(caplog, logging.WARNING)[0]
+
+
+def test_callable_load_source_with_unrelated_snapshot_method_is_not_treated_as_snapshot_source():
+    clock = Clock()
+
+    class PlainSourceWithSnapshotMethod:
+        def snapshot(self):
+            return {0: _record(running_requests=4), 1: _record(running_requests=7)}
+
+        def __call__(self, rank):
+            return self.snapshot().get(rank)
+
+    recorder = load_record.LoadRecorder(
+        PlainSourceWithSnapshotMethod(),
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=(0, 1),
+        clock=clock,
+    )
+    beats = recorder.heartbeats()
+    assert [(b.dp_rank, b.load.running_requests) for b in beats] == [(0, 4), (1, 7)]

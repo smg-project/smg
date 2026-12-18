@@ -60,6 +60,7 @@ from smg_grpc_servicer.sglang.kv_events import dp_rank_count, subscribe_kv_event
 from smg_grpc_servicer.sglang.loads import (
     convert_loads_to_protobuf,
     effective_running_window,
+    load_record,
     load_record_lookup,
     ranks_with_a_window,
 )
@@ -1147,9 +1148,13 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
     def _load_record(self, dp_rank: int | None) -> common_pb2.EngineLoad | None:
         """The load record the KV-event stream carries for ``dp_rank``: the
         scheduler's published snapshot as ``GetLoads`` reports it, read for
-        every batch and heartbeat; ``None`` while none is published. A read
+        stamped batches and single-rank callers (heartbeat sweeps use
+        :meth:`_load_snapshot`); ``None`` while none is published. A read
         that raises is the recorder's to report."""
-        return self._load_snapshot()(dp_rank)
+        record = load_record(self.request_manager.load_snapshot_reader.read_all(), dp_rank)
+        if record is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
+            record.dp_rank_count = max(1, self._rank_count())
+        return record
 
     def _load_source(self) -> LoadSource:
         return SnapshotLoadSource(self._load_record, self._load_snapshot)

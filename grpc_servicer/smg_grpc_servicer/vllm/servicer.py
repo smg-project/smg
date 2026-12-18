@@ -102,6 +102,7 @@ from smg_grpc_servicer.vllm.model_info import (
 )
 from smg_grpc_servicer.vllm.scheduler_loads import (
     build_loads_response,
+    load_record_lookup,
     managed_ranks,
     supports_load_records,
 )
@@ -1228,28 +1229,8 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         return record
 
     def _load_snapshot(self) -> LoadSource:
-        """Read every managed rank's scheduler stats once and index by rank."""
-        ranks = managed_ranks(self.engine)
-        if not ranks:
-            return lambda _dp_rank: None
-        response = build_loads_response(
-            self.engine, vllm_engine_pb2.GetLoadsRequest(), trackers=self._loads
-        )
-        queued_token_work = self._loads is not None
-        dp_rank_count = len(ranks)
-        by_rank: dict[int, common_pb2.EngineLoad] = {}
-        for load in response.loads:
-            record = engine_load_from(load, queued_token_work=queued_token_work)
-            if "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
-                record.dp_rank_count = dp_rank_count
-            by_rank[load.dp_rank] = record
-        only_rank = ranks[0] if len(ranks) == 1 else None
-
-        def lookup(dp_rank: int | None) -> common_pb2.EngineLoad | None:
-            key = only_rank if dp_rank is None else dp_rank
-            return by_rank.get(key) if key is not None else None
-
-        return lookup
+        """Read every managed rank's scheduler stats once and convert lazily per rank."""
+        return load_record_lookup(self.engine, trackers=self._loads)
 
     def _load_source(self) -> LoadSource:
         return SnapshotLoadSource(self._load_record, self._load_snapshot)
