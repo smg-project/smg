@@ -3,8 +3,9 @@
 //! steers to the least-loaded of them ([`fallback_if_all_vetoed`]); under
 //! `--worker-overload-shed` an all-overloaded pool is refused with a distinct
 //! 503 ([`shed_if_all_overloaded`]) while a liveness veto still steers.
-//! Nothing here runs while some routable worker is free of both vetoes: such workers
-//! are simply left out of selection.
+//! `evaluate_veto_miss` decides all outcomes (steering overload-only ahead of
+//! stalled, `AllOverloaded`, or `AvailableNow` when a veto cleared) in one
+//! `routing_state()` scan per candidate.
 //!
 //! The verdict is taken from the candidate pool the caller selected over, never
 //! from the model index: selection narrows by worker type and transport first,
@@ -130,6 +131,105 @@ pub fn vetoed_by_overload_alone(worker: &dyn Worker) -> bool {
     state.overloaded && state.eligible_ignoring_overload()
 }
 
+/// Verdict on a candidate pool after selection returned no worker, decided from
+/// one [`Worker::routing_state`] read per candidate.
+#[derive(Debug)]
+pub(crate) enum VetoOutcome {
+    /// Every routable candidate was vetoed; steered to the least-loaded one.
+    Steered(Arc<dyn Worker>),
+    /// Every routable candidate was overloaded under `--worker-overload-shed`.
+    AllOverloaded,
+    /// At least one candidate was admitted (`workers`, `any_unvetoed`).
+    AvailableNow(Vec<Arc<dyn Worker>>, bool),
+    /// No candidate was routable (empty pool, unhealthy, or circuit-open).
+    Unavailable,
+}
+
+/// Judge a selection miss and pick a steering fallback when every routable
+/// worker is vetoed, reading each candidate's [`Worker::routing_state`] once.
+pub(crate) fn evaluate_veto_miss(
+    candidates: &[Arc<dyn Worker>],
+    model_id: &str,
+    stage: &'static str,
+    shedding: bool,
+    overload_lifted: bool,
+    collect_available: bool,
+) -> VetoOutcome {
+    let (mut any_routable, mut any_unvetoed, mut all_overloaded) = (false, false, true);
+    let mut available = Vec::new();
+    let (mut best_overloaded, mut best_stalled) = (LeastLoaded::default(), LeastLoaded::default());
+    let mut rng = rand::rng();
+
+    for worker in candidates {
+        let state = worker.routing_state();
+        if !(state.healthy && state.can_execute) {
+            continue;
+        }
+        any_routable = true;
+        any_unvetoed |= !state.overloaded && !state.stalled;
+        if !state.stalled && (overload_lifted || !state.overloaded) {
+            if !collect_available {
+                return VetoOutcome::AvailableNow(Vec::new(), any_unvetoed);
+            }
+            available.push(Arc::clone(worker));
+            continue;
+        }
+        if !available.is_empty() {
+            continue;
+        }
+        all_overloaded &= state.overloaded;
+        if !shedding && !state.stalled {
+            best_overloaded.consider(worker, state.load, &mut rng);
+        }
+        if !(shedding && state.overloaded) {
+            best_stalled.consider(worker, state.load, &mut rng);
+        }
+    }
+
+    if !available.is_empty() {
+        return VetoOutcome::AvailableNow(available, any_unvetoed);
+    }
+    if any_routable && shedding && all_overloaded {
+        return VetoOutcome::AllOverloaded;
+    }
+    let (worker, branch) = if let Some((worker, _)) = best_overloaded.0 {
+        Metrics::record_worker_overload_fallback(stage);
+        (worker, BRANCH_ALL_OVERLOADED_FALLBACK)
+    } else if let Some((worker, _)) = best_stalled.0 {
+        Metrics::record_worker_liveness_fallback(stage);
+        (worker, BRANCH_ALL_STALLED_FALLBACK)
+    } else {
+        return VetoOutcome::Unavailable;
+    };
+    debug!(
+        branch,
+        stage,
+        worker = worker.redacted_url(),
+        model_id,
+        "Veto fallback"
+    );
+    VetoOutcome::Steered(Arc::clone(worker))
+}
+
+#[derive(Default)]
+struct LeastLoaded<'a>(Option<(&'a Arc<dyn Worker>, usize)>, u32);
+
+impl<'a> LeastLoaded<'a> {
+    fn consider(&mut self, worker: &'a Arc<dyn Worker>, load: usize, rng: &mut impl RngExt) {
+        match self.0 {
+            Some((_, best)) if load > best => {}
+            Some((_, best)) if load == best => {
+                // The k-th tied worker replaces the pick with probability 1/k.
+                self.1 += 1;
+                if rng.random_range(0..=self.1) == 0 {
+                    self.0 = Some((worker, load));
+                }
+            }
+            _ => *self = Self(Some((worker, load)), 0),
+        }
+    }
+}
+
 /// The steering answer to a pool whose every worker is vetoed: the
 /// least-loaded worker that is routable but for its veto (ready, circuit
 /// closed). A fleet that is uniformly over the thresholds, or whose last
@@ -150,46 +250,12 @@ pub fn fallback_if_all_vetoed(
     stage: &'static str,
     shedding: bool,
 ) -> Option<Arc<dyn Worker>> {
-    if !all_vetoed(candidates) {
-        return None;
+    match evaluate_veto_miss(candidates, model_id, stage, shedding, false, false) {
+        VetoOutcome::Steered(worker) => Some(worker),
+        VetoOutcome::AllOverloaded | VetoOutcome::AvailableNow(..) | VetoOutcome::Unavailable => {
+            None
+        }
     }
-    let mut rng = rand::rng();
-    let ready = |w: &Arc<dyn Worker>| routable_but_for_veto(w.as_ref());
-    let overloaded_first = (!shedding)
-        .then(|| {
-            least_loaded_uniform(
-                candidates
-                    .iter()
-                    .filter(|w| ready(w) && w.stall_reason().is_none()),
-                &mut rng,
-            )
-        })
-        .flatten();
-    let (worker, branch) = match overloaded_first {
-        Some(worker) => (worker, BRANCH_ALL_OVERLOADED_FALLBACK),
-        None => (
-            least_loaded_uniform(
-                candidates
-                    .iter()
-                    .filter(|w| ready(w) && !(shedding && w.is_overloaded())),
-                &mut rng,
-            )?,
-            BRANCH_ALL_STALLED_FALLBACK,
-        ),
-    };
-    if branch == BRANCH_ALL_OVERLOADED_FALLBACK {
-        Metrics::record_worker_overload_fallback(stage);
-    } else {
-        Metrics::record_worker_liveness_fallback(stage);
-    }
-    debug!(
-        branch,
-        stage,
-        worker = worker.redacted_url(),
-        model_id,
-        "Veto fallback"
-    );
-    Some(Arc::clone(worker))
 }
 
 /// With shedding on, check the chosen worker's flag once for a change since
@@ -290,26 +356,11 @@ pub(crate) fn least_loaded_uniform<'a, R: RngExt>(
     candidates: impl Iterator<Item = &'a Arc<dyn Worker>>,
     rng: &mut R,
 ) -> Option<&'a Arc<dyn Worker>> {
-    let mut best: Option<(&'a Arc<dyn Worker>, usize)> = None;
-    let mut tied = 0u32;
+    let mut best = LeastLoaded::default();
     for worker in candidates {
-        let load = worker.load();
-        match best {
-            Some((_, best_load)) if load > best_load => {}
-            Some((_, best_load)) if load == best_load => {
-                // The k-th tied worker replaces the pick with probability 1/k.
-                tied += 1;
-                if rng.random_range(0..=tied) == 0 {
-                    best = Some((worker, load));
-                }
-            }
-            _ => {
-                best = Some((worker, load));
-                tied = 0;
-            }
-        }
+        best.consider(worker, worker.load(), rng);
     }
-    best.map(|(worker, _)| worker)
+    best.0.map(|(worker, _)| worker)
 }
 
 #[cfg(test)]
