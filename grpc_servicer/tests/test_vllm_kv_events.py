@@ -333,12 +333,193 @@ async def test_servicer_hands_its_load_record_to_the_relay():
 
     servicer = SimpleNamespace(_kv_events_config=config, engine=object(), _load_record=load_record)
     context = SimpleNamespace()
-    request = common_pb2.SubscribeKvEventsRequest(start_sequence_number=0)
+    request = common_pb2.SubscribeKvEventsRequest(
+        start_sequence_number=0, load_records_before_first_batch=True
+    )
     batches = [batch async for batch in method(servicer, request, context)]
     assert [b.sequence_number for b in batches] == [1]
     ((sources, engine, start, got_context, options),) = calls
     assert (sources, engine, start, got_context) == (["rank-0"], "vllm", 0, context)
     assert options["topic"] == "kv" and options["load_source"] is load_record
+    assert options["load_records_before_first_batch"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_kv_config", [False, True])
+async def test_servicer_serves_loads_only_without_kv_events(has_kv_config):
+    import asyncio
+    from types import SimpleNamespace
+
+    from smg_grpc_proto.generated import common_pb2
+    from smg_grpc_servicer import load_record as load_record_mod
+    from smg_grpc_servicer.vllm import scheduler_loads
+
+    aborted = []
+    delivered = 0
+
+    class Context:
+        def cancelled(self):
+            return delivered >= 2
+
+        async def send_initial_metadata(self, metadata):
+            pass
+
+        async def abort(self, code, message):
+            aborted.append((code, message))
+            raise asyncio.CancelledError
+
+    async def fake_relay(sources, engine, start, context, **options):
+        yield common_pb2.KvEventBatch(
+            sequence_number=1,
+            events=[common_pb2.KvCacheEvent(event_id=1, cleared=common_pb2.KvCacheCleared())],
+        )
+
+    method = _subscribe_method(
+        {
+            "relay": fake_relay,
+            "rank_sources_for": lambda config, engine: ["rank-0"],
+            "Engine": SimpleNamespace(VLLM="vllm"),
+            "managed_ranks": scheduler_loads.managed_ranks,
+            "supports_load_records": scheduler_loads.supports_load_records,
+            "stream_load_records": load_record_mod.stream_load_records,
+        }
+    )
+
+    def load_record(dp_rank):
+        return common_pb2.EngineLoad(running_requests=dp_rank, token_usage=0.25)
+
+    config = (
+        SimpleNamespace(endpoint="tcp://*:5557", topic="kv", hwm=None) if has_kv_config else None
+    )
+    engine = SimpleNamespace(
+        logger_manager=SimpleNamespace(
+            stat_loggers=[SimpleNamespace(last_scheduler_stats_dict={})],
+            engine_indexes=[4, 5],
+        )
+    )
+    servicer = SimpleNamespace(_kv_events_config=config, engine=engine, _load_record=load_record)
+    request = common_pb2.SubscribeKvEventsRequest(loads_only=True)
+    batches = []
+    async for batch in method(servicer, request, Context()):
+        delivered += 1
+        batches.append(batch)
+
+    assert aborted == []
+    assert [(b.dp_rank, b.sequence_number, list(b.events)) for b in batches] == [
+        (4, 0, []),
+        (5, 0, []),
+    ]
+    assert all(b.load.load_only for b in batches)
+    assert [b.load.running_requests for b in batches] == [4, 5]
+
+
+@pytest.mark.asyncio
+async def test_servicer_rejects_loads_only_when_scheduler_stats_disabled():
+    import asyncio
+    from types import SimpleNamespace
+
+    import grpc
+    from smg_grpc_proto.generated import common_pb2
+    from smg_grpc_servicer import load_record as load_record_mod
+    from smg_grpc_servicer.vllm import scheduler_loads
+
+    aborted = []
+    metadata_sent = []
+
+    class Context:
+        def cancelled(self):
+            return True
+
+        async def send_initial_metadata(self, metadata):
+            metadata_sent.append(metadata)
+
+        async def abort(self, code, message):
+            aborted.append((code, message))
+            raise asyncio.CancelledError
+
+    method = _subscribe_method(
+        {
+            "managed_ranks": scheduler_loads.managed_ranks,
+            "supports_load_records": scheduler_loads.supports_load_records,
+            "stream_load_records": load_record_mod.stream_load_records,
+        }
+    )
+    disabled_engine = SimpleNamespace(
+        logger_manager=None,
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1)),
+    )
+    servicer = SimpleNamespace(
+        _kv_events_config=None, engine=disabled_engine, _load_record=lambda dp_rank: None
+    )
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in method(
+            servicer, common_pb2.SubscribeKvEventsRequest(loads_only=True), Context()
+        ):
+            pass
+
+    assert metadata_sent == []
+    assert aborted and aborted[0][0] == grpc.StatusCode.UNIMPLEMENTED
+
+
+@pytest.mark.asyncio
+async def test_servicer_retries_loads_only_when_snapshot_temporarily_unavailable():
+    from types import SimpleNamespace
+
+    from smg_grpc_proto.generated import common_pb2
+    from smg_grpc_servicer import load_record as load_record_mod
+    from smg_grpc_servicer.vllm import scheduler_loads
+
+    metadata_sent = []
+    delivered = 0
+    calls = 0
+
+    class Context:
+        def cancelled(self):
+            return delivered >= 1
+
+        async def send_initial_metadata(self, metadata):
+            metadata_sent.append(metadata)
+
+        async def abort(self, code, message):
+            raise AssertionError(f"unexpected abort: {code} {message}")
+
+    def fast_stream(*args, **kwargs):
+        return load_record_mod.stream_load_records(*args, load_tick=0.005, **kwargs)
+
+    method = _subscribe_method(
+        {
+            "managed_ranks": scheduler_loads.managed_ranks,
+            "supports_load_records": scheduler_loads.supports_load_records,
+            "stream_load_records": fast_stream,
+        }
+    )
+    empty_engine = SimpleNamespace(
+        logger_manager=SimpleNamespace(
+            stat_loggers=[SimpleNamespace(last_scheduler_stats=None, aggregated=False)],
+            engine_indexes=[0],
+        ),
+    )
+
+    def load_record(dp_rank):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None
+        return common_pb2.EngineLoad(running_requests=3, token_usage=0.25)
+
+    servicer = SimpleNamespace(
+        _kv_events_config=None, engine=empty_engine, _load_record=load_record
+    )
+    batches = []
+    async for batch in method(
+        servicer, common_pb2.SubscribeKvEventsRequest(loads_only=True), Context()
+    ):
+        delivered += 1
+        batches.append(batch)
+
+    assert metadata_sent == [()]
+    assert calls >= 2
+    assert [(b.dp_rank, b.sequence_number, b.load.running_requests) for b in batches] == [(0, 0, 3)]
 
 
 # --- The servicer's record is the batch's rank's own (no vLLM import) ---

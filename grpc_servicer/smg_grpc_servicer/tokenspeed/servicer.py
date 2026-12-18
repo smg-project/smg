@@ -42,12 +42,14 @@ from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle
 from smg_grpc_servicer import mm_shm
 from smg_grpc_servicer.engine_status import grpc_code_for_http_status
 from smg_grpc_servicer.health_probe import await_probe
+from smg_grpc_servicer.load_record import stream_load_records
 from smg_grpc_servicer.mm_rdma import RdmaPixelPuller
 from smg_grpc_servicer.redact import redact_secrets
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
 from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
 from smg_grpc_servicer.tokenspeed.health_servicer import TokenSpeedHealthServicer
 from smg_grpc_servicer.tokenspeed.kv_events import (
+    dp_rank_count,
     resolve_kv_events_config,
     subscribe_kv_events,
 )
@@ -950,7 +952,28 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
         """Relay the scheduler's ZMQ KV cache events, every attention
         data-parallel rank's publisher, as one gRPC stream (see
         :mod:`smg_grpc_servicer.tokenspeed.kv_events` and
-        :mod:`smg_grpc_servicer.kv_relay`)."""
+        :mod:`smg_grpc_servicer.kv_relay`), or stream load records alone when
+        ``request.loads_only`` is set."""
+        if request.loads_only:
+            if EngineConfigView(self.server_args).server_args.disaggregation_mode == "encode":
+                await context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    "Load records are unavailable on TokenSpeed encode workers",
+                )
+                return
+            if getattr(self.async_llm, "load_snapshot_store", None) is None:
+                await context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    "Load records require TokenSpeed's load_snapshot_store",
+                )
+                return
+            async for batch in stream_load_records(
+                self._load_record,
+                context,
+                ranks=range(dp_rank_count(self.server_args)),
+            ):
+                yield batch
+            return
         if self._kv_events_config is None:
             await context.abort(
                 grpc.StatusCode.UNIMPLEMENTED,
@@ -966,6 +989,7 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
             request.start_sequence_number,
             context,
             load_source=self._load_record,
+            load_records_before_first_batch=request.load_records_before_first_batch,
         ):
             yield batch
 
