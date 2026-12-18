@@ -1220,6 +1220,7 @@ impl TiktokenTokenizer {
                 &self.chat_template,
                 messages,
                 params,
+                // Keep borrowed-equivalent hashed lookup even when marks were stripped.
                 WideOwnedMessage::Hashed,
             ),
             // This is the layer the checkpoint's own `apply_chat_template` sits
