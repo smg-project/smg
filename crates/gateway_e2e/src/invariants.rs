@@ -95,11 +95,22 @@ pub struct CreditLimit {
     pub load_limit: String,
 }
 
-/// Invariant findings gathered so far alongside any observation error that
-/// interrupted a later stage.
+/// Invariant findings gathered so far alongside the settled gateway metrics
+/// pages and any observation error that interrupted a later stage.
 pub(crate) struct Evaluation {
     pub findings: Vec<String>,
+    pub gateways: Option<Vec<(String, Vec<Sample>)>>,
     pub error: Option<anyhow::Error>,
+}
+
+/// The findings of the rules on a cell's run whose script has ended, its
+/// open requests with it.
+pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Vec<String> {
+    let mut evaluation = evaluate(cell, seen, bed, client, Checks::All).await;
+    if let Some(error) = evaluation.error {
+        evaluation.findings.push(format!("{error:#}"));
+    }
+    evaluation.findings
 }
 
 /// Evaluates the rules on a cell's run. Under [`Checks::UntilBroken`], stops as
@@ -138,6 +149,7 @@ async fn evaluate_with(
     let Some(spec_bytes) = cell.final_spec() else {
         return Evaluation {
             findings,
+            gateways: None,
             error: Some(anyhow!(
                 "the rules could not read the cell's spec: its final spec file was not loaded"
             )),
@@ -148,6 +160,7 @@ async fn evaluate_with(
         Err(error) => {
             return Evaluation {
                 findings,
+                gateways: None,
                 error: Some(anyhow!("the rules could not read the cell's spec: {error}")),
             };
         }
@@ -179,13 +192,14 @@ async fn evaluate_with(
     if checks == Checks::UntilBroken && !findings.is_empty() {
         return Evaluation {
             findings,
+            gateways: None,
             error: None,
         };
     }
     let holds: Vec<Series> = holding(&spec).collect();
     let credits = credit_limits(&spec);
     let sent = sent_by_gateway(&cell.cell);
-    match settle_within(
+    let gateways = match settle_within(
         rest_within,
         READ_TIMEOUT,
         IN_FLIGHT_GRACE,
@@ -194,17 +208,22 @@ async fn evaluate_with(
     )
     .await
     {
-        Ok(rest_findings) => findings.extend(rest_findings),
+        Ok((rest_findings, read)) => {
+            findings.extend(rest_findings);
+            Some(read.gateways)
+        }
         Err(error) => {
             return Evaluation {
                 findings,
+                gateways: None,
                 error: Some(error),
             };
         }
-    }
+    };
     if checks == Checks::UntilBroken && !findings.is_empty() {
         return Evaluation {
             findings,
+            gateways,
             error: None,
         };
     }
@@ -219,10 +238,11 @@ async fn evaluate_with(
         )
         .await
         {
-            Ok(sched_findings) => findings.extend(sched_findings),
+            Ok((sched_findings, _)) => findings.extend(sched_findings),
             Err(error) => {
                 return Evaluation {
                     findings,
+                    gateways,
                     error: Some(error),
                 };
             }
@@ -230,6 +250,7 @@ async fn evaluate_with(
     }
     Evaluation {
         findings,
+        gateways,
         error: None,
     }
 }
@@ -294,17 +315,17 @@ fn rules_at_rest(
 
 /// The findings of `rules` on the first reading that breaks none, or on the
 /// last breaking reading when the deadline fires between polls or during an
-/// in-flight read that still breaks a rule before `deadline + in_flight_grace`.
-/// A failed or stalled read, a reading completing at or after the absolute
-/// grace cutoff, a late clean read after the deadline, or a deadline reached
-/// before any reading completed returns `Err`.
+/// in-flight read that still breaks a rule before `deadline + in_flight_grace`,
+/// alongside that reading. A failed or stalled read, a reading completing at
+/// or after the absolute grace cutoff, a late clean read after the deadline,
+/// or a deadline reached before any reading completed returns `Err`.
 async fn settle_within<T, F: Future<Output = Result<T>>>(
     within: Duration,
     read_timeout: Duration,
     in_flight_grace: Duration,
     read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, T)> {
     let deadline_at = Instant::now() + within;
     settle_with(
         sleep_until(deadline_at),
@@ -323,7 +344,9 @@ async fn settle<T, F: Future<Output = Result<T>>>(
     read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
 ) -> Result<Vec<String>> {
-    settle_with(deadline, None, READ_TIMEOUT, IN_FLIGHT_GRACE, read, rules).await
+    settle_with(deadline, None, READ_TIMEOUT, IN_FLIGHT_GRACE, read, rules)
+        .await
+        .map(|(findings, _)| findings)
 }
 
 async fn settle_with<T, F: Future<Output = Result<T>>>(
@@ -333,10 +356,10 @@ async fn settle_with<T, F: Future<Output = Result<T>>>(
     in_flight_grace: Duration,
     mut read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, T)> {
     tokio::pin!(deadline);
     let grace_cutoff = deadline_at.map(|at| at + in_flight_grace);
-    let mut last: Option<Vec<String>> = None;
+    let mut last: Option<(Vec<String>, T)> = None;
     loop {
         let started = AtomicBool::new(false);
         let timed = timeout(read_timeout, async {
@@ -379,7 +402,7 @@ async fn settle_with<T, F: Future<Output = Result<T>>>(
                                  the deadline"
                             ))
                         } else {
-                            Ok(findings)
+                            Ok((findings, page))
                         }
                     }
                     Ok(Ok(Err(error))) => Err(anyhow!(
@@ -426,19 +449,18 @@ async fn settle_with<T, F: Future<Output = Result<T>>>(
                          the deadline"
                     ))
                 } else {
-                    Ok(findings)
+                    Ok((findings, page))
                 };
             }
         }
         let findings = rules(&page);
         if findings.is_empty() {
-            return Ok(findings);
+            return Ok((findings, page));
         }
-        last = Some(findings);
         select! {
             biased;
-            () = &mut deadline => return Ok(last.unwrap_or_default()),
-            () = sleep(POLL) => {}
+            () = &mut deadline => return Ok((findings, page)),
+            () = sleep(POLL) => last = Some((findings, page)),
         }
     }
 }
@@ -452,7 +474,7 @@ async fn settle_after_within<T, F: Future<Output = Result<T>>>(
     in_flight_grace: Duration,
     read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, T)> {
     ready.await;
     settle_within(within, read_timeout, in_flight_grace, read, rules).await
 }

@@ -711,7 +711,12 @@ async fn harness_observation_failures_fail_the_mutant_instead_of_killing_it() {
         http_response("200 OK", "text/plain", &body)
     };
     let ok_admin = |listener: &str| {
-        let body = json!({ "workers": [{ "worker": listener, "requests": 1 }] }).to_string();
+        let body = json!({
+            "workers": [{ "worker": listener, "requests": 1 }],
+            "records": [],
+            "next": 0
+        })
+        .to_string();
         http_response("200 OK", "application/json", &body)
     };
 
@@ -801,7 +806,12 @@ async fn unconditional_verdict_classification_covers_kills_survivors_and_short_c
     use std::sync::atomic::AtomicUsize;
 
     let ok_admin = |listener: &str| {
-        let body = json!({ "workers": [{ "worker": listener, "requests": 1 }] }).to_string();
+        let body = json!({
+            "workers": [{ "worker": listener, "requests": 1 }],
+            "records": [],
+            "next": 0
+        })
+        .to_string();
         http_response("200 OK", "application/json", &body)
     };
     let ok_chat = |_n: usize, worker_url: &str| {
@@ -903,7 +913,13 @@ async fn script_behavioral_failures_kill_while_direct_worker_open_errors_fail_mu
     with_admin(
         &mut bed,
         "only",
-        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
+        &serving(|_| {
+            json!({
+                "workers": [{ "worker": "http:7001", "requests": 0 }],
+                "records": [],
+                "next": 0
+            })
+        }),
         "http:7001",
     );
     *metrics_of(&mut bed) = format!(
@@ -943,7 +959,13 @@ expect:
     with_admin(
         &mut bed,
         "only",
-        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
+        &serving(|_| {
+            json!({
+                "workers": [{ "worker": "http:7001", "requests": 0 }],
+                "records": [],
+                "next": 0
+            })
+        }),
         "http:7001",
     );
     *gateway_of(&mut bed) = writing(|_| http_response("429 Too Many Requests", "text/plain", ""));
@@ -981,7 +1003,13 @@ expect:
     with_admin(
         &mut bed,
         "only",
-        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
+        &serving(|_| {
+            json!({
+                "workers": [{ "worker": "http:7001", "requests": 0 }],
+                "records": [],
+                "next": 0
+            })
+        }),
         "http:7001",
     );
     *gateway_of(&mut bed) = writing(|_| http_response("200 OK", "application/json", "{}"));
@@ -1020,7 +1048,13 @@ expect:
         with_admin(
             &mut bed,
             "only",
-            &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
+            &serving(|_| {
+                json!({
+                    "workers": [{ "worker": "http:7001", "requests": 0 }],
+                    "records": [],
+                    "next": 0
+                })
+            }),
             "http:7001",
         );
         *metrics_of(&mut bed) = format!(
@@ -1274,7 +1308,13 @@ expect:
             with_admin(
                 &mut bed,
                 "only",
-                &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 4 }] })),
+                &serving(|_| {
+                    json!({
+                        "workers": [{ "worker": "http:7001", "requests": 4 }],
+                        "records": [],
+                        "next": 0
+                    })
+                }),
                 "http:7001",
             );
             *gateway_of(&mut bed) = writing(|_| {
@@ -1365,4 +1405,143 @@ async fn run_plan_until_stops_before_spawning_when_signaled_early() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(made, [crate::bed::RUN_MARKER]);
+}
+
+#[tokio::test]
+async fn explain_read_failure_fails_mutant_while_controller_fallback_kills() {
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let client = http::client().unwrap();
+    let cell = cell::parse(
+        "
+shows: Controller cell with explain sampling.
+controller: { replicas: [lead] }
+workers: [{ name: only }]
+script:
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+",
+    )
+    .unwrap();
+    let loaded = Loaded {
+        name: "controller/explain-mutant".to_string(),
+        dir: root.path().to_path_buf(),
+        cell,
+        spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+
+    let run_case = |metrics_body: &'static str, checks: Checks, tag: &str| {
+        let loaded = loaded.clone();
+        let client = client.clone();
+        let dir = root.path().join(tag);
+        fs::create_dir_all(&dir).unwrap();
+        async move {
+            let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
+            with_admin(
+                &mut bed,
+                "only",
+                &serving(|_| {
+                    json!({
+                        "workers": [{ "worker": "http:7001", "requests": 1 }],
+                        "records": [{
+                            "seq": 1,
+                            "arrived_unix_ns": 100,
+                            "worker": "http:7001",
+                            "role": null,
+                            "request_id": "",
+                            "x_request_id": "e2e-1-one"
+                        }],
+                        "next": 1
+                    })
+                }),
+                "http:7001",
+            );
+            // First request is POST /v1/chat/completions; later requests are GET /policy/explain/*.
+            *gateway_of(&mut bed) = writing(|n| {
+                if n == 0 {
+                    http_response("200 OK", "application/json", "{}")
+                } else {
+                    http_response("500 Internal Server Error", "text/plain", "explain down")
+                }
+            });
+            *metrics_of(&mut bed) =
+                writing(move |_| http_response("200 OK", "text/plain", metrics_body));
+            suite::evaluate_on_bed(&loaded, &mut bed, &dir, &client, checks).await
+        }
+    };
+
+    let clean_metrics = "\
+smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
+smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n\
+smg_worker_selection_total{policy=\"controller\"} 1\n";
+    let (findings, killed_by) = verdict(
+        "m",
+        run_case(clean_metrics, Checks::UntilBroken, "out-explain-err").await,
+    );
+    assert!(killed_by.is_none(), "{killed_by:?}");
+    assert!(
+        findings[0].starts_with("the harness could not observe mutant `m`:")
+            && findings[0].contains("could not read explain records"),
+        "{findings:?}"
+    );
+
+    let fallback_metrics = "\
+smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
+smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n\
+smg_policy_placed_without_controller_total{reason=\"late\"} 1\n";
+    let (findings, killed_by) = verdict(
+        "m",
+        run_case(fallback_metrics, Checks::UntilBroken, "out-fallback-kill").await,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(
+        killed_by
+            .as_deref()
+            .is_some_and(|s| s.contains("smg_policy_placed_without_controller_total")),
+        "{killed_by:?}"
+    );
+}
+
+#[tokio::test]
+async fn planning_clears_not_under_on_mutant_cases() {
+    let root = tempfile::tempdir().unwrap();
+    let cells_dir = root.path().join("cells");
+    let dir = cells_dir.join("scorers/both");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("spec.yaml"),
+        "apiVersion: smg.policy/v1\nprofiles: { default: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("other.yaml"),
+        "apiVersion: smg.policy/v1\nprofiles: { default: { pick: random } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("cell.yaml"),
+        "\
+shows: Cell carrying both not_under and mutants.
+not_under: [{ file: other.yaml }]
+workers: [{ name: a }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+mutants: [{ name: pick-random, spec: { profiles: { default: { pick: random } } } }]
+",
+    )
+    .unwrap();
+    let loaded = vec![cell::load(&cells_dir, &dir).unwrap()];
+    let planned = plan(&loaded, &[]).unwrap();
+    assert_eq!(planned.len(), 1);
+    assert!(planned.cases[0].cell.not_under.is_none());
+
+    let out = root.path().join("out");
+    let stopped = run_plan_until(loaded, planned, stand_ins(out.clone()), ready("SIGINT"))
+        .await
+        .unwrap();
+    assert!(matches!(stopped, Run::Stopped { .. }));
+    assert!(!out.join("scorers/both/pick-random/not-under").exists());
 }

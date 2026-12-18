@@ -118,6 +118,7 @@ pub fn plan(cells: &[Loaded], names: &[String]) -> Result<Plan> {
         mutated_cells += 1;
         let mut base_cell = cell.cell.clone();
         base_cell.mutants = None;
+        base_cell.not_under = None;
         let shared_cell = Arc::new(base_cell);
         for mutant in mutants {
             let spec_text = mutant.patch_spec(&cell.spec_text).with_context(of)?;
