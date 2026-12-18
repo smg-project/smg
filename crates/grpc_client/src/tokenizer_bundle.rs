@@ -5,14 +5,16 @@
 
 use std::{
     future::Future,
-    io::{Cursor, Read, Seek},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path},
+    sync::{Mutex, MutexGuard},
     time::Duration,
 };
 
 use futures::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
-use tempfile::TempDir;
+use tempfile::{SpooledTempFile, TempDir};
+use tokio::runtime::Handle;
 use tracing::{debug, warn};
 use zip::ZipArchive;
 
@@ -21,13 +23,119 @@ use zip::ZipArchive;
 pub const MAX_ZIP_ENTRIES: usize = 50;
 pub const MAX_UNCOMPRESSED_SIZE: u64 = 500 * 1024 * 1024;
 pub const MAX_STREAM_BUNDLE_SIZE: usize = 200 * 1024 * 1024;
+/// Bundles larger than this spill from memory to an anonymous temporary file.
+pub const SPOOL_MEMORY_THRESHOLD: usize = 64 * 1024;
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub struct StreamBundle {
     pub sha256: String,
-    pub compressed_data: Vec<u8>,
+    computed_sha256: String,
+    len: usize,
+    spooled_to_disk: bool,
+    data: Mutex<SpooledTempFile>,
+}
+
+impl StreamBundle {
+    fn from_spool(
+        spool: SpooledTempFile,
+        len: usize,
+        sha256: String,
+        computed_sha256: String,
+    ) -> Self {
+        let spooled_to_disk = spool.is_rolled();
+        Self {
+            sha256,
+            computed_sha256,
+            len,
+            spooled_to_disk,
+            data: Mutex::new(spool),
+        }
+    }
+
+    pub fn from_bytes(bytes: &[u8], sha256: String) -> io::Result<Self> {
+        let mut spool = SpooledTempFile::new(SPOOL_MEMORY_THRESHOLD);
+        spool.write_all(bytes)?;
+        spool.seek(SeekFrom::Start(0))?;
+        Ok(Self::from_spool(
+            spool,
+            bytes.len(),
+            sha256,
+            hex_lower(&Sha256::digest(bytes)),
+        ))
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn is_spooled_to_disk(&self) -> bool {
+        self.spooled_to_disk
+    }
+
+    fn open_reader(&self) -> io::Result<LockedSpool<'_>> {
+        let mut guard = self
+            .data
+            .lock()
+            .map_err(|_| io::Error::other("stream bundle reader lock poisoned"))?;
+        guard.seek(SeekFrom::Start(0))?;
+        Ok(LockedSpool(guard))
+    }
+
+    pub fn read_bytes(&self) -> io::Result<Vec<u8>> {
+        let mut reader = self.open_reader()?;
+        let mut bytes = Vec::with_capacity(self.len);
+        reader.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+struct LockedSpool<'a>(MutexGuard<'a, SpooledTempFile>);
+
+impl Read for LockedSpool<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Seek for LockedSpool<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+struct BundleWriter {
+    spool: SpooledTempFile,
+    hasher: Sha256,
+    len: usize,
+}
+
+impl BundleWriter {
+    fn write_chunk(&mut self, data: &[u8]) -> Result<(), String> {
+        self.spool
+            .write_all(data)
+            .map_err(|e| format!("Failed to spool stream bundle chunk: {e}"))?;
+        self.hasher.update(data);
+        self.len += data.len();
+        Ok(())
+    }
+
+    fn finish(mut self, sha256: String) -> Result<StreamBundle, String> {
+        self.spool
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Failed to rewind spooled stream bundle: {e}"))?;
+        Ok(StreamBundle::from_spool(
+            self.spool,
+            self.len,
+            sha256,
+            hex_lower(&self.hasher.finalize()),
+        ))
+    }
 }
 
 /// Temporary extracted bundle directory with explicit cleanup support.
@@ -50,9 +158,35 @@ impl ExtractedArchiveDir {
 
 // ── Stream collection ────────────────────────────────────────────────────────
 
-pub async fn collect_stream_bundle<S, C, E, F>(
+async fn write_bundle_chunk(
+    mut writer: BundleWriter,
+    chunk_data: Vec<u8>,
+) -> Result<BundleWriter, String> {
+    let needs_disk = writer.spool.is_rolled()
+        || writer.len.saturating_add(chunk_data.len()) > SPOOL_MEMORY_THRESHOLD;
+    if needs_disk {
+        if let Ok(runtime) = Handle::try_current() {
+            return match runtime
+                .spawn_blocking(move || {
+                    writer.write_chunk(&chunk_data)?;
+                    Ok(writer)
+                })
+                .await
+            {
+                Ok(result) => result,
+                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                Err(err) => Err(format!("Stream bundle write task cancelled: {err}")),
+            };
+        }
+    }
+    writer.write_chunk(&chunk_data)?;
+    Ok(writer)
+}
+
+async fn collect_stream_bundle_with_spool<S, C, E, F>(
     stream: &mut S,
     extract: F,
+    spool: SpooledTempFile,
 ) -> Result<StreamBundle, String>
 where
     S: Stream<Item = Result<C, E>> + Unpin,
@@ -60,7 +194,11 @@ where
     F: Fn(C) -> (Vec<u8>, String),
 {
     let mut sha256 = String::new();
-    let mut data = Vec::new();
+    let mut writer = BundleWriter {
+        spool,
+        hasher: Sha256::new(),
+        len: 0,
+    };
     let mut saw_chunk = false;
     let mut last_chunk_had_sha = false;
 
@@ -74,8 +212,8 @@ where
             sha256 = chunk_sha;
         }
 
-        let new_total = data
-            .len()
+        let new_total = writer
+            .len
             .checked_add(chunk_data.len())
             .ok_or_else(|| "Stream bundle size overflow".to_string())?;
         if new_total > MAX_STREAM_BUNDLE_SIZE {
@@ -84,7 +222,9 @@ where
             ));
         }
 
-        data.extend_from_slice(&chunk_data);
+        if !chunk_data.is_empty() {
+            writer = write_bundle_chunk(writer, chunk_data).await?;
+        }
     }
 
     if !saw_chunk {
@@ -95,20 +235,35 @@ where
         return Err("Stream ended without terminal sha256 fingerprint".to_string());
     }
 
-    if data.is_empty() {
+    if writer.len == 0 {
         return Err("Received empty stream bundle".to_string());
     }
 
+    let bundle = writer.finish(sha256)?;
     debug!(
         "Stream bundle received: {} bytes, sha256={}",
-        data.len(),
-        sha256
+        bundle.len(),
+        bundle.sha256
     );
 
-    Ok(StreamBundle {
-        sha256,
-        compressed_data: data,
-    })
+    Ok(bundle)
+}
+
+pub async fn collect_stream_bundle<S, C, E, F>(
+    stream: &mut S,
+    extract: F,
+) -> Result<StreamBundle, String>
+where
+    S: Stream<Item = Result<C, E>> + Unpin,
+    E: std::fmt::Display,
+    F: Fn(C) -> (Vec<u8>, String),
+{
+    collect_stream_bundle_with_spool(
+        stream,
+        extract,
+        SpooledTempFile::new(SPOOL_MEMORY_THRESHOLD),
+    )
+    .await
 }
 
 /// Wraps both the RPC handshake and stream collection inside a single timeout.
@@ -159,11 +314,10 @@ pub fn validate_bundle_sha256(bundle: &StreamBundle) -> Result<(), String> {
         return Ok(());
     }
 
-    let computed = hex_lower(&Sha256::digest(&bundle.compressed_data));
-    if !computed.eq_ignore_ascii_case(&bundle.sha256) {
+    if !bundle.computed_sha256.eq_ignore_ascii_case(&bundle.sha256) {
         return Err(format!(
             "Bundle fingerprint mismatch: expected {}, got {}",
-            bundle.sha256, computed
+            bundle.sha256, bundle.computed_sha256
         ));
     }
     Ok(())
@@ -219,7 +373,10 @@ pub fn validate_zip_archive<R: Read + Seek>(reader: R) -> Result<ZipArchive<R>, 
 // ── Extraction ───────────────────────────────────────────────────────────────
 
 pub fn extract_bundle_to_tempdir(bundle: &StreamBundle) -> Result<ExtractedArchiveDir, String> {
-    let mut archive = validate_zip_archive(Cursor::new(bundle.compressed_data.as_slice()))?;
+    let reader = bundle
+        .open_reader()
+        .map_err(|e| format!("failed to read stream bundle: {e}"))?;
+    let mut archive = validate_zip_archive(BufReader::new(reader))?;
     let dir = tempfile::tempdir().map_err(|e| format!("failed to create temp dir: {e}"))?;
     archive
         .extract(dir.path())
@@ -246,11 +403,19 @@ pub fn with_extracted_bundle<R>(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Write};
+    use std::{
+        collections::VecDeque,
+        fs,
+        io::{Cursor, Write},
+        pin::Pin,
+        sync::Arc,
+        task::{Context, Poll},
+    };
 
     use futures::{executor::block_on, stream};
     use sha2::{Digest, Sha256};
-    use zip::{write::SimpleFileOptions, ZipWriter};
+    use tokio::sync::Notify;
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
     use super::*;
 
@@ -276,10 +441,57 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
+    fn build_stored_zip(payload: &[u8]) -> Vec<u8> {
+        let cursor = Cursor::new(Vec::new());
+        let mut writer = ZipWriter::new(cursor);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("file-0.txt", options).unwrap();
+        writer.write_all(payload).unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
     fn make_bundle(compressed_data: Vec<u8>, sha256: String) -> StreamBundle {
-        StreamBundle {
-            sha256,
-            compressed_data,
+        StreamBundle::from_bytes(&compressed_data, sha256).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_temp_fds_in(dir: &Path) -> usize {
+        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let Ok(entries) = fs::read_dir("/proc/self/fd") else {
+            return 0;
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .filter(|target| target.starts_with(&canonical))
+            .count()
+    }
+
+    fn assert_spool_dir_clean(dir: &Path) {
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(open_temp_fds_in(dir), 0);
+    }
+
+    /// Yields queued chunks, then signals `parked` and stays pending forever.
+    struct ParkAfterChunks {
+        chunks: VecDeque<ChunkResult>,
+        parked: Arc<Notify>,
+        notified: bool,
+    }
+
+    impl Stream for ParkAfterChunks {
+        type Item = ChunkResult;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if let Some(item) = self.chunks.pop_front() {
+                return Poll::Ready(Some(item));
+            }
+            if !self.notified {
+                self.notified = true;
+                self.parked.notify_one();
+            }
+            Poll::Pending
         }
     }
 
@@ -292,7 +504,7 @@ mod tests {
         ]);
 
         let bundle = block_on(collect_stream_bundle(&mut s, identity)).unwrap();
-        assert_eq!(bundle.compressed_data, b"zipdata");
+        assert_eq!(bundle.read_bytes().unwrap(), b"zipdata");
         assert_eq!(bundle.sha256, "abc123");
     }
 
@@ -305,7 +517,7 @@ mod tests {
         ]);
 
         let bundle = block_on(collect_stream_bundle(&mut s, identity)).unwrap();
-        assert_eq!(bundle.compressed_data, b"abcdefghi");
+        assert_eq!(bundle.read_bytes().unwrap(), b"abcdefghi");
         assert_eq!(bundle.sha256, "sha");
     }
 
@@ -318,7 +530,7 @@ mod tests {
         ]);
 
         let bundle = block_on(collect_stream_bundle(&mut s, identity)).unwrap();
-        assert_eq!(bundle.compressed_data, b"abcdefghi");
+        assert_eq!(bundle.read_bytes().unwrap(), b"abcdefghi");
         assert_eq!(bundle.sha256, "sha-new");
     }
 
@@ -367,6 +579,180 @@ mod tests {
 
         let err = block_on(collect_stream_bundle(&mut s, identity)).unwrap_err();
         assert!(err.contains("without terminal sha256"));
+    }
+
+    #[tokio::test]
+    async fn collect_large_bundle_spools_to_disk_validates_and_extracts_repeatedly() {
+        let spool_dir = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..(SPOOL_MEMORY_THRESHOLD * 3))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let zip_bytes = build_stored_zip(&payload);
+        let sha256 = hex_lower(&Sha256::digest(&zip_bytes));
+
+        let mut chunks: Vec<ChunkResult> = zip_bytes
+            .chunks(SPOOL_MEMORY_THRESHOLD / 2)
+            .map(|part| Ok((part.to_vec(), String::new())))
+            .collect();
+        if let Some(Ok((_, last_sha))) = chunks.last_mut() {
+            *last_sha = sha256.clone();
+        }
+        let mut s = stream::iter(chunks);
+
+        let bundle = collect_stream_bundle_with_spool(
+            &mut s,
+            identity,
+            SpooledTempFile::new_in(SPOOL_MEMORY_THRESHOLD, spool_dir.path()),
+        )
+        .await
+        .unwrap();
+
+        assert!(bundle.is_spooled_to_disk());
+        assert_eq!(bundle.len(), zip_bytes.len());
+        assert_eq!(bundle.read_bytes().unwrap(), zip_bytes);
+        validate_bundle_sha256(&bundle).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(open_temp_fds_in(spool_dir.path()), 1);
+
+        // Extracting twice from &StreamBundle verifies rewind on the spooled file.
+        for _ in 0..2 {
+            let extracted = extract_bundle_to_tempdir(&bundle).unwrap();
+            assert_eq!(
+                fs::read(extracted.path().join("file-0.txt")).unwrap(),
+                payload
+            );
+            extracted.cleanup().unwrap();
+        }
+
+        drop(bundle);
+        assert_spool_dir_clean(spool_dir.path());
+    }
+
+    #[tokio::test]
+    async fn collect_spooled_bundle_rejects_hash_mismatch() {
+        let spool_dir = tempfile::tempdir().unwrap();
+        let mut s = stream::iter(vec![
+            Ok((vec![b'a'; SPOOL_MEMORY_THRESHOLD], String::new())) as ChunkResult,
+            Ok((vec![b'b'; SPOOL_MEMORY_THRESHOLD], "deadbeef".to_string())),
+        ]);
+
+        let bundle = collect_stream_bundle_with_spool(
+            &mut s,
+            identity,
+            SpooledTempFile::new_in(SPOOL_MEMORY_THRESHOLD, spool_dir.path()),
+        )
+        .await
+        .unwrap();
+        assert!(bundle.is_spooled_to_disk());
+
+        let err = validate_bundle_sha256(&bundle).unwrap_err();
+        assert!(err.contains("Bundle fingerprint mismatch"));
+        drop(bundle);
+        assert_spool_dir_clean(spool_dir.path());
+    }
+
+    #[tokio::test]
+    async fn collect_size_cap_rejection_cleans_up_spooled_file() {
+        let spool_dir = tempfile::tempdir().unwrap();
+        let first_len = SPOOL_MEMORY_THRESHOLD + 1024;
+        let second_len = MAX_STREAM_BUNDLE_SIZE - SPOOL_MEMORY_THRESHOLD;
+        let mut s = stream::iter(vec![
+            Ok((vec![b'x'; first_len], String::new())) as ChunkResult,
+            Ok((vec![b'y'; second_len], "sha".to_string())),
+        ]);
+
+        let err = collect_stream_bundle_with_spool(
+            &mut s,
+            identity,
+            SpooledTempFile::new_in(SPOOL_MEMORY_THRESHOLD, spool_dir.path()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("exceeds maximum size limit"));
+        assert_spool_dir_clean(spool_dir.path());
+    }
+
+    #[tokio::test]
+    async fn collect_truncated_spooled_stream_cleans_up_temp_file() {
+        let spool_dir = tempfile::tempdir().unwrap();
+        let mut no_sha = stream::iter(vec![
+            Ok((vec![1u8; SPOOL_MEMORY_THRESHOLD], String::new())) as ChunkResult,
+            Ok((vec![2u8; SPOOL_MEMORY_THRESHOLD], String::new())),
+        ]);
+        let err = collect_stream_bundle_with_spool(
+            &mut no_sha,
+            identity,
+            SpooledTempFile::new_in(SPOOL_MEMORY_THRESHOLD, spool_dir.path()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("without terminal sha256"));
+        assert_spool_dir_clean(spool_dir.path());
+
+        let mut errored = stream::iter(vec![
+            Ok((vec![1u8; SPOOL_MEMORY_THRESHOLD], String::new())) as ChunkResult,
+            Ok((vec![2u8; SPOOL_MEMORY_THRESHOLD], String::new())),
+            Err("connection reset"),
+        ]);
+        let err = collect_stream_bundle_with_spool(
+            &mut errored,
+            identity,
+            SpooledTempFile::new_in(SPOOL_MEMORY_THRESHOLD, spool_dir.path()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Stream error: connection reset"));
+        assert_spool_dir_clean(spool_dir.path());
+    }
+
+    #[tokio::test]
+    async fn collect_cancellation_cleans_up_spooled_temp_file() {
+        let spool_dir = tempfile::tempdir().unwrap();
+        let parked = Arc::new(Notify::new());
+        let mut s = ParkAfterChunks {
+            chunks: VecDeque::from(vec![
+                Ok((vec![1u8; SPOOL_MEMORY_THRESHOLD], String::new())),
+                Ok((vec![2u8; SPOOL_MEMORY_THRESHOLD], String::new())),
+            ]),
+            parked: Arc::clone(&parked),
+            notified: false,
+        };
+
+        let mut collect_fut = Box::pin(collect_stream_bundle_with_spool(
+            &mut s,
+            identity,
+            SpooledTempFile::new_in(SPOOL_MEMORY_THRESHOLD, spool_dir.path()),
+        ));
+
+        tokio::select! {
+            biased;
+            () = parked.notified() => {}
+            result = &mut collect_fut => panic!("stalled stream unexpectedly finished: {result:?}"),
+        }
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(open_temp_fds_in(spool_dir.path()), 1);
+
+        drop(collect_fut);
+        assert_spool_dir_clean(spool_dir.path());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collect_bundle_from_rpc_enforces_absolute_timeout() {
+        let parked = Arc::new(Notify::new());
+        let s = ParkAfterChunks {
+            chunks: VecDeque::from(vec![Ok((b"partial".to_vec(), String::new()))]),
+            parked: Arc::clone(&parked),
+            notified: false,
+        };
+        let rpc = async { Ok(tonic::Response::new(s)) };
+
+        let err = collect_bundle_from_rpc(rpc, identity, Duration::from_secs(120))
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("get_tokenizer timed out after 120s"));
     }
 
     // ── SHA-256 validation tests ─────────────────────────────────────────
