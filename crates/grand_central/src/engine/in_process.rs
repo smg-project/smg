@@ -130,7 +130,11 @@ use crate::stages::Lifecycle;
 use crate::{
     document::spec::{AppliedSpec, Pairing},
     fresh_seed,
-    policies::round_robin::RoundRobin,
+    policies::{
+        passthrough::pick_in_order_by,
+        round_robin::{turn_alone_by, RoundRobin},
+    },
+    stages::pickers::draw_alone_by,
     store::GatewayId,
     tracking::{
         lease::{EventKind, LeaseId, Membership, Said, Side},
@@ -274,8 +278,12 @@ pub struct InProcess {
 /// the decode image check. [`InProcess::decide_encode_at`] therefore declines a request for later
 /// decode restricted to image-capable workers by demand or a preference for references alongside
 /// image or video.
+///
+/// `repr(u8)` gives the tag a byte of its own. Left to rustc, the tag could sit in the niche
+/// of [`EncodeLists::prepared_input`], and every match on a single or pair list would decode it.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
+#[repr(u8)]
 pub enum WorkerLists<'a> {
     #[default]
     None,
@@ -940,15 +948,28 @@ impl InProcess {
     /// current send counts take the dispatch regardless of the deciding spec, without checking
     /// stage subscriptions. Have `send` keep `ends_unleased` from that same read for
     /// [`Self::sent_ended`]. Zero means no end.
-    pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) {
+    pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) -> bool {
         let document = self.in_force();
         let sent = send(document.ends_unleased);
-        self.word_caught(|| {
-            lease_events::sent_of_host(document.spec.engine(), sent);
-            if self.reads_in_flight.load(Ordering::Acquire) {
-                self.wake_owed(&document);
-            }
-        });
+        let mut reads_in_flight = false;
+        if self
+            .word_caught(|| {
+                lease_events::sent_of_host(document.spec.engine(), sent);
+                reads_in_flight = self.reads_in_flight.load(Ordering::Acquire);
+                if reads_in_flight {
+                    self.wake_owed(&document);
+                }
+            })
+            .is_none()
+        {
+            return self.reads_in_flight.load(Ordering::Acquire);
+        }
+        reads_in_flight
+    }
+
+    #[inline]
+    pub(crate) fn reads_in_flight(&self) -> bool {
+        self.reads_in_flight.load(Ordering::Acquire)
     }
 
     /// On explicit end or placement drop, pass the saved nonzero `ends` from [`Self::sent`].
@@ -1519,8 +1540,7 @@ impl Loaded<'_, '_> {
         members: &PoolMembers,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
-        let picker = self.picker_of(profile)?;
-        pick_by::<false>(picker, members, admits, |_| ())
+        self.pick_for::<false>(profile, members, admits)
     }
 
     /// Every miss must lead to a whole decision under the same rule. [`among_recorded`] may skip a
@@ -1535,10 +1555,78 @@ impl Loaded<'_, '_> {
         members: &PoolMembers,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
+        self.pick_for::<true>(profile, members, admits)
+    }
+
+    /// Catalog-built pickers run inline to avoid double dynamic dispatch; others fall back to [`pick_by`].
+    #[inline(always)]
+    fn pick_for<const AHEAD: bool>(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
+        let engine = self.document.spec.engine();
+        let workers: &[Arc<dyn Worker>] = &members.workers;
+        let admit = |at: usize| {
+            workers
+                .get(at)
+                .is_some_and(|worker| admits(worker.routing_state()))
+        };
+        match engine.own_picker(profile.0) {
+            Some(OwnPicker::InOrder) => pick_in_order_by(workers.len(), admit),
+            Some(OwnPicker::Turns) => {
+                let pool = PoolWord {
+                    rows: workers.len(),
+                    word: &members.rotation.0,
+                };
+                turn_alone_by(&pool, admit)
+                    .or_else(|| self.pick_missed::<AHEAD>(profile, members, admits))
+            }
+            Some(OwnPicker::Draws) => draw_alone_by(workers.len(), admit)
+                .or_else(|| self.pick_missed::<AHEAD>(profile, members, admits)),
+            None => self.pick_other::<AHEAD>(profile, members, admits),
+        }
+    }
+
+    /// The pass behind a refused rotation turn or draws in [`Self::pick_for`], which has already
+    /// asked the picker's own rule and taken any turn. Neither picker asks every worker, so the
+    /// `asks_every_worker` test that [`pick_by`] makes is left out. Under `AHEAD` a miss hands
+    /// the turn back ([`hand_turn_back`]).
+    #[cold]
+    #[inline(never)]
+    fn pick_missed<const AHEAD: bool>(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
+        let picker = self.picker_of(profile)?;
+        let picked = among_recorded::<AHEAD>(picker, members, admits);
+        if AHEAD && picked.is_none() {
+            let pool = PoolWord {
+                rows: members.workers.len(),
+                word: &members.rotation.0,
+            };
+            hand_turn_back(self.document.spec.engine(), profile, &pool);
+        }
+        picked
+    }
+
+    /// Out of line for pickers outside [`OwnPicker`] so [`Self::pick_for`]'s hot frame stays small.
+    #[inline(never)]
+    fn pick_other<const AHEAD: bool>(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
         let engine = self.document.spec.engine();
-        pick_by::<true>(picker, members, admits, |pool| {
-            hand_turn_back(engine, profile, pool);
+        pick_by::<AHEAD>(picker, members, admits, |pool| {
+            if AHEAD {
+                hand_turn_back(engine, profile, pool);
+            }
         })
     }
 

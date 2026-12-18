@@ -10,6 +10,10 @@ use crate::{
     identity::endpoint::Endpoint,
     metrics::writers::{Metrics, WorkerHandles},
     metrics_labels,
+    settings::{
+        DEFAULT_CB_FAILURE_THRESHOLD, DEFAULT_CB_SUCCESS_THRESHOLD,
+        DEFAULT_CB_TIMEOUT_DURATION_SECS, DEFAULT_CB_WINDOW_DURATION_SECS,
+    },
 };
 
 /// Circuit breaker configuration
@@ -26,14 +30,19 @@ pub struct CircuitBreakerConfig {
     pub window_duration: Duration,
 }
 
+impl CircuitBreakerConfig {
+    /// Default circuit breaker settings shared by the gateway and Grand Central.
+    pub const DEFAULT: Self = Self {
+        failure_threshold: DEFAULT_CB_FAILURE_THRESHOLD,
+        success_threshold: DEFAULT_CB_SUCCESS_THRESHOLD,
+        timeout_duration: Duration::from_secs(DEFAULT_CB_TIMEOUT_DURATION_SECS),
+        window_duration: Duration::from_secs(DEFAULT_CB_WINDOW_DURATION_SECS),
+    };
+}
+
 impl Default for CircuitBreakerConfig {
     fn default() -> Self {
-        Self {
-            failure_threshold: 5,
-            success_threshold: 2,
-            timeout_duration: Duration::from_secs(30),
-            window_duration: Duration::from_secs(60),
-        }
+        Self::DEFAULT
     }
 }
 
