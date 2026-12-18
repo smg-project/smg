@@ -33,29 +33,50 @@ def managed_ranks(engine):
     )
 
 
+def _rank_candidates(logger, ranks):
+    """Return a rank->stats mapping when ``logger`` exposes a rank-addressable
+    scheduler stats shape for ``ranks``, or ``None`` when incompatible."""
+    per_rank = getattr(logger, "last_scheduler_stats_dict", None)
+    if isinstance(per_rank, Mapping):
+        return per_rank
+    per_engine = getattr(logger, "per_engine_stat_loggers", None)
+    if isinstance(per_engine, Mapping) and any(
+        rank in per_engine and hasattr(per_engine[rank], "last_scheduler_stats") for rank in ranks
+    ):
+        return {
+            rank: getattr(nested, "last_scheduler_stats", None)
+            for rank, nested in per_engine.items()
+        }
+    if (
+        len(ranks) == 1
+        and not getattr(logger, "aggregated", False)
+        and getattr(logger, "engine_index", ranks[0]) == ranks[0]
+        and hasattr(logger, "last_scheduler_stats")
+    ):
+        return {ranks[0]: getattr(logger, "last_scheduler_stats", None)}
+    return None
+
+
+def supports_load_records(engine) -> bool:
+    """Whether ``engine`` exposes a rank-addressable scheduler stats logger."""
+    ranks = managed_ranks(engine)
+    if not ranks:
+        return False
+    manager = getattr(engine, "logger_manager", None)
+    return any(
+        _rank_candidates(logger, ranks) is not None
+        for logger in getattr(manager, "stat_loggers", None) or []
+    )
+
+
 def _scheduler_stats_by_rank(engine, ranks):
     """Collect only rank-addressable snapshots from compatible logger shapes."""
     manager = getattr(engine, "logger_manager", None)
     snapshots = {}
     for logger in getattr(manager, "stat_loggers", None) or []:
-        per_rank = getattr(logger, "last_scheduler_stats_dict", None)
-        if isinstance(per_rank, Mapping):
-            candidates = per_rank
-        else:
-            per_engine = getattr(logger, "per_engine_stat_loggers", None)
-            if isinstance(per_engine, Mapping):
-                candidates = {
-                    rank: getattr(nested, "last_scheduler_stats", None)
-                    for rank, nested in per_engine.items()
-                }
-            elif (
-                len(ranks) == 1
-                and not getattr(logger, "aggregated", False)
-                and getattr(logger, "engine_index", ranks[0]) == ranks[0]
-            ):
-                candidates = {ranks[0]: getattr(logger, "last_scheduler_stats", None)}
-            else:
-                continue
+        candidates = _rank_candidates(logger, ranks)
+        if candidates is None:
+            continue
 
         for rank in ranks:
             stats = candidates.get(rank)
