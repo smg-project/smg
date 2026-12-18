@@ -56,6 +56,14 @@ impl<'d> Loaded<'_, 'd> {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn with_reserved(self, room: u64) -> Self {
+        Self {
+            reserved: Some(room),
+            ..self
+        }
+    }
+
     pub(super) fn reserved(self, room: u64) -> bool {
         self.reserved == Some(room)
     }

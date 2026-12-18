@@ -10,17 +10,14 @@ impl<const N: usize> Counters<N> {
     fn uncounted_beside(&self, tenant: u64) -> u64 {
         match self {
             Self::Admission(_) => 0,
-            Self::Tenants(tenants) => tenants.shard(tenant).0.lock().past_bound,
+            Self::Tenants(tenants) => tenants.uncounted_beside(tenant),
         }
     }
 
     fn spent(&self, tenant: u64) -> Option<[f64; N]> {
         match self {
             Self::Admission(counter) => Some(counter.lock().0.spent),
-            Self::Tenants(tenants) => {
-                let shard = tenants.shard(tenant).0.lock();
-                shard.counters.get(&tenant).map(|counter| counter.spent)
-            }
+            Self::Tenants(tenants) => tenants.spent(tenant),
         }
     }
 }
