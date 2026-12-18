@@ -126,6 +126,7 @@ MAIN_ATTENTION_KINDS = ("full_attention", "mla_attention", "sink_full_attention"
 # The most physical copies of one block counted per record: the gateway's cap.
 COPIES_CAP = 8
 _RESIDENCY_AGENT = "kvcr"
+_SUPPORTS_REQUIRE_PARENT = "require_parent" in common_pb2.KvBlocksStored.DESCRIPTOR.fields_by_name
 
 _TIER_BY_MEDIUM = {
     "GPU": common_pb2.KV_CACHE_TIER_DEVICE,
@@ -635,12 +636,11 @@ class Normalizer:
             event.extra_keys, lora_name
         )
         blocks_state = self.ranks.setdefault(rank, _RankState()).tiers.setdefault(tier, {})
-        # The worker retries an unknown parent as a root. A truncated
-        # continuation after an omitted image cannot start a new chain.
+        # Older proto packages cannot tell the worker to skip root fallback.
         if (
             event.truncated
             and event.parent_block_hash is not None
-            and event.parent_block_hash not in blocks_state
+            and (event.parent_block_hash not in blocks_state or not _SUPPORTS_REQUIRE_PARENT)
         ):
             self._drop("wide_token", event_id)
             return None
@@ -684,6 +684,8 @@ class Normalizer:
                 block.extra_keys.extend(_extra_key_proto(key) for key in keys)
             blocks.append(block)
         stored = common_pb2.KvBlocksStored(blocks=blocks, tier=tier, locality=locality)
+        if event.truncated and _SUPPORTS_REQUIRE_PARENT:
+            stored.require_parent = True
         if event.parent_block_hash is not None:
             stored.parent_block_hash = event.parent_block_hash
         for name, value in (

@@ -1088,10 +1088,10 @@ impl Normalizer {
         &mut self,
         blocks: Vec<common::KvBlock>,
         parent: Option<BlockHash>,
-        tier: KvCacheTier,
-        locality: KvCacheLocality,
+        admitted: Admitted,
         tail: EventTail,
         namespace: Namespace,
+        require_parent: bool,
     ) -> kv_cache_event::Data {
         self.counts.forwarded_stored += 1;
         let EventTail {
@@ -1107,12 +1107,13 @@ impl Normalizer {
         kv_cache_event::Data::Stored(common::KvBlocksStored {
             blocks,
             parent_block_hash: parent.map(|hash| hash.0),
-            tier: Some(tier as i32),
+            require_parent,
+            tier: Some(admitted.tier as i32),
             medium,
             group_idx,
             kv_cache_spec_kind,
             kv_cache_spec_sliding_window,
-            locality: Some(locality as i32),
+            locality: Some(admitted.locality as i32),
             ownership,
             session_id,
             lora_name: namespace.lora_name,
@@ -1128,8 +1129,7 @@ impl Normalizer {
     fn forward_group_stored(
         &mut self,
         stored: WireStored,
-        tier: KvCacheTier,
-        locality: KvCacheLocality,
+        admitted: Admitted,
         event_id: u64,
     ) -> Result<kv_cache_event::Data, DropReason> {
         if stored.block_hashes.is_empty() {
@@ -1144,7 +1144,7 @@ impl Normalizer {
                 return Err(self.drop(DropReason::SelfReferencingHashes, event_id));
             }
         }
-        let cache_level = cache_level_of(tier);
+        let cache_level = cache_level_of(admitted.tier);
         let block_size = i32::try_from(stored.block_size).unwrap_or(i32::MAX).max(0);
         let blocks = stored
             .block_hashes
@@ -1166,10 +1166,10 @@ impl Normalizer {
         Ok(self.forward_stored(
             blocks,
             stored.parent_block_hash,
-            tier,
-            locality,
+            admitted,
             stored.tail,
             namespace,
+            false,
         ))
     }
 
@@ -1180,13 +1180,10 @@ impl Normalizer {
         event_id: u64,
         truncated: bool,
     ) -> Result<kv_cache_event::Data, DropReason> {
-        let Admitted {
-            tier,
-            locality,
-            lane,
-        } = self.admit(&stored.tail, rank, event_id, true)?;
+        let admitted = self.admit(&stored.tail, rank, event_id, true)?;
+        let Admitted { tier, lane, .. } = admitted;
         if lane == Lane::Group {
-            return self.forward_group_stored(stored, tier, locality, event_id);
+            return self.forward_group_stored(stored, admitted, event_id);
         }
         let window_only = lane == Lane::WindowOnly;
         // A bigram page lists (token, next token) per position: its tokens are the first
@@ -1254,8 +1251,8 @@ impl Normalizer {
             .tiers
             .entry(tier as i32)
             .or_default();
-        // The worker retries an unknown parent as a root. Never promote a
-        // truncated continuation after an omitted image to a request prefix.
+        // Drop a continuation if the relay has already lost its parent.
+        // The worker also checks its own index, which may have refused it.
         if truncated
             && stored
                 .parent_block_hash
@@ -1361,10 +1358,10 @@ impl Normalizer {
         Ok(self.forward_stored(
             blocks,
             stored.parent_block_hash,
-            tier,
-            locality,
+            admitted,
             stored.tail,
             namespace,
+            truncated,
         ))
     }
 

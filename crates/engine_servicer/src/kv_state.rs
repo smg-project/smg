@@ -91,6 +91,7 @@ pub(crate) struct StoredTail {
     pub lora_name: Option<String>,
     pub cache_salt: Option<String>,
     pub group_mask: Option<u64>,
+    pub require_parent: bool,
 }
 
 impl StoredTail {
@@ -100,6 +101,7 @@ impl StoredTail {
             medium: stored.medium.clone(),
             group_idx: stored.group_idx,
             group_mask: stored.group_mask,
+            require_parent: stored.require_parent,
             kv_cache_spec_kind: stored.kv_cache_spec_kind.clone(),
             kv_cache_spec_sliding_window: stored.kv_cache_spec_sliding_window,
             locality: stored.locality,
@@ -123,6 +125,7 @@ impl StoredTail {
             && self.lora_name == stored.lora_name
             && self.cache_salt == stored.cache_salt
             && self.group_mask == stored.group_mask
+            && self.require_parent == stored.require_parent
     }
 }
 
@@ -1156,6 +1159,7 @@ fn stored_event(run: &[Arc<LiveBlock>]) -> common::KvCacheEvent {
                 })
                 .collect(),
             parent_block_hash: run[0].parent(),
+            require_parent: tail.require_parent,
             tier: tail.tier,
             medium: tail.medium.clone(),
             group_idx: tail.group_idx,

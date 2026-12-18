@@ -106,6 +106,33 @@ fn replayed_masks(chunks: &[common::KvEventBatch]) -> Vec<(Vec<i64>, Option<u64>
 }
 
 #[test]
+fn a_snapshot_keeps_the_parent_requirement_on_the_truncated_store_only() {
+    let mut state = LiveState::new();
+    let device = KvCacheTier::Device;
+    let mut child = stored(Some(1), &[2], device);
+    if let Some(kv_cache_event::Data::Stored(store)) = &mut child.data {
+        store.require_parent = true;
+    }
+    let events = vec![
+        stored(None, &[1], device),
+        child,
+        stored(Some(2), &[3], device),
+    ];
+    state.apply(&batch(1, Some(0), events));
+    let stores: Vec<_> = chunks_of(&state, 1)
+        .into_iter()
+        .flat_map(|chunk| chunk.events)
+        .filter_map(|event| match event.data {
+            Some(kv_cache_event::Data::Stored(store)) => {
+                Some((store.parent_block_hash, store.require_parent))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stores, [(None, false), (Some(1), true), (Some(2), false)]);
+}
+
+#[test]
 fn a_snapshot_replays_each_stores_group_mask() {
     let device = KvCacheTier::Device;
     let masked = |parent: Option<i64>, hashes: &[i64], mask: u64| {

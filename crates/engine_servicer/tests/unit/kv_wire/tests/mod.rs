@@ -167,9 +167,11 @@ fn wide_tokens_require_a_live_parent_across_events() {
     assert_eq!(batches[1].events.len(), 1);
     let child = &batches[1].events[0];
     assert_eq!(stored(child).parent_block_hash, Some(10));
+    assert!(stored(child).require_parent);
     assert_eq!(stored(child).blocks[0].block_hash, 30);
     assert_eq!(batches[2].events.len(), 1);
     assert_eq!(stored(&batches[3].events[0]).parent_block_hash, Some(11));
+    assert!(!stored(&batches[3].events[0]).require_parent);
     assert_eq!(normalizer.counts().forwarded_stored, 3);
 }
 

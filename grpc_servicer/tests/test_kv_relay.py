@@ -764,10 +764,21 @@ def test_wide_tokens_require_a_live_parent_across_events():
     )
     (child,) = batches[1].events
     assert child.stored.parent_block_hash == 10
+    assert child.stored.require_parent
     assert child.stored.blocks[0].block_hash == 30
     assert len(batches[2].events) == 1
     assert batches[3].events[0].stored.parent_block_hash == 11
+    assert not batches[3].events[0].stored.require_parent
     assert counts.dropped == {"wide_token": 2}
+
+
+def test_wide_tokens_skip_continuations_with_older_proto(monkeypatch):
+    monkeypatch.setattr(kv_relay, "_SUPPORTS_REQUIRE_PARENT", False)
+    root = _store([10], [1, 2, 3, 4])
+    child = _store([11, 12], [5, 6, 7, 8, 2**61, 9, 10, 11], parent_block_hash=10)
+    batches, counts = _normalize([_batch([root, child])])
+    assert len(batches[0].events) == 1
+    assert counts.dropped == {"wide_token": 1}
 
 
 def test_wide_tokens_reject_boolean_cells_even_after_a_pad():
