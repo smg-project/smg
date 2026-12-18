@@ -617,9 +617,7 @@ impl WorkerSyncAdapter {
                         self.sync_publication(&mut published, worker_id, &worker, false);
                     }
                 }
-                Ok(WorkerEvent::Removed {
-                    worker_id, worker, ..
-                }) => {
+                Ok(WorkerEvent::Removed { worker_id, worker }) => {
                     let previous = published.remove(&worker_id);
                     if private_grpc_worker(&worker) {
                         self.withdraw_private(&worker_id, &worker);

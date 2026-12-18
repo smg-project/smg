@@ -226,6 +226,10 @@ type ModelAliasIndex = Arc<DashMap<String, Arc<str>, FxBuildHasher>>;
 type ModelImports = Arc<DashMap<String, Vec<Arc<dyn Worker>>, FxBuildHasher>>;
 
 /// O(1) member count and minimum interval override for one canonical load group.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by WorkerMonitor in the follow-up")
+)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WorkerGroupSummary {
     pub(crate) member_count: usize,
@@ -348,10 +352,6 @@ struct TransitionTestHooks {
     upsert_pauses: std::collections::VecDeque<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     between_fleet_reads: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
-    #[cfg(test)]
-    after_model_index_write: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
-    #[cfg(test)]
-    before_model_deindex: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
 }
 
 /// Worker registry with model-based indexing
@@ -1219,52 +1219,6 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn arm_after_model_index_write_pause(
-        &self,
-    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
-        let (reached_tx, reached_rx) = test_mpsc::channel();
-        let (resume_tx, resume_rx) = test_mpsc::channel();
-        self.transition_test_hooks.lock().after_model_index_write = Some((reached_tx, resume_rx));
-        (reached_rx, resume_tx)
-    }
-
-    #[cfg(test)]
-    fn pause_after_model_index_write(&self) {
-        let pause = self
-            .transition_test_hooks
-            .lock()
-            .after_model_index_write
-            .take();
-        if let Some((reached, resume)) = pause {
-            let _ = reached.send(());
-            let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn arm_before_model_deindex_pause(
-        &self,
-    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
-        let (reached_tx, reached_rx) = test_mpsc::channel();
-        let (resume_tx, resume_rx) = test_mpsc::channel();
-        self.transition_test_hooks.lock().before_model_deindex = Some((reached_tx, resume_rx));
-        (reached_rx, resume_tx)
-    }
-
-    #[cfg(test)]
-    fn pause_before_model_deindex(&self) {
-        let pause = self
-            .transition_test_hooks
-            .lock()
-            .before_model_deindex
-            .take();
-        if let Some((reached, resume)) = pause {
-            let _ = reached.send(());
-            let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
-        }
-    }
-
     /// Counts the keys of the model index that hold a worker, as
     /// [`Self::get_models`] lists them, without locking the index.
     pub fn indexed_model_count(&self) -> usize {
@@ -1275,6 +1229,10 @@ impl<G: Generation> WorkerRegistry<G> {
     ///
     /// Matches canonical model IDs only (does not consult `model_alias_index`).
     /// Emits no events.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by WorkerMonitor in the follow-up")
+    )]
     pub(crate) fn load_group_summary(&self, key: &WorkerGroupKey) -> WorkerGroupSummary {
         self.model_group_summaries
             .get(&key.model_id)
@@ -1289,6 +1247,10 @@ impl<G: Generation> WorkerRegistry<G> {
     /// All non-empty canonical load groups currently tracked in the model index.
     ///
     /// Reads per-shard summary entries without scanning worker lists. Emits no events.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by WorkerMonitor in the follow-up")
+    )]
     pub(crate) fn load_group_keys(&self) -> Vec<WorkerGroupKey> {
         let mut keys = Vec::new();
         for entry in &self.model_group_summaries {
@@ -1310,9 +1272,12 @@ impl<G: Generation> WorkerRegistry<G> {
     ///
     /// Reads the index as registration wrote it (unaffected by [`Self::refresh_models`])
     /// and returns empty once `worker` has been unlinked. Emits no events.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by WorkerMonitor in the follow-up")
+    )]
     pub(crate) fn indexed_group_keys(&self, worker: &Arc<dyn Worker>) -> Vec<WorkerGroupKey> {
-        let ptr = Arc::as_ptr(worker).addr();
-        let Some(entry) = self.worker_indexed_models.get(&ptr) else {
+        let Some(entry) = self.worker_indexed_models.get(&Arc::as_ptr(worker).addr()) else {
             return Vec::new();
         };
         let (stored, models) = entry.value();
@@ -1329,18 +1294,6 @@ impl<G: Generation> WorkerRegistry<G> {
                 connection_mode,
             })
             .collect()
-    }
-
-    fn indexed_model_ids(&self, worker: &Arc<dyn Worker>) -> Arc<[String]> {
-        let ptr = Arc::as_ptr(worker).addr();
-        let Some(entry) = self.worker_indexed_models.get(&ptr) else {
-            return Arc::from([]);
-        };
-        let (stored, models) = entry.value();
-        if !same_worker_weak(stored, worker) {
-            return Arc::from([]);
-        }
-        models.iter().cloned().collect()
     }
 
     /// Returns `true` for the model IDs listed by [`Self::get_models`]
@@ -1965,7 +1918,6 @@ impl<G: Generation> WorkerRegistry<G> {
         // and before the swap: the replacement inherits the shared runtime,
         // and a flag carried onto a possibly different model set would leak
         // its counter. The next poll re-derives the verdict for the URL.
-        let old_indexed_models = self.indexed_model_ids(&old_worker);
         let entering = Some(Arc::clone(&new_worker));
         self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, || {
             if !new_worker.inherit_shared_state_from(&*old_worker) {
@@ -2034,8 +1986,6 @@ impl<G: Generation> WorkerRegistry<G> {
                 .unwrap_or(WorkerOrigin::Local)
         };
         let mut emptied = Vec::new();
-        #[cfg(test)]
-        self.pause_before_model_deindex();
         for removed_model in old_models.difference(&new_models) {
             // The index write settles the model's retry settings on the
             // workers it keeps, inside its guard: a model the replacement
@@ -2125,7 +2075,6 @@ impl<G: Generation> WorkerRegistry<G> {
             worker_id: worker_id.clone(),
             old: old_worker,
             new: new_worker,
-            old_indexed_models,
         });
 
         true
@@ -2730,9 +2679,6 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         });
         if let Some(worker) = removed {
-            // Capture before releasing `url_to_id` or deindexing, so a racing
-            // same-URL registration cannot evict `worker` from its reverse index first.
-            let indexed_models = self.indexed_model_ids(&worker);
             // Retire the URL's series while the URL still maps to this id: a
             // registration of the same URL cannot slip in between and have its
             // fresh series retired under it.
@@ -2749,8 +2695,6 @@ impl<G: Generation> WorkerRegistry<G> {
             self.import_records.remove(worker_id);
 
             let mut emptied = Vec::new();
-            #[cfg(test)]
-            self.pause_before_model_deindex();
             for model_id in self.models_left_by(&worker) {
                 // The index write settles the model's retry settings on the
                 // workers it keeps, inside its guard: none once the last
@@ -2788,7 +2732,6 @@ impl<G: Generation> WorkerRegistry<G> {
             self.announce(WorkerEvent::Removed {
                 worker_id: worker_id.clone(),
                 worker: worker.clone(),
-                indexed_models,
             });
 
             Some(worker)
@@ -3036,8 +2979,6 @@ impl<G: Generation> WorkerRegistry<G> {
             // model IDs this worker just contributed, and never while an index
             // entry is held (see the lock order on `model_alias_index`).
             self.drop_alias_shadowed_by_model(&model_id);
-            #[cfg(test)]
-            self.pause_after_model_index_write();
         }
         for model in worker.models() {
             for alias in model.aliases {

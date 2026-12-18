@@ -684,7 +684,6 @@ fn take_event(shared: &Shared, state: &mut Events, event: WorkerEvent) {
             worker_id,
             old,
             new,
-            ..
         } => {
             let life = life_of(&new);
             match state.live.insert(worker_id.clone(), life) {
@@ -715,9 +714,7 @@ fn take_event(shared: &Shared, state: &mut Events, event: WorkerEvent) {
                 );
             }
         }
-        WorkerEvent::Removed {
-            worker_id, worker, ..
-        } => {
+        WorkerEvent::Removed { worker_id, worker } => {
             match state.live.remove(&worker_id) {
                 _ if state.lagged_round => {}
                 None => shared.broke(

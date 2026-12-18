@@ -188,7 +188,6 @@ fn removed(object: &ObjectId, worker: &Arc<dyn Worker>) -> WorkerEvent {
     WorkerEvent::Removed {
         worker_id: object.clone(),
         worker: Arc::clone(worker),
-        indexed_models: Arc::from([]),
     }
 }
 
@@ -197,7 +196,6 @@ fn replaced(object: &ObjectId, old: &Arc<dyn Worker>, new: &Arc<dyn Worker>) -> 
         worker_id: object.clone(),
         old: Arc::clone(old),
         new: Arc::clone(new),
-        old_indexed_models: Arc::from([]),
     }
 }
 

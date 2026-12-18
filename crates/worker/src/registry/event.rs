@@ -22,24 +22,17 @@ pub enum WorkerEvent {
     },
 
     /// A worker was removed from the registry.
-    ///
-    /// `worker` is a pre-removal snapshot and `indexed_models` lists the
-    /// canonical model IDs it was indexed under before unlinking.
+    /// The worker Arc is a pre-removal snapshot.
     Removed {
         worker_id: WorkerId,
         worker: Arc<dyn Worker>,
-        indexed_models: Arc<[String]>,
     },
 
     /// A worker was replaced (same URL, new worker object — e.g. property update).
-    ///
-    /// `old_indexed_models` lists the canonical model IDs `old` was indexed
-    /// under before replacement.
     Replaced {
         worker_id: WorkerId,
         old: Arc<dyn Worker>,
         new: Arc<dyn Worker>,
-        old_indexed_models: Arc<[String]>,
     },
 
     /// A worker's lifecycle status changed (Pending→Ready, Ready→NotReady, etc.)
