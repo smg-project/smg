@@ -2804,3 +2804,156 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
         Some(true)
     );
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
+    const EXISTING: usize = 16;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(EXISTING);
+    for at in 0..EXISTING {
+        let w = ready_worker(&format!("http://retire-{at}:8000"), MODEL);
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        workers.push(w);
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit(
+        "batch-a",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "batch-b",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [1],
+    );
+    let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
+    let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+
+    // Retire the pool via an empty join without sweeping.
+    drop(list_a);
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    assert_eq!(
+        admitted.valid_through.load(Relaxed),
+        u64::MAX,
+        "retiring the only pool must not leave retired deadlines in valid_through"
+    );
+
+    // Rejoin the pool with later deadlines before any sweep.
+    let t1 = t0 + Duration::from_secs(1);
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t1);
+    }
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    let list_rejoin: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&list_rejoin, &*ids_a, None),
+        Some(&s1),
+        &clock,
+        t1,
+    );
+
+    // At the retired pool's deadline, valid_through must already stand at the live deadline so
+    // refresh returns on the atomic check without popping the retired entries under `kept`.
+    let t_old = t0 + MAX_AGE + Duration::from_millis(1);
+    assert!(
+        admitted.valid_through.load(Relaxed) > clock.micros(t_old),
+        "valid_through must reflect live deadlines, not retired pool deadlines"
+    );
+    admitted.refresh(&clock, t_old);
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        EXISTING * 2,
+        "refresh at a retired deadline must not run restate_expired or pop obsolete entries"
+    );
+
+    // An incremental background publish before the sweep must also keep valid_through live.
+    let t2 = t1 + MAX_AGE + Duration::from_secs(1);
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t2);
+    }
+    monitor.flush_pushed_for_test();
+    let s2 = monitor.load_snapshot();
+    admitted.reported(&s2, &clock, t2);
+    admitted.swept(&clock, t2);
+
+    drop(list_rejoin);
+    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t2);
+    let t3 = t2 + Duration::from_secs(1);
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t3);
+    }
+    monitor.flush_pushed_for_test();
+    let s3 = monitor.load_snapshot();
+    let list_rejoin2: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&list_rejoin2, &*ids_a, None),
+        Some(&s3),
+        &clock,
+        t3,
+    );
+
+    let t_pub = t3 + Duration::from_millis(100);
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t_pub);
+    monitor.flush_pushed_for_test();
+    admitted.reported(&monitor.load_snapshot(), &clock, t_pub);
+
+    let t_old2 = t2 + MAX_AGE + Duration::from_millis(1);
+    assert!(
+        admitted.valid_through.load(Relaxed) > clock.micros(t_old2),
+        "incremental publish must not republish retired pool deadlines"
+    );
+    admitted.refresh(&clock, t_old2);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[1], 0)),
+        Some(false)
+    );
+
+    admitted.refresh(&clock, t3 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[1], 0)),
+        Some(true),
+        "live deadline must still fire after t3 + MAX_AGE"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim_a, Some(-100))
+            .overloaded(Role::Single, (ids_a[0], 0)),
+        Some(false),
+        "worker refreshed at t_pub must stay fresh until t_pub + MAX_AGE"
+    );
+}

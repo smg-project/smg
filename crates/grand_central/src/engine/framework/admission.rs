@@ -1973,6 +1973,16 @@ fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u
     }
 }
 
+fn next_live_expiry(workers: &FxHashMap<Key, Held>, expiries: &mut BTreeSet<(u64, Key)>) -> u64 {
+    while let Some(&(at, key)) = expiries.first() {
+        if workers.get(&key).is_some_and(|h| h.valid_through == at) {
+            return at;
+        }
+        expiries.pop_first();
+    }
+    u64::MAX
+}
+
 fn index_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: Key) {
     if let Some(keys) = by_url.get_mut(url) {
         keys.insert(key);
@@ -2870,7 +2880,7 @@ impl Admitted {
         } else {
             published.and_then(|loads| loads.changed_since(*last_cursor))
         };
-        if let Some(changed_urls) = incremental {
+        let through = if let Some(changed_urls) = incremental {
             for url in changed_urls {
                 if let Some(keys) = by_url.get(url) {
                     for &key in keys {
@@ -2894,8 +2904,10 @@ impl Admitted {
                 *last_cursor = loads.cursor();
             }
             reopened |= self.restate_expired(workers, expiries, now_micros);
+            next_live_expiry(workers, expiries)
         } else if !whole && published.is_none() {
             reopened |= self.restate_expired(workers, expiries, now_micros);
+            next_live_expiry(workers, expiries)
         } else {
             let force_all = whole
                 && (!is_sweep
@@ -2906,6 +2918,7 @@ impl Admitted {
             if force_all {
                 *share_changed = false;
             }
+            let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
                 let new = held.read(given, published, clock, &self.columns);
@@ -2918,6 +2931,7 @@ impl Admitted {
                     changed,
                 );
                 update_expiry(expiries, key, old, until);
+                through = through.min(until);
                 reopened |= woke;
             }
             if !whole {
@@ -2925,8 +2939,8 @@ impl Admitted {
                     *last_cursor = loads.cursor();
                 }
             }
-        }
-        let through = expiries.first().map_or(u64::MAX, |&(at, _)| at);
+            through
+        };
         for (known, stale_gen) in known.iter().zip(stale_gens) {
             if stale_gen != 0 && known.load_limits.clear_unobservable_stale(stale_gen) {
                 reopened = true;
