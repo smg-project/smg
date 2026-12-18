@@ -2,8 +2,11 @@
 
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
+    future::{pending, ready, Future},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    pin::pin,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -14,7 +17,7 @@ use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 use crate::{
     cell::{Cell, Loaded},
     http,
-    suite::{self, CellRun, Checks, Outcome, RunFolder, Settings},
+    suite::{self, CellRun, Checks, Joined, Outcome, RunFolder, Settings},
 };
 
 /// The mutated cells to run and the selected cells that carry no mutant yet.
@@ -136,6 +139,21 @@ pub fn plan(cells: &[Loaded], names: &[String]) -> Result<Plan> {
     })
 }
 
+/// How a cancellable mutant run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Run<S> {
+    /// Every planned mutant ran to its end, alongside any bed teardown errors.
+    Completed {
+        report: Report,
+        cleanup_errors: Vec<String>,
+    },
+    /// The run stopped before finishing, alongside any bed teardown errors.
+    Stopped {
+        signal: S,
+        cleanup_errors: Vec<String>,
+    },
+}
+
 /// Plans and runs every mutant of the cells `names` select, `settings.jobs` at once.
 pub async fn run(cells: Vec<Loaded>, names: &[String], settings: Settings) -> Result<Report> {
     let planned = plan(&cells, names)?;
@@ -143,12 +161,43 @@ pub async fn run(cells: Vec<Loaded>, names: &[String], settings: Settings) -> Re
 }
 
 /// Runs a planned mutant set, `settings.jobs` at once.
-pub async fn run_plan(cells: Vec<Loaded>, plan: Plan, mut settings: Settings) -> Result<Report> {
+pub async fn run_plan(cells: Vec<Loaded>, plan: Plan, settings: Settings) -> Result<Report> {
+    match run_plan_until(cells, plan, settings, pending::<Infallible>()).await? {
+        Run::Completed {
+            report,
+            cleanup_errors,
+        } => {
+            ensure!(
+                cleanup_errors.is_empty(),
+                "failed to clean up every bed program:\n{}",
+                cleanup_errors.join("\n")
+            );
+            Ok(report)
+        }
+        Run::Stopped { signal, .. } => match signal {},
+    }
+}
+
+/// Like [`run_plan`], stopping early when `stop` resolves. Every running mutant
+/// task is cancelled and joined so its bed kills and reaps its programs before
+/// this returns [`Run::Stopped`], carrying any teardown errors alongside the result.
+pub async fn run_plan_until<F, S>(
+    cells: Vec<Loaded>,
+    plan: Plan,
+    mut settings: Settings,
+    stop: F,
+) -> Result<Run<S>>
+where
+    F: Future<Output = S>,
+{
     if plan.cases.is_empty() {
-        return Ok(Report {
-            outcomes: Vec::new(),
-            unmutated: plan.unmutated,
-            cells: plan.cells,
+        return Ok(Run::Completed {
+            report: Report {
+                outcomes: Vec::new(),
+                unmutated: plan.unmutated,
+                cells: plan.cells,
+            },
+            cleanup_errors: Vec::new(),
         });
     }
     settings.out = suite::whole(&settings.out)?;
@@ -161,6 +210,15 @@ pub async fn run_plan(cells: Vec<Loaded>, plan: Plan, mut settings: Settings) ->
         &settings.out,
     )?;
     let client = http::client()?;
+    let mut stop = pin!(stop);
+    tokio::select! {
+        biased;
+        signal = &mut stop => return Ok(Run::Stopped {
+            signal,
+            cleanup_errors: Vec::new(),
+        }),
+        () = ready(()) => {}
+    }
     let settings = Arc::new(settings);
     let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, plan.cases.len())));
     let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
@@ -177,25 +235,33 @@ pub async fn run_plan(cells: Vec<Loaded>, plan: Plan, mut settings: Settings) ->
             (index, one(case, &settings, &client, cleanup_errors).await)
         });
     }
-    let mut outcomes = Vec::new();
-    while let Some(joined) = running.join_next().await {
-        outcomes.push(joined.context("a mutant's task ended on its own")?);
+    match suite::join_until_items(
+        running,
+        stop,
+        cleanup_errors,
+        "a mutant's task ended on its own",
+    )
+    .await?
+    {
+        Joined::Completed {
+            items,
+            cleanup_errors,
+        } => Ok(Run::Completed {
+            report: Report {
+                outcomes: items,
+                unmutated: plan.unmutated,
+                cells: plan.cells,
+            },
+            cleanup_errors,
+        }),
+        Joined::Stopped {
+            signal,
+            cleanup_errors,
+        } => Ok(Run::Stopped {
+            signal,
+            cleanup_errors,
+        }),
     }
-    let cleanup_errors = cleanup_errors
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    ensure!(
-        cleanup_errors.is_empty(),
-        "failed to clean up every bed program:\n{}",
-        cleanup_errors.join("\n")
-    );
-    outcomes.sort_by_key(|(index, _)| *index);
-    Ok(Report {
-        outcomes: outcomes.into_iter().map(|(_, outcome)| outcome).collect(),
-        unmutated: plan.unmutated,
-        cells: plan.cells,
-    })
 }
 
 async fn one(

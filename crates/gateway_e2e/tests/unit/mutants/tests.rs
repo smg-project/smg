@@ -1336,3 +1336,33 @@ expect:
         "rate-limit finding must kill mutant instead of becoming HarnessError: {killed_by:?}"
     );
 }
+
+#[tokio::test]
+async fn run_plan_until_stops_before_spawning_when_signaled_early() {
+    let root = tempfile::tempdir().unwrap();
+    let cells_dir = root.path().join("cells");
+    let cell = cell_at(
+        &cells_dir,
+        "plans/only",
+        "apiVersion: smg.policy/v1\n",
+        "mutants: [{ name: break-v, spec: { apiVersion: v2 } }]",
+    );
+    let loaded = vec![cell];
+    let planned = plan(&loaded, &[]).unwrap();
+    let out = root.path().join("out");
+    let stopped = run_plan_until(loaded, planned, stand_ins(out.clone()), ready("SIGINT"))
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped,
+        Run::Stopped {
+            signal: "SIGINT",
+            cleanup_errors: vec![],
+        }
+    );
+    let made: Vec<_> = fs::read_dir(out.join("plans/only/break-v"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(made, [crate::bed::RUN_MARKER]);
+}

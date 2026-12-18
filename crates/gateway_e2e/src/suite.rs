@@ -456,12 +456,25 @@ where
     join_until(running, stop, cleanup_errors).await
 }
 
-async fn join_until<F, S>(
-    mut running: JoinSet<(usize, Outcome)>,
+pub(crate) enum Joined<T, S> {
+    Completed {
+        items: Vec<T>,
+        cleanup_errors: Vec<String>,
+    },
+    Stopped {
+        signal: S,
+        cleanup_errors: Vec<String>,
+    },
+}
+
+pub(crate) async fn join_until_items<T, F, S>(
+    mut running: JoinSet<(usize, T)>,
     mut stop: Pin<&mut F>,
     cleanup_errors: Arc<Mutex<Vec<String>>>,
-) -> Result<Run<S>>
+    task_context: &str,
+) -> Result<Joined<T, S>>
 where
+    T: 'static,
     F: Future<Output = S>,
 {
     let mut outcomes = Vec::new();
@@ -493,24 +506,57 @@ where
         .clone();
     if let Some(error) = join_error {
         if cleanup_errors.is_empty() {
-            return Err(error).context("a cell's task ended on its own");
+            return Err(error).context(task_context.to_string());
         }
         return Err(error).context(format!(
-            "a cell's task ended on its own; cleanup errors:\n{}",
+            "{task_context}; cleanup errors:\n{}",
             cleanup_errors.join("\n")
         ));
     }
     if let Some(signal) = stopped {
-        return Ok(Run::Stopped {
+        return Ok(Joined::Stopped {
             signal,
             cleanup_errors,
         });
     }
     outcomes.sort_by_key(|(index, _)| *index);
-    Ok(Run::Completed {
-        outcomes: outcomes.into_iter().map(|(_, outcome)| outcome).collect(),
+    Ok(Joined::Completed {
+        items: outcomes.into_iter().map(|(_, outcome)| outcome).collect(),
         cleanup_errors,
     })
+}
+
+async fn join_until<F, S>(
+    running: JoinSet<(usize, Outcome)>,
+    stop: Pin<&mut F>,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
+) -> Result<Run<S>>
+where
+    F: Future<Output = S>,
+{
+    match join_until_items(
+        running,
+        stop,
+        cleanup_errors,
+        "a cell's task ended on its own",
+    )
+    .await?
+    {
+        Joined::Completed {
+            items,
+            cleanup_errors,
+        } => Ok(Run::Completed {
+            outcomes: items,
+            cleanup_errors,
+        }),
+        Joined::Stopped {
+            signal,
+            cleanup_errors,
+        } => Ok(Run::Stopped {
+            signal,
+            cleanup_errors,
+        }),
+    }
 }
 
 /// Runs one cell: its bed, its script, its checks. A cell that could not

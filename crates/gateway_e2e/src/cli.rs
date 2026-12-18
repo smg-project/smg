@@ -129,7 +129,7 @@ struct MutantsCmd {
 
     /// The run folder, for each mutant's logs and what it saw (default: a new
     /// private folder under the system's temporary folder, removed when every
-    /// mutant was killed)
+    /// mutant was killed and bed cleanup succeeded)
     #[arg(long)]
     out: Option<PathBuf>,
 
@@ -298,14 +298,14 @@ fn run_mutants(args: MutantsCmd) -> Result<ExitCode> {
         .enable_all()
         .build()
         .context("building the async runtime")?;
-    let report = runtime.block_on(mutants::run_plan(cells, plan, settings))?;
-    let code = report_mutants(&report);
-    close_folder(
-        report.close_run_folder(&out, made),
+    let result = runtime.block_on(run_mutants_until_signal(cells, plan, settings))?;
+    Ok(ExitCode::from(finish_mutants_run(
+        result,
+        &out,
+        made,
         &mut io::stdout(),
         &mut io::stderr(),
-    );
-    Ok(code)
+    )))
 }
 
 fn open_run(out: Option<PathBuf>, cells: &Path) -> Result<(PathBuf, Option<RunFolder>)> {
@@ -342,6 +342,50 @@ fn default_jobs(jobs: Option<usize>) -> usize {
     })
 }
 
+fn finish_completed(
+    code: u8,
+    cleanup_errors: &[String],
+    out: &Path,
+    close: impl FnOnce() -> Result<Option<String>>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    if cleanup_errors.is_empty() {
+        close_folder(close(), stdout, stderr);
+        code
+    } else {
+        // Keep the run folder so retained .pid files and logs remain for recovery.
+        let _ = writeln!(
+            stderr,
+            "gateway-e2e: failed to clean up every bed program:\n{}",
+            cleanup_errors.join("\n")
+        );
+        let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
+        suite::CLEANUP_FAILED
+    }
+}
+
+fn finish_stopped(
+    signal: StopSignal,
+    cleanup_errors: &[String],
+    out: &Path,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    // Fallible writes keep a closed pipe (for example from a foreground `tee`
+    // stopped by the same signal) from turning exit 130/143 into a panic.
+    let _ = writeln!(stderr, "gateway-e2e: interrupted by {}", signal.name());
+    if !cleanup_errors.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "gateway-e2e: failed to clean up every bed program:\n{}",
+            cleanup_errors.join("\n")
+        );
+    }
+    let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
+    signal.exit_code()
+}
+
 fn finish_run(
     result: Run<StopSignal>,
     out: &Path,
@@ -355,41 +399,48 @@ fn finish_run(
             cleanup_errors,
         } => {
             let code = report_to(&outcomes, stdout);
-            if cleanup_errors.is_empty() {
-                close_folder(
-                    suite::close_run_folder(out, made, &outcomes),
-                    stdout,
-                    stderr,
-                );
-                code
-            } else {
-                // Keep the run folder so retained .pid files and logs remain for recovery.
-                let _ = writeln!(
-                    stderr,
-                    "gateway-e2e: failed to clean up every bed program:\n{}",
-                    cleanup_errors.join("\n")
-                );
-                let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
-                suite::CLEANUP_FAILED
-            }
+            finish_completed(
+                code,
+                &cleanup_errors,
+                out,
+                || suite::close_run_folder(out, made, &outcomes),
+                stdout,
+                stderr,
+            )
         }
         Run::Stopped {
             signal,
             cleanup_errors,
+        } => finish_stopped(signal, &cleanup_errors, out, stdout, stderr),
+    }
+}
+
+fn finish_mutants_run(
+    result: mutants::Run<StopSignal>,
+    out: &Path,
+    made: Option<RunFolder>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    match result {
+        mutants::Run::Completed {
+            report,
+            cleanup_errors,
         } => {
-            // Fallible writes keep a closed pipe (for example from a foreground `tee`
-            // stopped by the same signal) from turning exit 130/143 into a panic.
-            let _ = writeln!(stderr, "gateway-e2e: interrupted by {}", signal.name());
-            if !cleanup_errors.is_empty() {
-                let _ = writeln!(
-                    stderr,
-                    "gateway-e2e: failed to clean up every bed program:\n{}",
-                    cleanup_errors.join("\n")
-                );
-            }
-            let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
-            signal.exit_code()
+            let code = report_mutants_to(&report, stdout);
+            finish_completed(
+                code,
+                &cleanup_errors,
+                out,
+                || report.close_run_folder(out, made),
+                stdout,
+                stderr,
+            )
         }
+        mutants::Run::Stopped {
+            signal,
+            cleanup_errors,
+        } => finish_stopped(signal, &cleanup_errors, out, stdout, stderr),
     }
 }
 
@@ -447,6 +498,15 @@ async fn run_until_signal(
 ) -> Result<Run<StopSignal>> {
     let mut signals = Signals::install()?;
     suite::run_until(cells, names, settings, signals.next()).await
+}
+
+async fn run_mutants_until_signal(
+    cells: Vec<Loaded>,
+    plan: mutants::Plan,
+    settings: Settings,
+) -> Result<mutants::Run<StopSignal>> {
+    let mut signals = Signals::install()?;
+    mutants::run_plan_until(cells, plan, settings, signals.next()).await
 }
 
 /// The programs a run of `cells` starts. A run of no cell under a controller
@@ -516,33 +576,43 @@ fn report_to(outcomes: &[Outcome], out: &mut impl Write) -> u8 {
 
 /// Prints unmutated cells, one line per mutant outcome, and the summary.
 fn report_mutants(report: &Report) -> ExitCode {
+    ExitCode::from(report_mutants_to(report, &mut io::stdout()))
+}
+
+fn report_mutants_to(report: &Report, out: &mut impl Write) -> u8 {
     if !report.unmutated.is_empty() {
-        println!(
+        let _ = writeln!(
+            out,
             "cells without a mutant ({} of {}):",
             report.unmutated.len(),
             report.cells
         );
         for name in &report.unmutated {
-            println!("  {name}");
+            let _ = writeln!(out, "  {name}");
         }
     }
     for entry in &report.outcomes {
         let outcome = &entry.outcome;
         let word = if outcome.passed() { "ok  " } else { "FAIL" };
-        println!(
+        let _ = writeln!(
+            out,
             "{word} {} ({:.1} s)",
             outcome.name,
             outcome.took.as_secs_f64()
         );
         if let Some(reason) = &entry.killed_by {
             let line = reason.lines().next().unwrap_or("");
-            println!("     killed by: {line}");
+            let _ = writeln!(out, "     killed by: {line}");
         }
         for finding in &outcome.findings {
-            println!("     - {finding}");
+            let _ = writeln!(out, "     - {finding}");
         }
         if !outcome.passed() {
-            println!("     its logs and what it saw: {}", outcome.dir.display());
+            let _ = writeln!(
+                out,
+                "     its logs and what it saw: {}",
+                outcome.dir.display()
+            );
         }
     }
     let failed = report
@@ -551,13 +621,14 @@ fn report_mutants(report: &Report) -> ExitCode {
         .filter(|entry| !entry.passed())
         .count();
     let killed = report.outcomes.len() - failed;
-    println!(
+    let _ = writeln!(
+        out,
         "{}: {killed} killed, {failed} failed; {} of {} without a mutant",
         counted_mutants(report.outcomes.len()),
         report.unmutated.len(),
         counted(report.cells)
     );
-    ExitCode::from(report.exit_code())
+    report.exit_code()
 }
 
 /// A count of cells, in words.
