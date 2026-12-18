@@ -36,7 +36,8 @@ struct Row {
     workers: Vec<WorkerState>,
     prompt_tokens: u32,
     /// When false, each request ends before the next pick. In-flight counts return to
-    /// their initial values and only the policy's tally still counts the send.
+    /// their initial values, the policy hears the end, and only its tally still counts
+    /// the send.
     held: bool,
     steps: Vec<Step>,
     outcome: Outcome,
@@ -65,10 +66,10 @@ struct Bed {
 impl Bed {
     fn new(workers: &[WorkerState]) -> Self {
         let policy = LeastLoadPolicy::new();
-        // A row ends a request by the worker's count alone.
+        // A row that ends a request tells the policy, as the router does.
         assert!(
-            !policy.hears_request_complete(),
-            "the policy hears a request's end: a row must tell it one"
+            policy.hears_request_complete(),
+            "the policy no longer hears a request's end: a row ends it by the count alone"
         );
         let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let pool: Vec<Arc<dyn Worker>> = workers
@@ -101,6 +102,7 @@ impl Bed {
         self.workers[idx].increment_load();
         if !held {
             self.workers[idx].decrement_load();
+            self.policy.on_request_complete(self.workers[idx].url());
         }
         idx
     }
