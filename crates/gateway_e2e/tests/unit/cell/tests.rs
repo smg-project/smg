@@ -1064,17 +1064,30 @@ fn a_spec_that_is_a_pipe_is_refused_without_a_wait() {
 }
 
 /// `in_turn` reads the order of answers sent one after another: answers of
-/// a send at once come in no order, and the rule is refused there.
+/// a send at once come in no order, and the rule is refused there, whether
+/// `true` or `false`; a `null` value is refused too.
 #[test]
 fn in_turn_of_a_send_at_once_is_refused() {
-    let text = edited("      one_worker: true\n", "      in_turn: true\n");
+    for value in ["true", "false"] {
+        let text = edited(
+            "      one_worker: true\n",
+            &format!("      in_turn: {value}\n"),
+        );
+        assert_eq!(
+            refusal(&text),
+            "entry 1 of the expected answers: the send `burst` goes at once, so its answers are \
+             in no order for `in_turn`"
+        );
+        let one_by_one = text.replace("      at_once: true\n", "");
+        parse(&one_by_one).unwrap();
+    }
+    let null = edited("      one_worker: true\n", "      in_turn: null\n")
+        .replace("      at_once: true\n", "");
     assert_eq!(
-        refusal(&text),
-        "entry 1 of the expected answers: the send `burst` goes at once, so its answers are in \
-         no order for `in_turn`"
+        refusal(&null),
+        "entry 1 of the expected answers: `in_turn` is null: write `true` or `false`, or leave \
+         the key out"
     );
-    let one_by_one = text.replace("      at_once: true\n", "");
-    parse(&one_by_one).unwrap();
 }
 
 #[test]

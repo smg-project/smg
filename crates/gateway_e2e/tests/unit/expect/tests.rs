@@ -362,6 +362,36 @@ fn answers_in_turn_repeat_one_round_of_workers() {
     assert!(served(&[]).is_empty());
 }
 
+/// `in_turn: false` requires every answer to name a worker and the sequence
+/// to break the turn order.
+#[test]
+fn answers_out_of_turn_must_name_workers_and_break_the_round() {
+    let served = |workers: &[Option<&str>]| {
+        let burst = workers
+            .iter()
+            .map(|worker| answer(200, *worker, 2))
+            .collect();
+        findings_of(
+            &seen_of(burst),
+            "  - answers: { of: burst, status: 200, in_turn: false }",
+        )
+    };
+    let (a, b, c) = (Some("a"), Some("b"), Some("c"));
+    let in_order = vec![
+        "`burst`: the workers served in turn, where the cell expects the turns broken".to_string(),
+    ];
+    assert!(served(&[a, a, b, c]).is_empty());
+    assert!(served(&[a, b, c, a, c, b]).is_empty());
+    assert_eq!(served(&[b, c, a, b, c, a, b]), in_order);
+    assert_eq!(served(&[a, a, a]), in_order);
+    assert_eq!(served(&[a, b]), in_order);
+    assert_eq!(served(&[]), in_order);
+    assert_eq!(
+        served(&[a, None, a]),
+        vec!["`burst`: answer 2 names no worker, so the turn order cannot be read"]
+    );
+}
+
 #[test]
 fn an_entry_of_one_status_holds_its_rules_of_those_answers_alone() {
     // The code, the header and the time hold of the two refusals, not of

@@ -731,7 +731,12 @@ impl Cell {
                     );
                     ensure!(read.contains(of), "{}: no send is named `{of}`", at());
                     ensure!(
-                        !(answers.in_turn && at_once.contains(of)),
+                        answers.in_turn != Some(None),
+                        "{}: `in_turn` is null: write `true` or `false`, or leave the key out",
+                        at()
+                    );
+                    ensure!(
+                        !(answers.in_turn.is_some() && at_once.contains(of)),
                         "{}: the send `{of}` goes at once, so its answers are in no order \
                          for `in_turn`",
                         at()
