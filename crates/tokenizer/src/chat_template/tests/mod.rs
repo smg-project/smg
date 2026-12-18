@@ -634,7 +634,7 @@ fn a_prepared_tool_reads_as_its_map_and_keeps_its_tojson_text_per_argument_set()
 }
 
 /// A tool keeps up to `KEPT_TOJSON_TEXTS_PER_TOOL` distinct argument sets;
-/// extra forms render live with identical bytes without growing added caches.
+/// extra forms render live with identical bytes without growing the list cache.
 #[test]
 fn a_prepared_tool_keeps_a_bounded_number_of_tojson_texts() {
     let state = ChatTemplateState::new(Some(
@@ -1160,7 +1160,7 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     assert_eq!(kept, tool_texts + charged);
 
     // 2. 8 threads racing behind a barrier across 200 fresh sets with non-empty
-    //    indents on both top-level tools and added caches share one capped budget.
+    //    indents on both top-level tools and the list cache share one capped budget.
     let race_tools = vec![
         serde_json::json!({
             "type": "function",
@@ -1650,8 +1650,8 @@ fn prepared_tools_budget_charges_owned_option_keys_on_empty_maps() {
     assert_eq!(prep_tool_first.used_tojson_bytes(), rem_for_tool + 1);
 }
 
-/// Deep schemas, two-model sharing, and saturated list caches keep top-level
-/// tool hits with <= 8 key bytes per slot while bounding whole-list retention.
+/// Deep schemas, two-model sharing, and saturated list caches keep <= 8 B-key
+/// tool hits on sets whose budget covers the reserve while bounding list retention.
 #[test]
 fn prepared_tools_keeps_main_tool_hits_and_bounds_list_cache() {
     let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
@@ -1759,9 +1759,9 @@ fn prepared_tools_keeps_main_tool_hits_and_bounds_list_cache() {
     assert_eq!(prep1.kept_tool_text_bytes(), raw_llama.len());
     assert_eq!(prep1.kept_tojson_bytes(), raw_llama.len() + charged1);
 
-    // 2. Saturated list cache vs. top-level tool `indent=4` in both orders:
-    //    4 whole-list forms saturate `list_cap = budget - 64 B`, and all 4 <= 8 B-key
-    //    top-level tool forms still stay warm on both tools in either render order.
+    // 2. Saturated list cache vs. top-level tool keys on a 2-tool set (1,232 B budget,
+    //    64 B reserve, 1,168 B list cap): 2a renders the list forms first then four
+    //    8 B-key tool forms; 2b renders Llama `indent=4` first then the list forms.
     let sat_tools = vec![
         serde_json::json!({
             "type": "function",
@@ -1875,9 +1875,58 @@ fn prepared_tools_keeps_main_tool_hits_and_bounds_list_cache() {
     assert!(sat_charged > sat_list_cap && sat_charged <= sat_budget);
     assert_eq!(sat_charged, prep_sat_added.used_tojson_bytes());
 
-    // 2c. Sub-reserve degenerate set `[{}]` (`limit = 16 B < reserve = 32 B`): list
-    //     admission is 0, `used` never exceeds `limit` (a 3rd 8 B-key tool form
-    //     renders live), while four <= 4 B-key tool forms all fit within 16 B.
+    // 2b. Reverse order: Llama `indent=4` first, then the 4 list forms.
+    let prep_sat_tool = PreparedTools::new(sat_tools);
+    assert_eq!(
+        llama_st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep_sat_tool.tools()),
+                    prepared_tools: Some(&prep_sat_tool),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        sat_raw_llama
+    );
+    for st in &sat_added_states {
+        let _ = st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep_sat_tool.tools()),
+                    prepared_tools: Some(&prep_sat_tool),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let s_sat2 = store_calls();
+    assert_eq!(
+        llama_st
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(prep_sat_tool.tools()),
+                    prepared_tools: Some(&prep_sat_tool),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        sat_raw_llama
+    );
+    assert_eq!(store_calls() - s_sat2, 0);
+    assert!(prep_sat_tool.kept_added_tojson_bytes() <= sat_budget - sat_reserve);
+    assert!(prep_sat_tool.kept_charged_tojson_bytes() <= sat_budget);
+    assert_eq!(
+        prep_sat_tool.kept_charged_tojson_bytes(),
+        prep_sat_tool.used_tojson_bytes()
+    );
+
+    // 3. Sub-reserve degenerate set `[{}]` (`limit = 16 B < reserve = 32 B`): list
+    //    admission is 0, `used` never exceeds `limit` (a 3rd 8 B-key tool form
+    //    renders live), while four <= 4 B-key tool forms all fit within 16 B.
     let deg = vec![serde_json::json!({})];
     let deg_limit = compact_json_len(&deg) * KEPT_TOJSON_TEXTS_PER_TOOL;
     assert_eq!(deg_limit, 16);
@@ -1963,56 +2012,8 @@ fn prepared_tools_keeps_main_tool_hits_and_bounds_list_cache() {
         vec![KEPT_TOJSON_TEXTS_PER_TOOL]
     );
     assert!(prep_deg4.used_tojson_bytes() <= deg_limit);
-    // 2b. Reverse order: Llama `indent=4` first, then the 4 release added forms.
-    let prep_sat_tool = PreparedTools::new(sat_tools);
-    assert_eq!(
-        llama_st
-            .apply(
-                &messages,
-                ChatTemplateParams {
-                    tools: Some(prep_sat_tool.tools()),
-                    prepared_tools: Some(&prep_sat_tool),
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        sat_raw_llama
-    );
-    for st in &sat_added_states {
-        let _ = st
-            .apply(
-                &messages,
-                ChatTemplateParams {
-                    tools: Some(prep_sat_tool.tools()),
-                    prepared_tools: Some(&prep_sat_tool),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
-    let s_sat2 = store_calls();
-    assert_eq!(
-        llama_st
-            .apply(
-                &messages,
-                ChatTemplateParams {
-                    tools: Some(prep_sat_tool.tools()),
-                    prepared_tools: Some(&prep_sat_tool),
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        sat_raw_llama
-    );
-    assert_eq!(store_calls() - s_sat2, 0);
-    assert!(prep_sat_tool.kept_added_tojson_bytes() <= sat_budget - sat_reserve);
-    assert!(prep_sat_tool.kept_charged_tojson_bytes() <= sat_budget);
-    assert_eq!(
-        prep_sat_tool.kept_charged_tojson_bytes(),
-        prep_sat_tool.used_tojson_bytes()
-    );
 
-    // 3. Two-model sharing (`[get_weather, create_event]`): Llama 3.x `indent=4`
+    // 4. Two-model sharing (`[get_weather, create_event]`): Llama 3.x `indent=4`
     //    then Qwen compact `tojson` both stay warm on second render.
     let pair = vec![get_weather, create_event];
     let pair_budget = compact_json_len(&pair) * KEPT_TOJSON_TEXTS_PER_TOOL;
@@ -2086,7 +2087,7 @@ fn prepared_tools_keeps_main_tool_hits_and_bounds_list_cache() {
     assert!(prep2.kept_charged_tojson_bytes() <= pair_budget);
     assert_eq!(prep2.kept_charged_tojson_bytes(), prep2.used_tojson_bytes());
 
-    // 4. Compact whole-list first store reuses rendered length without a sizing
+    // 5. Compact whole-list first store reuses rendered length without a sizing
     //    pass on float-free tools, falls back on floats, and default tool store skips sizing.
     let no_float = vec![serde_json::json!({"type": "function", "n": 42})];
     let compact_st =
