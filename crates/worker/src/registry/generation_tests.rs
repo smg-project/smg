@@ -264,7 +264,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                     threads.spawn(|| {
                         let update = registry.global_routing_update.lock();
                         registry.workers.remove(&ids[0]);
-                        registry.membership_changed(update, None, false);
+                        registry.membership_changed(update, false);
                     });
                 });
                 registry.remove(&ids[1]).expect("removed");
@@ -801,4 +801,101 @@ fn a_superseded_model_less_value_falls_at_the_next_membership_change() {
         .register(ready_worker("http://b:8000", "m"))
         .expect("second");
     assert!(previous.upgrade().is_none());
+}
+
+/// Fleet publications receive active aliases with their self-hosted ownership,
+/// deferring self-hosted promotions inside a batch until the fleet publishes.
+#[test]
+fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() {
+    #[derive(Debug)]
+    struct FleetWithAliases {
+        members: Arc<[Arc<dyn Worker>]>,
+        aliases: Vec<PublishedModelAlias>,
+    }
+
+    impl Generation for FleetWithAliases {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self {
+                members,
+                aliases: Vec::new(),
+            }
+        }
+
+        fn of_fleet(members: Arc<[Arc<dyn Worker>]>, aliases: &[PublishedModelAlias]) -> Self {
+            Self {
+                members,
+                aliases: aliases.to_vec(),
+            }
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let registry = WorkerRegistry::<FleetWithAliases>::new();
+    let ext: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("m").with_alias("x"))
+            .build(),
+    );
+    let ext_id = registry.register(ext).expect("external");
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "x".to_string(),
+            canonical_id: Arc::from("m"),
+            self_hosted: false,
+        }]
+    );
+
+    // Inside a batch, adding two self-hosted claimants and removing one keeps
+    // self-hosted promotion held back until the fleet publishes at batch end.
+    let kept_local: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://local-2:8000")
+            .model(ModelCard::new("m").with_alias("x"))
+            .build(),
+    );
+    let kept_id = registry.batch_membership(3, || {
+        let transient: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-1:8000")
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        );
+        let transient_id = registry.register(transient).expect("transient");
+        let kept_id = registry.register(Arc::clone(&kept_local)).expect("kept");
+        registry.remove(&transient_id).expect("remove transient");
+        assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
+        assert!(!registry.global_generation().aliases[0].self_hosted);
+        kept_id
+    });
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("m")
+    );
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "x".to_string(),
+            canonical_id: Arc::from("m"),
+            self_hosted: true,
+        }]
+    );
+
+    assert!(registry.refresh_models(&kept_local, vec![ModelCard::new("m")]));
+    assert!(registry.global_generation().aliases[0].self_hosted);
+
+    registry.remove(&kept_id).expect("remove kept");
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "x".to_string(),
+            canonical_id: Arc::from("m"),
+            self_hosted: false,
+        }]
+    );
+
+    registry.remove(&ext_id).expect("remove external");
+    assert!(registry.global_generation().aliases.is_empty());
 }
