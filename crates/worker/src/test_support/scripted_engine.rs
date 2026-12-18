@@ -12,8 +12,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::stream::{self, BoxStream};
+use futures::stream::{self, BoxStream, StreamExt as _};
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tonic::{
     body::Body,
     codegen::{http, BoxFuture, Service},
@@ -42,8 +43,19 @@ pub enum Script {
     Refuse(Status),
     /// Answers at once with a stream that yields the items, then ends.
     Stream(Vec<Result<KvEventBatch, Status>>),
+    /// Answers at once with a stream that yields the items, then stays open.
+    StreamOpen(Vec<Result<KvEventBatch, Status>>),
     /// Answers at once with a stream that yields nothing and never ends.
     Open,
+    /// Answers events (`loads_only == false`) and loads-only (`loads_only == true`)
+    /// subscribe calls with separate scripts.
+    Split {
+        events: Box<Script>,
+        loads: Box<Script>,
+    },
+    /// Answers successive subscribe calls by zero-based call index, repeating
+    /// the last entry once exhausted.
+    Sequence(Vec<Script>),
 }
 
 /// An engine connection whose two pushed streams follow a [`Script`]: each
@@ -58,6 +70,7 @@ pub struct ScriptedEngine(Arc<Scripted>);
 struct Scripted {
     script: Script,
     calls: Mutex<Vec<(SubscribeKvEventsRequest, Instant)>>,
+    called: Notify,
 }
 
 impl ScriptedEngine {
@@ -66,6 +79,7 @@ impl ScriptedEngine {
         Self(Arc::new(Scripted {
             script,
             calls: Mutex::default(),
+            called: Notify::new(),
         }))
     }
 
@@ -93,6 +107,23 @@ impl ScriptedEngine {
     /// arrival.
     pub fn calls(&self) -> Vec<(SubscribeKvEventsRequest, Instant)> {
         self.0.calls.lock().clone()
+    }
+
+    /// Wait until the engine has received at least `count` subscribe calls,
+    /// then return all requests received so far.
+    pub async fn wait_calls(&self, count: usize) -> Vec<SubscribeKvEventsRequest> {
+        loop {
+            let notified = self.0.called.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let calls = self.0.calls.lock();
+                if calls.len() >= count {
+                    return calls.iter().map(|(request, _)| *request).collect();
+                }
+            }
+            notified.await;
+        }
     }
 
     /// One subscribe call through tonic's client half.
@@ -146,15 +177,35 @@ impl ServerStreamingService<SubscribeKvEventsRequest> for Answer {
     fn call(&mut self, request: Request<SubscribeKvEventsRequest>) -> Self::Future {
         let engine = Arc::clone(&self.0);
         Box::pin(async move {
-            engine
-                .calls
-                .lock()
-                .push((request.into_inner(), Instant::now()));
-            let batches: Self::ResponseStream = match &engine.script {
-                Script::Hang => std::future::pending().await,
-                Script::Refuse(status) => return Err(status.clone()),
-                Script::Stream(items) => Box::pin(stream::iter(items.clone())),
-                Script::Open => Box::pin(stream::pending()),
+            let request = request.into_inner();
+            let loads_only = request.loads_only;
+            let call_index = {
+                let mut calls = engine.calls.lock();
+                let index = calls.len();
+                calls.push((request, Instant::now()));
+                index
+            };
+            engine.called.notify_waiters();
+            let mut active = &engine.script;
+            let batches: Self::ResponseStream = loop {
+                match active {
+                    Script::Split { events, loads } => {
+                        active = if loads_only { loads } else { events };
+                    }
+                    Script::Sequence(scripts) => {
+                        let Some(next) = scripts.get(call_index).or_else(|| scripts.last()) else {
+                            return Err(Status::internal("empty Script::Sequence"));
+                        };
+                        active = next;
+                    }
+                    Script::Hang => std::future::pending().await,
+                    Script::Refuse(status) => return Err(status.clone()),
+                    Script::Stream(items) => break Box::pin(stream::iter(items.clone())),
+                    Script::StreamOpen(items) => {
+                        break Box::pin(stream::iter(items.clone()).chain(stream::pending()));
+                    }
+                    Script::Open => break Box::pin(stream::pending()),
+                }
             };
             Ok(Response::new(batches))
         })
