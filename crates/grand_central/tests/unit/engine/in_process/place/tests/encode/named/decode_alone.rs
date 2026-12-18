@@ -1,27 +1,16 @@
-//! Under a ring on the decode's side alone a decision counts the decode's
-//! number itself, among the decodes its encode pass admits.
+//! Under a ring on the decode's side alone, a decision counts the decode's number among the
+//! decodes its encode pass admits.
 
 use super::*;
 
-/// Under a binding whose decode side alone is the hash ring, an encode
-/// request that carries an item and names a worker goes to the decode at
-/// its number, behind the prefill its profile picks: each decision of its
-/// call counts the number among the decodes it can be sent to, as a
-/// pair's decision does. The prefill takes its turns. A number past the
-/// decodes and a text that is no number miss, under `target-worker` for
-/// the decode's side. The header is read once. A request that names no
-/// worker is placed as any encode request. Three lists with no item are
-/// placed by the pair's own rule: on the decode at the number, under each
-/// of the prefill's turns. They are so whether the request states no items
-/// or an empty list of them. An empty list whose decode is held to the
-/// workers that take images is an encode request's. No decode of this bed
-/// takes images: one that says so of its decode is shed under
-/// `decode-vision`, whatever its number, and one whose items are
-/// references beside an image holds its decode to nobody, and goes to the
-/// decode at its number.
-///
-/// The classic router holds the decode alone there too, behind the
-/// prefill its policy picked (`P:3458-3460`, `P:3490`; `CH:187-193`).
+/// An encode request with an item that names a worker goes to the decode at its number, behind
+/// the prefill its profile rotates to; a number past the decodes or a non-number misses under
+/// `target-worker` on the decode side; the header is read once. One naming no worker is placed
+/// as any encode request. With no item (none stated, or an empty list) the pair's own rule
+/// places it at the number, but an empty list whose decode is held to image takers is an encode
+/// request's. No decode here takes images: that request is shed under `decode-vision`;
+/// references beside an image hold the decode to nobody. The classic router agrees
+/// (`P:3458-3460`, `P:3490`; `CH:187-193`).
 #[test]
 fn an_encode_request_named_on_its_decode_side_alone_goes_to_the_decode_it_names() {
     let engine = stock("round_robin", "consistent_hashing");
@@ -100,22 +89,13 @@ fn an_encode_request_named_on_its_decode_side_alone_goes_to_the_decode_it_names(
     assert_eq!(decode, 1, "beside an image: held to no decode");
 }
 
-/// The number of a request named on its decode side alone counts the
-/// decodes its encode pass admits: a request that holds its decode to the
-/// workers that take images passes over a decode that takes none, by its
-/// own word and by the preference of references beside an image, and one
-/// that holds its decode to nothing counts every decode. The preference
-/// holds the decode to nobody where no decode takes images. Under no rule:
-/// the call's own count on a ring of both sides needs the route's rule
-/// there ([`a_decode_that_takes_no_images_takes_a_number_under_no_rule`]).
-///
-/// The gateway's own selection hands its decode's policy the open
-/// partners its filter takes, and that filter takes no decode without
-/// vision where the request prefers one (`WS:2650-2654`, `WS:2669-2674`;
-/// `P:3458-3460`, `P:3490`).
-///
-/// Three beds: no decode takes images, the first decode takes none, and
-/// every worker takes them. The encoders process references.
+/// The number counts the decodes the encode pass admits: a request holding its decode to image
+/// takers, by its own word or by references beside an image, skips a decode that takes none;
+/// one holding it to nothing counts every decode (and where none takes images the preference
+/// holds it to nobody). Placed under no rule: a ring of both sides needs the route's rule
+/// ([`a_decode_that_takes_no_images_takes_a_number_under_no_rule`]). Agrees with the gateway's
+/// filter (`WS:2650-2654`, `WS:2669-2674`; `P:3458-3460`, `P:3490`). Beds: no decode takes
+/// images, the first takes none, every worker takes them; the encoders process references.
 #[test]
 fn a_named_decode_is_counted_among_the_decodes_the_encode_pass_admits() {
     const REFERS: EncoderFacts = EncoderFacts {
@@ -136,8 +116,8 @@ fn a_named_decode_is_counted_among_the_decodes_the_encode_pass_admits() {
         ..item
     };
     let miss = Err(missed_on(PairSide::Decode));
-    // The decode each number reaches, by the bed and by what the request
-    // holds its decode to: the numbers `0`, `1` and `2`.
+    // The decode that numbers `0`, `1` and `2` reach, by bed and by what the request holds its
+    // decode to.
     type Row = (&'static str, EncodeItems<'static>, bool, [Option<usize>; 3]);
     // Whether the worker at a place of a list takes images.
     type Sees = fn(usize, usize) -> bool;
@@ -232,8 +212,8 @@ fn a_named_decode_is_counted_among_the_decodes_the_encode_pass_admits() {
                         let (_, reached) = answer.expect("a placement");
                         assert_eq!(reached, decode, "{what}: names {number}");
                     }
-                    // No decode takes images under a request's own hold:
-                    // the request's gap, ahead of any number.
+                    // No decode takes images under the request's own hold: its gap, ahead of
+                    // any number.
                     None if what == "no decode sees, held" => {
                         let unseen = matches!(
                             answer,
@@ -252,11 +232,8 @@ fn a_named_decode_is_counted_among_the_decodes_the_encode_pass_admits() {
     }
 }
 
-/// The prefill of a request named on its decode side alone is its
-/// profile's pick among the prefills the encode pass admits, and the
-/// number counts that prefill's partners. The second of three prefills is
-/// of an encode class with no encoder: the turn goes over the other two,
-/// and each number reaches its decode behind either.
+/// The prefill is the profile's pick among those the encode pass admits, and the number counts
+/// that prefill's partners: the second of three prefills has no encoder, so turns skip it.
 #[test]
 fn a_named_decode_is_counted_behind_a_prefill_the_encode_pass_admits() {
     let engine = stock("round_robin", "consistent_hashing");
@@ -277,10 +254,9 @@ fn a_named_decode_is_counted_behind_a_prefill_the_encode_pass_admits() {
     assert_eq!(past, Err(missed_on(PairSide::Decode)), "three decodes");
 }
 
-/// The number of a request named on its decode side alone passes over a
-/// decode its host masks and a decode its rule refuses, as a pair's does:
-/// the call lends the places of the decodes that can be sent to and that
-/// the rule takes. The first of three decodes is masked, then refused.
+/// The number skips a decode its host masks and one its rule refuses, as a pair's does: the
+/// call lends the places of the decodes that can be sent to and the rule takes. The first
+/// decode is masked, then refused.
 #[test]
 fn a_named_decode_passes_over_a_decode_that_is_masked_or_refused() {
     let engine = stock("round_robin", "consistent_hashing");
@@ -316,15 +292,10 @@ fn a_named_decode_passes_over_a_decode_that_is_masked_or_refused() {
     assert_eq!(at("2", &[], Some(&rule)), miss, "the rule takes two");
 }
 
-/// A number that reaches none of the decodes the encode pass admits is
-/// the target's miss on the decode's side, as a number past the list is.
-/// The one decode that takes images is masked by its host, and then over
-/// its thresholds, and the other two take none: a request that holds its
-/// decode to images, by its own
-/// word or by the preference of references beside an image, is lent no
-/// decode its pass admits, whatever its number. The pass refuses the lent
-/// places under the places' name, which says a host's own places: the
-/// request reads `target-worker`, for the decode's side.
+/// A number that reaches none of the decodes the encode pass admits is the target's miss on
+/// the decode side (`target-worker`), as a number past the list is. The one image-taking decode
+/// is masked, then over its thresholds; the other two take none. A request holding its decode to
+/// images (own word or references beside an image) is lent none, whatever its number.
 #[test]
 fn a_named_decode_no_admitted_decode_stands_for_is_missed_on_its_side() {
     const REFERS: EncoderFacts = EncoderFacts {
@@ -355,7 +326,7 @@ fn a_named_decode_no_admitted_decode_stands_for_is_missed_on_its_side() {
             0,
         ),
     ];
-    // Masked by its host first, and then over its thresholds under no mask.
+    // Masked by its host first, then over its thresholds under no mask.
     for stalled in [&[0_u32][..], &[]] {
         if stalled.is_empty() {
             three.workers[1][0].set_overloaded(true);
@@ -387,12 +358,10 @@ fn a_named_decode_no_admitted_decode_stands_for_is_missed_on_its_side() {
     }
 }
 
-/// Where no prefill opens the pair the number of a request named on its
-/// decode side alone is not read: the request is placed as one that names
-/// no worker, with its item's encoder, as a pair is. Both prefills are
-/// over their thresholds under a profile that weighs no load: a number
-/// past the decodes and a text that is no number are placed all the same.
-/// While a prefill opens the pair, the number past the decodes misses.
+/// Where no prefill opens the pair, the number is not read: the request is placed as one that
+/// names no worker, with its item's encoder, as a pair is. Both prefills are over their
+/// thresholds under a profile that weighs no load, so a number past the decodes or a non-number
+/// places all the same; while a prefill opens the pair, the number past the decodes misses.
 #[test]
 fn where_no_prefill_opens_the_pair_an_encode_requests_decode_number_is_not_read() {
     let engine = stock("round_robin", "consistent_hashing");
@@ -409,20 +378,18 @@ fn where_no_prefill_opens_the_pair_an_encode_requests_decode_number_is_not_read(
     }
 }
 
-/// A named decode that the route's rule takes when it is counted and
-/// refuses as a pick stays the request's one decode: each ask of the call
-/// names it again, and no pair its asks named can be sent to. The request
-/// misses its worker, under `target-worker`. An encode request's walk
-/// writes no side, so the miss names none, where a pair's own call names
-/// the decode's side.
+/// A named decode the route's rule takes when counted but refuses as a pick stays the one
+/// decode: each ask names it again, no pair can be sent to, and the request misses under
+/// `target-worker`. An encode request's walk writes no side, so the miss names none (a pair's
+/// call names the decode side).
 #[test]
 fn a_named_decode_its_rule_refuses_as_a_pick_misses_the_target() {
     let engine = stock("round_robin", "consistent_hashing");
     let three = Three::of([3, 3, 2], |_, _| true);
     let decode = three.id(1, 1);
     let of_named = Cell::new(0_u32);
-    // The rule takes the named decode at the count, and refuses it where
-    // a decision would send to it.
+    // The rule takes the named decode at the count, and refuses it where a decision would send
+    // to it.
     let rule = |worker: &dyn Worker| {
         if worker_id(worker) != decode {
             return true;
@@ -439,14 +406,10 @@ fn a_named_decode_its_rule_refuses_as_a_pick_misses_the_target() {
     assert!(of_named.get() > 1, "asked again as a pick");
 }
 
-/// An ask given up for an encoder alone is no miss of the decode a request
-/// names. The encoders hold more requests from the first to the fourth,
-/// and the first two cannot be sent to: the call's third decision places
-/// the item on the third, with the decode at the number. Where the third
-/// cannot be sent to either, the request has no worker behind its three
-/// asks, though a fourth encoder is ready. It says so as a request that
-/// names no worker does: its pair could be sent to at each ask, so the
-/// target is not missed.
+/// An ask given up for an encoder alone is no miss of the decode a request names. Encoders
+/// hold ascending load and the first two cannot be sent to: the third decision places the
+/// item on the third. Where the third also cannot, the request has `NoWorkers` after three
+/// asks though a fourth encoder is ready; its pair could be sent to, so the target is not missed.
 #[test]
 fn a_named_decodes_item_is_placed_past_an_encoder_that_cannot_be_sent_to() {
     let presets = ["power_of_two", "round_robin", "consistent_hashing"];
@@ -479,13 +442,11 @@ fn a_named_decodes_item_is_placed_past_an_encoder_that_cannot_be_sent_to() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The encode pass's refusal of the prefills' places is no miss of the
-/// decode a request names: it stands as it is, under the places' name and
-/// on no side, as for a request that names no worker. The host states the
-/// place of the second of three prefills, whose encode class no encoder
-/// serves: that prefill opens the pair, the header is read, and the pass
-/// admits no prefill among the stated places. Its refusal of the decodes'
-/// places bears the same name, and the decision's own word tells the two
+/// The encode pass's refusal of the prefills' places is no miss of the named decode: it stands
+/// under the places' name on no side, as for a request naming no worker. The host states only
+/// the second prefill's place (no encoder serves its encode class): it opens the pair, the header
+/// is read, and the pass admits no prefill among the stated places. The decodes' refusal bears
+/// the same name; the decision's own word tells them apart
 /// ([`a_named_decode_no_admitted_decode_stands_for_is_missed_on_its_side`]).
 #[test]
 fn a_refusal_of_the_prefills_places_stands_for_a_request_named_on_its_decode_alone() {
@@ -522,13 +483,11 @@ fn a_refusal_of_the_prefills_places_stands_for_a_request_named_on_its_decode_alo
     }
 }
 
-/// A shed of the prefill side stands as it is for a request named on its
-/// decode side alone, as it does for a pair: the number names no prefill.
-/// The first and the third of three prefills are over their thresholds
-/// under a binding that sheds such a pool, and no encoder serves the
-/// second, which opens the pair. The pass admits the two others, and the
-/// pair's decision sheds the request as saturated over them. A request
-/// that names no worker reads the same shed, whatever the header's text.
+/// A shed of the prefill side stands for a request named on its decode side alone, as for a
+/// pair: the number names no prefill. The first and third prefills are over their thresholds
+/// under a binding that sheds such a pool and no encoder serves the second (which opens the
+/// pair), so the decision sheds as saturated over the two admitted. A request naming no worker
+/// reads the same shed, whatever the header's text.
 #[test]
 fn a_shed_of_the_prefill_side_stands_for_a_request_named_on_its_decode_alone() {
     let presets = ["power_of_two", "round_robin", "consistent_hashing"];
@@ -565,16 +524,11 @@ fn a_shed_of_the_prefill_side_stands_for_a_request_named_on_its_decode_alone() {
     }
 }
 
-/// A labelled encode request whose decode's side alone reads the name
-/// counts its decodes as a labelled pair named so does
-/// (`a_labelled_pair_whose_decode_alone_is_named_counts_the_decodes_its_labels_leave_out`):
-/// the number counts the decodes the labels leave out too. A number that
-/// reaches a decode that carries them is placed there, behind a prefill
-/// and with an encoder that carry them. One that reaches a decode they
-/// leave out is shed under the target's name, for the decodes, and so is
-/// a number past the count and a name that is no number. A request that
-/// names no worker goes to workers that carry the labels on each of its
-/// three lists.
+/// The number counts the decodes the labels leave out too, as for a labelled pair
+/// (`a_labelled_pair_whose_decode_alone_is_named_counts_the_decodes_its_labels_leave_out`).
+/// A number reaching a labelled decode is placed there with a labelled prefill and encoder; one
+/// reaching an unlabelled decode, past the count, or a non-number misses on the decode side. A
+/// request naming no worker goes to labelled workers on each of its three lists.
 #[test]
 fn a_labelled_encode_request_named_on_its_decode_side_alone_counts_the_decodes_its_labels_leave_out(
 ) {

@@ -1,19 +1,13 @@
-//! The cases of an encode request under a sessions rule that names the
-//! side of the pair it covers (the rule's `sides`).
+//! Encode requests under a sessions rule whose `sides` names the side of the pair it covers.
 
 use super::*;
 use crate::{document::spec::ProfileNames, tracking::KeyRead};
 
-/// One item, under a key its host holds as a fingerprint.
+/// One item, its key held as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
-/// Under the plan of three sides a sessions rule covers the one side of
-/// the pair its `sides` names, as under the pair plan. The side it names
-/// keeps its key's worker from request to request. The side it leaves out
-/// is its profile's: here a rotation, which moves on between the key's
-/// requests. The rule places no item. The placement states the key's
-/// source for the side the rule names, and none for the other
-/// ([`Placement::key_read`]).
+/// The rule pins its key's worker on the side `sides` names (the other keeps its rotation) and
+/// places no item; `key_read` states the key's source for the named side only.
 #[test]
 fn an_encode_requests_rule_covers_the_side_of_the_pair_it_names() {
     for (named, left) in [("decode", 0), ("prefill", 1)] {
@@ -58,12 +52,8 @@ fn an_encode_requests_rule_covers_the_side_of_the_pair_it_names() {
     }
 }
 
-/// Where a request's prompt chooses among a model's `epd` bindings and
-/// each names a decode profile of its own, an encode request's pair states
-/// the key for its decode side by the decode profile of the binding its
-/// request takes, as a pair does. The long prompts' picker here leaves the
-/// placement to the rule, and their pair states none for the side. Every
-/// other request's is a rotation, and its pair states the key's source.
+/// The decode side's key source follows the decode profile of the `epd` binding the prompt takes:
+/// none under the long prompts' picker (the rule places), the key's source under a rotation.
 #[test]
 fn an_encode_requests_pair_states_the_key_by_the_decode_profile_its_request_takes() {
     use crate::document::spec::Bounds;
@@ -115,18 +105,9 @@ fn an_encode_requests_pair_states_the_key_by_the_decode_profile_its_request_take
     }
 }
 
-/// The routing settings write the sticky override's rule under the encode
-/// mode's plan of three sides, and the engine runs it as the gateway's
-/// sticky map places such a request
-/// (`model_gateway/src/policies/registry.rs`, `select_sticky`). A key's
-/// requests keep the pair of its first, and another key takes a pair of
-/// its own: both sides run a rotation here, which moves on between two
-/// requests it places. The rule places no item. The encode side's
-/// rotation moves on between the requests of one key, as the gateway's
-/// encode policy is asked with no key of the request's
-/// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs`,
-/// `assign_encode_workers`). The placement states the key's source for
-/// both sides of the pair ([`Placement::key_read`]).
+/// The override's rule under the encode mode pins a key's pair, as the gateway's `select_sticky`
+/// does, and places no item: the encoder rotates within a key, as `assign_encode_workers` asks
+/// the encode policy with no key. `key_read` states the key's source for both sides.
 #[test]
 fn the_settings_override_pins_an_encode_requests_pair_and_no_item() {
     use crate::document::{ModeSettings, PolicySettings, RoutingSettings};
@@ -180,11 +161,8 @@ fn the_settings_override_pins_an_encode_requests_pair_and_no_item() {
     assert_eq!(placed("talk-1").0, pair, "the first key's pin stands");
 }
 
-/// A gateway of many routers under the override says its plan of three
-/// sides outside the encode mode too, and a pair's request, which carries
-/// no item, is decided under that binding's rule. A key's requests keep
-/// the pair of its first, and another key takes a pair of its own, as
-/// under the pair plan the settings said there before.
+/// With many routers (`enable_igw`) the override also writes the plan of three sides, and a
+/// pair request with no item is decided by that binding's rule: one pair a key, another per key.
 #[test]
 fn the_settings_override_pins_a_pair_under_the_plan_of_three_sides() {
     use crate::document::{PlanName, PolicySettings, RoutingSettings};
