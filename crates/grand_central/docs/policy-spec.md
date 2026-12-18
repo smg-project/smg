@@ -2010,6 +2010,7 @@ These rules hold where a store tells the session table of its workers, as a stan
 - A session table is full at 4,194,304 keys.
 
 - A full table records no new key: the rule places each request of such a key with no pin.
+  Each keyed decision turned away at lookup raises `smg_policy_session_table_full_total`, whether placed or shed.
   The keys the table holds keep their pins.
 
 - The table records keys again once keys leave it: at the sweep after their `ttl_s` ends, or with a worker the table forgets.
