@@ -24,6 +24,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `not_under` | Neighbouring spec files in the cell's folder under which the cell's expectations must fail: each names `file` (a plain file name other than `cell.yaml` and `spec.yaml`, differing from `spec.yaml`) and an optional `why`. Refused alongside `spec` steps. Entries with axis keys (`mode`, `wire`, `gateways`) are not supported yet. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
+| `mutants` | Deliberate breaks under which the cell must fail, run by `gateway-e2e mutants`. Each entry names a plain `name` and a `spec` merge patch applied to `spec.yaml`. See [cell mutants](mutants.md). |
 
 The harness starts the gateway with the cell's spec and the workers' addresses.
 It also asks the gateway to name the worker of each answer in a header, and to read the workers' load reports every 100 ms.
