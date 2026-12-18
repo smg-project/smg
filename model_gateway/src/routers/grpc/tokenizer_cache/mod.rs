@@ -18,10 +18,9 @@ pub const DEEPSEEK_V41_MODEL_DIR_ENV: &str = "DEEPSEEK_V41_MODEL_DIR";
 /// fetched.
 pub const KIMI_K3_TOKENIZER_DIR_ENV: &str = "SMG_KIMI_K3_TOKENIZER_DIR";
 
-/// The tokenizer files of a public checkpoint, fetched once into the
-/// package's `.tokenizer_cache/` for the tests that render through the real
-/// tokenizer, as the tokenizer crate's parity tests fetch theirs: the cases
-/// run wherever the hub is reachable instead of passing without running.
+/// The tokenizer files of a public checkpoint, fetched once into the package's `.tokenizer_cache/`
+/// for the tests that render through the real tokenizer: the cases run wherever the hub is
+/// reachable instead of passing without running.
 struct CheckpointTokenizer {
     /// The checkpoint, as the log names it.
     label: &'static str,
@@ -84,13 +83,11 @@ pub fn ensure_kimi_k3_cached() -> Option<PathBuf> {
 }
 
 impl CheckpointTokenizer {
-    /// The directory holding the files: the override as given, else the
-    /// cache, each missing file fetched under the download lock and written
-    /// whole or not at all. `None` only when the hub never answered a GET (no
-    /// connection, a timeout, the request cut short at every try) and no
-    /// override is set, so a box offline skips the cases; a hub that answers
-    /// wrongly (a non-success status, a short body, a body broken at every
-    /// try) or a cache that cannot be written panics with the reason.
+    /// The directory holding the files: the override as given, else the cache, each missing file
+    /// fetched under the download lock and written whole or not at all. `None` only when the hub
+    /// never answered a GET (no connection, a timeout, the request cut short at every try) and no
+    /// override is set, so an offline box skips the cases; a hub that answers wrongly (a bad
+    /// status, a short body, a body broken at every try) or an unwritable cache panics.
     #[expect(
         clippy::panic,
         clippy::print_stdout,
