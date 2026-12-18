@@ -512,3 +512,44 @@ fn owned_message_inline_preserves_order_unread_fields_and_parity() {
             .unwrap()
     );
 }
+
+/// Two-field inline owned messages convert fields lazily on read: zero conversions when a
+/// template reads no field and one conversion when it reads one of two fields.
+#[test]
+fn owned_message_inline_converts_fields_lazily() {
+    use serde_json::json;
+
+    let count_converted = |tpl: &str, expected_out: &str| -> usize {
+        let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+        let env = state.env.as_ref().unwrap();
+        let msg = OwnedMessage::value(json!({
+            "role": "user",
+            "unused": { "a": [1, 2, 3] },
+        }));
+        let inline = msg
+            .downcast_object_ref::<OwnedMessageInline>()
+            .expect("two-field message uses OwnedMessageInline");
+        let (out, _) = render_values(
+            env,
+            vec![msg.clone()],
+            ChatTemplateParams::default(),
+            &state.output_len,
+        )
+        .unwrap();
+        assert_eq!(out, expected_out);
+        inline
+            .values
+            .iter()
+            .filter(|cell| cell.get().is_some())
+            .count()
+    };
+
+    assert_eq!(
+        count_converted("{% for m in messages %}x{% endfor %}", "x"),
+        0
+    );
+    assert_eq!(
+        count_converted("{% for m in messages %}{{ m.role }}{% endfor %}", "user"),
+        1
+    );
+}

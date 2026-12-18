@@ -1131,14 +1131,14 @@ fn a_tool_schema_reference_allocates_the_same_for_a_definition_of_any_size() {
     );
 }
 
-/// Owned Tiktoken chat rendering avoids cloning messages during OpenAI part wrapping and
-/// saves one allocation per two-field message through inline `OwnedMessageInline` slots.
+/// Owned Tiktoken chat rendering avoids cloning messages during parts wrapping, saves one
+/// alloc per two-field message inline, and skips converting unread fields on two-field turns.
 #[test]
-fn tiktoken_owned_openai_render_skips_message_clone() {
+fn tiktoken_owned_parts_render_skips_message_clone() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").expect("write vocab");
-    let tpl_openai = "{% for m in messages %}<|im_start|>{{ m.role }}\n\
-                      {% for p in m.content %}{{ p.text }}{% endfor %}<|im_end|>\n{% endfor %}";
+    let tpl_parts = "{% for m in messages %}<|im_start|>{{ m.role }}\n\
+                     {% for p in m.content %}{{ p.text }}{% endfor %}<|im_end|>\n{% endfor %}";
     std::fs::write(
         dir.path().join("tokenizer_config.json"),
         serde_json::json!({
@@ -1146,12 +1146,12 @@ fn tiktoken_owned_openai_render_skips_message_clone() {
                 "100": { "content": "<|im_start|>", "special": true },
                 "101": { "content": "<|im_end|>", "special": true },
             },
-            "chat_template": tpl_openai,
+            "chat_template": tpl_parts,
         })
         .to_string(),
     )
     .expect("write config");
-    let tok_openai = TiktokenTokenizer::from_dir(dir.path()).expect("load openai tiktoken");
+    let tok_parts = TiktokenTokenizer::from_dir(dir.path()).expect("load parts tiktoken");
 
     let dir_str = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir_str.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").expect("write vocab");
@@ -1171,28 +1171,28 @@ fn tiktoken_owned_openai_render_skips_message_clone() {
         .collect();
 
     // Warm RenderedLength hint once.
-    let _ = tok_openai
+    let _ = tok_parts
         .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
-        .expect("warm openai");
+        .expect("warm parts");
     let (b_out, b_calls) = allocations_during(|| {
-        tok_openai
+        tok_parts
             .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
-            .expect("borrowed openai")
+            .expect("borrowed parts")
     });
     let owned_input = turns20.clone();
     let (o_out, o_calls) = allocations_during(|| {
-        tok_openai
+        tok_parts
             .apply_chat_template_with_encoding_owned(
                 owned_input,
                 ChatTemplateParams::default(),
                 None,
             )
-            .expect("owned openai")
+            .expect("owned parts")
     });
     assert_eq!(o_out.text, b_out.text);
     assert!(
         o_calls + 100 <= b_calls,
-        "owned Tiktoken OpenAI render ({o_calls}) must save >= 100 allocs vs borrowed ({b_calls})"
+        "owned Tiktoken parts render ({o_calls}) must save >= 100 allocs vs borrowed ({b_calls})"
     );
 
     // String-format 20-turn render: owned saves >= 20 allocs (inline 2-field slots + Vec reuse).
@@ -1214,6 +1214,48 @@ fn tiktoken_owned_openai_render_skips_message_clone() {
     assert!(
         so_calls + 20 <= sb_calls,
         "owned 20-turn inline render ({so_calls}) must save >= 20 allocs vs borrowed ({sb_calls})"
+    );
+
+    // Role-only template on a 2-field message with an unread nested field adds 0 allocs.
+    let dir_role = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir_role.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n")
+        .expect("write vocab");
+    std::fs::write(
+        dir_role.path().join("tokenizer_config.json"),
+        serde_json::json!({
+            "chat_template": "{% for m in messages %}{{ m.role }}{% endfor %}"
+        })
+        .to_string(),
+    )
+    .expect("write config");
+    let tok_role = TiktokenTokenizer::from_dir(dir_role.path()).expect("load role tiktoken");
+    let one_field = vec![serde_json::json!({ "role": "user" })];
+    let two_with_unread = vec![serde_json::json!({ "role": "user", "unused": { "a": [1, 2, 3] } })];
+    let _ = tok_role
+        .apply_chat_template_with_encoding_owned(
+            one_field.clone(),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm role");
+    let (r1, c1) = allocations_during(|| {
+        tok_role
+            .apply_chat_template_with_encoding_owned(one_field, ChatTemplateParams::default(), None)
+            .expect("one field")
+    });
+    let (r2, c2) = allocations_during(|| {
+        tok_role
+            .apply_chat_template_with_encoding_owned(
+                two_with_unread,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("two fields unread")
+    });
+    assert_eq!(r1.text, r2.text);
+    assert_eq!(
+        c2, c1,
+        "unread nested field in 2-field inline message must not convert ({c2} vs {c1} allocs)"
     );
 }
 
