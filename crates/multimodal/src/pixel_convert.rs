@@ -868,12 +868,6 @@ impl F32PatchFormula {
         avx2::write_f32_broadcast_run(dst, src, self.slope[channel], self.intercept[channel]);
     }
 
-    /// Unreachable off x86-64 (`Self` is uninhabited).
-    #[cfg(not(target_arch = "x86_64"))]
-    pub(crate) fn write_run(&self, _: &mut [u8], _: &[u8], _: usize) {
-        match *self {}
-    }
-
     /// Writes `layout`'s patches from interleaved RGB `rgb` as `f32` bytes.
     #[cfg(target_arch = "x86_64")]
     #[inline]
