@@ -249,6 +249,12 @@ args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions 
 counts = [20000, 60000]
 
 [[cell]]
+name = "sessions-held"
+part = "A returning session on a labelled binding: places defer the keyed path, so the full path finds the pin among the matching half of the pool."
+program = "in_process"
+args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0 --labels 2"
+
+[[cell]]
 name = "sessions-ruled"
 part = "A returning sticky session under a row-ordering profile (`session-affinity` and `least-load`, `best` picker) carrying a route `admits` rule."
 program = "in_process"
