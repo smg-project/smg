@@ -266,6 +266,7 @@ EXAMPLE = "".join(f"/// let x{i} = {i};\n" for i in range(21))
 SIX = [f"// b {i}\n" for i in range(6)]
 NEW_SIX = [f"// n {i}\n" for i in range(6)]
 TWELVE = [f"// t {i}\n" for i in range(12)]
+STARRED = ["/*\n", " * one\n", " * two\n", " * three\n", " */\n"]
 TESTS_MODULE = "".join(f"    // step {i}\n" for i in range(7)) + "    #[test]\n    fn t() {}\n"
 OUT_OF_LINE = "".join(f"// step {i}\n" for i in range(7)) + "#[test]\nfn t() {}\n"
 
@@ -622,6 +623,65 @@ CONTINUED = {
             "src/c.rs": joined(letters("efghuv"), FN),
         },
         [],
+    ),
+    "moved and edited to two files, the second nearer a block the first left whole": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", letters("abcdefghi"), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("fghiyj"), "fn b() {}\n"),
+        },
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": "fn keep() {}\n",
+            "src/c.rs": joined(letters("abcdex"), FN),
+            "src/d.rs": joined(letters("efghiy"), "fn d() {}\n"),
+        },
+        [],
+    ),
+    "rewritten in place, one of its lines repeated by a new note elsewhere": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", SIX[:5], "// See the docs.\n", FN),
+            "src/b.rs": "fn b() {}\n",
+        },
+        {
+            "src/a.rs": joined("fn keep() {}\n", NEW_SIX, FN),
+            "src/b.rs": joined("// See the docs.\n", "fn b() {}\n"),
+        },
+        [],
+    ),
+    "split, its tail moved to a new file": (
+        {"src/a.rs": joined(TWELVE, FN)},
+        {"src/a.rs": joined(TWELVE[:3], FN), "src/b.rs": joined(TWELVE[3:], "fn b() {}\n")},
+        [],
+    ),
+    "split, its tail moved to a new file and made longer": (
+        {"src/a.rs": joined(TWELVE, FN)},
+        {
+            "src/a.rs": joined(TWELVE[:3], FN),
+            "src/b.rs": joined(TWELVE[3:], "// Added.\n", "fn b() {}\n"),
+        },
+        [("src/b.rs", 1, 10, 9)],
+    ),
+    "its example moved to the next doc, which keeps its prose": (
+        {
+            "src/a.rs": joined(
+                "/// One.\n/// Two.\n/// ```\n", EXAMPLE, "/// ```\nfn a() {}\n", DOC, FN
+            )
+        },
+        {
+            "src/a.rs": joined(
+                "/// One.\n/// Two, reworded.\nfn a() {}\n/// ```\n", EXAMPLE, "/// ```\n", DOC, FN
+            )
+        },
+        [],
+    ),
+    "a block comment moved past a removed block as long, a body line added": (
+        {"src/a.rs": joined(STARRED, "fn a() {}\n", SIX, "fn b() {}\n", functions(10))},
+        {
+            "src/a.rs": joined(
+                "fn a() {}\nfn b() {}\n", functions(10), STARRED[:-1], " * four\n */\n", FN
+            )
+        },
+        [("src/a.rs", 13, 6, 5)],
     ),
 }
 
