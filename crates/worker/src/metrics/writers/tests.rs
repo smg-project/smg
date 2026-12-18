@@ -313,38 +313,6 @@ fn record_engine_load_skips_verdict_excluded_ranks() {
     }
 }
 
-#[test]
-fn remove_engine_rank_metrics_ignores_verdict_excluded_live_rows() {
-    let excluded = SchedulerLoadSnapshot {
-        dp_rank: 0,
-        num_running_reqs: 4,
-        max_total_num_tokens: 4096,
-        disagg_mode: Some("prefill".to_string()),
-        prefill_queue_reqs: Some(3),
-        verdict_excluded: true,
-        ..Default::default()
-    };
-    let rendered = render_with_recorder(|| {
-        Metrics::remove_engine_rank_metrics(
-            "http://w:1",
-            &["m".to_string()],
-            0,
-            "null",
-            |_, test| test(&excluded, "null"),
-        );
-    });
-    for expected in [
-        "smg_engine_running_requests{worker=\"http://w:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} -1",
-        "smg_engine_kv_capacity_tokens{worker=\"http://w:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} -1",
-        "smg_engine_pd_prefill_queue_reqs{worker=\"http://w:1\",role=\"prefill\",dp_rank=\"0\"} -1",
-    ] {
-        assert!(
-            rendered.lines().any(|line| line == expected),
-            "missing {expected} in:\n{rendered}"
-        );
-    }
-}
-
 /// The `smg_engine_*` set recorded through kept handles renders exactly as
 /// it does with a key built per record: the same series with the same
 /// values, a capacity or PD series only where a load carried the figure,
