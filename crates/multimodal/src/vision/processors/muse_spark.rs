@@ -1656,4 +1656,61 @@ mod tests {
             Err(TransformError::ShapeError(_))
         ));
     }
+    /// Pins that shared Lanczos kernels reject transposed `(h, w)` sources and
+    /// match one-off resizing on transposed source and target pairs.
+    #[test]
+    fn transposed_source_and_target_pairs_match_one_off_lanczos() {
+        // Direct kernel check: transposed (h, w) has equal area to (w, h) and must be rejected.
+        if let Some(kernels) = ClipBicubic::torch_aa_lanczos(2, (64, 32), (28, 28)) {
+            let src_t = pattern_rgb(32, 64, 17);
+            let mut out = vec![0x5Au8; 28 * 28 * 3];
+            assert!(!kernels.resize_into(32, 64, &src_t, &mut out));
+            assert!(out.iter().all(|&b| b == 0x5A));
+        }
+
+        // Same source resized to transposed targets matches one-off resizing and stays distinct.
+        let src = pattern_rgb(64, 48, 23);
+        if let (Some(k_wide), Some(k_tall)) = (
+            ClipBicubic::torch_aa_lanczos(2, (64, 48), (28, 14)),
+            ClipBicubic::torch_aa_lanczos(2, (64, 48), (14, 28)),
+        ) {
+            let want_wide = resize_lanczos_torch_aa_rgb_bytes(&src, 64, 48, 28, 14).unwrap();
+            let want_tall = resize_lanczos_torch_aa_rgb_bytes(&src, 64, 48, 14, 28).unwrap();
+            let (mut got_wide, mut got_tall) =
+                (vec![0xA5u8; want_wide.len()], vec![0xA5u8; want_tall.len()]);
+            assert!(k_wide.resize_into(64, 48, &src, &mut got_wide));
+            assert!(k_tall.resize_into(64, 48, &src, &mut got_tall));
+            assert_eq!(got_wide, want_wide);
+            assert_eq!(got_tall, want_tall);
+            assert_ne!(got_wide, got_tall);
+        }
+
+        // Still-image batch: two (64, 32) images activate shared kernels; transposed (32, 64)
+        // shares the same area and same square target, so it must fall back to one-off resizing.
+        let processor = MuseSparkVisionProcessor::from_preprocessor_config(&video_config());
+        let batch = [
+            DynamicImage::ImageRgb8(RgbImage::from_raw(64, 32, pattern_rgb(64, 32, 3)).unwrap()),
+            DynamicImage::ImageRgb8(RgbImage::from_raw(64, 32, pattern_rgb(64, 32, 5)).unwrap()),
+            DynamicImage::ImageRgb8(RgbImage::from_raw(32, 64, pattern_rgb(32, 64, 7)).unwrap()),
+        ];
+        let refs: Vec<&DynamicImage> = batch.iter().collect();
+        let got = processor
+            .preprocess(&refs)
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Uint8)
+            .unwrap();
+        let mut expected = Vec::new();
+        for img in &batch {
+            expected.extend_from_slice(
+                &processor
+                    .preprocess(&[img])
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Uint8)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(got, expected);
+    }
 }
