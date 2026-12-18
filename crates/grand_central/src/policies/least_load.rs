@@ -61,14 +61,14 @@ pub struct LeastLoad {
 /// stage costs those with no scan of the rows between them.
 const LISTED: usize = 32;
 
-/// Share of `mean_prefill_tokens` charged per reported running request on
-/// aggregated (`Role::Single`) workers, where running requests are mostly
-/// decoding while newly credited sends are full prefills.
+/// Share of `mean_prefill_tokens` charged on `Role::Single` for each reported
+/// running request and, when a peer reports, each unreported in-flight request.
 ///
-/// Trade-off: once a report sampled after dispatch releases a long prompt's
-/// credit, a request still mid-chunked-prefill is also priced at this share
-/// because `LoadRow` carries no in-progress prefill tokens.
-const DECODE_RUNNING_SHARE: f32 = 0.25;
+/// Aggregated workers mostly decode while running, whereas newly credited sends
+/// are full prefills. Trade-off: after a newer report releases a long prompt's
+/// credit, a request still mid-chunked-prefill also gets this share because
+/// `LoadRow` carries no in-progress prefill tokens.
+const SINGLE_RUNNING_SHARE: f32 = 0.25;
 
 /// Flat cap on active KV share (~32.3x weight, 4.85 s at default 0.15) so owed
 /// work orders saturated workers instead of the pole near 1.0.
@@ -165,14 +165,14 @@ impl LeastLoad {
         self.sent.credits().held_at(worker, dp_rank)
     }
 
-    /// Share of `mean_prefill_tokens` charged per already-running request.
+    /// Share of `mean_prefill_tokens` charged for running and unreported in-flight work.
     ///
     /// Scoped to `Role::Single`; `Role::Decode` stays at `1.0` so reported
     /// running decodes and unsized decode bookings remain symmetric.
     #[inline(always)]
     fn running_work_share(role: Role) -> f32 {
         if role == Role::Single {
-            DECODE_RUNNING_SHARE
+            SINGLE_RUNNING_SHARE
         } else {
             1.0
         }
@@ -368,7 +368,7 @@ impl LeastLoad {
         walked: &mut Walked,
     ) {
         let prefill_mean = self.mean_prefill_tokens as f32;
-        let single_mean = prefill_mean * DECODE_RUNNING_SHARE;
+        let single_mean = prefill_mean * SINGLE_RUNNING_SHARE;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match load(c) {

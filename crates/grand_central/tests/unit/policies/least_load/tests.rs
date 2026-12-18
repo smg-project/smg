@@ -1888,8 +1888,8 @@ fn decode_running_and_unsized_credits_stay_symmetric() {
     idle.load = Some(report(0, 0));
     idle.load_sampled_at_micros = 1_000;
 
-    for n in 0..64u64 {
-        idle.in_flight = n as u32;
+    // Keep `idle` at zero in flight so every assertion relies on recorded unsized credits.
+    for n in 0..67u64 {
         let pool = [held, idle];
         let mut scores = [0.0f32; 2];
         ll.score(&facts, &pool, &kept(2), &mut scores);
@@ -1899,6 +1899,13 @@ fn decode_running_and_unsized_credits_stay_symmetric() {
         );
         send_to(&ll, &idle, 2_000 + n, 0);
     }
+    let mut scores = [0.0f32; 2];
+    ll.score(&facts, &[held, idle], &kept(2), &mut scores);
+    assert_eq!(
+        scores,
+        [1.0, 1.0],
+        "67 unsized decode bookings must tie 67 running decodes"
+    );
 
     // One reported running decode ties one unsized decode credit, while Role::Single prices running at 0.25x.
     let ll_unit = LeastLoad::new(0.15, 1024, 2000.0);
@@ -1906,7 +1913,7 @@ fn decode_running_and_unsized_credits_stay_symmetric() {
     dec_a.role = Role::Decode;
     dec_a.load = Some(report(1, 0));
     dec_a.load_sampled_at_micros = 1_000;
-    let mut dec_b = candidate(1, 1);
+    let mut dec_b = candidate(1, 0);
     dec_b.role = Role::Decode;
     dec_b.load = Some(report(0, 0));
     dec_b.load_sampled_at_micros = 1_000;
@@ -1924,7 +1931,7 @@ fn decode_running_and_unsized_credits_stay_symmetric() {
     sin_a.role = Role::Single;
     sin_a.load = Some(report(1, 0));
     sin_a.load_sampled_at_micros = 1_000;
-    let mut sin_b = candidate(1, 1);
+    let mut sin_b = candidate(1, 0);
     sin_b.role = Role::Single;
     sin_b.load = Some(report(0, 0));
     sin_b.load_sampled_at_micros = 1_000;
