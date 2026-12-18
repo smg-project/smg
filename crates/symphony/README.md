@@ -227,6 +227,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 
 | Released | Group | Model | Also | Table | bellwether set | Status |
 |---|---|---|---|---|---:|---|
+| 2026-12-16 | [nemochonk-flash-422b-a24b-preview](https://github.com/smg-project/bellwether/tree/main/fixtures/nemochonk-flash-422b-a24b-preview) | mistralai/NemoChonk-Flash-422B-A24B-Preview | NemoChonk-Nano-95B-A7B-Preview | `mistral_v13` | — | awaiting fixtures |
 | 2026-11-23 | [ergo](https://github.com/smg-project/bellwether/tree/main/fixtures/ergo) | Amazon-FMR/Ergo | Ergo-bf16, Ergo-mxfp8 | `ergo` | 488,181 | replaying the set |
 | 2026-11-17 | [hy4-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/hy4-flash) | tencent/Hy4-flash |  | `hy4` | 487,816 | replaying the set |
 | 2026-11-11 | [singvl-s1-4b](https://github.com/smg-project/bellwether/tree/main/fixtures/singvl-s1-4b) | inclusionAI/SingVL_S1_4B |  | `qwen3`, tagged calls | 28 | replaying the set |
