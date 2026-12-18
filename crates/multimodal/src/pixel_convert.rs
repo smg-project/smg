@@ -3166,6 +3166,18 @@ mod avx2 {
         m
     };
 
+    /// Copies `dst.len()` (`<= 64`) leading bytes from `src` inline inside AVX2 kernels.
+    #[inline(always)]
+    fn store_f32_head(dst: &mut [u8], src: &[u8; 64]) {
+        debug_assert!(dst.len() <= 64);
+        if let Some(rest) = dst.len().checked_sub(32) {
+            dst[..32].copy_from_slice(&src[..32]);
+            copy_head(&mut dst[32..], &src[32..32 + rest]);
+        } else {
+            copy_head(dst, &src[..dst.len()]);
+        }
+    }
+
     macro_rules! f32_bcast_8 {
         ($u:expr, $one:expr, $s:expr, $i:expr, $op:ident) => {{
             let f = _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_srli_epi32::<2>($u), $one));
@@ -3200,7 +3212,7 @@ mod avx2 {
                 *o = run16!(*c);
             }
             if !rest.is_empty() {
-                store_head_64(orest, &run16!(load_head::<16>(rest)));
+                store_f32_head(orest, &run16!(load_head::<16>(rest)));
             }
         }};
     }
@@ -3250,9 +3262,9 @@ mod avx2 {
                         .copied()
                         .unwrap_or_else(|| load_head::<48>(rest));
                     let [r, g, b] = patch16!(win);
-                    store_head_64(rt, &r);
-                    store_head_64(gt, &g);
-                    store_head_64(bt, &b);
+                    store_f32_head(rt, &r);
+                    store_f32_head(gt, &g);
+                    store_f32_head(bt, &b);
                 }
             });
         }};
