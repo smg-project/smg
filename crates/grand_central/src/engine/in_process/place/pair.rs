@@ -355,7 +355,8 @@ pub(super) fn place<'a>(
 ///
 /// # Invariants
 ///
-/// - The hold is none of the call's asks ([`Call::again`]).
+/// - The hold is none of the call's asks ([`Call::again`]); its time is the request's
+///   ([`Call::begin`]).
 /// - The rule is asked of a target's two workers all the same, and its answer there decides.
 /// - Where places are kept, every ask and [`again`] read the lists with them: the rule is
 ///   asked of the kept places alone, and no word of a list the decision counted is acted on.
@@ -1068,6 +1069,8 @@ struct FirstShed {
 }
 
 impl FirstShed {
+    /// Reads the first decision's `shed`.
+    ///
     /// # Errors
     ///
     /// `shed` where it is saturated over the encoders: it stands, and no rule is asked.

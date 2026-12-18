@@ -56,9 +56,10 @@ pub(super) enum Named {
     ByRule,
 }
 
-/// One placing call's state; it can borrow single-request places for the list's lifetime
-/// `'l`. A rule normally sets [`Self::admitted`] after the first decision with no sendable
-/// target. Holds before the first ask include these cases:
+/// One placing call's state. Pair holds travel with both lists; the call can borrow
+/// single-request places for the list's lifetime `'l`. A rule normally sets [`Self::admitted`]
+/// after the first decision with no sendable target. Holds before the first ask include these
+/// cases:
 /// - A target that reaches a worker fixes one place: the rule is not rerun on the list.
 /// - For turn-taking pickers or row-ordering scorers, the rule's places are kept when the
 ///   rule accepts some workers and refuses others.
@@ -115,8 +116,8 @@ impl Call<'_> {
     }
 
     /// The first decision gets the full budget in microseconds unless timing started
-    /// earlier ([`Self::begin`]); later ones get the remainder. A zero budget means no limit
-    /// and reads no clock.
+    /// earlier ([`Self::begin`]); later ones get the remainder. A zero request budget means no
+    /// limit and reads no clock.
     ///
     /// # Errors
     ///
