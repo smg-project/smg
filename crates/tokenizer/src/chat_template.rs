@@ -4284,6 +4284,70 @@ fn json_to_value(json: &JsonValue) -> Value {
     }
 }
 
+/// Maximum field count whose lazy value slots live inline inside [`OwnedMessage`].
+const OWNED_MESSAGE_INLINE_MAX: usize = 2;
+
+/// Owned JSON message with lazy per-field conversion stored inline for up to two fields.
+struct OwnedMessageInline {
+    fields: serde_json::Map<String, JsonValue>,
+    values: [OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX],
+}
+
+impl OwnedMessageInline {
+    fn field(&self, key: &str) -> Option<Value> {
+        let (index, (_, json)) = self
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, (name, _))| name.as_str() == key)?;
+        Some(
+            self.values[index]
+                .get_or_init(|| json_to_value(json))
+                .clone(),
+        )
+    }
+}
+
+impl std::fmt::Debug for OwnedMessageInline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&Value::from_serialize(&self.fields), f)
+    }
+}
+
+impl Object for OwnedMessageInline {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Map
+    }
+
+    fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<Value> {
+        self.field(key)
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        self.field(key.as_str()?)
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        self.mapped_rev_key_value_enumerator(|this| {
+            Box::new(
+                this.fields
+                    .iter()
+                    .zip(this.values.iter())
+                    .map(|((name, json), cell)| {
+                        (
+                            Value::from(name.as_str()),
+                            cell.get_or_init(|| json_to_value(json)).clone(),
+                        )
+                    }),
+            )
+        })
+    }
+
+    fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
+        Some(self.fields.len())
+    }
+}
+
 /// One chat message handed to the template as a map that owns its JSON and
 /// converts a field at its first read, so a message the caller hands over
 /// is not copied into a map of the template engine: a template reads two or
@@ -4297,6 +4361,12 @@ struct OwnedMessage {
 impl OwnedMessage {
     fn value(message: JsonValue) -> Value {
         match message {
+            JsonValue::Object(fields) if fields.len() <= OWNED_MESSAGE_INLINE_MAX => {
+                Value::from_object(OwnedMessageInline {
+                    fields,
+                    values: [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
+                })
+            }
             JsonValue::Object(fields) => {
                 let values = iter::repeat_with(OnceLock::new)
                     .take(fields.len())
