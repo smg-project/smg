@@ -77,8 +77,12 @@ pub(crate) struct SentSettings {
 /// # Invariants
 /// - A send enters at its dispatch, but a pair's decode where its side's issue is told (with its
 ///   prefill at the pair's first decision, or at its decode call): pairs decided meanwhile read it.
+/// - A controller's single (or a prefill or decode frame standing alone under a non-pair plan)
+///   enters where its issue is told too, under a document whose admission states no load limit:
+///   requests decided ahead of its dispatch's word read it.
 /// - A decode that stood chosen, or was sent to another target than its pick's first, enters at its
-///   dispatch; one issued and never sent counts until its row's next report or the time limit.
+///   dispatch; one issued and never sent counts until its row's next report or the time limit. So
+///   does such a single.
 /// - A report sampled at least the report delay after a send ends it, as do the time limit and the
 ///   row's removal; a report or the time limit ends a send only at a read.
 /// - Past 8,192 entries a row keeps its newest sends an entry each and folds the older into one or
@@ -313,6 +317,26 @@ impl DispatchCredit {
             present,
             |since, at_micros, size| since.record(at_micros, self.remainder(side, size, held)),
         );
+    }
+
+    /// Counts one controller single at its issue, marking it born ended under the row's lock if a
+    /// load-limit push moved [`Self::ends_since`] past `lease.generation`.
+    #[cfg(feature = "controller")]
+    #[inline(always)]
+    pub(crate) fn dispatched_issued(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        present: impl FnOnce() -> bool,
+        held: u32,
+    ) {
+        self.credits()
+            .dispatched(lease, target, side, 0, present, |row, at_micros, size| {
+                row.record_ahead(at_micros, self.remainder(side, size, held), || {
+                    self.ahead(lease)
+                });
+            });
     }
 
     /// The size a send counts at where its worker holds `held` tokens of the prompt: its stated

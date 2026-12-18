@@ -46,12 +46,11 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
         };
         let connection_mode = *worker.connection_mode();
         if connection_mode == ConnectionMode::Zmq {
-            // A ZMQ engine reports its geometry at the handshake, not at an
-            // endpoint: the worker's own link holds it once the handshake is
-            // in (the refresh runs on that connect signal). Its window joins
-            // what registration read from the model's files; a link not up
-            // yet leaves the labels as they are, and the next transition
-            // into service refreshes again.
+            // A ZMQ engine reports its geometry at the handshake, not at an endpoint: the
+            // worker's own link holds it once the handshake is in (the refresh runs on that
+            // connect signal). Its window joins what registration read from the model's files; a
+            // link not up yet leaves the labels as they are, and the next transition into service
+            // refreshes again.
             let link = backend_client_if_initialized(worker.as_ref()).map_err(|e| {
                 WorkflowError::StepFailed {
                     step_id: StepId::new("rediscover_labels"),
@@ -65,13 +64,11 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
             let BackendClient::Zmq(client) = link.as_ref() else {
                 return Ok(StepResult::Skip);
             };
-            // The seed is the worker's record, kept in rank space
-            // (`report_for_rank`); the update step passes the report
-            // through that rule again. That is the identity for what the
-            // record holds besides the link's own labels: sampling defaults
-            // and the grammar start, which no rank shares. The link's labels
-            // replace the record's in engine space: the context window, and
-            // a TokenSpeed group's running window with the width its ranks
+            // The seed is the worker's record, kept in rank space (`report_for_rank`); the update
+            // step passes the report through that rule again, which is the identity for what the
+            // record holds besides the link's own labels: sampling defaults and the grammar start,
+            // which no rank shares. The link's labels replace the record's in engine space: the
+            // context window, and a TokenSpeed group's running window with the width its ranks
             // share it by (`refreshed_labels`).
             let fresh = zmq_client::refreshed_labels(
                 &worker.metadata().discovered_labels,
@@ -95,11 +92,10 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
                     worker.redacted_url()
                 ),
             })?;
-        // A strict read: an endpoint that fails is an error (the step retries,
-        // then the next transition into service tries again), never a gap
-        // that would read as labels the engine dropped. Through the worker's
-        // own client, the one registration read with (built for its pool and
-        // HTTP/2 setting); the gRPC read ignores it.
+        // A strict read: an endpoint that fails is an error (the step retries, then the next
+        // transition into service tries again), never a gap that would read as labels the engine
+        // dropped. Uses the worker's own client, the one registration read with (built for its
+        // pool and HTTP/2 setting); the gRPC read ignores it.
         let policy_guard = tls_policy_guard(worker.as_ref());
         let (fresh, _) = discover_engine_labels_guarded(
             &http_client,

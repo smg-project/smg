@@ -226,6 +226,74 @@ impl Engine {
         self.dispatched_held(decode, target, Side::Decode, 0, present, || 0);
     }
 
+    /// Whether a controller's counts of sends take a single lease's send where its issue is told
+    /// ([`Self::single_issued`]): under a document that counts sends (`!sent_credits.is_empty()`)
+    /// and whose admission states no load limit (`!Self::ends_sends`). Any load limit, including a
+    /// report-only one, sets `ends_sends` so a later push to a send-reading limit trusts this
+    /// engine to have ended every send it counted; under one, a single is counted at its dispatch.
+    /// A rate-limit-only admission does not set `ends_sends` and keeps issue-time counting.
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn counts_issued_singles(&self) -> bool {
+        !self.sent_credits.is_empty() && !self.ends_sends()
+    }
+
+    /// The counts' part of a single lease's send on a controller's file (a single request, or a
+    /// prefill or decode frame that stands alone under a non-pair plan), taken where its issue is
+    /// told under a document that counts it there ([`Self::counts_issued_singles`]). Each count of
+    /// sends takes the send on `first`, the pick's first target, dated at the issue, by what
+    /// `stated` says that target holds of the prompt ([`Self::dispatched_held`]). A gateway's
+    /// dispatch comes back a round trip behind its answer, so the requests decided in between read
+    /// the send in the count, as they read a pair's decode ([`Self::decode_issued`]).
+    ///
+    /// The send's dispatch to that target then tells the counts nothing
+    /// ([`lease_events::single`](crate::engine::lease_events::single)); one to another target is
+    /// counted there. A single issued and never sent counts until its worker's next report or the
+    /// count's time limit, as a pair's decode does. Each count checks its generation cutoff under
+    /// the row's lock so a call racing behind a load-limit push's sweep records born ended.
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn single_issued(
+        &self,
+        lease: &Lease,
+        first: &Target,
+        present: impl Fn() -> bool,
+        stated: impl Stated,
+    ) {
+        if self.sent_credits.is_empty() {
+            return;
+        }
+        if self.one_whole_count {
+            let count = &self.sent_credits[0];
+            debug_assert!(
+                self.sent_credits.len() == 1 && !count.credits_remainder(),
+                "one count, and it counts every send whole"
+            );
+            count.dispatched_issued(lease, first, Side::Single, present, 0);
+        } else {
+            self.credit_single_issued(lease, first, present, stated);
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline(never)]
+    fn credit_single_issued(
+        &self,
+        lease: &Lease,
+        first: &Target,
+        present: impl Fn() -> bool,
+        stated: impl Stated,
+    ) {
+        let held = if self.tells == Tells::Holding {
+            stated.holding()
+        } else {
+            0
+        };
+        for credit in &self.sent_credits {
+            credit.dispatched_issued(lease, first, Side::Single, &present, held);
+        }
+    }
+
     /// Out of line: a document of several counts, or whose count credits a send's remainder, is
     /// rare; one count that counts every send whole is told in line ([`Self::dispatched_held`]).
     /// One byte of the engine names the road ([`Tells`]); under a document that turns an admission
