@@ -187,3 +187,19 @@ fn each_load_limit_wait_holds_only_on_every_newly_stated_report() -> Result<()> 
     assert!(faults.is_empty(), "{faults:#?}");
     Ok(())
 }
+
+#[test]
+fn every_scorer_cell_lists_at_least_one_not_under_spec() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells/scorers");
+    let dirs = cell::find(&root)?;
+    assert!(!dirs.is_empty(), "no scorer cells found");
+    for dir in dirs {
+        let loaded = cell::load(&root, &dir)?;
+        assert!(
+            loaded.cell.not_under_files().next().is_some(),
+            "scorer cell `{}` lists no `not_under` neighbouring spec",
+            loaded.name
+        );
+    }
+    Ok(())
+}

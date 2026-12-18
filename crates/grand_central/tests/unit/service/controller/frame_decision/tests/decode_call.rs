@@ -467,7 +467,9 @@ fn a_decode_calls_pick_under_a_world_that_lists_its_decode_is_issued_behind_the_
         assert!(!store.lists(d), "the store lists it");
         assert!(world.lists(d), "the decision's world");
         assert_eq!(load_of(&objects, d), 0, "a chosen side books a count");
-        issue_decode(&store, world, &taken, prefill.id, &decision, booked)
+        issue_decode(
+            &store, world, &objects, &taken, prefill.id, &decision, booked,
+        )
     });
     let (side, _) = issued.expect("the store issues it").expect("a pick");
     assert_eq!((side.side, side.booked), (Side::Decode, d));
@@ -781,8 +783,9 @@ fn a_served_decode_calls_shadow_is_counted_behind_its_issue_and_a_shed() {
     let (_, issued) = leased_call(&store, &objects, frame, now);
     assert!(issued.is_some(), "a pick's issue");
     assert_eq!(again(), [1, 0, 0, 0]);
-    let refused =
-        store.deciding(|world| issue_decode(&store, world, &taken, first.id, &decision, booked));
+    let refused = store.deciding(|world| {
+        issue_decode(&store, world, &objects, &taken, first.id, &decision, booked)
+    });
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(again(), [1, 0, 0, 0]);
 

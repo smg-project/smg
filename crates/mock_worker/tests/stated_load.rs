@@ -309,7 +309,7 @@ async fn a_canned_grpc_worker_pushes_only_the_kv_fields_its_wire_reports() -> an
         }};
     }
     check_wire!(Vllm, VllmEngineClient, Some(0.1), None);
-    check_wire!(Sglang, SglangSchedulerClient, None, None);
+    check_wire!(Sglang, SglangSchedulerClient, Some(0.1), None);
     check_wire!(Trtllm, TrtllmServiceClient, None, None);
     check_wire!(TokenSpeed, TokenSpeedSchedulerClient, Some(0.1), Some(23));
     Ok(())
