@@ -297,25 +297,19 @@ impl CharSymbols {
         if entry.len() > SHORT_PIECE_MAX_BYTES * WORD_MARKER.len_utf8() || entry.contains(' ') {
             return None;
         }
-        let mut parts = entry.split(WORD_MARKER);
-        let first = parts.next()?;
-        let Some(second) = parts.next() else {
-            return ShortPieceKey::of(first.as_bytes());
+        let Some((first, rest)) = entry.split_once(WORD_MARKER) else {
+            return ShortPieceKey::of(entry.as_bytes());
         };
         let mut buf = [0u8; SHORT_PIECE_MAX_BYTES];
-        if first.len() > buf.len() {
-            return None;
-        }
-        buf[..first.len()].copy_from_slice(first.as_bytes());
+        buf.get_mut(..first.len())?
+            .copy_from_slice(first.as_bytes());
         let mut n = first.len();
-        for part in std::iter::once(second).chain(parts) {
-            if n >= buf.len() || part.len() > buf.len() - n - 1 {
-                return None;
-            }
-            buf[n] = b' ';
-            n += 1;
-            buf[n..n + part.len()].copy_from_slice(part.as_bytes());
-            n += part.len();
+        for part in rest.split(WORD_MARKER) {
+            let end = n + 1 + part.len();
+            let dst = buf.get_mut(n..end)?;
+            dst[0] = b' ';
+            dst[1..].copy_from_slice(part.as_bytes());
+            n = end;
         }
         ShortPieceKey::of(&buf[..n])
     }
@@ -711,11 +705,11 @@ fn pair_entry(pair: [u8; 2]) -> usize {
 mod tests {
     use super::*;
 
-    /// Stack-built [`CharSymbols::entry_key`] matches `str::replace` across marker placements,
-    /// length edges (0/1/14/15/16/64 B), multi-byte boundaries, replacement text, and 5k entries.
+    /// [`CharSymbols::entry_key`] matches `WORD_MARKER` to `' '` replacement across marker
+    /// positions, 0/1/14/15/16/45/64 B edges, multi-byte boundaries, and 5k generated entries.
     #[test]
     fn an_entry_is_keyed_by_its_raw_form_and_one_with_a_space_of_its_own_has_none() {
-        fn old_key(entry: &str) -> Option<ShortPieceKey> {
+        fn replaced_key(entry: &str) -> Option<ShortPieceKey> {
             if entry.contains(' ') {
                 return None;
             }
@@ -739,6 +733,8 @@ mod tests {
             "the\u{2581}".to_owned(),
             "\u{2581}the\u{2581}".to_owned(),
             "a\u{2581}b\u{2581}c".to_owned(),
+            format!("a{}{}", WORD_MARKER, "a".repeat(13)),
+            format!("a{}{}", WORD_MARKER, "a".repeat(14)),
             "the".to_owned(),
             "a".to_owned(),
             "a".repeat(14),
@@ -765,7 +761,11 @@ mod tests {
             format!("{}\u{00e9}", "a".repeat(14)),
         ];
         for entry in &explicit {
-            assert_eq!(CharSymbols::entry_key(entry), old_key(entry), "{entry:?}");
+            assert_eq!(
+                CharSymbols::entry_key(entry),
+                replaced_key(entry),
+                "{entry:?}"
+            );
         }
         assert_eq!(
             CharSymbols::entry_key("\u{2581}the"),
@@ -778,6 +778,13 @@ mod tests {
         assert_eq!(CharSymbols::entry_key(" "), None);
         assert_eq!(CharSymbols::entry_key(&"\u{2581}".repeat(16)), None);
         assert!(CharSymbols::entry_key(&"\u{2581}".repeat(15)).is_some());
+        assert!(
+            CharSymbols::entry_key(&format!("a{}{}", WORD_MARKER, "a".repeat(13))).is_some()
+        );
+        assert_eq!(
+            CharSymbols::entry_key(&format!("a{}{}", WORD_MARKER, "a".repeat(14))),
+            None
+        );
 
         let pieces = [
             "a",
@@ -801,7 +808,11 @@ mod tests {
                 rng ^= rng << 17;
                 entry.push_str(pieces[(rng as usize) % pieces.len()]);
             }
-            assert_eq!(CharSymbols::entry_key(&entry), old_key(&entry), "{entry:?}");
+            assert_eq!(
+                CharSymbols::entry_key(&entry),
+                replaced_key(&entry),
+                "{entry:?}"
+            );
         }
     }
 
