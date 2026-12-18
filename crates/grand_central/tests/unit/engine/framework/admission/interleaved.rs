@@ -99,7 +99,7 @@ fn clear_refused_sync() {
     AT_REFUSED_SYNC.with(|cell| *cell.borrow_mut() = None);
 }
 
-fn assert_injected_panic(result: std::thread::Result<()>, expected: &str) {
+fn assert_injected_panic(result: thread::Result<()>, expected: &str) {
     let payload = result.expect_err("injected hook must unwind");
     let message = payload
         .downcast_ref::<&str>()

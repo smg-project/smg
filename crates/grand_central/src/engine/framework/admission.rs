@@ -2137,24 +2137,14 @@ fn rebind_held(
     key: Key,
     wake: Option<&InFlightWake>,
     sync: (bool, Option<&Arc<LoadLimits>>, &mut Vec<Arc<Since>>),
-    index: (
-        &mut FxHashMap<Box<str>, FxHashSet<Key>>,
-        &mut BTreeSet<(u64, Key)>,
-    ),
+    by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
+    expiries: &mut BTreeSet<(u64, Key)>,
 ) -> Option<Option<Arc<WorkerRuntime>>> {
     let (also_reads_in_flight, skip_sync, to_sync) = sync;
-    let (by_url, expiries) = index;
     let old_valid = held.valid_through;
     let new_url = worker.url();
     let old_worker = (held.worker.url() != new_url).then(|| Arc::clone(&held.worker));
-    let runtime = held.stand_as(
-        worker,
-        key,
-        wake,
-        also_reads_in_flight,
-        skip_sync,
-        to_sync,
-    );
+    let runtime = held.stand_as(worker, key, wake, also_reads_in_flight, skip_sync, to_sync);
     if let Some(old) = old_worker {
         unindex_url(by_url, old.url(), key);
         index_url(by_url, new_url, key);
@@ -2803,7 +2793,8 @@ impl Admitted {
                         key,
                         wake,
                         (needs_runtime, skip_sync, &mut to_sync),
-                        (by_url, expiries),
+                        by_url,
+                        expiries,
                     )
                 })
                 .flatten();
@@ -3069,7 +3060,8 @@ impl Admitted {
                             *key,
                             self.in_flight_wake.get(),
                             (false, None, &mut to_sync),
-                            (by_url, expiries),
+                            by_url,
+                            expiries,
                         );
                         if published.is_none() {
                             *last_cursor = LoadCursor::default();
