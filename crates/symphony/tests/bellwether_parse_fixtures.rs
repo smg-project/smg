@@ -1,98 +1,26 @@
-//! Parity with bellwether's parse fixtures.
+//! Parity with bellwether's parse fixtures (smg-project/bellwether).
 //!
-//! bellwether (smg-project/bellwether) records, per model, what a model's output must parse to: the
-//! output text, its token ids, chunk plans, and the reference assistant message from the round trip
-//! through the checkpoint's template. This test replays every Qwen3-8B parse case through the
-//! Qwen3 table ([`Table::Qwen3`]), folds the events into the assistant message with
-//! [`adapt::chat::message`], and compares it with the reference: whole, character by character,
-//! on thirty seeded byte plans, and on the token-level chunk plans bellwether recorded with the
-//! case, each delta carrying its tokens' ids and pieces. Every replay also has to conserve the
-//! output's bytes across its events, give its calls the ids the table's source does (counting
-//! from the engine's nonce, or the header the reference recorded with the call, a repeated header
-//! falling back to a minted id as the table does) and agree with the whole one, and a streamed
-//! replay's content deltas have to carry the whole answer's content and nothing else: the
-//! template's spacing
-//! before a call, shown as content before the call arrived, is what a client of the stream would
-//! see and a client of the whole answer would not. An output of at most 256 bytes
-//! also replays at every two-way split; past that the set is linear in the output's length, so
-//! a case of any size replays forty-odd times.
-//!
-//! The run is opt-in: `BELLWETHER_FIXTURES` points at the `fixtures/` directory of a bellwether
-//! checkout; without it the test prints a skip notice and passes. `SYMPHONY_SAMPLE_EVERY=n`
-//! replays every n-th case of each recorded set, the same slice every run, for a run over a tree
-//! that holds the benchmark-scale sets whole (what `bellwether unpack` writes without `--plain`:
-//! every compressed set fetched and written plain), and the hand-written sets (`common`, `turns`)
-//! whole; a run that leaves it unset or empty replays every case, as the fixture job does over
-//! the tree it unpacks with `--plain --sample-sets 3500` (the hand-written sets and one
-//! compressed set in 3,500). A second parity test replays
-//! every Qwen checkpoint bellwether has recorded ([`MODELS`]): the Qwen3 table with the JSON call
-//! syntax, the same table with the tagged syntax (Qwen 3.5 and later, Qwen3-Coder), typed by each
-//! case's request tools, and the Qwen2.5 table, each after the turn opener the registry names
-//! for it and the prompt tail its template leaves, on as many threads as the run has CPUs, each
-//! model's report written in the table's order as soon as it and the models before it are done;
-//! it skips the slugs bellwether has not recorded yet, and says so, and a slug whose manifest
-//! names its checkpoint group replays the group's sets, recorded once under its primary's slug,
-//! under its own id ([`sets_of`]). When a preview run sets
-//! `SYMPHONY_CORPUS_ALLOWANCES=1`, that test also allows the classes of difference the recorded
-//! sets have ([`Allowance`]): a reference argument whose type contradicts the one the tool
-//! declares, which the template writes the same way as the string; reasoning in a reference whose
-//! template writes no thought; calls, or content, in a reference whose template writes content or
-//! calls, not both; a null the template writes no element for; and whitespace at the content's
-//! edges that the template trims. Each is refused at record time by bellwether now, or will be
-//! once the issue named on it lands; each allowed case is counted and printed, and without the
-//! switch the classes fail the run, so they cannot hide anything.
-//!
-//! Two policy questions stand between the parser and bitwise parity, and the test declares them
-//! rather than hides them. Bellwether #17: the template's separator bytes (the newline after
-//! `<think>`, the two after `</think>`) are in the parser's content and reasoning and not in the
-//! reference's; a case that matches once the newlines at both ends are trimmed is counted as
-//! "separators only", and any other whitespace still counts as a difference. Two of
-//! the bitwise cases, the parallel calls, owe their count to the adapter rather than the parser:
-//! there the parser's content is nothing but the separator between the calls, and the adapter's
-//! rule that whitespace-only content is absent folds the difference away before the comparison.
-//! A template that re-serializes the arguments (Inkling's `tojson(sort_keys=true,
-//! separators=(",", ":"))`) has the model write the keys sorted and the spaces dropped, and the
-//! parser hands on the model's bytes; a case whose arguments differ from the reference's only so,
-//! equal as values, is counted as "respelled", and only for a family whose template does that.
-//! Bellwether #16: two probe cases put marker strings inside text, and the parser reads them as
-//! markers like every marker parser; they are listed in [`KNOWN_DIFFERENCES`] with their reason and
-//! with the call count and finish reason the parser gives, so the list allows that difference and
-//! no other. The run fails on any other difference, when a listed case starts matching, and when a
-//! listed case is no longer among the fixtures, so the list cannot rot. Each replay ends with the
-//! engine finish the reference implies. A second test replays the fixtures' token-level chunk
-//! plans, each delta carrying its tokens' pieces as bellwether records them in `output_pieces`, and
-//! checks that every token is counted once, in the event that carries its first byte.
-//!
-//! A case may carry witnesses beside its reference: what other readers said of it, keyed by
-//! reader, written by `bellwether witness`. An engine's witness names a version and an image and
-//! reads nothing; a library's carries the message the vendor's own output library read from the
-//! case's token ids and its finish reason, or the text with which the library refused the case's
-//! request. The DeepSeek V4 and V4.1 sets carry the vendor's library (`deepseek-recipe`). The
-//! parser has to read every case a library read as the library did, bitwise once the library's
-//! empty reasoning string for an answer without a thought is read as the reference's absent one;
-//! a case it reads differently fails the run, whatever the reference says of it, unless the case
-//! is listed in [`KNOWN_DIFFERENCES`] (a marker inside text, which each reader reads its own way:
-//! the library's reading of it is reported, not held against the parser) or its wrong reading of
-//! the case is recorded in [`LIBRARY_DEFECTS`] (bellwether's `waivers/library_defects.toml`:
-//! reported beside the parser's reading, never held against it, and failing the run once the
-//! library reads the case as the parser does again), and a request the library refused is
-//! counted. Each set's summary line is followed by one per library that witnessed a case of it.
-//!
-//! A fourth test corrupts the recorded outputs: three seeded corruptions of every sampled case of
-//! every recorded model (a span deleted or doubled, one of the table's own markers or a cut one
-//! inserted, the tail cut, a character swapped), each read through the model's table after its
-//! turn opener and prompt tail, whole, on two seeded plans and, up to 512 bytes, a character at a
-//! time. Nothing may panic, every byte must land in exactly one event with `Finish` last, and the
-//! message the chat adapter folds from the events must be the same however the output was cut; a
-//! panic is caught per output, so one run reports every breach with the case, the round and the
-//! corrupted output that replay it. The sample switch applies as above.
-//!
-//! What a replay prints, per model: the cases that differ from the reference and nothing allows
-//! (`DIFFERS`, up to [`SHOWN`] of them) and the summary line of its sets. The per-case report, one
-//! verdict line per case with the reason of a listed one, followed by the failures, goes to a file
-//! per test under `BELLWETHER_REPORT_DIR`, or under the build's `target/tmp` when the variable is
-//! not set, and the run says where. `BELLWETHER_VERBOSE=1` prints the per-case report on stdout
-//! too, as the run did before it went to a file.
+//! bellwether records, per model, the output text, its token ids, chunk plans and the reference
+//! assistant message from the checkpoint template's round trip. The tests replay them:
+//! - Qwen3-8B: every parse case through [`Table::Qwen3`], events folded by [`adapt::chat::message`]
+//!   and compared with the reference: whole, per character, on thirty seeded byte plans (an output
+//!   of at most 256 bytes also at every two-way split) and on the recorded token-level chunk plans
+//!   (each delta carries its tokens' ids and pieces; each token counts once, in the event holding
+//!   its first byte). Every replay conserves the output's bytes, gives its calls the ids the
+//!   table's source does, agrees with the whole replay and ends with the engine finish the
+//!   reference implies. A streamed replay's content deltas carry the whole answer's content and
+//!   nothing else: spacing before a call is not content to a client of the stream.
+//! - Every checkpoint in [`MODELS`], through its table after the registry's turn opener and
+//!   the prompt tail, one thread per CPU, each model's report written in table order. A slug
+//!   bellwether has not recorded is skipped with a notice; a group member replays its group's sets
+//!   under its own id ([`sets_of`]).
+//! - Witnesses ([`LIBRARY_DEFECTS`]) and seeded corruptions of every sampled output (nothing may
+//!   panic, every byte lands in one event, the folded message is the same however it was cut).
+//! The run is opt-in: without `BELLWETHER_FIXTURES` (a bellwether `fixtures/` directory) it prints
+//! a skip notice and passes. Other switches: [`SAMPLE_ENV`], [`CORPUS_ALLOWANCES_ENV`],
+//! [`REPORT_DIR_ENV`], [`VERBOSE_ENV`]. Differences are declared, not hidden:
+//! [`KNOWN_DIFFERENCES`], [`Allowance`], and the counted classes "separators only" and "respelled".
+//! The per-case report goes to a file; stdout shows up to [`SHOWN`] differing cases per model.
 
 #[expect(
     dead_code,
@@ -126,11 +54,8 @@ use symphony::{
 };
 
 const FIXTURES_ENV: &str = "BELLWETHER_FIXTURES";
-/// Replay every n-th case of each recorded set, counted from the set's first, when this is set
-/// and not empty: a deterministic slice of a benchmark-scale set, so a run over a tree that holds
-/// the sets whole (one can be fifty thousand cases) ends in minutes. The fixture job, whose unpack
-/// keeps one compressed set in 3,500, leaves it unset and replays every case. The hand-written
-/// sets ([`HAND_WRITTEN_SETS`]) are replayed whole whatever the step. The run says so.
+/// Replay every n-th case of each recorded set, from the first, when set and not empty: the same
+/// slice every run. The hand-written sets ([`HAND_WRITTEN_SETS`]) are always replayed whole.
 const SAMPLE_ENV: &str = "SYMPHONY_SAMPLE_EVERY";
 /// Set to anything but empty or `0`, the per-case report is printed on stdout as well.
 const VERBOSE_ENV: &str = "BELLWETHER_VERBOSE";
@@ -139,34 +64,27 @@ const REPORT_DIR_ENV: &str = "BELLWETHER_REPORT_DIR";
 /// How many differing cases of a model stdout shows, and how many failures the run's message
 /// lists; the rest are in the per-case report.
 const SHOWN: usize = 20;
-/// The hand-written sets in every slug's directory, `common` (the probes, bellwether #16, and the
-/// parallel calls) and `turns` (the turn shapes a table reads): a few cases that a sample must
-/// not thin.
+/// The hand-written sets in every slug's directory: `common` (probes, parallel calls) and `turns`
+/// (turn shapes a table reads). A sample must not thin them.
 const HAND_WRITTEN_SETS: &[&str] = &["common", "turns"];
-/// Up to this many bytes an output is also replayed at every two-way split, which costs as many
-/// replays as it has characters; past it the sampled plans alone keep a case's cost linear in
-/// its size (a 252 KB swebench case took 80 minutes and 13 GB under every split).
+/// Up to this many bytes an output is also replayed at every two-way split, one replay per
+/// character; past it the sampled plans alone keep a case's cost linear in its size.
 const EVERY_SPLIT_UP_TO: usize = 256;
 const SLUG: &str = "qwen3-8b";
-/// Slugs the replay over [`MODELS`] leaves out for now, each with the reason
-/// and where it is tracked: a family whose parser is known to differ from the
-/// reference on whole sets, which no per-case list could carry. The slug stays
-/// in the rows so its prompt tail is kept; the issue brings it back.
+/// Slugs the replay over [`MODELS`] skips, each with its reason and tracking issue: the parser
+/// differs from the reference on whole sets, beyond a per-case list. The slug stays for its prompt
+/// tail.
 const SKIPPED: &[(&str, &str)] = &[
-    // bellwether #149 recorded its sets again without the common set (the 16 cases are gone from
-    // main 25b7767791), so the probes its family lists have no fixture to meet; replayed again
-    // once bellwether records them.
+    // bellwether re-recorded its sets without the common set, so the probes its family lists have
+    // no fixture; replayed once bellwether records them.
     (
         "step-3.5-flash",
         "bellwether #149 dropped its common set, so the listed probes have no fixture to meet",
     ),
 ];
-/// bellwether's slugs for the checkpoints the tables read, in its manifests' spelling, each with
-/// how its template ends the generation prompt; the table that reads it, and its turn opener, are
-/// the registry's ([`for_model`]). The fixtures carry the request and the output, not the rendered
-/// prompt, so the prompt's tail is stated here until bellwether records it. A slug bellwether has
-/// not recorded is skipped with a notice; `qwen3-8b` is the one set bellwether's main always holds,
-/// and has its own test.
+/// bellwether's slugs in its manifests' spelling, each with how its template ends the generation
+/// prompt (the fixtures carry no rendered prompt); the table and turn opener are the registry's
+/// ([`for_model`]). An unrecorded slug is skipped with a notice; `qwen3-8b` has its own test.
 const MODELS: &[(&str, GenerationPrompt)] = &[
     // Qwen3: the model writes its own `<think>`; thinking off closes it in the prompt.
     ("qwen3-8b", GenerationPrompt::ModelWritesTheThought),
@@ -284,9 +202,9 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("qwen3.8-2.4t-a95b", GenerationPrompt::AlwaysOpensTheThought),
     ("qwen3-coder-30b-a3b-instruct", GenerationPrompt::Plain),
     ("qwen3-coder-next", GenerationPrompt::Plain),
-    // Qwen-AgentWorld and Qwen-Drive write Qwen 3.5's template (their `chat_template.jinja`):
-    // tagged calls, the thought opened in the prompt. Qwen-Drive's `tokenizer_config.json` carries
-    // an older template without a thought; the recorded outputs follow the former.
+    // Qwen-AgentWorld and Qwen-Drive write Qwen 3.5's template (`chat_template.jinja`);
+    // Qwen-Drive's `tokenizer_config.json` has an older one without a thought; the recorded outputs
+    // follow the former.
     ("qwen-agentworld-35b-a3b", GenerationPrompt::OpensTheThought),
     ("qwen-drive-1.0-4b", GenerationPrompt::OpensTheThought),
     // Ripple-65B-Preview writes Qwen3's JSON calls under ChatML, and its generation prompt ends at
@@ -305,9 +223,9 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // Sage-A1.5 writes Qwen 3.5's tagged calls under ChatML with the thought opened in the
     // prompt (`<think>\n`) and closed there as an empty block when the request turns thinking off.
     ("sage-a1.5", GenerationPrompt::OpensTheThought),
-    // Naive-N0.5-Flash writes MiMo's tagged calls under ChatML (the value between the tags
-    // directly, nothing after the close); its prompt ends bare (the model writes its own thought),
-    // and thinking off closes it in the prompt as `<think></think>`.
+    // Naive-N0.5-Flash writes MiMo's tagged calls under ChatML (value directly between the tags,
+    // nothing after the close); its prompt ends bare, and thinking off closes the thought as
+    // `<think></think>`.
     ("naive-n0.5-flash", GenerationPrompt::ModelWritesTheThought),
     // flint writes GLM's keyed calls with nothing between the tags under a bare marker frame; its
     // prompt ends bare at `<|assistant|>` under every kwarg (the model writes the thought or not).
@@ -340,14 +258,13 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // SilentVision-52M writes content alone under ChatML (its template has no tool syntax and no
     // thinking switch); the generation prompt is the assistant header and nothing more.
     ("silentvision-52m", GenerationPrompt::Plain),
-    // Mage-VL-Cowork writes Qwen3's JSON calls under ChatML with Qwen 3.5's thinking switch: the
-    // thought opened in the prompt (`<think>\n`) and closed there when the request turns thinking
-    // off.
+    // Mage-VL-Cowork writes Qwen3's JSON calls under ChatML with Qwen 3.5's thinking switch:
+    // thought opened in the prompt (`<think>\n`), closed there when the request turns thinking off.
     ("mage-vl-cowork", GenerationPrompt::OpensTheThought),
     // Flora-Rewarder and Flora-Captioner are Qwen3.5-27B fine-tunes with templates of their own.
     // The Rewarder writes Qwen 3.5's tagged calls and opens the thought only when the request asks
-    // for it (closed otherwise, by default too); the Captioner's template declares no tools and
-    // never opens or renders a thought: content alone, read with the plain table.
+    // for it (closed otherwise, by default too); the Captioner declares no tools and never opens or
+    // renders a thought: content alone, read with the plain table.
     ("flora-rewarder", GenerationPrompt::OpensTheThoughtWhenAsked),
     ("flora-captioner", GenerationPrompt::Plain),
     // MiniMax-H3-Image-PE is a Qwen3.8-27B fine-tune (the hub's base-model tag) that ships the
@@ -355,9 +272,8 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // in the prompt (closed there when the request turns thinking off).
     ("minimax-h3-image-pe", GenerationPrompt::OpensTheThought),
     // MiniCPM-V 4.7 (the 35B-A3B on a Qwen 3.5 mixture-of-experts text stack, the 1B on the dense
-    // one, each with its own tokenizer) ships one chat template for both: ChatML, Qwen 3.5's tagged
-    // calls, and the thought opened in the prompt only when the request asks for it (closed there
-    // otherwise, by default too, as Qwen3.5-2B's).
+    // one, each with its own tokenizer) ships one template: ChatML, Qwen 3.5's tagged calls, the
+    // thought opened only when the request asks for it (closed otherwise, as Qwen3.5-2B's).
     (
         "minicpm-v-4.7-1b",
         GenerationPrompt::OpensTheThoughtWhenAsked,
@@ -392,23 +308,21 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("lightonocr-3-1b", GenerationPrompt::Plain),
     // DeepSeek V4.1 writes DSML and opens the thought in the prompt (`<think>`, no newline).
     ("deepseek-v4.1-flash", GenerationPrompt::OpensTheThought),
-    // DeepSeek V4 writes the DSML spelling before V4.1's and opens the thought in the prompt as
-    // V4.1 does (`<think>` after the assistant token; `</think>` in chat mode). Its table starts a
-    // turn the prompt opens no turn for inside the thought, so the opener the replay feeds before
-    // the tail ([`GenerationPrompt::text`]) is what tells a closed thought from an unopened turn.
+    // DeepSeek V4 writes the DSML spelling before V4.1's and opens the thought as V4.1 does
+    // (`<think>` after the assistant token; `</think>` in chat mode); see
+    // [`GenerationPrompt::text`] for the opener.
     ("deepseek-v4-flash", GenerationPrompt::OpensTheThought),
     // DeepSeek-V4-Pro is a member of the V4-Flash group (the same encoder, tokenizer and
     // configuration files), so its sets read with the V4 table and the same statement; bellwether
     // records no set of its own yet, so the slug keeps its notice until one is recorded.
     ("deepseek-v4-pro", GenerationPrompt::OpensTheThought),
-    // DeepSeek V3.2 and V3.2-Speciale write DSML; the encoder ends the prompt with `<think>` in
-    // thinking mode and `</think>` in chat mode, right after `<｜Assistant｜>`. Chat mode is its
-    // default: only a request that turns thinking on opens the thought, so a recorded case that
-    // leaves the switch alone starts in content. bellwether holds their manifests and no set yet:
-    // each slug is skipped with the notice until the pin holds it.
-    // DeepSeek-V3.2-Exp ships a chat template in V3.1's spelling, but the engine renders its
-    // architecture through the same encoder, and bellwether records it so: its sets read with the
-    // V3.2 table and this statement.
+    // DeepSeek V3.2 and V3.2-Speciale write DSML; the encoder ends the prompt right after
+    // `<｜Assistant｜>` with `<think>` in thinking mode or `</think>` in chat mode, the default: only
+    // a request that turns thinking on opens the thought, so a case that leaves the switch alone
+    // starts in content. bellwether holds their manifests and no set yet; each slug is skipped with
+    // the notice until the pin holds it. DeepSeek-V3.2-Exp ships a template in V3.1's spelling, but
+    // the engine renders it through the same encoder and bellwether records it so: its sets read
+    // with the V3.2 table.
     ("deepseek-v3.2", GenerationPrompt::OpensTheThoughtWhenAsked),
     (
         "deepseek-v3.2-speciale",
@@ -418,16 +332,15 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
         "deepseek-v3.2-exp",
         GenerationPrompt::OpensTheThoughtWhenAsked,
     ),
-    // The Kimi K2 line reads with one table, and each template ends the generation prompt its own
-    // way: K2 Instruct and Instruct-0905 write no thought; K2 Thinking ends at the turn's opener
-    // and the model writes its own `<think>`; K2.5, K2.6 and K2.7-Code open the thought in the
-    // prompt (`<think>`, no newline: the shared tail's is prompt text inside the thought, as for
-    // Kimi K3). K2.5 and K2.6 close it at once (`<think></think>`) when the request's `thinking`
-    // is false: the turns set carries that switch beside `enable_thinking`, so its thinking-off
-    // cases start in content, and the common set carries `enable_thinking` alone, which these
-    // templates do not read, so its cases start inside the thought; K2.7-Code's template reads
-    // neither. bellwether's reference refused the reasoning probes for K2 Thinking, K2.5 and K2.6
-    // ([`REFUSED_PROBES`]).
+    // The Kimi K2 line reads with one table; each template ends the generation prompt its own way:
+    // K2 Instruct and Instruct-0905 write no thought; K2 Thinking ends at the turn's opener and the
+    // model writes its own `<think>`; K2.5, K2.6 and K2.7-Code open the thought in the prompt
+    // (`<think>`, no newline: the shared tail's is prompt text inside the thought, as for Kimi K3).
+    // K2.5 and K2.6 close it at once (`<think></think>`) when the request's `thinking` is false.
+    // The turns set carries that switch beside `enable_thinking`, so its thinking-off cases start
+    // in content; the common set carries `enable_thinking` alone, which these templates do not
+    // read, so its cases start inside the thought. K2.7-Code's template reads neither. bellwether's
+    // reference refused the reasoning probes for K2 Thinking, K2.5 and K2.6 ([`REFUSED_PROBES`]).
     ("kimi-k2-instruct", GenerationPrompt::Plain),
     ("kimi-k2-instruct-0905", GenerationPrompt::Plain),
     ("kimi-k2-thinking", GenerationPrompt::ModelDecides),
@@ -706,8 +619,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
         "nvidia-nemotron-3.5-bolt-e4b-bf16",
         GenerationPrompt::ModelDecides,
     ),
-    // Qwen3's JSON calls under other templates (bellwether main 5bcd7b0b0): each as its own
-    // template writes the thought.
+    // Qwen3's JSON calls under other templates: each as its own template writes the thought.
     ("agentcpm-explore", GenerationPrompt::ModelWritesTheThought),
     (
         "ai21-jamba-reasoning-3b",
@@ -859,9 +771,9 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // holds content alone, the reasoning probe was refused at record time, and the model writes
     // `<think>` itself under its "detailed thinking on" system prompt, as the Nano does.
     ("llama-3-1-nemotron-ultra-253b-v1", GenerationPrompt::Plain),
-    // Qwen3's JSON calls under other templates (bellwether main 8029536af5): EXAONE 4.5 opens the
-    // thought in the prompt under its own opener; AReaL-SEA and the tau2 SFT open it whatever the
-    // request says; the boba-2 line and the tau2 user SFT leave it to the model.
+    // Qwen3's JSON calls under other templates: EXAONE 4.5 opens the thought in the prompt under
+    // its own opener; AReaL-SEA and the tau2 SFT open it whatever the request says; the boba-2 line
+    // and the tau2 user SFT leave it to the model.
     ("areal-boba-2-14b", GenerationPrompt::ModelWritesTheThought),
     ("areal-boba-2-32b", GenerationPrompt::ModelWritesTheThought),
     ("areal-boba-2-8b", GenerationPrompt::ModelWritesTheThought),
@@ -970,7 +882,7 @@ trait Recorded: Copy {
 
 impl Recorded for Table {
     /// How the family spells the thought's markers, for the prompt's tail and the reasoning
-    /// allowance's guard.
+    /// allowance.
     fn think_markers(self) -> (&'static str, &'static str) {
         match self {
             Self::SeedOss => ("<seed:think>", "</seed:think>"),
@@ -989,10 +901,9 @@ impl Recorded for Table {
         }
     }
 
-    /// Whether the family's template re-serializes a call's arguments, so the model writes them
-    /// with the keys sorted and the spaces dropped, as Inkling's `tojson(sort_keys=true,
-    /// separators=(",", ":"))` does: a case whose arguments differ from the reference's only so,
-    /// equal as values, is counted as respelled, not as a difference.
+    /// Whether the template re-serializes a call's arguments (Inkling's `tojson(sort_keys=true,
+    /// separators=(",", ":"))`): a case differing from the reference only so, equal as values,
+    /// counts as respelled.
     fn respells_arguments(self) -> bool {
         matches!(
             self,
@@ -1000,21 +911,19 @@ impl Recorded for Table {
         )
     }
 
-    /// Whether the table's template writes a string between double quotes without escaping a
-    /// quote inside it (Llama 4's `"%s"` of every value, LFM2.5-VL-450M's of a string): what the
-    /// template wrote for a string argument that holds a `"` does not say where the value ends,
-    /// so the parser reads it back only when the quotes inside pair up with nothing between a
-    /// pair that would end or reopen the value, and a case that differs and whose reference holds
-    /// one is counted apart from the differences (`docs/tables.md`).
+    /// Whether the template writes a string between double quotes without escaping a quote inside
+    /// it (Llama 4's `"%s"` of every value, LFM2.5-VL-450M's of a string): the parser reads such a
+    /// value back only when the quotes inside pair up with nothing between a pair that would end or
+    /// reopen the value, and a differing case whose reference holds one is counted apart from the
+    /// differences (`docs/tables.md`).
     fn quotes_values(self) -> bool {
         matches!(self, Self::Llama4 | Self::Lfm2_5Quoted)
     }
 
-    /// Whether the table's list of calls stands bare after the content, so that the table reads
-    /// one there only when it is whole, well formed and made of calls to the request's tools
-    /// (Llama 4, `docs/tables.md`): a reference whose message holds content and then a call to a
-    /// tool the request does not declare is read as content, as the family's own reader reads
-    /// it, and such a case is counted apart from the differences.
+    /// Whether the table's list of calls stands bare after the content, so the table reads one
+    /// there only when it is whole, well formed and made of calls to the request's tools (Llama 4,
+    /// `docs/tables.md`): a reference with content and then a call to an undeclared tool is read as
+    /// content, as the family's own reader reads it, and counted apart from the differences.
     fn holds_a_list_after_content(self) -> bool {
         matches!(self, Self::Llama4)
     }
@@ -1089,12 +998,8 @@ impl Recorded for Table {
             .collect()
     }
 
-    /// The corpus classes this syntax meets in sets recorded before bellwether refused them,
-    /// when the run opts in ([`CORPUS_ALLOWANCES_ENV`]): the tagged syntaxes cannot carry a type
-    /// the text does not say, a template without a thought drops the reference's reasoning, four
-    /// Qwen2.5 templates write content or calls, not both, xLAM's writes the calls and drops the
-    /// content beside them, MiniMax M3's writes no element for a null, and Qwen 3.5's trims the
-    /// content's edges.
+    /// The corpus classes this syntax meets in sets recorded before bellwether refused them (see
+    /// [`Allowance`]), allowed when the run opts in ([`CORPUS_ALLOWANCES_ENV`]).
     fn allowances(self, slug: &str, prompt: GenerationPrompt) -> Vec<Allowance> {
         if !corpus_allowances_on() {
             return Vec::new();
@@ -1144,26 +1049,20 @@ enum GenerationPrompt {
     /// Qwen 3.5 and later: `<think>\n`, so the output starts inside the thought; when the request
     /// turns thinking off, `<think>\n\n</think>\n\n`, and the output starts in content.
     OpensTheThought,
-    /// The Qwen3 thinking variants (the 2507 line, Qwen3-Next, Qwen3-VL): `<think>\n` whatever
-    /// the request says; their templates have no switch, so the output always starts inside the
-    /// thought.
+    /// The Qwen3 thinking variants (2507 line, Qwen3-Next, Qwen3-VL): `<think>\n` whatever the
+    /// request says (no switch), so the output starts inside the thought.
     AlwaysOpensTheThought,
-    /// Kimi K3: `<|open|>think<|sep|>` (the thought opened) unless the request turns thinking
-    /// off, when the template opens the answer instead (`<|open|>response<|sep|>`): the engine's
-    /// renderer hands the request's switch to the vendor class, and the output starts in content.
+    /// Kimi K3: `<|open|>think<|sep|>` unless the request turns thinking off, when the template
+    /// opens the answer (`<|open|>response<|sep|>`) and the output starts in content.
     OpensTheThoughtOrTheAnswer,
-    /// Kimi K2.5 and K2.6: `<think>` (the thought opened, no newline) unless the request's
-    /// `thinking` is false, when the template closes it at once (`<think></think>`) and the output
-    /// starts in content; `enable_thinking` moves nothing in these templates.
+    /// Kimi K2.5 and K2.6: `<think>` (no newline) unless the request's `thinking` is false, when
+    /// the template closes it at once (`<think></think>`); `enable_thinking` moves nothing.
     OpensTheThoughtOrClosesIt,
-    /// Qwen3.5-2B: `<think>\n` only when the request turns thinking on (`enable_thinking: true`);
-    /// otherwise `<think>\n\n</think>\n\n`, and the output starts in content. The reverse of
-    /// [`Self::OpensTheThought`]'s default, so a request without the switch gets no thought.
+    /// Qwen3.5-2B: `<think>\n` only under `enable_thinking: true`, else `<think>\n\n</think>\n\n`
+    /// and the output starts in content; the reverse default of [`Self::OpensTheThought`].
     OpensTheThoughtWhenAsked,
-    /// Hy V3 (Hy-Memory): `<think>` (the thought opened, no newline) when the request's
-    /// `reasoning_effort` is `low` or `high`, so the output starts inside the thought; otherwise
-    /// (`no_think`, the template's default) `<think></think>`, and the output starts in content.
-    /// `enable_thinking` moves nothing in this template.
+    /// Hy V3 (Hy-Memory): `<think>` (no newline) when `reasoning_effort` is `low` or `high`, else
+    /// (`no_think`, the default) `<think></think>`; `enable_thinking` moves nothing here.
     OpensTheThoughtByEffort,
     /// Qwen3: nothing, and the model writes its own `<think>`; thinking off closes it in the
     /// prompt as above.
@@ -1172,33 +1071,31 @@ enum GenerationPrompt {
     /// the template has no thought.
     Plain,
     /// MiniMax M3 and Kimi K2 Thinking: nothing, whatever the request says (M3's template reads
-    /// `thinking_mode`, which the requests do not set; K2 Thinking's has no switch), and the
-    /// template has a thought: the model writes `<mm:think>` or `<think>` itself, or (M3 only)
-    /// closes an empty thought with `</mm:think>` at once; the Kimi K2 table reads a closer
-    /// with no opener as content.
+    /// `thinking_mode`, which the requests do not set; K2 Thinking's has no switch). The model
+    /// writes `<mm:think>` or `<think>` itself or, M3 only, closes an empty thought at once with
+    /// `</mm:think>`; the Kimi K2 table reads a closer with no opener as content.
     ModelDecides,
-    /// Laguna: the thought's opener alone, with no newline, when the request turns thinking on,
-    /// so the output starts inside the thought; otherwise (the default) its closer alone, which
-    /// closes a thought never opened and leaves the output in content.
+    /// Laguna: the thought's opener alone (no newline) when the request turns thinking on;
+    /// otherwise its closer alone, which closes a thought never opened and leaves the output in
+    /// content.
     MarkerAlone,
-    /// Inkling 2: the template writes no turn opener at all (the model writes `<|message_model|>`
-    /// itself, whatever the request says), so the generation prompt ends with the last message's
-    /// close and the output starts between the messages, where the table's unopened row starts
-    /// it (`Format::unopened_turn_starts_in`). The replay feeds that close alone, and no opener.
+    /// Inkling 2: the template writes no turn opener (the model writes `<|message_model|>` itself),
+    /// so the prompt ends with the last message's close and the output starts between the messages,
+    /// where the table's unopened row starts it (`Format::unopened_turn_starts_in`). The replay
+    /// feeds that close alone.
     ModelOpensTheTurn,
 }
 
 impl GenerationPrompt {
-    /// The prompt the replay feeds before the output: the turn opener the registry names for the
-    /// model, where its table has one, then the case's tail ([`Self::tail_for`]), as the whole
-    /// prompt the gateway replays carries them (the opener as the registry spells it; the newline
-    /// some templates write after it is not fed, and the walk reads it as whitespace). A table
-    /// that starts a turn the prompt opens no turn for in a state of its own (DeepSeek V4: inside
-    /// the thought) reads a tail with no opener as such a turn, whatever the tail closed, so the
-    /// opener is what tells the closed thought of a thinking-off request from an unopened turn;
-    /// a table without a turn opener gets the tail alone, as before, as does a template that
-    /// writes none (`Self::ModelOpensTheTurn`: the tail is the last message's close, and the
-    /// turn starts unopened).
+    /// The prompt fed before the output: the turn opener the registry names for the model, where
+    /// its table has one, then the case's tail ([`Self::tail_for`]). The opener is the registry's
+    /// spelling; the newline some templates write after it is not fed, and the walk reads it as
+    /// whitespace. A table that starts a turn the prompt opens no turn for in a state of its own
+    /// (DeepSeek V4: inside the thought) reads a tail with no opener as such a turn, whatever the
+    /// tail closed, so the opener tells the closed thought of a thinking-off request from an
+    /// unopened turn. A table without a turn opener gets the tail alone, as does a template that
+    /// writes none (`Self::ModelOpensTheTurn`: the tail is the last message's close, and the turn
+    /// starts unopened).
     fn text(self, fixture: &Fixture, format: &Format, table: Table) -> String {
         self.text_for(&fixture.request, format, table)
     }
@@ -1259,11 +1156,9 @@ impl GenerationPrompt {
     }
 }
 
-/// Every recorded model is in the registry, so the replays below read each with the table
-/// `formats::for_model` gives it, the one the gateway asks for; a correction to the registry
-/// reaches the replay. The replay feeds the registry's turn opener and the generation prompt's
-/// tail, and only a table whose start keys on the opener reads a wrong one: [`MEASURED_OPENERS`]
-/// pins the openers measured against the templates.
+/// The replays read each recorded model with the table `formats::for_model` gives it, as the
+/// gateway does; only a table whose start keys on the opener reads a wrong one
+/// ([`MEASURED_OPENERS`]).
 #[test]
 fn every_recorded_model_is_in_the_registry() {
     for (slug, _) in MODELS {
@@ -1272,11 +1167,10 @@ fn every_recorded_model_is_in_the_registry() {
     }
 }
 
-/// The turn opener a recorded model's own chat template writes where it is not its table's,
-/// measured against the templates' rendered prompts (smg #2841): K-EXAONE writes Qwen3's markers
-/// under its own template, Granite 4.1 Qwen2.5's, and the rest render their own table's opener
-/// or `<|im_start|>assistant`. An independent statement of what the registry's groups hold, so a
-/// typo in a group's opener fails here rather than in a gateway that replays the whole prompt.
+/// The turn opener a recorded model's own template writes where it is not its table's, measured on
+/// rendered prompts: K-EXAONE writes Qwen3's markers under its own template, Granite 4.1 Qwen2.5's,
+/// the rest their table's opener or `<|im_start|>assistant`. Independent of the registry's groups,
+/// so a typo there fails here.
 const MEASURED_OPENERS: &[(&str, &str)] = &[
     ("k-exaone-236b-a23b", "<|assistant|>"),
     (
@@ -1343,16 +1237,14 @@ const MEASURED_OPENERS: &[(&str, &str)] = &[
     ("youtu-parsing-omni", "<|begin_of_text|>assistant\n"),
 ];
 
-/// What a recorded model's own chat template writes after the thought's close before a call,
-/// where it is not its table's, measured against the rendered prompts (bellwether's
-/// `render/common.jsonl`, `tools-call-arguments-object`): the NVIDIA Nemotron 3 groups and Step
-/// 3.5 Flash write `</think>\n<tool_call>` where the Qwen 3.5 template behind their table writes
-/// two newlines; the Nemotron 3.5 Super-VL and Bolt-74B, Dory, NLD-Uni and Sports-Basketball
-/// templates write the same one newline, and the LFM3 and d1 templates write the call right after
-/// the close.
-/// The registry's groups carry it as the group's `after`; the test after the next reads the
-/// rendered prompts themselves where the tree holds them (the recorded thinking-on call where the
-/// rendered call turn carries no thought, as d1-2B's does not).
+/// What a recorded model's template writes after the thought's close before a call, where it is not
+/// its table's, measured on rendered prompts (`render/common.jsonl`,
+/// `tools-call-arguments-object`): the NVIDIA Nemotron 3 groups and Step 3.5 Flash write
+/// `</think>\n<tool_call>` where the Qwen 3.5 template behind their table writes two newlines; the
+/// Nemotron 3.5 Super-VL and Bolt-74B, Dory, NLD-Uni and Sports-Basketball templates write one
+/// newline; the LFM3 and d1 templates write the call right after the close. The groups carry it as
+/// `after`; the test after the next reads the rendered prompts where the tree holds them (the
+/// recorded thinking-on call where the rendered call turn carries no thought, as d1-2B's).
 const MEASURED_AFTER: &[(&str, &str)] = &[
     ("cosmos3-edge", "\n"),
     ("cosmos3-edge-policy-droid", "\n"),
@@ -1407,18 +1299,13 @@ fn every_measured_opener_and_text_after_the_close_is_the_registrys() {
     }
 }
 
-/// The text after the thought's close before a call, read from each recorded model's rendered
-/// `tools-call-arguments-object` (`render/common.jsonl`, the reference's `text`: the assistant
-/// turn that made the call), or from its recorded `call-single-thinking-on` (`parse/common.jsonl`,
-/// the reference's `text`: the same oracle's rendering of the assistant turn that made the call)
-/// where the rendered call turn carries no thought,
-/// is the registry's for it: the table's layout, or the group's own `after`. Skipped where the
-/// tree is not given; a model the tree has not recorded, a table without a thought layout or a
-/// close, dots3, whose template writes the call's own lead before every block, and a turn whose
-/// template wrote text of the message there, are not read; a tree under which nothing is read
-/// fails, and so does a measured group ([`MEASURED_AFTER`]) the tree records but this test cannot
-/// read. Muse Spark's text after the close is the next message's opener, read as the rest's
-/// prefix; every other table's is the layout whitespace before the call's first tag.
+/// A recorded model's text after the thought's close before a call, read from its rendered
+/// `tools-call-arguments-object` or, where that turn carries no thought, its recorded
+/// `call-single-thinking-on`, is the registry's: the table's layout or the group's `after`. Not
+/// read: a model the tree has not recorded, a table without a thought layout or a close, dots3 (its
+/// template writes the call's own lead before every block), a turn whose template wrote text of the
+/// message there. Skipped without the tree; a tree under which nothing is read fails, as does a
+/// measured group ([`MEASURED_AFTER`]) it records but this test cannot read.
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -1495,15 +1382,13 @@ fn every_recorded_models_text_after_the_thoughts_close_is_the_registrys() {
             );
             continue;
         }
-        // A close counts only when a call follows it: a template whose history call turn writes
-        // no thought (d1-Omni-2B's `<|im_start|>assistant\n<tool_call>`) leaves the generation
-        // prompt's own closed thought as the text's only close, with nothing after it, and that
-        // says nothing about the call; the next source is read instead. The first close decides:
-        // every later close's rest is a suffix of the first one's, so a tag after a later close
-        // is a tag after the first.
-        // A close that stands before the thought's opener ends an earlier message, not the
-        // thought (Beam's `<|end|>` closes the system's and the developer's messages too): there
-        // the close is read behind the opener.
+        // A close counts only when a call follows it: a template whose history call turn writes no
+        // thought (d1-Omni-2B's `<|im_start|>assistant\n<tool_call>`) leaves the generation
+        // prompt's closed thought as the only close, with nothing after it, and says nothing about
+        // the call; the next source is read instead. The first close decides: every later close's
+        // rest is a suffix of the first one's. A close before the thought's opener ends an earlier
+        // message, not the thought (Beam's `<|end|>` closes the system's and the developer's
+        // messages too): there the close is read behind the opener.
         let opener = Table::named(format.name()).map_or("<think>", |table| table.think_markers().0);
         let Some((source, rendered, at)) = texts.iter().find_map(|(source, text)| {
             let from = text
@@ -1572,11 +1457,10 @@ fn every_recorded_models_text_after_the_thoughts_close_is_the_registrys() {
 const CALL_TAGS: (&str, &str) = ("<tool_call>", "</tool_call>");
 
 /// The texts a call of `format` stands between where every call has a tag of its own, as the
-/// table's tag writes them: the text that opens a call in free text, and the table's terminal
-/// that tag ends with. None for a table whose tag does not open in free text or ends with no
-/// terminal of the table (a call the end of its arguments closes), and for one whose tag is
-/// written from its layout: such a call begins with its lead, which holds the call's name, so
-/// what stands between two of them is no fixed text.
+/// table's tag writes them: the text that opens a call in free text, and the terminal that tag ends
+/// with. None for a table whose tag does not open in free text, ends with no terminal of the table
+/// (the end of its arguments closes the call), or is written from its layout: such a call begins
+/// with its lead, which holds the call's name, so what stands between two of them is no fixed text.
 fn call_tags(format: &Format) -> Option<(String, String)> {
     if format
         .layout()
@@ -1608,20 +1492,15 @@ fn call_tags(format: &Format) -> Option<(String, String)> {
     Some((triggers.into_iter().next()?, close.to_string()))
 }
 
-/// The text between two calls of one turn, read from each recorded model's recorded
-/// `calls-parallel-two` (`parse/common.jsonl`, the reference's `text`: the oracle's rendering of
-/// the assistant turn that made the two calls), or from its rendered
-/// `tools-history-parallel-calls` (`render/common.jsonl`, the reference's `text`: the prompt whose
-/// history holds such a turn) where the tree holds no such recorded turn, is one the tag of a
-/// required turn takes there: the registry's for the model (the layout's text between calls),
-/// that text twice, or nothing, since the tag takes that text after a call once or twice or
-/// leaves it out. The models of every table whose layout says such a text and whose calls each
-/// stand in a tag of their own ([`call_tags`]) are read, the groups with a template of their own
-/// ([`MEASURED_AFTER`]) among them; a turn whose calls stand in one block holds no two such tags
-/// and is not read. Skipped where the tree is not given; a model the tree has not
-/// recorded and a table whose layout says no text between calls are not read; a tree under which
-/// nothing is read fails, and so does a measured group the tree records but this test cannot
-/// read.
+/// The text between two calls of one turn, read from each recorded model's `calls-parallel-two`
+/// (`parse/common.jsonl`) or, with no such recorded turn, its rendered
+/// `tools-history-parallel-calls` (`render/common.jsonl`), is one the tag of a required turn takes
+/// there: the registry's text between calls, that text twice, or nothing. Read: models of every
+/// table whose layout says such a text and whose calls each stand in a tag of their own
+/// ([`call_tags`]), the groups with a template of their own ([`MEASURED_AFTER`]) among them. Not
+/// read: a turn whose calls stand in one block, a model the tree has not recorded, a table whose
+/// layout says no text between calls. Skipped without the tree; a tree under which nothing is read
+/// fails, as does a measured group it records but this test cannot read.
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -1672,8 +1551,7 @@ fn every_recorded_models_text_between_two_calls_is_one_its_tag_takes() {
         });
         let between = between_two_calls_of(recorded.as_deref(), rendered.as_deref(), open, close);
         let Some((source, between)) = between else {
-            // A measured group the tree records must be read: a rendering that cannot be read
-            // as this test reads it would leave its text unchecked without a word.
+            // A measured group the tree records must be read, or its text goes unchecked.
             if MEASURED_AFTER.iter().any(|(measured, _)| measured == slug) {
                 wrong.push(format!(
                     "{slug}: no two calls between {open:?} and {close:?} in the recorded \
@@ -1725,11 +1603,10 @@ fn between_the_last_two_calls<'a>(text: &'a str, open: &str, close: &str) -> Opt
         .then(|| &text[first + close.len()..second])
 }
 
-/// The text between two calls of a model and where it stands: in its recorded turn where the
-/// tree holds one, in its rendered history where the tree holds none. A recorded turn that holds
-/// no two calls has them in one block and is not read in the prompt instead: a prompt whose
-/// instructions show the block's tags would give what stands from their close to the turn's
-/// block as a text between two calls.
+/// The text between two calls of a model: in its recorded turn where the tree holds one, else in
+/// its rendered history. A recorded turn that holds no two calls has them in one block and is not
+/// read in the prompt instead: a prompt whose instructions show the block's tags would give what
+/// stands from their close to the turn's block as a text between two calls.
 fn between_two_calls_of<'a>(
     recorded: Option<&'a str>,
     rendered: Option<&'a str>,
@@ -1842,13 +1719,11 @@ struct Sets {
     primary: Option<String>,
 }
 
-/// Where `slug`'s sets of `kind` (`parse`, `render`) are under `root`: its own `<slug>/<kind>`
-/// when bellwether recorded the slug, else its group's primary's, read from the `group` key of the
-/// slug's `manifest.toml`. bellwether records a checkpoint group (one tokenizer, template and
-/// generation config) once, under its primary's slug; the other members' manifests name the group
-/// and hold no sets, and `bellwether unpack` writes every member's manifest. None when neither
-/// directory exists: the slug is not recorded yet. A manifest whose `group` cannot be read is an
-/// error ([`group_of`]).
+/// Where `slug`'s sets of `kind` (`parse`, `render`) are under `root`: its own `<slug>/<kind>` when
+/// bellwether recorded the slug, else its group's primary's, read from the `group` key of the
+/// slug's `manifest.toml`. bellwether records a checkpoint group once, under its primary's slug;
+/// the other members' manifests name the group and hold no sets. None when neither directory
+/// exists. A manifest whose `group` cannot be read is an error ([`group_of`]).
 fn sets_of(root: &std::path::Path, slug: &str, kind: &str) -> Result<Option<Sets>, String> {
     let own = root.join(slug).join(kind);
     if own.is_dir() {
@@ -1867,12 +1742,11 @@ fn sets_of(root: &std::path::Path, slug: &str, kind: &str) -> Result<Option<Sets
     }))
 }
 
-/// The `group` a bellwether manifest names, the slug of its group's primary: `bellwether
-/// manifests` writes the key as one `group = "<slug>"` line on a member's manifest and none on a
-/// primary's. None when there is no such file or it names no group; an error naming the file when
-/// it cannot be read or its `group` value is not a double-quoted slug (a literal string, a
-/// trailing comment, an escape, a path separator): a none there would read as a slug bellwether
-/// has not recorded, and the member would be skipped with the notice instead of failing the run.
+/// The `group` a bellwether manifest names, the slug of its group's primary: written as one `group
+/// = "<slug>"` line on a member's manifest and none on a primary's. None when there is no such file
+/// or it names no group. An error naming the file when it cannot be read or its `group` is not a
+/// double-quoted slug (a literal string, a trailing comment, an escape, a path separator): a none
+/// there would read as an unrecorded slug and skip the member instead of failing the run.
 fn group_of(manifest: &std::path::Path) -> Result<Option<String>, String> {
     let text = match fs::read_to_string(manifest) {
         Ok(text) => text,
@@ -2045,43 +1919,35 @@ const CONTENT_OR_CALLS: &[&str] = &[
     "qwen2.5-omni-7b",
 ];
 
-/// A class of difference the recorded sets have, allowed for what the fixture shows rather than
-/// by id, and only when the run opts in. Each is a case bellwether refuses at record time now, or
-/// will once the issue named on it lands; the sets that hold them were recorded before the rule
-/// that refuses them, and the classes go once those sets are recorded again.
+/// A class of difference the recorded sets have, allowed by what the fixture shows, not by id, and
+/// only when the run opts in. Each is a case bellwether refuses at record time; the sets that hold
+/// them predate the rule, and the classes go when they are recorded again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Allowance {
-    /// The reference's argument is a boolean, a number or null for a parameter the tool declares
-    /// `string`, so the template writes it as it writes the string, and the parser gives the
-    /// string back, as the engine's parser does (BFCL declares `smoking_allowed` an enum of `"True"`, `"False"`
-    /// and `"dontcare"` and answers `false`). Bellwether #56 refuses such a case.
+    /// A boolean, number or null reference argument for a parameter the tool declares `string`: the
+    /// template writes it as the string and the parser gives the string back (BFCL's
+    /// `smoking_allowed`).
     DeclaredTypeConflict,
-    /// The template writes no thought, so the reasoning the reference carries is not in the output
-    /// (bellwether #52, refused by bellwether #68). Allowed only when the output holds neither of
-    /// the family's thought markers, so a thought the parser lost never passes as one the
-    /// template dropped.
-    ReasoningNotWritten,
-    /// The template writes a message's content or its calls, not both, so the calls the reference
-    /// carries are not in the output: Qwen2.5-VL and Qwen2.5-Omni (bellwether #33's class, refused
-    /// since it merged). Allowed only when the output holds no call marker at all, so a call the
-    /// parser missed never passes as one the template dropped.
-    CallsNotWritten,
-    /// The other half of the same: the template writes the calls and drops the content beside
-    /// them, so the content the reference carries is not in the output: xLAM (bellwether #68
-    /// refuses the case now). Allowed only when the output is the list and nothing else.
-    ContentNotWritten,
-    /// The template writes no element for an argument whose value is null (`if v is not none`),
-    /// so the null the reference carries is not in the output: MiniMax M3. Allowed only when the
-    /// output holds no element of that name, so a null the parser lost never passes as one the
-    /// template dropped; with the declared-type class allowed too, a member of either class
+    /// The template writes no thought, so the reference's reasoning is not in the output. Allowed
+    /// only when the output holds neither of the family's thought markers, so a lost thought never
     /// passes.
+    ReasoningNotWritten,
+    /// The template writes a message's content or its calls, not both (Qwen2.5-VL, Qwen2.5-Omni).
+    /// Allowed only when the output holds no call marker at all, so a call the parser missed never
+    /// passes.
+    CallsNotWritten,
+    /// The other half: the template writes the calls and drops the content beside them (xLAM).
+    /// Allowed only when the output is the list and nothing else.
+    ContentNotWritten,
+    /// The template writes no element for a null argument (`if v is not none`; MiniMax M3). Allowed
+    /// only when the output holds no element of that name, so a null the parser lost never passes;
+    /// with the declared-type class allowed too, a member of either class passes.
     NullNotWritten,
-    /// The template trims the content's edges (`content | trim` in Qwen 3.5's), so whitespace at
-    /// the edges of the reference's content is not in the output: two Hermes cases of every Qwen
-    /// 3.5 group end their content with a space (bellwether #81). Allowed only when the content the
-    /// parser gives is the reference's trimmed, the output does not carry the untrimmed content,
-    /// and nothing else differs, so a byte the parser lost, inside the content or at its edge,
-    /// never passes as one the template trimmed.
+    /// The template trims the content's edges (`content | trim` in Qwen 3.5's): two Hermes cases of
+    /// every Qwen 3.5 group end their content with a space. Allowed only when the parser's content
+    /// is the reference's trimmed, the output does not carry the untrimmed content, and nothing
+    /// else differs, so a byte the parser lost, inside the content or at its edge, never passes as
+    /// trimmed.
     ContentTrimmed,
 }
 
@@ -2123,8 +1989,8 @@ const REFUSED_PROBES: &[(&str, &str)] = &[
     // bellwether's reference refuses the reasoning probe for its template: twelve of the sixteen
     // common cases are recorded, and that one is not among them.
     ("glm-4.6", "parse/reasoning-with-marker-text"),
-    // Probes bellwether's reference refused for these templates (main 5bcd7b0b0): each slug's
-    // common set holds its other cases and not these.
+    // Probes bellwether's reference refused for these templates: each slug's common set holds its
+    // other cases and not these.
     (
         "ai21-jamba-reasoning-3b",
         "parse/content-with-marker-in-code-fence",
@@ -2165,8 +2031,8 @@ const REFUSED_PROBES: &[(&str, &str)] = &[
         "parse/content-with-marker-in-code-fence",
     ),
     // bellwether's round trip refuses a parse case whose rendered turn stringifies the content
-    // parts (bellwether #318): this template writes an assistant turn's content as a Python list
-    // repr, so its common set holds six call probes and neither the reasoning nor the fence probe.
+    // parts: this template writes an assistant turn's content as a Python list repr, so its common
+    // set holds six call probes and neither the reasoning nor the fence probe.
     (
         "nvidia-nemotronlabs-ai-for-media-sports-basketball",
         "parse/reasoning-with-marker-text",
@@ -2214,10 +2080,9 @@ const KNOWN_REASONING_PROBE: &[KnownDifference] = &[REASONING_PROBE];
 const KNOWN_M3_DIFFERENCES: &[KnownDifference] = &[FENCE_PROBE];
 
 /// A case a library witness reads wrongly where the reference and the parser agree, recorded in
-/// bellwether's `waivers/library_defects.toml` with the library's version: the library's reading is
-/// reported beside the parser's and not held against it. An entry is stale when the library reads
-/// the case as the parser does again, and the run says so. `id` keeps the slug: a library's defect
-/// is one model's.
+/// bellwether's `waivers/library_defects.toml` with the library's version: reported beside the
+/// parser's reading, not held against it, and stale once the library reads the case as the parser
+/// does (the run says so). `id` keeps the slug: a library's defect is one model's.
 struct LibraryDefect {
     library: &'static str,
     id: &'static str,
@@ -2376,8 +2241,8 @@ struct Witness {
 
 impl Witness {
     /// What the reader said the output means, in the reference's terms; `None` when it read
-    /// nothing. A library writes an empty reasoning string for an answer without a thought, where
-    /// the reference writes none; both say the same, so the empty string is read as none.
+    /// nothing. A library's empty reasoning string for an answer without a thought reads as the
+    /// reference's none.
     fn said(&self) -> Option<Said> {
         let said = Said::of_message(self.message.as_ref()?, self.finish_reason.as_deref()?);
         Some(Said {
@@ -2443,12 +2308,11 @@ impl Said {
         }
     }
 
-    /// Whether a call's arguments hold a string, at any depth, with a `"` in it, or a string
-    /// inside a list or an object with a `'` in it, the keys of a nested object included: what
-    /// a template that writes every value between double quotes without escaping cannot write
-    /// readably. A nested value is Python's repr between the template's quotes, and repr quotes
-    /// an element, or a key, that holds an apostrophe with `"`, so the apostrophe puts a `"`
-    /// inside the value just the same; a top-level key is the argument's name, written bare. The
+    /// Whether a call's arguments hold a string with a `"` in it at any depth, or a string inside a
+    /// list or an object with a `'` in it (nested keys included): what a template that writes every
+    /// value between double quotes unescaped cannot write readably. A nested value is Python's
+    /// repr, which quotes an element or key holding an apostrophe with `"`, so the apostrophe puts
+    /// a `"` inside the value too; a top-level key is the argument's name, written bare. The
     /// recorder refuses every form by one rule, on the bytes the template writes for the argument.
     fn holds_a_quote_in_a_string(&self) -> bool {
         fn quoted(value: &serde_json::Value, nested: bool) -> bool {
@@ -2490,9 +2354,9 @@ impl Said {
             )
     }
 
-    /// The same, with the separator bytes trimmed from content and reasoning (bellwether #17). The
-    /// template's separators are newlines, so only newlines are trimmed: any other whitespace the
-    /// parser kept or lost still counts as a difference.
+    /// The same, with the separator bytes trimmed from content and reasoning. The template's
+    /// separators are newlines, so only newlines are trimmed: other whitespace the parser kept or
+    /// lost still counts as a difference.
     fn trimmed(&self) -> Self {
         let trim = |part: &Option<String>| {
             part.as_deref()
@@ -2766,11 +2630,10 @@ fn replay_model(root: &std::path::Path, slug: &str, prompt: GenerationPrompt) ->
     }
 }
 
-/// Run `each` on every item, on as many threads as the run has CPUs, each thread taking the
-/// next item from a shared index, and hand what it gives to `then` in the items' order, each
-/// as soon as it and the ones before it are done. A panic in `each` ends the run once the items
-/// in flight are done, as it would on one thread: the thread that panics raises a flag as it
-/// unwinds, and no thread takes an item once it is up.
+/// Run `each` on every item on as many threads as the run has CPUs, each taking the next item from
+/// a shared index, and hand the results to `then` in the items' order, each as soon as it and the
+/// ones before it are done. A panic in `each` ends the run once the items in flight are done: the
+/// panicking thread raises a flag as it unwinds, and no thread takes an item once it is up.
 fn in_order<I: Sync, T: Send>(items: &[I], each: impl Fn(&I) -> T + Sync, then: impl FnMut(T)) {
     let threads = std::thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
@@ -2950,11 +2813,11 @@ fn parity(
             call_id,
             &mut failures,
         );
-        // What a client of the stream receives as content is every content delta, one per
-        // content or malformed event; the whole answer's content is the message's, absent when
-        // it is only whitespace. A streamed replay whose deltas carry other content than the
-        // whole answer (the template's spacing before a call, shown before the call arrived)
-        // is counted once per case, with the first plan that showed it.
+        // A client of the stream receives every content delta, one per content or malformed event;
+        // the whole answer's content is the message's, absent when it is only whitespace. A
+        // streamed replay whose deltas carry other content (the template's spacing before a call,
+        // shown before the call arrived) is counted once per case, with the first plan that showed
+        // it.
         let whole_content = said.content.clone().unwrap_or_default();
         let mut off_whole: Option<String> = None;
         let mut streamed = |plan: &str, events: &[Event], failures: &mut Vec<String>| {
@@ -3098,11 +2961,9 @@ fn parity(
         if let Some(listed_case) = known(&fixture.id) {
             out.push_str(&format!("  {:34} {}\n", "", listed_case.reason));
         }
-        // A library that read the case has to have read it as the parser did, whatever the
-        // reference says of the case, unless its wrong reading is recorded in `LIBRARY_DEFECTS`
-        // (reported, never held against the parser, stale once it reads as the parser does); a
-        // library that refused the request read nothing, and an engine's witness reads nothing
-        // either.
+        // A library that read the case must have read it as the parser did, whatever the reference
+        // says, unless its wrong reading is in `LIBRARY_DEFECTS`; a library that refused the
+        // request read nothing, and an engine's witness reads nothing either.
         for (library, witness) in &fixture.witnesses {
             let tally = by_library.entry(library).or_default();
             match witness.said() {
@@ -3126,8 +2987,8 @@ fn parity(
                 Some(read) => {
                     tally.differently += 1;
                     if let Some(defect) = library_defect(library, &fixture.id) {
-                        // The library's own wrong reading, recorded with its version: reported
-                        // beside the parser's reading, never held against the parser.
+                        // A recorded library defect: reported beside the parser's reading, not held
+                        // against it.
                         out.push_str(&format!(
                             "  {:34} {library} reads it wrongly, as recorded: {}; it read: \
                              {read:?}\n",
@@ -3139,9 +3000,9 @@ fn parity(
                         "  {:34} {library} reads it differently: {read:?}\n",
                         ""
                     ));
-                    // A listed case puts a marker inside text, and each reader reads such a
-                    // marker its own way; the list declares the parser's, so the library's is
-                    // reported and not held against it.
+                    // A listed case puts a marker inside text, and each reader reads it its own
+                    // way: the list declares the parser's, so the library's is reported, not held
+                    // against it.
                     if known(&fixture.id).is_none() {
                         failures.push(format!(
                             "{}: differs from the reading of {library}\n    said:    {said:?}\n    \
@@ -3175,8 +3036,7 @@ fn parity(
         }
     }
     let sample = sample_note(sample_every());
-    // The unreadable class is named only for a family whose template writes it, so every other
-    // family's totals line reads as before.
+    // The unreadable class is named only for a family whose template writes it.
     let unreadable = if quotes_values {
         format!(", {unreadable} unreadable (a quote inside a quoted value)")
     } else {
@@ -3641,8 +3501,8 @@ fn checked(
                 CallId::Minted => counts_from_the_nonce(id, index, &mut nonce),
                 // The id the model wrote, which the reference keeps with the call: the template
                 // renders it back into the prompt, so the replay has to keep it as recorded. A
-                // header whose id repeats one the replay gave already takes a minted id instead,
-                // as the table does (`CallId::Header`), so a response's ids stay distinct.
+                // header whose id repeats one the replay gave already takes a minted id, as the
+                // table does (`CallId::Header`), so a response's ids stay distinct.
                 CallId::Header => match recorded_id(&fixture.reference.message.tool_calls, index) {
                     Some(recorded) if !given.contains(recorded) => id == recorded,
                     Some(_) => counts_from_the_nonce(id, index, &mut nonce),
@@ -3830,9 +3690,9 @@ fn read_fixtures(dir: &std::path::Path) -> Result<Cases, String> {
         let reader = BufReader::new(
             fs::File::open(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?,
         );
-        // The set is read a line at a time, every case parsed as before, and a case outside the
-        // sample dropped as it is read, so the run holds the sampled cases and one line of a
-        // set, however many models are in flight.
+        // The set is read a line at a time and a case outside the sample is dropped as it is read,
+        // so the run holds the sampled cases and one line of a set, however many models are in
+        // flight.
         let mut index = 0;
         for (number, line) in reader.lines().enumerate() {
             let line = line.map_err(|e| format!("cannot read {}: {e}", file.display()))?;
@@ -4271,12 +4131,10 @@ fn a_template_that_opens_the_thought_only_when_asked_closes_it_otherwise() {
         .all(|known| known.id != REASONING_PROBE.id));
 }
 
-/// The prompt fed before the output is the registry's turn opener and the tail. The DeepSeek V4
-/// table starts a turn the prompt opens no turn for inside the thought, so the tail alone, which
-/// holds no opener, started every output there and a thinking-off request's text was said to be
-/// reasoning; after the opener the closed thought reads as the template wrote it, and a thinking
-/// request's output starts inside the thought as before. A table that names no turn opener gets
-/// the tail alone.
+/// The prompt fed before the output is the registry's turn opener and the tail
+/// ([`GenerationPrompt::text`]): after the opener DeepSeek V4's closed thought reads as the
+/// template wrote it, and a thinking request's output starts inside the thought. A table with no
+/// opener gets the tail alone.
 #[test]
 fn the_prompt_fed_before_the_output_is_the_turn_opener_and_the_tail() {
     let request = |kwargs: &str| -> Request {
@@ -4346,9 +4204,8 @@ fn the_prompt_fed_before_the_output_is_the_turn_opener_and_the_tail() {
         said(&tail, "Hello!"),
         (None, Some("Hello!".to_string()), Vec::new())
     );
-    // DeepSeek V3.2 anchors the turn at the encoder's tails and names no opener: the tail alone,
-    // as before. Qwen3's prompt is its own opener as the registry spells it (without the newline
-    // its template writes after it) and the tail.
+    // DeepSeek V3.2 names no opener: the tail alone. Qwen3's prompt is its own opener as the
+    // registry spells it (without the newline its template writes after it) and the tail.
     let v3_2 = model_of("deepseek-v3.2");
     let v3_2_format = for_model(&v3_2).expect("in the registry");
     assert_eq!(
@@ -4371,12 +4228,10 @@ fn the_prompt_fed_before_the_output_is_the_turn_opener_and_the_tail() {
     );
 }
 
-/// The corpus replay, as [`replay_model`] runs it for a slug, reads the DeepSeek V4 table's
-/// thinking-off turns as the reference does: five cases in the family's shapes, written here in
-/// a tree of their own (content alone and content before a calls block under thinking off, an
-/// empty and a written thought under thinking on, and the reasoning probe the table lists, so the
-/// list check holds). With the tail alone fed before the output, the two thinking-off cases
-/// differed: the table started them inside the thought and said their text was reasoning.
+/// The corpus replay reads DeepSeek V4's thinking-off turns as the reference does: five cases in a
+/// tree of their own (content alone and content before a calls block under thinking off, an empty
+/// and a written thought under thinking on, and the listed reasoning probe). With the tail alone
+/// fed, the two thinking-off cases started inside the thought and their text read as reasoning.
 #[test]
 fn the_corpus_replay_reads_a_thinking_off_turn_of_the_unopened_row_table_as_content() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -4480,14 +4335,11 @@ fn the_corpus_replay_reads_a_thinking_off_turn_of_the_unopened_row_table_as_cont
     );
 }
 
-/// Every row the DeepSeek V3.2 table reads states the generation prompt as the family's encoder
-/// renders it: chat mode unless the request turns thinking on. The tail the replay feeds for a
-/// request that leaves the switch alone, or turns it off, is the thought closed, so the output
-/// starts in content, and only `enable_thinking: true` gets it opened; and a row that writes no
-/// thought unasked does not list the reasoning probe, whose request leaves the switch alone,
-/// among the family's differences (a set recorded through the encoder cannot hold it: the turn
-/// carries no reasoning). Stated as opening the thought unless told otherwise, a row fed the open
-/// thought for a request that said nothing and listed the probe.
+/// Every row the DeepSeek V3.2 table reads states the generation prompt as the encoder renders it:
+/// chat mode unless the request turns thinking on, so only `enable_thinking: true` opens the
+/// thought. A row that writes no thought unasked does not list the reasoning probe, whose request
+/// leaves the switch alone (a set recorded through the encoder cannot hold it: the turn carries no
+/// reasoning).
 #[test]
 fn a_v3_2_rows_generation_prompt_closes_the_thought_unless_the_request_turns_thinking_on() {
     let request = |text: &str| -> Request { serde_json::from_str(text).expect("a request") };
@@ -4533,17 +4385,12 @@ fn a_v3_2_rows_generation_prompt_closes_the_thought_unless_the_request_turns_thi
     }
 }
 
-/// The corpus replay, as [`replay_model`] runs it for a slug, reads a DeepSeek V3.2 set as the
-/// encoder records one: chat mode, so every case starts in content whether its request turns
-/// thinking off or says nothing, and the reasoning probe, whose request says nothing, is refused
-/// at record time and not among the set's cases. Three cases in the family's shapes, written here
-/// in a tree of their own (content alone and content before a calls block under thinking off,
-/// content alone under a request that says nothing), replayed under every row the V3.2 table
-/// reads with that row's statement: every case bitwise, nothing to fail. The table names no turn
-/// opener and the tail holds none of its anchors, so the cases read from content under either
-/// statement; what the statement decides is the family's expected list, and stated as opening
-/// the thought unless told otherwise, a row expected the probe and failed the set for not holding
-/// it (`listed in KNOWN_DIFFERENCES but not among the fixtures`).
+/// The corpus replay reads a DeepSeek V3.2 set as the encoder records it: chat mode, so every case
+/// starts in content whether its request turns thinking off or says nothing, and the reasoning
+/// probe is refused at record time. Three cases in a tree of their own, replayed under every row
+/// the V3.2 table reads: every case bitwise. The statement decides the family's expected list:
+/// stated as opening the thought unless told otherwise, a row expected the probe and failed the set
+/// for not holding it (`listed in KNOWN_DIFFERENCES but not among the fixtures`).
 #[test]
 fn the_corpus_replay_reads_a_v3_2_set_recorded_in_chat_mode_without_the_reasoning_probe() {
     let rows: Vec<(&str, GenerationPrompt)> = MODELS
@@ -4637,12 +4484,11 @@ fn the_corpus_replay_reads_a_v3_2_set_recorded_in_chat_mode_without_the_reasonin
 
 /// The witness rule's second exception, which the sampled corpus run does not reach (the set
 /// [`LIBRARY_DEFECTS`] records lies outside the pinned sample): a one-case set under the recorded
-/// slug, written here with the recorded id and a witness of the recorded library, replayed twice.
-/// With the library reading the call's parameter under another name the case stays bitwise
-/// against the reference, nothing fails, and the report carries the recorded reason beside the
-/// library's actual reading; with the library reading the case as the parser does the run fails
-/// naming the stale entry. The prompt is stated as opening the thought when asked, so the
-/// family's expected list holds no probe and the one-case set is whole.
+/// slug, id and library witness, replayed twice. With the library reading the call's parameter
+/// under another name the case stays bitwise against the reference, nothing fails, and the report
+/// carries the recorded reason beside the library's reading; with the library reading it as the
+/// parser does the run fails naming the stale entry. The prompt is stated as opening the thought
+/// when asked, so the family's expected list holds no probe.
 #[test]
 fn a_recorded_library_defect_is_reported_and_fails_once_the_library_reads_as_the_parser() {
     // The test drives a V4.1 DSML call through a `deepseek-recipe` witness, so it needs that
@@ -4808,11 +4654,10 @@ fn the_fan_out_hands_the_items_over_in_their_order_however_they_finish() {
 
 #[test]
 fn a_panic_in_the_fan_out_leaves_the_other_threads_their_item_in_flight_and_no_more() {
-    // On two threads, item 0 panics once the other thread has an item in flight, and that item
-    // ends once the panic has raised the flag: the other thread finishes the one item it had,
-    // finds the flag up when it looks for the next, and takes none of the six left. Nothing
-    // here waits a length of time; the item in flight waits for the flag itself, however long
-    // the unwind takes on a loaded host.
+    // On two threads, item 0 panics once the other thread has an item in flight, and that item ends
+    // once the panic has raised the flag: the other thread finishes the one item it had, finds the
+    // flag up when it looks for the next, and takes none of the six left. Nothing here waits a
+    // length of time.
     let stop = AtomicBool::new(false);
     let started = AtomicUsize::new(0);
     let items: Vec<usize> = (0..8).collect();

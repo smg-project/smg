@@ -159,11 +159,11 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
             };
             assert_eq!(MemoryStore::issue(&bed.store, held), Ok(()));
         }
-        // Both workers' samples predate every send, so neither reflects a send.
-        let reports = |waiting: i32| {
+        // `sampled` controls whether the report reflects sends issued at `at`.
+        let reports = |waiting: i32, sampled: Instant| {
             let loads = [("w0", 0), ("w1", waiting)].map(|(worker, waiting)| {
                 let mut report = one_rank_load(waiting, 0.1, 1_000.0);
-                report.sampled_at = Some(at - Duration::from_millis(1));
+                report.sampled_at = Some(sampled);
                 (format!("http://{worker}:8000"), report)
             });
             LoadSnapshot::from_loads_for_test(loads.into_iter().collect())
@@ -188,7 +188,8 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
             let frame = a_released(lease_of(answer).id);
             lifecycle::released(&bed.store, &hand, &frame).expect("the frame reads");
         };
-        bed.loads.send_replace(reports(5_000));
+        bed.loads
+            .send_replace(reports(5_000, at - Duration::from_millis(1)));
         let first = bed.ask(sized(keyed(1, 1_001), 1_000)).await;
         assert_eq!(picked(&first), near, "{name}: a new key");
         assert_eq!(filed(&bed, &first), (SessionVerdict::Claimed(near), false));
@@ -206,8 +207,9 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
             "{name}: the pinned request is no send of the policy's"
         );
         given_up(&bed, &plain);
-        // Far's 2,524 beat near's 3,048 until the pinned request ends and near drops to 2,024.
-        bed.loads.send_replace(reports(1_500));
+        // Sampling at `at` clears the prior issue credits: far's 2,524 beat near's 3,072
+        // until the pinned request ends and near drops to 2,048.
+        bed.loads.send_replace(reports(1_500, at));
         let plain = bed.ask(sized(frame(4, 1_004), 1_000)).await;
         assert_eq!(
             picked(&plain),
