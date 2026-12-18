@@ -231,12 +231,12 @@ fn sides_named(sessions: &SessionsSpec) -> Result<SessionSides, &'static str> {
 /// The sessions rule as the engine runs it: the schema's largest cap is no cap, its largest
 /// idle time or sweep is for ever (a sweep for ever under a finite idle time is refused, as
 /// nothing would forget the keys; an idle time for ever sweeps nothing).
-/// - Under `single`, and on the sides of a `pd-pair` it covers: each side of a pair's pick states
-///   its own word for whether its stages hear of it. A rule that keeps what it places from the
-///   profile runs in the build of either host. A host that makes the lifecycle's calls by the
-///   decision in its own hand tells each side by the pick it holds; one that tells a lease's
-///   words off a file of leases, as the standalone controller does, tells each side by the word
-///   its file keeps for that side.
+/// - The rule runs under `single`, and on the sides of a `pd-pair` it covers: each side of a
+///   pair's pick states its own word for whether its stages hear of it. A rule that keeps what
+///   it places from the profile runs in the build of either host. A host that makes the
+///   lifecycle's calls by the decision in its own hand tells each side by the pick it holds; one
+///   that tells a lease's words off a file of leases, as the standalone controller does, tells
+///   each side by the word its file keeps for that side.
 /// - Under `epd` the rule runs on the pair's two sides, or on the one its `sides` names, each by
 ///   its own session. It places no item: an item goes by its side's policy. It is in both
 ///   builds, whichever word it states of what it places: an encode request's pair is filed as a

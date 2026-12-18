@@ -47,7 +47,8 @@ use crate::{
 };
 
 /// What this build lacks under a load limit of the `encode` role that names a `sent.` metric: no
-/// count takes an encoder's send. Such a load limit reads what encoders report, and only gates.
+/// count takes an encoder's send. A load limit of the encoders reads what they report, and only
+/// gates.
 const ENCODE_LOAD_LIMIT_COUNTS_SENDS: &str =
     "an admission that a binding names, whose load limit of the `encode` role names a `sent.` metric";
 
