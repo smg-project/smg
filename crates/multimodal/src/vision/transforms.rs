@@ -7047,13 +7047,22 @@ pub(crate) fn resize_bicubic_torch_aa_f32(
     TorchAaBicubicWeights::new(width, height, out_w, out_h)?.resize(data)
 }
 
-/// Reusable per-clip scratch buffers for [`TorchAaBicubicWeights::resize_strips_with_scratch`].
-/// Held locally for one clip and dropped on return; nothing is kept globally or per thread.
+/// Window and band buffers reused across frames by [`TorchAaRows`]. Kept
+/// separate from the strip output buffer so `out` is never half-moved inside
+/// `torch_aa_passes_of`.
 #[derive(Default)]
-pub(crate) struct TorchAaScratch {
+struct TorchAaWork {
     rows: Vec<f32>,
     band: Vec<f32>,
     sums: Vec<f32>,
+}
+
+/// Reusable per-clip scratch buffers for
+/// [`TorchAaBicubicWeights::resize_strips_with_scratch`]. Held locally for one
+/// clip and dropped on return; nothing is kept globally or per thread.
+#[derive(Default)]
+pub(crate) struct TorchAaScratch {
+    work: TorchAaWork,
     out: Vec<f32>,
 }
 
@@ -7116,7 +7125,10 @@ impl TorchAaBicubicWeights {
         self.resize_strips_into(data, self.out_h, |_| (), out)
     }
 
-    /// [`Self::resize_strips`] reusing the workspace buffers of `scratch`.
+    /// [`Self::resize_strips`] reusing the workspace and strip buffers of
+    /// `scratch`. Unlike `resize_strips`, this returns `()` and retains the
+    /// strip buffer inside `scratch`, so output reaches the caller solely
+    /// through `full` (even when `strip` equals the output height).
     pub(crate) fn resize_strips_with_scratch(
         &self,
         data: &[u8],
@@ -7145,7 +7157,7 @@ impl TorchAaBicubicWeights {
             strip,
             full,
             out,
-            scratch: Some(scratch),
+            scratch: Some(&mut scratch.work),
         };
         scratch.out = torch_aa_resize(data, in_w, &x, y, |_, byte| f32::from(byte));
         Ok(())
@@ -7340,8 +7352,9 @@ struct TorchAaRows<'a, F> {
     full: F,
     /// The storage the rows go into: its values dropped, its capacity kept.
     out: Vec<f32>,
-    /// Optional clip workspace reusing `rows` and `band` across frames.
-    scratch: Option<&'a mut TorchAaScratch>,
+    /// Optional clip workspace whose `rows`, `band` and `sums` are reused
+    /// across frames; `None` allocates fresh ones for this call.
+    scratch: Option<&'a mut TorchAaWork>,
 }
 
 /// The two passes of [`resize_bicubic_torch_aa_f32`] and
@@ -7402,7 +7415,7 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
         ref mut out,
         ref mut scratch,
     } = y;
-    let mut local = TorchAaScratch::default();
+    let mut local = TorchAaWork::default();
     let scratch = scratch.as_deref_mut().unwrap_or(&mut local);
     let (out_w, out_h) = (x.bounds.len(), y.bounds.len());
     debug_assert_eq!(out_h % strip, 0, "the output is whole strips");
@@ -15852,9 +15865,9 @@ mod whole_write_tests {
                 .collect();
             let want = super::resize_bicubic_torch_aa_f32(&raw, w, h, out_w, out_h).unwrap();
             let weights = super::TorchAaBicubicWeights::new(w, h, out_w, out_h).unwrap();
-            scratch.rows.fill(f32::NAN);
-            scratch.band.fill(f32::NAN);
-            scratch.sums.fill(f32::NAN);
+            scratch.work.rows.fill(f32::NAN);
+            scratch.work.band.fill(f32::NAN);
+            scratch.work.sums.fill(f32::NAN);
             scratch.out.fill(f32::NAN);
             let mut got = Vec::with_capacity(want.len());
             weights
@@ -15863,5 +15876,46 @@ mod whole_write_tests {
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&got), bits(&want), "{w}x{h}->{out_w}x{out_h}");
         }
+    }
+
+    /// Refusals mid-clip (bad source length or invalid strip) leave `scratch.out`
+    /// intact with its capacity and give bit-exact output on the next good frame.
+    #[test]
+    fn torch_aa_scratch_keeps_out_capacity_and_bits_after_mid_clip_refusal() {
+        let weights = super::TorchAaBicubicWeights::new(64, 48, 32, 32).unwrap();
+        let raw_a: Vec<u8> = (0..(64 * 48 * 3))
+            .map(|i| ((i * 19 + 3) & 0xff) as u8)
+            .collect();
+        let raw_b: Vec<u8> = (0..(64 * 48 * 3))
+            .map(|i| ((i * 29 + 11) & 0xff) as u8)
+            .collect();
+        let want_b = super::resize_bicubic_torch_aa_f32(&raw_b, 64, 48, 32, 32).unwrap();
+        let mut scratch = super::TorchAaScratch::default();
+
+        weights
+            .resize_strips_with_scratch(&raw_a, 16, &mut scratch, |_| {})
+            .unwrap();
+        let out_cap = scratch.out.capacity();
+        assert!(out_cap >= 16 * 32 * 3);
+
+        // Both error paths return before `scratch.out` is taken.
+        assert!(matches!(
+            weights.resize_strips_with_scratch(&raw_a[..raw_a.len() - 3], 16, &mut scratch, |_| {}),
+            Err(super::TransformError::ShapeError(_))
+        ));
+        assert_eq!(scratch.out.capacity(), out_cap);
+        assert!(matches!(
+            weights.resize_strips_with_scratch(&raw_a, 0, &mut scratch, |_| {}),
+            Err(super::TransformError::ShapeError(_))
+        ));
+        assert_eq!(scratch.out.capacity(), out_cap);
+
+        let mut got_b = Vec::with_capacity(want_b.len());
+        weights
+            .resize_strips_with_scratch(&raw_b, 16, &mut scratch, |s| got_b.extend_from_slice(s))
+            .unwrap();
+        assert_eq!(scratch.out.capacity(), out_cap);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got_b), bits(&want_b));
     }
 }
