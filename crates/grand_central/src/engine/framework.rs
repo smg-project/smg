@@ -2659,7 +2659,7 @@ impl Buffers {
     {
         self.before_soft.clear();
         self.before_soft.extend_from_slice(&self.kept);
-        if needs_index(facts.tried, cx.excluded) && self.kept.len() > NOT_TRIED_INDEX_MIN_KEPT {
+        if needs_index(facts.tried, cx.excluded) {
             self.retain_soft_indexed(soft, facts, candidates, cx);
         } else {
             soft.retain(facts, candidates, cx, &mut self.kept);
@@ -2683,11 +2683,19 @@ impl Buffers {
     {
         let filter: &dyn Filter = &**soft;
         if (filter as &dyn Any).is::<NotTried>() {
+            if self.kept.len() > NOT_TRIED_INDEX_MIN_KEPT {
+                self.exclusions.retain_not_tried(
+                    facts.tried,
+                    cx.excluded,
+                    candidates,
+                    &mut self.kept,
+                );
+                return;
+            }
             self.exclusions
-                .retain_not_tried(facts.tried, cx.excluded, candidates, &mut self.kept);
-        } else {
-            filter.retain(facts, candidates, cx, &mut self.kept);
+                .reserve(facts.tried.len(), cx.excluded.len());
         }
+        filter.retain(facts, candidates, cx, &mut self.kept);
     }
 
     /// The one row `number` reaches among the rows kept, left as the set's

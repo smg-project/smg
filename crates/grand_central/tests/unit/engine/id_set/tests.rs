@@ -1428,3 +1428,90 @@ fn lead_miss_reserves_without_filling_table() {
         "healthy lead row must prepare the exclusion table once"
     );
 }
+
+#[test]
+fn staged_not_tried_below_threshold_reserves_without_filling_table() {
+    #[derive(Debug)]
+    struct NarrowOnFirst;
+
+    impl Filter for NarrowOnFirst {
+        fn name(&self) -> &'static str {
+            "narrow-on-first"
+        }
+
+        fn soft(&self) -> bool {
+            true
+        }
+
+        fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            facts.seed != 1 || c.position < 8
+        }
+    }
+
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter("narrow-on-first", || Box::new(NarrowOnFirst))
+        .expect("a free filter name");
+    let spec: PolicySpec = serde_yaml::from_str(
+        r#"apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  main:
+    filter: [healthy, narrow-on-first, not-tried]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: main
+"#,
+    )
+    .expect("spec parses");
+    let applied = AppliedSpec::validate_in(&spec, &stages, &[]).expect("spec validates");
+
+    let candidates = pool(16);
+    let excluded: Vec<WorkerId> = candidates[8..16].iter().map(|c| c.id).collect();
+    let cx = Constraints {
+        excluded: &excluded,
+        ..Constraints::default()
+    };
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+
+    let first_facts = RequestFacts {
+        seed: 1,
+        ..RequestFacts::default()
+    };
+    let before = id_set_fill_count();
+    let first = applied
+        .engine()
+        .decide(&first_facts, &pool_facts, &candidates, &cx, &mut scratch);
+    let first_pick = first.pick().expect("rows 0..8 survive");
+    assert!(first_pick.targets.first().expect("a target").position < 8);
+    assert_eq!(first_pick.trace.survivors.get(), Some(8));
+    assert_eq!(
+        id_set_fill_count() - before,
+        0,
+        "staged not-tried at or below threshold must reserve without filling"
+    );
+
+    let second_facts = RequestFacts {
+        seed: 2,
+        ..RequestFacts::default()
+    };
+    let before = id_set_fill_count();
+    let second =
+        applied
+            .engine()
+            .decide(&second_facts, &pool_facts, &candidates, &cx, &mut scratch);
+    let second_pick = second.pick().expect("rows 0..8 survive");
+    assert!(second_pick.targets.first().expect("a target").position < 8);
+    assert_eq!(second_pick.trace.survivors.get(), Some(8));
+    assert_eq!(
+        id_set_fill_count() - before,
+        1,
+        "staged not-tried above threshold must prepare the exclusion table once"
+    );
+}

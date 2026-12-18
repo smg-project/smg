@@ -27,7 +27,7 @@ use smg_grand_central::{
         Filter, Identity, LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource,
         Target, WorkerId,
     },
-    stages::{Lifecycle, NotTried},
+    stages::{Lifecycle, NotTried, StageRegistry},
     store::{
         identity, GatewayId, Hand, LeaseRecord, LeaseState, MembershipChange, MemoryStore,
         PickRecord, Position, Registrant, WorkerFacts, WorkerRow, WorkerStatus,
@@ -678,6 +678,62 @@ fn a_lead_miss_to_lead_hit_with_large_exclusions_allocates_nothing_after_warmup(
             "{preset} (keyed={keyed}): lead miss to lead hit allocated exclusion storage"
         );
     }
+}
+
+#[test]
+fn a_staged_not_tried_pass_allocates_nothing_when_rows_cross_index_threshold() {
+    #[derive(Debug)]
+    struct NarrowOnFirst;
+
+    impl Filter for NarrowOnFirst {
+        fn name(&self) -> &'static str {
+            "narrow-on-first"
+        }
+
+        fn soft(&self) -> bool {
+            true
+        }
+
+        fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            facts.seed != 1 || c.position < 8
+        }
+    }
+
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter("narrow-on-first", || Box::new(NarrowOnFirst))
+        .expect("a free filter name");
+    let profile = serde_yaml::from_str(
+        "filter: [healthy, narrow-on-first, not-tried]\nscore: [least-load]\npick: best",
+    )
+    .expect("staged profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate_in(&stages, &[])
+        .expect("staged profile validates");
+
+    let mut view = fleet(16);
+    for row in &mut view {
+        row.health.healthy = true;
+    }
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[8..16];
+    let mut scratch = Scratch::new();
+
+    // First decision: soft host filter keeps 8 rows, so `not-tried` scans linearly.
+    let first = engine.decide(&facts(1), &pool(16), &view, &cx, &mut scratch);
+    let pick = first.pick().expect("rows 0..8 survive");
+    assert!(pick.targets.first().expect("a target").position < 8);
+
+    // Second decision: soft host filter keeps all 16 rows, crossing the index threshold.
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&facts(2), &pool(16), &view, &cx, &mut scratch));
+    let pick = decision.pick().expect("rows 0..8 survive");
+    assert!(pick.targets.first().expect("a target").position < 8);
+    assert_eq!(
+        allocations, 0,
+        "staged not-tried allocated exclusion storage when kept rows crossed index threshold"
+    );
 }
 
 #[test]
