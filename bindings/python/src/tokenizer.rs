@@ -834,7 +834,7 @@ fn refuse_media(messages: &[ChatMessage]) -> Result<(), Failure> {
 
 /// Render one chat completion request (JSON text) as serving does, up to the
 /// tokenize step: the HTTP layer's steps (deserialize, normalize: the
-/// provider profile's rewrites, the deprecated fields, the `tool_choice`
+/// deprecated fields, the provider profile's rewrites, the `tool_choice`
 /// default; validate), the gRPC router's refusal of output other than text,
 /// this binding's own refusals of what a tokenizer cannot reproduce (a model
 /// of the `gpt_oss` table, media content), then the chat preparation
