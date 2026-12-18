@@ -97,6 +97,7 @@ mod request_match;
 mod request_sharing;
 #[cfg(feature = "in-process")]
 mod series;
+mod stage_run;
 mod vetoed;
 
 #[cfg(feature = "in-process")]
@@ -123,6 +124,10 @@ pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
 pub(crate) use series::{render_hosts, render_spec};
+use stage_run::{
+    combine_stages, keep_folded_rows, retain_rows, retain_soft_stage, STAGE_BATCH,
+    STAGE_BATCH_MAX_ROWS,
+};
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
@@ -235,7 +240,7 @@ pub trait Filter: Any + Send + Sync + Debug {
         cx: &Constraints<'_>,
         kept: &mut Vec<u32>,
     ) {
-        kept.retain(|&i| self.keep(facts, &candidates[i as usize], cx));
+        retain_rows(kept, candidates, |c| self.keep(facts, c, cx));
     }
 }
 
@@ -2769,9 +2774,14 @@ impl Buffers {
         fn room<T>(buffer: &mut Vec<T>, rows: usize) {
             buffer.reserve(rows.saturating_sub(buffer.len()));
         }
+        let stage_rows = if rows <= STAGE_BATCH_MAX_ROWS {
+            rows.saturating_mul(STAGE_BATCH)
+        } else {
+            rows
+        };
         room(&mut self.kept, rows);
         room(&mut self.scores, rows);
-        room(&mut self.stage, rows);
+        room(&mut self.stage, stage_rows);
         room(&mut self.before_soft, rows);
         self.room = rows;
     }
@@ -3065,52 +3075,7 @@ fn combine(
     scores: &mut Vec<f32>,
     stage: &mut Vec<f32>,
 ) -> TieBand {
-    scores.clear();
-    scores.resize(kept.len(), 0.0);
-    if profile.scorers.is_empty() {
-        return TieBand::NORMALIZED;
-    }
-    if let [weighted] = profile.scorers.as_slice() {
-        // One stage whose share is the whole sum writes the scores where
-        // they stand: each value and the band are the sum's own terms, a
-        // zero plus the stage's clamped value.
-        if weighted.weight > 0.0 && weighted.sole_share() == 1.0 {
-            let stage_band = weighted.scorer.score(facts, candidates, kept, scores);
-            debug_assert!(
-                bandless(weighted, stage_band),
-                "{} orders nothing and returned a band",
-                weighted.scorer.name()
-            );
-            for sum in scores.iter_mut() {
-                *sum = 0.0 + sum.clamp(0.0, 1.0);
-            }
-            return TieBand(0.0 + stage_band.0.clamp(0.0, 1.0));
-        }
-    }
-    // The sum of one weight above zero is that weight, so one stage's share
-    // below is its [`WeightedScorer::sole_share`], the value tested above.
-    let total: f32 = profile.scorers.iter().map(|w| w.weight).sum();
-    let norm = if total > 0.0 { 1.0 / total } else { 1.0 };
-    let mut band = 0.0f32;
-    for weighted in &profile.scorers {
-        stage.clear();
-        stage.resize(kept.len(), 0.0);
-        let stage_band = weighted.scorer.score(facts, candidates, kept, stage);
-        // Among its leading ranks a decision by rank does not ask a stage
-        // that orders nothing, so the band of one is none here too
-        // ([`ScoreSpread::Alike`]).
-        debug_assert!(
-            bandless(weighted, stage_band),
-            "{} orders nothing and returned a band",
-            weighted.scorer.name()
-        );
-        let share = weighted.weight * norm;
-        band += share * stage_band.0.clamp(0.0, 1.0);
-        for (sum, s) in scores.iter_mut().zip(stage.iter()) {
-            *sum += share * s.clamp(0.0, 1.0);
-        }
-    }
-    TieBand(band)
+    combine_stages(profile, facts, candidates, kept, scores, stage)
 }
 
 /// The scorers and the picker over the survivors in `buf.kept`: the one place
@@ -3705,6 +3670,7 @@ fn filter(
     } = set;
     // Once, ahead of the three ways the set opens ([`Buffers::keep_none`]).
     buf.keep_none();
+    let mut intact = false;
     match class {
         // A side held to places opens with those of them its classes keep:
         // a class opens no row outside them.
@@ -3750,12 +3716,16 @@ fn filter(
             }
         }
         // Every row: the places were asked by the arm above, once.
-        None => buf.keep_rows(0..candidates.len() as u32),
+        None => {
+            buf.keep_rows(0..candidates.len() as u32);
+            intact = true;
+        }
     }
     if buf.is_empty() {
         return Some(NO_STAGE);
     }
     if let Some(p) = partnered {
+        intact = false;
         match only(p) {
             Some(one) => buf.retain(|i| candidates[i as usize].pair_class == one),
             None => buf.retain(|i| classed(p, candidates[i as usize].pair_class)),
@@ -3765,6 +3735,7 @@ fn filter(
         }
     }
     if encode {
+        intact = false;
         buf.retain(|i| candidates[i as usize].ec_compatible);
         if buf.is_empty() {
             return Some(EC_COMPATIBLE);
@@ -3774,14 +3745,22 @@ fn filter(
             return Some(VISION);
         }
     }
-    for hard in profile.filters.iter().filter(|f| !f.soft()) {
-        buf.retain_by(&**hard, facts, candidates, cx);
+    let mut has_soft = false;
+    for filter in &profile.filters {
+        if filter.soft() {
+            has_soft = true;
+            continue;
+        }
+        buf.retain_by(&**filter, facts, candidates, cx);
         if buf.is_empty() {
-            return Some(vetoed::emptied(hard.name(), profile, facts, cx, buf, set));
+            return Some(vetoed::emptied(filter.name(), profile, facts, cx, buf, set));
         }
     }
-    for soft in profile.filters.iter().filter(|f| f.soft()) {
-        buf.retain_soft(soft, facts, candidates, cx);
+    if has_soft {
+        intact &= buf.kept_all(candidates.len());
+        for soft in profile.filters.iter().filter(|f| f.soft()) {
+            retain_soft_stage(buf, soft, facts, candidates, cx, &mut intact);
+        }
     }
     None
 }
@@ -5554,23 +5533,7 @@ fn keep_folded(
         !places::stated(cx),
         "a request held to places is the staged pass's"
     );
-    kept.clear();
-    if tests.masked(cx) {
-        if cx.stalled.len() < candidates.len() {
-            for (i, c) in (0u32..).zip(candidates) {
-                if tests.keeps(facts, c, cx) && !cx.masks(i) {
-                    kept.push(i);
-                }
-            }
-        }
-    } else {
-        for (i, c) in (0u32..).zip(candidates) {
-            if tests.keeps(facts, c, cx) {
-                kept.push(i);
-            }
-        }
-    }
-    !kept.is_empty()
+    keep_folded_rows(tests, facts, candidates, cx, kept)
 }
 
 /// [`keep_folded`] for a request its host holds to places: the one pass
