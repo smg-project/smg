@@ -172,7 +172,7 @@ fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
 
 /// Resolve the API key to use for model discovery.
 ///
-/// Priority: per-provider env var > config.api_key > None (wildcard).
+/// Priority: per-provider env var (when the URL host matches) > config.api_key > None (wildcard).
 fn resolve_discovery_api_key(
     provider: Option<&ProviderType>,
     url: &str,
@@ -285,10 +285,6 @@ impl StepExecutor<WorkerWorkflowData> for DiscoverModelsStep {
         );
 
         if discovery_key.is_none() {
-            if !config.models.all().is_empty() {
-                context.data.model_cards = config.models.all().to_vec();
-                return Ok(StepResult::Success);
-            }
             info!(
                 "No API key provided for {} - using wildcard mode (accepts any model). \
                  User's Authorization header will be forwarded to backend.",

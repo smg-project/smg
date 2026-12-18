@@ -263,7 +263,8 @@ fn external_inventory_requested(query: Option<&str>) -> Result<bool, String> {
 
 /// Use `spec.models` because lazy discovery can replace `worker.models()` with one caller's
 /// catalogue. Local cards and aliases win id collisions. Fill only missing providers on copies.
-/// As in admission, `provider_of` uses the worker spec's provider, then its URL.
+/// As in admission, `provider_of` uses the worker spec's provider, then its URL. External
+/// endpoint registration omits the spec provider even if declared, leaving only the URL.
 /// If neither card nor worker identifies a provider, OpenAI reports `self_hosted`.
 fn registered_inventory_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     let mut cards = listed_cards(registry);

@@ -228,7 +228,7 @@ impl<'a> WorkerSelector<'a> {
             .cloned()
             .collect();
         let candidates = match &req.router {
-            Some(router) => filter_by_router(workers, router, req.model_id),
+            Some(router) => filter_by_router(workers, router),
             None => workers,
         };
         candidates
@@ -275,7 +275,7 @@ impl<'a> WorkerSelector<'a> {
             .cloned()
             .collect();
         let candidates = match &req.router {
-            Some(router) => filter_by_router(workers, router, req.model_id),
+            Some(router) => filter_by_router(workers, router),
             None => workers,
         };
         candidates.iter().any(|w| {
@@ -333,24 +333,23 @@ impl<'a> WorkerSelector<'a> {
 fn filter_by_router(
     workers: Vec<Arc<dyn Worker>>,
     router: &ExternalRouterSpec,
-    model_id: &str,
 ) -> Vec<Arc<dyn Worker>> {
-    let mut first_provider = None;
+    let mut first_provider: Option<Option<ProviderType>> = None;
     let has_multiple_providers = workers.iter().any(|w| {
-        let provider = (w.default_provider(), w.provider_for_model(model_id));
+        let provider = w.default_provider().cloned();
         match first_provider {
             None => {
                 first_provider = Some(provider);
                 false
             }
-            Some(first) => first != provider,
+            Some(ref first) => *first != provider,
         }
     });
 
     if has_multiple_providers {
         workers
             .into_iter()
-            .filter(|w| router.takes(w.provider_for_model(model_id)))
+            .filter(|w| router.takes(w.default_provider()))
             .collect()
     } else {
         workers
@@ -1197,48 +1196,5 @@ mod tests {
         );
         assert_eq!(openai_seen.lock().expect("openai lock").len(), 1);
         assert_eq!(anthropic_seen.lock().expect("anthropic lock").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_mixed_fleet_routes_per_model_provider_overrides_on_an_unnamed_proxy() {
-        let registry = WorkerRegistry::new();
-        registry.register_or_replace(provider_worker(
-            "https://api.openai.com",
-            "openai",
-            "gpt-4o",
-        ));
-        let proxy_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
-            "url": "https://proxy.internal",
-            "runtime_type": "external",
-            "models": [{"id": "claude-3-5-sonnet", "provider": "anthropic"}],
-        }))
-        .expect("proxy spec");
-        registry.register_or_replace(Arc::new(
-            BasicWorkerBuilder::from_spec(proxy_spec)
-                .health_config(no_health_check())
-                .build(),
-        ));
-
-        let picked = WorkerSelector::new(&registry)
-            .select_worker(&SelectWorkerRequest {
-                model_id: "claude-3-5-sonnet",
-                router: Some(known::ANTHROPIC),
-                ..Default::default()
-            })
-            .await
-            .expect("Anthropic router selects unnamed proxy serving a claude model");
-        assert_eq!(picked.url(), "https://proxy.internal");
-
-        let refused = WorkerSelector::new(&registry)
-            .select_worker(&SelectWorkerRequest {
-                model_id: "claude-3-5-sonnet",
-                router: Some(known::OPENAI),
-                ..Default::default()
-            })
-            .await;
-        assert!(
-            refused.is_err(),
-            "OpenAI router must not select an Anthropic-tagged model in a mixed fleet"
-        );
     }
 }
