@@ -1734,4 +1734,113 @@ mod tests {
         }
         assert_eq!(got, expected);
     }
+
+    /// Ragged clips must fail before admitting kernels to `KEPT_KERNELS` while
+    /// keeping `main`'s refusal order for empty, malformed, and zero-sided frames.
+    #[test]
+    fn ragged_video_clips_do_not_admit_kept_kernels_and_preserve_refusal_order() {
+        use crate::vision::transforms::kept_kernel_sizes;
+
+        let processor = MuseSparkVisionProcessor::from_preprocessor_config(&video_config());
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let alt = pattern_rgb(321, 241, 1);
+
+        // 2nd, 3rd, and last frame mismatched across both video entries.
+        for (src, prefix_len) in [((643u32, 361u32), 1usize), ((645, 361), 2), ((647, 361), 4)] {
+            let main_rgb = pattern_rgb(src.0 as usize, src.1 as usize, 3);
+            let mut rgb_frames: Vec<RgbFrameRef<'_>> = (0..prefix_len)
+                .map(|_| RgbFrameRef {
+                    width: src.0,
+                    height: src.1,
+                    data: &main_rgb,
+                })
+                .collect();
+            rgb_frames.push(RgbFrameRef {
+                width: 321,
+                height: 241,
+                data: &alt,
+            });
+            assert!(matches!(
+                processor.preprocess_video_rgb(&rgb_frames, &clip),
+                Err(TransformError::InconsistentShapes)
+            ));
+            let mut dyn_frames: Vec<DynamicImage> = (0..prefix_len)
+                .map(|_| {
+                    DynamicImage::ImageRgb8(
+                        RgbImage::from_raw(src.0, src.1, main_rgb.clone()).unwrap(),
+                    )
+                })
+                .collect();
+            dyn_frames.push(DynamicImage::ImageRgb8(
+                RgbImage::from_raw(321, 241, alt.clone()).unwrap(),
+            ));
+            assert!(matches!(
+                processor.preprocess_video(&dyn_frames, &clip),
+                Err(TransformError::InconsistentShapes)
+            ));
+            assert!(
+                !kept_kernel_sizes().iter().any(|&(s, _)| s == src),
+                "ragged clip admitted {src:?} into KEPT_KERNELS"
+            );
+        }
+
+        // Refusal order matches main: malformed frame 0 / zero side beat InconsistentShapes.
+        let zero_and_alt = [
+            RgbFrameRef {
+                width: 0,
+                height: 0,
+                data: &[],
+            },
+            RgbFrameRef {
+                width: 321,
+                height: 241,
+                data: &alt,
+            },
+        ];
+        assert!(matches!(
+            processor.preprocess_video_rgb(&zero_and_alt, &clip),
+            Err(TransformError::ShapeError(_))
+        ));
+        let ragged_short = [
+            RgbFrameRef {
+                width: 643,
+                height: 361,
+                data: &alt,
+            },
+            RgbFrameRef {
+                width: 321,
+                height: 241,
+                data: &alt,
+            },
+        ];
+        assert!(matches!(
+            processor.preprocess_video_rgb(&ragged_short, &clip),
+            Err(TransformError::ShapeError(_))
+        ));
+        assert!(matches!(
+            processor.preprocess_video_rgb(&[], &clip),
+            Err(TransformError::EmptyBatch)
+        ));
+
+        // Positive control: a valid uniform 2-frame clip does admit its kernel key on x86-64.
+        let valid_rgb = pattern_rgb(649, 361, 7);
+        let valid = [
+            RgbFrameRef {
+                width: 649,
+                height: 361,
+                data: &valid_rgb,
+            },
+            RgbFrameRef {
+                width: 649,
+                height: 361,
+                data: &valid_rgb,
+            },
+        ];
+        processor.preprocess_video_rgb(&valid, &clip).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        assert!(
+            kept_kernel_sizes().iter().any(|&(s, _)| s == (649, 361)),
+            "valid 2-frame clip should admit its shared kernel key"
+        );
+    }
 }
