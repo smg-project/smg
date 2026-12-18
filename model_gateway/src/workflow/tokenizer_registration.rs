@@ -1109,23 +1109,31 @@ async fn load_tokenizer(
             .or(config.model_path.as_deref())
             == Some(source)
     });
-    let base_tokenizer = match load_from_source_with_tekken_config(
+    let base_tokenizer = match load_from_source_with_multimodal(
         source,
         chat_template,
         trust_remote_code,
     )
     .await
     {
-        Ok((tokenizer, mm_config)) => {
-            if let Some(cfg) = mm_config {
-                app_context
-                    .multimodal_config_registry
-                    .insert(tokenizer_id.to_string(), Arc::new(cfg));
-                info!(
-                    tokenizer_id = %tokenizer_id,
-                    tokenizer_name = %model_id,
-                    "Preloaded multimodal config from tekken.json snapshot"
-                );
+        Ok((tokenizer, preloaded)) => {
+            match preloaded {
+                PreloadedMultimodal::Config(cfg) => {
+                    app_context
+                        .multimodal_config_registry
+                        .insert(tokenizer_id.to_string(), cfg);
+                    info!(
+                        tokenizer_id = %tokenizer_id,
+                        tokenizer_name = %model_id,
+                        "Preloaded multimodal config from tekken.json snapshot"
+                    );
+                }
+                PreloadedMultimodal::PinnedHubSubdir { revision, subdir } => {
+                    app_context
+                        .multimodal_config_registry
+                        .register_pinned_hub_subdir(tokenizer_id.to_string(), revision, subdir);
+                }
+                PreloadedMultimodal::None => {}
             }
             tokenizer
         }
@@ -1151,21 +1159,30 @@ async fn load_tokenizer(
     Ok(with_optional_cache(base_tokenizer, cache_cfg))
 }
 
-/// Load a tokenizer from a local or Hub source and, for tekken-only
-/// checkpoints (`tekken.json` without `config.json`), derive its multimodal
-/// config from the tokenizer's resolved directory / pinned Hub snapshot.
-/// Derivation failures propagate so registration falls back to workers rather
-/// than publishing a tokenizer without its pinned media configuration.
-async fn load_from_source_with_tekken_config(
+enum PreloadedMultimodal {
+    Config(Arc<MultimodalModelConfig>),
+    PinnedHubSubdir { revision: String, subdir: String },
+    None,
+}
+
+/// Load a tokenizer from a local or Hub source and prepare its multimodal
+/// config registration state:
+/// - for tekken-only checkpoints (`ModelConfigSource::TekkenFile`), derive the
+///   multimodal config from that exact opened Tekken file (propagating errors
+///   into worker fallback);
+/// - for nested Hub checkpoints shipping `config.json` inside a subdirectory,
+///   carry the pinned `(revision, subdir)` so lazy `get_or_load` resolves that
+///   subdirectory rather than root filenames.
+async fn load_from_source_with_multimodal(
     source: &str,
     chat_template: Option<&str>,
     trust_remote_code: Option<bool>,
-) -> anyhow::Result<(Arc<dyn Tokenizer>, Option<MultimodalModelConfig>)> {
-    let loaded = load_from_source_with_dir(source, chat_template, trust_remote_code).await?;
-    let mm_config = if let Some(dir) = loaded.dir.filter(|_| !loaded.has_config_json) {
-        let tekken_path = dir.join("tekken.json");
-        if tekken_path.is_file() {
-            Some(
+) -> anyhow::Result<(Arc<dyn Tokenizer>, PreloadedMultimodal)> {
+    let loaded =
+        load_from_source_with_config_source(source, chat_template, trust_remote_code).await?;
+    let preloaded = match loaded.config_source {
+        factory::ModelConfigSource::TekkenFile(tekken_path) => {
+            PreloadedMultimodal::Config(Arc::new(
                 on_the_pool(move || multimodal_config_from_tekken(&tekken_path))
                     .await
                     .map_err(|e| {
@@ -1173,14 +1190,16 @@ async fn load_from_source_with_tekken_config(
                             "failed to derive multimodal config from tekken.json snapshot: {e}"
                         )
                     })?,
-            )
-        } else {
-            None
+            ))
         }
-    } else {
-        None
+        factory::ModelConfigSource::PinnedHubSubdir { revision, subdir } => {
+            PreloadedMultimodal::PinnedHubSubdir { revision, subdir }
+        }
+        factory::ModelConfigSource::ConfigJson | factory::ModelConfigSource::None => {
+            PreloadedMultimodal::None
+        }
     };
-    Ok((loaded.tokenizer, mm_config))
+    Ok((loaded.tokenizer, preloaded))
 }
 
 /// [`tokenizer_shares`] rereads files to check for reuse, avoiding a second parse on a hit.
@@ -1191,12 +1210,12 @@ async fn load_from_source(
     chat_template: Option<&str>,
     trust_remote_code: Option<bool>,
 ) -> anyhow::Result<Arc<dyn Tokenizer>> {
-    load_from_source_with_dir(source, chat_template, trust_remote_code)
+    load_from_source_with_config_source(source, chat_template, trust_remote_code)
         .await
         .map(|loaded| loaded.tokenizer)
 }
 
-async fn load_from_source_with_dir(
+async fn load_from_source_with_config_source(
     source: &str,
     chat_template: Option<&str>,
     trust_remote_code: Option<bool>,
@@ -1205,7 +1224,7 @@ async fn load_from_source_with_dir(
         let (source, chat_template) = (source.to_owned(), chat_template.map(str::to_owned));
         move || FilesRead::of(&source, chat_template.as_deref())
     };
-    let resolved: Arc<std::sync::Mutex<Option<(std::path::PathBuf, bool)>>> =
+    let resolved: Arc<std::sync::Mutex<Option<factory::ModelConfigSource>>> =
         Arc::new(std::sync::Mutex::new(None));
     let resolved_in_closure = Arc::clone(&resolved);
     let tokenizer = tokenizer_shares::shares(trust_remote_code)
@@ -1223,35 +1242,19 @@ async fn load_from_source_with_dir(
                     .await?
                 }
             };
-            if let Some(dir) = loaded.dir {
-                *resolved_in_closure
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some((dir, loaded.has_config_json));
-            }
+            *resolved_in_closure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(loaded.config_source);
             Ok::<_, anyhow::Error>(loaded.tokenizer)
         })
         .await?;
-    let (dir, has_config_json) = match resolved.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        Some((dir, has_config_json)) => (Some(dir), has_config_json),
-        None => {
-            let path = std::path::Path::new(source);
-            if path.is_dir() {
-                (Some(path.to_path_buf()), path.join("config.json").exists())
-            } else if path.is_file() {
-                let dir = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| std::path::Path::new("."));
-                (Some(dir.to_path_buf()), dir.join("config.json").exists())
-            } else {
-                (None, false)
-            }
-        }
+    let config_source = match resolved.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(source) => source,
+        None => factory::local_model_config_source(source),
     };
     Ok(factory::LoadedTokenizer {
         tokenizer,
-        dir,
-        has_config_json,
+        config_source,
     })
 }
 

@@ -1,11 +1,9 @@
 #[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
-#[cfg(unix)]
-use std::path::Component;
 use std::{
     fmt, fs,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 
@@ -37,12 +35,113 @@ const MAX_HUB_FILE_BYTES: usize = 64 << 20;
 /// for is one the checkpoint does not ship, and the directory is complete without it. Any other
 /// failure (no answer, a 5xx, a denied token) fails the resolution, so the caller never reads an
 /// incomplete directory as a checkpoint without the file.
+const PROCESSOR_CONFIG_FILES: [&str; 4] = [
+    "preprocessor_config.json",
+    "image_preprocessing.json",
+    "video_preprocessor_config.json",
+    "processor_config.json",
+];
+
 pub async fn resolve_model_config_dir(source: &str) -> anyhow::Result<PathBuf> {
     resolve_within(source, HUB_FETCH_TIMEOUT).await
 }
 
+/// Resolve a Hub checkpoint's `config.json` and optional processor configs from
+/// `subdir` (`""` for the repository root) at the pinned commit `revision`.
+///
+/// Reuses files already standing under `snapshots/<revision>/<subdir>` (such as
+/// `config.json` fetched during tokenizer registration) without touching
+/// `refs/main`, and downloads any missing files from `/resolve/<revision>/...`.
+pub async fn resolve_pinned_model_config_dir(
+    source: &str,
+    revision: &str,
+    subdir: &str,
+) -> anyhow::Result<PathBuf> {
+    resolve_pinned_within(source, revision, subdir, HUB_FETCH_TIMEOUT).await
+}
+
 fn has_local_model_config(dir: &Path) -> bool {
     dir.join("config.json").exists() || dir.join("tekken.json").exists()
+}
+
+fn rfilename_in(subdir: &str, filename: &str) -> String {
+    if subdir.is_empty() {
+        filename.to_string()
+    } else {
+        format!("{subdir}/{filename}")
+    }
+}
+
+/// [`resolve_pinned_model_config_dir`] with each Hub fetch under `bound`.
+async fn resolve_pinned_within(
+    source: &str,
+    revision: &str,
+    subdir: &str,
+    bound: Duration,
+) -> anyhow::Result<PathBuf> {
+    if revision.is_empty() || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        anyhow::bail!("Invalid pinned revision '{revision}' for model '{source}'");
+    }
+    if !subdir.is_empty()
+        && !Path::new(subdir)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        anyhow::bail!("Invalid config subdirectory '{subdir}' for model '{source}'");
+    }
+
+    let api = build_api()?;
+    let pinned = Repo::with_revision(source.to_string(), RepoType::Model, revision.to_string());
+    let cache = Cache::from_env();
+    let snapshot_root = cache
+        .path()
+        .join(pinned.folder_name())
+        .join("snapshots")
+        .join(revision);
+    let repo = api.repo(pinned.clone());
+    let cache_repo = cache.repo(pinned);
+
+    let fetch_pinned = |rfilename: String| {
+        let api = &api;
+        let repo = &repo;
+        let cache_repo = &cache_repo;
+        let snapshot_root = &snapshot_root;
+        async move {
+            let direct = snapshot_root.join(&rfilename);
+            if direct.is_file() {
+                return Ok(direct);
+            }
+            fetch_into(api, repo, cache_repo, &rfilename).await
+        }
+    };
+
+    let config_rfilename = rfilename_in(subdir, "config.json");
+    let config_path = match tokio::time::timeout(bound, fetch_pinned(config_rfilename)).await {
+        Ok(Ok(path)) => path,
+        Ok(Err(error)) if is_absent(&error) || is_refused(&error) => {
+            return Err(unreadable(source, "config.json", error));
+        }
+        Ok(Err(error)) => return Err(HubFetchError::failed(source, "config.json", &error).into()),
+        Err(_) => return Err(HubFetchError::elapsed(source, "config.json", bound).into()),
+    };
+
+    for config_file in PROCESSOR_CONFIG_FILES {
+        let rfilename = rfilename_in(subdir, config_file);
+        match tokio::time::timeout(bound, fetch_pinned(rfilename)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) if is_absent(&error) => {}
+            Ok(Err(error)) if is_refused(&error) => {
+                return Err(unreadable(source, config_file, error));
+            }
+            Ok(Err(error)) => return Err(HubFetchError::failed(source, config_file, &error).into()),
+            Err(_) => return Err(HubFetchError::elapsed(source, config_file, bound).into()),
+        }
+    }
+
+    config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| anyhow::anyhow!("Invalid HF cache path for model '{source}'"))
 }
 
 /// [`resolve_model_config_dir`] with each Hub fetch under `bound`.
@@ -91,12 +190,7 @@ async fn resolve_within(source: &str, bound: Duration) -> anyhow::Result<PathBuf
     // proves nothing about access): the request's error, as on config.json. Any other failure,
     // an elapsed bound included, leaves the directory incomplete and fails the resolution; the
     // next one fetches the file again, the files already fetched coming from the cache.
-    for config_file in [
-        "preprocessor_config.json",
-        "image_preprocessing.json",
-        "video_preprocessor_config.json",
-        "processor_config.json",
-    ] {
+    for config_file in PROCESSOR_CONFIG_FILES {
         match tokio::time::timeout(bound, hub.fetch(config_file)).await {
             Ok(Ok(_)) => {}
             Ok(Err(error)) if is_absent(&error) => {}
@@ -130,20 +224,24 @@ struct HubRepo {
     cache: CacheRepo,
 }
 
+fn build_api() -> anyhow::Result<Api> {
+    let mut builder = ApiBuilder::from_env();
+    if let Ok(token) = std::env::var(HF_TOKEN_ENV) {
+        if !token.is_empty() {
+            builder = builder.with_token(Some(token));
+        }
+    }
+    builder
+        .build()
+        .context("Failed to build HuggingFace API client")
+}
+
 impl HubRepo {
     /// The Hub client from the environment (`HF_ENDPOINT`, `HF_HOME`, the
     /// cache's token file, `HF_TOKEN` over it) and the checkpoint `source`'s
     /// repository on it and in the cache.
     fn open(source: &str) -> anyhow::Result<Self> {
-        let mut builder = ApiBuilder::from_env();
-        if let Ok(token) = std::env::var(HF_TOKEN_ENV) {
-            if !token.is_empty() {
-                builder = builder.with_token(Some(token));
-            }
-        }
-        let api = builder
-            .build()
-            .context("Failed to build HuggingFace API client")?;
+        let api = build_api()?;
         let repo = api.model(source.to_string());
         // The client keeps its cache to itself; this one is the same cache,
         // read from `HF_HOME` the way the client reads it.
@@ -467,7 +565,8 @@ mod tests {
     #[cfg(unix)]
     use super::relative_path;
     use super::{
-        describe, is_absent, is_refused, resolve_within, HubFetchError, MAX_HUB_FILE_BYTES,
+        describe, is_absent, is_refused, resolve_pinned_within, resolve_within, HubFetchError,
+        MAX_HUB_FILE_BYTES,
     };
 
     /// hf-hub runs `error_for_status` on the answer.
@@ -1072,6 +1171,94 @@ mod tests {
         assert!(
             !fetched_tekken.load(Ordering::SeqCst),
             "cached snapshots/<sha>/tekken.json must be reused directly"
+        );
+    }
+
+    /// Resolving a pinned subdirectory reuses an already-cached nested
+    /// `config.json`, fetches nested processor configs at `/resolve/<sha>/<subdir>/...`,
+    /// ignores root 404s, and leaves `refs/main` untouched.
+    #[tokio::test]
+    async fn pinned_subdir_resolution_fetches_nested_config_and_processor_configs_at_pinned_commit()
+    {
+        let pp_body = br#"{"size":{"longest_edge":1024},"patch_size":16}"#;
+        let pp_path = format!("/resolve/{COMMIT}/tokenizer/preprocessor_config.json ");
+        let fetched_pp = Arc::new(AtomicBool::new(false));
+        let fetched_pp_bg = Arc::clone(&fetched_pp);
+        let fetched_cfg = Arc::new(AtomicBool::new(false));
+        let fetched_cfg_bg = Arc::clone(&fetched_cfg);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let head = request_head(&mut stream);
+                if head.contains("/config.json ") {
+                    fetched_cfg_bg.store(true, Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                } else if head.contains(&pp_path) && head.contains("bytes=0-0\r\n") {
+                    fetched_pp_bg.store(true, Ordering::SeqCst);
+                    let answer = format!(
+                        "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {COMMIT}\r\netag: \"pp-etag\"\r\n\
+                         content-range: bytes 0-0/{}\r\ncontent-length: 1\r\nconnection: close\r\n\r\n{{",
+                        pp_body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                } else if head.contains(&pp_path) {
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        pp_body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                    let _ = stream.write_all(pp_body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let home = tempfile::tempdir().expect("a cache directory");
+        let _env = HubEnv::set(home.path(), &endpoint);
+
+        // Seed tokenizer/config.json in the pinned snapshot (as written by tokenizer registration).
+        let nested = home
+            .path()
+            .join("hub/models--mistralai--nested-vision/snapshots")
+            .join(COMMIT)
+            .join("tokenizer");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("config.json"), r#"{"model_type":"mistral3"}"#).unwrap();
+
+        let dir = resolve_pinned_within(
+            "mistralai/nested-vision",
+            COMMIT,
+            "tokenizer",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("pinned subdir resolves");
+        assert_eq!(dir, nested);
+        assert!(
+            !fetched_cfg.load(Ordering::SeqCst),
+            "already-cached nested config.json must be reused"
+        );
+        assert!(
+            fetched_pp.load(Ordering::SeqCst),
+            "nested preprocessor_config.json must be fetched at pinned commit"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("preprocessor_config.json")).unwrap(),
+            pp_body
+        );
+        assert!(
+            !home
+                .path()
+                .join("hub/models--mistralai--nested-vision/refs/main")
+                .exists(),
+            "pinned subdir fetch must not write refs/main"
         );
     }
 }

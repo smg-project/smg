@@ -3148,3 +3148,259 @@ async fn hub_tekken_tokenizer_registration_preloads_multimodal_config_from_pinne
     assert_eq!(cached.config["spatial_merge_size"], 2);
     assert_eq!(cached.config["image_token_index"], 10);
 }
+
+/// Start a loopback Hub serving `files` at both `/resolve/<commit>/<name>` and
+/// `/resolve/main/<name>`, returning the endpoint URL.
+fn start_stub_hub_files(commit: &'static str, files: Vec<(&'static str, Vec<u8>)>) -> String {
+    use std::{
+        collections::HashMap,
+        io::{Read, Write},
+    };
+
+    let siblings: Vec<_> = files
+        .iter()
+        .map(|(name, _)| serde_json::json!({ "rfilename": name }))
+        .collect();
+    let listing = serde_json::json!({ "sha": commit, "siblings": siblings }).to_string();
+    let mut routes: HashMap<String, (&'static str, Vec<u8>)> = HashMap::new();
+    for (name, body) in files {
+        routes.insert(format!("/resolve/{commit}/{name}"), (name, body.clone()));
+        routes.insert(format!("/resolve/main/{name}"), (name, body));
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("");
+            if path.starts_with("/api/models/") {
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{listing}",
+                    listing.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+                continue;
+            }
+            let matched = routes
+                .iter()
+                .find(|(suffix, _)| path.ends_with(suffix.as_str()))
+                .map(|(_, entry)| entry);
+            let Some((name, body)) = matched else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+                continue;
+            };
+            if head
+                .to_ascii_lowercase()
+                .contains("\r\nrange: bytes=0-0\r\n")
+            {
+                let etag = name.replace('/', "-");
+                let answer = format!(
+                    "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {commit}\r\netag: \"{etag}\"\r\n\
+                     content-range: bytes 0-0/{}\r\ncontent-length: 1\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+                let _ = stream.write_all(&body[..1]);
+            } else {
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        }
+    });
+    endpoint
+}
+
+/// A Hub checkpoint that ships only `tokenizer/tekken.json` and
+/// `tokenizer/config.json` (plus optional `tokenizer/preprocessor_config.json`,
+/// no root configs) registers and resolves its multimodal config via
+/// `get_or_load` from the preserved pinned subdirectory rather than failing on
+/// root 404s.
+#[tokio::test]
+async fn nested_hub_tekken_with_adjacent_config_registers_and_resolves_via_get_or_load() {
+    use std::path::Path;
+
+    const COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const REPO: &str = "mistralai/nested-adjacent";
+
+    let tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 14,
+        "max_image_size": 1540,
+        "spatial_merge_size": 2,
+    })));
+    let nested_config =
+        br#"{"model_type":"mistral3","spatial_merge_size":2,"vision_config":{"patch_size":16,"image_size":1024}}"#;
+    let nested_pp = br#"{"size":{"longest_edge":1024},"patch_size":16}"#;
+    let endpoint = start_stub_hub_files(
+        COMMIT,
+        vec![
+            ("tokenizer/tekken.json", tekken.into_bytes()),
+            ("tokenizer/config.json", nested_config.to_vec()),
+            ("tokenizer/preprocessor_config.json", nested_pp.to_vec()),
+        ],
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let app_context = app_context(WorkerRegistry::new());
+    let entry = registered(&app_context, request("nested-adjacent", Path::new(REPO))).await;
+    assert!(
+        app_context
+            .multimodal_config_registry
+            .get(&entry.id)
+            .is_none(),
+        "nested config.json takes precedence; tekken defaults must not be preloaded"
+    );
+
+    let loaded = app_context
+        .multimodal_config_registry
+        .get_or_load(&entry.id, &entry.source)
+        .await
+        .expect("get_or_load must resolve the pinned nested tokenizer/ subdirectory");
+    assert_eq!(loaded.config["model_type"], "mistral3");
+    assert_eq!(loaded.config["vision_config"]["patch_size"], 16);
+    assert_eq!(loaded.config["vision_config"]["image_size"], 1024);
+    assert_eq!(
+        loaded
+            .preprocessor_config
+            .patch_size
+            .as_ref()
+            .and_then(|p| p.height),
+        Some(16)
+    );
+    assert!(
+        loaded.preprocessor_config.image_processor_type.is_none(),
+        "adjacent config.json + preprocessor_config.json keep HF Pixtral precedence"
+    );
+    assert!(
+        !home
+            .path()
+            .join("hub/models--mistralai--nested-adjacent/refs/main")
+            .exists(),
+        "pinned subdir resolution must not write refs/main"
+    );
+}
+
+/// A Hub checkpoint with root `config.json` and nested `tokenizer/tekken.json`
+/// (no `tokenizer/config.json`) retains root `config.json` precedence instead
+/// of deriving multimodal settings from Tekken.
+#[tokio::test]
+async fn nested_hub_tekken_with_root_config_falls_back_to_root_config_instead_of_tekken() {
+    use std::path::Path;
+
+    const COMMIT: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const REPO: &str = "mistralai/nested-root-cfg";
+
+    let tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 14,
+        "max_image_size": 1540,
+        "spatial_merge_size": 2,
+    })));
+    let root_config =
+        br#"{"model_type":"mistral3","spatial_merge_size":2,"vision_config":{"patch_size":16,"image_size":1024}}"#;
+    let endpoint = start_stub_hub_files(
+        COMMIT,
+        vec![
+            ("tokenizer/tekken.json", tekken.into_bytes()),
+            ("config.json", root_config.to_vec()),
+        ],
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let app_context = app_context(WorkerRegistry::new());
+    let entry = registered(&app_context, request("nested-root-cfg", Path::new(REPO))).await;
+    assert!(
+        app_context
+            .multimodal_config_registry
+            .get(&entry.id)
+            .is_none(),
+        "root config.json must suppress tekken derivation during registration"
+    );
+
+    let loaded = app_context
+        .multimodal_config_registry
+        .get_or_load(&entry.id, &entry.source)
+        .await
+        .expect("get_or_load must load the root config.json");
+    assert_eq!(loaded.config["model_type"], "mistral3");
+    assert_eq!(loaded.config["vision_config"]["patch_size"], 16);
+    assert_eq!(loaded.config["vision_config"]["image_size"], 1024);
+    assert!(
+        loaded.preprocessor_config.image_processor_type.is_none(),
+        "root config.json keeps HF Pixtral precedence over nested tekken.json"
+    );
+}
+
+/// Explicitly registering a Tekken file such as `tekken_240911.json` (or a
+/// non-Tekken `tokenizer.json`) derives multimodal config from that exact
+/// selected file and never fails on an unrelated malformed sibling `tekken.json`.
+#[tokio::test]
+async fn explicit_tekken_file_derives_from_selected_file_ignoring_malformed_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    // Unrelated malformed sibling `tekken.json` that must not be read.
+    std::fs::write(
+        dir.path().join("tekken.json"),
+        r#"{"image": {"image_patch_size": 0, "max_image_size": 1540}}"#,
+    )
+    .unwrap();
+    let selected = dir.path().join("tekken_240911.json");
+    std::fs::write(
+        &selected,
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 16,
+            "max_image_size": 1024,
+            "spatial_merge_size": 1,
+        }))),
+    )
+    .unwrap();
+
+    let app_context = app_context(WorkerRegistry::new());
+    let first = registered(&app_context, request("explicit-tekken-1", &selected)).await;
+    // Register a second name over the same file to also cover the TokenizerShares hit path.
+    let second = registered(&app_context, request("explicit-tekken-2", &selected)).await;
+
+    for entry in [&first, &second] {
+        let cached = app_context
+            .multimodal_config_registry
+            .get(&entry.id)
+            .expect("explicit tekken file must preload from selected file");
+        assert_eq!(cached.config["model_type"], "mistral3");
+        assert_eq!(cached.config["vision_config"]["patch_size"], 16);
+        assert_eq!(cached.config["vision_config"]["image_size"], 1024);
+        assert_eq!(cached.config["spatial_merge_size"], 1);
+    }
+
+    // Explicitly selecting a non-Tekken `tokenizer.json` beside the same
+    // malformed `tekken.json` also succeeds without touching `tekken.json`.
+    let hf_src = test_support::tokenizer_dir();
+    let hf_file = dir.path().join("tokenizer.json");
+    std::fs::copy(hf_src.path().join("tokenizer.json"), &hf_file).unwrap();
+    let hf_entry = registered(&app_context, request("explicit-hf", &hf_file)).await;
+    assert!(
+        app_context
+            .multimodal_config_registry
+            .get(&hf_entry.id)
+            .is_none(),
+        "explicit tokenizer.json must not derive from sibling tekken.json"
+    );
+}
