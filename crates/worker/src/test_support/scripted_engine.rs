@@ -53,6 +53,9 @@ pub enum Script {
         events: Box<Script>,
         loads: Box<Script>,
     },
+    /// Answers successive subscribe calls by zero-based call index, repeating
+    /// the last entry once exhausted.
+    Sequence(Vec<Script>),
 }
 
 /// An engine connection whose two pushed streams follow a [`Script`]: each
@@ -176,13 +179,24 @@ impl ServerStreamingService<SubscribeKvEventsRequest> for Answer {
         Box::pin(async move {
             let request = request.into_inner();
             let loads_only = request.loads_only;
-            engine.calls.lock().push((request, Instant::now()));
+            let call_index = {
+                let mut calls = engine.calls.lock();
+                let index = calls.len();
+                calls.push((request, Instant::now()));
+                index
+            };
             engine.called.notify_waiters();
             let mut active = &engine.script;
             let batches: Self::ResponseStream = loop {
                 match active {
                     Script::Split { events, loads } => {
                         active = if loads_only { loads } else { events };
+                    }
+                    Script::Sequence(scripts) => {
+                        let Some(next) = scripts.get(call_index).or_else(|| scripts.last()) else {
+                            return Err(Status::internal("empty Script::Sequence"));
+                        };
+                        active = next;
                     }
                     Script::Hang => std::future::pending().await,
                     Script::Refuse(status) => return Err(status.clone()),

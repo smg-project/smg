@@ -390,7 +390,7 @@ impl Streams {
         let lowest = lowest.expect("the rank 0 row's object");
         let ticket = self.host.enroll(&lowest, MODEL);
         let opened = self.host.open(ticket, &lowest, MODEL);
-        let (sink, row) = opened.into_feed().expect("the rank 0 row's feed");
+        let (sink, row) = opened.expect("the rank 0 row's feed");
         sink.resync(row, None, ResyncReason::Snapshot);
         [0, 1].map(|rank| sink.admit(row, rank, chunk(), &stored(rank)))
     }

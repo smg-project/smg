@@ -585,8 +585,9 @@ pub fn describe_series() {
     describe_gauge!(
         "smg_kv_events_unavailable",
         "1 while a worker's backend serves no KV events (SubscribeKvEvents answered \
-         UNIMPLEMENTED: the engine's publisher is off), 0 once the worker leaves, by \
-         worker. Cache-aware routing is blind to such a worker's cache"
+         UNIMPLEMENTED or FAILED_PRECONDITION: the engine's publisher is off or its \
+         relay failed to connect), 0 once events connect again or the worker leaves, \
+         by worker. Cache-aware routing is blind to such a worker's cache"
     );
     describe_counter!(
         "smg_kv_event_batches_total",

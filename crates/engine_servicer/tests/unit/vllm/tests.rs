@@ -3461,7 +3461,7 @@ async fn loads_only_streams_records_when_the_kv_relay_has_latched_failed() {
     model.kv_events_topic = "kv".to_string();
     let mut h = harness(model, None).await;
 
-    let status = tokio::time::timeout(
+    let status = match tokio::time::timeout(
         Duration::from_secs(5),
         h.client
             .subscribe_kv_events(common::SubscribeKvEventsRequest {
@@ -3471,10 +3471,35 @@ async fn loads_only_streams_records_when_the_kv_relay_has_latched_failed() {
     )
     .await
     .expect("events call resolves")
-    .map(|_| ())
-    .expect_err("latched relay refuses events subscription");
+    {
+        Err(status) => status,
+        Ok(response) => {
+            let mut stream = response.into_inner();
+            tokio::time::timeout(Duration::from_secs(5), stream.message())
+                .await
+                .expect("stream ends when relay dial fails")
+                .expect_err("failed relay terminates open events stream")
+        }
+    };
     assert_eq!(status.code(), Code::FailedPrecondition);
     assert!(status.message().contains("is down"), "{status}");
+
+    // Once the first attempt latched the failure (eager or lazy start),
+    // subsequent events subscriptions are refused immediately.
+    let latched = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest {
+                loads_only: false,
+                ..Default::default()
+            }),
+    )
+    .await
+    .expect("latched events call resolves")
+    .map(|_| ())
+    .expect_err("latched relay immediately refuses events subscription");
+    assert_eq!(latched.code(), Code::FailedPrecondition);
+    assert!(latched.message().contains("is down"), "{latched}");
 
     let mut stream = tokio::time::timeout(
         Duration::from_secs(5),

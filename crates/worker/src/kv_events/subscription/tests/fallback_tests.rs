@@ -42,19 +42,27 @@ async fn assert_falls_back_to_loads_only(events_script: Script, running_requests
     let weak_loads = Arc::downgrade(&load_sink);
     let weak_loads: Weak<dyn PushedLoadSink> = weak_loads;
     let sink = Arc::new(Said::default());
-    let (leave, leaving) = oneshot::channel();
+    let (leave, mut leaving) = oneshot::channel();
+    let task_worker = Arc::clone(&worker);
+    let task_sink = Arc::clone(&sink);
     #[expect(
         clippy::disallowed_methods,
         reason = "test awaits the spawned subscription task to completion"
     )]
-    let task = tokio::spawn(Rounds::subscription_loop(
-        Arc::clone(&worker),
-        worker.url().to_string(),
-        Some((Arc::clone(&sink), 7)),
-        "m".to_string(),
-        leaving,
-        Some(weak_loads),
-    ));
+    let task = tokio::spawn(async move {
+        let mut backoff = Backoff::new();
+        let url = task_worker.url().to_string();
+        Rounds::subscription_loop(
+            task_worker,
+            url,
+            Some((task_sink, 7)),
+            "m".to_string(),
+            &mut leaving,
+            Some(weak_loads),
+            &mut backoff,
+        )
+        .await;
+    });
 
     let received = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
@@ -118,6 +126,18 @@ async fn an_unimplemented_events_refusal_falls_back_to_loads_only() {
     .await;
 }
 
+/// Mid-stream `UNIMPLEMENTED` on the events role also falls back to `loads_only`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mid_stream_unimplemented_error_falls_back_to_loads_only() {
+    assert_falls_back_to_loads_only(
+        Script::Stream(vec![Err(Status::unimplemented(
+            "KV cache events not enabled",
+        ))]),
+        19,
+    )
+    .await;
+}
+
 /// Transient `INTERNAL` and `UNAVAILABLE` refusals keep retrying events without loads fallback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transient_internal_and_unavailable_refusals_keep_retrying_events_without_loads_fallback() {
@@ -136,19 +156,27 @@ async fn transient_internal_and_unavailable_refusals_keep_retrying_events_withou
         let weak_loads = Arc::downgrade(&load_sink);
         let weak_loads: Weak<dyn PushedLoadSink> = weak_loads;
         let sink = Arc::new(Said::default());
-        let (leave, leaving) = oneshot::channel();
+        let (leave, mut leaving) = oneshot::channel();
+        let task_worker = Arc::clone(&worker);
+        let task_sink = Arc::clone(&sink);
         #[expect(
             clippy::disallowed_methods,
             reason = "test awaits the spawned subscription task to completion"
         )]
-        let task = tokio::spawn(Rounds::subscription_loop(
-            Arc::clone(&worker),
-            worker.url().to_string(),
-            Some((Arc::clone(&sink), 7)),
-            "m".to_string(),
-            leaving,
-            Some(weak_loads),
-        ));
+        let task = tokio::spawn(async move {
+            let mut backoff = Backoff::new();
+            let url = task_worker.url().to_string();
+            Rounds::subscription_loop(
+                task_worker,
+                url,
+                Some((task_sink, 7)),
+                "m".to_string(),
+                &mut leaving,
+                Some(weak_loads),
+                &mut backoff,
+            )
+            .await;
+        });
 
         let requests = tokio::time::timeout(Duration::from_secs(2), engine.wait_calls(2))
             .await
