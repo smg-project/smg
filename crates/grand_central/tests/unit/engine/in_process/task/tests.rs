@@ -4,9 +4,10 @@ use std::{
     collections::HashMap,
     future::Future,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -629,4 +630,43 @@ async fn the_task_outlives_its_monitor_and_reads_the_next_one() {
         assert_eq!(place, 3, "seed {seed}: the monitor built afterwards");
     }
     task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn newest_if_returns_none_before_first_publication_and_when_unread() {
+    let engine = preset("power_of_two");
+    assert!(engine.loads.newest_if(true).is_none());
+    assert!(engine.loads.newest_if(false).is_none());
+    let (_feed, channel) = monitor(&reports(2, 0));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert!(engine.loads.newest_if(false).is_none());
+    assert!(engine.loads.newest_if(true).is_some());
+    task.abort();
+}
+
+#[test]
+fn newest_if_sees_first_publication_once_newest_does() {
+    let (_feed, mut channel) = monitor(&reports(2, 0));
+    let slots: Vec<super::Loads> = (0..50_000).map(|_| super::Loads::default()).collect();
+    let current = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                let loads = &slots[current.load(Ordering::Acquire)];
+                if loads.newest().is_some() {
+                    assert!(
+                        loads.newest_if(true).is_some_and(|guard| guard.is_some()),
+                        "newest() exposed the first snapshot while newest_if(true) still returned None"
+                    );
+                }
+            }
+        });
+        for (i, loads) in slots.iter().enumerate() {
+            current.store(i, Ordering::Release);
+            loads.keep(Some(&mut channel), |_| {});
+        }
+        done.store(true, Ordering::Release);
+    });
 }

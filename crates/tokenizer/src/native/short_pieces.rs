@@ -1,32 +1,15 @@
 //! A packed table from short pieces to their ids.
 //!
-//! The native encoder answers a piece from a cache before it runs the
-//! model's merges. A hash map from boxed bytes to boxed ids pays for a hit
-//! with a hash over the bytes, a probe, a pointer chase to the key for the
-//! comparison and a second one to the ids, and for a miss with two heap
-//! objects. Nearly every piece is short, so this table keys a piece of up to
-//! [`SHORT_PIECE_MAX_BYTES`] bytes as one `u128` (the bytes and the length:
-//! the comparison is one integer compare) and keeps up to four ids in the
-//! same 32-byte entry, two entries to a cache line and none across one, with
-//! linear probing over a power-of-two slot count. A byte per slot holds a tag
-//! of the key's hash (0 for an empty slot), so a probe walks a dense line of
-//! tags and reads an entry only where the tag agrees: a miss touches one
-//! line of tags where the entries would be a line each, and a clear is a
-//! memset of the tags alone. The encoder builds one table at load from the
-//! vocabulary, read by a thread for a piece it has not met; each thread keeps
-//! the pieces it met in a table of its own (see `native`), which starts at
-//! [`MIN_SLOTS`] and grows as the thread meets pieces (to
-//! `FIRST_GROWTH_SLOTS` at first, then by four up to `GROW_BY_FOUR_UP_TO`
-//! slots, by two above), up to the slots for the
-//! thread's share, so a thread that encodes little holds little. A thread's
-//! table grows in place: its slots are reserved up to
-//! [`THREAD_BACKING_SLOTS`] when it is made (reserved, not written: a page
-//! of the reservation is touched when a growth step extends the table over
-//! it), a growth step extends the table into the reservation and places the
-//! stored entries again where they stand, and only a table that outgrows
-//! the reservation moves to a new allocation; so a thread that encodes
-//! little touches little, and a thread that encodes much pays the pages of
-//! one table, not of every table it grew through.
+//! The native encoder answers a piece from a cache before it runs the model's merges. A hash map
+//! from boxed bytes to boxed ids pays for a hit with a hash, a probe and two pointer chases, and
+//! for a miss with two heap objects. Nearly every piece is short, so this table keys a piece of up
+//! to [`SHORT_PIECE_MAX_BYTES`] bytes as one `u128` (the bytes and the length: equality is one
+//! integer compare) and keeps up to four ids in the same 32-byte entry: two entries to a cache
+//! line, none across one. Linear probing over a power-of-two slot count.
+//!
+//! - A byte per slot holds a tag of the key's hash (0 for an empty slot). A probe walks a dense
+//!   line of tags and reads an entry only where the tag agrees: a miss touches one line of tags
+//!   where the entries would be a line each, and a clear is a memset of the tags alone.
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -50,37 +33,27 @@ const MAX_IDS: usize = 15;
 /// Fewest slots a table has, whatever it was sized for; a thread's table
 /// starts here and grows.
 pub(super) const MIN_SLOTS: usize = 64;
-/// Slots reserved for a thread's table when it is made: the size a thread
-/// reaches over its first few thousand pieces. The reservation is not
-/// written until a growth step extends the table into it, so a thread of
-/// few pieces touches the pages of its small table alone, and a thread that
-/// grows to the reservation touches its pages once, where growth through
-/// new tables touched every table's (measured: the tables grown through
-/// were 97 % of a cold call's page faults under threads).
+/// Slots reserved, not written, for a thread's table: the size it reaches over its first few
+/// thousand pieces. A growth step extends the table into the reservation, so a thread that grows
+/// to it touches its pages once, where growth through new tables touched every table's (measured:
+/// those tables were 97 % of a cold call's page faults under threads).
 pub(super) const THREAD_BACKING_SLOTS: usize = 16_384;
 
-/// Slots a thread's table grows to in its first step, inside its
-/// reservation: about 25 KiB written sooner, so that no step places the
-/// entries again at 192 stored pieces. A table without the reservation
-/// grows by four from the start.
+/// A thread table's first growth step, inside its reservation: about 25 KiB written sooner, so no
+/// step places entries again at 192 stored pieces. Without a reservation: by four from the start.
 const FIRST_GROWTH_SLOTS: usize = 1_024;
-/// Slots up to which a table grows by four at a time (the entries placed
-/// again over that growth are a fourth of what doublings place); above them
-/// it doubles. Above 4,096 slots the sizes are the ones doubling gives;
-/// up to it, a table that has just grown by four holds up to about 5.3
-/// slots per entry (four times the slots it had at its fill bound), at
-/// most 2,048 slots, about 66 KiB, more than doubling would, per thread.
+/// Slots up to which a table grows by four (fewer entries placed again than by doubling), above
+/// it by two. Just after a step by four a table holds up to about 5.3 slots per entry: at most
+/// 2,048 slots (about 66 KiB) more than doubling would, per thread.
 const GROW_BY_FOUR_UP_TO: usize = 4_096;
 /// The tag of an empty slot; a stored slot's tag has its high bit set.
 const EMPTY_TAG: u8 = 0;
-/// The two halves of a key are salted before they are multiplied, so a
-/// short piece (its high half is its length alone) still spreads over the
-/// slots.
+/// Salts for the two halves of a key before they are multiplied, so a short piece, whose high
+/// half is its length alone, still spreads over the slots.
 const LOW_SALT: u64 = 0x2545_F491_4F6C_DD1D;
 const HIGH_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
-/// `KEEP_LOW[n]` keeps the low `n` bytes of a sixteen-byte word: the mask
-/// of a piece of `n` bytes read as one word of the text around it (see
-/// [`ShortPieceKey::at`]).
+/// `KEEP_LOW[n]` keeps the low `n` bytes of a sixteen-byte word, for a piece read from the text
+/// around it (see [`ShortPieceKey::at`]).
 const KEEP_LOW: [u128; 16] = {
     let mut masks = [0u128; 16];
     let mut n = 1;
@@ -246,12 +219,11 @@ impl ShortPieceKey {
         Some(Self::of_window(window, len))
     }
 
-    /// The length of `start..end` when a key can stand for it, `1..=15`:
-    /// one test for an end before the start, an empty range and one too
-    /// long, since the length of an end before its start wraps past them
-    /// for every start a slice can index (`isize::MAX` at most). A start
-    /// within 15 of `usize::MAX` wraps back into `1..=15` (`usize::MAX..0`
-    /// gives 1); the caller's `get` of the text refuses it.
+    /// The length of `start..end` when a key can stand for it, `1..=15`: one test refuses an end
+    /// before the start, an empty range and one too long, since the length of an end before its
+    /// start wraps past `1..=15` for every start a slice can index (`isize::MAX` at most). A start
+    /// within 15 of `usize::MAX` wraps back into it (`usize::MAX..0` gives 1); the caller's `get`
+    /// of the text refuses that.
     fn len_between(start: usize, end: usize) -> Option<usize> {
         let len = end.wrapping_sub(start);
         (len.wrapping_sub(1) < SHORT_PIECE_MAX_BYTES).then_some(len)
@@ -293,7 +265,6 @@ impl ShortPieceKey {
         (hash >> 36) as usize & (parts - 1)
     }
 
-    /// The length of the piece the key stands for.
     #[cfg(test)]
     fn len(self) -> usize {
         (self.0 >> LENGTH_SHIFT) as usize & 0xF
@@ -463,7 +434,6 @@ impl ShortPieceTable {
         self.probes.load(Ordering::Relaxed)
     }
 
-    /// Resets the test-only probe counters.
     #[cfg(test)]
     pub(super) fn reset_probe_counts(&mut self) {
         self.probes.store(0, Ordering::Relaxed);
@@ -742,26 +712,21 @@ impl ShortPieceTable {
         }
     }
 
-    /// Stores a copy of `entry`, another table's entry for the key a probe
-    /// of this table has just missed, at the probe's vacancy, and answers
-    /// true: the key, the count and the inline ids of an entry read the same
-    /// in every table, so the copy is the insert. False, with nothing stored,
-    /// for an entry whose ids are in the other table's spill, for a table
-    /// grown since the probe or at its fill bound, and for a slot taken
-    /// since: [`Self::insert_at`] takes those. False as well where the copy
-    /// would make a run of [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots,
-    /// which [`Self::insert_at`] refuses too. As for [`Self::insert_at`],
-    /// the vacancy must be of this table as it is, with no [`Self::clear`]
-    /// between the probe that made it and this call: a cleared table keeps
-    /// its slots, and the copy would sit off its key's probe path.
-    // Keep this body separate from `Self::keep_empty`: delegating moves the
-    // `tags[slot]` check ahead of the inline-count and fill-bound checks,
-    // which grows `NativeEncoder::seeded` by 23 B and adds +1..+7 instructions
-    // on single-word and short-batch encodes (`llama-2` `one-qzx` +0.137 %,
-    // `256/cold` +0.032 %, `2k/cold` +0.014 %). Both bodies are held to the
-    // same refusals by `keep_and_keep_empty_share_every_refusal_and_store`.
-    // That test knows only the three refusals they share today: a refusal
-    // added to one body goes into the other and into the test as well.
+    /// Stores a copy of `entry`, another table's entry for the key a probe of this table has just
+    /// missed, at the probe's vacancy, and answers true: the key, the count and the inline ids of
+    /// an entry read the same in every table, so the copy is the insert. False, with nothing
+    /// stored, for an entry whose ids are in the other table's spill, for a table grown since the
+    /// probe or at its fill bound, and for a slot taken since ([`Self::insert_at`] takes those),
+    /// and where the copy would make a run of [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots,
+    /// which `insert_at` refuses too. As for `insert_at`, the vacancy must be of this table as it
+    /// is, with no [`Self::clear`] between the probe that made it and this call: a cleared table
+    /// keeps its slots, and the copy would sit off its key's probe path.
+    // Keep this body separate from `Self::keep_empty`: delegating moves the `tags[slot]` check
+    // ahead of the inline-count and fill-bound checks, which grows `NativeEncoder::seeded` by 23 B
+    // and adds 1 to 7 instructions on single-word and short-batch encodes (`llama-2` `one-qzx`
+    // +0.137 %). `keep_and_keep_empty_share_every_refusal_and_store` holds both bodies to the same
+    // refusals, but knows only the three they share: a refusal added to one body goes into the
+    // other and into the test as well.
     #[inline(always)]
     pub(super) fn keep(&mut self, vacancy: Vacancy, entry: &Entry) -> bool {
         let slot = vacancy.slot as usize;
@@ -809,17 +774,14 @@ impl ShortPieceTable {
         true
     }
 
-    /// Stores `ids` as the piece's encoding and answers true. A table at its
-    /// fill bound with fewer slots than `bound` entries take grows first
-    /// (in the steps of `grow`: more than doubling while small, up to
-    /// the slots for `bound`; every stored entry placed again, the spill
-    /// stays), so a table starts small and grows with use; at the bound it
-    /// refuses, as it does ids that are not 1..=15 in number, and
-    /// the piece is merged again on every encode. A piece already stored
-    /// keeps its ids (they are the model's for that piece either way). It
-    /// refuses as well a piece that would make a run of
-    /// [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots, as [`Self::insert_at`]
-    /// and [`Self::keep`] do.
+    /// Stores `ids` as the piece's encoding and answers true. A table at its fill bound with fewer
+    /// slots than `bound` entries take grows first (in the steps of `grow`, up to the slots for
+    /// `bound`; every stored entry is placed again, the spill stays), so a table starts small and
+    /// grows with use. At the bound it refuses, as it does ids that are not 1..=15 in number, and
+    /// the piece is merged again on every encode. A piece already stored keeps its ids (the model's
+    /// for that piece either way). It refuses as well a piece that would make a run of
+    /// [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots, as [`Self::insert_at`] and [`Self::keep`]
+    /// do.
     pub(super) fn insert(&mut self, key: ShortPieceKey, ids: &[u32], bound: usize) -> bool {
         #[cfg(test)]
         {
@@ -913,13 +875,11 @@ impl ShortPieceTable {
         self.len += 1;
     }
 
-    /// Grows the slots (in the first step to `FIRST_GROWTH_SLOTS` where the
-    /// table reserved them, else by four up to `GROW_BY_FOUR_UP_TO`, by two
-    /// above; to `most` at the most) in place, into the table's reservation
-    /// (past the reservation it moves, as a `Vec` does) and every stored
-    /// entry is placed again where it stands ([`Self::place_again`]). A tag
-    /// does not depend on the slot count, so the tags move with their
-    /// entries.
+    /// Grows the slots, at most to `most`: in the first step to `FIRST_GROWTH_SLOTS` where the
+    /// table reserved them, else by four up to `GROW_BY_FOUR_UP_TO`, by two above. In place, into
+    /// the reservation (past it the table moves, as a `Vec` does); every stored entry is placed
+    /// again where it stands ([`Self::place_again`]). A tag does not depend on the slot count, so
+    /// the tags move with their entries.
     fn grow(&mut self, most: usize) {
         let old = self.entries.len();
         let slots = if old == MIN_SLOTS && self.backing() >= FIRST_GROWTH_SLOTS {
@@ -936,21 +896,17 @@ impl ShortPieceTable {
         self.place_again(old);
     }
 
-    /// Places the entries stored in the first `old` slots again under the
-    /// current mask, in the table as it is: no second table, no copy of the
-    /// whole. One walk lifts each stored entry and probes it in from its new
-    /// home, which is the old home or the same slot of a later block of
-    /// `old` slots (the mask grew by whole bits). The walk starts at an
-    /// empty slot, so it cuts no run in two and comes to every entry after
-    /// its old home and the slots between them. A probe therefore meets
-    /// only slots that are final. Among the old slots those are the ones
-    /// the walk has passed: the slot just lifted ends the probe at the
-    /// latest, or the old slots' end does when the entry's run wrapped
-    /// around it, and the probe runs on into the next block. In a later
-    /// block only placed entries stand, each at or before the slot that
-    /// mirrors its old one, so no probe runs off the table's end before the
-    /// walk's last stretch, the slots ahead of its start, and one that does
-    /// comes back to the first old slots when the walk has passed them.
+    /// Places the entries of the first `old` slots again under the current mask, in the table as it
+    /// is. One walk lifts each stored entry and probes it in from its new home: the old home, or
+    /// the same slot of a later block of `old` slots (the mask grew by whole bits). The walk starts
+    /// at an empty slot, so it cuts no run in two, and it comes to every entry after its old home
+    /// and the slots between them. A probe therefore meets only final slots: among the old slots,
+    /// those the walk has passed (the slot just lifted ends the probe at the latest, or the old
+    /// slots' end does when the entry's run wrapped around it, and the probe runs on into the next
+    /// block); in a later block, placed entries only, each at or before the slot that mirrors its
+    /// old one. So no probe runs off the table's end before the walk's last stretch, the slots
+    /// ahead of its start, and one that does comes back to the first old slots when the walk has
+    /// passed them.
     fn place_again(&mut self, old: usize) {
         let start = self.tags[..old]
             .iter()
@@ -1024,9 +980,8 @@ pub(crate) struct ShortVocab {
     /// Whether the table took every piece of 1 to
     /// [`SHORT_PIECE_MAX_BYTES`] bytes the seed read.
     took_every: bool,
-    /// The bytes of the longest piece of the vocabulary, and of the longest
-    /// that starts with the prefix the seed was given, each at least
-    /// [`SHORT_PIECE_MAX_BYTES`]: no text longer is a piece of that kind.
+    /// Bytes of the longest piece, and of the longest that starts with the seed's prefix, each at
+    /// least [`SHORT_PIECE_MAX_BYTES`]: no longer text is a piece of that kind.
     longest: Longest,
 }
 
@@ -1342,9 +1297,8 @@ mod tests {
         }
     }
 
-    /// The key read from the text around a piece equals the key of the
-    /// piece on its own, for every length at every distance from the
-    /// text's end, and is `None` exactly where that is.
+    /// The key read from the text around a piece equals the piece's own key, for every length at
+    /// every distance from the text's end, and is `None` exactly where that is.
     #[test]
     fn a_key_read_from_the_text_equals_the_pieces_own_key() {
         let text: Vec<u8> = (0..40u8)
@@ -1363,10 +1317,8 @@ mod tests {
         assert_eq!(ShortPieceKey::at(&text, 5, 4), None);
     }
 
-    /// The key by the sixteen-byte read alone is the key read from the text
-    /// wherever sixteen bytes of the text remain from the piece's start on,
-    /// and `None` nearer the end, where [`ShortPieceKey::at`] reads the piece
-    /// on its own.
+    /// The sixteen-byte read alone gives the text's key wherever sixteen bytes remain from the
+    /// piece's start, and `None` nearer the end, where [`ShortPieceKey::at`] reads the piece alone.
     #[test]
     fn a_key_by_the_one_read_is_the_texts_key_or_none_near_the_end() {
         let text: Vec<u8> = (0..40u8)
@@ -1390,12 +1342,8 @@ mod tests {
         assert_eq!(ShortPieceKey::in_window(&text, 5, 4), None);
     }
 
-    /// The folded read answers as [`ShortPieceKey::at`] does on texts of 0
-    /// to 40 bytes, for every range whose ends lie at most two bytes past
-    /// the text (ranges that end before they start, empty, too long or past
-    /// the text, and pieces near the end of the text read on their own, one
-    /// to three bytes and more) and for six ranges that wrap around or end
-    /// far past it.
+    /// The folded read answers as [`ShortPieceKey::at`] on texts of 0 to 40 bytes, for every range
+    /// ending up to two bytes past the text, and six that wrap or end far past it.
     #[test]
     fn the_folded_read_answers_as_the_read_of_the_other_walks() {
         let edges = [
@@ -1429,10 +1377,8 @@ mod tests {
         }
     }
 
-    /// An entry is the one of a key whatever count it stores, and of no key
-    /// that differs from its own only in the length's highest bit, only in
-    /// the highest bit of a fifteen-byte piece (the bits nearest the count),
-    /// or only in the highest or the lowest bit of the key's low half.
+    /// An entry is its key's at every count, and no key's that differs only in the length's highest
+    /// bit, a fifteen-byte piece's highest bit, or the highest or lowest bit of the key's low half.
     #[test]
     fn an_entry_is_its_keys_at_every_count_and_no_key_next_to_it() {
         let long = key(&[0xFF; 15]);
@@ -1463,13 +1409,8 @@ mod tests {
         }
     }
 
-    /// The folded probe answers as [`ShortPieceTable::probe`] does. The
-    /// table holds pieces that probe from one slot, two of them with one
-    /// tag, pieces that probe from the last slot (their run wraps), pieces
-    /// alone in their slots, and entries whose ids are in the spill. A
-    /// stored piece is found in the same entry by both, and an absent one,
-    /// one of them with the tag of two stored pieces of its slot, misses at
-    /// the same vacancy.
+    /// The folded probe answers as [`ShortPieceTable::probe`] on pieces from one slot (two with one
+    /// tag), the last slot (the run wraps), alone, or spilled: same hit entry, same miss vacancy.
     #[test]
     fn the_folded_probe_answers_as_the_probe() {
         const BOUND: usize = 1 << 20;
@@ -1552,9 +1493,8 @@ mod tests {
         assert_eq!(fitted, [one.clone(), one, (128, 128, 128, ids)]);
     }
 
-    /// A vocabulary's short pieces answer with their ids from the table, a
-    /// short text that is no piece answers none without the map, and a
-    /// longer text is the map's to answer.
+    /// A vocabulary's short pieces answer from the table; a short text that is no piece answers
+    /// none without the map, and a longer text is the map's to answer.
     #[test]
     fn a_short_vocabulary_answers_its_pieces_and_sends_longer_texts_to_the_map() {
         let pieces: Vec<String> = (0..20_000)
@@ -1575,10 +1515,8 @@ mod tests {
         assert_eq!(vocab.id(long, |text| (text == long).then_some(7)), Some(7));
     }
 
-    /// The map is asked for a text up to the longest piece of its kind and
-    /// for none longer: a prefixed text is bounded by the longest prefixed
-    /// piece, any other by the longest piece of all; a vocabulary of short
-    /// pieces alone is bounded by the table's own length.
+    /// The map is asked up to the longest piece of a text's kind: the longest prefixed piece for
+    /// prefixed texts, else the longest of all; a short-only vocabulary, the table's own length.
     #[test]
     fn a_short_vocabulary_asks_the_map_up_to_its_longest_piece_of_a_kind() {
         let pieces = ["ab", "##cd", "a piece of 20 bytes.", "##of 17 bytes now"];
@@ -1625,9 +1563,8 @@ mod tests {
         asks
     }
 
-    /// The bounds are bytes, not characters: a piece beyond ASCII that is
-    /// the longest of all in bytes, and the longest prefixed one, are
-    /// asked of the map, and a text one byte longer is not.
+    /// The bounds are bytes, not characters: a piece beyond ASCII that is the longest of all, and
+    /// the longest prefixed one, are asked of the map; a text one byte longer is not.
     #[test]
     fn a_short_vocabulary_bounds_the_map_by_bytes_of_pieces_beyond_ascii() {
         let wide = "\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}\u{3b8}\u{3b9}";
@@ -1647,9 +1584,8 @@ mod tests {
         assert_eq!(asks(&vocab, &format!("##{}", "x".repeat(17)), true), 0);
     }
 
-    /// A piece that starts with the prefix bounds every text when it is the
-    /// longest of all: a word may start with the prefix's characters, and
-    /// such a start piece is asked of the map at that length.
+    /// A piece starting with the prefix bounds every text when it is the longest of all: a word may
+    /// start with the prefix's characters, so the piece is asked of the map at its length.
     #[test]
     fn a_prefixed_piece_longer_than_every_other_bounds_any_text() {
         let longest = "##abcdefghijklmnopqrst";
@@ -1681,10 +1617,8 @@ mod tests {
         assert_eq!(vocab.id("no piece", |_| None), None);
     }
 
-    /// A seed whose short pieces share one first slot past the run a probe
-    /// may read takes the pieces up to that run and refuses the rest; the
-    /// vocabulary answers the pieces it took from the table and the ones it
-    /// refused from the map.
+    /// A seed whose short pieces share one first slot past the run a probe may read: the vocabulary
+    /// answers the pieces the table took from it and the ones it refused from the map.
     #[test]
     fn a_seed_past_the_probe_run_answers_the_pieces_it_refused_from_the_map() {
         use super::super::PROBE_SLOTS;
@@ -1714,9 +1648,8 @@ mod tests {
         assert_eq!(vocab.id("no piece", |_| None), None);
     }
 
-    /// The bound of each kind is never below [`SHORT_PIECE_MAX_BYTES`]: a
-    /// short prefixed piece the table refused is asked of the map in a
-    /// vocabulary whose only longer piece has 16 bytes and no prefix.
+    /// The bound of each kind is never below [`SHORT_PIECE_MAX_BYTES`]: a short prefixed piece the
+    /// table refused is asked of the map when the only longer piece has 16 bytes and no prefix.
     #[test]
     fn a_refused_short_piece_is_asked_of_the_map_past_a_piece_of_16_bytes() {
         use super::super::PROBE_SLOTS;
@@ -1806,10 +1739,8 @@ mod tests {
         assert_eq!(table.spill.len(), 20);
     }
 
-    /// The lookup a loop keeps answers an entry with inline ids as
-    /// [`ShortPieceTable::lookup`] does. An entry with spilled ids comes
-    /// back with nothing appended and no vacancy, and a miss with the
-    /// vacancy the insert takes.
+    /// The loop's lookup answers an inline entry as [`ShortPieceTable::lookup`]; a spilled entry
+    /// gives nothing appended and no vacancy, a miss the vacancy the insert takes.
     #[test]
     fn an_inline_lookup_appends_inline_ids_and_hands_the_other_pieces_back() {
         let mut table = ShortPieceTable::for_entries(4);
@@ -1851,11 +1782,8 @@ mod tests {
         assert_eq!(table.len(), 1);
     }
 
-    /// A table: the fewest slots at first, grown at the fill bound
-    /// while `bound` entries take more slots (by four while small, by two
-    /// above `GROW_BY_FOUR_UP_TO`), every piece kept across the growths (the
-    /// spilled ones too), and at the slots for `bound` the fill bound refuses
-    /// and a probe still ends.
+    /// A table grows at the fill bound by four, up to the slots for `bound`, keeps every piece,
+    /// spilled too, and refuses at those slots' fill bound (at least `bound`); a probe still ends.
     #[test]
     fn a_table_starts_small_grows_by_four_then_doubles_and_refuses_at_its_bound() {
         let mut table = ShortPieceTable::for_entries(0);
@@ -2051,9 +1979,8 @@ mod tests {
         assert_eq!(ids_of(&table, b"a"), Some(vec![2]));
     }
 
-    /// A table keeps its slots through a clear for a bound they fit, and is
-    /// cut back to the slots for a bound that fell below them, inside the
-    /// reservation it keeps.
+    /// A clear keeps the slots for a bound they fit, and cuts a table back to the slots for a bound
+    /// that fell below them, inside the reservation it keeps.
     #[test]
     fn a_clear_for_a_smaller_bound_cuts_the_table_back() {
         let mut table = ShortPieceTable::new();
@@ -2080,9 +2007,8 @@ mod tests {
         assert_eq!(ids_of(&table, b"a"), Some(vec![2]));
     }
 
-    /// A thread's table grows through every step inside its reservation
-    /// without moving, every stored piece reads back after every step, and
-    /// the step past the reservation moves it.
+    /// A thread's table grows through every step inside its reservation without moving, reading
+    /// back every stored piece after each; the step past the reservation moves it.
     #[test]
     fn a_thread_table_grows_in_place_up_to_its_reservation_and_moves_past_it() {
         let mut table = ShortPieceTable::new();
@@ -2121,11 +2047,8 @@ mod tests {
         assert_eq!(table.slots(), ShortPieceTable::slots_for(100));
     }
 
-    /// A run that wrapped around the old slots' end is placed again whole,
-    /// in a step by four and in a thread table's first step: for homes that
-    /// stay behind that end, for homes at the grown table's end, where the
-    /// run wraps again, and for a run that mixes the two, the one a walk
-    /// from the first slot loses entries of.
+    /// A wrapped run is placed again whole, in a step by four and a first step: homes behind the
+    /// old end, at the grown end, and a mix (a walk from the first slot loses entries of it).
     #[test]
     fn a_run_wrapped_around_the_old_end_reads_back_after_growth() {
         for (slots, homes) in [
@@ -2201,9 +2124,8 @@ mod tests {
         }
     }
 
-    /// Linear probing with a random hash reads (1 + 1 / (1 - load)) / 2
-    /// slots per stored piece on average: 1.3 at three eighths full, 2.5 at
-    /// the fill bound. A table of words reads no more than that.
+    /// Linear probing with a random hash reads (1 + 1 / (1 - load)) / 2 slots per stored piece on
+    /// average: 1.3 at three eighths full, 2.5 at the fill bound. A table of words reads no more.
     #[test]
     fn a_table_of_words_is_read_in_as_few_probes_as_a_random_hash_would_take() {
         let mut table = ShortPieceTable::for_entries(150_000);
@@ -2223,10 +2145,8 @@ mod tests {
         }
     }
 
-    /// `keep` and `keep_empty` agree on every shared refusal (spill entry,
-    /// fill bound, and `PROBE_SLOTS` run) and store identical entries on
-    /// acceptance; `keep` also refuses a stale mask (even past the new end)
-    /// and a taken slot.
+    /// `keep` and `keep_empty` agree on every shared refusal (spill, fill bound, `PROBE_SLOTS` run)
+    /// and store identical entries; `keep` also refuses a stale mask and a taken slot.
     #[test]
     fn keep_and_keep_empty_share_every_refusal_and_store() {
         use crate::native::PROBE_SLOTS;
@@ -2318,13 +2238,8 @@ mod tests {
         assert!(!shrunk.keep(stale, &inline_entry));
     }
 
-    /// `ShortPieceKey::in_window` accepts lengths `1..=15` with at least 16
-    /// bytes remaining (rejecting empty, reversed, wrapped, `>= 16`-byte, and
-    /// tail ranges) and masks bytes past `end`; `ShortPieceTable::lookup_inline`
-    /// returns inline ids for `1..=4`, `Err(None)` for spilled entries, and
-    /// rejects every same-`(slot, tag)` colliding near-key differing in the
-    /// last byte, ASCII case, length alone (with a trailing zero byte), or a
-    /// prefix, forcing `Entry::holds` to decide each refusal.
+    /// `in_window` takes `1..=15` bytes with 16 remaining, masking past `end`; `lookup_inline`
+    /// gives `1..=4` inline ids, `Err(None)` for spilled, and refuses same-(slot, tag) near-keys.
     #[test]
     fn in_window_length_bounds_and_lookup_inline_folded_compare() {
         let mut buf = [0u8; 64];

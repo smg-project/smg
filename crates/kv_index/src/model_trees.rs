@@ -8,13 +8,12 @@ use rustc_hash::FxBuildHasher;
 use crate::{TenantId, TokenTree, Tree};
 
 /// The trees of one router, by model: a string tree for text prompts and a
-/// token tree for tokenized ones. A model's tree is made when the model is
-/// first seen and is never replaced, so a handle on it stays the model's
-/// tree.
+/// token tree for tokenized ones. A model's tree is made on first sight and
+/// never replaced, so a handle on it stays the model's tree.
 ///
 /// A tenant is a worker, by the name its router sends to. The owner bounds
 /// the trees ([`Self::evict_string_trees`], [`Self::evict_token_trees`]) and
-/// takes a worker that left out of them ([`Self::remove_tenant`],
+/// removes a worker that left ([`Self::remove_tenant`],
 /// [`Self::remove_tenants_from_model`]).
 #[derive(Debug)]
 pub struct ModelTrees {
@@ -24,13 +23,10 @@ pub struct ModelTrees {
     page_size: usize,
 }
 
-/// The per-model tree, created on first sight.
-///
-/// Reads first: `DashMap::entry` takes the shard's *exclusive* lock (and a
-/// `String` key allocation) on every call, and every request for a model lands
-/// on the same shard, so the selection hot path would serialize on it. A shared
-/// read plus an `Arc` clone is uncontended; only a model's first request pays
-/// for the insert.
+/// The per-model tree, created on first sight. Reads first: `DashMap::entry` takes the
+/// shard's *exclusive* lock (and allocates a `String` key) on every call, and every request
+/// for a model lands on the same shard, so they would serialize. A shared read plus an `Arc`
+/// clone is uncontended; only a model's first request pays for the insert.
 fn tree_for_model<V>(
     trees: &DashMap<String, Arc<V>, FxBuildHasher>,
     model_id: &str,
@@ -50,8 +46,7 @@ impl ModelTrees {
     /// No tree yet. A token tree made here holds pages of `page_size`
     /// tokens, one at least.
     pub fn new(page_size: usize) -> Self {
-        // Keyed by the operator's model ids and read on every request: the Fx
-        // hasher.
+        // Fx hasher: keys are the operator's model ids, read on every request.
         Self {
             string_trees: DashMap::with_hasher(FxBuildHasher),
             token_trees: DashMap::with_hasher(FxBuildHasher),
@@ -85,19 +80,16 @@ impl ModelTrees {
         })
     }
 
-    /// How many models have a string tree.
     pub fn string_tree_count(&self) -> usize {
         self.string_trees.len()
     }
 
-    /// How many models have a token tree.
     pub fn token_tree_count(&self) -> usize {
         self.token_trees.len()
     }
 
-    /// Every model's token tree, copied out: a pass of the owner's over the
-    /// trees holds no lock of this store, so a model's first tree is not
-    /// kept waiting behind it.
+    /// Every model's token tree, copied out so a pass over them holds no lock of
+    /// this store and a model's first tree is not kept waiting.
     pub fn token_trees(&self) -> Vec<Arc<TokenTree>> {
         self.token_trees
             .iter()
@@ -105,8 +97,7 @@ impl ModelTrees {
             .collect()
     }
 
-    /// Every model's string tree, copied out as [`Self::token_trees`]
-    /// copies the token trees.
+    /// Every model's string tree, copied out as [`Self::token_trees`] does.
     pub fn string_trees(&self) -> Vec<Arc<Tree>> {
         self.string_trees
             .iter()
@@ -115,10 +106,9 @@ impl ModelTrees {
     }
 
     /// Inserts the empty prompt for `tenant` in the two trees of `model_id`,
-    /// making them where the model is new. The string tree then holds the
-    /// tenant at its root and routes to it before it has served a request.
-    /// The token tree stores no prompt under one page, so it holds nothing
-    /// for the tenant yet.
+    /// making them if the model is new. The string tree then holds the tenant
+    /// at its root and routes to it before it has served a request. The token
+    /// tree stores no prompt under one page, so it holds nothing for the tenant yet.
     pub fn add_tenant(&self, model_id: &str, tenant: &str) {
         self.string_tree_or_new(model_id).insert_text("", tenant);
         self.token_tree_or_new(model_id).insert_tokens(&[], tenant);
@@ -128,8 +118,7 @@ impl ModelTrees {
     /// worker's tenant count never grows again, so size-based eviction alone
     /// would retain its subtree forever.
     pub fn remove_tenant(&self, tenant: &TenantId) {
-        // Both kinds are copied out: a purge can make three passes over a
-        // tree, and it runs under no lock of this store.
+        // Copied out: a purge can make three passes over a tree, under no lock of this store.
         for tree in self.string_trees() {
             tree.remove_tenant_all(tenant);
         }
