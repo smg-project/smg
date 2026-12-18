@@ -2668,4 +2668,168 @@ mod tests {
             );
         });
     }
+
+    /// Pins `Float16` wire road selection: float road under runtime AVX2+F16C,
+    /// table road when F16C is absent, compiled out, or off x86-64.
+    #[test]
+    fn float16_wire_selects_fast_write_floats_road_when_f16c_active() {
+        let processor = Phi3VisionProcessor::new();
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        let expect_fast = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c");
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        )))]
+        let expect_fast = false;
+
+        assert_eq!(has_fast_f16_write_floats(), expect_fast);
+        assert_eq!(
+            processor.tile_writer_for(EncoderDtype::Float16).is_none(),
+            expect_fast,
+            "Float16 must take write_floats iff AVX2+F16C runtime kernel is active"
+        );
+        assert!(processor.tile_writer_for(EncoderDtype::BFloat16).is_none());
+        assert!(processor.tile_writer_for(EncoderDtype::Float32).is_none());
+        let img = create_test_image(16, 16, Rgb([1, 2, 3]));
+        assert!(processor
+            .preprocess_wire(&[&img], EncoderDtype::Uint8)
+            .is_none());
+    }
+
+    /// Verifies `write_floats` equals `WireWriter::of_table` on all 256x3 levels,
+    /// white padding, four configs, grids 1x1..4x4, mixed batches, and dirty pools.
+    #[test]
+    fn float16_wire_matches_table_road_across_every_level_config_grid_and_dirty_buffer() {
+        use crate::{buffer_pool::BufferPool, test_support::lcg_rgb_image};
+
+        let configs = [
+            ("clip", CLIP_MEAN, CLIP_STD),
+            ("half", [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
+            ("imagenet", [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+            ("asym", [0.1, 0.5, 0.9], [0.15, 0.35, 0.75]),
+        ];
+        let all_rgb: [[u8; 3]; 256] = std::array::from_fn(|v| [v as u8; 3]);
+        for (name, mean, std) in configs {
+            let processor = Phi3VisionProcessor::with_norm(4, mean, std);
+            let table_writer =
+                WireWriter::of_table(&processor.table, EncoderDtype::Float16).unwrap();
+            for ch in 0..3 {
+                let mut from_table = vec![0xA5u8; 256 * 2];
+                table_writer.write_channel(&mut from_table, &all_rgb, ch);
+                let mut from_floats = vec![0x5Au8; 256 * 2];
+                write_floats(
+                    &mut from_floats,
+                    &processor.table[ch],
+                    EncoderDtype::Float16,
+                );
+                assert_eq!(from_floats, from_table, "{name} ch={ch} 256 levels");
+
+                let mut w_table = [0xA5u8; 2];
+                table_writer.write_channel(&mut w_table, &[[255u8; 3]], ch);
+                let mut w_float = [0x5Au8; 2];
+                write_floats(&mut w_float, &[processor.white[ch]], EncoderDtype::Float16);
+                assert_eq!(w_float, w_table, "{name} ch={ch} white pad");
+            }
+            let img = DynamicImage::ImageRgb8(RgbImage::from_fn(256, 17, |x, y| {
+                let v = (x as u8).wrapping_add((y * 13) as u8);
+                Rgb([v, v.wrapping_mul(3), v ^ 0x5A])
+            }));
+            let want = processor
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float16);
+            let got_float = processor
+                .preprocess_into_wire(&[&img], EncoderDtype::Float16, None)
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float16);
+            let got_table = processor
+                .preprocess_into_wire(&[&img], EncoderDtype::Float16, Some(&table_writer))
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float16);
+            assert_eq!(got_float, want, "{name} float road vs preprocess");
+            assert_eq!(got_float, got_table, "{name} float road vs table road");
+        }
+
+        // Grids 1x1 through 4x4, portrait/landscape, mixed batches, dirty 0xA5 buffer & pool.
+        let processor = Phi3VisionProcessor::new();
+        let table_writer = WireWriter::of_table(&processor.table, EncoderDtype::Float16).unwrap();
+        let imgs = [
+            lcg_rgb_image(336, 336, 1),
+            lcg_rgb_image(336, 200, 2),
+            lcg_rgb_image(200, 336, 3),
+            lcg_rgb_image(1344, 1344, 4),
+            lcg_rgb_image(1000, 60, 5),
+        ];
+        for img in &imgs {
+            let slot_bytes = (processor.num_crops + 1) * 3 * 336 * 336 * 2;
+            let mut slot_float = vec![0xA5u8; slot_bytes];
+            let mut slot_table = vec![0x5Au8; slot_bytes];
+            processor.write_single_image(img, EncoderDtype::Float16, None, &mut slot_float);
+            processor.write_single_image(
+                img,
+                EncoderDtype::Float16,
+                Some(&table_writer),
+                &mut slot_table,
+            );
+            assert_eq!(slot_float, slot_table, "dirty slot {:?}", img.dimensions());
+        }
+        static DIRTY_POOL: BufferPool = BufferPool::new();
+        let mixed: Vec<&DynamicImage> = imgs[..3].iter().collect();
+        let want_batch = processor
+            .preprocess(&mixed)
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float16);
+        let got_batch = buffer_pool::with_pool(&DIRTY_POOL, || {
+            let dirty = vec![0xA5u8; buffer_pool::allocation_capacity(want_batch.len())];
+            DIRTY_POOL.recycle(dirty);
+            processor
+                .preprocess_wire(&mixed, EncoderDtype::Float16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float16)
+        });
+        assert_eq!(got_batch, want_batch, "dirty pool mixed batch");
+    }
+
+    /// Verifies `preprocess_wire(..., Float16)` refuses empty, zero-sided,
+    /// collapsed-axis, overflowing, and unreservable inputs identically to `preprocess`.
+    #[test]
+    fn float16_wire_refusal_order_matches_preprocess() {
+        let p4 = Phi3VisionProcessor::with_config(4);
+        let empty_want = p4.preprocess(&[]).unwrap_err();
+        let empty_got = p4
+            .preprocess_wire(&[], EncoderDtype::Float16)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(format!("{empty_got}"), format!("{empty_want}"));
+
+        for (w, h) in [(0, 7), (7, 0), (0, 0), (6000, 1), (1, 6000)] {
+            let img = DynamicImage::new_rgb8(w, h);
+            let want = p4.preprocess(&[&img]).unwrap_err();
+            let got = p4
+                .preprocess_wire(&[&img], EncoderDtype::Float16)
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(format!("{got}"), format!("{want}"), "{w}x{h}");
+        }
+        let tiny = create_test_image(1, 1, Rgb([0, 0, 0]));
+        for crops in [1usize << 40, 1usize << 46] {
+            let p = Phi3VisionProcessor::with_config(crops);
+            let want = p.preprocess(&[&tiny]).unwrap_err();
+            let got = p
+                .preprocess_wire(&[&tiny], EncoderDtype::Float16)
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(format!("{got}"), format!("{want}"), "crops={crops}");
+        }
+    }
 }
