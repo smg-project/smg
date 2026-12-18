@@ -1036,7 +1036,7 @@ impl PolicyRegistry {
             self.refresh_text_needs();
         } else {
             self.read_spec_again(engine);
-            self.spec_policies.sync(engine, &[]);
+            self.spec_policies.sync(engine);
         }
     }
 
@@ -1167,16 +1167,14 @@ impl PolicyRegistry {
         // meet the new spec without its tenant, which would take the cap
         // of `"*"`. One whose facts were built ahead of this row states
         // what the old spec read.
-        let offered = InProcess::labels_of(&spec);
         self.callers.read_spec_too(&spec);
-        if let Err(stale) = engine.apply(spec) {
+        if let Err(stale) = self.spec_policies.apply(engine, spec) {
             super::labels::trees_back(trees, followed);
             self.callers.set_flags(&engine.spec());
             return Err(stale);
         }
         workers.publish_again();
         self.read_spec_again(engine);
-        self.spec_policies.sync(engine, &offered);
         let shed = shed.unwrap_or_else(|differs| {
             warn!("Grand Central: the routes steer under the pushed policy spec: {differs}");
             false

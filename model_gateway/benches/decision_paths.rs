@@ -50,7 +50,7 @@ use smg::{
         types::{CacheIndexKind, PolicyConfig, RoutingMode},
         RouterConfig,
     },
-    observability::metrics::{render_selection_series, start_prometheus, PrometheusConfig},
+    observability::metrics::{start_prometheus, PrometheusConfig},
     policies::{PolicyRegistry, Side},
     routers::{
         common::{
@@ -1200,16 +1200,11 @@ fn main() {
         feed,
         runtime: _engine_runtime,
     } = build(&cell);
-    let render_page = || {
-        let mut rendered = recorder.render();
-        render_selection_series(&mut rendered);
-        rendered
-    };
     // Until the controller session is established, the gateway's engine can place requests.
     let mut ahead = 0u64;
     if cell.path == "controller" {
         let waited = Instant::now();
-        while controller_placed(&render_page()) == 0 {
+        while controller_placed(&recorder.render()) == 0 {
             assert!(
                 waited.elapsed() < Duration::from_secs(20),
                 "the controller placed no request"
@@ -1364,7 +1359,7 @@ fn main() {
     }
     if cell.path == "controller" {
         let untimed = ahead + warm + CALLER_WARM * cell.models.max(1) as u64 * cell.callers as u64;
-        let by_controller = controller_placed(&render_page());
+        let by_controller = controller_placed(&recorder.render());
         println!("controller_placed={by_controller} of={}", untimed + total);
     }
     if cell.sticky {

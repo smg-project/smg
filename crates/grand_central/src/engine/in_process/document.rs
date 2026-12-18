@@ -1028,10 +1028,18 @@ impl SpecHandle {
         engine.under(&self.0)
     }
 
-    /// Labels of the profiles in this document.
+    /// Labels of the profiles in this document, including override variants.
     #[must_use]
     pub fn profile_labels(&self) -> Vec<&'static str> {
-        self.0.labels.iter().map(|(label, _)| *label).collect()
+        let mut labels: Vec<&'static str> = self.0.labels.iter().map(|(label, _)| *label).collect();
+        for named in self.0.named_documents() {
+            for &(label, _) in &named.labels {
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+            }
+        }
+        labels
     }
 
     /// Weak witness that stays alive until every thread releases this spec generation.
@@ -1090,10 +1098,18 @@ impl<'d> Loaded<'_, 'd> {
 }
 
 impl InProcess {
-    /// Profile labels that `spec` produces when applied.
+    /// Profile labels that `spec` produces when applied, including override variants.
     #[must_use]
     pub fn labels_of(spec: &AppliedSpec) -> Box<[&'static str]> {
-        labels::of(spec)
+        let mut labels = labels::of(spec).into_vec();
+        for named in spec.named_specs() {
+            for &label in &labels::of(named) {
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+            }
+        }
+        labels.into_boxed_slice()
     }
 
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of

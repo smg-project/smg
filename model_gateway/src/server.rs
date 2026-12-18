@@ -3141,6 +3141,11 @@ async fn startup_with_inner(
             } else {
                 warn!("Histogram families stay with the exporter: one registered there first");
             }
+            if metrics::keep_selection_series() {
+                debug!("Worker selection series record in the retirable selection store");
+            } else {
+                warn!("Worker selection series stay with the exporter: one registered there first");
+            }
             metrics::init_startup_series();
             handle
         }),

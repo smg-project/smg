@@ -2,7 +2,7 @@ use std::ptr;
 
 use super::{super::InProcess, *};
 use crate::{
-    document::spec::{BindingSpec, Match, PolicySpec},
+    document::spec::{BindingSpec, Match, Override, PolicySpec},
     engine::{decision::Trace, Phase},
 };
 
@@ -125,4 +125,33 @@ fn a_name_that_ends_at_its_colon_bears_its_name() {
     let placing = placing.map(|(_, profile)| profile.name.as_str());
     assert_eq!(placing, Some("least_load:"));
     assert_eq!(label_of(&spec, "least_load:"), "least_load:");
+}
+
+#[test]
+fn profile_labels_and_labels_of_include_override_effective_labels() {
+    let mut doc = PolicySpec::preset("round_robin").expect("preset");
+    let first = doc.profiles.remove("round_robin").expect("profile");
+    doc.profiles.insert("first".to_owned(), first);
+    let random = PolicySpec::preset("random")
+        .expect("random preset")
+        .profiles
+        .remove("random")
+        .expect("random profile");
+    doc.profiles.insert("random:m".to_owned(), random);
+    doc.bindings[0].profile = Some("first".into());
+    doc.bindings[0].profile_override = Override::Allowed;
+
+    let catalog = crate::stages::StageRegistry::builtin().naming_profiles();
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
+    let offered = InProcess::labels_of(&spec);
+    assert!(
+        offered.contains(&"random"),
+        "InProcess::labels_of missed override effective label 'random': {offered:?}"
+    );
+    let engine = InProcess::new(spec);
+    let active = engine.spec().profile_labels();
+    assert!(
+        active.contains(&"random"),
+        "SpecHandle::profile_labels missed override effective label 'random': {active:?}"
+    );
 }

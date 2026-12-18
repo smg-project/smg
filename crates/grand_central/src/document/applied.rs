@@ -375,6 +375,12 @@ impl AppliedSpec {
         self.engine.share_sessions(table);
     }
 
+    /// Override specs compiled for profiles a request may name.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn named_specs(&self) -> impl Iterator<Item = &Self> {
+        self.named.iter().filter_map(|named| named.spec.as_ref())
+    }
+
     /// Take the allowed profiles in binding position then name order for two successive searches.
     /// Call once when installing the generation, after its own [`Self::keep_from`].
     ///

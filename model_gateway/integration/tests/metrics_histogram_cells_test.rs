@@ -10,7 +10,7 @@
 use metrics::histogram;
 use smg::{
     observability::{
-        metrics::{start_prometheus, PrometheusConfig},
+        metrics::{keep_selection_series, start_prometheus, Metrics, PrometheusConfig},
         metrics_server::start_metrics_server,
     },
     server::connection_timeouts::ConnectionTimeouts,
@@ -28,6 +28,7 @@ async fn the_scrape_reads_a_family_the_cells_keep_and_the_handle_alone_does_not(
         duration_buckets: None,
     });
     assert!(worker_series::keep_histograms());
+    assert!(keep_selection_series());
     let (addr, _server) = start_metrics_server(
         handle.clone(),
         "127.0.0.1".to_string(),
@@ -41,6 +42,7 @@ async fn the_scrape_reads_a_family_the_cells_keep_and_the_handle_alone_does_not(
     let series = histogram!(FAMILY, "method" => "POST", "path" => "/v1/chat/completions");
     series.record(0.02);
     series.record(0.2);
+    Metrics::record_worker_selection("regular", "grpc", "m_cells_test", "round_robin");
 
     let body = scrape(addr).await;
     let lines: Vec<&str> = body.lines().filter(|line| line.contains(FAMILY)).collect();
@@ -75,5 +77,22 @@ async fn the_scrape_reads_a_family_the_cells_keep_and_the_handle_alone_does_not(
     assert!(
         !handle.render().contains(&format!("{FAMILY}_bucket")),
         "the store did not take the family: the exporter's text still holds it"
+    );
+    let selection_lines: Vec<&str> = body
+        .lines()
+        .filter(|line| {
+            line.starts_with("smg_worker_selection_total{")
+                && line.contains(r#"model="m_cells_test""#)
+                && line.ends_with(" 1")
+        })
+        .collect();
+    assert_eq!(
+        selection_lines.len(),
+        1,
+        "selection series missing or duplicated on /metrics:\n{body}"
+    );
+    assert!(
+        !handle.render().contains("smg_worker_selection_total{"),
+        "the selection store did not take the family: the exporter's text still holds it"
     );
 }

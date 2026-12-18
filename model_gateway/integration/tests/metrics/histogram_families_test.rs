@@ -8,6 +8,7 @@
 //! group's `mod.rs`).
 
 use metrics::histogram;
+use smg::observability::metrics::Metrics;
 
 use crate::metrics::recorder;
 
@@ -62,4 +63,20 @@ fn a_host_that_renders_the_handle_alone_reads_every_histogram_family() {
             "{family} left the exporter's text"
         );
     }
+}
+
+#[test]
+fn a_host_that_renders_the_handle_alone_reads_worker_selection_total() {
+    let handle = recorder();
+    Metrics::record_worker_selection("regular", "grpc", "m_handle_only_selection", "round_robin");
+    let body = handle.render();
+    assert!(
+        body.lines().any(|line| {
+            line.starts_with("smg_worker_selection_total{")
+                && line.contains(r#"model="m_handle_only_selection""#)
+                && line.contains(r#"policy="round_robin""#)
+                && line.ends_with(" 1")
+        }),
+        "smg_worker_selection_total left the exporter's handle:\n{body}"
+    );
 }
