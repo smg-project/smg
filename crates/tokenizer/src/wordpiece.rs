@@ -90,9 +90,8 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// While a test collects them, the words the encodes of this thread
-    /// end, each behind a line feed: their normalized text, which decides
-    /// their ids. The encodes then look up no pieces.
+    /// While a test collects them: the normalized text of each word this thread's encodes
+    /// end, behind a line feed. The encodes then look up no pieces.
     static ENDED_WORDS: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -124,13 +123,11 @@ fn built_unicode() -> known::Unicode {
     known::BUILT
 }
 
-/// Whether the table of `known`, read off the library under the Unicode
-/// versions `table`, holds for a build under `built`. Another release of
-/// the standard library's case and whitespace tables, or of the
-/// decomposition, may make another character of some character than the
-/// table says, while the library follows the build: such a load declines,
-/// and the library's pipeline encodes, at its own speed, until the lists
-/// of `known` are printed again.
+/// Whether the table of `known`, read off the library under the Unicode versions `table`,
+/// holds for a build under `built`. Another release of the standard library's case and
+/// whitespace tables, or of the decomposition, may make something else of some character than
+/// the table says, while the library follows the build: such a load declines, and the
+/// library's pipeline encodes.
 fn unicode_matches(built: known::Unicode, table: known::Unicode) -> Result<(), Declined> {
     if built == table {
         Ok(())
@@ -178,14 +175,12 @@ fn is_cjk(c: char) -> bool {
 /// What the pre-tokenizer sets apart as a word of its own, as the table of
 /// `known` holds it.
 fn is_punctuation(c: char) -> bool {
-    // A character the table does not hold is no punctuation.
     known::classes_of(c).is_some_and(|classes| classes & known::PUNCTUATION != 0)
 }
 
 /// What `strip_accents` drops after the decomposition, as the table of
 /// `known` holds it.
 fn is_mark(c: char) -> bool {
-    // A character the table does not hold is no mark.
     known::classes_of(c).is_some_and(|classes| classes & known::MARK != 0)
 }
 
@@ -244,10 +239,8 @@ enum InRun {
     Joins,
 }
 
-/// The most added tokens the encoder takes. They are tried in turn where a
-/// byte that starts one stands, so the set is kept to what a tokenizer of
-/// this shape carries (its special tokens); a larger set stays with
-/// `tokenizers`, whose matcher is built for any number.
+/// The most added tokens the encoder takes; they are tried in turn at a byte that starts one,
+/// so it keeps to a tokenizer's special tokens, and a larger set stays with `tokenizers`.
 const MAX_ADDED: usize = 32;
 
 /// The word under construction: its normalized text and its length in
@@ -455,12 +448,10 @@ impl WordPieceEncoder {
         }
     }
 
-    /// The added tokens with their ids, longest first. A token the library
-    /// does not cut from the raw text as it stands (one it matches after
-    /// normalization, at word edges only, or with the whitespace beside it)
-    /// declines. So does a set the pass does not cut: a token that starts
-    /// beyond ASCII or with a byte the normalizer removes (the pass tries
-    /// the tokens at the bytes of ASCII it keeps), or more than
+    /// The added tokens with their ids, longest first. Declines a token the library does not
+    /// cut from the raw text as it stands (matched after normalization, at word edges only,
+    /// or with the whitespace beside it), one that starts beyond ASCII or with a byte the
+    /// normalizer removes (the pass tries tokens at the ASCII bytes it keeps), and more than
     /// [`MAX_ADDED`] tokens.
     fn added_tokens<M: Model>(
         tokenizer: &TokenizerOf<M>,
@@ -682,7 +673,6 @@ impl WordPieceEncoder {
         end
     }
 
-    /// Emits the pre-resolved token id of one ASCII punctuation byte.
     #[inline(always)]
     fn emit_punct(&self, byte: u8, run: &mut Run<'_>) {
         debug_assert!(
@@ -749,15 +739,12 @@ impl WordPieceEncoder {
         })
     }
 
-    /// Reads from `at`, where a character beyond ASCII starts, what the
-    /// rules read as one: a removed character, a whitespace, an ideograph,
-    /// or a run of other characters, which the decomposition must see whole
-    /// (it sorts the marks behind a letter; a removed character between two
-    /// marks does not part them, a kept ASCII byte does). The table of
-    /// `known` answers the first two under every rule set, a character it
-    /// does not hold (itself, or by rule), and for the rules its entries are
-    /// for, what the rules make of a character it holds; the rest goes to
-    /// `general_path`. Returns where the next read starts.
+    /// Reads from `at`, where a character beyond ASCII starts, what the rules read as one:
+    /// a removed character, a whitespace, an ideograph, or a run of other characters, which
+    /// the decomposition must see whole (it sorts the marks behind a letter; a removed
+    /// character between two marks does not part them, a kept ASCII byte does). The table of
+    /// `known` answers what it can; the rest goes to `general_path`. Returns where the next
+    /// read starts.
     fn beyond_ascii(
         &self,
         text: &str,
@@ -790,13 +777,10 @@ impl WordPieceEncoder {
             }
             return next;
         }
-        // The entries that say what a character leaves are for these rules
-        // when the strip and the lowercase hold (`clean_text` changes only
-        // the removed characters, read above). Every other kind is named
-        // here, three compares where a test of the kinds `leave` takes
-        // costs the pass more instructions; the test
-        // `every_entry_goes_to_one_place_in_the_pass` fails when a kind is
-        // added without a place.
+        // Entries that say what a character leaves hold when the strip and the lowercase do
+        // (`clean_text` changes only removed characters). The other kinds are named here, which
+        // costs the pass fewer instructions than a test of the kinds `leave` takes;
+        // `every_entry_goes_to_one_place_in_the_pass` fails when a kind has no place.
         if entry != known::GENERAL
             && entry != known::ALONE_IN_RUN
             && entry != known::STARTERS
@@ -813,7 +797,6 @@ impl WordPieceEncoder {
             return next;
         }
         if !self.rules.strip_accents {
-            // Without the decomposition each character stands alone.
             self.unstripped(c, run);
             return next;
         }
@@ -859,13 +842,11 @@ impl WordPieceEncoder {
         });
     }
 
-    /// The general path, under the strip, for what the table of `known`
-    /// does not answer of `c`, the character at `at`, of the entry `entry`:
-    /// one of `known::ALONE_IN_RUN` alone in its run, one of
-    /// `known::STARTERS`, one that leaves one character where the lowercase
-    /// is off, or else the run from `c` on, normalized whole. Kept out of the
-    /// pass, so that the pass reads ASCII as it does without the table.
-    /// Returns where the next read starts.
+    /// The general path, under the strip, for what the table does not answer of `c`, the
+    /// character at `at`, of the entry `entry`: `known::ALONE_IN_RUN` alone in its run,
+    /// `known::STARTERS`, one that leaves one character where the lowercase is off, or else
+    /// the run from `c` on, normalized whole. Kept out of the pass, which reads ASCII as it
+    /// does without the table. Returns where the next read starts.
     #[inline(never)]
     fn general_path(
         &self,
@@ -879,9 +860,8 @@ impl WordPieceEncoder {
         let next = at + c.len_utf8();
         match entry {
             known::ALONE_IN_RUN => {
-                // Alone in its run (the text ends, or a byte of ASCII the
-                // normalizer keeps stands next), it leaves its
-                // decomposition; it has no case.
+                // Alone in its run (the text ends, or a byte of ASCII the normalizer keeps
+                // stands next), it leaves its decomposition; it has no case.
                 let alone = text.as_bytes().get(next).is_none_or(|&byte| {
                     byte < 0x80 && self.ascii[usize::from(byte)] != Ascii::Removed
                 });
@@ -1060,8 +1040,8 @@ impl WordPieceEncoder {
         }
     }
 
-    /// Resolves one finished ASCII word directly: checks the character bound,
-    /// tries the whole word once in `short`, and splits on a miss.
+    /// Resolves one finished ASCII word: over the bound, the unknown token; else the whole
+    /// word once in `short`, and a split on a miss.
     #[inline(always)]
     fn emit_ascii_word(&self, word: &str, run: &mut Run<'_>) {
         debug_assert!(
@@ -1133,16 +1113,12 @@ impl WordPieceEncoder {
         self.pieces_from(model, probe, ids, word, false);
     }
 
-    /// The model on `word`: the longest piece that starts the word, then the
-    /// longest piece that continues it (looked up behind the continuation
-    /// prefix), to the word's end; a rest no piece starts makes the whole
-    /// word the unknown token. Each lookup goes through `short`; the model's
-    /// map is asked only for a text no longer than the longest piece of its
-    /// kind (a continuation is a text that starts with the prefix): a longer
-    /// one is no piece, so a long word costs map asks only at lengths up to
-    /// the longest piece of its kind. With `whole_missed` the caller has
-    /// already looked the whole word up and missed, so the full-length probe
-    /// at the word's start is skipped.
+    /// The model on `word`: the longest piece that starts it, then the longest that continues
+    /// it (looked up behind the continuation prefix); a rest no piece starts makes the whole
+    /// word the unknown token. Each lookup goes through `short`; the model's map is asked
+    /// only for a text no longer than the longest piece of its kind (a continuation is a text
+    /// that starts with the prefix). With `whole_missed` the caller already missed the whole
+    /// word, so the full-length probe at the start is skipped.
     #[inline(always)]
     fn pieces_from(
         &self,
