@@ -265,6 +265,7 @@ FN = "pub fn a() {}\n"
 EXAMPLE = "".join(f"/// let x{i} = {i};\n" for i in range(21))
 SIX = [f"// b {i}\n" for i in range(6)]
 NEW_SIX = [f"// n {i}\n" for i in range(6)]
+TWELVE = [f"// t {i}\n" for i in range(12)]
 TESTS_MODULE = "".join(f"    // step {i}\n" for i in range(7)) + "    #[test]\n    fn t() {}\n"
 OUT_OF_LINE = "".join(f"// step {i}\n" for i in range(7)) + "#[test]\nfn t() {}\n"
 
@@ -274,7 +275,7 @@ def joined(*parts: list[str] | str) -> str:
 
 
 # Each row: the files before, the files after, and the blocks reported as (path, line, length,
-# was). A block is compared with the one old block it continues, by the rule of `Continued`.
+# was). A block is compared with what it continues of one old block, by the rule of `Continued`.
 CONTINUED = {
     "left alone": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC, FN, "fn b() {}\n")}, []),
     "made longer inside": (
@@ -327,6 +328,16 @@ CONTINUED = {
         {"src/a.rs": joined(block("//", 4), SIX[:4], "fn b() {}\n")},
         [("src/a.rs", 1, 8, 4)],
     ),
+    "split in two by a code line": (
+        {"src/a.rs": joined(TWELVE, FN)},
+        {"src/a.rs": joined(TWELVE[:6], "fn m() {}\n", TWELVE[6:], FN)},
+        [],
+    ),
+    "split in two, the second half made longer": (
+        {"src/a.rs": joined(TWELVE, FN)},
+        {"src/a.rs": joined(TWELVE[:6], "fn m() {}\n", TWELVE[6:], "// Added.\n", FN)},
+        [("src/a.rs", 8, 7, 6)],
+    ),
     "moved unchanged to a new file": (
         {"src/a.rs": joined("fn keep() {}\n", DOC, FN)},
         {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(DOC, FN)},
@@ -345,7 +356,17 @@ CONTINUED = {
     "moved and made longer": (
         {"src/a.rs": joined("fn keep() {}\n", DOC, FN)},
         {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(DOC, ADDED, FN)},
-        [("src/b.rs", 1, 16, 0)],
+        [("src/b.rs", 1, 16, 15)],
+    ),
+    "moved to a new file, a line edited there": (
+        {"src/a.rs": joined("fn keep() {}\n", DOC, FN)},
+        {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(DOC[:-1], "/// Edited.\n", FN)},
+        [],
+    ),
+    "written in a new file with half its lines from a block another file lost": (
+        {"src/a.rs": joined("fn keep() {}\n", SIX, FN)},
+        {"src/a.rs": joined("fn keep() {}\n", FN), "src/b.rs": joined(SIX[:3], NEW_SIX[3:], FN)},
+        [("src/b.rs", 1, 6, 0)],
     ),
     "moved to two files": (
         {"src/a.rs": joined("fn keep() {}\n", SIX, "fn b() {}\n")},

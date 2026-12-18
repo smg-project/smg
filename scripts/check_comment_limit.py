@@ -9,10 +9,11 @@ are told apart by the lexer of ci_comments_only.py.
 
 A block is a run of comment lines of one kind (`//!` or `/*!`, `///` or `/**`, `//` or `/*`);
 blank lines inside it do not end it. A block is reported when it is over its cap and longer than
-the one old block it continues, by the rule of `Continued`: one it keeps comment lines of, else
-one the change removed whole, moved anywhere or lost by its own file. A block the change leaves
-alone, shortens or moves is never reported. One that was over its cap before is reported with
-both lengths: not growing it is enough. A line whose whitespace alone changed is kept.
+what it continues of one old block, by the rule of `Continued`: one it keeps comment lines of,
+else one the change removed whole, moved anywhere or lost by its own file. A block the change
+leaves alone, shortens, splits or moves is never reported. One that was over its cap before is
+reported with both lengths: not growing it is enough. A line whose whitespace alone changed is
+kept.
 
 The lines of a fenced code block inside a doc comment are tests and count for neither rule. A
 `// SAFETY:` comment, to the end of its block, and the `# Safety`, `# Errors` and `# Panics`
@@ -104,7 +105,7 @@ class Block:
     line: int  # from 1
     style: str
     length: int
-    was: int = 0  # the length of the old block it continues
+    was: int = 0  # the old length it continues
 
     @property
     def cap(self) -> int:
@@ -407,16 +408,17 @@ class FileBlock(NamedTuple):
 
 
 class Continued:
-    """Which old block each new block continues. The rule: a new block continues one old block of
-    its kind at most, and an old block is continued once at most. A block that keeps comment lines
-    of old blocks of its kind continues one of them: one with the same words first, then the one
-    it keeps the most lines of. A block that keeps none continues one the change removed whole:
-    with the same words anywhere (moved code), else one its own file lost, so that the most new
-    blocks over their cap continue one at least as long."""
+    """Which old length each new block continues. The rule: a new block continues one old block of
+    its kind at most, and is compared with what the blocks before it left of that block, so no old
+    line is continued twice. A block that keeps comment lines of old blocks of its kind continues
+    one of them: one with the same words first, then the one it keeps the most lines of. A block
+    that keeps none continues one the change removed whole: with the same words anywhere (moved
+    code), else one anywhere holding more than half of its lines (moved and edited), else one its
+    own file lost, so that the most new blocks over their cap continue one at least as long."""
 
     def __init__(self, sides: list[Side]) -> None:
-        self.pairs: dict[FileBlock, FileBlock] = {}  # new block to old
-        self.taken: set[FileBlock] = set()
+        self.was: dict[FileBlock, int] = {}  # new block to the old length it continues
+        self.left: dict[FileBlock, int] = {}  # old block to its length not yet continued
         shared: Counter[tuple[FileBlock, FileBlock]] = Counter()
         whole_old: list[FileBlock] = []
         whole_new: list[FileBlock] = []
@@ -441,9 +443,10 @@ class Continued:
         self.pair_whole(whole_old, whole_new)
 
     def pair(self, new: FileBlock, old: FileBlock) -> None:
-        if new not in self.pairs and old not in self.taken:
-            self.pairs[new] = old
-            self.taken.add(old)
+        left = self.left.get(old, old.block.counted)
+        if new not in self.was and left:
+            self.was[new] = left
+            self.left[old] = max(0, left - new.block.counted)
 
     def pair_whole(self, old: list[FileBlock], new: list[FileBlock]) -> None:
         over = [n for n in new if n.block.counted > BLOCK_CAPS[n.block.style]]
@@ -457,12 +460,13 @@ class Continued:
         for n in sorted(new, key=lambda n: n.place in removed_at):
             if found := next(free.get((n.block.style, n.block.words), iter(())), None):
                 self.pair(n, found)
+        self.pair_edited_moves(old, new)
         left: dict[tuple[Side, str], tuple[list[FileBlock], list[FileBlock]]] = {}
         for o in old:
-            if o not in self.taken:
+            if o not in self.left:
                 left.setdefault(o.place, ([], []))[0].append(o)
         for n in over:
-            if n not in self.pairs:
+            if n not in self.was:
                 left.setdefault(n.place, ([], []))[1].append(n)
         for olds, news in left.values():
             olds.sort(key=lambda o: o.block.counted)
@@ -479,15 +483,32 @@ class Continued:
             for n, o in zip(reversed(news[fitted:]), reversed(unfit)):
                 self.pair(n, o)
 
+    def pair_edited_moves(self, old: list[FileBlock], new: list[FileBlock]) -> None:
+        """Pairs each new block with a removed block of its kind anywhere that holds more than
+        half of its lines, the most lines first: code moved and edited in its new place."""
+        holding: dict[tuple[str, str], list[FileBlock]] = {}
+        for o in old:
+            if o not in self.left:
+                for line in set(o.block.words) - {""}:
+                    holding.setdefault((o.block.style, line), []).append(o)
+        found = []
+        for n in new:
+            if n in self.was:
+                continue
+            lines = set(n.block.words) - {""}
+            common = Counter(o for line in lines for o in holding.get((n.block.style, line), ()))
+            found += [(count, n, o) for o, count in common.items() if 2 * count > len(lines)]
+        for _, n, o in sorted(found, key=lambda moved: -moved[0]):
+            self.pair(n, o)
+
     def grown_blocks(self, side: Side) -> list[Block]:
-        """The blocks of ``side``'s new text over their cap that are longer than the old block
+        """The blocks of ``side``'s new text over their cap that are longer than the old length
         they continue."""
         found = []
         for b in blocks(side.new):
             if b.counted <= BLOCK_CAPS[b.style]:
                 continue
-            old = self.pairs.get(FileBlock(side, b, False))
-            was = old.block.counted if old else 0
+            was = self.was.get(FileBlock(side, b, False), 0)
             if b.counted > was:
                 found.append(Block(side.path, b.lines[0] + 1, b.style, b.counted, was))
         return found
