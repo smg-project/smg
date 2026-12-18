@@ -90,6 +90,22 @@ fn predicted_overlap_matches_shared_prefixes_at_keyed_depths() {
     assert_eq!(&*found[0].0, "w2");
 }
 
+#[test]
+fn clear_predictions_drops_only_target_predictions_and_keeps_bookings() {
+    let acc = OptimisticAccounting::new(Duration::from_secs(5));
+    let prefix: Vec<u64> = (1..=4).collect();
+    acc.record_dispatch("w1", 120, &prefix);
+    acc.record_dispatch("w2", 80, &prefix);
+
+    acc.clear_predictions("w1");
+
+    assert_eq!(acc.pending_prefill_tokens("w1"), 120);
+    assert_eq!(acc.pending_prefill_tokens("w2"), 80);
+    let found = acc.predicted_overlaps(&prefix);
+    assert_eq!(found.len(), 1);
+    assert_eq!(&*found[0].0, "w2");
+}
+
 /// More live keys than the bound under one long TTL: the eviction walk
 /// must drop the oldest and return, not cycle a live head through the
 /// queue for ever under the lock.

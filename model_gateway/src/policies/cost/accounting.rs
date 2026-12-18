@@ -211,10 +211,19 @@ impl OptimisticAccounting {
         found
     }
 
+    /// Drop prefix predictions for `url` while keeping in-flight prefill bookings.
+    pub(crate) fn clear_predictions(&self, url: &str) {
+        Self::drop_predictions(&mut self.state.lock(), url);
+    }
+
     /// Drop every booking and prediction for a worker that left the fleet.
     pub fn forget_worker(&self, url: &str) {
         let mut state = self.state.lock();
         state.booked.remove(url);
+        Self::drop_predictions(&mut state, url);
+    }
+
+    fn drop_predictions(state: &mut State, url: &str) {
         for placements in state.predicted.values_mut() {
             placements.retain(|p| &*p.url != url);
         }

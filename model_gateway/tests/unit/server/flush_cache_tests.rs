@@ -12,7 +12,10 @@ use openai_protocol::{
 use smg_data_connector::{
     MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
 };
-use smg_worker::identity::basic::{Worker, WorkerType};
+use smg_worker::{
+    identity::basic::{Worker, WorkerType},
+    worker::FlushCacheResult,
+};
 use tower::ServiceExt;
 
 use super::*;
@@ -21,7 +24,10 @@ use crate::{
     config::{CacheIndexKind, PolicyConfig, RouterConfig},
     observability::metrics::CACHE_AWARE_MATCH_RATIO_BUCKETS,
     policies::{
-        kv_index::{event_monitor::KvEventMonitor, index_backend::KvIndex},
+        kv_index::{
+            event_monitor::KvEventMonitor,
+            index_backend::{KvIndex, WorkerBlocks},
+        },
         selection_tag, CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry,
         SelectWorkerInfo,
     },
@@ -448,5 +454,166 @@ async fn flush_cache_clears_pd_multi_model_and_hash_policies() {
         ),
         Some(0),
         "failed worker must retain its hash placement"
+    );
+}
+
+#[tokio::test]
+async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes() {
+    let ok_result = FlushCacheResult {
+        successful: vec!["http://w1:8000".to_string()],
+        failed: vec![],
+        total_workers: 1,
+        http_workers: 1,
+        grpc_workers: 0,
+        zmq_workers: 0,
+        message: "Successfully flushed cache on all 1 workers".to_string(),
+    };
+    let ok_response =
+        finish_flush_cache(ok_result.clone(), tokio::task::spawn_blocking(|| {})).await;
+    assert_eq!(ok_response.status(), StatusCode::OK);
+
+    let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
+    let response = finish_flush_cache(ok_result, panicked).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body bytes");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+    assert_eq!(body["status"], "error");
+    assert_eq!(body["workers_flushed"], 1);
+    assert!(
+        body["cache_cleanup_error"]
+            .as_str()
+            .is_some_and(|err| err.contains("simulated cleanup panic")),
+        "expected cleanup panic detail in {body}"
+    );
+    assert_eq!(
+        body["worker_flush"]["successful"],
+        serde_json::json!(["http://w1:8000"])
+    );
+    assert_eq!(body["worker_flush"]["failed"], serde_json::json!([]));
+
+    let partial = FlushCacheResult {
+        successful: vec!["http://w1:8000".to_string()],
+        failed: vec![("http://w2:8000".to_string(), "timeout".to_string())],
+        total_workers: 2,
+        http_workers: 2,
+        grpc_workers: 0,
+        zmq_workers: 0,
+        message: "Cache flush: 1 succeeded, 1 failed".to_string(),
+    };
+    let panicked = tokio::task::spawn_blocking(|| panic!("simulated partial panic"));
+    let response = finish_flush_cache(partial, panicked).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body bytes");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+    assert_eq!(body["status"], "error");
+    assert_eq!(body["workers_flushed"], 1);
+    assert_eq!(
+        body["worker_flush"]["successful"],
+        serde_json::json!(["http://w1:8000"])
+    );
+    assert_eq!(
+        body["worker_flush"]["failed"],
+        serde_json::json!([["http://w2:8000", "timeout"]])
+    );
+}
+
+#[tokio::test]
+async fn flush_cache_clears_optimistic_predictions_behind_populated_kv_index() {
+    let ok_url = spawn_flush_stub(StatusCode::OK).await;
+    let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+
+    let policy_config = PolicyConfig::CacheAware {
+        cache_threshold: 0.3,
+        balance_abs_threshold: 32,
+        balance_rel_threshold: 1.1,
+        eviction_interval_secs: 0,
+        max_tree_size: 10_000,
+        block_size: 4,
+        balance_token_usage_threshold: 1.0,
+        overload_token_usage_threshold: 1.0,
+        overlap_decay: 0.0,
+        selection_temperature: 0.0,
+        cache_index: CacheIndexKind::Tree,
+        cache_ttl_secs: 300,
+        cache_boundaries: Vec::new(),
+        selection_policy: None,
+        selection_accounting_ttl_ms: 60_000,
+        balance_prefix_margin_tokens: 0,
+        balance_uncached_credit: false,
+    };
+    let policy_registry = Arc::new(PolicyRegistry::new(policy_config));
+    let monitor = Arc::new(KvEventMonitor::new());
+    let indexer = Arc::new(KvIndex::chain());
+    // Keep the event index non-empty on fail_url so selection stays on the event path.
+    let worker_id = indexer.intern_worker(&fail_url).unwrap();
+    let mut wb = WorkerBlocks::default();
+    indexer
+        .apply_stored(
+            worker_id,
+            &[kv_index::StoredBlock {
+                seq_hash: kv_index::SequenceHash(1),
+                content_hash: kv_index::compute_content_hash(&[90, 91, 92, 93]),
+            }],
+            None,
+            &mut wb,
+        )
+        .unwrap();
+    monitor.indexers.insert("llama".to_string(), indexer);
+    policy_registry.set_kv_event_monitor(Some(monitor));
+
+    let context = context_with_policy(Arc::clone(&policy_registry));
+    let ok_worker = http_worker(&ok_url, "llama", WorkerType::Regular);
+    let fail_worker = http_worker(&fail_url, "llama", WorkerType::Regular);
+    context
+        .worker_registry
+        .register(Arc::clone(&ok_worker))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::clone(&fail_worker))
+        .unwrap();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens_ok = [1, 2, 3, 4, 5, 6, 7, 8];
+    let ok_only = [Arc::clone(&ok_worker)];
+    let both = [Arc::clone(&ok_worker), Arc::clone(&fail_worker)];
+    policy.select_worker(
+        &ok_only,
+        &SelectWorkerInfo {
+            tokens: Some(&tokens_ok),
+            ..Default::default()
+        },
+    );
+    ok_worker.increment_load();
+    ok_worker.increment_load();
+    assert_eq!(
+        policy.select_worker(
+            &both,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        Some(0),
+        "pre-flush prediction must steer to loaded ok_worker"
+    );
+
+    let status = post_flush_cache(app_of(context)).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+
+    assert_eq!(
+        policy.select_worker(
+            &both,
+            &SelectWorkerInfo {
+                tokens: Some(&tokens_ok),
+                ..Default::default()
+            },
+        ),
+        Some(1),
+        "post-flush request must pick idle peer instead of flushed ok_worker"
     );
 }

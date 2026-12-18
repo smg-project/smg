@@ -824,18 +824,31 @@ async fn v1_realtime_transcription_session(
 
 async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Response {
     let result = WorkerManager::flush_cache_all(&state.context.worker_registry).await;
-    if !result.successful.is_empty() {
-        let policy_registry = Arc::clone(&state.context.policy_registry);
-        let flushed = result.successful.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            policy_registry.clear_cache_for_workers(&flushed);
-        })
-        .await
-        {
-            error!(%error, "Failed to clear policy caches after flush_cache");
-        }
+    if result.successful.is_empty() {
+        return result.into_response();
     }
-    result.into_response()
+    let policies = Arc::clone(&state.context.policy_registry);
+    let flushed = result.successful.clone();
+    let cleanup = tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&flushed));
+    finish_flush_cache(result, cleanup).await
+}
+
+async fn finish_flush_cache(
+    result: smg_worker::worker::FlushCacheResult,
+    cleanup: tokio::task::JoinHandle<()>,
+) -> Response {
+    let Err(error) = cleanup.await else {
+        return result.into_response();
+    };
+    error!(%error, "Failed to clear policy caches after flush_cache");
+    let body = serde_json::json!({
+        "status": "error",
+        "message": format!("{}; gateway cache cleanup failed: {error}", result.message),
+        "cache_cleanup_error": error.to_string(),
+        "workers_flushed": result.successful.len(),
+        "worker_flush": result,
+    });
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
 }
 
 async fn start_profile(

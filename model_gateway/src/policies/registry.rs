@@ -2058,22 +2058,20 @@ impl PolicyRegistry {
         self.each_policy(|policy| policy.remove_worker(worker_url));
     }
 
-    /// Drop flushed workers from every cache-aware policy's approximate trees and hash placements.
+    /// Drop flushed workers from every classic `cache_aware` policy's approximate state.
     pub(crate) fn clear_cache_for_workers(&self, worker_urls: &[String]) {
         if !self.classic || worker_urls.is_empty() {
             return;
         }
-        let mut policies: Vec<Arc<dyn LoadBalancingPolicy>> = Vec::new();
+        let mut policies = Vec::new();
         self.each_policy(|policy| {
             if as_cache_aware(policy.as_ref()).is_some() {
                 policies.push(Arc::clone(policy));
             }
         });
-        for policy in &policies {
-            if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
-                for url in worker_urls {
-                    cache_aware.clear_worker_cache(url);
-                }
+        for cache_aware in policies.iter().filter_map(|p| as_cache_aware(p.as_ref())) {
+            for url in worker_urls {
+                cache_aware.clear_worker_cache(url);
             }
         }
     }
