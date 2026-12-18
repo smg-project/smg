@@ -9,7 +9,7 @@ use super::{
     sessions::{keyed_by_binding, Host},
     *,
 };
-use crate::engine::{in_process::request::shown, LiftedVeto};
+use crate::engine::{framework::DRAW_BOUND, in_process::request::shown, LiftedVeto};
 
 /// A lent ring whose one owner is `owner`, with a count of its walks.
 pub(super) fn owned_by(owner: &Arc<dyn Worker>) -> Walked {
@@ -525,22 +525,6 @@ fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
     assert_eq!(draw_base_req.lifted_veto(), LiftedVeto::Overload);
 
     // Draw fallback keeps the single header snapshot read for profile lookup.
-    struct FlipHeader {
-        first: Option<&'static [u8]>,
-        second: Option<&'static [u8]>,
-        reads: Cell<u32>,
-    }
-    impl HeaderRead for FlipHeader {
-        fn header(&self, _name: &str) -> Option<&[u8]> {
-            let n = self.reads.get();
-            self.reads.set(n + 1);
-            if n == 0 {
-                self.first
-            } else {
-                self.second
-            }
-        }
-    }
     let gold_then_none = FlipHeader {
         first: Some(b"gold"),
         second: None,
@@ -611,9 +595,27 @@ fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
         .is_none());
 }
 
-/// Header-matched passthrough probes only worker `0` in `picked_by_request` before falling back.
+struct FlipHeader {
+    first: Option<&'static [u8]>,
+    second: Option<&'static [u8]>,
+    reads: Cell<u32>,
+}
+
+impl HeaderRead for FlipHeader {
+    fn header(&self, _name: &str) -> Option<&[u8]> {
+        let n = self.reads.get();
+        self.reads.set(n + 1);
+        if n == 0 {
+            self.first
+        } else {
+            self.second
+        }
+    }
+}
+
+/// Request-matched passthrough probes up to `DRAW_BOUND` workers before falling back to a decision.
 #[test]
-fn header_matched_passthrough_probes_only_first_worker_before_fallback() {
+fn request_matched_passthrough_probes_up_to_draw_bound_before_fallback() {
     let pick_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-tier"]},
         "profiles":{
@@ -636,6 +638,7 @@ fn header_matched_passthrough_probes_only_first_worker_before_fallback() {
         }
     }
 
+    let bound = DRAW_BOUND as usize;
     let list = pool(16);
     let members = PublishedList::new(Arc::clone(&list));
     let reads = Cell::new(0_u32);
@@ -658,16 +661,74 @@ fn header_matched_passthrough_probes_only_first_worker_before_fallback() {
             headers: &gold,
             ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
         })
-        .expect("worker 1 eligible via fallback");
+        .expect("worker 1 picked without fallback");
     assert_eq!(second.profile, "gold");
     assert!(Arc::ptr_eq(&second.worker, &list[1]));
-    assert_eq!(
-        reads.get(),
-        2,
-        "missed worker 0 must fall back to behind_pick instead of scanning the pool"
-    );
+    assert_eq!(reads.get(), 1);
 
-    // Direct probe-count check on `pick_ahead_bounded`: O(1) across 64-worker pools and empty pool.
+    // Headerless size-matched passthrough also picks worker 1 via `pick_ahead_bounded`.
+    let size_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+          "long":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
+          "short":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long"},
+          {"match":{"model":"*"},"profile":"short"}]}"#;
+    let size_doc: PolicySpec = serde_json::from_str(size_spec).expect("valid spec");
+    let size_engine = hosted(engine_of(&size_doc));
+    assert_eq!(size_engine.in_force().single_first, SingleFirst::Place);
+    assert!(size_engine.in_force().first_ask.picked_by_request);
+    let size_list = pool(16);
+    size_list[0].set_overloaded(true);
+    let size_members = PublishedList::new(Arc::clone(&size_list));
+    let sized = size_engine
+        .place(&PlaceRequest::of(
+            MODEL,
+            WorkerLists::Single(size_members.lent()),
+        ))
+        .expect("worker 1 picked on headerless size-matched spec");
+    assert_eq!(sized.profile, "short");
+    assert!(Arc::ptr_eq(&sized.worker, &size_list[1]));
+    let size_loaded = size_engine.loaded();
+    let short_facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Single,
+        ..RequestFacts::default()
+    };
+    let (Some(short_profile), _) = size_loaded
+        .document
+        .spec
+        .engine()
+        .drawn_profile_of(&short_facts)
+    else {
+        panic!("short binding must resolve to a draw/pick profile");
+    };
+    let size_probes = Cell::new(0_usize);
+    let size_picked = size_loaded.pick_ahead_bounded(
+        short_profile,
+        size_loaded.members_of(size_members.lent()),
+        |state| {
+            size_probes.set(size_probes.get() + 1);
+            state.eligible()
+        },
+    );
+    assert_eq!((size_picked, size_probes.get()), (Some(1), 2));
+
+    for w in &list[..bound] {
+        w.set_overloaded(true);
+    }
+    reads.set(0);
+    let past_bound = pick_engine
+        .place(&PlaceRequest {
+            headers: &gold,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("worker past DRAW_BOUND eligible via fallback");
+    assert_eq!(past_bound.profile, "gold");
+    assert!(Arc::ptr_eq(&past_bound.worker, &list[bound]));
+    assert_eq!(reads.get(), 1);
+
+    // Direct probe-count check on `pick_ahead_bounded`: O(1) bounded by `DRAW_BOUND`.
     let loaded = pick_engine.loaded();
     let gold_headers = shown(&loaded.document.spec, &[("x-tier", "gold")], |_| None);
     let gold_facts = RequestFacts {
@@ -695,9 +756,113 @@ fn header_matched_passthrough_probes_only_first_worker_before_fallback() {
     let all_ready = pool(64);
     assert_eq!(probe_count(&all_ready), (Some(0), 1));
     all_ready[0].set_overloaded(true);
-    assert_eq!(probe_count(&all_ready), (None, 1));
+    assert_eq!(probe_count(&all_ready), (Some(1), 2));
+    for w in &all_ready[..bound - 1] {
+        w.set_overloaded(true);
+    }
+    assert_eq!(probe_count(&all_ready), (Some(bound - 1), bound));
+    all_ready[bound - 1].set_overloaded(true);
+    assert_eq!(probe_count(&all_ready), (None, bound));
     for w in all_ready.iter() {
         w.set_overloaded(true);
     }
-    assert_eq!(probe_count(&all_ready), (None, 1));
+    assert_eq!(probe_count(&all_ready), (None, bound));
+}
+
+/// Header-matched pick fallback reuses its initial header snapshot so `Made` reads headers once.
+#[test]
+fn header_matched_pick_fallback_keeps_single_header_snapshot() {
+    let pick_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
+          "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold",
+           "overload":{"shed_when_all_vetoed":true}},
+          {"match":{"model":"*"},"profile":"base"}]}"#;
+    let pick_doc: PolicySpec = serde_json::from_str(pick_spec).expect("valid spec");
+    let pick_engine = hosted(engine_of(&pick_doc));
+
+    let bound = DRAW_BOUND as usize;
+    let list = pool(16);
+    list[0].set_overloaded(true);
+    let members = PublishedList::new(Arc::clone(&list));
+    let worker_one_flip = FlipHeader {
+        first: Some(b"gold"),
+        second: None,
+        reads: Cell::new(0),
+    };
+    let placed_one = pick_engine
+        .place(&PlaceRequest {
+            headers: &worker_one_flip,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("worker 1 selected without tripping lent binding check");
+    assert_eq!(placed_one.profile, "gold");
+    assert!(Arc::ptr_eq(&placed_one.worker, &list[1]));
+    assert_eq!(worker_one_flip.reads.get(), 1);
+
+    for w in &list[..bound] {
+        w.set_overloaded(true);
+    }
+    let fallback_flip = FlipHeader {
+        first: Some(b"gold"),
+        second: None,
+        reads: Cell::new(0),
+    };
+    let placed_fallback = pick_engine
+        .place(&PlaceRequest {
+            headers: &fallback_flip,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("fallback selects worker past DRAW_BOUND under original snapshot");
+    assert_eq!(placed_fallback.profile, "gold");
+    assert!(Arc::ptr_eq(&placed_fallback.worker, &list[bound]));
+    assert_eq!(fallback_flip.reads.get(), 1);
+
+    for w in list.iter() {
+        w.set_overloaded(true);
+    }
+    let shed_flip = FlipHeader {
+        first: Some(b"gold"),
+        second: None,
+        reads: Cell::new(0),
+    };
+    let shed = pick_engine
+        .place(&PlaceRequest {
+            headers: &shed_flip,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect_err("gold snapshot sheds when all overloaded");
+    assert!(
+        matches!(
+            shed,
+            Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            }
+        ),
+        "unexpected pick flip refusal: {shed:?}"
+    );
+    assert_eq!(shed_flip.reads.get(), 1);
+
+    let empty_flip = FlipHeader {
+        first: None,
+        second: Some(b"gold"),
+        reads: Cell::new(0),
+    };
+    let lifted = Cell::new(LiftedVeto::None);
+    let base_req = PlaceRequest {
+        headers: &empty_flip,
+        lifted_veto_kept: Some(&lifted),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let placed_base = pick_engine
+        .place(&base_req)
+        .expect("empty snapshot stays on base and lifts overload veto");
+    assert_eq!(placed_base.profile, "base");
+    assert_eq!(base_req.lifted_veto(), LiftedVeto::Overload);
+    assert_eq!(empty_flip.reads.get(), 1);
 }

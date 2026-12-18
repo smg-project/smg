@@ -174,7 +174,7 @@ pub(super) fn place_ahead<'a>(
             return if engine.document.first_ask.picked_by_request {
                 picked_by_request(engine, request, list, began)
             } else {
-                behind_pick(engine, request, list, began, None)
+                behind_pick(engine, request, list, began, None, None)
             };
         }
     };
@@ -295,7 +295,7 @@ fn owing_pick<'a>(
     };
     let Some((pick, members)) = pick.map_err(Unplaced::Refused)? else {
         // No binding was looked up ahead: the decision finds its own.
-        return behind_pick(engine, request, list, began, None);
+        return behind_pick(engine, request, list, began, None, None);
     };
     // Where the counts of sends serve load limits alone, a list that shares no worker with a load
     // limit's pool owes no send, and is answered as under no admission. `placed_owing` does not ask
@@ -314,7 +314,8 @@ fn owing_pick<'a>(
 /// facts find its binding with no request made ([`matched_of`]), and one pick of that profile
 /// ([`Loaded::pick_ahead_bounded`]), under the engine's catch, is its whole answer. Else (a word
 /// that stands, no binding, a pick that keeps nobody — including an in-order picker whose first
-/// worker is ineligible) [`behind_pick`] decides from `began`, lent what a lookup answered.
+/// [`DRAW_BOUND`](crate::engine::framework::DRAW_BOUND) workers are ineligible) [`behind_pick`]
+/// decides from `began`, lent what a lookup answered and any view headers read to find it.
 #[inline(never)]
 fn picked_by_request<'a>(
     engine: Loaded<'static, '_>,
@@ -322,6 +323,7 @@ fn picked_by_request<'a>(
     list: LentList<'_>,
     began: Option<Instant>,
 ) -> Result<Placement<'a>, Unplaced> {
+    let mut kept_headers = None;
     let found = engine.caught(|| {
         let members = engine.members_of(list);
         let spec = &engine.document.spec;
@@ -330,7 +332,7 @@ fn picked_by_request<'a>(
             return Ok(ByRequest::Fell(None));
         }
         let facts = matched_of(request);
-        let (profile, lent) = found_by_request(spec, kept, request, &facts);
+        let (profile, lent) = found_by_request(spec, kept, request, &facts, &mut kept_headers);
         let Some(profile) = profile else {
             return Ok(ByRequest::Fell(lent));
         };
@@ -351,7 +353,7 @@ fn picked_by_request<'a>(
             let label = engine.label_at(pick.profile);
             Ok(Placement::alone(Arc::clone(worker), label))
         }
-        ByRequest::Fell(lent) => behind_pick(engine, request, list, began, lent),
+        ByRequest::Fell(lent) => behind_pick(engine, request, list, began, lent, kept_headers),
     }
 }
 
@@ -361,15 +363,16 @@ fn picked_by_request<'a>(
 /// in this frame, with no call; any other, or one whose model has a binding that asks more than a
 /// size and a band, by [`drawn_profile_with_headers`].
 #[inline(always)]
-fn found_by_request(
+fn found_by_request<'a>(
     spec: &AppliedSpec,
     kept: Option<&super::super::AloneKept>,
-    request: &PlaceRequest<'_>,
+    request: &PlaceRequest<'a>,
     facts: &RequestFacts<'_>,
+    kept_headers: &mut Option<ShownHeaders<'a>>,
 ) -> (Option<super::super::AloneProfile>, Option<usize>) {
     debug_assert_eq!(facts.phase, Phase::Single, "a list keeps its singles' own");
     let Some(takers) = kept.and_then(|kept| kept.4.as_ref()) else {
-        return drawn_profile_with_headers(spec, request, facts);
+        return drawn_profile_with_headers(spec, request, facts, kept_headers);
     };
     let found = takers.found(facts);
     debug_assert_eq!(
@@ -381,21 +384,22 @@ fn found_by_request(
 }
 
 /// [`Engine::drawn_profile_of`](crate::engine::framework::Engine::drawn_profile_of) over `facts`
-/// plus the view's headers read off `request` ([`shown`]), so a binding that matches a header
-/// finds the request as its decision would, lending the same place. A view with no headers reads
-/// none. Out of line: a model whose bindings are kept in
+/// plus the view's headers read off `request` ([`shown`]), storing the snapshot in `kept_headers`
+/// so [`behind_pick`] seeds [`Made::headers`] with the same headers that lent the place. A view
+/// with no headers reads none. Out of line: a model whose bindings are kept in
 /// [`ModelTakers`](crate::engine::framework::ModelTakers) never calls here.
 #[inline(never)]
-fn drawn_profile_with_headers(
+fn drawn_profile_with_headers<'a>(
     spec: &AppliedSpec,
-    request: &PlaceRequest<'_>,
+    request: &PlaceRequest<'a>,
     facts: &RequestFacts<'_>,
+    kept_headers: &mut Option<ShownHeaders<'a>>,
 ) -> (Option<super::super::AloneProfile>, Option<usize>) {
     let framework = spec.engine();
     if spec.view_headers().next().is_none() {
         return framework.drawn_profile_of(facts);
     }
-    let headers = shown(spec, request.headers, |_| None);
+    let headers = kept_headers.insert(shown(spec, request.headers, |_| None));
     let with_headers = RequestFacts {
         headers: headers.as_slice(),
         ..*facts
@@ -472,7 +476,8 @@ enum ByRequest {
 /// given the whole budget, counted from `began`, and asking no pick again ([`ask`]). Under
 /// [`FirstAsk::picks_charged`](super::super::first_ask::FirstAsk::picks_charged) a charged place is
 /// charged and picked here first ([`charged_ahead`]); a request charged there whose pick kept nobody
-/// is asked as no first ask, so it is charged once. `lent` goes to the making ([`Made::lent`]).
+/// is asked as no first ask, so it is charged once. `lent` and any `headers` read for that lookup
+/// go to the making ([`Made::lent`], [`Made::headers`]).
 #[cold]
 #[inline(never)]
 fn behind_pick<'a>(
@@ -481,6 +486,7 @@ fn behind_pick<'a>(
     list: LentList<'_>,
     began: Option<Instant>,
     lent: Option<usize>,
+    headers: Option<ShownHeaders<'a>>,
 ) -> Result<Placement<'a>, Unplaced> {
     let mut call = Call {
         began,
@@ -497,7 +503,12 @@ fn behind_pick<'a>(
             Charged::No => {}
         }
     }
-    let seed = |made: &Made<'_, 'a>| made.lent.set(lent);
+    let seed = |made: &Made<'_, 'a>| {
+        made.lent.set(lent);
+        if let Some(headers) = headers {
+            let _ = made.headers.set(headers);
+        }
+    };
     ask_seeded::<false, true, _>(engine, request, Some(list), &mut call, seed)
 }
 
