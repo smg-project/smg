@@ -48,6 +48,7 @@ mod shadow_reads;
 mod sheds;
 #[path = "pair/side_traces.rs"]
 mod side_traces;
+mod stage_cost;
 mod stage_plan;
 
 impl Binding {

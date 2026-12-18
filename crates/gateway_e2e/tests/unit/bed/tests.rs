@@ -54,6 +54,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
         client: http::client().unwrap(),
         ports: HANDED.pick(0).unwrap(),
         cleanup_errors: None,
+        before_reap: None,
     }
 }
 
