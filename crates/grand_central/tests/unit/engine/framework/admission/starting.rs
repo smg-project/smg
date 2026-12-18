@@ -30,12 +30,25 @@ fn counting(worker: &Arc<dyn Worker>) -> Room {
     room
 }
 
+fn running_window_room(worker: &Arc<dyn Worker>) -> Room {
+    let rule = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(CostTerm::Load(LoadField::Running), 1.0)], 1.0, None)
+    };
+    let mut room = room(vec![rule], 0);
+    room.workers = [Arc::clone(worker)].into();
+    room.ids.push(worker_id(worker.as_ref()));
+    room
+}
+
 #[tokio::test]
 async fn a_restart_supersedes_the_previous_runs_report_in_a_standing_pool() {
     let registry = Arc::new(WorkerRegistry::new());
     let built = <BasicWorkerBuilder>::new("grpc://worker:8000")
         .model(ModelCard::new(MODEL))
         .connection_mode(ConnectionMode::Grpc)
+        .label("max_running_requests", "64")
         .health_config(no_health_check())
         .build();
     let worker: Arc<dyn Worker> = Arc::new(built);
@@ -46,6 +59,7 @@ async fn a_restart_supersedes_the_previous_runs_report_in_a_standing_pool() {
     let push = || {
         let load = EngineLoad {
             waiting_requests: 7,
+            max_running_requests: 256,
             ..EngineLoad::default()
         };
         monitor.apply_pushed_load(&worker, 0, &load, at);
@@ -54,17 +68,29 @@ async fn a_restart_supersedes_the_previous_runs_report_in_a_standing_pool() {
     };
     let busy = push();
     let room = counting(&worker);
+    let windowed = running_window_room(&worker);
     room.staffed(&busy, at);
+    windowed.staffed(&busy, at);
     assert_eq!(room.first(), (7.0, 4.0, 1));
+    assert_eq!(windowed.first(), (0.0, 256.0, 1));
     monitor.stop().await;
     monitor.start_event_loop();
     let restart = monitor.load_snapshot();
     room.admitted.reported(&restart, &room.clock, at);
+    windowed.admitted.reported(&restart, &windowed.clock, at);
     assert_eq!(room.first(), (0.0, 4.0, 1), "new run");
+    assert_eq!(
+        windowed.first(),
+        (0.0, 64.0, 1),
+        "restart clears retained window back to registration label"
+    );
     room.staffed(&busy, at);
     assert_eq!(room.first(), (0.0, 4.0, 1), "old request snapshot");
-    room.admitted.reported(&push(), &room.clock, at);
+    let after = push();
+    room.admitted.reported(&after, &room.clock, at);
+    windowed.admitted.reported(&after, &windowed.clock, at);
     assert_eq!(room.first(), (7.0, 4.0, 1), "same sample in the new run");
+    assert_eq!(windowed.first(), (0.0, 256.0, 1), "new run complete report");
     room.admitted.reported(&restart, &room.clock, at);
     assert_eq!(room.first(), (7.0, 4.0, 1), "old start");
     monitor.stop().await;
