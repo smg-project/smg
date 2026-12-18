@@ -47,7 +47,9 @@ use tokenizers::{
 const WALK_SEED: u64 = 0x5EED_0DD0_C0DE_2026;
 /// `MAX_ENTRY_LEN + 1` (24-bit inline limit `0xFF_FFFF` + 1 = 16 MiB).
 const OVERFLOW_PIECE_LEN: usize = 0x0100_0000;
-/// `tokenizers-v1` (`tk-encode 0.1.0-rc.3`) rejects tokens longer than `u16::MAX`.
+/// Widest piece built for HuggingFace fixtures: `16 MiB` overflow by default,
+/// or `u16::MAX` under `tokenizers-v1` (`tk-encode` rejects longer tokens, so
+/// HF tables stay packed there while Tiktoken still exercises `16 MiB` overflow).
 #[cfg(feature = "tokenizers-v1")]
 const HF_OVERFLOW_PIECE_LEN: usize = u16::MAX as usize;
 #[cfg(not(feature = "tokenizers-v1"))]
@@ -220,32 +222,32 @@ impl VocabFixture {
         String::from_utf8_lossy(&raw[..cut]).into_owned()
     }
 
-    /// Whether `ids` ends with a `ByteFallback` trailing incomplete UTF-8 prefix
-    /// (not preceded by an invalid byte in the same byte run) that `finish()`
-    /// drops on baseline (Class 1).
-    fn bf_has_trailing_incomplete_utf8(&self, ids: &[u32], skip: bool) -> bool {
+    /// Whether `id` is registered for its `<0xHH>` spelling in `byte_fallback_values`.
+    fn bf_id_registered(&self, id: u32) -> bool {
+        self.tok
+            .id_to_token(id)
+            .is_some_and(|p| self.tok.token_to_id(&p) == Some(id))
+    }
+
+    /// Number of trailing registered `ByteFallback` byte tokens cut at EOF by
+    /// `Sequence::finish` (`huggingface.rs` `cut_tail`, baseline Class 1).
+    fn bf_trailing_incomplete_cut_len(&self, ids: &[u32], skip: bool) -> usize {
         let mut run = Vec::new();
         for &id in ids.iter().rev() {
             match self.bf_bytes.get(id as usize).copied().flatten() {
                 Some((_, true)) if skip => {}
-                Some((byte, _)) => run.push(byte),
-                None => {
-                    // Skip special non-byte tokens when `skip` is true.
-                    if skip
-                        && self.tok.decode(&[id], true).is_ok_and(|s| s.is_empty())
-                        && self.tok.decode(&[id], false).is_ok_and(|s| !s.is_empty())
-                    {
-                        continue;
-                    }
-                    break;
-                }
+                Some((byte, _)) if self.bf_id_registered(id) => run.push(byte),
+                None if skip
+                    && self.tok.decode(&[id], true).is_ok_and(|s| s.is_empty())
+                    && self.tok.decode(&[id], false).is_ok_and(|s| !s.is_empty()) => {}
+                _ => break,
             }
         }
         if run.is_empty() {
-            return false;
+            return 0;
         }
         run.reverse();
-        trailing_incomplete_utf8_start(&run) < run.len()
+        run.len() - trailing_incomplete_utf8_start(&run)
     }
 
     /// Whether `ids` contains a contiguous `ByteFallback` `<0xHH>` run with a
@@ -431,11 +433,8 @@ impl VocabFixture {
                     if at_end {
                         let tail_ids = &run_ids[pos..];
                         let cut = trailing_incomplete_utf8_start(tail);
-                        let cut_all_in_table = tail_ids[cut..].iter().all(|&id| {
-                            self.tok
-                                .id_to_token(id)
-                                .is_some_and(|p| self.tok.token_to_id(&p) == Some(id))
-                        });
+                        let cut_all_in_table =
+                            tail_ids[cut..].iter().all(|&id| self.bf_id_registered(id));
                         if cut_all_in_table {
                             tail = &tail[..cut];
                         }
@@ -541,17 +540,18 @@ impl VocabFixture {
             }
             Kind::ByteFallbackReplace | Kind::ByteFallbackStrip => {
                 // Class 1: trailing incomplete UTF-8 prefix dropped at finish().
-                let whole_for_strip = if self.bf_has_trailing_incomplete_utf8(ids, skip) {
-                    let trimmed = whole.trim_end_matches('\u{FFFD}');
-                    if stream == trimmed
-                        || whole.strip_prefix(stream.as_str()).is_some_and(|rest| {
-                            !rest.is_empty() && rest.chars().all(|c| c == '\u{FFFD}')
-                        })
-                    {
-                        return;
+                let cut_bytes = self.bf_trailing_incomplete_cut_len(ids, skip);
+                let cut_suffix = "\u{FFFD}".repeat(cut_bytes);
+                let whole_for_strip = if cut_bytes > 0 {
+                    if let Some(expected_cut) = whole.strip_suffix(cut_suffix.as_str()) {
+                        if stream == expected_cut {
+                            return;
+                        }
+                        // Allow Class 1 + Class 3 when both occur in the same list.
+                        expected_cut
+                    } else {
+                        whole.as_str()
                     }
-                    // Allow Class 1 + Class 3 when both occur in the same list.
-                    whole.strip_suffix('\u{FFFD}').unwrap_or(whole.as_str())
                 } else {
                     whole.as_str()
                 };
@@ -1513,10 +1513,10 @@ fn exercise_call_sequences(f: &VocabFixture) -> usize {
                         // and releases it when the tail settles.
                         let seed_held_fffd = seed_whole.ends_with('\u{FFFD}');
                         // main (baseline) Class 3 (seeded): ByteFallback+Strip
-                        // seeded with `<0x20>` strips a space from a space-led tail.
+                        // seeded with `<0x20>` strips one space from a space-led tail.
                         let bf_strip_0x20_seed = f.kind == Kind::ByteFallbackStrip
                             && seed.as_slice() == [11]
-                            && out.len() < expected_suffix.len();
+                            && expected_suffix.strip_prefix(' ') == Some(out.as_str());
                         // main (baseline) Class 2 (seeded): unseeded/seeded
                         // ByteFallback collapse when tail has valid+invalid bytes.
                         let bf_collapse =
@@ -1776,7 +1776,8 @@ fn byte_fallback_odd_piece_adversarial_cases() {
     // 3. Direct ByteFallbackStream fixtures (Replace and Strip, no empty piece
     //    or special byte token): verify direct path via empty `token_ids()`,
     //    step-by-step parity with the appended-empty window twin, and exact
-    //    collapsed-run output on `[1, 11, 36, 1]` (`"x \u{FFFD}x"`, `mm = 1`).
+    //    collapsed-run output on `[1, 11, 36, 1]` (`"x \u{FFFD}x"`; `mm` is 1
+    //    under Replace and 0 under Strip).
     for (name, strip) in [
         ("byte_fallback_replace_direct", false),
         ("byte_fallback_strip_direct", true),
@@ -1908,6 +1909,33 @@ fn byte_fallback_odd_piece_adversarial_cases() {
         total.push_str(&fa);
         assert_eq!(total, expect_total);
     }
+
+    // Pin EOF cut eligibility on the matrix duplicate-byte fixtures: ids 14/15
+    // are unregistered (`token_to_id` returns 41/42), so `[15, 16]` retains both
+    // replacements while registered `[42, 16]` cuts both at EOF.
+    for (name, strip) in [
+        ("byte_fallback_replace_dup_byte", false),
+        ("byte_fallback_strip_dup_byte", true),
+    ] {
+        let f = build_byte_fallback_with_options(name, strip, false, false, true);
+        assert_eq!(f.tok.token_to_id("<0xC2>"), Some(41));
+        assert_eq!(f.tok.token_to_id("<0xE6>"), Some(42));
+        for skip in [false, true] {
+            for (ids, expect) in [
+                (&[15u32, 16][..], "\u{FFFD}\u{FFFD}"),
+                (&[42u32, 16][..], ""),
+                (&[1u32, 15][..], "x\u{FFFD}"),
+                (&[1u32, 42][..], "x"),
+                (&[1u32, 14][..], "x\u{FFFD}"),
+                (&[1u32, 41][..], "x"),
+            ] {
+                let (out, mm) = run_unseeded(&f.tok, ids, skip, false);
+                assert_eq!(out, expect, "[{name} skip={skip}] ids={ids:?}");
+                assert_eq!(mm, 0, "[{name} skip={skip}] ids={ids:?}");
+                f.assert_unseeded(ids, skip);
+            }
+        }
+    }
 }
 
 /// Pins the exact classes where baseline stream output and whole
@@ -1953,10 +1981,16 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
         bf_strip.tok.decode(&[1, 11, 4, 1], false).expect("decode"),
         "x  x"
     );
+    let unseeded_strip = run_unseeded(&bf_strip.tok, &[1, 11, 4, 1], false, false);
     assert_eq!(
-        run_unseeded(&bf_strip.tok, &[1, 11, 4, 1], false, false),
+        unseeded_strip,
         run_unseeded(bf_strip_twin, &[1, 11, 4, 1], false, false),
         "direct stream must match the generic window road on pre-existing Strip space loss"
+    );
+    assert!(
+        matches!(unseeded_strip.0.as_str(), "x x" | "x  x"),
+        "unseeded Strip stream lost non-space text: {:?}",
+        unseeded_strip.0
     );
     let mut seq_strip_seed =
         Sequence::with_tokens_and_options(Arc::clone(&bf_strip.tok), vec![11], false);
@@ -1974,6 +2008,33 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
         strip_seed_out, twin_seed_out,
         "seeded stream must match the generic window road on pre-existing Strip space loss"
     );
+    assert!(
+        matches!(strip_seed_out.as_str(), "x" | " x"),
+        "seeded Strip stream lost non-space text: {strip_seed_out:?}"
+    );
+    // Plain-seeded Strip stream enters `ByteFallbackStream` directly; verify
+    // the direct road (`token_ids` stays at the seed `[1]` on byte steps) and
+    // whole-decode suffix parity.
+    let mut dir_strip_seed =
+        Sequence::with_tokens_and_options(Arc::clone(&bf_strip.tok), vec![1], false);
+    let mut dir_seed_out = dir_strip_seed.append_token(15).expect("direct seeded byte");
+    assert_eq!(
+        dir_strip_seed.token_ids(),
+        &[1],
+        "plain-seeded Strip stream must take direct ByteFallbackStream"
+    );
+    for &id in &[16u32, 17, 4, 1] {
+        dir_seed_out.push_str(&dir_strip_seed.append_token(id).expect("direct seeded step"));
+    }
+    dir_seed_out.push_str(&dir_strip_seed.finish().expect("direct seeded finish"));
+    assert_eq!(
+        bf_strip
+            .tok
+            .decode(&[1, 15, 16, 17, 4, 1], false)
+            .expect("direct seeded whole"),
+        "x\u{65E5} x"
+    );
+    assert_eq!(dir_seed_out, "\u{65E5} x");
 
     // Class 4 (main baseline): a seed ending in U+FFFD or an incomplete UTF-8
     // prefix withholds that trailing text and releases it once a generated step
@@ -2001,9 +2062,8 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
     assert_eq!(bf_seed_out, "\u{FFFD}x");
 }
 
-/// Exercises real `*_OVERFLOW` table entries (`> MAX_ENTRY_LEN = 16 MiB - 1`)
-/// through the public API on every decoder kind: unseeded steps, `step_into`,
-/// `seed`, `finish`, and `clear` (`reset`) reuse against whole `decode`.
+/// Exercises `16 MiB` overflow pieces across all decoders in default builds;
+/// under `tokenizers-v1`, HF fixtures cap at `u16::MAX` (packed) and Tiktoken holds `16 MiB`.
 #[test]
 fn overflow_pieces_hold_stream_parity_across_all_decoders() {
     let hf_huge = "a".repeat(HF_OVERFLOW_PIECE_LEN);
