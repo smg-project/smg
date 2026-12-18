@@ -43,7 +43,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::LoadSnapshot,
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{LoadObserverGuard, WorkerLoadObserver, WorkerRuntime},
 };
 
 use super::{
@@ -1559,6 +1559,28 @@ fn object(worker: &Arc<dyn Worker>) -> *const () {
     Arc::as_ptr(worker).cast()
 }
 
+fn runtime_state_of(worker: &dyn Worker) -> Option<Arc<WorkerRuntime>> {
+    #[cfg(test)]
+    tests::run_the_runtime_state_step();
+    worker.runtime_state()
+}
+
+struct RestatingGuard<'a>(Option<&'a Since>);
+
+impl Drop for RestatingGuard<'_> {
+    fn drop(&mut self) {
+        let Some(since) = self.0.take() else {
+            return;
+        };
+        since.load.restating.fetch_add(1, SeqCst);
+        if since.load.rejudge.swap(false, SeqCst) {
+            super::contained(|| {
+                let _ = since.rejudged();
+            });
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Held {
     worker: Arc<dyn Worker>,
@@ -1660,6 +1682,7 @@ impl Held {
             let was = load.over.load(SeqCst);
             let sized_pool = load_limits.sized_pool(pool);
             load.restating.fetch_add(1, SeqCst);
+            let mut restating = RestatingGuard(Some(since));
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
                 member
@@ -1778,6 +1801,7 @@ impl Held {
             }
             let mut cleared = since.restated(was, is);
             load.restating.fetch_add(1, SeqCst);
+            restating.0 = None;
             if load.rejudge.swap(false, SeqCst) {
                 cleared |= since.rejudged();
             }
@@ -1799,12 +1823,26 @@ impl Held {
     }
 
     /// Keep pool memberships but discard the previous registration's report.
-    fn stand_as(&mut self, worker: &Arc<dyn Worker>, key: Key, wake: Option<&InFlightWake>) {
-        let old = std::mem::replace(self, Self::of(worker));
+    fn stand_as(
+        &mut self,
+        worker: &Arc<dyn Worker>,
+        key: Key,
+        wake: Option<&InFlightWake>,
+        also_reads_in_flight: bool,
+    ) -> Option<Arc<WorkerRuntime>> {
+        let replacement = Self::of(worker);
+        let reads_if = also_reads_in_flight
+            || self
+                .of
+                .iter()
+                .any(|m| m.pool == 0 && m.load_limits.reads_in_flight());
+        let runtime = reads_if.then(|| runtime_state_of(&**worker)).flatten();
+        let old = std::mem::replace(self, replacement);
         for member in old.of {
             member.since.gone();
-            self.join(&member.load_limits, member.pool, key, wake);
+            self.join(&member.load_limits, member.pool, key, wake, Some(&runtime));
         }
+        runtime
     }
 
     fn join(
@@ -1813,10 +1851,18 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
+        resolved: Option<&Option<Arc<WorkerRuntime>>>,
     ) {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
+            let reads_if = pool == 0 && load_limits.reads_in_flight();
+            let runtime = reads_if
+                .then(|| match resolved {
+                    Some(runtime) => runtime.clone(),
+                    None => runtime_state_of(&*self.worker),
+                })
+                .flatten();
             let load = Arc::new(WorkerLoad {
                 on: Tally::default(),
                 sent: Tally::default(),
@@ -1832,9 +1878,6 @@ impl Held {
                 rejudge: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
-            load_limits.size_on(pool, (id, first), Some(&load));
-            let reads_if = pool == 0 && load_limits.reads_in_flight();
-            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
             let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
@@ -1852,6 +1895,7 @@ impl Held {
                 });
                 runtime.register_load_observer(obs)
             });
+            load_limits.size_on(pool, (id, first), Some(&since.load));
             if unobservable {
                 load_limits.unobservable_joined();
             }
@@ -2485,15 +2529,20 @@ impl Admitted {
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
+        let needs_runtime = pool == 0 && load_limits.reads_in_flight();
         for ((_, key), worker) in members {
-            let held = held.entry(key).or_insert_with(|| Held::of(worker));
-            if !held.holds(worker) {
-                // The last list asked wins, even an older registration. While unready it
-                // does not count. After its list drops, a whole pass can restore the current
-                // object. A sweep reads no report, so a later snapshot must supply it.
-                held.stand_as(worker, key, wake);
-            }
-            held.join(load_limits, pool, key, wake);
+            let Some(held) = held.get_mut(&key) else {
+                let mut next = Held::of(worker);
+                next.join(load_limits, pool, key, wake, None);
+                held.insert(key, next);
+                continue;
+            };
+            // The last list asked wins, even an older registration. While unready it
+            // does not count. After its list drops, a whole pass can restore the current
+            // object. A sweep reads no report, so a later snapshot must supply it.
+            let runtime =
+                (!held.holds(worker)).then(|| held.stand_as(worker, key, wake, needs_runtime));
+            held.join(load_limits, pool, key, wake, runtime.as_ref());
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
@@ -2711,6 +2760,9 @@ impl Admitted {
                     at.is_some_and(|at| standing.contains(&(at, member.pool, *key)))
                 };
                 let leave = held.leaving(stands);
+                for member in leave {
+                    member.since.gone();
+                }
                 if !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
@@ -2718,11 +2770,8 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        held.stand_as(stands, *key, self.in_flight_wake.get());
+                        let _ = held.stand_as(stands, *key, self.in_flight_wake.get(), false);
                     }
-                }
-                for member in leave {
-                    member.since.gone();
                 }
             }
             workers.retain(|_, held| held.in_a_pool());

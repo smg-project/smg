@@ -327,10 +327,10 @@ impl LoadLimits {
 }
 
 /// Defers `+free` deltas produced by clearing CAS transitions in [`Since::stabilize`]
-/// until the follow-up re-cross finishes, and absorbs matching `-free` deltas from
-/// re-crosses or subsequent set transitions so `PoolRoom::free` never transiently
-/// exceeds its true count and a self-canceling re-cross does not spuriously dip
-/// `free` or close the latch, while guaranteeing every remaining delta is flushed on
+/// and [`Since::restated`] until the follow-up re-cross finishes, and absorbs matching
+/// `-free` deltas from re-crosses or subsequent set transitions so `PoolRoom::free` never
+/// transiently exceeds its true count and a self-canceling re-cross does not spuriously
+/// dip `free` or close the latch, while guaranteeing every remaining delta is flushed on
 /// drop.
 struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
@@ -368,10 +368,11 @@ impl<'a> PendingFree<'a> {
         }
     }
 
-    /// Applies a closing transition `(was, is)` (`is = was | added`), cancelling
-    /// any `-free` delta against a previously deferred `+free` at the same level
-    /// before touching `PoolRoom::free`. Returns whether any level's published
-    /// `free` count actually decreased and needs [`LoadLimits::close`].
+    /// Applies one published transition `(was, is)`. A level that lost room first
+    /// cancels a `+free` deferred at that level, then touches `PoolRoom::free`. A
+    /// level that gained room (a restate's exchange can clear some marks and set
+    /// others) is deferred until [`Self::flush`] or drop. Returns whether any level's
+    /// published `free` count actually decreased and needs [`LoadLimits::close`].
     fn apply_closing(&mut self, was: u64, is: u64) -> bool {
         let mut decreased = false;
         let queue_rules = self.load_limits.queue_rules;
@@ -786,7 +787,7 @@ impl Since {
 
     /// Keep marks set or cleared since this restate began, then check any mark
     /// we cleared. Answers whether this restate cleared an overload or
-    /// not-ready mark.
+    /// not-ready mark or restored room.
     pub(super) fn restated(&self, read: u64, is: u64) -> bool {
         let mut was = read;
         loop {
@@ -796,10 +797,18 @@ impl Since {
                 Ok(_) => {
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
-                        self.load_limits.moved(self.pool, was, next);
-                        if cleared {
-                            // A send may have seen a mark that the restate just cleared.
-                            self.judged();
+                        let mut pending = PendingFree::new(&self.load_limits, self.pool);
+                        if pending.apply_closing(was, next) {
+                            self.load_limits.close(self.pool);
+                        }
+                        // A send may have seen a mark that the restate just cleared.
+                        let recrossed = cleared
+                            && (self.load.on.past(&self.load.near)
+                                || self.load.in_flight_past_near())
+                            && self.crossed_with_pending(Some(&mut pending)) != 0;
+                        cleared |= pending.flush();
+                        if recrossed && self.load.live_worker.is_some() {
+                            let _ = self.stabilize(false);
                         }
                     }
                     if was != read {
@@ -820,6 +829,9 @@ impl Since {
         self.load_limits.size_on(self.pool, (id, first), None);
         let was = self.load.over.fetch_or(UNCOUNTED, SeqCst);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0 {
+            self.load_limits.close(self.pool);
+        }
     }
 }
 
