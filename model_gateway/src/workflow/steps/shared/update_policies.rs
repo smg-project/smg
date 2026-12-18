@@ -17,21 +17,19 @@ use crate::{
     workflow::data::{require_app_context, WorkerRegistrationData},
 };
 
-/// Start the worker's stream on the KV event monitor, or restart it for the
-/// object given when the registry replaced the worker in place. The stream
-/// follows the policy that places the worker, the role's policy for a
-/// prefill, decode or encode worker rather than the model's: its KV events
-/// into the model's index under a policy that reads the index
-/// (`needs_kv_events`), its load records alone otherwise, when the worker
-/// monitor wants loads at all (always by default; see
-/// `WorkerMonitor::loads_wanted`). gRPC streams events; direct ZMQ streams load records only. A registration
-/// and an update that rebuilt the worker both come through here, so the two
-/// cannot choose differently. A worker that streams nothing tells the
-/// monitor as well: it ends the stream a former object has under the URL,
-/// which nothing else on the replace path stops. The monitor reads the
-/// registry under its slot lock before it stops or starts anything, so a
-/// worker removed or replaced again while the add waited for an old task to
-/// end gets no stream.
+/// Start the worker's stream on the KV event monitor, or restart it for the object given
+/// when the registry replaced the worker in place.
+///
+/// The stream follows the policy that places the worker (the role's policy for a prefill,
+/// decode or encode worker, not the model's): KV events into the model's index under a policy
+/// that reads the index (`needs_kv_events`), load records alone otherwise, when the worker
+/// monitor wants loads at all (always by default; `WorkerMonitor::loads_wanted`). gRPC streams
+/// events; direct ZMQ streams load records only. A worker that streams nothing still tells
+/// the monitor, which ends the stream a former object has under the URL (nothing else on the
+/// replace path stops it). A registration and an update that rebuilt the worker both come
+/// here, so they cannot choose differently. The monitor reads the registry under its slot
+/// lock before it stops or starts anything, so a worker removed or replaced again while the
+/// add waited for an old task to end gets no stream.
 pub(crate) async fn start_kv_stream(
     app_context: &AppContext,
     worker: &Arc<dyn Worker>,
@@ -58,19 +56,14 @@ pub(crate) async fn start_kv_stream(
     }
 }
 
-/// Unified step to update policy registry for registered workers.
-///
-/// Handles both local workers (same model, possibly DP-aware) and
-/// external workers (different models per worker).
+/// Updates the policy registry for registered workers: local workers (same model, possibly
+/// DP-aware) and external workers (a different model per worker).
 pub struct UpdatePoliciesStep;
 
 impl UpdatePoliciesStep {
-    /// Say so when cache_aware routing runs degraded.
-    ///
-    /// The raw ZMQ wire carries no KV-event stream, so a ZMQ worker under a
-    /// cache_aware policy is routed by the approximate radix tree alone. That
-    /// is the intended behavior, but silently degrading a policy the operator
-    /// asked for deserves a line in the log.
+    /// Logs when cache_aware routing runs degraded: the raw ZMQ wire carries no KV-event
+    /// stream, so a ZMQ worker under cache_aware is routed by the approximate radix tree
+    /// alone. That is intended, but not silently.
     fn warn_on_cache_aware_without_kv_events(
         model_id: &str,
         worker: &Arc<dyn Worker>,
@@ -86,10 +79,10 @@ impl UpdatePoliciesStep {
         }
     }
 
-    /// Check for conflicts between prefill and decode worker configurations for a model.
+    /// Warns on prefill/decode configuration conflicts, comparing the model's first worker
+    /// of each side.
     fn check_worker_conflicts(model_id: &str, workers: &[Arc<dyn Worker>]) {
-        // The first worker of each side is the pair compared: one walk of
-        // the model's workers, which ends where both are found.
+        // One walk of the model's workers, ending where both sides are found.
         let mut prefill = None;
         let mut decode = None;
         for worker in workers {
@@ -104,23 +97,20 @@ impl UpdatePoliciesStep {
             }
         }
 
-        // Compare configurations of prefill vs decode workers
         if let (Some(pw), Some(dw)) = (prefill, decode) {
             let pl = &pw.metadata().spec.labels;
             let dl = &dw.metadata().spec.labels;
 
-            // SGLang's prefill side follows the room under the engine's default
-            // method (`auto`) as under `follow_bootstrap_room`. The decode side
-            // is then free in its width and in its method: each request's room
-            // names the prefill rank that takes it, and the decode side places
-            // the request by itself.
+            // SGLang's prefill side follows the room under the engine's default method (`auto`)
+            // as under `follow_bootstrap_room`. The decode side is then free in width and
+            // method: each request's room names the prefill rank, and the decode side places
+            // the request itself.
             let method = pl.get("load_balance_method").map(String::as_str);
             let sglang = pw.metadata().spec.runtime_type == RuntimeType::Sglang;
             let follows_room =
                 method == Some("follow_bootstrap_room") || (sglang && method == Some("auto"));
             let decode_side_is_free = sglang && follows_room;
 
-            // Define keys to check for equality
             let keys_to_check = ["tp_size", "dp_size", "load_balance_method"];
 
             for key in keys_to_check {
@@ -137,7 +127,6 @@ impl UpdatePoliciesStep {
                 }
             }
 
-            // Specific check for Data-Parallel consistency
             let prefill_ranks = pl.get("dp_size").and_then(|s| s.parse::<usize>().ok());
             if prefill_ranks.is_some_and(|ranks| ranks > 1) && !follows_room {
                 warn!(
@@ -182,35 +171,27 @@ impl UpdatePoliciesStep {
         workers: &[Arc<dyn Worker>],
         policy_hint: Option<&str>,
     ) {
-        // Track unique model IDs we've updated policies for
         let mut updated_models = Vec::new();
 
         for worker in workers {
             let model_id = worker.model_id().to_string();
 
-            // Notify policy registry
             app_context
                 .policy_registry
                 .on_worker_added(&model_id, policy_hint);
-            // Policies learn of the request's end through the worker's load
-            // guard; the registry routes it to the policy that placed it.
-            // Under Grand Central the worker is given no sink.
+            // Policies learn of a request's end through the worker's load guard; the registry
+            // routes it to the policy that placed it. Under Grand Central there is no sink.
             worker.set_completion_sink(app_context.policy_registry.worker_completion_sink());
 
-            // Initialize cache-aware policy if configured
             let all_workers = app_context.worker_registry.get_by_model(&model_id);
 
-            // Check for configuration conflicts between prefill and decode
             Self::check_worker_conflicts(&model_id, &all_workers);
-            // The registry tests the policy's type itself and does nothing
-            // for a policy that is not cache-aware.
+            // The registry tests the policy's type itself: a no-op unless cache-aware.
             app_context
                 .policy_registry
                 .init_cache_aware_policy(&model_id, &all_workers);
 
-            // The worker's stream follows the policy that places it, the
-            // role's policy for a prefill, decode or encode worker rather than
-            // the model's (see `start_kv_stream`).
+            // The stream follows the policy that places the worker (see `start_kv_stream`).
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
@@ -223,19 +204,15 @@ impl UpdatePoliciesStep {
             }
         }
 
-        // Under Grand Central a `policy` label names the policy that
-        // places its model's single requests in the policy spec in force.
-        // The model's first registration decides it, and the registry's
-        // call above put that spec in force. A registration whose label is
-        // not what places its model says so here, behind the step's last
-        // wait, so a step tried again writes no second line: a later worker
-        // of a model another label decided, a name that is no policy's, a
-        // label the spec refused, a label beside a supplied spec that gives
-        // the model another profile, and a label of a model whose single
-        // requests no profile places. One refused label writes no line
-        // here: the settings' own policy's, whose model the main profile
-        // places under that policy. The label's value is free text and is
-        // not written.
+        // Under Grand Central a `policy` label names the policy that places its model's single
+        // requests in the policy spec in force; the model's first registration decides it, and
+        // the registry's call above put that spec in force. A label that is not what places
+        // its model is logged here, behind the step's last wait, so a retried step writes no
+        // second line. Such labels: a later worker of a model another label decided; a name
+        // that is no policy's; a label the spec refused; a label beside a supplied spec that
+        // gives the model another profile; a label of a model whose single requests no profile
+        // places. One refused label is not logged: the settings' own policy's, whose model the
+        // main profile places under that policy. The label's value is free text: not written.
         if let Some(hint) = policy_hint {
             let policies = &app_context.policy_registry;
             for model_id in &updated_models {
@@ -249,9 +226,8 @@ impl UpdatePoliciesStep {
             }
         }
 
-        // Initialize PD policies for prefill/decode workers (local workers only).
-        // A side's list is a walk of every worker of that role: it is made
-        // only where the registry says that side's policy reads it.
+        // PD policies for prefill/decode workers (local workers only). A side's list walks
+        // every worker of that role, so it is made only where that side's policy reads it.
         let policies = &app_context.policy_registry;
         let registry = &app_context.worker_registry;
         let (prefill_read, decode_read) = policies.pd_lists_read();
@@ -312,9 +288,8 @@ mod tests {
 
     const MODEL: &str = "qwen3";
 
-    /// A gRPC worker serving [`MODEL`] as `worker_type`, at a port that
-    /// refuses connections at once: a stream it is given reconnects in the
-    /// background with no engine involved.
+    /// A gRPC worker serving [`MODEL`] as `worker_type`, at a port that refuses connections:
+    /// a stream it is given reconnects in the background with no engine.
     fn grpc_worker(worker_type: WorkerType) -> Arc<dyn Worker> {
         grpc_worker_at("grpc://127.0.0.1:1", worker_type)
     }
@@ -383,18 +358,8 @@ mod tests {
         UpdatePoliciesStep.execute(&mut context).await.unwrap();
     }
 
-    /// Under Grand Central the step makes no classic policy for a
-    /// worker of any role, whatever policy its label names, and gives the
-    /// worker no completion sink. Under the classic policies the same
-    /// workers make the labelled model's policy beside the default, and
-    /// each is given the registry's sink.
-    ///
-    /// Under the engine the label of the model's first registration names
-    /// the profile that places the model, whatever that worker's role, and
-    /// a registration that carries that label writes no line. A later one
-    /// whose label names another policy says so once, and so does one whose
-    /// label names no policy. The classic step, which follows the engine's
-    /// here, writes none of these lines.
+    /// Under Grand Central no worker of any role gets a classic policy or a completion sink;
+    /// the first label places the model, a later one naming another or no policy logs once.
     #[tokio::test]
     async fn under_the_engine_a_worker_of_any_role_gets_no_classic_policy() {
         use crate::observability::logging::test_support::every_line;
@@ -449,9 +414,8 @@ mod tests {
             }
             let policies = &app_context.policy_registry;
             assert_eq!(policies.classic_made_or_asked(), made);
-            // The first registration's label places the model, and none of
-            // the four that carried it wrote the line: the engine's two
-            // lines below stand alone behind the classic pass too.
+            // The first label places the model and none of the four that carried it logged:
+            // the engine's two lines below stand alone behind the classic pass too.
             let placing = policies.placing_profile(MODEL);
             let named = grand_central.then(|| {
                 smg_grand_central::document::RoutingSettings::label_profile("power_of_two", MODEL)
@@ -467,11 +431,8 @@ mod tests {
         }
     }
 
-    /// Under Grand Central a worker's stream follows the document in
-    /// force, not the classic settings. The settings name `round_robin`
-    /// both times. Under a document that reads cache events the step
-    /// starts a regular worker's events stream, so its model gets an
-    /// index. Under a document that reads none it starts no such stream.
+    /// Under Grand Central a worker's stream follows the document in force, not the settings
+    /// (`round_robin` both times): events, and an index, only if the document reads them.
     #[tokio::test]
     async fn under_the_engine_a_workers_events_stream_follows_the_document() {
         for (preset, streams) in [("cache_aware", true), ("round_robin", false)] {
@@ -504,8 +465,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prefill_worker_placed_by_cache_aware_streams_its_kv_events() {
-        // `--policy round_robin --prefill-policy cache_aware`: the model's
-        // policy is round_robin, but the prefill pool is placed by
+        // `--policy round_robin --prefill-policy cache_aware`: the prefill pool is placed by
         // cache_aware, which routes on the model's index.
         let (app_context, monitor) = context_over(PolicyConfig::RoundRobin);
         app_context
@@ -520,8 +480,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_policy_label_leaves_a_cache_aware_role_its_kv_events() {
-        // A `policy` label names the model's policy, which places no decode
-        // worker: the decode pool keeps the default cache_aware.
+        // A `policy` label names the model's policy, which places no decode worker: the
+        // decode pool keeps the default cache_aware.
         let (app_context, monitor) = context_over(cache_aware());
 
         register(
@@ -537,8 +497,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prefill_worker_placed_by_round_robin_streams_no_kv_events() {
-        // A `policy=cache_aware` label makes the model's policy cache_aware,
-        // but the prefill pool is placed by the default round_robin, which
+        // A `policy=cache_aware` label does not change the prefill pool's round_robin, which
         // reads no index: the worker's events would fill one nothing reads.
         let (app_context, monitor) = context_over(PolicyConfig::RoundRobin);
 
@@ -568,8 +527,6 @@ mod tests {
         monitor.stop().await;
     }
 
-    /// A worker registered under a cache-aware model policy is routed
-    /// through the model's tree by this step.
     #[tokio::test]
     async fn a_worker_under_a_cache_aware_policy_is_routed_through_the_models_tree() {
         let (app_context, monitor) = context_over(cache_aware());
@@ -659,9 +616,8 @@ mod tests {
         monitor.stop().await;
     }
 
-    /// A bucket policy that stands on the prefill side before a prefill
-    /// worker registers, as a pair router made at start-up sets it, is handed
-    /// that worker by the registration.
+    /// A bucket policy already on the prefill side before a prefill worker registers, as a
+    /// start-up pair router sets it, is handed that worker by the registration.
     #[traced_test]
     #[tokio::test]
     async fn a_bucket_prefill_policy_set_before_a_registration_is_handed_its_workers() {
@@ -681,9 +637,8 @@ mod tests {
     #[traced_test]
     #[test]
     fn cache_aware_over_zmq_warns_that_kv_events_are_missing() {
-        // The ZMQ wire carries no KV-event stream, so this worker's cache
-        // tracking is the approximate prefix tree alone. Degrading a policy the
-        // operator asked for is fine; doing it silently is not.
+        // The ZMQ wire has no KV-event stream, so cache tracking is the approximate prefix
+        // tree alone: fine to degrade, not silently.
         UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
             "glm-5.2",
             &worker("ipc:///tmp/smg-zmq/a.ipc", ConnectionMode::Zmq),
@@ -741,11 +696,8 @@ mod tests {
         );
     }
 
-    /// The pairs the check is quiet about: an SGLang prefill side that
-    /// follows the room, by the engine's default method or by name, beside a
-    /// decode side of another width (the prefill side's replicas, or the
-    /// decode side's) or of another method (the default, where the prefill
-    /// side alone names one).
+    /// Pairs the check is quiet about: an SGLang prefill side that follows the room (by the
+    /// default method or by name) beside a decode side of another width or method.
     const SERVED: [(&str, Sides, Sides); 3] = [
         ("replicas-by-default", ("2", "1"), ("auto", "auto")),
         (
@@ -756,9 +708,8 @@ mod tests {
         ("decode-replicas", ("1", "2"), ("auto", "auto")),
     ];
 
-    /// The pairs that keep every warning, two prefill ranks beside one decode
-    /// rank of another method: a prefill side off the room, and an engine
-    /// that is not known to follow the room under `auto`.
+    /// Pairs that keep every warning (two prefill ranks, one decode rank of another method):
+    /// a prefill side off the room, and an engine not known to follow it under `auto`.
     const WARNED: [(&str, RuntimeType, Sides); 2] = [
         ("off-the-room", RuntimeType::Sglang, ("round_robin", "auto")),
         (

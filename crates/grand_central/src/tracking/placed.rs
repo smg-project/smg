@@ -10,14 +10,27 @@
 //! ([`RequestEnd`]) are gone. An answer of the host's own pick keeps one
 //! empty word, and its guard is the plain guard of its worker.
 
-#[cfg(feature = "follower")]
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::{any::Any, fmt, ops::Deref, sync::Arc, time::Instant};
+use std::{
+    any::Any,
+    cell::Cell,
+    fmt,
+    ops::{Deref, DerefMut},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 use parking_lot::{Mutex, MutexGuard};
-use smg_worker::identity::basic::{GuardKept, RuntimeType, Worker, WorkerLoadGuard};
+use smg_worker::identity::basic::{BasicWorker, GuardKept, RuntimeType, Worker, WorkerLoadGuard};
 
-use super::{ahead_guard::AheadGuard, Outcome, Placement, PlacementSide, SideEnd, TransportClass};
+use super::{
+    ahead_guard::AheadGuard,
+    placement::{Encoders, SendOwed},
+    rank_credit::RankSend,
+    Outcome, Placement, PlacementSide, SideEnd, TransportClass,
+};
 #[cfg(feature = "follower")]
 use crate::engine::WithoutController;
 use crate::{
@@ -566,7 +579,207 @@ pub struct Placed {
     /// the classic one: the engine names no routing value for the request,
     /// is owed none of its events, and the request stated nothing a retry
     /// reads.
-    engine: Option<Box<Kept>>,
+    engine: KeptSlot,
+}
+
+#[derive(Debug, Default)]
+struct KeptSlot(Option<Box<Kept>>);
+
+thread_local! {
+    static KEPT_SLOT: Cell<Option<Box<Kept>>> = const { Cell::new(None) };
+}
+
+const _: () = assert!(!std::mem::needs_drop::<OwedSend>());
+
+#[cold]
+#[inline(never)]
+fn runtime_state_absent(worker: &dyn Worker) -> bool {
+    worker.runtime_state().is_none()
+}
+
+#[inline(always)]
+fn is_unobservable(worker: &dyn Worker) -> bool {
+    let object: &dyn Any = worker;
+    !object.is::<BasicWorker>() && runtime_state_absent(worker)
+}
+
+#[inline(always)]
+fn overwrite_send(mut boxed: Box<Kept>, owed: OwedSend) -> Box<Kept> {
+    if let Kept::Send(slot) = &mut *boxed {
+        *slot = owed;
+    } else {
+        *boxed = Kept::Send(owed);
+    }
+    boxed
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_send(owed: OwedSend) -> Box<Kept> {
+    Box::new(Kept::Send(owed))
+}
+
+impl Deref for KeptSlot {
+    type Target = Option<Box<Kept>>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for KeptSlot {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl KeptSlot {
+    #[inline]
+    fn new(kept: Kept) -> Self {
+        Self(Some(Box::new(kept)))
+    }
+
+    #[inline(always)]
+    fn send(owed: OwedSend) -> Self {
+        if let Ok(Some(boxed)) = KEPT_SLOT.try_with(Cell::take) {
+            return Self(Some(overwrite_send(boxed, owed)));
+        }
+        Self(Some(alloc_send(owed)))
+    }
+}
+
+#[inline(never)]
+fn drop_kept(boxed: Box<Kept>) {
+    if matches!(*boxed, Kept::Send(_)) {
+        let _ = KEPT_SLOT.try_with(|s| s.replace(Some(boxed)));
+    }
+}
+
+impl Drop for KeptSlot {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(boxed) = self.0.take() {
+            drop_kept(boxed);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OwedSend {
+    send: SendOwed,
+    sent: AtomicBool,
+    unobservable: bool,
+}
+
+struct UnleasedEnd {
+    door: &'static InProcess,
+    sent: RankSend,
+    ends: u32,
+}
+
+impl GuardKept for UnleasedEnd {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+}
+
+impl Drop for UnleasedEnd {
+    fn drop(&mut self) {
+        self.door.sent_ended(self.sent, self.ends);
+    }
+}
+
+impl OwedSend {
+    #[inline]
+    fn of(send: SendOwed, unobservable: bool) -> Self {
+        Self {
+            send,
+            sent: AtomicBool::new(false),
+            unobservable,
+        }
+    }
+
+    fn into_slot(self, worker: Arc<dyn Worker>) -> SideSlot {
+        if self.sent.load(Ordering::Acquire) {
+            return SideSlot::Sent(Some((self.send.door(), self.send.target(), None)));
+        }
+        let mut placement = Placement::alone(worker, "");
+        placement.encoders = Encoders::from_send(self.send);
+        SideSlot::Unsent(Box::new(placement.kept().sides().0))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn attach_end(&self, guard: WorkerLoadGuard, ends: u32) -> WorkerLoadGuard {
+        guard.keeping_with_release(Box::new(UnleasedEnd {
+            door: self.send.door(),
+            sent: self.send.end_record(),
+            ends,
+        }))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn attach_in_flight_drop(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
+        let door = self.send.door();
+        let (worker, rank) = self.send.target();
+        if guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank)) {
+            return guard;
+        }
+        guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn extra_guard(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
+        let door = self.send.door();
+        let (worker, rank) = self.send.target();
+        if door.reads_in_flight() {
+            let _ = InProcess::in_flight_guard_added(door, worker, rank, None);
+        }
+        self.attach_in_flight_drop(guard)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
+        if self.sent.load(Ordering::Acquire) {
+            return WorkerLoadGuard::with_key(worker, key);
+        }
+        let door = self.send.door();
+        let (worker_id, rank) = self.send.target();
+        let (guard, _) = door.pair_primary_guard(None, Some((worker_id, rank)), true, || {
+            WorkerLoadGuard::with_key(worker, key)
+        });
+        guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
+    }
+
+    #[inline]
+    fn guard(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
+        self.send(WorkerLoadGuard::with_key(worker, key))
+    }
+
+    #[inline]
+    fn send(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
+        if self.sent.swap(true, Ordering::AcqRel) {
+            return self.extra_guard(guard);
+        }
+        let sent = self.send.sent_at(Instant::now());
+        let mut ends = 0;
+        let reads_in_flight = self.send.door().sent(|e| {
+            ends = e;
+            sent
+        });
+        if ends != 0 {
+            return self.attach_end(guard, ends);
+        }
+        if reads_in_flight || self.unobservable {
+            return self.attach_in_flight_drop(guard);
+        }
+        guard
+    }
 }
 
 /// What an answer keeps beside its worker, in the one box an answer of the
@@ -576,6 +789,8 @@ pub struct Placed {
 enum Kept {
     /// The engine's part of the request, with the count it may owe.
     Engine(ByEngine),
+    /// Unleased dispatch credit owed on first guard acquisition.
+    Send(OwedSend),
     /// The count a placement made in its controller's stead owes, and
     /// nothing else: the answer of a placement that keeps no side and
     /// names no routing value.
@@ -589,6 +804,7 @@ impl Kept {
     fn key<'a>(&'a self, key: Option<&'a str>) -> Option<&'a str> {
         match self {
             Self::Engine(engine) => engine.key(key),
+            Self::Send(_) => key,
             #[cfg(feature = "follower")]
             Self::Count(_) => key,
         }
@@ -599,6 +815,7 @@ impl Kept {
     fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
         match self {
             Self::Engine(engine) => engine.send(guard, keeping_end),
+            Self::Send(owed) => owed.send(guard),
             #[cfg(feature = "follower")]
             Self::Count(_) => guard,
         }
@@ -616,6 +833,7 @@ impl Kept {
     ) -> WorkerLoadGuard {
         match self {
             Self::Engine(engine) => engine.guard(worker, key, keeping_end),
+            Self::Send(owed) => owed.guard(worker, key),
             #[cfg(feature = "follower")]
             Self::Count(_) => WorkerLoadGuard::with_key(worker, key),
         }
@@ -626,32 +844,28 @@ impl Kept {
     fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
         match self {
             Self::Engine(engine) => engine.ahead(worker, key),
+            Self::Send(owed) => owed.ahead(worker, key),
             #[cfg(feature = "follower")]
             Self::Count(_) => WorkerLoadGuard::with_key(worker, key),
         }
     }
 
     /// The count the answer owes.
-    fn owed(&self) -> &Owed {
+    fn take_count(&self) -> CountAtSend {
         match self {
-            Self::Engine(engine) => &engine.owed,
+            Self::Engine(engine) => engine.owed.take(),
+            Self::Send(_) => CountAtSend::default(),
             #[cfg(feature = "follower")]
-            Self::Count(owed) => owed,
+            Self::Count(owed) => owed.take(),
         }
     }
 
     /// The engine's part, for a reader that asks nothing of an answer
     /// that owes a count alone.
-    #[cfg_attr(
-        not(feature = "follower"),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "an answer owes a count alone under `follower`"
-        )
-    )]
     fn engine(&self) -> Option<&ByEngine> {
         match self {
             Self::Engine(engine) => Some(engine),
+            Self::Send(_) => None,
             #[cfg(feature = "follower")]
             Self::Count(_) => None,
         }
@@ -989,8 +1203,44 @@ impl From<Arc<dyn Worker>> for Placed {
     fn from(worker: Arc<dyn Worker>) -> Self {
         Self {
             worker,
-            engine: None,
+            engine: KeptSlot(None),
         }
+    }
+}
+
+impl<'a> TryFrom<Placement<'a>> for Placed {
+    type Error = Placement<'a>;
+
+    /// Converts a single-worker placement into a [`Placed`] answer, returning
+    /// any paired placement intact for [`PlacedPair::by_engine`].
+    #[inline(always)]
+    fn try_from(mut placement: Placement<'a>) -> Result<Self, Self::Error> {
+        if placement.decode.is_some() {
+            return Err(placement);
+        }
+        if !placement.owes_events() {
+            #[cfg(feature = "follower")]
+            let owed = placement.without_controller();
+            let Placement {
+                worker,
+                routing_key,
+                ..
+            } = placement;
+            let placed = Self::by_engine(worker, None, routing_key);
+            #[cfg(feature = "follower")]
+            let placed = placed.counting(owed);
+            return Ok(placed);
+        }
+        if placement.held.guard().is_none() && placement.routing_key.is_none() {
+            if let Some(send) = placement.encoders.take_unsent_send() {
+                let unobservable = is_unobservable(placement.worker.as_ref());
+                return Ok(Self {
+                    worker: placement.worker,
+                    engine: KeptSlot::send(OwedSend::of(send, unobservable)),
+                });
+            }
+        }
+        Ok(Self::from_owed_placement(placement))
     }
 }
 
@@ -1014,10 +1264,24 @@ impl Deref for Placed {
 }
 
 impl Placed {
+    #[inline(never)]
+    fn from_owed_placement(placement: Placement<'_>) -> Self {
+        #[cfg(feature = "follower")]
+        let owed = placement.without_controller();
+        let (worker, key) = (Arc::clone(&placement.worker), placement.routing_key);
+        let boxed = Box::new_uninit();
+        let side = Box::write(boxed, placement.kept().sides().0);
+        let placed = Self::by_engine(worker, Some(side), key);
+        #[cfg(feature = "follower")]
+        let placed = placed.counting(owed);
+        placed
+    }
+
     /// The answer for a request the engine placed: its worker, the
     /// engine's side of the request where the engine is owed the request's
     /// events, and the routing value, copied out of the request's own
     /// text. An answer that keeps neither is the answer of a classic pick.
+    #[inline]
     pub fn by_engine(
         worker: Arc<dyn Worker>,
         side: Option<Box<PlacementSide>>,
@@ -1026,16 +1290,27 @@ impl Placed {
         if side.is_none() && routing_key.is_none() {
             return Self::from(worker);
         }
+        Self::by_engine_kept(worker, side, routing_key)
+    }
+
+    /// Out-of-line allocating body of [`Self::by_engine`] so plain answers pay no call
+    /// (25 instructions a decision in Callgrind).
+    #[inline(never)]
+    fn by_engine_kept(
+        worker: Arc<dyn Worker>,
+        side: Option<Box<PlacementSide>>,
+        routing_key: Option<&str>,
+    ) -> Self {
         Self {
             worker,
-            engine: Some(Box::new(Kept::Engine(ByEngine {
+            engine: KeptSlot::new(Kept::Engine(ByEngine {
                 side: Mutex::new(SideSlot::of(side)),
                 end: Mutex::default(),
                 named: Named::of(routing_key),
                 // A single worker's answer is asked nothing again.
                 stated: Stated::nothing(),
                 owed: Owed::default(),
-            }))),
+            })),
         }
     }
 
@@ -1050,13 +1325,13 @@ impl Placed {
         }
         Self {
             worker,
-            engine: Some(Box::new(Kept::Engine(ByEngine {
+            engine: KeptSlot::new(Kept::Engine(ByEngine {
                 side: Mutex::new(SideSlot::of(None)),
                 end: Mutex::default(),
                 named: Named::of(routing_key),
                 stated,
                 owed: Owed::default(),
-            }))),
+            })),
         }
     }
 
@@ -1074,13 +1349,13 @@ impl Placed {
     ) -> Self {
         Self {
             worker,
-            engine: Some(Box::new(Kept::Engine(ByEngine {
+            engine: KeptSlot::new(Kept::Engine(ByEngine {
                 side: Mutex::new(SideSlot::of(Some(side))),
                 end: Mutex::default(),
                 named: Named::of(routing_key),
                 stated,
                 owed: Owed::default(),
-            }))),
+            })),
         }
     }
 
@@ -1089,17 +1364,48 @@ impl Placed {
     /// request's send makes it ([`Self::take_count`]). An answer dropped
     /// unsent counts nothing. `None` leaves the answer as it stands.
     #[cfg(feature = "follower")]
+    #[inline]
     #[must_use]
-    pub fn counting(mut self, owed: Option<WithoutController>) -> Self {
-        let Some(owed) = owed else {
-            return self;
-        };
-        let owed = Owed::of(owed);
-        match self.engine.as_deref_mut() {
-            None => self.engine = Some(Box::new(Kept::Count(owed))),
-            Some(Kept::Engine(engine)) => engine.owed = owed,
-            Some(Kept::Count(kept)) => *kept = owed,
+    pub fn counting(self, owed: Option<WithoutController>) -> Self {
+        match owed {
+            None => self,
+            Some(owed) => self.counting_owed(owed),
         }
+    }
+
+    /// Cold out-of-line body of [`Self::counting`] when a controller count is owed, keeping the
+    /// common `None` check inline (15 instructions a decision in Callgrind).
+    #[cfg(feature = "follower")]
+    #[cold]
+    #[inline(never)]
+    fn counting_owed(mut self, owed: WithoutController) -> Self {
+        let owed = Owed::of(owed);
+        match self.engine.0.as_deref_mut() {
+            None => {
+                self.engine = KeptSlot::new(Kept::Count(owed));
+                return self;
+            }
+            Some(Kept::Engine(engine)) => {
+                engine.owed = owed;
+                return self;
+            }
+            Some(Kept::Count(kept)) => {
+                *kept = owed;
+                return self;
+            }
+            Some(Kept::Send(_)) => {}
+        }
+        let slot = match self.engine.0.take().map(|b| *b) {
+            Some(Kept::Send(send)) => send.into_slot(Arc::clone(&self.worker)),
+            _ => SideSlot::of(None),
+        };
+        self.engine = KeptSlot::new(Kept::Engine(ByEngine {
+            side: Mutex::new(slot),
+            end: Mutex::default(),
+            named: Named::of(None),
+            stated: Stated::nothing(),
+            owed,
+        }));
         self
     }
 
@@ -1109,7 +1415,7 @@ impl Placed {
     #[inline]
     pub fn take_count(&self) -> CountAtSend {
         match self.engine.as_deref() {
-            Some(kept) => kept.owed().take(),
+            Some(kept) => kept.take_count(),
             None => CountAtSend::default(),
         }
     }
@@ -1160,26 +1466,27 @@ impl Placed {
             id: *id,
             under: under.into(),
         };
-        if let Some(Kept::Engine(engine)) = self.engine.as_deref_mut() {
+        if let Some(Kept::Engine(engine)) = self.engine.0.as_deref_mut() {
             engine.named.issue(issued);
             return self;
         }
-        // A classic answer, or one that owes a count alone, takes the
-        // engine's part for the id, with the count it owes.
-        let owed = match self.engine.take().map(|kept| *kept) {
+        // A classic answer, or one that owes a count or send alone, takes the
+        // engine's part for the id, with what it owed.
+        let (slot, owed) = match self.engine.0.take().map(|kept| *kept) {
+            Some(Kept::Send(send)) => (send.into_slot(Arc::clone(&self.worker)), Owed::default()),
             #[cfg(feature = "follower")]
-            Some(Kept::Count(owed)) => owed,
-            _ => Owed::default(),
+            Some(Kept::Count(owed)) => (SideSlot::of(None), owed),
+            _ => (SideSlot::of(None), Owed::default()),
         };
         let mut named = Named::of(None);
         named.issue(issued);
-        self.engine = Some(Box::new(Kept::Engine(ByEngine {
-            side: Mutex::new(SideSlot::of(None)),
+        self.engine = KeptSlot::new(Kept::Engine(ByEngine {
+            side: Mutex::new(slot),
             end: Mutex::default(),
             named,
             stated: Stated::nothing(),
             owed,
-        })));
+        }));
         self
     }
 
@@ -1216,7 +1523,7 @@ impl Placed {
     #[inline]
     pub fn guard(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
-        match &self.engine {
+        match &*self.engine {
             None => WorkerLoadGuard::with_key(worker, key),
             Some(kept) => kept.guard(worker, key, false),
         }
@@ -1234,7 +1541,7 @@ impl Placed {
     #[inline]
     pub fn guard_keeping_end(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
-        match &self.engine {
+        match &*self.engine {
             None => WorkerLoadGuard::with_key(worker, key),
             Some(kept) => kept.guard(worker, key, true),
         }
@@ -1247,7 +1554,7 @@ impl Placed {
     #[cfg(any(test, feature = "test-util"))]
     #[inline]
     pub fn into_guard(self, key: Option<&str>) -> WorkerLoadGuard {
-        match self.engine {
+        match &*self.engine {
             None => WorkerLoadGuard::with_key(self.worker, key),
             Some(kept) => kept.guard(self.worker, key, false),
         }
@@ -1267,7 +1574,7 @@ impl Placed {
     #[inline]
     pub fn ahead(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
-        match &self.engine {
+        match &*self.engine {
             None => WorkerLoadGuard::with_key(worker, key),
             Some(kept) => kept.ahead(worker, key),
         }
@@ -1284,7 +1591,7 @@ impl Placed {
             ahead.counts(&self.worker),
             "a guard is sent on the answer it was made ahead of"
         );
-        match &self.engine {
+        match &*self.engine {
             None => ahead,
             Some(kept) => kept.send(ahead, false),
         }
@@ -1305,7 +1612,7 @@ impl Placed {
     #[inline]
     pub fn owed_behind_prefill(&self) -> bool {
         match self.engine.as_deref() {
-            Some(Kept::Engine(_)) => true,
+            Some(Kept::Engine(_) | Kept::Send(_)) => true,
             #[cfg(feature = "follower")]
             Some(Kept::Count(_)) => false,
             None => false,
@@ -1322,6 +1629,7 @@ impl Placed {
     pub fn end_of(&self, ask: impl FnOnce() -> RequestEnd) -> RequestEnd {
         match self.engine.as_deref() {
             Some(Kept::Engine(_)) => ask(),
+            Some(Kept::Send(_)) => RequestEnd::default(),
             #[cfg(feature = "follower")]
             Some(Kept::Count(_)) => RequestEnd::default(),
             None => RequestEnd::default(),
@@ -1335,7 +1643,7 @@ impl Placed {
     #[inline]
     pub fn tells_end(&self) -> bool {
         match self.engine.as_deref() {
-            Some(Kept::Engine(_)) => true,
+            Some(Kept::Engine(_) | Kept::Send(_)) => true,
             #[cfg(feature = "follower")]
             Some(Kept::Count(_)) => false,
             None => false,
@@ -1364,12 +1672,12 @@ impl Placed {
     /// answer owes nothing.
     #[inline]
     pub fn unsent(self) -> (Arc<dyn Worker>, Option<Unsent>, CountAtSend) {
-        let Some(kept) = self.engine else {
+        let Some(kept) = self.engine.as_deref() else {
             return (self.worker, None, CountAtSend::default());
         };
-        let count = kept.owed().take();
-        match *kept {
-            Kept::Engine(_) => (self.worker, Some(Unsent(kept)), count),
+        let count = kept.take_count();
+        match kept {
+            Kept::Engine(_) | Kept::Send(_) => (self.worker, Some(Unsent(self.engine)), count),
             #[cfg(feature = "follower")]
             Kept::Count(_) => (self.worker, None, count),
         }
@@ -1395,10 +1703,11 @@ impl Placed {
     #[inline]
     pub fn into_guarded_worker(self) -> Arc<dyn Worker> {
         debug_assert!(
-            self.engine
-                .as_deref()
-                .and_then(Kept::engine)
-                .is_none_or(|engine| !engine.side.lock().is_unsent()),
+            match self.engine.as_deref() {
+                Some(Kept::Engine(engine)) => !engine.side.lock().is_unsent(),
+                Some(Kept::Send(owed)) => owed.sent.load(Ordering::Relaxed),
+                _ => true,
+            },
             "a worker is handed on behind its guard"
         );
         self.worker
@@ -1411,7 +1720,7 @@ impl Placed {
 /// Dropped unsent, it lets the side go, which the engine hears as a
 /// release.
 #[derive(Debug)]
-pub struct Unsent(Box<Kept>);
+pub struct Unsent(KeptSlot);
 
 impl Unsent {
     /// The request went out under `guard`, a plain guard of the answer's
@@ -1423,12 +1732,28 @@ impl Unsent {
     /// of line: a classic answer leaves nothing unsent.
     #[inline(never)]
     pub fn sent(self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
-        let guard = match self.0.key(None) {
+        let Some(kept) = self.0.as_deref() else {
+            return guard;
+        };
+        let guard = match kept.key(None) {
             Some(key) => guard.under_key(key),
             None => guard,
         };
-        self.0.send(guard, false)
+        kept.send(guard, false)
     }
+}
+
+/// What a pair's decode moved to ([`ByEngine::moved`]): the worker the
+/// call took and the side the first answer held, with what that answer
+/// named and stated.
+struct Moved<'a> {
+    worker: Arc<dyn Worker>,
+    side: Box<PlacementSide>,
+    /// The routing key the call read where the pair's first decision read
+    /// another.
+    key: Option<Box<str>>,
+    named: &'a Named,
+    stated: Stated,
 }
 
 impl ByEngine {
@@ -1627,7 +1952,7 @@ impl ByEngine {
         &self,
         ahead: WorkerLoadGuard,
         ask: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
-    ) -> (Option<Placed>, WorkerLoadGuard) {
+    ) -> (Option<Moved<'_>>, WorkerLoadGuard) {
         let mut held = self.side.lock();
         let Some(side) = held.as_mut() else {
             return (None, ahead);
@@ -1667,8 +1992,8 @@ impl ByEngine {
         }
     }
 
-    /// Where a decode call took `taken`: the answer the request moves to,
-    /// which takes this answer's side, and `ahead` moved onto that worker.
+    /// Where a decode call took `taken`: what the request moves to, which
+    /// takes this answer's side, and `ahead` moved onto that worker.
     /// The first decode stands, with `ahead` as it came, where the call
     /// took no worker and where it took the one `ahead` counts. `key` is
     /// the routing key the call read where the pair's first decision read
@@ -1681,7 +2006,7 @@ impl ByEngine {
         taken: Option<Arc<dyn Worker>>,
         ahead: WorkerLoadGuard,
         key: Option<Box<str>>,
-    ) -> (Option<Placed>, WorkerLoadGuard) {
+    ) -> (Option<Moved<'_>>, WorkerLoadGuard) {
         let Some(worker) = taken.filter(|worker| !ahead.counts(worker)) else {
             return (None, ahead);
         };
@@ -1690,19 +2015,13 @@ impl ByEngine {
         };
         drop(held);
         let guard = ahead.onto(Arc::clone(&worker));
-        // The decode the request moved to is asked nothing again: the
-        // engine decides a pair's decode again once. Its answer keeps what
-        // the request stated all the same, for a retry that states it
-        // again off the answer of the attempt before ([`Placed::stated`]).
-        let routing_key = key.as_deref().or_else(|| self.named.key());
-        let mut moved = Placed::by_side(worker, side, routing_key, self.stated);
-        // The id the request was issued moves with it: its host hands the
-        // id on from the answer it holds at its response.
-        if let (Some(issued), Some(Kept::Engine(engine))) =
-            (self.named.issued(), moved.engine.as_deref_mut())
-        {
-            engine.named.issue(issued.clone());
-        }
+        let moved = Moved {
+            worker,
+            side,
+            key,
+            named: &self.named,
+            stated: self.stated,
+        };
         (Some(moved), guard)
     }
 
@@ -1729,7 +2048,7 @@ impl ByEngine {
         &self,
         ahead: WorkerLoadGuard,
         place: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
-    ) -> (Option<Placed>, WorkerLoadGuard) {
+    ) -> (Option<Moved<'_>>, WorkerLoadGuard) {
         let mut held = self.side.lock();
         let Some(side) = held.as_mut() else {
             return (None, ahead);
@@ -1783,7 +2102,10 @@ impl Placed {
     ) -> (Option<Self>, WorkerLoadGuard) {
         match self.engine.as_deref().and_then(Kept::engine) {
             None => (None, ahead),
-            Some(first) => first.decode_again(ahead, ask),
+            Some(first) => {
+                let (moved, ahead) = first.decode_again(ahead, ask);
+                (moved.map(Self::moved_to), ahead)
+            }
         }
     }
 
@@ -1852,18 +2174,43 @@ impl Placed {
     ) -> (Option<Self>, WorkerLoadGuard) {
         match self.engine.as_deref().and_then(Kept::engine) {
             None => (None, ahead),
-            Some(first) => first.decode_placed(ahead, place),
+            Some(first) => {
+                let (moved, ahead) = first.decode_placed(ahead, place);
+                (moved.map(Self::moved_to), ahead)
+            }
         }
+    }
+
+    /// The answer a pair's decode moved to ([`ByEngine::moved`]): it keeps
+    /// the side the first answer held, under the routing key the call read
+    /// where it read another, and the first answer's where it did not.
+    #[inline(never)]
+    fn moved_to(moved: Moved<'_>) -> Self {
+        // The decode the request moved to is asked nothing again: the
+        // engine decides a pair's decode again once. Its answer keeps what
+        // the request stated all the same, for a retry that states it
+        // again off the answer of the attempt before ([`Placed::stated`]).
+        let routing_key = moved.key.as_deref().or_else(|| moved.named.key());
+        let mut placed = Self::by_side(moved.worker, moved.side, routing_key, moved.stated);
+        // The id the request was issued moves with it: its host hands the
+        // id on from the answer it holds at its response.
+        if let (Some(issued), Some(Kept::Engine(engine))) =
+            (moved.named.issued(), placed.engine.as_deref_mut())
+        {
+            engine.named.issue(issued.clone());
+        }
+        placed
     }
 
     /// Whether this answer keeps a side of the engine's placement that no
     /// guard took yet. For a case: a route reads nothing of it.
     #[cfg(any(test, feature = "test-util"))]
     pub fn keeps_side(&self) -> bool {
-        self.engine
-            .as_deref()
-            .and_then(Kept::engine)
-            .is_some_and(|engine| engine.side.lock().is_unsent())
+        match self.engine.as_deref() {
+            Some(Kept::Engine(engine)) => engine.side.lock().is_unsent(),
+            Some(Kept::Send(owed)) => !owed.sent.load(Ordering::Relaxed),
+            _ => false,
+        }
     }
 }
 
