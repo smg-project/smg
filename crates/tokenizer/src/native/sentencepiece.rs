@@ -21,7 +21,7 @@ use tokenizers::{models::ModelWrapper, Model};
 
 use super::{
     merge::{ByteTokens, MergeTable},
-    short_pieces::ShortPieceKey,
+    short_pieces::{ShortPieceKey, SHORT_PIECE_MAX_BYTES},
 };
 use crate::{
     encode_path::Declined,
@@ -294,14 +294,30 @@ impl CharSymbols {
     /// that holds a space of its own has no key: no text reaches it (a space
     /// of the text is the marker), and its raw form would be another entry's.
     pub(super) fn entry_key(entry: &str) -> Option<ShortPieceKey> {
-        if entry.contains(' ') {
+        if entry.len() > SHORT_PIECE_MAX_BYTES * WORD_MARKER.len_utf8() || entry.contains(' ') {
             return None;
         }
-        if entry.contains(WORD_MARKER) {
-            ShortPieceKey::of(entry.replace(WORD_MARKER, " ").as_bytes())
-        } else {
-            ShortPieceKey::of(entry.as_bytes())
+        let mut parts = entry.split(WORD_MARKER);
+        let first = parts.next()?;
+        let Some(second) = parts.next() else {
+            return ShortPieceKey::of(first.as_bytes());
+        };
+        let mut buf = [0u8; SHORT_PIECE_MAX_BYTES];
+        if first.len() > buf.len() {
+            return None;
         }
+        buf[..first.len()].copy_from_slice(first.as_bytes());
+        let mut n = first.len();
+        for part in std::iter::once(second).chain(parts) {
+            if n >= buf.len() || part.len() > buf.len() - n - 1 {
+                return None;
+            }
+            buf[n] = b' ';
+            n += 1;
+            buf[n..n + part.len()].copy_from_slice(part.as_bytes());
+            n += part.len();
+        }
+        ShortPieceKey::of(&buf[..n])
     }
 
     pub(super) fn table(&self) -> &MergeTable {
