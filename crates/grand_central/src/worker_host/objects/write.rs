@@ -349,6 +349,13 @@ impl<G: Generation> Objects<G> {
         let behind = || self.end(id);
         leave_whole(store, &self.leaving, id, told, behind).then_some(change)
     }
+
+    /// Republish every model and global worker generation with fresh cells under the holder's turn.
+    #[cfg(feature = "controller")]
+    pub(crate) fn publish_again(&self) {
+        let _turn = self.turn.lock();
+        self.registry.publish_again();
+    }
 }
 
 #[cfg(test)]

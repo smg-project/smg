@@ -1,12 +1,9 @@
 //! Shared SSE (Server-Sent Events) codec.
 //!
-//! - [`SseEncoder`] writes SSE-framed bytes for clients. It serializes JSON straight into a
-//!   `BytesMut` block via `serde_json::to_writer` (no intermediate `String`) and hands out each
-//!   frame as the block's filled part, split off and frozen (no copy).
-//! - [`SseDecoder`] consumes upstream SSE bytes, tracking a cursor to avoid a per-frame memmove.
-//!   `next_frame` / `flush` return owned `SseFrame<'static>`, so callers can hold frames across
-//!   later decode calls. [`parse_block`] returns a frame borrowing the caller's string: no
-//!   allocation for single-line data.
+//! - [`SseEncoder`] writes SSE-framed bytes for clients: JSON goes straight into a `BytesMut`
+//!   block (no intermediate `String`) and each frame leaves without a copy.
+//! - [`SseDecoder`] consumes upstream SSE bytes and yields owned frames.
+//! - [`parse_block`] parses one block already cut from the stream, borrowing the caller's string.
 
 use std::{borrow::Cow, io};
 
@@ -52,15 +49,12 @@ impl io::Write for BlockWriter<'_> {
 /// Reusable SSE encoder. A frame is written into a `BytesMut` block and leaves as the block's
 /// filled part, split off and frozen: the bytes sent are the bytes written, not a copy. The
 /// block's spare capacity serves the next frames; when it runs out, a fresh block is taken, or
-/// the old one reclaimed once every frame cut from it has been dropped. After a frame larger
-/// than a block, the next frame starts in a block of that size plus one block (see `begin`): the
-/// frames of a terminal run each wrap the one before and are a little longer, so a run of large
-/// frames takes one block each, with no growth copies while each grows by less than a block over
-/// the last.
+/// the old one reclaimed once every frame cut from it has been dropped. `begin` sizes the block
+/// after a frame larger than a block.
 pub struct SseEncoder {
     buf: BytesMut,
     /// Last frame's length, reserved by `begin` above a block. Not the largest: that mark never
-    /// came down, so each delta after a large frame took a fresh block while the last one lived.
+    /// comes down, so each delta after a large frame would take a fresh block while the last lives.
     last_len: usize,
 }
 
@@ -83,8 +77,7 @@ impl SseEncoder {
 
     /// Encode `event: {type}\ndata: {json}\n\n` (Anthropic/Responses format).
     ///
-    /// Returns `Err(SseEncodeError::InvalidEventType)` if `event_type` contains
-    /// newline characters, which would break SSE framing.
+    /// Returns `Err(SseEncodeError::InvalidEventType)` if `event_type` contains `\r` or `\n`.
     pub fn encode_event<T: Serialize>(
         &mut self,
         event_type: &str,
@@ -102,34 +95,30 @@ impl SseEncoder {
         Ok(self.frame())
     }
 
-    /// Starts a frame: clears what a frame whose serialization failed midway left (a split runs
-    /// only on success) and, when the last frame was larger than a block, makes room for the next
-    /// before its first byte. A block nothing else holds (every frame cut from it dropped) is
-    /// taken back whole. Otherwise the reservation is the last frame's size plus one block: free
-    /// while the block's tail is that long, else one block of that size, so a large frame after a
-    /// large one is written once, not grown by doublings, and the small frames after it share
-    /// that block. The extra block covers growth from one large frame to the next: a fresh block
-    /// has exactly the capacity asked for, so a frame one byte longer would double it and copy
-    /// the frame so far.
+    /// Starts a frame: clears what a failed serialization left (a split runs only on success)
+    /// and, when the last frame was larger than a block, makes room for the next before its first
+    /// byte. A block nothing else holds (every frame cut from it dropped) is taken back whole;
+    /// otherwise the reservation is the last frame's size plus one block, so a large frame after
+    /// a large one is written once, not grown by doublings. The extra block covers a frame less
+    /// than a block longer than the last (the frames of a terminal run each wrap the one before):
+    /// a fresh block has exactly the capacity asked for, so one byte more would double it and
+    /// copy the frame so far.
     fn begin(&mut self) {
         self.buf.clear();
         if self.last_len <= FRAME_BLOCK {
             return;
         }
-        // A block nothing else holds is taken back whole: it held the last frame, so it is at
-        // least that long, and a frame grown past it grows once, as a stream's first large frame
-        // does. The headroom below is for a block that has to be fresh (the last frame still
-        // holds this one) or a tail long enough for the last frame but not its growth. Asked
-        // here with the headroom, a dead block short of it by that growth was reallocated
-        // instead of taken back.
+        // Taken back without the headroom: a block nothing else holds held the last frame, so it
+        // is at least that long, and a frame grown past it grows once, as a stream's first large
+        // frame does. Asked with the headroom, a dead block short of it by that growth would be
+        // reallocated instead. The headroom below is for a block that has to be fresh (the last
+        // frame still holds this one) or a tail that fits the last frame but not its growth.
         if self.buf.capacity() < self.last_len && self.buf.try_reclaim(self.last_len) {
             return;
         }
         self.buf.reserve(self.last_len + FRAME_BLOCK);
     }
 
-    /// The frame written so far, split off the block and frozen; the block
-    /// keeps what capacity it has left for the next frame.
     fn frame(&mut self) -> Bytes {
         let frame = self.buf.split().freeze();
         self.last_len = frame.len();
@@ -142,8 +131,8 @@ impl SseEncoder {
     }
 
     /// The `error` event that ends a failed Responses stream: the API's own event (`type`, `code`,
-    /// `message`, `param`, `sequence_number`) on a `data:` line alone. The one frame every router
-    /// writes for a failure of its own, so a client reads the same event whichever router served
+    /// `message`, `param`, `sequence_number`) on a `data:` line alone. Every router writes this
+    /// frame for a failure of its own, so a client reads the same event whichever router served
     /// the stream. The frame names no event, as the gateway's error frames never have: the SDKs
     /// parse the typed event the same way with or without the name, and the older ones only
     /// without it.
@@ -206,7 +195,6 @@ const DEFAULT_MAX_BUFFER_SIZE: usize = 1024 * 1024; // 1 MB
 /// Buffers incoming bytes and yields complete SSE frames.
 ///
 /// - UTF-8 is validated per complete frame, so a multi-byte character split across pushes is fine
-/// - a cursor avoids a per-frame memmove
 /// - an unfinished frame's end is searched for once: the next search starts where the last
 ///   stopped, not at the head of the frame
 /// - `next_frame` / `flush` return `SseFrame<'static>`, which callers can hold across later
@@ -224,7 +212,6 @@ pub struct SseDecoder {
 /// data released from the decoder buffer ([`SseDecoder::next_frame`]).
 #[derive(Debug)]
 pub struct SseFrame<'a> {
-    /// The `event:` field value, if present.
     pub event_type: Option<Cow<'a, str>>,
     pub data: Cow<'a, str>,
 }
@@ -249,14 +236,11 @@ impl<'a> SseFrame<'a> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SseDecodeError {
-    /// Buffer exceeded the configured maximum size.
     #[error("SSE buffer overflow")]
     BufferOverflow,
-    /// A complete frame contained invalid UTF-8.
     #[error("invalid UTF-8 in SSE frame: {0}")]
     InvalidUtf8(#[from] std::str::Utf8Error),
     /// `flush()` called while complete frames remain in the buffer.
-    /// Drain `next_frame()` to `None` before calling `flush()`.
     #[error("flush() called with complete frames still in the buffer")]
     IncompleteFlush,
 }
@@ -376,8 +360,8 @@ impl Default for SseDecoder {
     }
 }
 
-/// Parse one SSE block already extracted from the stream (e.g. by an accumulator or rewrite
-/// path) into an [`SseFrame`], without the [`SseDecoder`] machinery.
+/// Parse one SSE block already extracted from the stream into an [`SseFrame`], without the
+/// [`SseDecoder`] machinery.
 ///
 /// The frame borrows from the input: no allocation for single-line `data:`. Multi-line `data:`
 /// joins into an owned `String` per spec.
@@ -431,7 +415,7 @@ fn trailing_eol_len(buf: &[u8]) -> usize {
     }
 }
 
-/// Length of the EOL sequence at `buf[pos..]`: 2 for `\r\n`, 1 for `\r` or `\n`, 0 if none.
+/// Like [`trailing_eol_len`], for the EOL sequence at `buf[pos..]`.
 #[inline]
 fn eol_len_at(buf: &[u8], pos: usize) -> usize {
     match buf.get(pos) {
@@ -479,10 +463,10 @@ fn split_sse_lines(s: &str) -> impl Iterator<Item = &str> {
 
 /// Parse a complete SSE frame into event type and data.
 ///
-/// Borrows from `frame`: single-line `data:` stays `Cow::Borrowed`, multi-line `data:` joins into
-/// `Cow::Owned` per spec. Each line splits at the first colon into field name and value; a single
-/// leading space after the colon is stripped. Returns `None` for a block without `data:` lines
-/// (comments, event-only, id/retry): such a block is not surfaced as an empty frame.
+/// Borrows from `frame` (see [`parse_block`]). Each line splits at the first colon into field
+/// name and value; a single leading space after the colon is stripped. Returns `None` for a block
+/// without `data:` lines (comments, event-only, id/retry): such a block is not surfaced as an
+/// empty frame.
 fn parse_frame(frame: &str) -> Option<SseFrame<'_>> {
     let mut event_type: Option<&str> = None;
     let mut data: Option<Cow<'_, str>> = None;
@@ -526,20 +510,16 @@ fn parse_frame(frame: &str) -> Option<SseFrame<'_>> {
     })
 }
 
-/// Capacity of SSE and streaming HTTP response-body channels. Deliberately bounded: a slow client
-/// makes `send` await (backpressure to the backend read loop) instead of letting the gateway
-/// buffer the whole response and run out of memory. Mirrors `STREAM_RELAY_BUFFER` in the
-/// gateway's HTTP router.
+/// Capacity of SSE and streaming HTTP body channels; bounded so a slow client makes `send` await
+/// rather than the gateway buffer it. Mirrors `STREAM_RELAY_BUFFER` in the gateway's HTTP router.
 pub const SSE_CHANNEL_BUFFER: usize = 32;
 
-/// Sender half of the bounded SSE body channel (see [`SSE_CHANNEL_BUFFER`]); `send` awaits when
-/// the buffer is full.
+/// Sender half of the bounded SSE body channel (see [`SSE_CHANNEL_BUFFER`]).
 pub type SseSender = mpsc::Sender<Result<Bytes, io::Error>>;
 
 /// Receiver half of a bounded SSE body channel, consumed by [`build_sse_response`].
 pub type SseReceiver = mpsc::Receiver<Result<Bytes, io::Error>>;
 
-/// Create a bounded SSE body channel (see [`SSE_CHANNEL_BUFFER`]).
 pub fn sse_channel() -> (SseSender, SseReceiver) {
     mpsc::channel(SSE_CHANNEL_BUFFER)
 }

@@ -6,9 +6,11 @@ from datetime import datetime, timezone
 
 from smg_grpc_proto import vllm_engine_pb2 as pb
 
+from smg_grpc_servicer.load_record import engine_load_from
 from smg_grpc_servicer.vllm.loads import scheduler_load_fields
 
 _MAX_INT32 = 2**31 - 1
+_MISSING = object()
 
 
 def managed_ranks(engine):
@@ -69,19 +71,51 @@ def supports_load_records(engine) -> bool:
     )
 
 
+def _stats_for_rank(stat_loggers, ranks, rank):
+    """Return the first rank-addressable stats snapshot for ``rank``, or ``None``."""
+    for logger in stat_loggers:
+        per_rank = getattr(logger, "last_scheduler_stats_dict", None)
+        if isinstance(per_rank, Mapping):
+            stats = per_rank.get(rank)
+            if stats is not None:
+                return stats
+            continue
+        per_engine = getattr(logger, "per_engine_stat_loggers", None)
+        if isinstance(per_engine, Mapping):
+            nested = per_engine.get(rank)
+            if nested is not None:
+                stats = getattr(nested, "last_scheduler_stats", _MISSING)
+                if stats is not _MISSING:
+                    if stats is not None:
+                        return stats
+                    continue
+        if (
+            len(ranks) == 1
+            and not getattr(logger, "aggregated", False)
+            and getattr(logger, "engine_index", ranks[0]) == ranks[0]
+        ):
+            stats = getattr(logger, "last_scheduler_stats", None)
+            if stats is not None:
+                return stats
+    return None
+
+
+def _scheduler_stats_for_rank(engine, ranks, rank):
+    """Collect one managed rank's scheduler snapshot without scanning peers."""
+    manager = getattr(engine, "logger_manager", None)
+    stats = _stats_for_rank(getattr(manager, "stat_loggers", None) or (), ranks, rank)
+    return {rank: stats} if stats is not None else {}
+
+
 def _scheduler_stats_by_rank(engine, ranks):
     """Collect only rank-addressable snapshots from compatible logger shapes."""
     manager = getattr(engine, "logger_manager", None)
+    stat_loggers = tuple(getattr(manager, "stat_loggers", None) or ())
     snapshots = {}
-    for logger in getattr(manager, "stat_loggers", None) or []:
-        candidates = _rank_candidates(logger, ranks)
-        if candidates is None:
-            continue
-
-        for rank in ranks:
-            stats = candidates.get(rank)
-            if stats is not None:
-                snapshots.setdefault(rank, stats)
+    for rank in ranks:
+        stats = _stats_for_rank(stat_loggers, ranks, rank)
+        if stats is not None:
+            snapshots[rank] = stats
     return snapshots
 
 
@@ -90,19 +124,7 @@ def _is_nonnegative_int32(value):
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _MAX_INT32
 
 
-def build_loads_response(engine, request, version="", *, trackers=None):
-    """Build cached per-rank loads; omit missing or invalid telemetry."""
-    ranks = managed_ranks(engine)
-    requested_rank = request.dp_rank if request.HasField("dp_rank") else None
-    if requested_rank is not None and requested_rank not in ranks:
-        raise ValueError(f"DP rank {requested_rank} is not managed by this engine: {ranks}")
-
-    snapshots = _scheduler_stats_by_rank(engine, ranks)
-    if requested_rank is not None:
-        snapshots = (
-            {requested_rank: snapshots[requested_rank]} if requested_rank in snapshots else {}
-        )
-
+def _engine_capacity(engine):
     config = getattr(engine, "vllm_config", None)
     cache = getattr(config, "cache_config", None)
     # This is profiled per DP engine and accounts for hybrid KV-cache groups.
@@ -114,38 +136,91 @@ def build_loads_response(engine, request, version="", *, trackers=None):
     max_running = getattr(scheduler, "max_num_seqs", 0)
     if not _is_nonnegative_int32(max_running):
         max_running = 0
+    return capacity, max_running
+
+
+def _scheduler_load_from_stats(rank, stats, *, capacity, max_running, trackers=None):
+    running = getattr(stats, "num_running_reqs", None)
+    waiting = getattr(stats, "num_waiting_reqs", None)
+    skipped = getattr(stats, "num_skipped_waiting_reqs", 0)
+    try:
+        usage = float(getattr(stats, "kv_cache_usage", None))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (
+        not all(_is_nonnegative_int32(value) for value in (running, waiting, skipped))
+        or not math.isfinite(usage)
+        or not 0.0 <= usage <= 1.0
+    ):
+        return None
+    waiting += skipped
+    total = running + waiting
+    if waiting > _MAX_INT32 or total > _MAX_INT32:
+        return None
+
+    estimate = trackers.estimate(waiting, rank=rank) if trackers is not None else None
+    fields = scheduler_load_fields(
+        running,
+        waiting,
+        usage,
+        estimate,
+        max_total_num_tokens=capacity,
+        max_running_requests=max_running,
+    )
+    fields["dp_rank"] = rank
+    return pb.SchedulerLoad(**fields)
+
+
+def load_record_lookup(engine, *, trackers=None):
+    """Index every managed rank's raw scheduler stats once and convert lazily per rank."""
+    ranks = managed_ranks(engine)
+    if not ranks:
+        return lambda _dp_rank: None
+    snapshots = _scheduler_stats_by_rank(engine, ranks)
+    capacity, max_running = _engine_capacity(engine)
+    queued_token_work = trackers is not None
+    dp_rank_count = len(ranks)
+    only_rank = ranks[0] if len(ranks) == 1 else None
+
+    def lookup(dp_rank):
+        key = only_rank if dp_rank is None else dp_rank
+        stats = snapshots.get(key) if key is not None else None
+        if stats is None:
+            return None
+        load = _scheduler_load_from_stats(
+            key, stats, capacity=capacity, max_running=max_running, trackers=trackers
+        )
+        if load is None:
+            return None
+        record = engine_load_from(load, queued_token_work=queued_token_work)
+        if "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
+            record.dp_rank_count = dp_rank_count
+        return record
+
+    return lookup
+
+
+def build_loads_response(engine, request, version="", *, trackers=None):
+    """Build cached per-rank loads; omit missing or invalid telemetry."""
+    ranks = managed_ranks(engine)
+    requested_rank = request.dp_rank if request.HasField("dp_rank") else None
+    if requested_rank is not None and requested_rank not in ranks:
+        raise ValueError(f"DP rank {requested_rank} is not managed by this engine: {ranks}")
+
+    if requested_rank is not None:
+        snapshots = _scheduler_stats_for_rank(engine, ranks, requested_rank)
+    else:
+        snapshots = _scheduler_stats_by_rank(engine, ranks)
+
+    capacity, max_running = _engine_capacity(engine)
 
     loads = []
     for rank, stats in sorted(snapshots.items()):
-        running = getattr(stats, "num_running_reqs", None)
-        waiting = getattr(stats, "num_waiting_reqs", None)
-        skipped = getattr(stats, "num_skipped_waiting_reqs", 0)
-        try:
-            usage = float(getattr(stats, "kv_cache_usage", None))
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if (
-            not all(_is_nonnegative_int32(value) for value in (running, waiting, skipped))
-            or not math.isfinite(usage)
-            or not 0.0 <= usage <= 1.0
-        ):
-            continue
-        waiting += skipped
-        total = running + waiting
-        if waiting > _MAX_INT32 or total > _MAX_INT32:
-            continue
-
-        estimate = trackers.estimate(waiting, rank=rank) if trackers is not None else None
-        fields = scheduler_load_fields(
-            running,
-            waiting,
-            usage,
-            estimate,
-            max_total_num_tokens=capacity,
-            max_running_requests=max_running,
+        load = _scheduler_load_from_stats(
+            rank, stats, capacity=capacity, max_running=max_running, trackers=trackers
         )
-        fields["dp_rank"] = rank
-        loads.append(pb.SchedulerLoad(**fields))
+        if load is not None:
+            loads.append(load)
 
     response_fields = {
         "timestamp": datetime.now(timezone.utc).isoformat(),

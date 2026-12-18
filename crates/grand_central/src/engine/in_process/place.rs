@@ -1098,7 +1098,7 @@ impl InProcess {
     ///   picks first: a request whose first pick it admits pays one call of it, inside the
     ///   decision where that stores the prompt for a worker.
     /// - Under a picker that takes turns, or a scorer that orders by its rows
-    ///   ([`Scorer::orders_by_its_rows`]), a single request's rule is asked of its whole list
+    ///   ([`Scorer::orders_by_its_rows_at`]), a single request's rule is asked of its whole list
     ///   first, but for the exceptions the rule's own doc names ([`PlaceRequest::admits`]): a draw
     ///   of two workers asks it of the workers drawn.
     /// - Behind the first decision none of whose picks can be sent to, whether the rule refused
@@ -1359,7 +1359,7 @@ impl InProcess {
     /// same release.
     ///
     /// [`Prompt::entry`]: super::request::Prompt::entry
-    /// [`Scorer::orders_by_its_rows`]: crate::engine::Scorer::orders_by_its_rows
+    /// [`Scorer::orders_by_its_rows_at`]: crate::engine::Scorer::orders_by_its_rows_at
     /// [`PairLists::prefill_places`]: crate::engine::PairLists::prefill_places
     /// [`PairLists::decode_places`]: crate::engine::PairLists::decode_places
     /// [`KeySourceSpec::target`]: crate::document::spec::KeySourceSpec::target

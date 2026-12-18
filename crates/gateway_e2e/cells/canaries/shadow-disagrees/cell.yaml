@@ -38,3 +38,10 @@ expect:
       name: smg_router_request_body_path_total
       labels: { path: buffered }
       is: 8
+
+mutants:
+  - name: drop-twin-filter
+    spec:
+      profiles:
+        twin:
+          filter: null
