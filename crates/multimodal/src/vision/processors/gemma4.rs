@@ -290,6 +290,9 @@ impl Pixels {
 
 trait RgbSource {
     fn dimensions(&self) -> (u32, u32);
+    /// Whether `rgb` succeeds, checked without converting. `stack` shares a clip kernel
+    /// (which `KEPT_KERNELS` keeps on first use) only when every frame passes, so an impl
+    /// whose `rgb` can fail must override this, or a refused batch can keep a set.
     fn has_valid_rgb(&self) -> bool {
         true
     }
@@ -331,18 +334,18 @@ impl RgbSource for RgbFrameRef<'_> {
     }
 
     fn rgb(&self) -> Result<Cow<'_, [u8]>, TransformError> {
+        if self.has_valid_rgb() {
+            return Ok(Cow::Borrowed(self.data));
+        }
         let expected = (self.width as usize)
             .saturating_mul(self.height as usize)
             .saturating_mul(CHANNELS);
-        if self.data.len() != expected {
-            return Err(shape(format!(
-                "Gemma 4 RGB frame has {} bytes, expected {expected} for {}x{}",
-                self.data.len(),
-                self.width,
-                self.height
-            )));
-        }
-        Ok(Cow::Borrowed(self.data))
+        Err(shape(format!(
+            "Gemma 4 RGB frame has {} bytes, expected {expected} for {}x{}",
+            self.data.len(),
+            self.width,
+            self.height
+        )))
     }
 }
 
@@ -1770,6 +1773,59 @@ mod tests {
                 matches!(err, TransformError::ShapeError(ref msg) if msg.contains("cannot resize an empty")),
                 "{w}x{h}: {err:?}"
             );
+        }
+    }
+
+    /// `RgbFrameRef::has_valid_rgb` agrees with `RgbFrameRef::rgb` across sizes, lengths, and overflow.
+    #[test]
+    fn rgb_frame_ref_validity_matches_rgb_across_sizes_and_overflow() {
+        let buf = vec![0_u8; 64 * 64 * 3 + 3];
+        for (w, h) in [
+            (0_u32, 0_u32),
+            (0, 5),
+            (5, 0),
+            (1, 1),
+            (7, 13),
+            (64, 64),
+            (1 << 31, 1 << 31),
+            (u32::MAX, u32::MAX),
+        ] {
+            let exact = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|p| p.checked_mul(CHANNELS));
+            let sat = (w as usize)
+                .saturating_mul(h as usize)
+                .saturating_mul(CHANNELS);
+            let mut lens = vec![0, 1, 3];
+            if let Some(n) = exact {
+                if n > 0 && n <= buf.len() {
+                    lens.push(n - 1);
+                }
+                if n <= buf.len() {
+                    lens.push(n);
+                }
+                if n + 1 <= buf.len() {
+                    lens.push(n + 1);
+                }
+            }
+            for len in lens {
+                let frame = RgbFrameRef {
+                    width: w,
+                    height: h,
+                    data: &buf[..len],
+                };
+                let valid = frame.has_valid_rgb();
+                let res = frame.rgb();
+                assert_eq!(valid, res.is_ok(), "{w}x{h} len={len}");
+                if let Err(TransformError::ShapeError(msg)) = res {
+                    assert_eq!(
+                        msg,
+                        format!("Gemma 4 RGB frame has {len} bytes, expected {sat} for {w}x{h}")
+                    );
+                } else if !valid {
+                    panic!("expected ShapeError for {w}x{h} len={len}");
+                }
+            }
         }
     }
 }
