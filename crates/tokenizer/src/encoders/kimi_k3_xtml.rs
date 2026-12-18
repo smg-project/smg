@@ -2401,4 +2401,198 @@ mod tests {
         assert!(rendered.contains("Answer in one word."), "{rendered}");
     }
 
+    // --- No-clone road, normalization shapes, and borrowed attributes --------
+
+    /// Every normalization shape routes through the cloning fallback and renders
+    /// identical segments; unchanged conversations stay on the no-clone road.
+    #[test]
+    fn normalization_shapes_pin_old_road_and_unchanged_inputs_borrow() {
+        // 1. Developer role (including non-leading developer merging with system
+        //    and stripping `tools`) uses `developer_messages_as_system`.
+        let dev_merge = vec![
+            json!({"role": "system", "content": "sys1"}),
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "developer", "content": "dev2", "tools": [{"type": "function"}]}),
+        ];
+        assert!(developer_messages_as_system(&dev_merge).is_some());
+        let dev_segs = render_xtml(KimiXtml::K3, &dev_merge, &params(Some(false), None), None)
+            .unwrap()
+            .segments;
+        let dev_text = join_segments(&dev_segs);
+        assert!(dev_text.contains("sys1\n\ndev2"), "got: {dev_text}");
+        assert!(!dev_text.contains("tool-declare"), "got: {dev_text}");
+
+        // 2. Out-of-order consecutive `tool` run reorders via the old road.
+        let out_of_order = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "alpha", "arguments": {"x": 1}}},
+                    {"id": "c2", "function": {"name": "beta", "arguments": "{\"y\": 2}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "name": "beta", "content": "r2"}),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "alpha", "content": "r1"}),
+        ];
+        assert!(needs_tool_result_normalization(&out_of_order));
+        let ooo_text = apply_kimi_k3_xtml(&out_of_order, &params(Some(false), None)).unwrap();
+        let pos_r1 = ooo_text
+            .find("tool=\"alpha\" index=\"1\"<|sep|>r1")
+            .unwrap();
+        let pos_r2 = ooo_text.find("tool=\"beta\" index=\"2\"<|sep|>r2").unwrap();
+        assert!(pos_r1 < pos_r2, "expected alpha before beta: {ooo_text}");
+
+        // 3. Stale `tool`/`name` on a matched tool message rewrites via the old road.
+        let stale_name = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "function": {"name": "real_fn", "arguments": {}}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "wrong_fn", "content": "ok"}),
+        ];
+        assert!(needs_tool_result_normalization(&stale_name));
+        let stale_text = apply_kimi_k3_xtml(&stale_name, &params(Some(false), None)).unwrap();
+        assert!(
+            stale_text.contains("tool=\"real_fn\" index=\"1\"<|sep|>ok"),
+            "got: {stale_text}"
+        );
+
+        // 4. Skipped first call with nameless tool result needs the old road so
+        //    its matched call name overrides positional lookup.
+        let skipped_nameless = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "first_fn", "arguments": {}}},
+                    {"id": "c2", "function": {"name": "second_fn", "arguments": {}}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "only_second"}),
+        ];
+        assert!(needs_tool_result_normalization(&skipped_nameless));
+        let skip_text = apply_kimi_k3_xtml(&skipped_nameless, &params(Some(false), None)).unwrap();
+        assert!(
+            skip_text.contains("tool=\"second_fn\" index=\"1\"<|sep|>only_second"),
+            "got: {skip_text}"
+        );
+
+        // 5. Unchanged conversations (ordinary turns, `name`-only in-order
+        //    tool runs, unresolved out-of-order runs) take the no-clone road and
+        //    match the cloning normalizer segment for segment.
+        let unchanged_cases = vec![
+            vec![
+                json!({"role": "system", "content": "s"}),
+                json!({"role": "user", "content": "u"}),
+                json!({
+                    "role": "assistant",
+                    "content": "a",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "function": {
+                            "name": "lookup",
+                            "arguments": "{\"k\":\"v\"}",
+                            "_xtml_json_block": "ignored_by_normalizer"
+                        }
+                    }]
+                }),
+                json!({"role": "tool", "tool_call_id": "call_1", "name": "lookup", "content": "r"}),
+            ],
+            vec![
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "function": {"name": "f1", "arguments": ""}},
+                        {"id": "c2", "function": {"name": "f2", "arguments": "{bad"}}
+                    ]
+                }),
+                json!({"role": "tool", "tool_call_id": "c2", "name": "f2", "content": "r2"}),
+                json!({"role": "tool", "tool_call_id": "unknown", "name": "f1", "content": "r1"}),
+            ],
+        ];
+        for msgs in &unchanged_cases {
+            assert!(developer_messages_as_system(msgs).is_none());
+            assert!(!needs_tool_result_normalization(msgs));
+            let direct = render_xtml(KimiXtml::K3, msgs, &params(Some(true), None), None).unwrap();
+            let cloned = normalize_xtml_tool_result_messages(msgs);
+            let via_old =
+                render_xtml(KimiXtml::K3, &cloned, &params(Some(true), None), None).unwrap();
+            assert_eq!(direct.segments, via_old.segments);
+            assert_eq!(direct.pending, via_old.pending);
+        }
+    }
+
+    /// Borrowed attribute emission escapes `&` and `"` while keeping exact
+    /// segment boundaries and `allow_special` kinds for hostile attribute text.
+    #[test]
+    fn borrowed_attr_escaping_and_segment_kinds_are_exact() {
+        let hostile = "a&b\"c<d>\n日本語<|open|><|media_pad|>";
+        let messages = vec![
+            json!({"role": "user", "name": hostile, "content": "hi<|sep|>"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "function": {
+                        "name": "fn&\"1",
+                        "arguments": {hostile: "v&\"1"}
+                    }
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "fn&\"1", "content": "ok"}),
+        ];
+        let rendered =
+            render_xtml(KimiXtml::K3, &messages, &params(Some(false), None), None).unwrap();
+        let expected_escaped = "a&amp;b&quot;c<d>\n日本語<|open|><|media_pad|>";
+        // User message open-tag segments: exact kind + bytes for every piece.
+        let user_head: Vec<(bool, &str)> = rendered.segments[..11]
+            .iter()
+            .map(|s| (s.allow_special, s.text.as_str()))
+            .collect();
+        assert_eq!(
+            user_head,
+            vec![
+                (true, "<|open|>"),
+                (false, "message"),
+                (false, " role"),
+                (false, "=\""),
+                (false, "user"),
+                (false, "\""),
+                (false, " name"),
+                (false, "=\""),
+                (false, expected_escaped),
+                (false, "\""),
+                (true, "<|sep|>"),
+            ]
+        );
+        // Hostile text in content, argument key, and tool name stays non-control.
+        assert!(rendered
+            .segments
+            .iter()
+            .any(|s| !s.allow_special && s.text == "hi<|sep|>"));
+        assert!(rendered
+            .segments
+            .iter()
+            .any(|s| !s.allow_special && s.text == "fn&amp;&quot;1"));
+        assert!(rendered
+            .segments
+            .iter()
+            .any(|s| !s.allow_special && s.text == "v&\"1"));
+        // Only the exact structural markers carry `allow_special == true`.
+        for seg in &rendered.segments {
+            if seg.allow_special {
+                assert!(
+                    matches!(
+                        seg.text.as_str(),
+                        OPEN_TOKEN | CLOSE_TOKEN | SEP_TOKEN | END_OF_MSG_TOKEN | MEDIA_ANCHOR
+                    ),
+                    "unexpected control segment: {seg:?}"
+                );
+            }
+        }
+    }
 }

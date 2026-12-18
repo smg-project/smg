@@ -19,7 +19,10 @@ use common::counting_alloc::{calls, Counting};
 use llm_tokenizer::{
     cache::L1Cache,
     chat_template::ChatTemplateParams,
-    encoders::kimi_k25_tools::encode_tools_to_typescript,
+    encoders::{
+        kimi_k25_tools::encode_tools_to_typescript,
+        kimi_k3_xtml::{apply_kimi_k3_xtml, apply_kimi_k3_xtml_with_effort_default, KimiXtml},
+    },
     traits::{Encoder, Encoding, PromptEncoding, Tokenizer},
     CacheConfig, CachedTokenizer, HuggingFaceTokenizer, Sequence, StopRules, StopSequenceConfig,
     StopSequenceDecoder, TiktokenTokenizer,
@@ -1457,4 +1460,87 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
         .join()
         .expect("v32 continuation thread");
     }
+}
+
+/// Kimi K3 XTML renders unchanged conversations without cloning messages and
+/// borrows tag attributes across both single 100 KB turns and 20-turn tool runs.
+#[test]
+fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
+    use serde_json::{json, Map, Value};
+
+    let body = "x".repeat(102_400);
+    let plain = vec![json!({"role": "user", "content": body})];
+    let mut with_extra_obj = Map::new();
+    with_extra_obj.insert("role".to_string(), Value::String("user".to_string()));
+    with_extra_obj.insert("content".to_string(), Value::String(body));
+    for i in 0..40 {
+        with_extra_obj.insert(format!("ignored_{i}"), Value::String(format!("val_{i}")));
+    }
+    let with_extra = vec![Value::Object(with_extra_obj)];
+
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        ..Default::default()
+    };
+    let (plain_out, plain_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml_with_effort_default(KimiXtml::K3, &plain, &params)
+            .expect("render plain 100 KB")
+    });
+    let (extra_out, extra_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml_with_effort_default(KimiXtml::K3, &with_extra, &params)
+            .expect("render 100 KB with extra fields")
+    });
+    assert_eq!(plain_out, extra_out);
+    assert_eq!(
+        extra_calls, plain_calls,
+        "40 ignored fields must add 0 allocs on no-clone road ({extra_calls} vs {plain_calls})"
+    );
+    assert!(
+        plain_calls <= 52,
+        "100 KB single-turn XTML render made {plain_calls} allocs (main: 90)"
+    );
+
+    // 20-turn conversation with in-order `name`-only tool runs stays on
+    // the no-clone road and borrows tag attributes.
+    let mut msgs = vec![json!({"role": "system", "content": "sys"})];
+    for i in 0..8 {
+        msgs.push(json!({"role": "user", "content": format!("u{i}")}));
+        msgs.push(json!({"role": "assistant", "content": format!("a{i}")}));
+    }
+    msgs.push(json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call_1",
+            "function": {"name": "lookup", "arguments": {"q": "k", "n": 3}}
+        }]
+    }));
+    msgs.push(json!({
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "name": "lookup",
+        "content": "res"
+    }));
+    msgs.push(json!({"role": "user", "content": "done"}));
+
+    let mut msgs_extra = msgs.clone();
+    if let Some(obj) = msgs_extra[0].as_object_mut() {
+        for i in 0..40 {
+            obj.insert(format!("ignored_{i}"), Value::String(format!("val_{i}")));
+        }
+    }
+    let (d_out, d_calls) =
+        allocations_during(|| apply_kimi_k3_xtml(&msgs, &params).expect("render 20-turn"));
+    let (d_extra_out, d_extra_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&msgs_extra, &params).expect("render 20-turn extra")
+    });
+    assert_eq!(d_out, d_extra_out);
+    assert_eq!(
+        d_extra_calls, d_calls,
+        "20-turn in-order tool run must stay on the no-clone road ({d_extra_calls} vs {d_calls})"
+    );
+    assert!(
+        d_calls <= 440,
+        "20-turn tool XTML render made {d_calls} allocs (borrowed attrs expected <= 440)"
+    );
 }
