@@ -274,6 +274,11 @@ def joined(*parts: list[str] | str) -> str:
     return "".join(part if isinstance(part, str) else "".join(part) for part in parts)
 
 
+def letters(said: str) -> str:
+    """A `//` block of one line per letter."""
+    return "".join(f"// {letter}\n" for letter in said)
+
+
 # Each row: the files before, the files after, and the blocks reported as (path, line, length,
 # was). A block is compared with what it continues of one old block, by the rule of `Continued`.
 CONTINUED = {
@@ -570,6 +575,54 @@ CONTINUED = {
         {"src/a.rs": joined("fn keep() {}\n", FN), "src/b.rs": joined(NEW_SIX, FN)},
         [("src/b.rs", 1, 6, 0)],
     ),
+    "split in two, the first half made longer": (
+        {"src/a.rs": joined(TWELVE, FN)},
+        {"src/a.rs": joined(TWELVE[:6], "// Added.\n", "fn m() {}\n", TWELVE[6:], FN)},
+        [("src/a.rs", 1, 7, 6)],
+    ),
+    "moved and edited, a repeated line kept each time": (
+        {"src/a.rs": joined("fn keep() {}\n", letters("ababcd"), FN)},
+        {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(letters("ababxy"), FN)},
+        [],
+    ),
+    "moved unchanged, an example appended": (
+        {"src/a.rs": joined("fn keep() {}\n", block("///", 13), FN)},
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": joined(block("///", 13), "/// ```\n", EXAMPLE, "/// ```\n", FN),
+        },
+        [],
+    ),
+    "moved and edited, as near to a shorter and a longer removed block": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", letters("abcd"), "fn a() {}\n"),
+            "src/b.rs": joined("fn keep() {}\n", letters("cdefgh"), "fn b() {}\n"),
+        },
+        {
+            "src/a.rs": "fn keep() {}\nfn a() {}\n",
+            "src/b.rs": "fn keep() {}\nfn b() {}\n",
+            "src/c.rs": joined(letters("abcdef"), FN),
+        },
+        [],
+    ),
+    "moved and edited to two files, both from the same four lines": (
+        {"src/a.rs": joined("fn keep() {}\n", letters("abcdefghijkl"), FN)},
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": joined(letters("abcdxy"), FN),
+            "src/c.rs": joined(letters("abcduv"), FN),
+        },
+        [("src/c.rs", 1, 6, 0)],
+    ),
+    "split by moves and edits to two files": (
+        {"src/a.rs": joined("fn keep() {}\n", letters("abcdefghijkl"), FN)},
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": joined(letters("abcdxy"), FN),
+            "src/c.rs": joined(letters("efghuv"), FN),
+        },
+        [],
+    ),
 }
 
 
@@ -579,6 +632,17 @@ def test_a_block_is_compared_with_the_old_block_it_continues(tree, before, after
     tree.base = tree.commit("before")
     result = tree.measure(after)
     assert [(b.path, b.line, b.length, b.was) for b in result.blocks] == reported
+
+
+@pytest.mark.parametrize("seed", ["0", "3"])
+def test_a_tie_between_removed_blocks_is_broken_alike_under_any_hash_seed(tree, seed) -> None:
+    before, after, _ = CONTINUED[
+        "moved and edited, as near to a shorter and a longer removed block"
+    ]
+    tree.write(before)
+    tree.base = tree.commit("before")
+    done = run(tree, tree.base, tree.head(after), PYTHONHASHSEED=seed)
+    assert done.stdout.startswith("comment limit within the limits"), done.stdout
 
 
 def test_two_paths_that_print_alike_are_two_files(tree, tmp_path: Path) -> None:
