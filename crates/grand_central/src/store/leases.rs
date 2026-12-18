@@ -59,8 +59,9 @@ impl LeaseState {
 /// What a lease's record keeps of its pick beside the target it books: the pick's other targets
 /// and every target's rank, so a `Dispatched` that names a target by its index finds the worker;
 /// what the pick stated of its first target, where its issuer hands that (`Self::stating`); and,
-/// in a controller, whether the request's part is booked on an admission's load limits and
-/// whether a dispatch of the record's own side named no target of the pick (`Self::untaken`).
+/// in a controller, whether the request's part is booked on an admission's load limits, whether
+/// a dispatch of the record's own side named no target of the pick (`Self::untaken`), and
+/// whether the counts of sends took a single's send at its issue (`Self::issue_counted`).
 /// Kept inline: a record is filed inside a decision's clock. The default is a pick of one target
 /// at rank 0 that states nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,17 +74,29 @@ pub struct PickRecord {
     /// What the pick stated of its first target
     /// ([`Pick::overlap`]), and nothing where its issuer handed none.
     stated: Overlap,
-    /// Whether the pick said its request's part is booked on an admission's load limits; a
-    /// controller ends that booking behind the events the store reports of the lease.
+    /// A controller's words of the record, a bit each, in one byte so the record stays 40 bytes:
+    /// - `Self::BOOKED`: the pick said its request's part is booked on an admission's load limits,
+    ///   and a controller ends that booking behind the events the store reports of the lease;
+    /// - `Self::UNTAKEN`: the record's own side was dispatched on no target of the pick, so no
+    ///   count took its send, and a controller ends none at its release or completion;
+    /// - `Self::ISSUE_COUNTED`: the counts of sends took the record's single where its issue was
+    ///   told (`Engine::single_issued`), so its dispatch to the pick's first target tells them
+    ///   nothing.
     #[cfg(feature = "controller")]
-    booked: bool,
-    /// Whether the record's own side was dispatched on no target of the pick: no count took its
-    /// send, and a controller ends none at its release or completion.
-    #[cfg(feature = "controller")]
-    untaken: bool,
+    marks: u8,
 }
 
 impl PickRecord {
+    /// The bit of [`Self::booked`].
+    #[cfg(feature = "controller")]
+    const BOOKED: u8 = 1;
+    /// The bit of [`Self::untaken`].
+    #[cfg(feature = "controller")]
+    const UNTAKEN: u8 = 1 << 1;
+    /// The bit of [`Self::issue_counted`].
+    #[cfg(feature = "controller")]
+    const ISSUE_COUNTED: u8 = 1 << 2;
+
     /// What a record keeps of the pick `targets`.
     pub fn of(targets: &Targets) -> Self {
         let mut picked = Self::default();
@@ -95,7 +108,9 @@ impl PickRecord {
         }
         #[cfg(feature = "controller")]
         {
-            picked.booked = targets.booked();
+            if targets.booked() {
+                picked.marks |= Self::BOOKED;
+            }
         }
         picked
     }
@@ -104,21 +119,44 @@ impl PickRecord {
     /// words of its lease end a booking on an admission's load limits.
     #[cfg(feature = "controller")]
     pub(crate) const fn booked(&self) -> bool {
-        self.booked
+        self.marks & Self::BOOKED != 0
     }
 
     /// Whether no count took the send of the record's own side: its
     /// dispatch named no target of the pick ([`Self::leave_untaken`]).
     #[cfg(feature = "controller")]
     pub(crate) const fn untaken(&self) -> bool {
-        self.untaken
+        self.marks & Self::UNTAKEN != 0
     }
 
     /// Says that the dispatch of the record's own side named no target of
     /// the pick ([`LeaseRecord::untaken_at`], [`DecodeSide::untaken_at`]).
     #[cfg(feature = "controller")]
     fn leave_untaken(&mut self) {
-        self.untaken = true;
+        self.marks |= Self::UNTAKEN;
+    }
+
+    /// Whether the counts of sends took the record's single where its issue was told
+    /// ([`Self::counting_issue`]). A record that says no has its send counted at its dispatch:
+    /// one filed by hand, one restored from a gateway's pages, one filed again behind its
+    /// deadline ([`Sides::issued_again`]), and every pair's.
+    #[cfg(feature = "controller")]
+    pub(crate) const fn issue_counted(&self) -> bool {
+        self.marks & Self::ISSUE_COUNTED != 0
+    }
+
+    /// This record with the word of whether the counts of sends took its single where its issue
+    /// was told (`Engine::single_issued`). A controller hands it as it files a single's pick, in
+    /// the hold that tells the counts.
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) const fn counting_issue(mut self, counted: bool) -> Self {
+        if counted {
+            self.marks |= Self::ISSUE_COUNTED;
+        } else {
+            self.marks &= !Self::ISSUE_COUNTED;
+        }
+        self
     }
 
     /// What a pair's decode side keeps of the pick `targets`: the decode
@@ -421,7 +459,9 @@ impl Sides {
     /// another word released as abandoned, and takes up no such side on
     /// file, so each side that reads so here is one that end took.
     /// The dispatch is told over this lease, by the rule of a lease on
-    /// file.
+    /// file. A single taken up so is counted at that dispatch: the count of
+    /// its first issue may have ended, so the lease says no such issue
+    /// ([`PickRecord::issue_counted`]).
     #[cfg(feature = "controller")]
     pub(crate) fn issued_again(&self) -> Self {
         let again = |state| match state {
@@ -431,6 +471,7 @@ impl Sides {
         Self {
             record: LeaseRecord {
                 state: again(self.record.state),
+                picked: self.record.picked.counting_issue(false),
                 ..self.record
             },
             decode: self.decode.map(|decode| DecodeSide {
