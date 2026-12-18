@@ -2474,8 +2474,11 @@ fn idle_same_url_replacement_wakes_fifo_ticket_filed_during_retirement() {
 #[test]
 fn restate_panic_in_live_load_recheck_still_syncs_refused_set() {
     let in_flight_rule = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
-    let queued_rule = load_limit(&[(QUEUED, 1.0)], 10.0, None);
-    let room = room(vec![in_flight_rule, queued_rule], 1);
+    let queued_rule = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(QUEUED, 1.0)], 10.0, None)
+    };
+    let room = Arc::new(room(vec![in_flight_rule, queued_rule], 1));
     let start = Instant::now();
     let busy = room.loads(&[(0, 20)], start);
     let (_, list_refused) = room.admitted.staffed_with_refused(
@@ -2497,10 +2500,37 @@ fn restate_panic_in_live_load_recheck_still_syncs_refused_set() {
         "busy report must refuse the worker"
     );
 
-    // First in_flight() read runs in Held::restate; second runs in Since::restated's recheck.
-    at_the_in_flight_read(|| {
-        at_the_in_flight_read(|| {
-            panic!("simulated custom Worker::load panic during restate recheck");
+    let picked_during_restate = Arc::new(AtomicBool::new(false));
+    let over_after_race = Arc::new(AtomicU64::new(0));
+    let refused_before_panic = Arc::new(AtomicUsize::new(usize::MAX));
+    let room_hook = Arc::clone(&room);
+    let member_hook = Arc::clone(&member);
+    let list_hook = Arc::clone(&list_refused);
+    let picked_hook = Arc::clone(&picked_during_restate);
+    let over_hook = Arc::clone(&over_after_race);
+    let refused_hook = Arc::clone(&refused_before_panic);
+    // Race a pick+unbook inside Held::restate (`was != read`, `cleared_bits != 0`), then let
+    // reads 1..3 run (restate, commit_restate re-cross, rejudged_step clear+sync) and panic on 4.
+    look::on_the_look_step(move || {
+        picked_hook.store(room_hook.pick(1, 0, Part::default()), SeqCst);
+        over_hook.store(member_hook.load.over.load(SeqCst), SeqCst);
+        room_hook.admitted.unbook(Key::Seed(1), FIRST);
+        let list_hook = Arc::clone(&list_hook);
+        let refused_hook = Arc::clone(&refused_hook);
+        at_the_in_flight_read(move || {
+            at_the_in_flight_read(move || {
+                at_the_in_flight_read(move || {
+                    at_the_in_flight_read(move || {
+                        refused_hook.store(
+                            list_hook.level_set(0).expect("level 0").refused_count(),
+                            SeqCst,
+                        );
+                        panic!(
+                            "simulated custom Worker::load panic during commit_restate stabilize recheck"
+                        );
+                    });
+                });
+            });
         });
     });
     let later = start + Duration::from_secs(1);
@@ -2508,28 +2538,44 @@ fn restate_panic_in_live_load_recheck_still_syncs_refused_set() {
     let unwound = catch_unwind(AssertUnwindSafe(|| {
         room.admitted.reported(&idle, &room.clock, later);
     }));
+    assert_injected_panic(
+        unwound,
+        "simulated custom Worker::load panic during commit_restate stabilize recheck",
+    );
     assert!(
-        unwound.is_err(),
-        "test hook must panic inside Since::restated live-load recheck"
+        picked_during_restate.load(SeqCst),
+        "racing pick must book during Held::restate"
+    );
+    assert_ne!(
+        over_after_race.load(SeqCst) & over_bit(0, 0),
+        0,
+        "racing pick must set rule 0 overload mark before commit_restate"
+    );
+    assert_eq!(
+        refused_before_panic.load(SeqCst),
+        0,
+        "rejudged_step must open the refusal bitmap before the recheck panics"
     );
     assert_eq!(
         member.load.restating.load(SeqCst) & 1,
         0,
         "restate unwind must restore even restating parity"
     );
-
-    // PendingFree restores unverified cleared marks on unwind, so bitmap stays refused
-    // until a clean sweep clears and syncs it.
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "PendingFree must restore the cleared in_flight mark on unwind"
+    );
     assert_eq!(
         list_refused.level_set(0).expect("level 0").refused_count(),
         1,
-        "bitmap must match restored mark immediately after recheck unwind"
+        "SyncRefused in commit_restate must re-close the bitmap after unwind restores marks"
     );
     room.admitted.swept(&room.clock, later);
     assert_eq!(
         list_refused.level_set(0).expect("level 0").refused_count(),
         0,
-        "caught live-load recheck panic must not leave the cleared worker refused"
+        "clean sweep after caught commit_restate recheck panic must open the refusal bitmap"
     );
 }
 
