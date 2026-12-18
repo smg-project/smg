@@ -1061,6 +1061,19 @@ mod tests {
                     "out-of-bound n_mels must still drop scratch"
                 );
             });
+            // Non-doubling fft_scratch growth (300 -> 512) must stay exact, not double to 600.
+            p600.preprocess_decoded_clips(&[&clip]).unwrap();
+            LOG_MEL_SCRATCH.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let s = guard.as_mut().expect("seeded scratch");
+                s.fft_scratch = vec![Complex32::new(0.0, 0.0); 300];
+            });
+            p600.preprocess_decoded_clips(&[&clip]).unwrap();
+            LOG_MEL_SCRATCH.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard.as_ref().expect("regrown scratch must stay kept");
+                assert_eq!(s.fft_scratch.capacity(), s.fft_scratch.len());
+            });
         })
         .join()
         .unwrap();

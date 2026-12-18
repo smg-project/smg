@@ -1882,6 +1882,21 @@ mod tests {
                     "out-of-bound n_fft must still drop scratch"
                 );
             });
+            // 1536 -> 2048 is not a doubling: amortized resize overshoots frames,
+            // fft_scratch, and power_cols past exact capacities.
+            let p1536 = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+                n_fft: 1536,
+                ..Qwen3AudioParams::default()
+            });
+            p1536.preprocess_decoded_clips(&[&clip]).unwrap();
+            p2048.preprocess_decoded_clips(&[&clip]).unwrap();
+            MEL_SCRATCH.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard.as_ref().expect("1536 -> 2048 must stay kept");
+                assert_eq!(s.frames.capacity(), MAX_KEPT_FRAMES);
+                assert_eq!(s.power_cols.capacity(), MAX_KEPT_POWER_COLS);
+                assert_eq!(s.fft_scratch.capacity(), s.fft_scratch.len());
+            });
         })
         .join()
         .unwrap();
