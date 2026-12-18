@@ -55,7 +55,7 @@ use crate::identity::basic::BasicWorker;
 use crate::{
     identity::{
         basic::Worker,
-        running_window::{stated_running_window, StatedWindow},
+        running_window::{StatedWindow, WindowAccumulator},
     },
     registry::{Generation, WorkerRegistry},
     value_bounds::MAX_RANKS,
@@ -116,6 +116,7 @@ pub(super) struct Reading {
     /// unknown or built from synthetic test fixtures without live workers).
     local_at_sample: Option<usize>,
     running_window: Option<(u32, Instant)>,
+    window_incomplete: bool,
     state: SampleState,
     busy: bool,
 }
@@ -127,18 +128,25 @@ impl Reading {
             && load
                 .current_ranks()
                 .any(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0);
-        let running_window = if state == SampleState::Starting {
-            None
+        let (running_window, window_incomplete) = if state == SampleState::Starting {
+            (None, false)
         } else {
-            complete_running_window(&load, sampled_at, None)
+            classify_running_window(&load, sampled_at)
         };
         Self {
             load,
             sampled_at,
             local_at_sample: None,
             running_window,
+            window_incomplete,
             state,
             busy,
+        }
+    }
+
+    fn inherit_window(&mut self, earlier: Option<(u32, Instant)>) {
+        if self.window_incomplete {
+            self.running_window = earlier;
         }
     }
 
@@ -439,8 +447,7 @@ impl TestFeed {
             .map(|(url, load)| {
                 let at = load.sampled_at.unwrap_or(published_at);
                 let mut sample = Reading::new(Arc::new(load.clone()), at, SampleState::Live);
-                sample.running_window =
-                    complete_running_window(load, at, previous.prior_window(url));
+                sample.inherit_window(previous.prior_window(url));
                 let entry = LoadEntry {
                     source: LoadSnapshot::no_source(),
                     publication,
@@ -475,7 +482,7 @@ impl TestFeed {
         let reported = loads.iter().map(|(url, load)| {
             let at = load.sampled_at.unwrap_or(now);
             let mut sample = Reading::new(Arc::new(load.clone()), at, SampleState::Live);
-            sample.running_window = complete_running_window(load, at, previous.prior_window(url));
+            sample.inherit_window(previous.prior_window(url));
             (url.as_str(), sample)
         });
         let starting = joined
@@ -522,8 +529,7 @@ impl TestFeed {
                 let sampled_at = load.sampled_at.unwrap_or(published_at);
                 let mut sample =
                     Reading::new(Arc::new(load.clone()), sampled_at, SampleState::Live);
-                sample.running_window =
-                    complete_running_window(load, sampled_at, previous.prior_window(url));
+                sample.inherit_window(previous.prior_window(url));
                 sample.local_at_sample = by_url
                     .get(url.as_str())
                     .and_then(|w| reconcile_local_at_sample(w, load, sampled_at));
@@ -692,11 +698,7 @@ impl<G: Generation> LoadState<G> {
                     if let Some(earlier) = earlier {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
-                        report.running_window = complete_running_window(
-                            &report.load,
-                            report.sampled_at,
-                            earlier.running_window,
-                        );
+                        report.inherit_window(earlier.running_window);
                     }
                     Some(report)
                 }
@@ -884,23 +886,27 @@ impl<G: Generation> LoadState<G> {
     }
 }
 
-fn oldest_rank_sample(load: &WorkerLoadResponse, sampled_at: Instant) -> Instant {
-    load.loads
-        .iter()
-        .map(|rank| rank.sampled_at.unwrap_or(sampled_at))
-        .min()
-        .unwrap_or(sampled_at)
-}
-
-fn complete_running_window(
+fn classify_running_window(
     load: &WorkerLoadResponse,
     sampled_at: Instant,
-    earlier: Option<(u32, Instant)>,
-) -> Option<(u32, Instant)> {
-    match stated_running_window(load) {
-        StatedWindow::Known(window) => Some((window, oldest_rank_sample(load, sampled_at))),
-        StatedWindow::None => None,
-        StatedWindow::Incomplete => earlier,
+) -> (Option<(u32, Instant)>, bool) {
+    if !load.lists_every_rank() {
+        return (None, true);
+    }
+    let mut acc = WindowAccumulator::default();
+    let mut oldest: Option<Instant> = None;
+    for rank in &load.loads {
+        if rank.verdict_excluded {
+            return (None, true);
+        }
+        acc.push(rank.max_running_requests);
+        let at = rank.sampled_at.unwrap_or(sampled_at);
+        oldest = Some(oldest.map_or(at, |prev| prev.min(at)));
+    }
+    match acc.finish() {
+        StatedWindow::Known(window) => (Some((window, oldest.unwrap_or(sampled_at))), false),
+        StatedWindow::None => (None, false),
+        StatedWindow::Incomplete => (None, true),
     }
 }
 

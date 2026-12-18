@@ -454,7 +454,7 @@ The scheduler uses only those that count sends.
 
 - **A window that a controller is given as a field alone binds late.**
   A load limit asks the worker for its label, in a gateway and in a controller.
-  A worker that is registered at a controller with `max_running` and no such label states no window until its first fresh report, and again while its report is stale.
+  A worker that is registered at a controller with `max_running` and no such label states no window until its first fresh complete report, and again while that window is stale.
   Write the window as a label to bind the worker from its registration on.
 
 - **A label states one number for the whole worker.**

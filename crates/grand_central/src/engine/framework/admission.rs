@@ -636,6 +636,8 @@ pub(crate) struct LoadLimits {
     filtered_pools: u8,
     local_pools: u8,
     queue_pools: u8,
+    /// Pools with a rule whose capacity is `load.max_running`.
+    window_pools: u8,
     /// Crossing and uncounted bits of the limits that count sends.
     queue_rules: u64,
     /// Crossing and uncounted bits of the limits that read a load report.
@@ -692,11 +694,14 @@ impl LoadLimits {
         let banded = if hold.entries.banded() { BANDED } else { 0 };
         let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
         let mut pools: [PoolRoom; POOLS] = Default::default();
-        let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
-        let mut report_rules = 0;
+        let (mut filtered_pools, mut local_pools, mut queue_pools, mut window_pools) = (0, 0, 0, 0);
+        let (mut queue_rules, mut report_rules) = (0, 0);
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
+            if matches!(rule.capacity, Some(OwnLimit::RunningWindow)) {
+                window_pools |= pool;
+            }
             if rule.reads_report() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
             }
@@ -723,6 +728,7 @@ impl LoadLimits {
             filtered_pools,
             local_pools,
             queue_pools,
+            window_pools,
             queue_rules,
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),

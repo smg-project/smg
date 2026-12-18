@@ -7,7 +7,7 @@ use std::{
 };
 
 use smg_worker::{
-    identity::running_window::{stated_running_window, StatedWindow},
+    identity::running_window::{StatedWindow, WindowAccumulator},
     worker::{NamedValue, WorkerLoadResponse},
 };
 
@@ -65,6 +65,7 @@ pub(crate) fn sampled_row(
     let complete = report.lists_every_rank() && counted == report.loads.len();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
+    let mut window = WindowAccumulator::default();
     let mut queue_complete = complete
         && !report.dp_rank_count_unverified
         && usize::try_from(report.dp_rank_count).ok() == Some(counted);
@@ -98,6 +99,9 @@ pub(crate) fn sampled_row(
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
         uncached += i64::from(rank.num_waiting_uncached_tokens);
+        if complete {
+            window.push(rank.max_running_requests);
+        }
         kv_usage += rank.token_usage;
         active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
         match role {
@@ -119,9 +123,13 @@ pub(crate) fn sampled_row(
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
     }
-    let max_running = match stated_running_window(report) {
-        StatedWindow::Known(window) => window,
-        StatedWindow::None | StatedWindow::Incomplete => 0,
+    let max_running = if complete {
+        match window.finish() {
+            StatedWindow::Known(window) => window,
+            StatedWindow::None | StatedWindow::Incomplete => 0,
+        }
+    } else {
+        0
     };
     let ranks = counted.max(1) as f64;
     let row = LoadRow {

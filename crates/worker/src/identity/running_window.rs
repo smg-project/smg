@@ -94,33 +94,51 @@ pub enum StatedWindow {
     Incomplete,
 }
 
+/// Incremental folder for [`stated_running_window`] so callers that already
+/// walk a report's ranks do not make a second pass.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowAccumulator {
+    sum: u64,
+    any_positive: bool,
+    any_unknown: bool,
+}
+
+impl WindowAccumulator {
+    /// Fold one non-excluded rank's `max_running_requests` field.
+    #[inline]
+    pub fn push(&mut self, max_running_requests: i32) {
+        if let Some(window) = u64::try_from(max_running_requests).ok().filter(|&n| n > 0) {
+            self.any_positive = true;
+            self.sum = self.sum.saturating_add(window);
+        } else {
+            self.any_unknown = true;
+        }
+    }
+
+    /// Finish classifying the window after folding every rank of a complete report.
+    #[inline]
+    pub fn finish(self) -> StatedWindow {
+        match (self.any_positive, self.any_unknown) {
+            (true, false) => StatedWindow::Known(u32::try_from(self.sum).unwrap_or(u32::MAX)),
+            (false, true) => StatedWindow::None,
+            _ => StatedWindow::Incomplete,
+        }
+    }
+}
+
 /// Classify the running window `load` states across its ranks.
 pub fn stated_running_window(load: &WorkerLoadResponse) -> StatedWindow {
     if !load.lists_every_rank() {
         return StatedWindow::Incomplete;
     }
-    let mut sum: u64 = 0;
-    let mut any_positive = false;
-    let mut any_unknown = false;
+    let mut acc = WindowAccumulator::default();
     for rank in &load.loads {
         if rank.verdict_excluded {
             return StatedWindow::Incomplete;
         }
-        if let Some(window) = u64::try_from(rank.max_running_requests)
-            .ok()
-            .filter(|&n| n > 0)
-        {
-            any_positive = true;
-            sum = sum.saturating_add(window);
-        } else {
-            any_unknown = true;
-        }
+        acc.push(rank.max_running_requests);
     }
-    match (any_positive, any_unknown) {
-        (true, false) => StatedWindow::Known(u32::try_from(sum).unwrap_or(u32::MAX)),
-        (false, true) => StatedWindow::None,
-        _ => StatedWindow::Incomplete,
-    }
+    acc.finish()
 }
 
 /// The sum of the ranks' windows, when `load` lists every current rank and

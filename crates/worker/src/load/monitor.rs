@@ -772,15 +772,27 @@ impl PushedFile {
             == poll.polled
     }
 
+    /// Fresh pushes can name an entirely different frontend whose rank IDs
+    /// overlap no row from the previous one, leaving more observed ranks than
+    /// the widest advertised pushed width until a poll reconciles membership.
+    fn has_conflicting_remap_width(&self) -> bool {
+        let advertised = self.advertised_pushed_dp_ranks();
+        advertised > 0
+            && self.report.loads.len() >= advertised
+            && self.coverage.observed.count_ones() as usize > advertised
+    }
+
     /// The rank count a report of `rows` rows publishes at least, from the
     /// pushes on file: the widest positive `dp_rank_count` a rank on file
-    /// last pushed and, while an unpinned rank still has a placeholder
-    /// row, one more than `rows` so the report reads as partial. That
-    /// count is no width: a single-rank worker whose engine has not reported
-    /// yet publishes `1/2`.
+    /// last pushed and, while an unpinned rank still has a placeholder row or
+    /// unreconciled remap union, one more than `rows` so the report reads as
+    /// partial. That count is no width: a single-rank worker whose engine has
+    /// not reported yet publishes `1/2`.
     fn pushed_dp_ranks(&self, rows: usize) -> usize {
         let advertised = self.advertised_pushed_dp_ranks();
-        if self.pusher.dp_rank().is_none() && self.report.loads.iter().any(|row| row.is_placeholder)
+        if self.pusher.dp_rank().is_none()
+            && (self.report.loads.iter().any(|row| row.is_placeholder)
+                || self.has_conflicting_remap_width())
         {
             advertised.max(rows.saturating_add(1))
         } else {
@@ -1538,11 +1550,7 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         // Fresh pushes can name an entirely different frontend. Ask for
         // membership until a poll reconciles the historical rank IDs.
-        let advertised = file.advertised_pushed_dp_ranks();
-        if advertised > 0
-            && file.report.loads.len() >= advertised
-            && file.coverage.observed.count_ones() as usize > advertised
-        {
+        if file.has_conflicting_remap_width() {
             return PollMode::Fallback;
         }
         mode
@@ -9314,6 +9322,73 @@ mod native_loads_tests {
             assert_eq!(mode(), PollMode::Suppressed);
             assert!(!mon.has_receipt(w.url(), 2));
             assert!(!mon.has_receipt(w.url(), 3));
+        }
+    }
+
+    #[tokio::test]
+    async fn remap_union_does_not_store_double_running_window() {
+        use crate::identity::running_window::{stated_running_window, StatedWindow};
+
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        let t1 = at + Duration::from_secs(1);
+        for (case, old_width, expected_window) in [(0, 2, Some(128)), (1, 0, None)] {
+            let w = reg_worker(
+                &reg,
+                &format!("grpc://remap-window-{case}.invalid:50051"),
+                |b| {
+                    b.connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::Vllm)
+                },
+            );
+            let old = crate::common_proto::EngineLoad {
+                dp_rank_count: Some(old_width),
+                max_running_requests: 64,
+                ..Default::default()
+            };
+            for rank in [2, 3] {
+                mon.apply_pushed_load(&w, rank, &old, at);
+            }
+            mon.flush_pushed();
+            let before = mon.load_snapshot().sample_for(&w).unwrap().running_window;
+            assert_eq!(before.map(|(window, _)| window), expected_window);
+
+            // A remapped frontend pushes [0, 1] advertising width 2 before a poll retires [2, 3].
+            let remapped = crate::common_proto::EngineLoad {
+                dp_rank_count: Some(2),
+                max_running_requests: 64,
+                ..Default::default()
+            };
+            for rank in [0, 1] {
+                mon.apply_pushed_load(&w, rank, &remapped, t1);
+            }
+            mon.flush_pushed();
+            let snap = mon.load_snapshot();
+            let sample = snap.sample_for(&w).unwrap();
+            assert!(
+                !sample.load.lists_every_rank(),
+                "case {case}: unreconciled union must not read as complete"
+            );
+            assert_eq!(
+                sample.running_window, before,
+                "case {case}: remap union must not retain double capacity (256)"
+            );
+            assert_eq!(
+                w.max_running_requests(),
+                expected_window.map(|window| window as u16),
+                "case {case}: ReportedWindow must not store double capacity"
+            );
+
+            // Confirming poll reconciles membership to [0, 1] and states the true 128 window.
+            let mut poll = dp_poll(2, &[0, 1], 0);
+            for row in &mut poll.loads {
+                row.max_running_requests = 64;
+            }
+            let mut engine = [(Arc::clone(&w), Some(poll))];
+            mon.reconcile_engine(&mut engine, t1 + Duration::from_secs(1));
+            let reconciled = engine[0].1.as_ref().unwrap();
+            assert_eq!(shape(reconciled), (2, 2, true));
+            assert_eq!(stated_running_window(reconciled), StatedWindow::Known(128));
         }
     }
 

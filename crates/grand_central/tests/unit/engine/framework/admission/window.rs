@@ -894,32 +894,65 @@ async fn a_coalesced_complete_report_before_a_partial_report_updates_the_window(
 }
 
 #[test]
-fn a_retained_window_expiry_does_not_trigger_request_path_refresh() {
+fn a_retained_window_expiry_does_not_pull_valid_through_without_window_rule() {
     let start = Instant::now();
     let t10 = start + Duration::from_secs(10);
-    for rule in [
-        load_limit(&[(RUNNING, 1.0)], 100.0, None),
-        LoadLimitRule {
-            capacity: Some(OwnLimit::RunningWindow),
-            rest: 100,
-            ..load_limit(&[(RUNNING, 1.0)], 1.0, None)
-        },
-    ] {
-        let mut room = room(vec![rule], 0);
-        room.workers = [worker(0, Some(100))].into();
-        room.ids.push(worker_id(&*room.workers[0]));
-        let (feed, rx) = feed_pair();
-        let report = |resp| publish_reports(&feed, &rx, [(room.workers[0].url().to_owned(), resp)]);
-        room.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
-        room.admitted.reported(
-            &report(ranked_report(4, &[(10, 64)], t10)),
-            &room.clock,
-            t10,
-        );
-        assert_eq!(
-            room.admitted.valid_through.load(Relaxed),
-            room.clock.micros(t10 + MAX_AGE),
-            "retained window expiry must not pull request-path valid_through before the report deadline"
-        );
-    }
+    let mut room = room(vec![load_limit(&[(RUNNING, 1.0)], 100.0, None)], 0);
+    room.workers = [worker(0, Some(100))].into();
+    room.ids.push(worker_id(&*room.workers[0]));
+    let (feed, rx) = feed_pair();
+    let report = |resp| publish_reports(&feed, &rx, [(room.workers[0].url().to_owned(), resp)]);
+    room.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
+    room.admitted.reported(
+        &report(ranked_report(4, &[(10, 64)], t10)),
+        &room.clock,
+        t10,
+    );
+    assert_eq!(
+        room.admitted.valid_through.load(Relaxed),
+        room.clock.micros(t10 + MAX_AGE),
+        "retained window expiry must not pull valid_through when no rule reads load.max_running"
+    );
+}
+
+#[test]
+fn a_retained_window_expires_on_refresh_before_the_next_upkeep_sweep() {
+    let start = Instant::now();
+    let t12 = start + Duration::from_secs(12);
+    let expired = start + MAX_AGE + Duration::from_millis(20);
+    let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(64)]);
+    let (feed, rx) = feed_pair();
+    let report = |resp| publish_reports(&feed, &rx, [(room.workers[0].url().to_owned(), resp)]);
+
+    // Complete 256-slot report at start, then fresh partial report at 12s with 80 running.
+    room.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
+    assert!(!room.overloaded(0));
+    room.admitted.reported(
+        &report(ranked_report(4, &[(80, 64)], t12)),
+        &room.clock,
+        t12,
+    );
+    assert!(
+        !room.overloaded(0),
+        "80 running fits in the fresh 256-slot window"
+    );
+    assert_eq!(
+        room.admitted.valid_through.load(Relaxed),
+        room.clock.micros(start + MAX_AGE),
+        "window rule must schedule expiry at the retained window's deadline"
+    );
+
+    // Past the window's age bound (and before the partial report expires or any upkeep sweep),
+    // refresh drops the expired 256-slot window back to the 64-slot registration label.
+    room.admitted.refresh(&room.clock, expired);
+    assert!(
+        room.overloaded(0),
+        "80 running must exceed the 64-slot label once the retained window expires"
+    );
+    assert_eq!(room.first(), (80.0, 64.0, 1));
+    assert_eq!(
+        room.admitted.valid_through.load(Relaxed),
+        room.clock.micros(t12 + MAX_AGE),
+        "valid_through advances to the partial report's deadline after expiring the window once"
+    );
 }
