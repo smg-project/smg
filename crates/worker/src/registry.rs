@@ -9,7 +9,7 @@
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::mpsc as test_mpsc;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{hash_map::Entry as HashMapEntry, BTreeSet, HashSet},
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -21,7 +21,7 @@ use std::{
 use arc_swap::ArcSwap;
 use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::MutexGuard;
-use rustc_hash::{FxBuildHasher, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use tokio::sync::{broadcast, mpsc, Notify};
 use uuid::Uuid;
 
@@ -51,8 +51,27 @@ mod snapshot;
 mod zmq_ranks;
 
 /// Unique identifier for a worker
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq)]
 pub struct WorkerId(String);
+
+#[cfg(test)]
+thread_local! {
+    static WORKER_ID_EQ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl std::hash::Hash for WorkerId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl PartialEq for WorkerId {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        WORKER_ID_EQ_CALLS.with(|c| c.set(c.get() + 1));
+        self.0 == other.0
+    }
+}
 
 impl WorkerId {
     /// Create a new worker ID
@@ -74,6 +93,46 @@ impl WorkerId {
 impl Default for WorkerId {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Indexed list of worker IDs supporting O(1) insert, O(1) swap-remove, and slice iteration.
+///
+/// Iteration order is unspecified: `remove` swaps the last entry into the freed slot.
+#[derive(Debug, Default)]
+struct WorkerIdIndex {
+    ids: Vec<WorkerId>,
+    positions: FxHashMap<WorkerId, usize>,
+}
+
+impl WorkerIdIndex {
+    fn insert(&mut self, worker_id: WorkerId) {
+        if let HashMapEntry::Vacant(slot) = self.positions.entry(worker_id) {
+            let pos = self.ids.len();
+            self.ids.push(slot.key().clone());
+            slot.insert(pos);
+        }
+    }
+
+    fn remove(&mut self, worker_id: &WorkerId) -> bool {
+        let Some(pos) = self.positions.remove(worker_id) else {
+            return false;
+        };
+        self.ids.swap_remove(pos);
+        if let Some(moved) = self.ids.get(pos) {
+            if let Some(slot) = self.positions.get_mut(moved) {
+                *slot = pos;
+            }
+        }
+        true
+    }
+
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, WorkerId> {
+        self.ids.iter()
     }
 }
 
@@ -271,10 +330,10 @@ pub struct WorkerRegistry<G> {
     transition_test_hooks: parking_lot::Mutex<TransitionTestHooks>,
 
     /// Workers indexed by worker type
-    type_workers: Arc<DashMap<WorkerType, Vec<WorkerId>>>,
+    type_workers: Arc<DashMap<WorkerType, WorkerIdIndex>>,
 
     /// Workers indexed by connection mode
-    connection_workers: Arc<DashMap<ConnectionMode, Vec<WorkerId>>>,
+    connection_workers: Arc<DashMap<ConnectionMode, WorkerIdIndex>>,
 
     /// URL to worker ID mapping
     url_to_id: Arc<DashMap<String, WorkerId, FxBuildHasher>>,
@@ -1813,12 +1872,12 @@ impl<G: Generation> WorkerRegistry<G> {
 
         if old_worker.worker_type() != new_worker.worker_type() {
             if let Some(mut type_workers) = self.type_workers.get_mut(old_worker.worker_type()) {
-                type_workers.retain(|id| id != worker_id);
+                type_workers.remove(worker_id);
             }
             self.type_workers
                 .entry(*new_worker.worker_type())
                 .or_default()
-                .push(worker_id.clone());
+                .insert(worker_id.clone());
         }
 
         if old_worker.connection_mode() != new_worker.connection_mode() {
@@ -1826,12 +1885,12 @@ impl<G: Generation> WorkerRegistry<G> {
                 .connection_workers
                 .get_mut(old_worker.connection_mode())
             {
-                conn_workers.retain(|id| id != worker_id);
+                conn_workers.remove(worker_id);
             }
             self.connection_workers
                 .entry(*new_worker.connection_mode())
                 .or_default()
-                .push(worker_id.clone());
+                .insert(worker_id.clone());
         }
 
         if let Some(origin) = promote_origin {
@@ -2502,13 +2561,13 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.remove_model_alias_if_unused(&alias, &canonical_id);
             }
             if let Some(mut type_workers) = self.type_workers.get_mut(worker.worker_type()) {
-                type_workers.retain(|id| id != worker_id);
+                type_workers.remove(worker_id);
             }
 
             if let Some(mut conn_workers) =
                 self.connection_workers.get_mut(worker.connection_mode())
             {
-                conn_workers.retain(|id| id != worker_id);
+                conn_workers.remove(worker_id);
             }
 
             // Release background work owned by this instance — notably the ZMQ
@@ -2781,13 +2840,13 @@ impl<G: Generation> WorkerRegistry<G> {
         self.type_workers
             .entry(*worker.worker_type())
             .or_default()
-            .push(worker_id.clone());
+            .insert(worker_id.clone());
 
         // Update connection mode index (clone needed for DashMap key ownership)
         self.connection_workers
             .entry(*worker.connection_mode())
             .or_default()
-            .push(worker_id.clone());
+            .insert(worker_id.clone());
 
         self.announce(WorkerEvent::Registered {
             worker_id: worker_id.clone(),

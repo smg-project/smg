@@ -264,6 +264,7 @@ fn generate_settlement_takes_the_shared_prompt_once_and_sums_the_choices() {
         GenerateResponse {
             text: String::new(),
             output_ids: Vec::new(),
+            prompt_token_ids: None,
             meta_info: GenerateMetaInfo {
                 id: "gen".to_string(),
                 finish_reason: GenerateFinishReason::Stop {
