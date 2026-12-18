@@ -2982,6 +2982,134 @@ async fn a_limit_of_tokens_its_controller_counts_charges_the_size_a_grpc_frame_s
     served.stopped().await;
 }
 
+/// A regular retry states its retained plan's token count to its controller:
+/// with `tried` populated (as the pipeline does), the controller skips a repeat
+/// admission charge and settles prompt usage beyond the stated size at lease end.
+#[tokio::test]
+async fn a_regular_retry_states_its_bodys_tokens_to_its_controller() {
+    use crate::{
+        app_context::worker_follower_tests::{limit_counted, limited_to, limits_refusal},
+        routers::common::rate_limit_cell::RateLimitCell,
+    };
+
+    const SIZE: u32 = 3;
+    const BUDGET: u32 = 12;
+    const REPORTED_IN: u32 = 15;
+    let excess = REPORTED_IN - SIZE;
+    let needed = (SIZE + excess + SIZE).saturating_sub(BUDGET);
+    let refill = Duration::from_secs(60) * needed / BUDGET;
+    assert!(
+        refill > WITHIN && refill <= Duration::from_secs(60),
+        "excess prompt debt clears in {refill:?}"
+    );
+
+    let served = served_under(limited_to("tokens_per_minute", BUDGET)).await;
+    let first_url = "grpc://127.0.0.1:8445";
+    let second_url = "grpc://127.0.0.1:8446";
+    let (app, stage) = single_under(&served, first_url).await;
+    tell_over(
+        &served.store,
+        &served.holder,
+        second_url,
+        Role::Single,
+        MODEL,
+        WireModes::GRPC,
+    );
+    joined(&app, 2).await;
+    until("the controller's limit of tokens", || {
+        app.policy_registry.callers().limits_tokens()
+    })
+    .await;
+    let idle = || {
+        served
+            .holder
+            .registry()
+            .get_all()
+            .iter()
+            .all(|w| w.load() == 0)
+    };
+
+    // First attempt placed by the controller charges SIZE against BUDGET.
+    let first = tokio::time::timeout(WITHIN, async {
+        loop {
+            let mut ctx = accepted_now(&app);
+            ctx.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
+            let (executed, by_controller) = turn_counted(&stage, &mut ctx).await;
+            executed.expect("first attempt placed");
+            if by_controller {
+                break ctx;
+            }
+            drop(ctx);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first attempt placed by controller");
+
+    let passed_after_first = limit_counted(served.admin, "passed").await;
+    assert!(
+        passed_after_first > 0 && passed_after_first < u64::from(BUDGET / SIZE),
+        "budget still has room before retry settlement: {passed_after_first}"
+    );
+
+    let mut retry = Box::new(first).into_dispatch().expect("the build");
+    for engine in retry.workers.iter().flat_map(WorkerSelection::engines) {
+        placement::note_tried(&mut retry.tried, engine);
+    }
+    drop(retry.workers.take());
+    until("the first attempt's lease to clear at the controller", idle).await;
+
+    // Reselect on the controller with `tried` set; loop only if an ask fell back locally.
+    let plan = retained_plan(&[1, 2, 3]);
+    let retried_workers = tokio::time::timeout(WITHIN, async {
+        loop {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            {
+                let mut reselecting = std::pin::pin!(stage.reselect(&mut retry, &plan));
+                let polled = std::future::poll_fn(|context| {
+                    metrics::with_local_recorder(&recorder, || reselecting.as_mut().poll(context))
+                });
+                polled.await.expect("retry placed without repeat charge");
+            }
+            let workers = retry.workers.take().expect("the retry's worker");
+            let counted = recorder.handle().render();
+            let by_controller = counted.lines().any(|line| {
+                line.starts_with("smg_worker_selection_total{")
+                    && line.contains("policy=\"controller\"")
+            });
+            if by_controller {
+                break workers;
+            }
+            drop(workers);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("retry placed by controller");
+
+    // Settle the retry lease with prompt tokens exceeding the stated SIZE.
+    let guards = LoadGuards::new(&retried_workers, None);
+    let end = retried_workers.end(Some(&guards));
+    end.add_tokens(REPORTED_IN, 0);
+    end.report(200, || true);
+    drop((end, guards, retried_workers));
+    until("the retry's lease to settle at the controller", idle).await;
+
+    // Charge-once kept passed unchanged; if the retry stated SIZE, true-up spent the rest
+    // so the very next fresh request is refused by the controller without another pass.
+    let (refusal, _, by_controller) = asked_until_refused(&stage, &app, true).await;
+    limits_refusal(refusal);
+    assert_eq!(
+        limit_counted(served.admin, "passed").await,
+        passed_after_first,
+        "retry was not charged again and its excess prompt debit exhausted the budget"
+    );
+    assert_eq!(by_controller, 0, "no fresh request passed after settlement");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
 /// An encode request is charged once in a limit its controller counts: at
 /// its first ask. The controller's spec picks the pair's decode behind its
 /// prefill ([`picking_the_decode_later`]), under one limit of its

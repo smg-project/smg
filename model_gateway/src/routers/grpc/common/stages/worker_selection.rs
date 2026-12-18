@@ -839,6 +839,11 @@ impl<'a> SelectionInputs<'a> {
     }
 }
 
+/// What a request states to Grand Central of its caller (`meta`), for the
+/// first selection and a regular retry alike. Where the route charges the
+/// tenant rate limiter (`charged`: it handed the request a cell) and the
+/// request names a caller, the body's size is stated too: `tokens`, which
+/// `Callers::states_sized` evaluates only under a spec that limits tokens.
 #[inline]
 fn state_caller(
     policies: &PolicyRegistry,
@@ -1410,7 +1415,9 @@ impl WorkerSelectionStage {
             WorkerSelectionMode::Regular => {
                 // The request's caller, stated to Grand Central again off
                 // the meta the build kept, under the spec in force at this
-                // attempt. The placement makes this call only where the
+                // attempt. As on the first attempt, a chargeable regular retry
+                // also states the retained plan's token count when the spec
+                // limits tokens. The placement makes this call only where the
                 // engine decides.
                 let (policies, caller, charged) = (
                     &self.policy_registry,

@@ -25,7 +25,7 @@ use crate::{
         },
         grpc::{
             backend_client::BasicWorkerBuilder,
-            context::ExecutionPlanKind,
+            context::{DispatchContext, ExecutionPlanKind, LoadGuards},
             proto_wrapper::{ProtoEmbedRequest, ProtoGenerateRequest},
         },
     },
@@ -356,81 +356,129 @@ fn retained_embed(ids: &[u32]) -> ProtoEmbedRequest {
     }))
 }
 
-/// Regular retries state the retained plan's total input tokens under a token limit,
-/// matching the first attempt across single and batched plans and staying zero when uncharged.
+fn note_failed_attempt(retry: &mut DispatchContext) {
+    for engine in retry.workers.iter().flat_map(WorkerSelection::engines) {
+        placement::note_tried(&mut retry.tried, engine);
+    }
+}
+
+fn settle(workers: WorkerSelection, tokens_in: u32, tokens_out: u32) {
+    let guards = LoadGuards::new(&workers, None);
+    let end = workers.end(Some(&guards));
+    end.add_tokens(tokens_in, tokens_out);
+    end.report(200, || true);
+    drop((end, guards, workers));
+}
+
+fn chargeable_ctx(registry: Arc<WorkerRegistry>, ids: &[u32]) -> RequestContext {
+    let mut ctx = prepared_ctx(registry, None);
+    ctx.input.tenant_request_meta = Some(caller(OWN_TENANT));
+    ctx.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
+    ctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: ids.to_vec(),
+    });
+    ctx
+}
+
+/// Regular retries with `tried` populated (as the pipeline records failed engines)
+/// skip a second admission charge and state the retained plan's total input tokens
+/// so lease settlement charges prompt usage beyond the stated size.
 #[tokio::test]
 async fn a_retry_states_its_bodys_tokens_under_a_token_limit() {
-    let (stage, registry) = token_limited_stage(6);
-    let mut first = prepared_ctx(Arc::clone(&registry), None);
-    first.input.tenant_request_meta = Some(caller(OWN_TENANT));
-    first.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
+    // Single plan: budget 5, first attempt spends 3 (2 left). Retry with `tried`
+    // populated is admitted past the budget (charge-once), then reporting 6 prompt
+    // tokens debits the excess (6 - 3 = 3) so a fresh 2-token request is refused.
+    let (stage, registry) = token_limited_stage(5);
+    let mut first = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3]);
     stage
         .execute(&mut first)
         .await
-        .expect("first attempt (3/6)");
+        .expect("first attempt (3/5)");
 
     let mut retry = Box::new(first).into_dispatch().expect("the build");
+    note_failed_attempt(&mut retry);
     let plan = retained_plan(&[1, 2, 3]);
     stage
         .reselect(&mut retry, &plan)
         .await
-        .expect("first retry (6/6)");
-    let Err(refused) = stage.reselect(&mut retry, &plan).await else {
-        panic!("second retry (9/6) must be refused by the token limit");
+        .expect("retry with tried engine is not charged again");
+    settle(retry.workers.take().expect("retry worker"), 6, 0);
+
+    let mut fresh = chargeable_ctx(Arc::clone(&registry), &[1, 2]);
+    let Err(refused) = stage.execute(&mut fresh).await else {
+        panic!("fresh request must be refused after retry excess debit (6/5)");
     };
     assert_rate_limited(&refused);
     assert!(refused.headers().contains_key(RETRY_AFTER));
 
-    // Batched completion/decisions plans sum every prompt, not just the first.
-    let (stage, registry) = token_limited_stage(9);
-    let mut first = prepared_ctx(Arc::clone(&registry), None);
-    first.input.tenant_request_meta = Some(caller(OWN_TENANT));
-    first.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
-    first.state.preparation = Some(PreparationOutput::Generate {
-        original_text: None,
-        token_ids: vec![1, 2, 3, 4, 5],
-    });
+    // Batched completion/decisions plans sum every prompt (2 + 3 = 5):
+    // budget 8, first attempt spends 5 (3 left), retry settles with 7 prompt tokens
+    // (delta = 7 - 5 = 2 -> total 7/8, leaving 1 token).
+    let (stage, registry) = token_limited_stage(8);
+    let mut first = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3, 4, 5]);
     stage
         .execute(&mut first)
         .await
-        .expect("first attempt (5/9)");
+        .expect("first attempt (5/8)");
     let mut retry = Box::new(first).into_dispatch().expect("the build");
+    note_failed_attempt(&mut retry);
     let batch = ExecutionPlan::Batch {
         kind: ExecutionPlanKind::Single,
         shared_request_id: "batch".to_string(),
         requests: vec![retained_generate(&[1, 2]), retained_generate(&[3, 4, 5])],
     };
-    let Err(refused) = stage.reselect(&mut retry, &batch).await else {
-        panic!("batched retry (10/9) must be refused by the token limit");
+    stage
+        .reselect(&mut retry, &batch)
+        .await
+        .expect("batched retry is not charged again");
+    settle(retry.workers.take().expect("retry worker"), 7, 0);
+
+    let mut fits = chargeable_ctx(Arc::clone(&registry), &[1]);
+    stage
+        .execute(&mut fits)
+        .await
+        .expect("1 token left proves batch stated all 5 tokens, not first prompt alone");
+    let mut over = chargeable_ctx(Arc::clone(&registry), &[1]);
+    let Err(refused) = stage.execute(&mut over).await else {
+        panic!("budget exhausted proves batch stated 5, not 0 or a doubled count");
     };
     assert_rate_limited(&refused);
 
-    // Batched embedding plans sum every input.
-    let (stage, registry) = token_limited_stage(9);
-    let mut first = prepared_ctx(Arc::clone(&registry), None);
-    first.input.tenant_request_meta = Some(caller(OWN_TENANT));
-    first.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
-    first.state.preparation = Some(PreparationOutput::Generate {
-        original_text: None,
-        token_ids: vec![1, 2, 3, 4, 5],
-    });
+    // Batched embedding plans sum every input (2 + 3 = 5) the same way.
+    let (stage, registry) = token_limited_stage(8);
+    let mut first = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3, 4, 5]);
     stage
         .execute(&mut first)
         .await
-        .expect("first attempt (5/9)");
+        .expect("first attempt (5/8)");
     let mut retry = Box::new(first).into_dispatch().expect("the build");
+    note_failed_attempt(&mut retry);
     let embed_batch = ExecutionPlan::EmbedBatch {
         shared_request_id: "embed-batch".to_string(),
         requests: vec![retained_embed(&[1, 2]), retained_embed(&[3, 4, 5])],
     };
-    let Err(refused) = stage.reselect(&mut retry, &embed_batch).await else {
-        panic!("embed-batch retry (10/9) must be refused by the token limit");
+    stage
+        .reselect(&mut retry, &embed_batch)
+        .await
+        .expect("embed-batch retry is not charged again");
+    settle(retry.workers.take().expect("retry worker"), 7, 0);
+
+    let mut fits = chargeable_ctx(Arc::clone(&registry), &[1]);
+    stage
+        .execute(&mut fits)
+        .await
+        .expect("1 token left proves embed batch stated all 5 tokens");
+    let mut over = chargeable_ctx(Arc::clone(&registry), &[1]);
+    let Err(refused) = stage.execute(&mut over).await else {
+        panic!("budget exhausted proves embed batch stated 5, not 0 or a doubled count");
     };
     assert_rate_limited(&refused);
 
-    // Uncharged routes (no rate_limit_cell or no caller) state 0 tokens, as on first attempt.
+    // Uncharged routes (no rate_limit_cell or no caller) state 0 tokens (`Again::Unsized`),
+    // so reported prompt usage on retry does not debit the admission budget.
     for (has_cell, has_caller) in [(false, true), (true, false)] {
-        let (stage, registry) = token_limited_stage(3);
+        let (stage, registry) = token_limited_stage(5);
         let mut first = prepared_ctx(Arc::clone(&registry), None);
         first.input.tenant_request_meta = has_caller.then(|| caller(OWN_TENANT));
         first.input.rate_limit_cell = has_cell.then(|| Arc::new(RateLimitCell::new()));
@@ -440,23 +488,31 @@ async fn a_retry_states_its_bodys_tokens_under_a_token_limit() {
         });
         stage.execute(&mut first).await.expect("uncharged first");
         let mut retry = Box::new(first).into_dispatch().expect("the build");
+        note_failed_attempt(&mut retry);
         stage
             .reselect(&mut retry, &retained_plan(&[1, 2, 3, 4, 5]))
             .await
-            .expect("uncharged retry states 0 tokens");
+            .expect("uncharged retry");
+        settle(retry.workers.take().expect("retry worker"), 12, 0);
+
+        let mut fresh = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3, 4, 5]);
+        stage
+            .execute(&mut fresh)
+            .await
+            .expect("uncharged retry stated 0 so prompt excess did not spend the budget");
     }
 }
 
-/// First attempt runs under a spec without a token limit; retry runs behind a pushed token limit.
+/// First attempt runs under a spec without a token limit; retry with `tried` populated
+/// runs behind a pushed token limit and settles excess prompt usage against it.
 #[tokio::test]
 async fn a_retry_behind_a_pushed_token_limit_spec_states_its_bodys_tokens() {
     let text = serde_json::to_string(&token_limit_document(1, None)).expect("spec json");
     let (stage, registry) = hosting(&text);
-    let mut first = prepared_ctx(Arc::clone(&registry), None);
-    first.input.tenant_request_meta = Some(caller(OWN_TENANT));
-    first.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
+    let mut first = chargeable_ctx(Arc::clone(&registry), &[1, 2, 3]);
     stage.execute(&mut first).await.expect("first attempt");
     let mut retry = Box::new(first).into_dispatch().expect("the build");
+    note_failed_attempt(&mut retry);
 
     let document = token_limit_document(2, Some(4));
     let config = RouterConfig {
@@ -478,9 +534,12 @@ async fn a_retry_behind_a_pushed_token_limit_spec_states_its_bodys_tokens() {
     stage
         .reselect(&mut retry, &plan)
         .await
-        .expect("first retry (3/4)");
-    let Err(refused) = stage.reselect(&mut retry, &plan).await else {
-        panic!("second retry (6/4) behind pushed spec must be refused");
+        .expect("retry behind pushed spec is not charged at admission");
+    settle(retry.workers.take().expect("retry worker"), 7, 0);
+
+    let mut fresh = chargeable_ctx(Arc::clone(&registry), &[1, 2]);
+    let Err(refused) = stage.execute(&mut fresh).await else {
+        panic!("fresh request must be refused after pushed-spec retry debited excess (4/4)");
     };
     assert_rate_limited(&refused);
 }

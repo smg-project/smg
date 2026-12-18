@@ -870,7 +870,10 @@ impl ExecutionPlan {
         }
     }
 
-    /// Total input token count across every item in the plan.
+    /// The body's size in tokens: every prompt's ids, where
+    /// `routing_token_ids` reads a batch's first alone, and zero for a prompt
+    /// that went as text. A regular retry states it under a limit of tokens,
+    /// as the first attempt states `PreparationOutput::total_input_token_count`.
     pub(crate) fn total_input_token_count(&self) -> usize {
         match self {
             Self::Single(request) => request.token_ids().len(),
